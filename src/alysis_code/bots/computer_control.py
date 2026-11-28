@@ -11,15 +11,16 @@ from __future__ import annotations
 import json
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Literal
 from uuid import uuid4
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from .computer import ComputerControlPause, ComputerLocks
 from .models import Input
-from .store import Conflict, encode
+from .store import Conflict, NotFound, encode
 
 
 class ControlRequest(Input):
@@ -28,6 +29,13 @@ class ControlRequest(Input):
     session_id: str = Field(pattern=r"^[a-f0-9]{32}$")
     sequence: int = Field(default=0, ge=0, strict=True)
     event: dict | None = Field(default=None, repr=False)
+    events: list[dict] | None = Field(default=None, min_length=1, max_length=8, repr=False)
+
+    @model_validator(mode="after")
+    def check_batch(self):
+        if self.events is not None and (self.action != "input" or self.event is not None):
+            raise ValueError("Invalid computer input batch.")
+        return self
 
 
 class ControlHandoff(Input):
@@ -139,11 +147,14 @@ class ComputerControls:
 
     def _row(self, bot_id):
         with self.store.connect() as db:
-            self.store._bot(db, self.owner, bot_id)
             row = db.execute(
-                "SELECT * FROM bot_computer_control WHERE bot_id=?", (bot_id,)
+                "SELECT c.* FROM bots b LEFT JOIN bot_computer_control c ON c.bot_id=b.id "
+                "WHERE b.owner=? AND b.id=?",
+                (self.owner, bot_id),
             ).fetchone()
-            return dict(row) if row else None
+            if row is None:
+                raise NotFound("Bot not found.")
+            return dict(row) if row["bot_id"] is not None else None
 
     def recover_saved(self, bot_id, factory):
         """Only an explicit user recovery gesture may replace a sleeping desktop."""
@@ -346,7 +357,9 @@ class ComputerControls:
             raise ComputerControlPause()
 
     def _status(self, bot_id, *, settle=True):
-        row = self._row(bot_id)
+        return self._row_status(bot_id, self._row(bot_id), settle=settle)
+
+    def _row_status(self, bot_id, row, *, settle=True):
         view, _, active = self.views.current(self.owner, bot_id)
         available = bool(view and view.human_input and view.alive())
         if not row:
@@ -397,28 +410,50 @@ class ComputerControls:
         }
 
     def status(self, bot_id):
-        row = self._row(bot_id)
-        if row and row["state"] in {"opening", "suspending", "returning"}:
-            return {
-                "state": row["state"] if row["state"] in {"suspending", "returning"} else "agent",
-                "available": False,
-            }
         # A screen read must not wait behind queued gestures and expire a fresh
         # frame. If another operation owns the computer, report a read-only
         # snapshot; grant cleanup and all input admission stay serialized.
         with self._operations.hold(bot_id, blocking=False) as admitted:
-            return self._status(bot_id, settle=admitted)
+            row = self._row(bot_id)
+            if row and row["state"] in {"opening", "suspending", "returning"}:
+                return {
+                    "state": row["state"]
+                    if row["state"] in {"suspending", "returning"}
+                    else "agent",
+                    "available": False,
+                }
+            return self._row_status(bot_id, row, settle=admitted)
 
-    def request(self, bot_id, data):
+    @contextmanager
+    def _request_lock(self, bot_id):
+        with self._operations.hold(bot_id, blocking=False) as admitted:
+            if admitted:
+                yield
+                return
+        # Opening or saving can take seconds. Report a transition immediately if busy.
         row = self._row(bot_id)
         if row and row["state"] in {"opening", "suspending", "returning"}:
             raise Conflict("The computer is changing state. Wait before sending input.")
-        # A status check or admitted input can already own this computer's lock.
-        # Recheck the current session, grant and expiry after it settles instead
-        # of rejecting a valid heartbeat. Different computers remain independent.
         with self._operations.hold(bot_id):
+            yield
+
+    def request(self, bot_id, data):
+        with self._request_lock(bot_id):
             try:
-                result = self._request(bot_id, data)
+                if data.events is None:
+                    result = self._request(bot_id, data)
+                else:
+                    # One network receipt, but each gesture still crosses the same
+                    # grant, generation and sequence fences as a single gesture.
+                    for offset, event in enumerate(data.events):
+                        single = data.model_copy(
+                            update={
+                                "event": event,
+                                "events": None,
+                                "sequence": data.sequence + offset,
+                            }
+                        )
+                        result = self._request(bot_id, single)
             finally:
                 if self._stopped:
                     self._grants.pop(bot_id, None)
@@ -600,12 +635,16 @@ class ComputerControls:
     def _request(self, bot_id, data):
         if self._stopped:
             raise Conflict("The service is stopping. Computer control is unavailable.")
-        status = self._status(bot_id)
+        # Read under the operation lock. A queued gesture must see changes made
+        # while it waited, and status and admission must use the same control row.
+        row = self._row(bot_id)
+        if row and row["state"] in {"opening", "suspending", "returning"}:
+            raise Conflict("The computer is changing state. Wait before sending input.")
+        status = self._row_status(bot_id, row)
+        if status["state"] == "stopped":
+            row = None  # Settling a finished task removed its control row and grant.
         if self._stopped:
             raise Conflict("The service is stopping. Computer control is unavailable.")
-        row = self._row(bot_id)
-        if row and row["state"] in {"suspending", "returning"}:
-            raise Conflict("The idle computer is saving its checkpoint. Wait before resuming.")
         view, task_id, active = self.views.current(self.owner, bot_id)
         grant = self._grants.get(bot_id)
         own = grant and grant.client_id == data.client_id and grant.session_id == data.session_id
@@ -681,7 +720,7 @@ class ComputerControls:
             )
         if data.action == "heartbeat":
             grant.seen = self.clock()
-            return self._status(bot_id)
+            return status
         if (
             status["state"] != "controlling"
             or active

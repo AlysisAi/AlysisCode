@@ -5,7 +5,8 @@ FROM ${RUNTIME_IMAGE}
 USER root
 WORKDIR /opt/alysis
 COPY scripts/bots-cloud/install-chrome.sh /opt/alysis/install-chrome.sh
-RUN sh /opt/alysis/install-chrome.sh && rm -rf /var/lib/apt/lists/*
+COPY scripts/bots-cloud/install-desktop-languages.sh /opt/alysis/install-desktop-languages.sh
+RUN sh /opt/alysis/install-chrome.sh && sh /opt/alysis/install-desktop-languages.sh && rm -rf /var/lib/apt/lists/*
 RUN apt-get update && apt-get install -y --no-install-recommends x11vnc && rm -rf /var/lib/apt/lists/*
 RUN test -x /usr/bin/tint2 && test -x /usr/bin/hsetroot && test -x /usr/bin/xdotool && test -x /usr/bin/pcmanfm && test -x /usr/bin/xterm
 COPY pyproject.toml uv.lock README.md hatch_build.py ./

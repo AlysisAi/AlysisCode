@@ -467,27 +467,29 @@ class AzureComputers:
             + "/exec/stream?api-version="
             + API_VERSION
         )
+
+        def open_channel():
+            if not admitted():
+                raise ComputeUncertain("Computer stream ownership ended.")
+            websocket = connect(
+                url,
+                additional_headers=self._authorization(),
+                proxy=None,
+                open_timeout=10,
+                close_timeout=2,
+                max_size=6 * 1024 * 1024,
+                max_queue=2,
+                compression=None,
+            )
+            link = AzureExecStream(websocket, ref.identity.allocation_id, admitted)
+            link.start(argv)
+            return link
+
         links = []
         try:
-            # Two bounded relays on the same owned computer. A slow screen
-            # cannot queue ahead of a gesture; input still has one ordered stream.
             for _ in range(2):
-                if not admitted():
-                    raise ComputeUncertain("Computer stream ownership ended.")
-                websocket = connect(
-                    url,
-                    additional_headers=self._authorization(),
-                    proxy=None,
-                    open_timeout=10,
-                    close_timeout=2,
-                    max_size=6 * 1024 * 1024,
-                    max_queue=2,
-                    compression=None,
-                )
-                link = AzureExecStream(websocket, ref.identity.allocation_id, admitted)
-                links.append(link)
-                link.start(argv)
-            return AzureComputerStream(*links)
+                links.append(open_channel())
+            return AzureComputerStream(*links, open_channel=open_channel)
         except Exception:
             for link in links:
                 link.close()

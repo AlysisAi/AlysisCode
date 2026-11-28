@@ -335,9 +335,11 @@ makes a hub call.
   they stay free. An app with nothing to sign in to (`sign_in: false`, a public feed) is added
   at once (`added: true`, no page) and shows as a connection with the id `added-<app>`.
 - Each plan includes a number of app calls a month and of connected apps. Past the included
-  calls, Alpha and Pro pay from the plan's credits (`credits_per_call` in the allowance; the
-  call is refused with `credits_used` once they're used up); Free and Beta stop at
-  `allowance_used`. A call that never reached the app is given back, credits included.
+  calls, Beta, Alpha and Pro pay from the plan's credits (`credits_per_call` in the allowance; the
+  call is refused with `credits_used` once they're used up); Free stops at `allowance_used`. A
+  call that never reached the app is given back, credits included. A refused call's tool result
+  carries `error_code` `hub_<reason>`, which the desktop app reads to offer the next plan; the
+  public plan catalog says each paid plan's app calls (`apps`).
 - A session that asks for them (`session.create` `hub_apps: true`) gets the account's connected
   apps, loaded by the engine (`hub_apps.load_hub_catalogs`); its result says how many loaded,
   which failed, or why none did (`hub_apps`). Failing to load them never fails the session.

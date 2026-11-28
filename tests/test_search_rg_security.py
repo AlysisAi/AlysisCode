@@ -388,3 +388,64 @@ def test_search_rg_rg_backend_stops_early_after_reaching_max_results(
     assert out["matches"] == [{"path": "src/a.py", "line": 1, "text": "TODO one"}]
     assert out["truncated"] is True
     assert captured[0].terminated is True
+
+
+def _outside_scope_case(tmp_path: Path, monkeypatch, stderr_lines: list[str]):  # type: ignore[no-untyped-def]
+    root = tmp_path / "Έργα" / "nested"
+    root.mkdir(parents=True)
+    match = json.dumps(
+        {
+            "type": "match",
+            "data": {
+                "path": {"text": str(root.resolve() / "visible.txt")},
+                "line_number": 1,
+                "lines": {"text": "scoped-match\n"},
+            },
+        }
+    )
+
+    def fake_popen(argv, **_kwargs):  # type: ignore[no-untyped-def]
+        return _FakePopen(
+            argv=list(argv), stdout_lines=[match], stderr_lines=stderr_lines, returncode=2
+        )
+
+    monkeypatch.setattr(search_mod, "_rg_available", lambda: True)
+    monkeypatch.setattr(search_mod, "_rg_supports_no_config", lambda: False)
+    monkeypatch.setattr(search_mod.subprocess, "Popen", fake_popen)
+    return root
+
+
+def test_search_rg_keeps_results_when_only_folders_above_the_search_are_unreadable(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # ripgrep reads ignore and Git files above the search to find the repository;
+    # a sandbox granting only the searched folder refuses them.
+    above = tmp_path / "Έργα"
+    stderr = [
+        f"rg: {above / '.git'}: Operation not permitted (os error 1)\n",
+        f"rg: {above.resolve() / '.gitignore'}: Access is denied. (os error 5)\n",
+    ]
+    root = _outside_scope_case(tmp_path, monkeypatch, stderr)
+    out = search_mod.search_rg(root=root, pattern="scoped-match")
+    assert out["backend"] == "rg"
+    assert [m["path"] for m in out["matches"]] == ["visible.txt"]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        "inside",
+        "rg: regex parse error: unclosed group",
+        "rg: ./relative.txt: Permission denied (os error 13)",
+    ],
+)
+def test_search_rg_still_fails_on_errors_inside_the_search_or_without_a_path(
+    tmp_path: Path, monkeypatch, error: str
+) -> None:
+    inside = tmp_path / "Έργα" / "nested" / "κρυφό.txt"
+    line = f"rg: {inside}: Permission denied (os error 13)" if error == "inside" else error
+    above = tmp_path / "Έργα" / ".git"
+    stderr = [f"rg: {above}: Operation not permitted (os error 1)\n", line + "\n"]
+    root = _outside_scope_case(tmp_path, monkeypatch, stderr)
+    with pytest.raises(search_mod.SearchError):
+        search_mod.search_rg(root=root, pattern="scoped-match")

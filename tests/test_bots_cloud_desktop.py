@@ -70,11 +70,11 @@ class Provider:
 
     def run(self, ref, argv, *, timeout):
         self.actions.append(argv)
-        if argv[-2] == "start":
+        if argv[4] == "start":
             if self.mode == "broken-start":
                 return CommandReceipt(1, "", "private upstream failure")
             return CommandReceipt(
-                0, json.dumps({"ready": True, "session": argv[-1], "uid": 1000}), ""
+                0, json.dumps({"ready": True, "session": argv[5], "uid": 1000}), ""
             )
         request = json.loads(base64.b64decode(argv[-1]))
         self.started.set()
@@ -586,11 +586,18 @@ class CheckpointProvider(Provider):
 
 
 class CheckpointTasks:
+    def browser_language(self, owner):
+        return None
+
     def __init__(self):
         self.states = {}
+        self.events = []
 
     def task(self, owner, task_id):
         return {"bot_id": "bot", "status": self.states.get(task_id, "running")}
+
+    def event(self, owner, task_id, kind, data):
+        self.events.append((task_id, kind, data))
 
 
 def checkpoint_factory(tmp_path):

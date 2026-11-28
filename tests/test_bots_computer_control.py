@@ -77,6 +77,26 @@ def setup(study, monkeypatch):
     return runtime, request, inputs, session
 
 
+def test_uncontended_gesture_and_heartbeat_read_control_once_each(study, monkeypatch):
+    runtime, request, inputs, _ = setup(study, monkeypatch)
+    _, task, _, _ = study
+    request("take")
+    runtime.computer_controls.park(task, [])
+    controls = runtime.computer_controls
+    read = controls._row
+    reads = []
+
+    def counted(bot_id):
+        reads.append(bot_id)
+        return read(bot_id)
+
+    monkeypatch.setattr(controls, "_row", counted)
+    assert request("heartbeat")["state"] == "controlling"
+    assert request("input", sequence=1, event={"kind": "text", "text": "hello"})["sequence"] == 1
+    assert reads == [task["bot_id"]] * 2
+    assert len(inputs) == 1
+
+
 def test_control_drains_parks_fences_and_invalidates(study, monkeypatch):
     runtime, request, inputs, session = setup(study, monkeypatch)
     store, task, manager, instances = study
@@ -691,3 +711,28 @@ def test_live_pointer_is_released_when_its_lease_ends(study, monkeypatch, reason
     with pytest.raises(Conflict):
         request("input", sequence=2, event={**event, "x": 200})
     assert events == [event, {"kind": "release"}]
+
+
+def test_input_batch_orders_gestures_and_never_replays_a_partial_batch(study, monkeypatch):
+    runtime, request, inputs, _ = setup(study, monkeypatch)
+    _, task, _, _ = study
+    request("take")
+    runtime.computer_controls.park(task, [])
+    events = [{"kind": "key", "keys": [key]} for key in ["Left", "Return", "Right"]]
+    assert request("input", sequence=1, events=events) == {"state": "controlling", "sequence": 3}
+    assert inputs == events
+    with pytest.raises(Conflict):
+        request("input", sequence=1, events=events)
+    view, _, _ = runtime.computer_controls.views.current("owner", task["bot_id"])
+
+    def interrupt(event):
+        inputs.append(event)
+        if event == events[1]:
+            raise RuntimeError("Unconfirmed input")
+
+    monkeypatch.setattr(view, "human_input", interrupt)
+    with pytest.raises(Conflict):
+        request("input", sequence=4, events=events)
+    with pytest.raises(Conflict):
+        request("input", sequence=4, events=events)
+    assert inputs == events + events[:2]

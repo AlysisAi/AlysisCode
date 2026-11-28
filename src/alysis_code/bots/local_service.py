@@ -18,6 +18,7 @@ from pathlib import Path
 
 from ..config import load_config, resolve_profile_api_key
 from ..profiles import (
+    active_subscription_selection_ready,
     get_active_profile,
     list_profiles,
     resolve_effective_base_url,
@@ -26,31 +27,57 @@ from ..profiles import (
 
 
 def _usable(cfg, item) -> bool:
-    """A saved model connection owls on this computer can think with."""
-    from .app import MODEL_PROTOCOLS
+    """A saved model connection owls on this computer can think with: an API key on a
+    protocol owls speak, or a personal sign-in that is ready (``_sign_in_ready``)."""
+    from .model_protocols import MODEL_PROTOCOLS
 
-    return (
-        not item.auth_provider
-        and item.protocol in MODEL_PROTOCOLS
-        and bool(resolve_profile_api_key(cfg, item.name).key)
-    )
+    if item.auth_provider:
+        return _sign_in_ready(cfg, item)
+    return item.protocol in MODEL_PROTOCOLS and bool(resolve_profile_api_key(cfg, item.name).key)
+
+
+def _sign_in_ready(cfg, item) -> bool:
+    """A personal sign-in (such as the ChatGPT plan) owls on this computer can think with.
+
+    The same conditions as Work: the account is signed in, the profile speaks the adapter's own
+    protocol, and its model and reasoning effort have been chosen. Only this computer's service
+    calls this; the Cloud never receives the person's sign-in.
+    """
+    from ..provider_auth import ProviderAuthError, create_provider_auth
+
+    try:
+        adapter = create_provider_auth(item.auth_provider)
+    except ProviderAuthError:
+        return False
+    if item.protocol != adapter.protocol:
+        return False
+    if not item.default_model or item.reasoning_effort is None:
+        return False
+    if get_active_profile(cfg).name == item.name and not active_subscription_selection_ready(cfg):
+        return False
+    return bool(adapter.account_status().connected)
 
 
 def _connection(cfg, profile) -> dict:
     """The service settings that reach one saved model connection, with the image generation
-    it declares: the person's own image generation settings, for a connection the image request
-    can reach (owl_images.for_connection)."""
-    from .owl_images import for_connection
+    it declares (account_images.connection_image_generation)."""
+    from ..account_images import connection_image_generation
 
+    api_key = resolve_profile_api_key(cfg, profile.name).key
+    base_url = resolve_effective_base_url(cfg=cfg, profile=profile)
     return {
-        "api_key": resolve_profile_api_key(cfg, profile.name).key,
-        "base_url": resolve_effective_base_url(cfg=cfg, profile=profile),
+        # A personal sign-in has no key; it authorizes requests itself (app.model_client).
+        "api_key": api_key or "",
+        "base_url": base_url,
         "model": profile.default_model or cfg.model,
         "protocol": profile.protocol,
         "provider_key": profile.name,
+        "auth_provider": profile.auth_provider or None,
         "reasoning_effort": profile.reasoning_effort,
         "extra_headers": profile.extra_headers,
-        "image_generation": for_connection(cfg.image_generation, profile.protocol),
+        "image_generation": connection_image_generation(
+            cfg.image_generation, base_url=base_url, api_key=api_key, protocol=profile.protocol
+        ),
     }
 
 
@@ -83,8 +110,9 @@ def _account_catalog(rows: list[dict] | None):
 def saved_connections(settings, *, account_catalog=None):
     """The models owls on this computer can pick: the connection the service started with (the
     default) and the person's other saved model connections that are set up, read again each
-    time, so a key removed or added in the app counts from the next turn. Image generation
-    turned on or off in the app counts from the next turn too, for the default as well.
+    time, so a key removed or added in the app counts from the next turn. The default's own
+    model, key and image generation are read again too: a new default model chosen in the app
+    is the one owls without a model of their own think with from their next turn.
 
     Each connection also offers the models its provider lists for the person (owl_models.py): a
     connection to the account gateway the account's catalog (``account_catalog``, by default
@@ -94,10 +122,10 @@ def saved_connections(settings, *, account_catalog=None):
     import hashlib
     from dataclasses import replace
 
+    from ..account_images import connection_image_generation
     from ..account_login import account_model_catalog
     from ..profile_presets import find_preset_for_profile, model_options_for_preset
     from ..provider_url import is_alysis_gateway_url
-    from .owl_images import for_connection
     from .owl_models import CachedCatalog, CatalogModel, ModelCatalog, ModelConnection
 
     read_account = account_catalog or account_model_catalog
@@ -126,8 +154,21 @@ def saved_connections(settings, *, account_catalog=None):
         profiles = list_profiles(cfg)
         own = next((item for item in profiles if item.name == default), None)
         current = replace(
-            settings, image_generation=for_connection(cfg.image_generation, settings.protocol)
+            settings,
+            image_generation=connection_image_generation(
+                cfg.image_generation,
+                base_url=settings.base_url,
+                api_key=settings.api_key,
+                protocol=settings.protocol,
+            ),
         )
+        if own is not None and _usable(cfg, own):
+            try:
+                current = replace(settings, **_connection(cfg, own))
+            except ValueError:
+                # It can't be used as saved now (for example a plain-HTTP endpoint): owls keep
+                # the connection the service started with.
+                pass
         connections = [
             ModelConnection(default, default, current, default=True, catalog=catalog(own, current))
         ]
@@ -170,8 +211,11 @@ def settings_from_bootstrap(value: object):
         set_active_profile(cfg, value["profile"])
     profile = get_active_profile(cfg)
     if profile.auth_provider:
-        raise ValueError("Choose a saved API profile for local Bots.")
-    if not resolve_profile_api_key(cfg, profile.name).key:
+        if not _sign_in_ready(cfg, profile):
+            raise ValueError(
+                "Sign in to this plan again, or choose its model in Settings, before owls use it."
+            )
+    elif not resolve_profile_api_key(cfg, profile.name).key:
         raise ValueError("Sign in or save a model connection in Alysis first.")
     desktop_enabled = value.get("desktop", False)
     if type(desktop_enabled) is not bool:
@@ -308,6 +352,13 @@ async def _serve(announce) -> None:
         cloud_computers=factory,
         model_connections=saved_connections(settings),
     )
+    # Until its computer is ready, the app says where its setup stands in this service's folder;
+    # an owl without one reads it at each turn (computer_readiness.py).
+    from functools import partial
+
+    from .computer_readiness import SETUP_FILE, read_setup
+
+    app.state.runtime.computer_setup = partial(read_setup, settings.database.parent / SETUP_FILE)
     server = uvicorn.Server(uvicorn.Config(app, log_config=None, access_log=False, lifespan="on"))
     task = asyncio.create_task(server.serve(sockets=[listener]))
     try:

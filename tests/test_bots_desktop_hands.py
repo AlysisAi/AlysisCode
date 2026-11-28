@@ -361,7 +361,7 @@ def test_clipboard_text_is_capped_whole_and_marked_untrusted(worker, monkeypatch
     worker._selection = lambda target: None
     assert worker.dispatch("read_clipboard", {}) == {"text": None, "empty": True}
     # What the person typed while in control is served from the clipboard: never read.
-    worker._human_input = SimpleNamespace(_clipboard=SimpleNamespace(poll=lambda: None))
+    worker._human_input = SimpleNamespace(private_clipboard=True)
     worker._selection = lambda target: b"the person's password"
     assert worker.dispatch("read_clipboard", {}) == {"text": None, "private": True}
 

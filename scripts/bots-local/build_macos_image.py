@@ -152,6 +152,10 @@ def main():
     wheel = args.wheel.resolve(strict=True)
     requirements = args.requirements.resolve(strict=True)
     shutil.copyfile(wheel, payload / wheel.name)
+    shutil.copyfile(
+        Path(__file__).parents[1] / "bots-cloud/install-desktop-languages.sh",
+        payload / "install-desktop-languages.sh",
+    )
     shutil.copyfile(requirements, payload / "requirements.txt")
     base = cache / "debian-arm64.tar.xz"
     helper = directory / "vfkit"
@@ -198,6 +202,7 @@ mount -t virtiofs -o ro alysis-payload /mnt/payload
 # Install the same browser that the shared desktop worker launches. The Mac's
 # Linux guest is ARM64; use the versioned, checksum-verified native Google package.
 apt-get install -y --no-install-recommends /mnt/payload/google-chrome-stable.deb
+sh /mnt/payload/install-desktop-languages.sh
 # Google ships its third-party notices inside the browser, not in Debian's
 # copyright-file location. Preserve the installed build's actual credits.
 install -d /usr/share/doc/google-chrome-stable

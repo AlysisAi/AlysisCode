@@ -468,6 +468,20 @@ Optional safety and provider limits are configurable through
 `image_generation.timeout_s`, `image_generation.max_images_per_call`,
 `image_generation.max_image_bytes`, and `image_generation.max_pixels`.
 
+`image_generation.quality` is your picture quality: `low`, `medium` (the default), `high`,
+`xhigh`, `max`, or `auto` to let the provider choose. It applies whenever a request names no
+quality; the agent names one only when you ask for it in the chat ("make this one max quality").
+The setting is applied as the request goes out and is never written into the model's
+instructions, so changing it does not reset the chat's prompt cache.
+`image_generation.edit_model` changes existing pictures with a different model than
+`image_generation.model`; left empty, one model does both.
+
+Signed in to Alysis, you make pictures with your account whatever model you think with (the
+Alysis account itself, your own provider's key, or a plan subscription), unless you set up an
+image provider of your own: the models and the qualities the account's image service declares,
+billed in credits, and your quality setting still applies. Only your Alysis key goes to the
+account's image service; the key of the connection you chat with never does.
+
 ### Exercise a built-in through chat
 
 Ask the main agent to delegate to a named role when testing one specialist at a time:

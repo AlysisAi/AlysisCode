@@ -187,6 +187,10 @@ class _UnmatchedReceipt(ValueError):
 REQUEST_SECONDS = 50
 # The task event (and diagnostics entry) for a request whose receipt did not arrive whole.
 RECEIPT_EVENT = "computer_receipt_unconfirmed"
+# The task event for where the computer a task is opening is: ``queued`` (waiting for a free
+# computer), ``starting`` (booting, or waking from sleep) and ``ready`` once its surface works. The
+# app's live line says so while the step that needs the computer waits for it (nowDoing.ts).
+PHASE_EVENT = "computer_phase"
 # Reply shapes that mean the computer's dispatcher gave no answer of its own.
 _NO_ANSWER = frozenset({"empty", "unreadable", "bridge_failed"})
 # Run on the computer after a request got no answer, to tell a dying computer (out of memory, its
@@ -325,6 +329,8 @@ class CloudDesktopFactory:
         # idle expiry, so an approved click still finds it. Cloud computers close (billing).
         self.retain_browser_while_waiting = retain_browser_while_waiting
         self.lifecycle = lambda bot_id, phase: None
+        # The phase each task opening a computer was last told (PHASE_EVENT), until it is ready.
+        self._told = {}
         from .browser_state import BrowserStates
 
         self.browser_states = (
@@ -408,10 +414,39 @@ class CloudDesktopFactory:
         try:
             if self.browser_enabled and surface._unified_desktop:
                 surface.start_browser(self.preview_urls, cancel)
+            self._tell_ready()
             return surface
         except BaseException:
+            self._forget_told()
             surface.close()
             raise
+
+    def _tell(self, phase):
+        """Tell the task opening a computer (computer_context.opening_for) where it is, once per
+        phase. Called outside this factory's lock: a task event is a write to the store."""
+        task_id = opening_task()
+        if task_id is None or self.store is None:
+            return
+        with self._lock:
+            if self._told.get(task_id) == phase:
+                return
+            self._told[task_id] = phase
+        self.store.event(self.owner, task_id, PHASE_EVENT, {"phase": phase})
+
+    def _tell_ready(self):
+        """The computer the task waited for works: tell it, when it was told it was waiting."""
+        task_id = opening_task()
+        with self._lock:
+            told = self._told.pop(task_id, None) if task_id is not None else None
+        if told is not None and self.store is not None:
+            self.store.event(self.owner, task_id, PHASE_EVENT, {"phase": "ready"})
+
+    def _forget_told(self):
+        """The computer did not open: the step's own result says what happened."""
+        task_id = opening_task()
+        if task_id is not None:
+            with self._lock:
+                self._told.pop(task_id, None)
 
     def _acquire(self, bot_id, surface, cancel):
         # Only this Bot's surface attachment/startup is serialized. Reserve a
@@ -420,8 +455,11 @@ class CloudDesktopFactory:
             if self.persist_workspace and self.store is None:
                 raise DesktopError("Durable cloud workspaces require the owning task store.")
             ticket = None
+            queued = False
             try:
                 while True:
+                    if queued:
+                        self._tell("queued")
                     with self._condition:
                         if cancel():
                             raise CooperativeCancellationError("Computer allocation cancelled.")
@@ -450,6 +488,7 @@ class CloudDesktopFactory:
                                     "All available computers are busy. Try again after current work finishes."
                                 )
                             self.lifecycle(bot_id, "queued")
+                            queued = True
                             self._condition.wait(timeout=0.25)
                             continue
                         self._starting.add(bot_id)
@@ -460,6 +499,7 @@ class CloudDesktopFactory:
                         self._condition.notify_all()
                     self.lifecycle(bot_id, "starting")
                     try:
+                        self._tell("starting")
                         if self.billing:
                             self.billing.admit()
                         computer = CloudDesktop(self, bot_id, cancel=cancel)
@@ -470,6 +510,7 @@ class CloudDesktopFactory:
                             self._condition.notify_all()
                             if self.wait_for_capacity:
                                 self.lifecycle(bot_id, "queued")
+                                queued = True
                                 self._condition.wait(timeout=0.5)
                                 continue
                         self.lifecycle(bot_id, "failed")
@@ -498,6 +539,10 @@ class CloudDesktopFactory:
                 with self._condition:
                     if bot_id not in self._instances:
                         self.lifecycle(bot_id, "stopped")
+                self._forget_told()
+                raise
+            except BaseException:
+                self._forget_told()
                 raise
             finally:
                 with self._condition:
@@ -569,8 +614,10 @@ class CloudDesktopFactory:
             browser = CloudBrowser(surface, self.preview_urls, cancel)
             if self.retain_browser_while_waiting:
                 browser.retain_while_waiting = True
+            self._tell_ready()
             return browser
         except BaseException:
+            self._forget_told()
             try:
                 surface.close()
             except Exception:
@@ -749,6 +796,8 @@ class CloudDesktop:
         self._stop = threading.Event()
         self._keepalive_thread = None
         self._view_lock = threading.Lock()
+        self._rfb_lock = threading.Lock()
+        self._rfb_write_lock = threading.Lock()
         self._stream_lock = threading.Lock()
         self._streams = (
             factory.computer_streams
@@ -855,11 +904,15 @@ class CloudDesktop:
                 raise CooperativeCancellationError("Computer allocation cancelled.")
             # Run the qualified image as a coherent package. Mixing bridge files
             # from another release with installed modules invalidates qualification.
+            language = (
+                self._store.browser_language(self._account) if self._store is not None else None
+            )
             receipt = self.provider.run(
                 self.ref,
                 worker_argv(
                     "start_memory" if self.spec.suspend_mode == "Memory" else "start",
                     self.identity.allocation_id,
+                    *([language] if language else []),
                 ),
                 timeout=30,
             )
@@ -1156,9 +1209,14 @@ class CloudDesktop:
                 self._request(
                     "browser_restore", {"transfer_id": prepared["transfer_id"]}, cancel=cancel
                 )
+        language = self._store.browser_language(self._account) if self._store is not None else None
         started = self._request(
             "browser_start",
-            {"preview_urls": list(previews), "persistent": self._browser_states is not None},
+            {
+                "preview_urls": list(previews),
+                "persistent": self._browser_states is not None,
+                **({"language": language} if language else {}),
+            },
             cancel=cancel,
         )
         features = started.get("features") if isinstance(started, dict) else None
@@ -1258,10 +1316,11 @@ class CloudDesktop:
                 self._stream = None
         self._ensure_stream(reconnect=True, background=True)
         with self._lock:
-            if self._stream is not None and not self._stream.closed and self._input_key is None:
-                self._input_key = self._input_receiver().get("public_key")
-                if not isinstance(self._input_key, str):
+            if self._input_key is None:
+                key = self._input_receiver().get("public_key")
+                if not isinstance(key, str):
                     raise DesktopError("Private input receiver was not confirmed.")
+                self._input_key = key
 
     def _input_receiver(self, *, reset=False):
         identity = uuid4().hex
@@ -1761,14 +1820,32 @@ class CloudDesktop:
             raise DesktopError("Computer is closed.")
         self._ensure_stream(background=True)
         identity, session = uuid4().hex, self.identity.allocation_id
+        request = {"id": identity, "session": session, "operation": "rfb", "arguments": args}
         if self._stream is not None and not self._stream.closed:
-            reply = self._stream.request(
-                {"id": identity, "session": session, "operation": "rfb", "arguments": args},
-                timeout=4,
-            )
-            result = self._stream_reply(reply, identity, session)
+            reply = self._stream.request(request, timeout=4)
         else:
-            result = self._request("rfb", args, cancel=lambda: False)
+            # The guest already serves these bytes on its view-only socket. A slow
+            # provider read must not hold up clicks, or retire applications on a lost frame.
+            with self._rfb_write_lock if args["action"] == "write" else self._rfb_lock:
+                if not self._stream_owned():
+                    raise DesktopError("Computer stream revoked.")
+                limit = provider_output_bytes(self.provider)
+                payload = base64.b64encode(json.dumps(request).encode()).decode()
+                argv = worker_argv("request", session, payload, output_bytes=limit)
+                try:
+                    receipt = self.provider.run(self.ref, argv, timeout=4)
+                    if receipt.exit_code != 0:
+                        raise DesktopError("Computer display request failed.")
+                    text = receipt.stdout
+                    kept = kept_reply(text) if limit is not None else None
+                    if kept is not None:
+                        text = self._read_kept(kept, limit, self._stop.is_set)
+                    reply = json.loads(text)
+                except (ComputeError, ValueError, TypeError):
+                    raise DesktopError("Computer display reply was not confirmed.") from None
+                if not self._stream_owned():
+                    raise DesktopError("Computer stream revoked.")
+        result = self._stream_reply(reply, identity, session)
         if not self.alive():
             raise DesktopError("Computer stream revoked.")
         return result
