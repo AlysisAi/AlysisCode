@@ -28,6 +28,7 @@ from uuid import uuid4
 from PIL import Image
 
 from alysis_code.bots.browser_linux import LinuxBrowserComputer
+from alysis_code.bots.computer_locale import APP_LOCALES, locale_environment
 from alysis_code.bots.desktop_linux import OfflineLinuxDesktop
 from alysis_code.ide.managed_browser import BrowserLimitError
 
@@ -427,10 +428,19 @@ def main(output):
         raise RuntimeError("Use the worker managed environment as UID 1000.")
     output.mkdir(parents=True, exist_ok=True)
     report = {"package": package_matches_source()}
+    for language in APP_LOCALES:
+        subprocess.run(
+            [sys.executable, "-I", "-c", "import locale; locale.setlocale(locale.LC_ALL, '')"],
+            env=locale_environment(language),
+            check=True,
+        )
     report["package_installs"] = package_installs_check()
     with tempfile.TemporaryDirectory() as directory:
-        desktop = OfflineLinuxDesktop("image-check", Path(directory))
+        desktop = OfflineLinuxDesktop("image-check", Path(directory), language="el")
         try:
+            locale = desktop.call("image-check", "run", {"command": "locale language"})
+            if locale["exit_code"] != 0 or locale["output"].strip() != "Greek":
+                raise RuntimeError("Desktop applications did not receive the selected locale.")
             wait_for_panel(
                 lambda: (
                     desktop.call(

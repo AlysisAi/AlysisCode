@@ -378,13 +378,13 @@ def test_guest_relay_keeps_screen_independent_and_forwards_only_encrypted_input(
 
 
 def test_slow_stream_setup_never_blocks_the_first_screen_or_publishes_an_unready_link(tmp_path):
-    from test_bots_cloud_desktop import Provider
+    from test_bots_private_input import InputProvider
 
     from alysis_code.bots.cloud_desktop import CloudDesktopFactory
     from alysis_code.bots.compute import CommandReceipt, ComputeError, ComputerSpec
 
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
-    provider = Provider()
+    provider = InputProvider()
     hub = ComputerStreams("wss://controller.example/internal/computer-stream")
     run = provider.run
 

@@ -15,6 +15,7 @@ import socket
 import subprocess
 import threading
 import time
+from dataclasses import dataclass, field
 
 MAX_INPUT = 32768
 MAX_OUTPUT = 192 * 1024
@@ -27,7 +28,7 @@ def validate(value):
         r"[a-f0-9]{32}", value["client_id"]
     ):
         raise ValueError("Invalid desktop stream identity.")
-    if value["action"] not in {"open", "exchange", "close"}:
+    if value["action"] not in {"open", "exchange", "read", "write", "close"}:
         raise ValueError("Invalid desktop stream action.")
     if type(value["sequence"]) is not int or not 0 <= value["sequence"] <= 2**53 - 1:
         raise ValueError("Invalid desktop stream sequence.")
@@ -35,9 +36,19 @@ def validate(value):
     if not isinstance(data, str) or len(data) > 43692:
         raise ValueError("Desktop stream request too large.")
     raw = base64.b64decode(data, validate=True)
-    if len(raw) > MAX_INPUT or (value["action"] != "exchange" and raw):
+    if len(raw) > MAX_INPUT or (value["action"] not in {"exchange", "write"} and raw):
         raise ValueError("Invalid desktop stream data.")
     return raw
+
+
+@dataclass
+class _Stream:
+    connection: socket.socket
+    process: subprocess.Popen
+    touched: float = field(default_factory=time.monotonic)
+    mode: str | None = None
+    sequences: dict = field(default_factory=dict)
+    busy: set = field(default_factory=set)
 
 
 class RfbSessions:
@@ -53,8 +64,12 @@ class RfbSessions:
     def _drop(self, identity):
         item = self.sessions.pop(identity, None)
         if item:
-            connection, process, *_ = item
-            connection.close()
+            process = item.process
+            try:
+                item.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            item.connection.close()
             if process.poll() is None:
                 process.terminate()
                 try:
@@ -67,7 +82,7 @@ class RfbSessions:
         while not self.stopped.wait(2):
             with self.lock:
                 for identity, item in list(self.sessions.items()):
-                    if time.monotonic() - item[3] > 15 or item[1].poll() is not None:
+                    if time.monotonic() - item.touched > 15 or item.process.poll() is not None:
                         self._drop(identity)
 
     def close(self):
@@ -121,21 +136,37 @@ class RfbSessions:
                     raise
                 finally:
                     child.close()
-                self.sessions[identity] = [parent, process, 0, time.monotonic()]
+                parent.settimeout(1)
+                self.sessions[identity] = _Stream(parent, process)
             item = self.sessions.get(identity)
             if not item:
                 raise ValueError("Desktop stream expired; reconnect explicitly.")
-            connection, process, previous, _ = item
             try:
-                if action == "exchange" and sequence != previous + 1:
-                    raise ValueError("Desktop stream sequence mismatch.")
-                item[2], item[3] = sequence, time.monotonic()
-                connection.settimeout(1)
+                if action != "open":
+                    mode = "exchange" if action == "exchange" else "duplex"
+                    if (
+                        item.mode not in {None, mode}
+                        or sequence != item.sequences.get(action, 0) + 1
+                    ):
+                        raise ValueError("Desktop stream sequence mismatch.")
+                    item.mode = mode
+                if action in item.busy or "open" in item.busy:
+                    raise ValueError("Concurrent desktop stream request.")
+                item.sequences[action] = sequence
+                item.busy.add(action)
+                item.touched = time.monotonic()
+                connection = item.connection.dup()
+            except BaseException:
+                self._drop(identity)
+                raise
+        try:
+            with connection:
                 if data:
                     connection.sendall(data)
                 output = bytearray()
-                # Wait for changes instead of requesting/encoding full screenshots.
-                if select.select([connection], [], [], 0.1)[0]:
+                # A duplex write or close can wake this socket at any time.
+                wait = 0.75 if action == "read" else 0.1
+                if action != "write" and select.select([connection], [], [], wait)[0]:
                     while len(output) < MAX_OUTPUT:
                         chunk = connection.recv(min(65536, MAX_OUTPUT - len(output)))
                         if not chunk:
@@ -143,9 +174,16 @@ class RfbSessions:
                         output.extend(chunk)
                         if not select.select([connection], [], [], 0)[0]:
                             break
-                if process.poll() is not None:
+            with self.lock:
+                if self.sessions.get(identity) is not item or item.process.poll() is not None:
                     raise ValueError("Desktop stream unavailable.")
-                return {"sequence": sequence, "data": base64.b64encode(output).decode()}
-            except BaseException:
-                self._drop(identity)
-                raise
+                item.busy.remove(action)
+            reply = {"sequence": sequence, "data": base64.b64encode(output).decode()}
+            if action == "open":
+                reply["duplex"] = True
+            return reply
+        except BaseException:
+            with self.lock:
+                if self.sessions.get(identity) is item:
+                    self._drop(identity)
+            raise

@@ -1020,6 +1020,7 @@ def test_a_local_desktop_records_what_its_worker_declares(ping, declared):
     computer._directory = tempfile.TemporaryDirectory()
     computer.desktop_features = frozenset()
     computer.workspace, computer.shared_display = Path(computer._directory.name), None
+    computer.language = "el"
     computer.packages = None
     computer._process = subprocess.Popen(
         [sys.executable, "-I", "-c", script],
@@ -1035,6 +1036,7 @@ def test_a_local_desktop_records_what_its_worker_declares(ping, declared):
     finally:
         computer.close()
     argv = OfflineLinuxDesktop.build_argv(computer, Path("/tmp/root"))
+    assert ["--setenv", "LC_ALL", "el_GR.UTF-8"] in [argv[i : i + 3] for i in range(len(argv))]
     assert argv[argv.index("/opt/desktop_accessibility.py") - 2] == "--ro-bind"
 
 

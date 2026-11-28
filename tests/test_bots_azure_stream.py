@@ -70,6 +70,59 @@ def test_terminal_stream_accepts_fragmented_stdout_and_exact_receipts():
     assert socket.closed
 
 
+def test_native_display_keeps_one_read_at_the_guest_and_matches_its_receipt():
+    socket, link, _ = setup()
+    client = uuid4().hex
+
+    def read(sequence):
+        return {
+            "session": link.session,
+            "id": uuid4().hex,
+            "operation": "rfb",
+            "arguments": {"client_id": client, "action": "read", "sequence": sequence, "data": ""},
+        }
+
+    def reply(request, pixels):
+        socket.stdout(
+            (
+                json.dumps(
+                    {
+                        "session": link.session,
+                        "id": request["id"],
+                        "result": {"sequence": request["arguments"]["sequence"], "data": pixels},
+                    }
+                )
+                + "\n"
+            ).encode()
+        )
+
+    try:
+        first, second = read(1), read(2)
+        reply(first, "")
+        assert link.read_frame(first, timeout=1)["id"] == first["id"]
+        queued = [
+            json.loads(base64.b64decode(x["data"])) for x in socket.sent if x["type"] == "stdin"
+        ]
+        assert [x["arguments"]["sequence"] for x in queued] == [1, 2]
+        assert queued[1]["id"] != second["id"]
+        reply(queued[1], "YQ==")
+        received = link.read_frame(second, timeout=1)
+        assert received == {
+            "id": second["id"],
+            "session": link.session,
+            "result": {"sequence": 2, "data": "YQ=="},
+        }
+        sent = [
+            json.loads(base64.b64decode(x["data"])) for x in socket.sent if x["type"] == "stdin"
+        ]
+        assert [x["arguments"]["sequence"] for x in sent] == [1, 2, 3]
+        with pytest.raises(ComputeUncertain):
+            link.read_frame(read(4), timeout=1)
+        assert link.closed
+    finally:
+        link.close()
+
+
 @pytest.mark.parametrize(
     "failure",
     ["timeout", "foreign_session", "foreign_id", "stderr", "exit", "invalid_base64", "ownership"],
@@ -247,6 +300,35 @@ def test_slow_native_capture_does_not_queue_in_front_of_human_input():
             pending.result(2)
             link.close()
     assert screen.closed and inputs.closed
+
+
+def test_lost_prefetched_frame_releases_its_reader_and_keeps_control():
+    from alysis_code.bots.compute_azure_stream import AzureComputerStream
+
+    class Channel:
+        closed = False
+
+        def request(self, request, *, timeout):
+            return {"result": {"dispatched": True}}
+
+        def read_frame(self, request, *, timeout):
+            return {"error": "Screen revoked"}
+
+        def close(self):
+            self.closed = True
+
+    reader = Channel()
+    link = AzureComputerStream(Channel(), Channel(), open_channel=lambda: reader)
+    try:
+        with pytest.raises(ComputeUncertain, match="display"):
+            link.request(
+                {"operation": "rfb", "arguments": {"client_id": "a" * 32, "action": "read"}},
+                timeout=1,
+            )
+        assert reader.closed and not link.closed
+        assert link.request({"operation": "human_input"}, timeout=1)["result"]["dispatched"]
+    finally:
+        link.close()
 
 
 def test_partial_native_connection_setup_closes_the_first_channel(monkeypatch):

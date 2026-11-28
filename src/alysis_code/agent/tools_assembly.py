@@ -201,6 +201,7 @@ from ..tools.image_generation import (
     ImageGenerationError,
     generate_images,
     plan_image_output_paths,
+    resolve_quality,
 )
 from ..tools.registry import (
     REPORT_BLOCKER_MAX_MESSAGE_CHARS,
@@ -1069,6 +1070,14 @@ def skill_read_runner(
             }
 
     return _skill_read
+
+
+def _image_quality_preview(settings: Any, requested: Any) -> str:
+    """The quality an image request will go out with, for its approval preview."""
+    try:
+        return resolve_quality(settings, str(requested or "") or None)
+    except ImageGenerationError:
+        return str(requested)
 
 
 def build_tools(
@@ -3901,7 +3910,7 @@ def build_tools(
                 f"paths: {', '.join(relative_paths)}\n"
                 f"count: {count}\n"
                 f"size: {str(args.get('size') or 'auto')}\n"
-                f"quality: {str(args.get('quality') or 'auto')}\n"
+                f"quality: {_image_quality_preview(cfg.image_generation, args.get('quality'))}\n"
                 f"background: {str(args.get('background') or 'auto')}"
             )
             guard_write("image_generate", preview, files=relative_paths)
@@ -3909,22 +3918,62 @@ def build_tools(
                 _guard_host_file_path(relative_path, write=True)
             publication: dict[str, Any] = {}
             if contained_read_tools is not None:
+                # A picture is paid for when the service makes it. Prove the contained writer
+                # can reach each output folder first, so a sandbox that can't save never
+                # costs a picture.
+                for folder in sorted(
+                    {PurePosixPath(relative).parent.as_posix() for relative in relative_paths}
+                ):
+                    try:
+                        contained_read_tools.run_write(
+                            "fs_mkdir",
+                            {"path": folder, "parents": True, "exist_ok": True},
+                            cancel_check=_cancellation_probe(
+                                args.get(_SHELL_CANCELLATION_TOKEN_ARG)
+                            ),
+                            timeout_s=int(
+                                deadline_timeout_or_raise(
+                                    execution_deadline, 30.0, operation="fs_mkdir"
+                                )
+                            ),
+                        )
+                    except DeadlineExhausted:
+                        raise
+                    except Exception as exc:
+                        raise AgentRuntimeError(
+                            "Image generation stopped before asking for the picture: files "
+                            f"can't be saved in {folder} ({exc}). Nothing was made or charged."
+                        ) from exc
 
                 def publish_generated_image(target: Path, payload: bytes) -> None:
                     relative = target.relative_to(root.resolve()).as_posix()
                     _guard_host_file_path(relative, write=True)
-                    contained_read_tools.run_write(
-                        "image_create_bytes",
-                        {"path": relative, "payload": base64.b64encode(payload).decode("ascii")},
-                        cancel_check=_cancellation_probe(args.get(_SHELL_CANCELLATION_TOKEN_ARG)),
-                        timeout_s=int(
-                            deadline_timeout_or_raise(
-                                execution_deadline,
-                                30.0,
-                                operation="image_create_bytes",
-                            )
-                        ),
-                    )
+                    try:
+                        contained_read_tools.run_write(
+                            "image_create_bytes",
+                            {
+                                "path": relative,
+                                "payload": base64.b64encode(payload).decode("ascii"),
+                            },
+                            cancel_check=_cancellation_probe(
+                                args.get(_SHELL_CANCELLATION_TOKEN_ARG)
+                            ),
+                            timeout_s=int(
+                                deadline_timeout_or_raise(
+                                    execution_deadline,
+                                    30.0,
+                                    operation="image_create_bytes",
+                                )
+                            ),
+                        )
+                    except (DeadlineExhausted, ImageGenerationError):
+                        raise
+                    except Exception as exc:
+                        raise ImageGenerationError(
+                            f"the picture was made, and charged, but couldn't be saved to "
+                            f"{relative} ({exc}). Asking again makes and charges another "
+                            "picture; fix saving in this folder first"
+                        ) from exc
 
                 publication["publish"] = publish_generated_image
             try:
@@ -3936,7 +3985,8 @@ def build_tools(
                     output_path=str(args.get("output_path") or ""),
                     count=count,
                     size=str(args.get("size") or "auto"),
-                    quality=str(args.get("quality") or "auto"),
+                    # Left out, the person's picture quality setting applies.
+                    quality=str(args.get("quality") or "") or None,
                     background=str(args.get("background") or "auto"),
                     timeout_s=_deadline_timeout(
                         cfg.image_generation.timeout_s,
@@ -7411,7 +7461,12 @@ def build_tools(
                             ),
                             preview=(
                                 f"Run MCP tool\nserver: {_catalog['server_id']}\ntool: {_tool['name']}"
-                                f"\nargs:\n{preview_args}"
+                                + (
+                                    f"\naccount: {_catalog['connection_id']}"
+                                    if _catalog.get("connection_id")
+                                    else ""
+                                )
+                                + f"\nargs:\n{preview_args}"
                             ),
                             command=connector_tool_name(_catalog["plugin_id"], _tool["name"]),
                             metadata={
@@ -7424,6 +7479,11 @@ def build_tools(
                                     "connector": "Hub",
                                     "service": _catalog["name"],
                                     "tool": _tool["name"],
+                                    **(
+                                        {"connection_id": _catalog["connection_id"]}
+                                        if _catalog.get("connection_id")
+                                        else {}
+                                    ),
                                 },
                                 **(
                                     {
@@ -7449,7 +7509,10 @@ def build_tools(
                         )
                 try:
                     result = hub_apps.HubAppsClient.from_saved_account().call(
-                        _catalog["catalog_id"], _tool["name"], args
+                        _catalog["catalog_id"],
+                        _tool["name"],
+                        args,
+                        connection_id=_catalog.get("connection_id"),
                     )
                 except hub_apps.HubAppsError as exc:
                     raise AgentRuntimeError(
@@ -7479,7 +7542,7 @@ def build_tools(
                     description=build_host_owned_mcp_tool_description(
                         server_id=catalog["server_id"],
                         tool_name=hub_tool["name"],
-                        server_description=hub_tool["description"],
+                        server_description=f"{catalog['name']}. {hub_tool['description']}",
                     ),
                     parameters=tool_parameters(hub_tool),
                     run=_run_hub,

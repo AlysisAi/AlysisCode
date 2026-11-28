@@ -15,6 +15,7 @@ import subprocess
 from dataclasses import replace
 
 from ..ide.managed_browser import DefaultBrowserProcessLauncher
+from .computer_locale import locale_environment
 
 
 def prepare_system_trust(home):
@@ -65,10 +66,25 @@ def prepare_system_trust(home):
 
 
 class PrivateBrowserLauncher(DefaultBrowserProcessLauncher):
-    def __init__(self, home):
+    def __init__(self, home, *, language=None):
         self.home = home
+        self.language = language
 
     def launch(self, spec):
+        arguments = spec.arguments
+        if self.language is not None:
+            from .models import BrowserLanguageSettings
+
+            language = BrowserLanguageSettings(browser_language=self.language).browser_language
+            arguments = (*arguments, f"--lang={language}", f"--accept-lang={language}")
         return super().launch(
-            replace(spec, environment={**spec.environment, "HOME": str(self.home)})
+            replace(
+                spec,
+                arguments=arguments,
+                environment={
+                    **spec.environment,
+                    **locale_environment(self.language),
+                    "HOME": str(self.home),
+                },
+            )
         )

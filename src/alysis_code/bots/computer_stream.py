@@ -52,6 +52,7 @@ class ComputerStream:
         self.claimed = False
         self.loop = self.queue = self.websocket = None
         self.pending = {}
+        self.lanes = set()
         self.created = time.monotonic()
 
     def wait(self, timeout=10):
@@ -75,12 +76,16 @@ class ComputerStream:
             or len(wire.encode()) > 48000
         ):
             raise StreamUnavailable("Invalid computer stream request.")
+        lane = request["operation"]
+        if lane == "rfb" and request.get("arguments", {}).get("action") == "write":
+            lane = "rfb_write"
         future = Future()
         with self.lock:
             if self.closed or not self.ready.is_set() or identity in self.pending:
                 raise StreamUnavailable("Computer stream is disconnected.")
-            if len(self.pending) >= 3:
+            if lane in self.lanes:
                 raise StreamUnavailable("Computer stream is busy.")
+            self.lanes.add(lane)
             self.pending[identity] = future
             loop = self.loop
 
@@ -103,6 +108,7 @@ class ComputerStream:
         finally:
             with self.lock:
                 self.pending.pop(identity, None)
+                self.lanes.discard(lane)
 
     def close(self):
         with self.lock:
@@ -193,7 +199,7 @@ class ComputerStreams:
                 if link.closed:
                     return
                 link.loop = asyncio.get_running_loop()
-                link.queue = asyncio.Queue(maxsize=3)
+                link.queue = asyncio.Queue(maxsize=4)
                 link.websocket = websocket
                 link.ready.set()
 

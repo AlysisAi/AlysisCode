@@ -21,7 +21,8 @@ from ..ide.managed_browser import BrowserCancelledError, ManagedBrowserConfig, M
 from .browser import BrowserStartupCleanupError
 from .cloud_browser import OPERATIONS
 from .computer import LinuxScreenCapture
-from .desktop_worker import TINT2_SETTINGS, WALLPAPER, desktop_exec
+from .computer_locale import locale_environment
+from .desktop_worker import TINT2_SETTINGS, WALLPAPER, desktop_exec, desktop_names
 from .files import MAX_FILE_BYTES
 from .human_input import HumanInput
 
@@ -40,7 +41,7 @@ def write_browser_bar(directory: Path, request: Path, available=os.path.exists) 
     directory.mkdir(parents=True, exist_ok=True)
     launcher = directory / "browser.desktop"
     launcher.write_text(
-        "[Desktop Entry]\nType=Application\nName=Browser\n"
+        f"[Desktop Entry]\nType=Application\n{desktop_names('Browser')}"
         f"Icon={'chromium' if available(CHROMIUM_ICON) else 'web-browser'}\n"
         f"Exec={desktop_exec(['/usr/bin/touch', str(request)])}\nTerminal=false\n"
     )
@@ -65,6 +66,7 @@ class LinuxBrowserComputer:
         shared_display: str | None = None,
         open_request: Path | None = None,
         executable_path: str | None = None,
+        language: str | None = None,
     ):
         self.owner = bot_id
         self._shared_display = shared_display is not None
@@ -84,7 +86,7 @@ class LinuxBrowserComputer:
         self._stop_watching = threading.Event()
         self.lifetime = "Temporary browser. Idle shutdown clears tabs and browser storage."
         root = Path(self._directory.name)
-        env = {"PATH": "/usr/bin:/bin", "HOME": str(root)}
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(root), **locale_environment(language)}
         read_fd, write_fd = os.pipe()
         try:
             from .browser_trust import PrivateBrowserLauncher, prepare_system_trust
@@ -163,7 +165,7 @@ class LinuxBrowserComputer:
                 # Before the browser starts, so its maximised window ends above the bar.
                 self._decorate({**env, "DISPLAY": self.display}, root / "bar")
             self.browser = ManagedBrowserService(
-                launcher=PrivateBrowserLauncher(root),
+                launcher=PrivateBrowserLauncher(root, language=language),
                 config=ManagedBrowserConfig(
                     data_root=root / "browser",
                     linux_display=self.display,

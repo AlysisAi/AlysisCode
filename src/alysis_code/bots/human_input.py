@@ -13,8 +13,10 @@ import os
 import re
 import select
 import signal
+import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -167,8 +169,9 @@ def pointer(display_name, event):
 def paste(display_name, text, env, xdo, *, persistent=False):
     """Serve UTF-8 through the executor's private X11 selection.
 
-    TARGETS requests are negotiation, not evidence that text was consumed. Wait
-    for the receiver to delete the delivered property before acknowledging input.
+    Use the X11 INCR handshake even for short text. A receiver can leave an
+    ordinary property in place after reading it. INCR explicitly acknowledges
+    each data chunk before the sender publishes the end of the transfer.
     Persistent ownership ends when HumanInput replaces or releases this helper.
     """
     ptr, ulong = ctypes.c_void_p, ctypes.c_ulong
@@ -227,6 +230,7 @@ def paste(display_name, text, env, xdo, *, persistent=False):
     x11.XSync.argtypes = [ptr, ctypes.c_int]
     x11.XFlush.argtypes = [ptr]
     x11.XPending.argtypes = [ptr]
+    x11.XConnectionNumber.argtypes, x11.XConnectionNumber.restype = [ptr], ctypes.c_int
     x11.XNextEvent.argtypes = [ptr, ptr]
     x11.XSelectInput.argtypes = [ptr, ulong, ctypes.c_long]
     x11.XChangeProperty.argtypes = [
@@ -251,7 +255,7 @@ def paste(display_name, text, env, xdo, *, persistent=False):
         def atom(name):
             return x11.XInternAtom(display, name, 0)
 
-        clipboard, targets, utf8, plain, string = [
+        clipboard, targets, utf8, plain, string, incr = [
             atom(name)
             for name in (
                 b"CLIPBOARD",
@@ -259,6 +263,7 @@ def paste(display_name, text, env, xdo, *, persistent=False):
                 b"UTF8_STRING",
                 b"text/plain;charset=utf-8",
                 b"STRING",
+                b"INCR",
             )
         ]
         window = x11.XCreateSimpleWindow(
@@ -268,25 +273,38 @@ def paste(display_name, text, env, xdo, *, persistent=False):
         x11.XSync(display, 0)
         if x11.XGetSelectionOwner(display, clipboard) != window:
             raise ValueError("Private clipboard ownership unavailable.")
+        connection = x11.XConnectionNumber(display)
         xdo("key", "--clearmodifiers", "Control_L+v")
-        deadline, delivered, acknowledged = time.monotonic() + 3, None, False
+        deadline, acknowledged = time.monotonic() + 3, False
+        utf8_bytes = text.encode("utf-8")
+        latin1_bytes = text.encode("latin-1") if all(ord(c) <= 255 for c in text) else None
+        transfers = {}
         while acknowledged or time.monotonic() < deadline:
-            if not x11.XPending(display):
-                time.sleep(0.005)
+            if not acknowledged and not x11.XPending(display):
+                if not select.select([connection], [], [], max(0, deadline - time.monotonic()))[0]:
+                    break
                 continue
             event = Event()
             x11.XNextEvent(display, ctypes.byref(event))
-            if (
-                event.type == 28
-                and delivered == (event.property.window, event.property.atom)
-                and event.property.state == 1
-            ):
-                if not persistent:
-                    return
-                if not acknowledged:
-                    print("consumed", flush=True)
-                    acknowledged = True
-                delivered = None
+            if event.type == 28 and event.property.state == 1:  # PropertyDelete
+                key = (event.property.window, event.property.atom)
+                transfer = transfers.get(key)
+                if transfer is None:
+                    continue
+                target, payload, offset = transfer
+                chunk = payload[offset : offset + 8192]
+                x11.XChangeProperty(display, *key, target, 8, 2, ctypes.c_char_p(chunk), len(chunk))
+                if chunk:
+                    transfers[key] = (target, payload, offset + len(chunk))
+                    x11.XFlush(display)
+                else:
+                    del transfers[key]
+                    x11.XSync(display, 0)  # Publish the terminator before replacing this owner.
+                    if not persistent:
+                        return
+                    if not acknowledged:
+                        print("consumed", flush=True)
+                        acknowledged = True
                 continue
             if event.type != 30:
                 continue
@@ -305,26 +323,25 @@ def paste(display_name, text, env, xdo, *, persistent=False):
                 request.time,
             )
             if request.selection == clipboard and request.target == targets:
-                supported = (ulong * 4)(targets, utf8, plain, string)
-                x11.XChangeProperty(display, request.requestor, prop, 4, 32, 0, supported, 4)
+                formats = (
+                    (targets, utf8, plain)
+                    if latin1_bytes is None
+                    else (targets, utf8, plain, string)
+                )
+                supported = (ulong * len(formats))(*formats)
+                x11.XChangeProperty(
+                    display, request.requestor, prop, 4, 32, 0, supported, len(formats)
+                )
                 notify.selection.property = prop
             elif request.selection == clipboard and request.target in (utf8, plain, string):
-                payload = text.encode(
-                    "latin-1" if request.target == string else "utf-8", errors="strict"
-                )
-                x11.XSelectInput(display, request.requestor, 1 << 22)
-                x11.XChangeProperty(
-                    display,
-                    request.requestor,
-                    prop,
-                    request.target,
-                    8,
-                    0,
-                    ctypes.c_char_p(payload),
-                    len(payload),
-                )
-                notify.selection.property = prop
-                delivered = (request.requestor, prop)
+                payload = latin1_bytes if request.target == string else utf8_bytes
+                key = (request.requestor, prop)
+                if payload is not None and key not in transfers and len(transfers) < 16:
+                    x11.XSelectInput(display, request.requestor, 1 << 22)
+                    length = ulong(len(payload))
+                    x11.XChangeProperty(display, *key, incr, 32, 0, ctypes.byref(length), 1)
+                    transfers[key] = (request.target, payload, 0)
+                    notify.selection.property = prop
             x11.XSendEvent(display, request.requestor, 0, 0, ctypes.byref(notify))
             x11.XFlush(display)
         raise ValueError("Paste consumption was not confirmed.")
@@ -378,91 +395,166 @@ def dispatch(display, event, *, persistent=False):
         release(display)
 
 
+def _clipboard_owner(display, event, channel):
+    # Fork only inside the single-threaded, credential-free input helper.
+    # A new owner keeps serving repeated selection requests after its receipt.
+    read, write = os.pipe()
+    try:
+        pid = os.fork()
+        if pid == 0:
+            try:
+                channel.close()
+                os.close(read)
+                os.dup2(write, 1)
+                os.close(write)
+                dispatch(display, event, persistent=True)
+            finally:
+                os._exit(1)
+    except BaseException:
+        os.close(read)
+        os.close(write)
+        raise
+    os.close(write)
+    try:
+        if os.read(read, 32) != b"consumed\n":
+            raise ValueError("Human paste was not confirmed.")
+    except BaseException:
+        _end_owner(pid)
+        raise
+    finally:
+        os.close(read)
+    return pid
+
+
+def _end_owner(pid):
+    if pid is not None:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        os.waitpid(pid, 0)
+
+
+def _serve_gestures(display):
+    owner = None
+    with socket.socket(fileno=0) as channel:
+        try:
+            while packet := channel.recv(65537):
+                if len(packet) > 65536:
+                    raise ValueError("Private input exceeded its allowance.")
+                event = json.loads(packet)
+                if event.get("kind") in {"text", "release"}:
+                    _end_owner(owner)
+                    owner = None
+                if event.get("kind") == "text":
+                    owner = _clipboard_owner(display, event, channel)
+                else:
+                    dispatch(display, event)
+                del packet, event
+                channel.sendall(b"1")
+        finally:
+            _end_owner(owner)
+
+
 class HumanInput:
     def __init__(self, display):
         if not re.fullmatch(r":[0-9]{1,5}(?:\.[0-9]{1,3})?", display):
             raise ValueError("An owned private display is required.")
         self.display = display
-        self._clipboard = None
+        self._lock = threading.Lock()
+        self._process = None
+        self._channel = None
+        self._private_clipboard = False
 
-    def close(self):
-        child, self._clipboard = self._clipboard, None
-        if child is not None:
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            child.wait(timeout=2)
-            if child.stdout:
-                child.stdout.close()
+    @property
+    def private_clipboard(self):
+        with self._lock:
+            return self._private_clipboard
 
-    def __call__(self, event):
-        # Keep the selection owner alive for applications that request it more
-        # than once. Its contents are removed on replacement or relinquishment.
-        if event.get("kind") in {"text", "release"}:
-            self.close()
-        if event.get("kind") == "text":
-            child = subprocess.Popen(
-                [sys.executable, "-I", str(Path(__file__)), self.display, "--paste"],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
+    def _start(self):
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        try:
+            parent.settimeout(8)
+            self._process = subprocess.Popen(
+                [sys.executable, "-I", str(Path(__file__)), self.display, "--gestures"],
+                stdin=child,
+                stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 env={"PATH": os.defpath},
                 start_new_session=True,
             )
-            self._clipboard = child
-            try:
-                child.stdin.write(json.dumps(event, ensure_ascii=False).encode() + b"\n")
-                child.stdin.close()
-                if (
-                    not select.select([child.stdout], [], [], 5)[0]
-                    or child.stdout.readline(32) != b"consumed\n"
-                ):
-                    raise ValueError("Human paste was not confirmed.")
-                return {"dispatched": True}
-            except BaseException:
-                self.close()
-                self({"kind": "release"})
-                raise
-        # Validate inside the credential-free helper; no input is echoed on error.
-        child = subprocess.Popen(
-            [sys.executable, "-I", str(Path(__file__)), self.display],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env={"PATH": os.defpath},
-            start_new_session=True,
-        )
-        try:
-            child.communicate(json.dumps(event, ensure_ascii=False).encode(), timeout=8)
-            if child.returncode:
-                raise ValueError("Human input was not confirmed.")
+            self._channel = parent
         except BaseException:
-            # Revoke the whole owned helper group before trying cleanup. A late
-            # xdotool child must not inject input after ownership is returned.
-            if child.poll() is None:
-                try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            child.wait(timeout=2)
-            subprocess.run(
-                [sys.executable, "-I", str(Path(__file__)), self.display, "--release"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                env={"PATH": os.defpath},
-                timeout=3,
-                check=True,
-            )
+            parent.close()
             raise
-        return {"dispatched": True}
+        finally:
+            child.close()
+
+    def _stop(self, *, uncertain=False):
+        child, self._process = self._process, None
+        if child is None:
+            return
+        self._channel.close()
+        self._channel = None
+        if not uncertain:
+            try:
+                if child.wait(timeout=2) == 0:  # EOF lets the helper reap its clipboard owner.
+                    self._private_clipboard = False
+                    return
+            except subprocess.TimeoutExpired:
+                pass
+        # Stop every writer before releasing pressed input. Never replay a gesture.
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        child.wait(timeout=2)
+        self._private_clipboard = False
+
+    def close(self):
+        with self._lock:
+            self._stop()
+
+    def __call__(self, event):
+        with self._lock:
+            try:
+                packet = json.dumps(event, ensure_ascii=False).encode()
+                if len(packet) > 65536:
+                    raise ValueError("Private input exceeded its allowance.")
+                if self._process is None:
+                    self._start()
+                if event.get("kind") == "text":
+                    self._private_clipboard = True
+                self._channel.sendall(packet)
+                if self._channel.recv(1) != b"1":
+                    raise ValueError(
+                        "Human paste was not confirmed."
+                        if event.get("kind") == "text"
+                        else "Human input was not confirmed."
+                    )
+            except BaseException:
+                self._stop(uncertain=True)
+                subprocess.run(
+                    [sys.executable, "-I", str(Path(__file__)), self.display, "--release"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env={"PATH": os.defpath},
+                    timeout=3,
+                    check=True,
+                )
+                raise
+            if event.get("kind") == "release":
+                self._stop()
+            return {"dispatched": True}
 
 
 if __name__ == "__main__":
     try:
         if len(sys.argv) == 3 and sys.argv[2] == "--release":
             release(sys.argv[1])
+        elif len(sys.argv) == 3 and sys.argv[2] == "--gestures":
+            _serve_gestures(sys.argv[1])
         elif len(sys.argv) == 3 and sys.argv[2] == "--paste":
             dispatch(sys.argv[1], json.loads(sys.stdin.buffer.readline(65537)), persistent=True)
         elif len(sys.argv) == 2:

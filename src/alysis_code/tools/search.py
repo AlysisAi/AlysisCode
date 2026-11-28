@@ -256,6 +256,46 @@ def _stop_process(process: Any) -> int:
         return int(process.wait())
 
 
+def _rg_error_path(line: str) -> Path | None:
+    """The absolute path a ripgrep error line names, if it names one."""
+    if not line.startswith("rg: "):
+        return None
+    # "rg: <path>: <reason>"; the reason itself has no ": ".
+    path, separator, _reason = line[len("rg: ") :].rpartition(": ")
+    if not separator or not path or not os.path.isabs(path):
+        return None
+    return Path(path)
+
+
+def _is_outside(path: Path, base: Path) -> bool:
+    for candidate in {Path(os.path.abspath(path)), Path(os.path.realpath(path))}:
+        try:
+            candidate.relative_to(base)
+        except ValueError:
+            continue
+        return False
+    return True
+
+
+def _only_errors_outside(stderr_text: str, *, base: Path) -> bool:
+    """Whether every ripgrep error is about a path outside the searched folder.
+
+    Even with --no-ignore-parent, ripgrep opens ignore and Git files in the folders
+    above the search (to learn where a repository starts) and reports those it can't
+    read; a sandbox that grants only the searched folder refuses them. None of their
+    rules apply to this search, so its results are complete. An error inside the
+    folder, or one that names no path, still fails the search.
+    """
+    lines = [line.strip() for line in stderr_text.splitlines() if line.strip()]
+    if not lines:
+        return False
+    for line in lines:
+        path = _rg_error_path(line)
+        if path is None or not _is_outside(path, base):
+            return False
+    return True
+
+
 def search_rg(
     *,
     root: Path,
@@ -469,7 +509,11 @@ def search_rg(
         stdout_thread.join(timeout=0.5)
         stderr_thread.join(timeout=0.5)
         stderr_text = "".join(stderr_lines).strip()
-        if not terminated_early and returncode not in (0, 1):  # 1 means no matches
+        if (
+            not terminated_early
+            and returncode not in (0, 1)  # 1 means no matches
+            and not (returncode == 2 and _only_errors_outside(stderr_text, base=base))
+        ):
             raise SearchError(stderr_text or f"rg failed with exit code {returncode}")
 
         return {

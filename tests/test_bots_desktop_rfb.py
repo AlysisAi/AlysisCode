@@ -4,6 +4,7 @@ import base64
 import socket
 import subprocess
 import threading
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -80,7 +81,7 @@ def test_private_stream_orders_bytes_and_never_opens_a_listener(monkeypatch):
         seq += 1
         response = streams.exchange(packet("exchange", seq, b"\0binary\xff"))
         assert base64.b64decode(response["data"]) == b"\0binary\xff"
-        process = streams.sessions["a" * 32][1]
+        process = streams.sessions["a" * 32].process
         with pytest.raises(ValueError, match="sequence"):
             streams.exchange(packet("exchange", seq, b"must-not-replay"))
         assert process.poll() is not None
@@ -125,6 +126,115 @@ def test_stream_is_owned_and_revoked_during_read():
     assert result == ["revoked"]
 
 
+def test_viewer_write_reaches_guest_while_two_private_screen_bridges_are_reading(tmp_path):
+    from uuid import uuid4
+
+    from alysis_code.bots import screen_channel
+    from alysis_code.bots.desktop_rfb import _Stream
+
+    # Same two screen.sock hops as a Cloud Owl: bridge to desktop, then desktop to X11.
+    guest_dir, bridge_dir = tmp_path / "guest", tmp_path / "bridge"
+    guest_dir.mkdir()
+    bridge_dir.mkdir()
+    allocation = uuid4().hex
+    guest_server = screen_channel.ScreenServer(guest_dir, allocation)
+    bridge_server = screen_channel.ScreenServer(bridge_dir, allocation)
+    rfb = RfbSessions(":7", {})
+    local, guest = socket.socketpair()
+    guest.settimeout(2)
+    reading = threading.Event()
+    release = threading.Event()
+    settings = Settings(
+        tmp_path / "service.db", "t" * 40, "test", "https://example.invalid", "test", max_calls=0
+    )
+    views = ComputerViews()
+
+    class Process:
+        def poll(self):
+            return 0 if local.fileno() == -1 else None
+
+    def desktop(request):
+        if request["action"] == "open":
+            with rfb.lock:
+                rfb.sessions[request["client_id"]] = _Stream(local, Process())
+            return {"sequence": 0, "duplex": True, "data": ""}
+        if request["action"] == "read":
+            reading.set()
+            assert release.wait(3)
+        return rfb.exchange(request)
+
+    guest_server.bind_live(desktop)
+    bridge_server.bind_live(lambda req: screen_channel.live(guest_dir, allocation, req))
+    try:
+        with TestClient(create_app(settings, computer_views=views)) as client:
+            auth = {"Authorization": "Bearer " + settings.token}
+            bot = client.post("/v1/bots", json={"name": "Relay test"}, headers=auth).json()["id"]
+            session = views.bind(
+                settings.owner,
+                bot,
+                capture=lambda: b"",
+                alive=lambda: True,
+                rfb=lambda req: screen_channel.live(bridge_dir, allocation, req),
+            )
+            with client.websocket_connect(
+                f"/v1/bots/{bot}/computer/display/{session}", headers=auth
+            ) as viewer:
+                assert viewer.receive_bytes() == b""
+                assert reading.wait(2)
+                viewer.send_bytes(b"first")
+                assert guest.recv(32) == b"first"
+                viewer.send_bytes(b"second")
+                assert guest.recv(32) == b"second"
+                guest.sendall(b"updated pixels")
+                release.set()
+                assert viewer.receive_bytes() == b"updated pixels"
+    finally:
+        release.set()
+        guest.close()
+        bridge_server.close()
+        guest_server.close()
+        rfb.close()
+
+
+def test_duplex_read_wakes_on_write_and_rejects_replayed_write(monkeypatch):
+    from types import SimpleNamespace
+
+    from alysis_code.bots import desktop_rfb
+
+    rfb = RfbSessions(":7", {})
+    local, guest = socket.socketpair()
+    local.settimeout(1)
+    peer = SimpleNamespace(poll=lambda: 0 if local.fileno() == -1 else None)
+    rfb.sessions["a" * 32] = desktop_rfb._Stream(local, peer)
+    waiting = threading.Event()
+    original = desktop_rfb.select.select
+
+    def select(read, write, error, timeout):
+        if timeout:
+            waiting.set()
+            timeout = 2
+        return original(read, write, error, timeout)
+
+    monkeypatch.setattr(desktop_rfb.select, "select", select)
+    from concurrent.futures import ThreadPoolExecutor
+
+    try:
+        with ThreadPoolExecutor() as pool:
+            pending = pool.submit(rfb.exchange, packet("read", 1))
+            assert waiting.wait(1)
+            assert rfb.exchange(packet("write", 1, b"request"))["data"] == ""
+            assert not pending.done()
+            assert guest.recv(32) == b"request"
+            guest.sendall(b"frame")
+            assert base64.b64decode(pending.result(2)["data"]) == b"frame"
+        with pytest.raises(ValueError, match="sequence"):
+            rfb.exchange(packet("write", 1, b"request"))
+        assert guest.recv(32) == b""
+    finally:
+        guest.close()
+        rfb.close()
+
+
 def test_live_routes_authenticate_and_status_does_not_capture(tmp_path):
     settings = Settings(
         tmp_path / "bots.db", "t" * 40, "fixture", "https://example.invalid", "fixture", max_calls=0
@@ -158,3 +268,38 @@ def test_live_routes_authenticate_and_status_does_not_capture(tmp_path):
         client.headers.clear()
         assert client.post(path + "/live", json=body).status_code == 401
         assert client.get(path + "/status").status_code == 401
+
+
+def test_display_socket_pushes_without_round_trips_and_closes_on_revocation(tmp_path):
+    from starlette.websockets import WebSocketDisconnect
+
+    settings = Settings(
+        tmp_path / "view.db", "t" * 40, "fixture", "https://example.invalid", "fixture", max_calls=0
+    )
+    views = ComputerViews()
+    seen = []
+    with TestClient(create_app(settings, computer_views=views)) as client:
+        auth = {"Authorization": "Bearer " + settings.token}
+        bot = client.post("/v1/bots", json={"name": "Viewer"}, headers=auth).json()["id"]
+
+        def rfb(packet):
+            seen.append(packet)
+            if packet["action"] == "exchange":
+                time.sleep(0.005)
+            return {"sequence": packet["sequence"], "data": base64.b64encode(b"update").decode()}
+
+        generation = views.bind(
+            settings.owner, bot, capture=lambda: b"", alive=lambda: True, rfb=rfb
+        )
+        path = f"/v1/bots/{bot}/computer/display/{generation}"
+        with pytest.raises(WebSocketDisconnect), client.websocket_connect(path):
+            pass
+        with client.websocket_connect(path, headers=auth) as ws:
+            assert ws.receive_bytes() == ws.receive_bytes() == b"update"
+            ws.send_bytes(b"pixel format")
+            while not any(entry["data"] for entry in seen):
+                ws.receive_bytes()
+            views.revoke(settings.owner, bot, generation)
+            with pytest.raises(WebSocketDisconnect):
+                while True:
+                    ws.receive_bytes()
