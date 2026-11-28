@@ -554,6 +554,32 @@ def workspace_file(operation, args):
 # Chrome shares this display; standalone local desktops remain offline.
 WALLPAPER = ("#11191c", "#304548")
 DOCK = Path("/tmp/alysis-dock")
+# Localized names in the freedesktop launcher entries owned by the Owl.
+DOCK_NAMES = {
+    "Files": {"de": "Dateien", "el": "Αρχεία", "es": "Archivos", "fr": "Fichiers", "zh_CN": "文件"},
+    "Terminal": {
+        "de": "Terminal",
+        "el": "Τερματικό",
+        "es": "Terminal",
+        "fr": "Terminal",
+        "zh_CN": "终端",
+    },
+    "Browser": {
+        "de": "Browser",
+        "el": "Περιηγητής",
+        "es": "Navegador",
+        "fr": "Navigateur",
+        "zh_CN": "浏览器",
+    },
+}
+
+
+def desktop_names(title):
+    return f"Name={title}\n" + "".join(
+        f"Name[{code}]={name}\n" for code, name in DOCK_NAMES.get(title, {}).items()
+    )
+
+
 DOCK_APPS = (
     ("files", "Files", "folder", ["/usr/bin/pcmanfm", "/workspace"]),
     ("libreoffice", "LibreOffice", "libreoffice-startcenter", ["/usr/bin/libreoffice", "--nologo"]),
@@ -682,7 +708,7 @@ def write_dock(directory=DOCK, available=os.path.exists, *, browser_request=None
         launcher = directory / f"{name}.desktop"
         launcher.write_text(
             "[Desktop Entry]\nType=Application\n"
-            f"Name={title}\nIcon={icon}\nExec={desktop_exec(argv)}\nTerminal=false\n"
+            f"{desktop_names(title)}Icon={icon}\nExec={desktop_exec(argv)}\nTerminal=false\n"
         )
         launchers.append(launcher)
     settings = directory / "tint2rc"
@@ -913,7 +939,9 @@ class Computer:
         self.env = {
             "PATH": "/opt/alysis/.venv/bin:/usr/bin:/bin",
             "HOME": "/tmp/home",
-            "LANG": "C.UTF-8",
+            # The outer launcher supplies the selected locale to this private namespace.
+            "LANG": os.environ.get("LANG", "C.UTF-8"),
+            **{key: os.environ[key] for key in ("LC_ALL", "LANGUAGE") if key in os.environ},
         }
         # Before any application starts, so commands and dock apps share the same settings.
         self.package_indexes, self.package_relay = package_installs(self.env)
@@ -1604,8 +1632,8 @@ class Computer:
 
     def read_clipboard(self):
         """The text on this computer's clipboard, at most CLIPBOARD_BYTES of it."""
-        helper = getattr(getattr(self, "_human_input", None), "_clipboard", None)
-        if helper is not None and helper.poll() is None:
+        human = getattr(self, "_human_input", None)
+        if human is not None and human.private_clipboard:
             # The clipboard serves what the person typed while in control: never read it.
             return {"text": None, "private": True}
         # Text as UTF-8, else as the older Latin-1 STRING an application may offer alone.

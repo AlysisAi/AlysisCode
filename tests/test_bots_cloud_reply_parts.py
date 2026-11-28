@@ -334,6 +334,9 @@ class Store:
     def event(self, owner, task_id, kind, data):
         self.events.append((kind, data))
 
+    def browser_language(self, owner):
+        return None  # no language chosen: the owner's default
+
 
 @pytest.fixture
 def cloud(tmp_path, monkeypatch, guest_root):

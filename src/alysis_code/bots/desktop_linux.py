@@ -25,6 +25,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from ..cancellation import CooperativeCancellationError
+from .computer_locale import locale_environment
 from .screen_channel import capture as capture_screen
 
 MAX_REPLY_BYTES = 4 * 1024 * 1024
@@ -116,6 +117,7 @@ class OfflineLinuxDesktop:
         shared_display=None,
         launchers=None,
         packages=None,
+        language=None,
     ):
         if platform.system() != "Linux":
             raise DesktopError("The private desktop executor requires Linux.")
@@ -148,6 +150,7 @@ class OfflineLinuxDesktop:
             ):
                 raise ValueError("The package-index guard directory was not confirmed.")
         self.shared_display, self.launchers = shared_display, launchers
+        self.language = language
         self.packages = packages
         self.owner = owner
         self.session_id = uuid4().hex
@@ -281,6 +284,8 @@ class OfflineLinuxDesktop:
                 "C.UTF-8",
             ]
         )
+        for name, value in locale_environment(self.language).items():
+            args.extend(["--setenv", name, value])
         if self.shared_display is not None:
             # Only this computer's X socket and launcher requests cross the jail.
             # The guest still cannot see the bridge, credentials or another VM.

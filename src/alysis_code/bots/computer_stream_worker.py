@@ -72,7 +72,8 @@ async def relay(session, config):
         config.clear()
         pending = {}
 
-        async def forward(request, operation):
+        async def forward(request, lane):
+            operation = request["operation"]
             try:
                 if operation == "screen":
                     message = {"id": request["id"], "session": session}
@@ -95,7 +96,7 @@ async def relay(session, config):
             except Exception:
                 await websocket.close(code=1011)
             finally:
-                pending.pop(operation, None)
+                pending.pop(lane, None)
 
         try:
             async for wire in websocket:
@@ -108,11 +109,17 @@ async def relay(session, config):
                     or request["operation"] not in {"screen", "human_input", "rfb"}
                     or not isinstance(request["arguments"], dict)
                     or (request["operation"] == "screen" and request["arguments"])
-                    or request["operation"] in pending
                 ):
                     raise ValueError
                 operation = request["operation"]
-                pending[operation] = asyncio.create_task(forward(request, operation))
+                lane = (
+                    "rfb_write"
+                    if operation == "rfb" and request["arguments"].get("action") == "write"
+                    else operation
+                )
+                if lane in pending:
+                    raise ValueError("Computer stream is busy.")
+                pending[lane] = asyncio.create_task(forward(request, lane))
         finally:
             # I/O already admitted into a Unix socket must settle, never replay.
             await asyncio.gather(*list(pending.values()), return_exceptions=True)

@@ -217,7 +217,7 @@ def rejected_reply(error, *, fatal: bool) -> dict:
     return reply
 
 
-def serve(session, *, memory_sleep=False):
+def serve(session, *, memory_sleep=False, language=None):
     from ..ide.browser_profiles import BrowserProfileError
     from ..ide.managed_browser import BrowserError
     from .cloud_browser_worker import FEATURES, BrowserBridge
@@ -257,9 +257,10 @@ def serve(session, *, memory_sleep=False):
                     shared_display=display.name,
                     launchers=launchers,
                     packages=guard,
+                    language=language,
                 )
             else:
-                desktop = OfflineLinuxDesktop(session, workspace, packages=guard)
+                desktop = OfflineLinuxDesktop(session, workspace, packages=guard, language=language)
         if shared and display is None:
             raise DesktopError("Open a new computer to use the shared Cloud desktop.")
         screen.bind_live(desktop.rfb)
@@ -359,11 +360,13 @@ def serve(session, *, memory_sleep=False):
                         elif operation == "browser_start":
                             if browser is not None:
                                 raise ValueError("Browser already started.")
+                            language = args.get("language") or language
                             ensure_desktop(shared=True)
                             browser = BrowserBridge(
                                 session,
                                 root,
                                 args["preview_urls"],
+                                language=language,
                                 persistent=args.get("persistent", False),
                                 restore=browser_restore,
                                 shared_display=display.name,
@@ -501,7 +504,11 @@ def main():
     mode, session = sys.argv[1:3]
     root_for(session)
     if mode in {"serve", "serve_memory"}:
-        serve(session, memory_sleep=mode == "serve_memory")
+        serve(
+            session,
+            memory_sleep=mode == "serve_memory",
+            language=sys.argv[3] if len(sys.argv) > 3 else None,
+        )
         return
     if mode in {"start", "start_memory"}:
         if root_for(session).exists():
@@ -513,6 +520,7 @@ def main():
                 "alysis_code.bots.cloud_desktop_worker",
                 "serve_memory" if mode == "start_memory" else "serve",
                 session,
+                *sys.argv[3:4],
             ],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,

@@ -19,7 +19,7 @@ from alysis_code.ide.managed_browser import (
 
 class BrowserProvider(Provider):
     def run(self, ref, argv, *, timeout):
-        if argv[-2] == "start":
+        if argv[4] == "start":
             return super().run(ref, argv, timeout=timeout)
         request = json.loads(base64.b64decode(argv[-1]))
         self.actions.append(request)
@@ -47,6 +47,38 @@ class BrowserProvider(Provider):
         else:
             reply["result"] = result
         return CommandReceipt(0, json.dumps(reply), "")
+
+
+def test_cloud_browser_starts_with_its_owners_current_language(tmp_path):
+    from alysis_code.bots.models import BotInput
+    from alysis_code.bots.store import Store
+
+    store = Store(tmp_path / "bots.db")
+    bot = store.save_bot("owner", BotInput(name="Assistant", purpose="Browse"))
+    store.set_browser_language("other", "fr")
+    provider = BrowserProvider()
+    factory = CloudDesktopFactory(
+        "owner", provider, ComputerSpec("image"), tmp_path, browser_enabled=True, store=store
+    )
+    for language in (None, "el", "zh-CN"):
+        if language:
+            store.set_browser_language("owner", language)
+        browser = factory.browser(bot["id"], lambda: False)
+        try:
+            started_vm = next(
+                call
+                for call in reversed(provider.actions)
+                if isinstance(call, list) and call[4] == "start"
+            )
+            assert started_vm[6:] == ([language] if language else [])
+            start = next(
+                call
+                for call in reversed(provider.actions)
+                if isinstance(call, dict) and call.get("operation") == "browser_start"
+            )
+            assert start["arguments"].get("language") == language
+        finally:
+            browser.finish()
 
 
 def test_both_surfaces_share_one_vm_and_last_release_removes_it(tmp_path):

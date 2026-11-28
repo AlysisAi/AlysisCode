@@ -115,6 +115,9 @@ class Store:
     def __init__(self):
         self.events = []
 
+    def browser_language(self, owner):
+        return None
+
     def event(self, owner, task_id, kind, data):
         self.events.append((owner, task_id, kind, data))
 

@@ -122,6 +122,7 @@ def setup_script(wheel_name: str) -> str:
         """set -eu
 systemctl disable --now ssh.service ssh.socket || true
 bash /usr/local/sbin/alysis-install-chrome
+sh /usr/local/sbin/alysis-install-desktop-languages
 # Google ships its third-party notices inside the browser, not in Debian's
 # copyright-file location. Preserve the installed build's actual credits.
 install -d /usr/share/doc/google-chrome-stable
@@ -252,6 +253,13 @@ def cloud_config(agent: str, service: str, setup: str, inventory: dict) -> dict:
                 "permissions": "0700",
                 "content": (
                     Path(__file__).parent.parent / "bots-cloud" / "install-chrome.sh"
+                ).read_text(),
+            },
+            {
+                "path": "/usr/local/sbin/alysis-install-desktop-languages",
+                "permissions": "0700",
+                "content": (
+                    Path(__file__).parents[1] / "bots-cloud/install-desktop-languages.sh"
                 ).read_text(),
             },
             {"path": "/usr/local/lib/alysis-vm-guest.py", "permissions": "0600", "content": agent},

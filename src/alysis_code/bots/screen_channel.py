@@ -76,7 +76,9 @@ class ScreenServer:
         self.listener = socket.socket(socket.AF_UNIX)
         self.listener.bind(str(directory / "screen.sock"))
         os.chmod(directory / "screen.sock", 0o600)
-        self.listener.listen(1)
+        self.slots = threading.BoundedSemaphore(6)
+        self.capture_lock = threading.Lock()
+        self.listener.listen(6)
         self.listener.settimeout(0.2)
         self.thread = threading.Thread(target=self._serve, daemon=True)
         self.thread.start()
@@ -115,6 +117,13 @@ class ScreenServer:
                 continue
             except OSError:
                 return
+            if not self.slots.acquire(blocking=False):
+                connection.close()
+                continue
+            threading.Thread(target=self._handle, args=(connection,), daemon=True).start()
+
+    def _handle(self, connection):
+        try:
             with connection:
                 connection.settimeout(4)
                 try:
@@ -137,7 +146,11 @@ class ScreenServer:
                         capture = self.live if is_live else self.capture
                     if capture is None:
                         raise ValueError("No screen bound.")
-                    result = capture(request["arguments"]) if is_live else capture()
+                    if is_live:
+                        result = capture(request["arguments"])
+                    else:
+                        with self.capture_lock:
+                            result = capture()
                     with self.lock:
                         if (
                             capture is not (self.live if is_live else self.capture)
@@ -158,6 +171,8 @@ class ScreenServer:
                         connection.sendall(b'{"error":"Screen unavailable."}\n')
                     except OSError:
                         pass
+        finally:
+            self.slots.release()
 
     def close(self):
         self.bind(None)

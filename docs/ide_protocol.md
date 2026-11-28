@@ -969,6 +969,63 @@ inside the resolved workspace and is not a symlink. HTTPS remote skill sources r
 remote intent (`allow_remote: true`) plus confirmation (`yes: true` or `confirm: true`); URL
 userinfo and non-HTTPS remote transports fail closed in Protocol v1.
 
+Desktop Assist:
+
+- `assistant.observation.models` takes empty params and returns
+  `{models: [{id, name, provider, hosted}], activeModel, modelStatus, snapshotPlanning}`.
+  Discovery uses saved connections and the offline model catalog. The ID binds the selected model
+  and configured endpoint, profile, protocol, routing headers, and credential. `provider` is a
+  display label. `hosted` indicates a route that can send the snapshot off the device.
+  `activeModel` is the ID of the explicitly configured vision model, or null.
+  `modelStatus` is `ready`, `no-vision` or `unavailable`. Desktop uses the active
+  model and asks for fresh consent if that route changes. `snapshotPlanning: true` advertises the
+  `snapshot` phase, `repeatOffers: true` the `earlier` list and `offer.repeats`, and
+  `quickLook: true` the `glance` phase. It only reads settings, so the settings engine
+  (`--role management`) answers it too; a host falls back to an engine of its own when an older
+  settings engine lacks it.
+- `assistant.observation.infer` takes `route`, `phase`, `activity`, and optional `language` (language
+  tag). Activity contains `trigger` (`sustained-work` or `repeated-switching`) and up to 12
+  `sequence` entries with an anonymous integer `app` and integer `seconds`. Desktop sends
+  `sustained-work` after recent input, including work that stays in one window. The sequence
+  captures recent window duration and changes. Window identities stay on-device.
+  An explicit screen check uses `{"trigger":"user-request","sequence":[]}` and can only use
+  phases `suggest`, `snapshot` and `watch`.
+  Phase `check` returns `{check: boolean}` and accepts no image. A positive response lets the
+  Desktop ask for a screen check. Only the person's explicit acceptance starts capture.
+  Phase `suggest` requires one `imageBase64` containing
+  a JPEG or PNG, up to 700 KiB decoded and 2048 pixels on its longest edge. It returns
+  `{offer: {title, outcome, newOwl?, existingOwl?} | null}`. The optional `newOwl` includes a name, purpose,
+  instructions, brief and `expectedResult` for the person to review. With `askBeforePlanning: true`,
+  a suggestion uses the active model only and returns
+  `{offer: {title, outcome, question} | null}`. The person can reply before the Assistant plans any
+  handoff. The desktop must obtain consent for the exact route before
+  sending an image. A stale route returns `assistant_observation_route_changed` before any model
+  call. An unusable model reply returns `assistant_observation_invalid_reply`. A valid decline
+  returns `{check: false}` or `{offer: null}`. Inference runs outside Owl conversations with a
+  30-second deadline and permits one provider request. The bridge does not save the image or send tools.
+  `suggest`, `snapshot`, and `watch` can receive up to 30 same-runtime `candidates`, each with
+  `id`, `name`, `purpose`, and optional `filesEnabled`. During `snapshot` and `watch`, the optional
+  `workScopes` lists capabilities supported by the coordinating owl’s service. A handoff
+  may return one of those values as `workScope` for the person to approve. An
+  `existingOwl` offer carries a valid candidate ID
+  as `recipientId`, the match `reason`, the task `brief` and `expectedResult`.
+  Phase `snapshot` accepts exactly one image in `frames` (up to 700 KiB decoded), an optional
+  typed `goal`, and empty `notes`. It uses the active route and can return an offer, an offer
+  containing a question, or `{more: {reason, notes}}` when `canExtend` is true. A `more` reply
+  to a snapshot is a request for the person's recording approval.
+  Phase `watch` accepts one to four ordered screen `frames` (up to 160 KiB each),
+  an optional typed `goal`, transient `notes` and the boolean `canExtend`. It returns
+  an offer or `{more: {reason, notes}}` when the client still has consent for more
+  capture. It accepts only the active route. The desktop collects 30-second
+  segments, up to 120 seconds of capture, and discards each segment after review.
+  Phase `glance` is the quick look before an ask, for people who turned it on. It takes no
+  `activity`; instead `moment` says what the computer noticed, from counts and timings only:
+  `kind` (`repetition`, `transfer`, `stuck`, `grind` or `rhythm`), integer `windows` (0–99) and
+  `seconds` (0–86400), and optional integer `count` (0–999). It requires one `imageBase64`, a
+  JPEG or PNG up to 128 KiB decoded and 1024 pixels on its longest edge, and returns
+  `{ask: boolean}`. Nothing from it is shown to the person: `true` lets the Desktop ask, `false`
+  keeps it quiet. It accepts no candidates and no earlier tasks.
+
 Doctor, sandbox, update, and report:
 
 - `doctor.summary`

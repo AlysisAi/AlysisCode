@@ -12,6 +12,7 @@ from ..chat_messaging_protocol import CHAT_TOOL_SPECS
 from ..desktop_connections import CONNECTION_TOOLS
 from ..desktop_terminal import TERMINAL_TOOLS
 from ..embedded_browser import BROWSER_TOOLS, BROWSER_WRITE_ACTIONS
+from ..image_quality import IMAGE_QUALITIES
 from ..next_steps import NEXT_STEPS_DESCRIPTION, NEXT_STEPS_PARAMETERS
 from ..open_panels import PANEL_TOOLS
 from ..user_questions import QUESTION_PARAMETERS, WAIT_PARAMETERS
@@ -2355,8 +2356,11 @@ _BUILTIN_TOOL_METADATA: tuple[BuiltinToolMetadata, ...] = (
                 },
                 "quality": {
                     "type": "string",
-                    "enum": ["auto", "low", "medium", "high"],
-                    "default": "auto",
+                    "enum": list(IMAGE_QUALITIES),
+                    "description": (
+                        "Leave out to use the person's picture quality setting. Set it only "
+                        "when the person asks for a quality."
+                    ),
                 },
                 "background": {
                     "type": "string",
