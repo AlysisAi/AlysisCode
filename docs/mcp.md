@@ -203,8 +203,8 @@ environment." These aliases distinguish the MCP tools from the built-in web tool
 The same server is available to `alysis-code run`; it is not exposed in readonly
 sessions or subagents.
 
-If status reports a startup warning, check that `SPECSTREAM_API_KEY` is set; the
-server rejects a missing or invalid key with HTTP 401. Also check network access to
+If status reports a startup warning, check that `SPECSTREAM_API_KEY` is set and
+valid; the server rejects an invalid key with HTTP 401. Also check network access to
 the endpoint and any project overrides. Remove the `specstream` entry or set
 `"enabled": false` to disable it.
 
