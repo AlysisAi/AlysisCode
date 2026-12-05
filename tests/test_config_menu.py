@@ -2013,7 +2013,7 @@ def test_effective_cache_capability_failure_logs_warning(
 ) -> None:
     state = _state_with_active_profile(tmp_path, monkeypatch)
 
-    def _boom(profile: ProfileSpec) -> None:
+    def _boom(profile: ProfileSpec, *, effective_base_url: str | None = None) -> None:
         raise RuntimeError("preset lookup exploded")
 
     monkeypatch.setattr(config_menu_mod, "find_preset_for_profile", _boom)

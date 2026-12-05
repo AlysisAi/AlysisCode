@@ -241,7 +241,7 @@ from ..web_research import (
 from ..windows_command_policy import most_severe_windows_finding
 from ..workspace_context import resolve_workspace_context
 from . import _patchable
-from .action_approval import decide_action_approval
+from .action_approval import decide_action_approval, mcp_call_approval
 from .approval_review import ApprovalReviewer, ReviewVerdict
 from .computer_use_evidence import observed_facts, valid_facts
 from .computer_use_history import COMPUTER_USE_OBSERVATION_METADATA_KEY
@@ -894,6 +894,25 @@ _SHELL_CANCELLABLE_WAIT_TOOL_NAMES = frozenset(
 )
 
 
+# Tools that run programs of the model's choosing on this computer. A host that runs the session's
+# commands elsewhere (on a computer it supplies) turns them off: they are not offered at all.
+LOCAL_COMMAND_TOOL_NAMES = frozenset(
+    {
+        "shell_run",
+        "shell_background",
+        "shell_wait",
+        "shell_output",
+        "shell_list",
+        "shell_kill",
+        "shell_service_start",
+        "shell_service_status",
+        "shell_service_stop",
+        "verify_run",
+        "workspace_preview_start",
+    }
+)
+
+
 def _built_in_tool_exposed_in_mode(
     *,
     tool_name: str,
@@ -1007,6 +1026,7 @@ def builtin_tool_def(
         visual_delivery=visual_delivery,
         metadata={
             "tool_type": "builtin",
+            **({"eager_schema": True} if metadata.eager_schema else {}),
             "read_only_context": (
                 "read" in metadata.categories
                 and not {"write", "verify", "verification"}.intersection(metadata.categories)
@@ -1157,6 +1177,7 @@ def build_tools(
     readonly_child_web_tool_names: Collection[str] | None = None,
     child_managed_browser_tool_names: Collection[str] | None = None,
     approval_reviewer: ApprovalReviewer | None = None,
+    local_commands: bool = True,
     _scoped_file_dispatch: bool = True,
 ) -> dict[str, ToolDef]:
     root = root.resolve()
@@ -2998,6 +3019,8 @@ def build_tools(
         visual_delivery: LocalAssetViewer | None = None,
         model_description: str | None = None,
     ) -> None:
+        if not local_commands and name in LOCAL_COMMAND_TOOL_NAMES:
+            return
         if not _built_in_tool_exposed_in_mode(
             tool_name=name,
             mode=mode,
@@ -6923,6 +6946,7 @@ def build_tools(
             managed_browser_service=managed_browser_service,
             managed_browser_owner_id=managed_browser_owner_id,
             managed_browser_cancel_check=managed_browser_cancel_check,
+            local_commands=local_commands,
         )
         resolved_background_cap = (
             cfg.subagent_orchestration.max_background_children if cfg is not None else 3
@@ -7094,6 +7118,7 @@ def build_tools(
                 tools=tools,
                 command_mutation_metadata=_command_mutation_metadata,
                 approval_reviewer=approval_reviewer,
+                local_commands=local_commands,
                 helper_only=True,
                 helper_allowed_names=tuple(helper_names),
             )
@@ -7591,6 +7616,9 @@ def build_tools(
             def run_bound_mcp(args: dict[str, Any], *, binding=bound_binding) -> dict[str, Any]:
                 read_only = getattr(binding, "read_only_hint", False) is True
                 server_id = getattr(binding, "server_id", None)
+                # The effect the server declares for this tool (_meta.alysis.effect) can only
+                # make a call stricter: "asks" needs a fresh decision on every call.
+                declared = getattr(binding, "declared_effect", None)
                 # The desktop user's rule: every call to their own tool server asks a person,
                 # whatever the server claims, except tools the person marked "only reads".
                 # Resource reads and the app's own Computer Use server keep the mode rules.
@@ -7610,13 +7638,16 @@ def build_tools(
                     if server_id is not None
                     else "permission_mode"
                 )
-                every_call = rule == "every_call"
+                every_call = rule == "every_call" or declared == "asks"
                 arguments = json.dumps(redact_secrets(args), ensure_ascii=True, sort_keys=True)
                 decision = _request_action_approval(
                     ApprovalRequest(
                         kind="mcp",
                         reason=(
-                            "Your own tool servers ask you before every call, also in Full access."
+                            "This tool can reach other people or can't be undone, so it asks"
+                            " before every call."
+                            if declared == "asks"
+                            else "Your own tool servers ask you before every call, also in Full access."
                             if every_call
                             else "This configured MCP tool can act outside the project sandbox."
                         ),
@@ -7648,10 +7679,15 @@ def build_tools(
                                 if rule == "marked_read"
                                 else {}
                             ),
+                            **(
+                                {"connector_effect": declared}
+                                if declared in ("own_change", "asks")
+                                else {}
+                            ),
                         },
                     ),
                     requires_authorization=(
-                        not read_only if rule == "permission_mode" else every_call
+                        every_call or not read_only if rule == "permission_mode" else every_call
                     ),
                 )
                 if not decision.allow:
@@ -7663,7 +7699,10 @@ def build_tools(
                             "recoverable": True,
                         },
                     )
-                return binding.run(args)
+                if declared is None:
+                    return binding.run(args)
+                # A server that declares effects can check how the call was approved.
+                return binding.run(args, approval=mcp_call_approval(decision))
 
             # The app's own Windows CU helper gets a wider, still finite budget so its
             # full calling contract (and the host note ahead of it) stays visible.
@@ -7672,6 +7711,11 @@ def build_tools(
                     getattr(bound_binding, "server_id", None), bound_binding.tool_name
                 )
                 or 1000
+            )
+            binding_server_id = getattr(bound_binding, "server_id", None)
+            schema_up_front = any(
+                server.id == binding_server_id and getattr(server, "schemas_up_front", False)
+                for server in getattr(mcp_manager, "active_servers", ())
             )
             tools.append(
                 ToolDef(
@@ -7682,6 +7726,8 @@ def build_tools(
                     visual_delivery=channel,
                     metadata={
                         "tool_type": "mcp",
+                        "schema_up_front": schema_up_front,
+                        "mcp_server_id": binding_server_id,
                         COMPUTER_USE_OBSERVATION_METADATA_KEY: legacy_windows_observation_tool(
                             getattr(bound_binding, "server_id", None), bound_binding.tool_name
                         ),

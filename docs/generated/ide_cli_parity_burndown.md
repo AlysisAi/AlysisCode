@@ -12,15 +12,15 @@ This report is generated from `docs/generated/ide_cli_parity_matrix.json` and th
 | `experimental_with_gate` | 0 |
 | `implemented_in_bridge_only` | 48 |
 | `implemented_in_extension` | 309 |
-| `intentionally_cli_only` | 47 |
-| `not_applicable_to_ide` | 27 |
+| `intentionally_cli_only` | 50 |
+| `not_applicable_to_ide` | 28 |
 | `planned_for_protocol` | 0 |
 
 ## Source Inventory
 
 - Backend action metadata entries: 104
 - CLI chat slash commands: 34
-- CLI commands and groups: 133
+- CLI commands and groups: 136
 - IDE bridge methods: 182
 - VS Code package/chat commands: 45
 - VS Code slash commands and aliases: 38
@@ -339,6 +339,12 @@ _No entries._
 - Features: `capabilities`
 - Rationale: Machine-readable commands consumed by the Alysis Code desktop host or release validation. VS Code uses its existing typed IDE protocol and does not launch the desktop Host v2 lifecycle.
 
+### cli.commands.acp_agent
+
+- Surface: `cli_command`
+- Features: `acp`
+- Rationale: `alysis acp` is the Agent Client Protocol server that ACP hosts (editors and agent harnesses such as Alysis Owls) start over stdio. It runs this same IDE bridge in-process and translates; the VS Code extension speaks the IDE protocol directly.
+
 ### cli.commands.provider_model_selection
 
 - Surface: `cli_command`
@@ -350,6 +356,12 @@ _No entries._
 - Surface: `cli_command`
 - Features: `bots cloud-access`, `bots profiles`, `bots serve`
 - Rationale: The Alysis Code desktop app starts these for its private local Bots service: the service itself, bootstrapped over a private stdin pipe; the saved model connections, listed without credentials; and account access, whose connection credentials are sealed to the native caller. VS Code has no Bots surface and does not start or query this service.
+
+### cli.commands.owl_computer_host
+
+- Surface: `cli_command`
+- Features: `computer mcp`, `computer serve`
+- Rationale: An owl host (the Owls harness in the Alysis desktop app) starts these for owls' own private computers: the computer host itself, bootstrapped over a private stdin pipe, and one owl's computer tools as an MCP server for its engine. VS Code has no owls and does not start them.
 
 ### cli.commands.account_profile
 
@@ -393,7 +405,7 @@ _No entries._
 ### cli.groups.namespaces
 
 - Surface: `cli_command_group`
-- Features: `agents`, `auth`, `bots`, `config`, `conventions`, `ext`, `hooks`, `ide-bridge`, `mcp`, `mcp auth`, `mcp prompts`, `memory`, `profile`, `report`, `sandbox`, `sessions`, `sessions messaging`, `skill`, `tool`, `update`
+- Features: `agents`, `auth`, `bots`, `computer`, `config`, `conventions`, `ext`, `hooks`, `ide-bridge`, `mcp`, `mcp auth`, `mcp prompts`, `memory`, `profile`, `report`, `sandbox`, `sessions`, `sessions messaging`, `skill`, `tool`, `update`
 - Rationale: Typer group namespaces are tracked so new groups cannot appear silently; concrete subcommands and IDE methods carry the actual parity decision.
 
 ### cli.chat_slash.not_applicable

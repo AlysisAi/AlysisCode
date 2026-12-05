@@ -546,6 +546,7 @@
         "agents",
         "auth",
         "bots",
+        "computer",
         "config",
         "conventions",
         "ext",
@@ -1200,6 +1201,15 @@
       "rationale": "Machine-readable commands consumed by the Alysis Code desktop host or release validation. VS Code uses its existing typed IDE protocol and does not launch the desktop Host v2 lifecycle."
     },
     {
+      "id": "cli.commands.acp_agent",
+      "surface": "cli_command",
+      "names": [
+        "acp"
+      ],
+      "status": "intentionally_cli_only",
+      "rationale": "`alysis acp` is the Agent Client Protocol server that ACP hosts (editors and agent harnesses such as Alysis Owls) start over stdio. It runs this same IDE bridge in-process and translates; the VS Code extension speaks the IDE protocol directly."
+    },
+    {
       "id": "cli.commands.provider_model_selection",
       "surface": "cli_command",
       "names": [
@@ -1220,6 +1230,16 @@
       ],
       "status": "intentionally_cli_only",
       "rationale": "The Alysis Code desktop app starts these for its private local Bots service: the service itself, bootstrapped over a private stdin pipe; the saved model connections, listed without credentials; and account access, whose connection credentials are sealed to the native caller. VS Code has no Bots surface and does not start or query this service."
+    },
+    {
+      "id": "cli.commands.owl_computer_host",
+      "surface": "cli_command",
+      "names": [
+        "computer mcp",
+        "computer serve"
+      ],
+      "status": "intentionally_cli_only",
+      "rationale": "An owl host (the Owls harness in the Alysis desktop app) starts these for owls' own private computers: the computer host itself, bootstrapped over a private stdin pipe, and one owl's computer tools as an MCP server for its engine. VS Code has no owls and does not start them."
     },
     {
       "id": "cli.commands.account_profile",

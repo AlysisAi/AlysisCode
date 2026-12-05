@@ -121,7 +121,7 @@ def event_account(apps, bot_id, source, tool_name=None, stopping=lambda: False):
     if (
         apps is None
         or apps.more_apps is None
-        or "hub." + source.catalog in apps.switched_off(bot_id)
+        or "hub." + source.catalog in apps.switched_off(bot_id, ("hub." + source.catalog,))
     ):
         raise Conflict(f"Connect {source.label} under More apps and turn it on for this owl.")
     client = apps.more_apps.event_client(bot_id)

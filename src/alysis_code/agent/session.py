@@ -11,7 +11,7 @@ import traceback
 import warnings
 from _thread import LockType
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -131,7 +131,7 @@ from ..llm.protocols import OPENAI_COMPAT_PROTOCOL, get_provider_protocol_capabi
 from ..llm.provider_limits import provider_retry_snapshot_values
 from ..llm.types import LLMUsage, UsageConfidence, UsageSource
 from ..mcp import github_repository_policy as github_policy
-from ..mcp.config import load_resolved_mcp_config
+from ..mcp.config import load_resolved_mcp_config, with_host_servers
 from ..mcp.manager import McpManager, create_mcp_manager
 from ..memory_evidence import strip_memory_metadata
 from ..model_metadata_policy import ActiveModelRef, evaluate_active_model_metadata_policy
@@ -305,6 +305,7 @@ from .turn.events import (
 
 if TYPE_CHECKING:
     from ..ide.managed_browser import ManagedBrowserService
+    from ..mcp.models import ResolvedMcpServer
 from .steering import SteerInbox
 from .subagent_execution import ChildScheduler, SubagentCoordinator
 
@@ -1066,6 +1067,9 @@ class AgentSession:
     # detached copy so concurrent child builds and later permission rebuilds
     # cannot rewrite the authority of an in-flight turn.
     tool_availability_snapshot: ToolAvailabilitySnapshot = field(default_factory=dict)
+    eager_tool_schema_budget_tokens: int | None = None
+    has_exclusive_tool_surface: bool = False
+    tool_dispatch_guard: ToolDispatchGuard | None = field(default=None, repr=False)
     _cache_efficiency_summary_recorded: bool = field(
         default=False,
         init=False,
@@ -1090,6 +1094,12 @@ class AgentSession:
     project_folders: list[str] = field(default_factory=list, init=False, repr=False)
     memory_scope: dict[str, Any] | None = field(default=None, init=False, repr=False)
     memory_managed_externally: bool = field(default=False, init=False, repr=False)
+    # The host asks for each answer to be checked against what its turn did before it is final
+    # (agent/reply_check.py); `alysis acp` sets it from session/new.
+    reply_check_enabled: bool = field(default=False, init=False, repr=False)
+    # False when the host runs the session's commands elsewhere (on a computer it supplies): the
+    # session offers no tools that run programs on this computer, and its children neither.
+    local_commands: bool = True
     runtime_kind: RuntimeKind = RuntimeKind.INTERACTIVE_CHAT
     prompt_cache_stream_key: str | None = None
     mcp_manager: McpManager | None = None
@@ -1225,6 +1235,10 @@ class AgentSession:
     # Answers action approvals in "Approve for me" (auto) mode; kept across tool rebuilds
     # (mode and model switches) and shared with subagents.
     approval_reviewer: ApprovalReviewer | None = None
+    # What the host gave this session for its tools when it was created (its actions, its
+    # connected apps and plugins, GitHub and Google): a rebuild of the tools (a mode or model
+    # switch) builds them from the same, so no switch takes a connected app away.
+    host_tool_inputs: dict[str, Any] = field(default_factory=dict)
 
     def workspace_write_contract_allows_writes(self) -> bool:
         """Return the effective write capability after role/tool filtering."""
@@ -1765,6 +1779,29 @@ class AgentSession:
     @staticmethod
     def _normalize_visible_assistant_text(text: str) -> str:
         return str(text or "").strip()
+
+    def _keep_assistant_draft(
+        self,
+        *,
+        text: str,
+        message: dict[str, Any],
+        prior_visible_text: str = "",
+        streamed_text_emitted: bool = False,
+    ) -> str:
+        """Record an answer the turn goes on past (a check, a nudge or a subagent's report comes
+        next). When its text already streamed to the person, close that message, so the next
+        response starts a message of its own instead of writing on after it. A draft that never
+        streamed stays unshown: the turn's final answer is what the person sees. Returns the
+        text now visible."""
+        if streamed_text_emitted:
+            return self._emit_assistant_message_if_changed(
+                text=text,
+                prior_visible_text=prior_visible_text,
+                extra_payload={"message": message},
+                streamed_text_emitted=True,
+            )
+        self.store.append("assistant_message", {"content": text, "message": message})
+        return prior_visible_text
 
     def _emit_assistant_message_if_changed(
         self,
@@ -3308,6 +3345,7 @@ def create_session(
     compactor_client_override: ChatClient | None = None,
     shell_runner_override: Any | None = None,
     tools_override: dict[str, ToolDef] | None = None,
+    eager_tool_schema_budget_tokens: int | None = None,
     hooks_enabled: bool = True,
     console: Any | None = None,
     deny_write_prefixes: list[str] | None = None,
@@ -3342,6 +3380,8 @@ def create_session(
     active_workdir_relpath_override: str | None = None,
     runtime_kind: RuntimeKind | str | None = None,
     mcp_manager: McpManager | None = None,
+    host_mcp_servers: Sequence[ResolvedMcpServer] = (),
+    local_commands: bool = True,
     session_source: str = "startup",
     session_source_metadata: dict[str, Any] | None = None,
     execution_deadline: ExecutionDeadline | None = None,
@@ -3430,7 +3470,8 @@ def create_session(
         raise ConfigError("Upload objective evidence requires a sensitive upload verification host")
     if sensitive_media and browser_start_host_request is not None:
         raise ConfigError("Browser start requires an ordinary host session")
-    verification_enabled = bool(verification_enabled and not sensitive_media)
+    # Verification runs the project's commands on this computer.
+    verification_enabled = bool(verification_enabled and not sensitive_media and local_commands)
     surface = surface or NoopSurface()
     resolved_runtime_kind = resolve_session_runtime_kind(
         runtime_kind=runtime_kind,
@@ -3490,6 +3531,7 @@ def create_session(
         untrusted_prompt_prelude=untrusted_prompt_prelude,
         subagents_enabled=subagents_enabled,
         subagent_depth=subagent_depth,
+        local_commands=local_commands,
         subagent_registry=subagent_registry,
         workspace_binding=workspace_binding,
         workspace_trust_prompt=workspace_trust_prompt,
@@ -3639,6 +3681,9 @@ def create_session(
             # even if a later model switch leaves the subscription route.
             digest_only=sensitive_media,
         )
+    if host_mcp_servers and mcp_manager is not None:
+        # A supplied manager already fixes the session's servers; adding to it would be ignored.
+        raise ConfigError("Host MCP servers cannot be added to a supplied MCP manager.")
     if sensitive_media and mcp_manager is not None:
         mcp_manager.close()
         mcp_manager = None
@@ -3659,6 +3704,9 @@ def create_session(
                 activation_decision=activation_decision,
             )
             plugin_activation_dropped_counts.update(mcp_dropped_counts)
+            # Servers the host supplied for this session only (an ACP client's own tools), after
+            # the person's configured servers and their plugin filtering.
+            resolved_mcp_config = with_host_servers(resolved_mcp_config, host_mcp_servers)
             mcp_manager = McpManager(
                 resolved_config=resolved_mcp_config,
                 workspace_root=workspace_context.workspace_root,
@@ -4490,6 +4538,7 @@ def create_session(
                 readonly_child_web_tool_names=readonly_child_web_tool_names,
                 child_managed_browser_tool_names=child_managed_browser_tool_names,
                 approval_reviewer=session_approval_reviewer,
+                local_commands=local_commands,
             )
         )
         if cloud_connections is not None and not sensitive_media:
@@ -4507,15 +4556,21 @@ def create_session(
             tools["computer_start_resolved_v1"] = resolved_entry.tool()
         if mcp_manager is not None and mcp_manager.resolved_config.has_any_config:
             store.append("mcp_catalog_snapshot", mcp_manager.catalog_snapshot_metadata())
-        from .tool_discovery import install_tool_discovery, model_visible
+        from .tool_discovery import discovery_scope, install_session_tool_discovery, model_visible
 
-        if not sensitive_media and tools_override is None:
-            install_tool_discovery(
+        mcp_up_front: list[dict[str, Any]] = []
+        tool_discovery_installed = not sensitive_media and tools_override is None
+        if tool_discovery_installed:
+            mcp_up_front = install_session_tool_discovery(
                 tools,
-                defer_builtin_schemas=(
-                    getattr(client, "prefers_deferred_tool_schemas", False) is True
-                ),
+                client=client,
+                cfg=session_cfg,
+                model_registry=registry,
+                eager_schema_budget_tokens=eager_tool_schema_budget_tokens,
+                scope=discovery_scope(client, mode=mode, yes=yes),
             )
+            if mcp_up_front:
+                store.append("mcp_up_front", {"servers": mcp_up_front})
         # A skill that declares the tools it uses is offered only when this session has every
         # one of them. A tool the permission mode holds back for now (Plan) still counts: the
         # person can switch modes within this session, and its skill list stays the same.
@@ -4882,6 +4937,7 @@ def create_session(
             enable_chat_turn_step_budget=enable_chat_turn_step_budget,
             chat_turn_fixed_override=chat_turn_fixed_override,
             verification_enabled=verification_enabled,
+            local_commands=local_commands,
             effective_verification_commands=list(effective_verification_commands),
             authoritative_verification_commands=(
                 list(authoritative_verify_commands)
@@ -4937,6 +4993,13 @@ def create_session(
             tool_list=tool_list,
             messages=messages,
             tool_availability_snapshot=tool_availability_holder["snapshot"],
+            eager_tool_schema_budget_tokens=(
+                eager_tool_schema_budget_tokens
+                if not sensitive_media and tools_override is None
+                else None
+            ),
+            has_exclusive_tool_surface=tools_override is not None,
+            tool_dispatch_guard=tool_dispatch_guard,
             startup_messages=startup_messages,
             provider_session_id=provider_session_id,
             prompt_guidance_profile=prompt_context.prompt_guidance_profile,
@@ -4980,7 +5043,20 @@ def create_session(
             process_group_registry=process_group_registry,
             sensitive_media=bool(sensitive_media),
             approval_reviewer=session_approval_reviewer,
+            host_tool_inputs={
+                "host_action_handler": host_action_handler,
+                "host_action_capabilities": host_action_capabilities,
+                "host_mcp": host_mcp,
+                "github_repository_policy": github_repository_policy,
+                "github_repository_policy_required": github_repository_policy_required,
+                "google_mcp": google_mcp,
+                "connector_mcp": connector_mcp,
+            },
         )
+        # Which host-mounted servers went with every request and which wait behind tool_search.
+        session.mcp_up_front = mcp_up_front
+        # A rebuild of the session's tools (a mode or model switch) installs discovery again.
+        session.tool_discovery_installed = tool_discovery_installed
         # A subagent's reviewer is already bound to the parent conversation; bind() keeps it.
         session_approval_reviewer.bind(session)
         if conversation_compactor is not None:

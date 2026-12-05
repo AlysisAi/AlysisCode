@@ -152,6 +152,7 @@ ROOM_TURN_LEFT_OUT = frozenset(
 NO_PROGRESS_NOTE_TOOLS = frozenset(
     {
         "ask_clarification",
+        "need_app",
         "propose_action",
         "withdraw_action",
         "suggest_about_me",

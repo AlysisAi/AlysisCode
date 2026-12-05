@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .. import hub_apps
+from ..mcp.plugin_hub import is_hub_plugin
 
 # A newly connected app reaches owls within this time; tools are cached longer by hub_apps.
 REFRESH_S = 60.0
@@ -119,6 +120,35 @@ class OwlHubApps:
             return None
         return listing.get("hub_accounts")
 
+    def tool_state(self, owl_id, group, account, revision):
+        try:
+            has_tools = self._client(owl_id=owl_id, timeout_s=8).has_tools(
+                group["catalog_id"], group["plugin_id"], account, revision
+            )
+        except hub_apps.HubAppsError as exc:
+            return "changed" if exc.reason in {"grant_changed", "not_connected"} else "unavailable"
+        return "ready" if has_tools else "empty"
+
+    def search(self, owl_id: str, query: str) -> list[dict[str, str]]:
+        """Search the signed-in account's directory without creating a connection or grant."""
+        listing = self._client(owl_id=owl_id, timeout_s=8).catalog(query)
+        rows = listing.get("apps")
+        if not isinstance(rows, list):
+            raise hub_apps.HubAppsError("unavailable")
+        matches: dict[str, str] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            plugin_id, name = row.get("id"), row.get("name")
+            if not is_hub_plugin(plugin_id) or not isinstance(name, str):
+                continue
+            name = " ".join(name.split())
+            if 0 < len(name) <= 120:
+                matches.setdefault(plugin_id, name)
+        # A broad query can match hundreds of apps. Put exact names first and keep the turn small.
+        ordered = sorted(matches.items(), key=lambda item: item[1].casefold() != query.casefold())
+        return [{"app": plugin_id, "name": name} for plugin_id, name in ordered[:12]]
+
     def set_grant(self, owl_id: str, app: str, grant: dict) -> None:
         self._manage(owl_id=owl_id).set_owl_grant(app, grant)
         with self._lock:
@@ -183,5 +213,7 @@ class OwlHubApps:
             "ok": True,
             "text": result.text,
             "is_error": result.is_error,
+            **({"partial": True} if result.partial else {}),
+            **({"omitted_media": True} if result.omitted_media else {}),
             "dispatch_state": "dispatched",
         }

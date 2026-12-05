@@ -15,7 +15,7 @@ from typing import Any
 from uuid import uuid4
 
 from . import failures
-from .assistant_profile import ASSISTANT_PROFILE
+from .assistant_profile import ASSISTANT_PROFILE, continued_lead_work
 from .browser_tools import STEP_VARIANTS
 from .file_revisions import migrate as migrate_file_revisions
 from .files import FILE_CHUNK_BYTES, INLINE_FILE_BYTES, MAX_FILE_BYTES, FileQuery
@@ -471,6 +471,16 @@ class Store:
         if row is None:
             raise NotFound("Bot not found.")
         return cls._bot_view(row)
+
+    @staticmethod
+    def lead_work_source(db, bot: dict, source_id: str | None) -> bool:
+        """A saved run inherits only its own originating lead conversation's tool mode."""
+        if not bot.get("managed_assistant") or not source_id:
+            return False
+        source = db.execute(
+            "SELECT config FROM tasks WHERE id=? AND bot_id=?", (source_id, bot["id"])
+        ).fetchone()
+        return bool(source and json.loads(source["config"]).get("assistant_direct_work"))
 
     @staticmethod
     def _task(db: sqlite3.Connection, owner: str, task_id: str) -> dict:
@@ -2771,7 +2781,7 @@ class Store:
                     bot_id = self._insert_bot(
                         db,
                         owner,
-                        BotInput(**ASSISTANT_PROFILE, memory_enabled=False, files_enabled=False),
+                        BotInput(**ASSISTANT_PROFILE, memory_enabled=False),
                         time.time(),
                     )
                     db.execute(
@@ -3387,6 +3397,46 @@ class Store:
                 self._assignment_rows(db, owner, bot_id, assignment_id=assignment_id).fetchone()
             )
 
+    def _chat_owl_approval(self, db, owner, bot_id, data, approval_event):
+        """Match a chat review to its recorded card, including a two-stage computer handoff."""
+        source = self._task(db, owner, data.source_task_id)
+        saved = self._assistant_owl_draft(db, source["id"])
+        if source["bot_id"] != bot_id or source["status"] != "completed" or not saved:
+            raise Conflict("This Owl draft does not belong to a completed request in this chat.")
+        draft = AssistantOwlDraftInput.model_validate(saved)
+        # Brief, expected result, steps and selected files are editable on the review card.
+        if data.work_scope != draft.work_scope or (
+            data.access
+            and data.access.model_dump(exclude={"file_ids"})
+            != draft.access.model_dump(exclude={"file_ids"})
+        ):
+            raise Conflict("The assignment scope differs from the Owl draft in this chat.")
+        approvals = {
+            row["kind"]: json.loads(row["data"])
+            for row in db.execute(
+                "SELECT kind,data FROM events WHERE task_id=? AND kind IN "
+                "('assistant_owl_chat_created','assistant_owl_chat_assigned')",
+                (source["id"],),
+            )
+        }
+        if isinstance(data, AssistantAssignmentApproval):
+            created = approvals.get("assistant_owl_chat_created", {})
+            if (
+                draft.work_scope != "computer"
+                or created.get("bot_id") != data.recipient_bot_id
+                or created.get("started") is not False
+            ):
+                raise Conflict(
+                    "Start the computer assignment with the Owl created from this draft."
+                )
+        elif (data.name, data.purpose, data.instructions) != (
+            draft.name,
+            draft.purpose,
+            draft.instructions,
+        ):
+            raise Conflict("The Owl being created differs from the draft in this chat.")
+        return source, approvals.get(approval_event, {}).get("receipt_id")
+
     def approve_assistant_owl(
         self, owner: str, bot_id: str, data: AssistantOwlCreateInput | AssistantAssignmentApproval
     ) -> dict:
@@ -3405,11 +3455,21 @@ class Store:
             assistant = self._bot(db, owner, bot_id)
             if not assistant.get("managed_assistant"):
                 raise Conflict("Only Alysis Assistant can offer this handoff.")
+            source = None
+            previous_receipt_id = None
+            approval_event = (
+                "assistant_owl_chat_assigned" if existing else "assistant_owl_chat_created"
+            )
+            if data.source_task_id:
+                source, previous_receipt_id = self._chat_owl_approval(
+                    db, owner, bot_id, data, approval_event
+                )
             prior = db.execute(
                 "SELECT t.bot_id,t.config,a.id AS assignment_id FROM tasks t "
                 "LEFT JOIN owl_assignments a ON a.source_task_id=t.id "
-                "WHERE t.owner=? AND t.request_id=?",
-                (owner, request_id),
+                "WHERE t.owner=? AND (t.request_id=? OR t.id=?) "
+                "ORDER BY CASE WHEN t.request_id=? THEN 0 ELSE 1 END LIMIT 1",
+                (owner, request_id, previous_receipt_id, request_id),
             ).fetchone()
             if prior:
                 receipt = json.loads(prior["config"]).get("approved_owl_setup", {})
@@ -3453,7 +3513,11 @@ class Store:
                     BotInput(name=data.name, purpose=data.purpose, instructions=data.instructions),
                     within=db,
                 )
-            chat = self._ensure_chat(db, owner, bot_id, assistant["name"])
+            chat_id = (
+                source["chat_id"]
+                if source
+                else self._ensure_chat(db, owner, bot_id, assistant["name"])["id"]
+            )
             receipt_id, now = uid(), time.time()
             brief = brief_with_steps(data.brief, data.steps)
             # Steps the person confirmed stay with the owl when they asked to keep them.
@@ -3470,16 +3534,28 @@ class Store:
                 "updated_at,conversation_visible) VALUES(?,?,?,?,?,?,'completed',?,?,?,0)",
                 (
                     receipt_id,
-                    chat["id"],
+                    chat_id,
                     bot_id,
                     owner,
                     request_id,
                     brief,
-                    encode({"approved_owl_setup": setup}),
+                    encode(
+                        {
+                            "approved_owl_setup": setup,
+                            **(continued_lead_work(source["config"]) if source else {}),
+                        }
+                    ),
                     now,
                     now,
                 ),
             )
+            if source:
+                self._event(
+                    db,
+                    source["id"],
+                    approval_event,
+                    {"receipt_id": receipt_id, "bot_id": bot["id"], "started": start_task},
+                )
             assignment = None
             if start_task:
                 assignment_id = uid()
@@ -3859,7 +3935,7 @@ class Store:
         if len(encode(result).encode("utf-8")) > ASSIGNMENT_RESULT_BYTES:
             raise LimitReached("The assignment result exceeds the size limit for saved text.")
 
-    def _return_assignment_files(self, db, owner, child, assignment_id, result, verdict, ids):
+    def _return_assignment_result(self, db, owner, child, assignment_id, result, verdict, ids):
         receipt = db.execute(
             "SELECT checkpoint_ids,inputs,repair FROM owl_assignment_files WHERE assignment_id=?",
             (assignment_id,),
@@ -3870,9 +3946,11 @@ class Store:
             else None
         )
         if ids is None:
-            ids = checkpoint
-            if not ids:
+            if checkpoint is None or (
+                not checkpoint and (verdict is None or verdict.status != "met")
+            ):
                 return
+            ids = checkpoint
         elif checkpoint is not None and ids != checkpoint:
             raise Conflict("The returned revisions differ from the result submitted for review.")
         elif ids and checkpoint is None:
@@ -3892,22 +3970,34 @@ class Store:
             self._event(
                 db, source["source_task_id"], "assignment_review", {"assignment_id": assignment_id}
             )
-        if not ids or verdict is None or verdict.status != "met":
+        if verdict is None or verdict.status != "met":
             return
-        if receipt and receipt["repair"]:
+        if ids and receipt and receipt["repair"]:
             repaired_id = self._assignment_repair_successor(
                 db, child["id"], json.loads(receipt["repair"])["file_id"]
             )
             if ids != [repaired_id]:
                 raise Conflict("Only the repaired workbook revision can be released as corrected.")
-        files = self._handoff_outputs(db, owner, child, ids)
         parent = db.execute(
-            "SELECT t.bot_id,t.chat_id,a.recipient_name,a.brief,a.expected_result FROM owl_assignments a "
-            "JOIN tasks t ON t.id=a.source_task_id WHERE a.id=? AND a.child_task_id=? AND t.owner=?",
+            "SELECT t.bot_id,t.chat_id,t.config,a.recipient_name,a.brief,a.expected_result,a.work_scope "
+            "FROM owl_assignments a JOIN tasks t ON t.id=a.source_task_id "
+            "WHERE a.id=? AND a.child_task_id=? AND t.owner=? AND a.decision='approved'",
             (assignment_id, child["id"], owner),
         ).fetchone()
+        if not parent:
+            return
         lead = self._bot(db, owner, parent["bot_id"])
-        if not lead["files_enabled"] and not (receipt and json.loads(receipt["inputs"])):
+        if lead.get("managed_assistant") and not lead["assistant_enabled"]:
+            return
+        direct = lead.get("managed_assistant") and json.loads(parent["config"]).get(
+            "assistant_direct_work"
+        )
+        if not ids and (not direct or parent["work_scope"] == "workbook" or not result.strip()):
+            return
+        if not ids and (checkpoint is None or result != child["output"]):
+            raise Conflict("Save the exact specialist text for review before returning it.")
+        files = self._handoff_outputs(db, owner, child, ids)
+        if files and not lead["files_enabled"] and not (receipt and json.loads(receipt["inputs"])):
             # A Library-disabled coordinator can still ask for a workbook in the recipient's
             # Library. Keep its exact reviewed link there, without writing into the disabled Library.
             db.execute(
@@ -3945,7 +4035,16 @@ class Store:
         }
         db.execute(
             "UPDATE tasks SET config=? WHERE id=?",
-            (encode({**lead, "assignment_return": delivery}), resume_id),
+            (
+                encode(
+                    {
+                        **lead,
+                        **({"assistant_direct_work": True} if direct else {}),
+                        "assignment_return": delivery,
+                    }
+                ),
+                resume_id,
+            ),
         )
         for ordinal, file in enumerate(returned):
             db.execute(
@@ -4019,6 +4118,7 @@ class Store:
                         **bot,
                         "reply_review_enabled": self._reply_review_enabled(db, owner),
                         "skipped_question": {"question": question["question"]},
+                        **continued_lead_work(source["config"]),
                     }
                 ),
                 now,
@@ -4115,6 +4215,7 @@ class Store:
                             **bot,
                             "reply_review_enabled": self._reply_review_enabled(db, owner),
                             **({"interactive_target": target} if target else {}),
+                            **continued_lead_work(original["config"]),
                             "regenerate": {
                                 "task_id": original["id"],
                                 "replaces": replaces,
@@ -4247,6 +4348,11 @@ class Store:
                         **(
                             {"assistant_screen_requests": True}
                             if bot.get("managed_assistant") and data.assistant_screen_requests
+                            else {}
+                        ),
+                        **(
+                            {"assistant_direct_work": True}
+                            if bot.get("managed_assistant") and data.assistant_direct_work
                             else {}
                         ),
                     }
@@ -4478,7 +4584,11 @@ class Store:
                 ).fetchone()
             ):
                 raise ValueError("Only a routine's run ends with nothing new.")
-            if task["status"] == "cancelling":
+            if task["status"] == "cancelling" or (
+                task["config"].get("assignment_return")
+                and task["config"].get("managed_assistant")
+                and not self._is_coordinator(db, owner, task["bot_id"])
+            ):
                 status, content, error = "cancelled", "", None
             assignment_id = task["config"].get("assignment_id")
             if assignment_id:
@@ -4516,7 +4626,7 @@ class Store:
                         (verdict.model_dump_json(), assignment_id, task_id),
                     )
                 if nothing_new is None:
-                    self._return_assignment_files(
+                    self._return_assignment_result(
                         db, owner, task, assignment_id, content, verdict, assignment_output_file_ids
                     )
                 # A routine's run that checked and found nothing new has no result to review.
@@ -7303,11 +7413,18 @@ class Store:
         """Queue one routine run. Its receipt belongs to the schedule that started it."""
         if assignment is None:
             chat = self._ensure_chat(db, owner, schedule["bot_id"], schedule["name"])
+            bot = self._bot(db, owner, schedule["bot_id"])
             task_id = self._enqueue(
                 db,
                 owner,
                 chat["id"],
-                TaskInput(message=schedule["prompt"], request_id="schedule_" + uid()),
+                TaskInput(
+                    message=schedule["prompt"],
+                    request_id="schedule_" + uid(),
+                    assistant_direct_work=self.lead_work_source(
+                        db, bot, schedule["source_task_id"]
+                    ),
+                ),
             )["id"]
         else:
             task_id = self._start_routine_assignment(db, owner, schedule, assignment, now)

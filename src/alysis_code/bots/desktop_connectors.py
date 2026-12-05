@@ -6,9 +6,9 @@ service's calls one at a time; the service never receives a token. An owl's call
 app answers, the time runs out or the task stops. Without the app, plugins are unavailable and the
 owl says so.
 
-Each owl uses the connected plugins the person leaves on for it (``OwlApps``, 2026-11-18). A new
-owl, and every owl from before these choices, has every connected plugin on, as when plugins were
-account-wide. A plugin switched off for an owl isn't offered to it in any turn (chat, routine or
+Each owl uses the connected plugins the person leaves on for it (``OwlApps``, 2026-11-18). Ordinary
+owls inherit the account-wide connections until the person changes the choice. The automatically
+created lead needs an explicit grant for each app. A plugin switched off for an owl isn't offered in any turn (chat, routine or
 exchange) and a call to it is refused before anything is sent, from the step after the switch.
 When a request needs an app that is off for the owl or not connected, the owl asks for it with a
 card (``need_app``), decided from the app's id, and turning it on or connecting it carries the
@@ -26,7 +26,7 @@ import json
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from typing import Any, Literal
 from uuid import uuid4
@@ -36,6 +36,7 @@ from pydantic import Field, StrictBool, field_validator, model_validator
 from ..cloud_connections import ConnectionUnavailable
 from ..hub_apps import HubAppsError
 from ..mcp.plugin_hub import is_hub_connection_id
+from .assistant_profile import continued_lead_work
 from .connector_results import ConnectorEvidence
 from .models import Input
 from .store import Conflict, LimitReached, NotFound, encode, uid
@@ -107,11 +108,17 @@ class AppNeedDecision(Input):
     action: Literal["turn_on", "connect", "dismiss", "use_account"]
     expected_revision: int = Field(ge=1)
     connection_id: str | None = Field(default=None, min_length=1, max_length=128)
+    expected_grant_revision: int | None = Field(default=None, ge=0)
 
 
 class NeedInput(Input):
     app: str = Field(pattern=PLUGIN_ID)
     reason: str = Field(default="", max_length=300)
+    requested_by_person: bool = False
+
+
+class AppSearch(Input):
+    query: str = Field(min_length=1, max_length=100)
 
 
 class ResultInput(Input):
@@ -339,10 +346,15 @@ def app_ready_request(config: dict) -> str:
     )
 
 
+class NoAppTools(Conflict):
+    """The selected account and grant are valid, but expose no operations to this Owl."""
+
+
 class OwlApps:
     """Which of the desktop app's plugins each owl may use, and the apps its turns asked for.
 
-    A choice is stored only once the person makes one; no row means on.
+    A choice is stored once the person makes one. The automatically created lead needs
+    its own choice before it can use an app; a regular owl inherits the account-wide default.
     """
 
     def __init__(self, store, owner: str, hub: DesktopConnectors, more_apps: Any = None):
@@ -356,21 +368,30 @@ class OwlApps:
     def for_owl(self, bot_id: str) -> OwlPlugins:
         return OwlPlugins(self, bot_id)
 
-    def switched_off(self, bot_id: str) -> set[str]:
+    def switched_off(self, bot_id: str, candidates: Collection[str] = ()) -> set[str]:
         with self.store.connect() as db:
-            return {
-                row["plugin_id"]
+            choices = {
+                row["plugin_id"]: bool(row["enabled"])
                 for row in db.execute(
-                    "SELECT plugin_id FROM bot_plugin_grants WHERE bot_id=? AND enabled=0",
+                    "SELECT plugin_id,enabled FROM bot_plugin_grants WHERE bot_id=?",
                     (bot_id,),
                 )
             }
+            off = {key for key, enabled in choices.items() if not enabled}
+            if (
+                candidates
+                and db.execute(
+                    "SELECT 1 FROM owl_assistants WHERE owner=? AND bot_id=?", (self.owner, bot_id)
+                ).fetchone()
+            ):
+                off.update(key for key in candidates if key not in choices)
+            return off
 
     def listing(self, bot_id: str) -> dict:
         """Every app the desktop app named and every connected More app, with whether it's
         connected and on for this owl."""
         reachable, apps = self.hub.catalog()
-        self.store.bot(self.owner, bot_id)
+        bot = self.store.bot(self.owner, bot_id)
         accounts = self.more_apps.settings(bot_id) if self.more_apps is not None else None
         named = {app["plugin_id"] for app in apps}
         if accounts is not None:
@@ -405,7 +426,7 @@ class OwlApps:
                 **app,
                 "enabled": bool(choices[app["plugin_id"]]["enabled"])
                 if app["plugin_id"] in choices
-                else True,
+                else not bot.get("managed_assistant", False),
                 "revision": choices[app["plugin_id"]]["revision"]
                 if app["plugin_id"] in choices
                 else 0,
@@ -416,6 +437,7 @@ class OwlApps:
         return {
             "reachable": reachable,
             "apps": rows,
+            **({"hub_account_confirmation": True} if self.more_apps is not None else {}),
             **({"hub_accounts": accounts} if accounts is not None else {}),
         }
 
@@ -454,13 +476,14 @@ class OwlApps:
             "enabled=excluded.enabled,revision=excluded.revision,updated_at=excluded.updated_at",
             (bot_id, plugin_id, int(enabled), revision + 1, time.time()),
         )
-        if not enabled and plugin_id.startswith("hub."):
+        if not enabled:
             db.execute(
                 "UPDATE bot_app_needs SET status='dismissed',revision=revision+1,updated_at=? "
                 "WHERE bot_id=? AND plugin_id=? AND status='connecting'",
                 (time.time(), bot_id, plugin_id),
             )
-            OwlApps._pause_app_watches(db, bot_id, plugin_id.removeprefix("hub."))
+            if plugin_id.startswith("hub."):
+                OwlApps._pause_app_watches(db, bot_id, plugin_id.removeprefix("hub."))
 
     @staticmethod
     def _pause_app_watches(db, bot_id, catalog_id):
@@ -483,13 +506,15 @@ class OwlApps:
             )
 
     # ---- an app a turn needs ------------------------------------------------------------------
-    def need_catalog(self, bot_id):
+    def need_catalog(self, bot_id, *, check_tools=(), target=None):
         reachable, desktop = self.hub.catalog()
-        if self.more_apps is None:
+        if target and not target.startswith("hub."):
             return reachable, desktop
+        if self.more_apps is None:
+            return (False, []) if target else (reachable, desktop)
         groups = self.more_apps.settings(bot_id)
         if groups is None:
-            return reachable, desktop
+            return (False, []) if target else (reachable, desktop)
         rows = (
             [app for app in desktop if not app["plugin_id"].startswith("hub.")] if reachable else []
         )
@@ -505,32 +530,57 @@ class OwlApps:
                 ),
                 None,
             )
-            rows.append(
-                {
-                    "plugin_id": group["plugin_id"],
-                    "name": group["name"],
-                    "connected": bool(active),
-                    "connection_id": expected or (active and active["id"]),
-                }
-            )
+            app = {
+                "plugin_id": group["plugin_id"],
+                "name": group["name"],
+                "connected": bool(active),
+                "connection_id": expected or (active and active["id"]),
+            }
+            if (
+                active
+                and group["plugin_id"] in check_tools
+                and group.get("catalog_id")
+                and type(grant.get("revision")) is int
+            ):
+                app["tool_state"] = self.more_apps.tool_state(
+                    bot_id, group, active["id"], grant["revision"]
+                )
+                app["grant_revision"] = grant["revision"]
+            rows.append(app)
         return True, rows
 
-    def need(self, task: dict, arguments: dict) -> dict:
+    def need(self, task: dict, arguments: dict, *, found: dict[str, str] | None = None) -> dict:
         """need_app: show the person a card to turn on or connect the app the request needs."""
         args = NeedInput.model_validate(arguments)
-        reachable, apps = self.need_catalog(task["bot_id"])
+        reachable, apps = self.need_catalog(
+            task["bot_id"], check_tools=(args.app,), target=args.app
+        )
         app = next((item for item in apps if item["plugin_id"] == args.app), None)
+        if app is None and found and args.app in found:
+            app = {"plugin_id": args.app, "name": found[args.app], "connected": False}
+        if not reachable:
+            return {
+                **({"app": app["name"]} if app else {}),
+                "status": "unavailable",
+                "next_step": "The app's current access could not be checked. Report the blocked "
+                "step without claiming the person is signed out or opening the service's website.",
+            }
         if app is None:
             raise NotFound("No app with this id is in Alysis. Use one need_app lists.")
         name = app["name"]
-        if not reachable:
-            return {
-                "app": name,
-                "status": "unavailable",
-                "next_step": "Alysis on the person's computer isn't connected, so apps can't be "
-                "turned on or connected now. Say so plainly.",
-            }
-        if app["connected"] and args.app not in self.switched_off(task["bot_id"]):
+        if app["connected"] and args.app not in self.switched_off(task["bot_id"], (args.app,)):
+            tool_state = app.get("tool_state", "ready")
+            if tool_state != "ready":
+                return {
+                    "app": name,
+                    "status": tool_state,
+                    "next_step": (
+                        f"{name} is connected, but the current access offers no operations. "
+                        "Explain which part of the request is blocked. The person can review this owl's Apps settings."
+                        if tool_state == "empty"
+                        else f"The account or its tools could not be verified for {name}. Check again later."
+                    ),
+                }
             return {
                 "app": name,
                 "status": "on",
@@ -541,16 +591,27 @@ class OwlApps:
         with self.store.connect(write=True) as db:
             source = self.store._task(db, self.owner, task["id"])
             asked = db.execute(
-                "SELECT status FROM bot_app_needs WHERE source_task_id=? AND plugin_id=?",
+                "SELECT status,reason FROM bot_app_needs WHERE source_task_id=? AND plugin_id=?",
                 (source["id"], args.app),
             ).fetchone()
-            if asked is not None and asked["status"] == "dismissed":
+            declined = asked is not None and asked["status"] == "dismissed"
+            if not asked and not args.requested_by_person:
+                declined = (
+                    db.execute(
+                        "SELECT 1 FROM bot_app_needs n JOIN tasks t ON t.id=n.source_task_id "
+                        "WHERE t.chat_id=? AND n.bot_id=? AND n.plugin_id=? AND n.status='dismissed' LIMIT 1",
+                        (source["chat_id"], source["bot_id"], args.app),
+                    ).fetchone()
+                    is not None
+                )
+            if declined:
                 return {
                     "app": name,
                     "status": "declined",
                     "next_step": f"The person chose not to use {name} for this request. Do what "
                     "you can without it and say plainly what that leaves undone.",
                 }
+            reason = asked["reason"] if asked else " ".join(args.reason.split())
             if asked is None:
                 need_id = uid()
                 db.execute(
@@ -563,7 +624,7 @@ class OwlApps:
                         source["id"],
                         args.app,
                         name,
-                        " ".join(args.reason.split()),
+                        reason,
                         state,
                         now,
                         now,
@@ -577,10 +638,7 @@ class OwlApps:
             "app": name,
             "status": "card_shown",
             "state": state,
-            "next_step": "A card in this chat asks the person to "
-            + ("turn " + name + " on for you" if state == "off" else "connect " + name)
-            + ". Tell them in one short line what you need it for, then end your reply. The "
-            "request carries on by itself once they do; don't ask them to send it again.",
+            "reason": reason,
         }
 
     @staticmethod
@@ -604,7 +662,23 @@ class OwlApps:
         }
 
     def decide(self, bot_id: str, need_id: str, data: AppNeedDecision) -> dict:
-        reachable, apps = self.need_catalog(bot_id)
+        # A fresh account listing can involve the network. Only check the requested app and
+        # keep that I/O outside the write transaction. Recheck the card's revision inside it.
+        with self.store.connect() as db:
+            self.store._bot(db, self.owner, bot_id)
+            target = db.execute(
+                "SELECT plugin_id,status FROM bot_app_needs WHERE id=? AND bot_id=?",
+                (need_id, bot_id),
+            ).fetchone()
+        if target is None:
+            raise NotFound("App request not found.")
+        reachable, apps = (
+            self.need_catalog(
+                bot_id, check_tools=(target["plugin_id"],), target=target["plugin_id"]
+            )
+            if data.action != "dismiss" and target["status"] in OPEN_NEEDS
+            else (False, [])
+        )
         connected = {app["plugin_id"]: app for app in apps if app["connected"]} if reachable else {}
         with self.store.connect(write=True) as db:
             self.store._bot(db, self.owner, bot_id)
@@ -624,25 +698,45 @@ class OwlApps:
                 return self.public(row)
             if row["status"] not in OPEN_NEEDS or row["revision"] != data.expected_revision:
                 raise Conflict("This app request changed. Review its current state.")
-            if data.action == "dismiss":
-                self._status(db, need_id, "dismissed")
-            elif data.action == "use_account":
-                current = connected.get(row["plugin_id"])
-                if (
-                    row["status"] != "connecting"
-                    or not row["plugin_id"].startswith("hub.")
-                    or not current
-                    or not data.connection_id
-                    or current.get("connection_id") != data.connection_id
-                ):
+            if data.action != "dismiss" and not reachable:
+                raise ConnectionUnavailable("The app's connection could not be checked. Try again.")
+            current = connected.get(row["plugin_id"])
+            if data.action == "use_account" and (
+                not row["plugin_id"].startswith("hub.")
+                or not current
+                or not data.connection_id
+                or current.get("connection_id") != data.connection_id
+                or (row["status"] == "pending" and data.expected_grant_revision is None)
+                or (
+                    data.expected_grant_revision is not None
+                    and current.get("grant_revision") != data.expected_grant_revision
+                )
+            ):
+                raise Conflict("The selected account changed. Review it again before continuing.")
+            if current and data.action != "dismiss":
+                state = current.get("tool_state", "ready")
+                if state == "empty":
+                    raise NoAppTools(
+                        "This account has no available operations with the current access."
+                    )
+                if state == "changed":
                     raise Conflict(
                         "The selected account changed. Review it again before continuing."
                     )
+                if state == "unavailable":
+                    raise ConnectionUnavailable(
+                        "The app's available operations could not be checked. Try again."
+                    )
+            if data.action == "dismiss":
+                self._status(db, need_id, "dismissed")
+            elif data.action == "use_account":
                 db.execute(
                     "INSERT INTO hub_need_accounts VALUES(?,?) ON CONFLICT(need_id) DO UPDATE SET connection_id=excluded.connection_id",
                     (need_id, data.connection_id),
                 )
-                self._resume(db, row, "connected", connection_id=data.connection_id)
+                self._resume(
+                    db, row, "turned_on" if row["state"] == "off" else "connected", account=current
+                )
             elif row["plugin_id"] in connected and self._matches_account(
                 db, row, connected[row["plugin_id"]]
             ):
@@ -650,7 +744,7 @@ class OwlApps:
                     db,
                     row,
                     "turned_on" if row["state"] == "off" else "connected",
-                    connection_id=connected[row["plugin_id"]].get("connection_id"),
+                    account=current,
                 )
             elif data.action == "turn_on" and row["state"] == "not_connected":
                 raise Conflict(
@@ -706,20 +800,24 @@ class OwlApps:
     def resume_hub_connections(self, stopping=lambda: False):
         """Only probe the broker for people who pressed Connect; coalesce work for each Owl."""
         with self.store.connect() as db:
-            bots = db.execute(
-                "SELECT DISTINCT n.bot_id FROM bot_app_needs n JOIN bots b ON b.id=n.bot_id "
+            watched = db.execute(
+                "SELECT DISTINCT n.bot_id,n.plugin_id FROM bot_app_needs n JOIN bots b ON b.id=n.bot_id "
                 "WHERE b.owner=? AND b.archived_at IS NULL AND n.plugin_id LIKE 'hub.%' AND n.status='connecting'",
                 (self.owner,),
             ).fetchall()
-        for bot in bots:
+        by_bot = {}
+        for bot_id, plugin_id in watched:
+            by_bot.setdefault(bot_id, set()).add(plugin_id)
+        for bot_id, plugin_ids in by_bot.items():
             if stopping():
                 return
-            bot_id = bot[0]
-            _, apps = self.need_catalog(bot_id)
+            _, apps = self.need_catalog(bot_id, check_tools=plugin_ids)
             connected = {
                 app["plugin_id"]: app
                 for app in apps
-                if app["plugin_id"].startswith("hub.") and app["connected"]
+                if app["plugin_id"] in plugin_ids
+                and app["connected"]
+                and app.get("tool_state", "ready") == "ready"
             }
             with self.store.connect(write=True) as db:
                 for need in db.execute(
@@ -727,7 +825,7 @@ class OwlApps:
                 ).fetchall():
                     app = connected.get(need["plugin_id"])
                     if app and self._matches_account(db, need, app) and not self._queue_full(db):
-                        self._resume(db, need, "connected", connection_id=app.get("connection_id"))
+                        self._resume(db, need, "connected", account=app)
 
     def _status(self, db, need_id: str, status: str, resume_task_id: str | None = None):
         db.execute(
@@ -746,7 +844,7 @@ class OwlApps:
             >= MAX_QUEUED
         )
 
-    def _resume(self, db, need, how: str, *, connection_id=None) -> None:
+    def _resume(self, db, need, how: str, *, account=None) -> None:
         """Turn the app on for the owl and carry its request on, as one change."""
         self._set(db, need["bot_id"], need["plugin_id"], True)
         source = self.store._task(db, self.owner, need["source_task_id"])
@@ -769,6 +867,12 @@ class OwlApps:
                 raise LimitReached("The task queue is full. Wait for tasks to finish.")
             bot = self.store._bot(db, self.owner, source["bot_id"])
             task_id, now = uid(), time.time()
+            ready = {"plugin_id": need["plugin_id"], "name": need["name"], "how": how}
+            if account and account.get("connection_id"):
+                ready["connection_id"] = account["connection_id"]
+                if account.get("grant_revision") is not None:
+                    # The portable app_ready record stores string values.
+                    ready["grant_revision"] = str(account["grant_revision"])
             # The person carried its request on: an archived owl comes back (Store._bring_back).
             if bot["archived_at"] is not None:
                 self.store._bring_back(db, bot["id"], now)
@@ -790,12 +894,8 @@ class OwlApps:
                             "reply_review_enabled": self.store._reply_review_enabled(
                                 db, self.owner
                             ),
-                            "app_ready": {
-                                "plugin_id": need["plugin_id"],
-                                "name": need["name"],
-                                "how": how,
-                                **({"connection_id": connection_id} if connection_id else {}),
-                            },
+                            "app_ready": ready,
+                            **continued_lead_work(source["config"]),
                         }
                     ),
                     now,
@@ -820,20 +920,24 @@ class OwlPlugins:
 
     def plugins(self) -> list[Any]:
         """The desktop app's plugins while it answers, and the More apps, on for this owl."""
-        off = self.apps.switched_off(self.bot_id)
-        return [
-            plugin
-            for plugin in [*self.apps.hub.plugins(), *self.apps.more(self.bot_id, refresh=True)]
-            if plugin.plugin_id not in off
-        ]
+        plugins = [*self.apps.hub.plugins(), *self.apps.more(self.bot_id, refresh=True)]
+        off = self.apps.switched_off(self.bot_id, [plugin.plugin_id for plugin in plugins])
+        return [plugin for plugin in plugins if plugin.plugin_id not in off]
 
     def require_on(self, plugin_id: str, name: str) -> None:
-        if plugin_id in self.apps.switched_off(self.bot_id):
+        if plugin_id in self.apps.switched_off(self.bot_id, (plugin_id,)):
             raise AppSwitchedOff(plugin_id, name)
 
     def still_on(self, tools: dict[str, Any]) -> dict[str, Any]:
         """``tools`` without the plugin tools of apps switched off for this owl since."""
-        off = self.apps.switched_off(self.bot_id)
+        off = self.apps.switched_off(
+            self.bot_id,
+            {
+                tool.metadata["plugin_id"]
+                for tool in tools.values()
+                if tool.metadata.get("plugin_id")
+            },
+        )
         return {
             name: tool
             for name, tool in tools.items()
@@ -893,44 +997,81 @@ class OwlPlugins:
         return named
 
     def need_tools(self, task: dict) -> dict[str, Any]:
-        """need_app, while the app answers and some app it named is off here or not connected."""
+        """Offer connection requests and directory lookup within this task's account."""
         from ..agent.tool_definition import ToolDef
 
         reachable, apps = self.apps.need_catalog(self.bot_id)
-        if not reachable:
+        search = getattr(self.apps.more_apps, "search", None)
+        if not reachable and search is None:
             return {}
-        off = self.apps.switched_off(self.bot_id)
-        wanted = [app for app in apps if not app["connected"] or app["plugin_id"] in off]
-        if not wanted:
+        off = self.apps.switched_off(self.bot_id, [app["plugin_id"] for app in apps])
+        wanted = [
+            app for app in apps if reachable and (not app["connected"] or app["plugin_id"] in off)
+        ]
+        if not wanted and search is None:
             return {}
         listed = "; ".join(
             f"{app['name']} ({app['plugin_id']}): "
             + ("off for you" if app["connected"] else "not connected in Alysis")
             for app in wanted
         )
-        return {
-            NEED_TOOL: ToolDef(
-                name=NEED_TOOL,
+        tools = {}
+        found: dict[str, str] = {}
+        if search is not None:
+
+            def find_apps(arguments):
+                query = AppSearch.model_validate(arguments).query
+                try:
+                    matches = search(self.bot_id, query)
+                except HubAppsError as error:
+                    return {"status": error.reason, "message": str(error)}
+                found.update((row["app"], row["name"]) for row in matches)
+                return {"apps": matches}
+
+            tools["find_apps"] = ToolDef(
+                name="find_apps",
                 description=(
-                    "Show the person a card in this chat to turn on or connect an app the current "
-                    "request needs, instead of using that service's website, another way round or "
-                    "saying you can't. Apps you can't use now: "
-                    + listed
-                    + ". Give the app's id and, in the person's language, one short sentence on "
-                    "why the request needs it. Then tell the person in one short line and end "
-                    "your reply: the request carries on by itself once they turn it on or connect "
-                    "it. Use it only for an app the current request needs."
+                    "Find an app by product name in the person's Alysis app directory when the "
+                    "needed service is missing from your tools. Search with the app name only. "
+                    "Check here before saying a service is unavailable or opening its website. "
+                    "If the person asked to use a matching app, show its connection card. "
+                    "For a substitute or an app you suggest, explain what it can do and any "
+                    "limits in one sentence and wait for agreement. Respect dismissed offers. "
+                    "Ask which app they mean if the matches are ambiguous."
                 ),
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "app": {"type": "string", "enum": [app["plugin_id"] for app in wanted]},
-                        "reason": {"type": "string", "maxLength": 300},
-                    },
-                    "required": ["app", "reason"],
-                    "additionalProperties": False,
-                },
-                run=lambda arguments: self.apps.need(task, arguments),
-                metadata={"tool_type": "connector", "app_need": True, "read_only": True},
+                parameters=AppSearch.model_json_schema(),
+                run=find_apps,
+                metadata={"tool_type": "connector", "read_only": True},
             )
-        }
+        app_parameter: dict[str, Any] = {"type": "string"}
+        if search is None:
+            app_parameter["enum"] = [app["plugin_id"] for app in wanted]
+        tools[NEED_TOOL] = ToolDef(
+            name=NEED_TOOL,
+            description=(
+                "Show the person a card in this chat to turn on or connect an app the current "
+                "request needs, instead of using that service's website, another way round or "
+                "saying you can't. "
+                + (f"Apps you can't use now: {listed}. " if listed else "")
+                + ("For other apps, first look up the exact id with find_apps. " if search else "")
+                + "Call alone for an app the person requested or agreed to use. Give its id "
+                "and one short sentence in their language describing the benefit. The card "
+                "itself asks and ends the turn. Omit setup directions, links and secrets."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "app": app_parameter,
+                    "reason": {"type": "string", "maxLength": 300},
+                    "requested_by_person": {
+                        "type": "boolean",
+                        "description": "True only if the person explicitly asked for this app or accepted this offer.",
+                    },
+                },
+                "required": ["app", "reason"],
+                "additionalProperties": False,
+            },
+            run=lambda arguments: self.apps.need(task, arguments, found=found),
+            metadata={"tool_type": "connector", "app_need": True, "read_only": True},
+        )
+        return tools

@@ -22,6 +22,8 @@ from docx.shared import Inches, Pt, RGBColor, Twips
 from lxml import etree
 
 from . import charts
+from .source_links import source_url
+from .word_links import HYPERLINK_REL, paragraph_sources
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 NS = {"w": W}
@@ -40,6 +42,13 @@ GUIDE = {
         "blocks": [
             {"kind": "heading", "text": "Overview", "level": 1},
             {"kind": "paragraph", "text": "Draft text. Ελληνικό κείμενο."},
+            {
+                "kind": "paragraph",
+                "runs": [
+                    {"text": "Source: "},
+                    {"text": "Decision record", "url": "https://example.invalid/decisions/1"},
+                ],
+            },
             {"kind": "table", "rows": [["Item", "Value"], ["Total", "10"]]},
         ],
     },
@@ -63,6 +72,10 @@ GUIDE = {
     "limits": [
         "Create: 1-200 blocks; heading levels 1-9; tables 1-200 rows and 1-8 columns; charts as in chart.",
         "The optional title is inserted as the first paragraph.",
+        "Paragraphs and headings accept either text or 1-256 inline runs. Table cells accept a "
+        "string or an object with runs. Each run has text and an optional absolute http, https "
+        "or mailto URL. Use labels and URLs observed in the supplied material. Inspect lists "
+        "each supported external source with its visible label.",
         "Inspect: main-body/table paragraphs only; headers, footers, notes and images are not extracted. Charts are listed with their kind, title and series.",
         "Edit: 1-100 inline replacements, one per editable paragraph, each find occurs exactly once.",
         "Edits require both source and paragraph SHA-256; unsupported complex selections fail.",
@@ -311,13 +324,32 @@ def _metadata(data: bytes, parts: dict | None = None) -> dict:
     parts = _parts(data) if parts is None else parts
     root = _xml(parts[DOC_PART])
     restriction = _document_edit_restriction(parts, root)
+    rels = parts.get("word/_rels/document.xml.rels")
+    targets = (
+        {
+            rel.get("Id"): rel.get("Target")
+            for rel in _xml(rels)
+            if rel.get("Type") == HYPERLINK_REL and rel.get("TargetMode") == "External"
+        }
+        if rels
+        else {}
+    )
     records = []
     characters = 0
+    url_characters = 0
     paragraphs = _paragraphs(root)
     for index, paragraph in enumerate(paragraphs, 1):
         text = _paragraph_text(paragraph)
+        links = []
+        if (
+            next(paragraph.iter(qn("w:hyperlink"), qn("w:fldSimple"), qn("w:fldChar")), None)
+            is not None
+        ):
+            visible, references = paragraph_sources(paragraph, targets)
+            links = [{"text": visible[ref.start : ref.end], "url": ref.url} for ref in references]
+            url_characters += sum(len(ref.url) for ref in references)
         characters += len(text)
-        if characters > MAX_CHARACTERS:
+        if characters + url_characters > MAX_CHARACTERS:
             raise ValueError("DOCX main-body text exceeds 1000000 characters")
         reason = restriction
         if reason is None:
@@ -332,6 +364,7 @@ def _metadata(data: bytes, parts: dict | None = None) -> dict:
                 "text_sha256": _digest(text.encode("utf-8")),
                 "editable": reason is None,
                 "edit_restriction": reason,
+                **({"links": links} if links else {}),
             }
         )
     warnings = [
@@ -497,6 +530,47 @@ def _add_chart(document, chart: charts.Chart, width: int, page_height: int) -> N
     document.add_paragraph().add_run()._r.append(drawing)
 
 
+def _validate_runs(runs: object, *, limit: int, empty: bool) -> tuple[str, int]:
+    if not isinstance(runs, list) or not 1 <= len(runs) <= 256:
+        raise ValueError("Provide 1-256 inline runs")
+    labels = []
+    characters = 0
+    url_characters = 0
+    for run in runs:
+        _object(run, {"text", "url"}, "inline run")
+        label = _text(run.get("text"), "run text", limit=limit, empty="url" not in run)
+        characters += len(label)
+        if characters > limit:
+            raise ValueError(f"Inline text exceeds {limit} characters")
+        labels.append(label)
+        if "url" in run:
+            url = source_url(run["url"])
+            if url is None:
+                raise ValueError("A source URL must be an absolute HTTP, HTTPS or mailto address")
+            _text(url, "source URL")
+            url_characters += len(url)
+    text = "".join(labels)
+    if not empty and not text.strip():
+        raise ValueError("A heading must include visible text")
+    return text, characters + url_characters
+
+
+def _write_runs(paragraph, runs: list[dict], *, bold: bool = False) -> None:
+    for spec in runs:
+        run = paragraph.add_run(spec["text"])
+        if bold:
+            run.bold = True
+        if "url" in spec:
+            link = OxmlElement("w:hyperlink")
+            link.set(
+                qn("r:id"), paragraph.part.relate_to(spec["url"], HYPERLINK_REL, is_external=True)
+            )
+            run.font.color.rgb = RGBColor.from_string("174A74")
+            run.underline = True
+            link.append(run._r)
+            paragraph._p.append(link)
+
+
 def create(spec: dict, output: Path, workspace: Path) -> dict:
     """Create an editable, text-led DOCX at a new staged output path."""
     _spec(spec, {"title", "blocks"})
@@ -508,6 +582,7 @@ def create(spec: dict, output: Path, workspace: Path) -> dict:
     characters = len(title or "")
     paragraph_count = int(title is not None)
     chart_specs = {}
+    table_texts = {}
     for number, block in enumerate(blocks, 1):
         if not isinstance(block, dict):
             raise ValueError("Each content block must be an object")
@@ -525,9 +600,19 @@ def create(spec: dict, output: Path, workspace: Path) -> dict:
         elif kind in ("paragraph", "heading"):
             paragraph_count += 1
             _object(
-                block, {"kind", "text", "level"} if kind == "heading" else {"kind", "text"}, "block"
+                block,
+                {"kind", "text", "runs", "level"}
+                if kind == "heading"
+                else {"kind", "text", "runs"},
+                "block",
             )
-            characters += len(_text(block.get("text"), "block text", empty=kind == "paragraph"))
+            if "runs" in block:
+                if "text" in block:
+                    raise ValueError("Provide either text or runs for a block")
+                _, size = _validate_runs(block["runs"], limit=100_000, empty=kind == "paragraph")
+                characters += size
+            else:
+                characters += len(_text(block.get("text"), "block text", empty=kind == "paragraph"))
             if kind == "heading" and (
                 type(block.get("level", 1)) is not int or not 1 <= block.get("level", 1) <= 9
             ):
@@ -544,10 +629,23 @@ def create(spec: dict, output: Path, workspace: Path) -> dict:
                 raise ValueError("A table needs 1-200 rows and 1-8 columns")
             width = len(rows[0])
             paragraph_count += len(rows) * width
+            table_texts[number] = []
             for row in rows:
                 if not isinstance(row, list) or len(row) != width:
                     raise ValueError("All table rows must have the same column count")
-                characters += sum(len(_text(cell, "cell", limit=5000, empty=True)) for cell in row)
+                row_texts = []
+                for cell in row:
+                    if isinstance(cell, dict):
+                        _object(cell, {"runs"}, "table cell")
+                        text, size = _validate_runs(cell.get("runs"), limit=5000, empty=True)
+                    else:
+                        text = _text(cell, "cell", limit=5000, empty=True)
+                        size = len(text)
+                    row_texts.append(text)
+                    characters += size
+                    if characters > MAX_CHARACTERS:
+                        raise ValueError("DOCX creation text exceeds 1000000 characters")
+                table_texts[number].append(row_texts)
         else:
             raise ValueError(f"Unsupported block kind: {kind}")
         if characters > MAX_CHARACTERS:
@@ -574,21 +672,26 @@ def create(spec: dict, output: Path, workspace: Path) -> dict:
             width = section.page_width - section.left_margin - section.right_margin
             height = section.page_height - section.top_margin - section.bottom_margin
             _add_chart(document, chart_specs[number], width, height)
-        elif block["kind"] == "heading":
-            document.add_heading(block["text"], level=block.get("level", 1))
-        elif block["kind"] == "paragraph":
-            document.add_paragraph(block["text"])
+        elif block["kind"] in ("heading", "paragraph"):
+            style = f"Heading {block.get('level', 1)}" if block["kind"] == "heading" else None
+            if "runs" in block:
+                _write_runs(document.add_paragraph(style=style), block["runs"])
+            else:
+                document.add_paragraph(block["text"], style)
         else:
             rows = block["rows"]
             table = document.add_table(rows=len(rows), cols=len(rows[0]))
             table.style = "Table Grid"
             _fit_columns(
                 table,
-                rows,
+                table_texts[number],
                 int((section.page_width - section.left_margin - section.right_margin) / 635),
             )
             for row_index, values in enumerate(rows):
                 for cell, value in zip(table.rows[row_index].cells, values, strict=True):
+                    if isinstance(value, dict):
+                        _write_runs(cell.paragraphs[0], value["runs"], bold=row_index == 0)
+                        continue
                     cell.text = value
                     if row_index == 0:
                         for run in cell.paragraphs[0].runs:

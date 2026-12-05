@@ -203,6 +203,9 @@ class ClarificationStore:
                         TaskInput(
                             message=data.answer,
                             request_id="clarification_" + question_id,
+                            assistant_direct_work=bool(
+                                source["config"].get("assistant_direct_work")
+                            ),
                         ),
                         bot_id=bot_id,
                     )["id"]

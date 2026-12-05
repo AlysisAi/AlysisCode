@@ -20,8 +20,9 @@ from ..error_text import sanitize_error_text_for_output
 from ..execution_deadline import DeadlineExhausted
 from ..failure_category import provider_unavailable_retry_reason
 from ..mcp.github_policy_json import arguments as github_policy_arguments
+from ..model_registry import catalog_openai_compat_option
 from ..provider_telemetry import ProviderCallTelemetryRecorder
-from ..provider_url import known_provider_key_from_base_url
+from ..provider_url import is_alysis_gateway_url, known_provider_key_from_base_url
 from ..reasoning_contracts import (
     ALWAYS_ON,
     OFF_EXPLICIT,
@@ -105,7 +106,7 @@ from .metadata import (
 from .metadata import (
     merge_provider_metadata as _merge_provider_metadata,
 )
-from .output_limit import chat_completion_hit_output_limit
+from .output_limit import DeclaredOutputLimit, chat_completion_hit_output_limit
 from .protocols import (
     OPENAI_COMPAT_PROTOCOL,
     ReasoningTraceCapability,
@@ -539,44 +540,33 @@ def _provider_key_from_base_url(base_url: str | None) -> str | None:
     return known_provider_key_from_base_url(base_url)
 
 
+def _serving_provider_key(*, base_url: str | None, provider_key: str | None) -> str:
+    # The gateway URL has a legacy DeepSeek classification for other callers.
+    if is_alysis_gateway_url(base_url):
+        return "alysis"
+    from_url = _provider_key_from_base_url(base_url)
+    if from_url:
+        return from_url
+    provider = _normalize_provider_key(provider_key)
+    if provider in {"dashscope", "qwen", "aliyun", "aliyuncs"}:
+        return "qwen"
+    return provider
+
+
 def _transport_provider_key(
     *,
     base_url: str | None,
     provider_key: str | None,
     model: str | None,
 ) -> str:
-    from_url = _provider_key_from_base_url(base_url)
-    # The hosted gateway now serves multiple vendors. GLM uses the Alysis
-    # contract so DeepSeek's thinking toggle and replay dialect cannot leak in.
-    if str(model or "").casefold() in {
-        "nemotron-3.5-super-vl",
-        "glm-5.3",
-        "reflection-beam",
-        "qwen3.8-2.4t",
-        "kimi-k3",
-        "kimi-k3.1-pro",
-        "gemini-4-carbon",
-        "glm-5.3-flash",
-        "minimax-m3.1-flash",
-        "muse-spark-open",
-        "mistral-large-4",
-        "mistral-large-4-0",
-    }:
-        from ..provider_url import is_alysis_gateway_url
-
-        if (
-            is_alysis_gateway_url(str(base_url or ""))
-            or _normalize_provider_key(provider_key) == "alysis"
-        ):
-            return "gemini" if str(model or "").casefold() == "gemini-4-carbon" else "alysis"
-    if from_url:
-        return from_url
-    normalized_provider = _normalize_provider_key(provider_key)
-    if normalized_provider:
-        if normalized_provider in {"dashscope", "qwen", "aliyun", "aliyuncs"}:
-            return "qwen"
-        return normalized_provider
-    return _normalize_provider_key(best_effort_provider_key(base_url=base_url, model=model))
+    serving_provider = _serving_provider_key(base_url=base_url, provider_key=provider_key)
+    if serving_provider == "alysis":
+        dialect = catalog_openai_compat_option(model, serving_provider, "transport")
+        if isinstance(dialect, str):
+            return dialect
+    return serving_provider or _normalize_provider_key(
+        best_effort_provider_key(base_url=base_url, model=model)
+    )
 
 
 def _reasoning_transport_provider_key(
@@ -960,7 +950,10 @@ def _provider_metadata_for_reasoning(
         )
     if _is_mistral_provider(provider_key):
         return _mistral_content_provider_metadata(message.get("content"))
-    if reasoning_contract_for(provider_key, model).replay_reasoning_content:
+    if (
+        reasoning_contract_for(provider_key, model).replay_reasoning_content
+        or catalog_openai_compat_option(model, provider_key, "requires_assistant_reasoning") is True
+    ):
         # Streaming display/legacy dialects may combine aliases. The generic
         # replay capability accepts only the actual reasoning_content field.
         source = message if reasoning_content_message is None else reasoning_content_message
@@ -1133,6 +1126,7 @@ def _message_for_transport(
     provider_key: str | None,
     reasoning_provider_key: str | None = None,
     model: str | None = None,
+    requires_assistant_reasoning: bool = False,
 ) -> dict[str, Any]:
     metadata = message.get(PROVIDER_METADATA_KEY)
     copied = strip_provider_metadata_from_message(message)
@@ -1146,7 +1140,10 @@ def _message_for_transport(
         )
         if _is_gemini_provider(provider_key):
             _reattach_gemini_tool_call_extra_content(copied, metadata)
-    if reasoning_contract_for(reasoning_provider_key, model).replay_reasoning_content:
+    if (
+        requires_assistant_reasoning
+        or reasoning_contract_for(reasoning_provider_key, model).replay_reasoning_content
+    ):
         protocol_state = (
             metadata.get(OPENAI_COMPAT_REASONING_METADATA_KEY)
             if isinstance(metadata, dict)
@@ -1202,33 +1199,39 @@ def _message_for_transport(
     return copied
 
 
-def _requires_initial_instructions(provider_key: str | None, model: str | None) -> bool:
-    return (provider_key == "alysis" and model in {"qwen3.8-2.4t", "reflection-beam"}) or (
-        provider_key == "together" and model == "reflection/Beam-1.0-501B-A23B"
-    )
-
-
 def _messages_for_transport(
     messages: list[dict[str, Any]],
     *,
     provider_key: str | None,
     reasoning_provider_key: str | None = None,
     model: str | None = None,
+    serving_provider_key: str | None = None,
 ) -> list[dict[str, Any]]:
+    if serving_provider_key is None:
+        serving_provider_key = provider_key
+    requires_assistant_reasoning = (
+        catalog_openai_compat_option(model, serving_provider_key, "requires_assistant_reasoning")
+        is True
+    )
     result = [
         _message_for_transport(
             message,
             provider_key=provider_key,
             reasoning_provider_key=reasoning_provider_key,
             model=model,
+            requires_assistant_reasoning=(
+                requires_assistant_reasoning and reasoning_provider_key == serving_provider_key
+            ),
         )
         for message in messages
         if isinstance(message, dict)
     ]
-    if _requires_initial_instructions(provider_key, model):
-        # These templates accept instructions only at the beginning (Beam can
-        # silently ignore later instructions). Preserve all host instructions
-        # in order, including completion checks, before adapting model history.
+    if (
+        catalog_openai_compat_option(model, serving_provider_key, "requires_initial_instructions")
+        is True
+    ):
+        # Preserve all host instructions in order, including completion checks,
+        # before adapting model history.
         instructions = [m for m in result if m.get("role") in {"system", "developer"}]
         if instructions:
             result = [
@@ -1239,9 +1242,7 @@ def _messages_for_transport(
                     ),
                 }
             ] + [m for m in result if m.get("role") not in {"system", "developer"}]
-    if (provider_key == "alysis" and model == "reflection-beam") or (
-        provider_key == "together" and model == "reflection/Beam-1.0-501B-A23B"
-    ):
+    if requires_assistant_reasoning:
         result = reflection_history_for_transport(result)
     return result
 
@@ -2115,16 +2116,19 @@ def _response_with_stream_restart_metadata(
     )
 
 
-class OpenAICompatClient:
+class OpenAICompatClient(DeclaredOutputLimit):
     supports_forced_tool_choice = True
+
+    def _serving_provider(self) -> str:
+        return _serving_provider_key(base_url=self.base_url, provider_key=self.provider_key)
 
     @property
     def preserves_late_system_message_position(self) -> bool:
-        return not _requires_initial_instructions(
-            _transport_provider_key(
-                base_url=self.base_url, provider_key=self.provider_key, model=self.model
-            ),
-            self.model,
+        return (
+            catalog_openai_compat_option(
+                self.model, self._serving_provider(), "requires_initial_instructions"
+            )
+            is not True
         )
 
     def __init__(
@@ -2151,6 +2155,7 @@ class OpenAICompatClient:
         provider_sleep_fn: Callable[[float], None] | None = None,
         provider_random_fn: Callable[[], float] | None = None,
         prompt_cache_policy_metadata: Mapping[str, Any] | None = None,
+        request_wide_system_notes_in_prefix: bool = False,
         route_identity: ProviderRouteIdentity | None = None,
         stream_no_progress_timeout_s: float = 240.0,
         stream_progress_clock: Callable[[], float] | None = None,
@@ -2172,6 +2177,7 @@ class OpenAICompatClient:
         self.prompt_cache_request_field_values = _safe_cache_request_field_values(
             prompt_cache_request_field_values
         )
+        self.request_wide_system_notes_in_prefix = request_wide_system_notes_in_prefix
         self.enable_thinking = enable_thinking
         self.reasoning_effort = str(reasoning_effort or "").strip().lower() or None
         self._transport = transport
@@ -2383,15 +2389,11 @@ class OpenAICompatClient:
 
     @property
     def prefers_deferred_tool_schemas(self) -> bool:
-        # The hosted admission bound includes both schema bytes and per-tool
-        # overhead. A full desktop catalog can exceed this route's envelope
-        # before the first user turn; keep optional tools discoverable instead.
         return (
-            self.model == "nemotron-3.5-super-vl"
-            and _transport_provider_key(
-                base_url=self.base_url, provider_key=self.provider_key, model=self.model
+            catalog_openai_compat_option(
+                self.model, self._serving_provider(), "prefers_deferred_tool_schemas"
             )
-            == "alysis"
+            is True
         )
 
     @property
@@ -2436,6 +2438,7 @@ class OpenAICompatClient:
             provider_key=transport_provider_key,
             reasoning_provider_key=reasoning_provider_key,
             model=self.model,
+            serving_provider_key=self._serving_provider(),
         )
         if CACHE_CONTROL_FIELD in active_cache_field_values:
             cache_policy = _compatible_cache_policy_metadata(
@@ -2461,12 +2464,7 @@ class OpenAICompatClient:
         tools: list[dict[str, Any]] | None = None,
     ) -> float:
         """Measure hosted admission pressure separately from token accounting."""
-        provider = _transport_provider_key(
-            base_url=self.base_url,
-            provider_key=self.provider_key,
-            model=self.model,
-        )
-        if provider != "alysis":
+        if self._serving_provider() != "alysis":
             return 0.0
         prompt_payload, _ = self._prompt_payload_for_estimation(messages, tools)
         # Control fields are small; reserve headroom for their exact wire shape.
@@ -2604,6 +2602,7 @@ class OpenAICompatClient:
                 provider_key=transport_provider_key,
                 reasoning_provider_key=reasoning_provider_key,
                 model=self.model,
+                serving_provider_key=self._serving_provider(),
             ),
         }
         if documented_temperature_reason is not None:
@@ -2846,9 +2845,17 @@ class OpenAICompatClient:
             payload["response_format"] = response_format
         requested_max_tokens = max_tokens
         if max_tokens is None:
-            # Once a reply was cut off at the provider's unstated default, later requests from
-            # this client name the larger allowance chosen then (_raise_output_allowance).
-            max_tokens = self._raised_output_allowance()
+            # The model's declared limit, or the larger allowance chosen after a reply was cut
+            # off (_raise_output_allowance): never the provider's unstated default.
+            named = [
+                limit
+                for limit in (
+                    self._raised_output_allowance(),
+                    self.declared_output_limit_for_model(),
+                )
+                if limit
+            ]
+            max_tokens = max(named) if named else None
         if max_tokens is not None:
             output_limit_field = (
                 "max_completion_tokens"
@@ -2907,7 +2914,7 @@ class OpenAICompatClient:
         if applied_sampling_fields:
             transport_metadata["sampling_fields_applied"] = list(applied_sampling_fields)
         payload = _sanitize_transport_value(payload)
-        if transport_provider_key == "alysis":
+        if self._serving_provider() == "alysis":
             validate_hosted_chat_capacity(payload)
         prompt_estimation_payload = {
             "messages": payload.get("messages", []),

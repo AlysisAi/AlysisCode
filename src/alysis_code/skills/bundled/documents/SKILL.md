@@ -14,6 +14,8 @@ Prefer `document_operation` for supported document actions; it uses the installe
 
 Use a hierarchy of real headings, readable tables and consistent typography appropriate to the document. A report's length and sections should follow its purpose, not a fixed template. Keep editable sources with requested deliverables; put temporary scripts and previews outside the deliverable folder.
 
+When a supplied source contains a relevant link, carry its observed destination and meaningful label into the Word report as a native hyperlink. Use inline runs in paragraphs, headings or table cells. Reopen and inspect the saved file to check that each citation still points to its source.
+
 Reopen the produced file and check the requested changes, key figures, source support and preservation requirements. If a renderer is available, render and inspect every page with `asset_view`; repair clipping, broken tables and pagination before delivery. Distinguish structural checks from rendered layout review, and disclose a missing renderer rather than claiming visual validation.
 
 Deliver the actual file with a concise account of its contents and any material unchecked requirement. File existence, successful creation, and an agent's own assertion are not evidence of content accuracy.

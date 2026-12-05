@@ -714,11 +714,14 @@ def _is_tool_result_user_message(message: dict[str, Any]) -> bool:
 
 def _anthropic_messages_from_messages(
     messages: list[dict[str, Any]],
-) -> tuple[str | list[dict[str, Any]] | None, list[dict[str, Any]]]:
+    *,
+    preserve_system_cache_prefix: bool = False,
+) -> tuple[str | list[dict[str, Any]] | None, list[dict[str, Any]], int | None]:
     system_parts: list[str] = []
     system_blocks: list[dict[str, Any]] = []
     anthropic_messages: list[dict[str, Any]] = []
     trailing_system_instruction = False
+    stable_system_blocks = None
 
     def _flush_system_parts() -> None:
         if not system_parts:
@@ -736,13 +739,23 @@ def _anthropic_messages_from_messages(
             trailing_system_instruction = False
         if role in {"system", "developer"}:
             content = message.get("content")
-            if _content_to_text(content).strip():
+            text = _content_to_text(content).strip()
+            if text:
                 trailing_system_instruction = True
+                if (
+                    preserve_system_cache_prefix
+                    and stable_system_blocks is None
+                    and anthropic_messages
+                ):
+                    # The gateway requires top-level system instructions. Split
+                    # at the first late instruction so the startup block can be
+                    # reused even when the late instructions change.
+                    _flush_system_parts()
+                    stable_system_blocks = len(system_blocks)
             if isinstance(content, list) and count_cache_control_blocks(content) > 0:
                 _flush_system_parts()
                 system_blocks.extend(_anthropic_blocks_from_content(content, role="system"))
                 continue
-            text = _content_to_text(content).strip()
             if text:
                 if system_blocks:
                     system_blocks.append({"type": "text", "text": text})
@@ -810,17 +823,23 @@ def _anthropic_messages_from_messages(
         system: str | list[dict[str, Any]] | None = system_blocks
     else:
         system = "\n\n".join(system_parts).strip() or None
-    return system, anthropic_messages
+    return system, anthropic_messages, stable_system_blocks
 
 
 def _anthropic_system_with_cache_control(
     system: str | list[dict[str, Any]] | None,
     *,
     cache_control: Mapping[str, Any] | None,
+    stable_system_blocks: int | None,
 ) -> tuple[str | list[dict[str, Any]] | None, bool]:
-    if not system or not isinstance(cache_control, Mapping):
+    if not system or stable_system_blocks == 0 or not isinstance(cache_control, Mapping):
         return system, False
-    if count_cache_control_blocks(system) > 0:
+    stable_system = (
+        system[:stable_system_blocks]
+        if isinstance(system, list) and stable_system_blocks is not None
+        else system
+    )
+    if count_cache_control_blocks(stable_system) > 0:
         return system, True
     cache_control_payload = copy.deepcopy(dict(cache_control))
     if isinstance(system, str):
@@ -838,7 +857,8 @@ def _anthropic_system_with_cache_control(
             True,
         )
     copied: list[dict[str, Any]] = [copy.deepcopy(block) for block in system]
-    for index in range(len(copied) - 1, -1, -1):
+    boundary = len(copied) if stable_system_blocks is None else stable_system_blocks
+    for index in range(boundary - 1, -1, -1):
         block = copied[index]
         if not isinstance(block, dict):
             continue
@@ -879,6 +899,7 @@ def _apply_anthropic_cache_control_plan(
     payload: dict[str, Any],
     cache_control: Mapping[str, Any] | None,
     cache_policy: dict[str, Any] | None,
+    stable_system_blocks: int | None,
 ) -> None:
     if not isinstance(cache_control, Mapping):
         return
@@ -895,18 +916,20 @@ def _apply_anthropic_cache_control_plan(
     explicit_slot_limit = _ANTHROPIC_MAX_CACHE_CONTROL_BREAKPOINTS - (1 if top_level_allowed else 0)
 
     system = payload.get("system")
-    if system and not ttl_conflict:
-        system_has_cache_control = count_cache_control_blocks(system) > 0
-        if not system_has_cache_control and explicit_block_count < explicit_slot_limit:
-            updated_system, added_system_cache_control = _anthropic_system_with_cache_control(
-                system,
-                cache_control=cache_control,
-            )
-            if added_system_cache_control:
-                payload["system"] = updated_system
-                explicit_block_count = count_explicit_cache_control_blocks(payload)
-        elif system_has_cache_control:
-            explicit_block_count = count_explicit_cache_control_blocks(payload)
+    # The startup marker can precede existing markers. Preserve their order and
+    # TTLs, including requests that deliberately mix long and short lifetimes.
+    if (
+        system
+        and explicit_block_count < explicit_slot_limit
+        and all(_cache_control_ttl(marker) == requested_ttl for marker in explicit_payloads)
+    ):
+        updated_system, has_system_cache_control = _anthropic_system_with_cache_control(
+            system,
+            cache_control=cache_control,
+            stable_system_blocks=stable_system_blocks,
+        )
+        if has_system_cache_control:
+            payload["system"] = updated_system
 
     if top_level_allowed:
         payload[CACHE_CONTROL_FIELD] = copy.deepcopy(dict(cache_control))
@@ -1702,7 +1725,9 @@ class AnthropicMessagesClient:
         if self._input_token_count_available is False:
             return None
         messages = gate_messages_for_provider_route(messages, self.route_identity)
-        system, anthropic_messages = _anthropic_messages_from_messages(messages)
+        system, anthropic_messages, stable_system_blocks = _anthropic_messages_from_messages(
+            messages, preserve_system_cache_prefix=self.prompt_cache_control_enabled
+        )
         tool_mapping = _anthropic_tools(
             tools,
             mode=self.web_search_mode,
@@ -1755,6 +1780,7 @@ class AnthropicMessagesClient:
                 self.prompt_cache_policy_metadata,
                 count_cache_plan.anthropic_cache_policy_metadata(),
             ),
+            stable_system_blocks=stable_system_blocks,
         )
         url = f"{self.base_url}/messages/count_tokens"
 
@@ -1853,7 +1879,10 @@ class AnthropicMessagesClient:
         if response_format is not None:
             raise LLMError("Anthropic Messages does not support response_format")
 
-        system, anthropic_messages = _anthropic_messages_from_messages(messages)
+        cache_control = plan.cache.anthropic_cache_control_payload()
+        system, anthropic_messages, stable_system_blocks = _anthropic_messages_from_messages(
+            messages, preserve_system_cache_prefix=cache_control is not None
+        )
         tool_mapping = _anthropic_tools(
             tools,
             mode=self.web_search_mode,
@@ -1892,7 +1921,6 @@ class AnthropicMessagesClient:
             payload["output_config"] = {"effort": thinking_plan.output_effort}
         if temperature_omit_reason is None:
             payload["temperature"] = self.temperature if temperature is None else float(temperature)
-        cache_control = plan.cache.anthropic_cache_control_payload()
         cache_policy = merge_cache_policy_metadata(
             self.prompt_cache_policy_metadata,
             plan.cache.anthropic_cache_policy_metadata(),
@@ -1961,6 +1989,7 @@ class AnthropicMessagesClient:
             payload=payload,
             cache_control=cache_control,
             cache_policy=cache_policy,
+            stable_system_blocks=stable_system_blocks,
         )
 
         def _prompt_estimation_payload(current_payload: Mapping[str, Any]) -> dict[str, Any]:

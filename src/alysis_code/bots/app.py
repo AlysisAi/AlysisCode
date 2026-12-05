@@ -52,6 +52,7 @@ from .desktop_connectors import (
     AppNeedDecision,
     CatalogInput,
     DesktopConnectors,
+    NoAppTools,
     OwlApps,
     OwlHubGrant,
     PluginChoice,
@@ -877,7 +878,12 @@ def create_app(
 
     @app.patch("/v1/bots/{bot_id}/app-needs/{need_id}")
     def decide_app_need(bot_id: str, need_id: str, data: AppNeedDecision):
-        result = owl_apps.decide(bot_id, need_id, data)
+        try:
+            result = owl_apps.decide(bot_id, need_id, data)
+        except NoAppTools as exc:
+            raise HTTPException(status_code=412, detail=str(exc)) from None
+        except ConnectionUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
         runtime.wake()
         return result
 
@@ -1005,6 +1011,7 @@ def create_app(
                 "owl_assignment_routines",
                 "owl_assistant",
                 "owl_assistant_create_owl",
+                "owl_assistant_direct_work",
                 "owl_assistant_screen_requests",
                 "owl_assistant_assign_existing",
                 *(["owl_assignment_web_research"] if web_tools_available() else []),

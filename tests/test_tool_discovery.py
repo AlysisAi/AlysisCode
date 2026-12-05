@@ -1,15 +1,26 @@
 import copy
+import io
 from dataclasses import replace
 
 import pytest
 from test_batching_guidance_delivery import (
     _isolated_offline_environment as _isolated_offline_environment,
 )
+from test_ide_stdio_bridge import _send_bridge_request, _wait_for_job_workers
 from test_read_ledger_delivery_boundary import _Client, _response, _session
 
+from alysis_code.agent import session as session_module
 from alysis_code.agent.llm_calls import _registered_tool_schema_list
+from alysis_code.agent.prompt_context import request_model_identity
 from alysis_code.agent.tool_discovery import install_tool_discovery
 from alysis_code.agent.tools_assembly import ToolDef
+from alysis_code.cli_impl.commands import welcome
+from alysis_code.config import AppConfig
+from alysis_code.context.tool_schema_budgeter import (
+    DEFAULT_TOOL_SCHEMA_BUDGET_TOKENS,
+    tool_schema_token_total,
+)
+from alysis_code.ide import stdio_bridge
 from alysis_code.llm.types import LLMResponse, ToolCall
 
 
@@ -44,8 +55,194 @@ def test_session_installs_bounded_discovery_for_client_capacity_preference(tmp_p
         session.close()
 
 
+def test_model_refresh_keeps_the_exclusive_host_tool_surface(tmp_path, monkeypatch):
+    client = _Client([])
+    client.prefers_deferred_tool_schemas = True
+    host_tool = tool("host_inventory")
+    session = _session(tmp_path, monkeypatch, client, tools_override={host_tool.name: host_tool})
+    try:
+        assert session.tools == {host_tool.name: host_tool}
+        original_tool_list = session.tool_list
+        welcome._rebuild_session_tools_for_mode(session=session, mode=session.mode)
+        assert session.tools == {host_tool.name: host_tool}
+        assert session.tool_list is original_tool_list
+    finally:
+        session.close()
+
+
 def names(tools):
     return [schema["function"]["name"] for schema in _registered_tool_schema_list(tools, [])]
+
+
+def test_large_ide_catalog_discovers_optional_tools_through_normal_dispatch(tmp_path, monkeypatch):
+    original_build_tools = session_module.build_tools
+    original_schema_tokens = []
+
+    def build_large_catalog(**kwargs):
+        tools = original_build_tools(**kwargs)
+        for index in range(30):
+            name = f"optional_inventory_operation_{index}"
+            tools[name] = tool(
+                name, "Inventory lookup and reporting operation. " * 33, tool_type="builtin"
+            )
+        original_schema_tokens.append(
+            tool_schema_token_total([tool_def.as_openai_tool() for tool_def in tools.values()])
+        )
+        return tools
+
+    guard_calls = []
+
+    class Guard:
+        def __init__(self, guard):
+            self.guard = guard
+
+        def check_tool_call(self, tool_name, arguments, *, resolve_rel_path=None):
+            guard_calls.append((tool_name, arguments.get("max_items")))
+            self.guard.check_tool_call(tool_name, arguments, resolve_rel_path=resolve_rel_path)
+
+    class RecordingClient(_Client):
+        def __init__(self):
+            super().__init__(
+                [
+                    _response(
+                        ToolCall(id="find", name="tool_search", arguments={"names": ["repo_map"]})
+                    ),
+                    _response(ToolCall(id="map", name="repo_map", arguments={"max_items": 1})),
+                    LLMResponse(content="Ελέγχθηκε η δομή του έργου.", tool_calls=[], raw={}),
+                ]
+            )
+            self.schemas = []
+            self.messages = []
+
+        def chat(self, **kwargs):
+            self.schemas.append(copy.deepcopy(kwargs["tools"]))
+            self.messages.append(copy.deepcopy(kwargs["messages"]))
+            return super().chat(**kwargs)
+
+    monkeypatch.setattr(session_module, "build_tools", build_large_catalog)
+    monkeypatch.setattr(welcome, "build_tools", build_large_catalog)
+    client = RecordingClient()
+    initial_identity = request_model_identity(client)
+    replacement_model = "other-work-model"
+    monkeypatch.setattr(session_module, "_make_session_llm_client", lambda **_kwargs: client)
+    config = AppConfig(model=client.model, routing_mode="code_only", skills_enabled=False)
+    config.extra_fields = {
+        "model_metadata_overrides": {
+            "models": {
+                model: {
+                    "context_window_tokens": 128_000,
+                    "max_output_tokens": 4096,
+                }
+                for model in (client.model, replacement_model)
+            }
+        }
+    }
+    monkeypatch.setattr(stdio_bridge, "load_config", lambda: config)
+
+    def create_agent(**kwargs):
+        kwargs["tool_dispatch_guard"] = Guard(kwargs["tool_dispatch_guard"])
+        kwargs["api_key_override"] = "unused-local-key"
+        return session_module.create_session(**kwargs, enable_compaction=False)
+
+    out = io.StringIO()
+    bridge = stdio_bridge.StdioBridge(stdout=out, create_session_fn=create_agent)
+    try:
+        created = _send_bridge_request(
+            bridge,
+            out,
+            "session.create",
+            {
+                "workspace": str(tmp_path),
+                "mode": "readonly",
+                "max_steps": 5,
+            },
+        )
+        assert created["ok"] is True, created
+        session_id = created["result"]["session_id"]
+        sent = _send_bridge_request(
+            bridge,
+            out,
+            "chat.send",
+            {
+                "session_id": session_id,
+                "message": "Έλεγξε τη δομή του έργου.",
+            },
+        )
+        assert sent["ok"] is True, sent
+        _wait_for_job_workers(bridge)
+        initial_names, discovered_names, *_ = [
+            {schema["function"]["name"] for schema in schemas} for schemas in client.schemas
+        ]
+        assert {
+            "tool_search",
+            "fs_read",
+            "capability_status",
+        } <= initial_names
+        assert "repo_map" not in initial_names and "repo_map" in discovered_names
+        assert ("repo_map", 1) in guard_calls
+        assert tool_schema_token_total(client.schemas[0]) < DEFAULT_TOOL_SCHEMA_BUDGET_TOKENS
+        assert original_schema_tokens[0] > DEFAULT_TOOL_SCHEMA_BUDGET_TOKENS
+        assert {"shell_run", "document_operation"}.isdisjoint(initial_names | discovered_names)
+        assert all(
+            messages[0] == {"role": "system", "content": initial_identity}
+            for messages in client.messages
+        )
+
+        switched = _send_bridge_request(
+            bridge, out, "session.setMode", {"session_id": session_id, "mode": "review"}
+        )
+        assert switched["ok"] is True, switched
+        agent = bridge._sessions[session_id].agent_session
+        review_names = {schema["function"]["name"] for schema in agent.tool_list}
+        assert {"tool_search", "shell_run", "document_operation"} <= review_names
+        assert "repo_map" not in review_names
+        assert tool_schema_token_total(agent.tool_list) < DEFAULT_TOOL_SCHEMA_BUDGET_TOKENS
+
+        refreshed = _send_bridge_request(
+            bridge, out, "session.setModel", {"session_id": session_id, "model": replacement_model}
+        )
+        assert refreshed["ok"] is True, refreshed
+        client.responses.extend(
+            [
+                _response(
+                    ToolCall(id="find-new", name="tool_search", arguments={"names": ["repo_map"]})
+                ),
+                _response(ToolCall(id="map-new", name="repo_map", arguments={"max_items": 2})),
+                LLMResponse(content="Η δομή επανελέγχθηκε.", tool_calls=[], raw={}),
+            ]
+        )
+        second_turn_start = len(client.schemas)
+        sent = _send_bridge_request(
+            bridge, out, "chat.send", {"session_id": session_id, "message": "Έλεγξε ξανά."}
+        )
+        assert sent["ok"] is True, sent
+        _wait_for_job_workers(bridge)
+        assert (
+            tool_schema_token_total(client.schemas[second_turn_start])
+            < DEFAULT_TOOL_SCHEMA_BUDGET_TOKENS
+        )
+        assert ("repo_map", 2) in guard_calls
+        assert client.model == replacement_model
+        assert client.messages[second_turn_start][0] == {
+            "role": "system",
+            "content": request_model_identity(client),
+        }
+        assert all(message.get("content") != initial_identity for message in agent.messages)
+        assert all(
+            message.get("content") != request_model_identity(client) for message in agent.messages
+        )
+    finally:
+        bridge.close()
+
+
+def test_eager_schema_budget_does_not_count_already_deferred_connectors():
+    tools = {
+        "browse": tool("browse", tool_type="builtin"),
+        "inventory": tool("inventory", "Inventory reference. " * 200),
+    }
+    original_eager_size = tool_schema_token_total([tools["browse"].as_openai_tool()])
+    install_tool_discovery(tools, eager_schema_budget_tokens=original_eager_size)
+    assert set(names(tools)) == {"browse", "tool_search"}
 
 
 def test_discovery_loads_only_results_and_preserves_registration():
@@ -60,6 +257,80 @@ def test_discovery_loads_only_results_and_preserves_registration():
     assert tools["0"].run({}) == {"observed": "0"}
     with pytest.raises(ValueError, match="unavailable"):
         tools["tool_search"].run({"names": ["not_authorized"]})
+
+
+def test_asking_for_a_tool_already_offered_says_so_instead_of_calling_it_unknown():
+    # A host's server partly up front: the model asks for its tools by name, one of which it
+    # already has. Told that one was unknown, a model concluded the action couldn't be done.
+    tools = {
+        "mcp__crm__create_note": tool("mcp__crm__create_note", "Δημιουργεί σημείωση"),
+        "mcp__crm__delete_note": tool("mcp__crm__delete_note", "Deletes a note"),
+        "mcp__crm__list_notes": tool("mcp__crm__list_notes", "Lists notes"),
+    }
+    tools["mcp__crm__create_note"].metadata["schema_up_front"] = True
+    install_tool_discovery(tools, declared_tool_limit=128)
+    assert set(names(tools)) == {"tool_search", "mcp__crm__create_note"}
+    result = tools["tool_search"].run({"names": ["mcp__crm__create_note", "mcp__crm__delete_note"]})
+    assert [entry["name"] for entry in result["tools"]] == ["mcp__crm__delete_note"]
+    assert [entry["name"] for entry in result["already_available"]] == ["mcp__crm__create_note"]
+    assert "already_available" in result["guidance"]
+    assert set(names(tools)) == {"tool_search", "mcp__crm__create_note", "mcp__crm__delete_note"}
+    # Asking only for a tool already offered keeps what an earlier search loaded.
+    again = tools["tool_search"].run({"names": ["mcp__crm__create_note"]})
+    assert again["tools"] == []
+    assert [entry["name"] for entry in again["already_available"]] == ["mcp__crm__create_note"]
+    assert "mcp__crm__delete_note" in names(tools)
+    # A name no server offers is still refused.
+    with pytest.raises(ValueError, match="unavailable"):
+        tools["tool_search"].run({"names": ["mcp__crm__send_to_everyone"]})
+
+
+@pytest.mark.parametrize(
+    ("tool_type", "policy"),
+    [("builtin", {"defer_builtin_schemas": True}), ("mcp", {"declared_tool_limit": 128})],
+)
+def test_empty_search_keeps_the_bounded_page_until_another_tool_is_selected(tool_type, policy):
+    tools = {name: tool(name, tool_type=tool_type) for name in ("inventory", "mapping")}
+    install_tool_discovery(tools, **policy)
+    search = tools["tool_search"]
+    search.run({"names": ["inventory"]})
+    generation = search.metadata["discovery_state"]["generation"]
+
+    assert search.run({"query": "zqxvunknown"})["matched_count"] == 0
+    assert search.run({"names": ["inventory"], "offset": 1})["tools"] == []
+    assert set(names(tools)) == {"tool_search", "inventory"}
+    assert search.metadata["discovery_state"]["generation"] == generation
+
+    search.run({"names": ["mapping"]})
+    assert set(names(tools)) == {"tool_search", "mapping"}
+    assert search.metadata["discovery_state"]["generation"] == generation + 1
+
+
+def test_discovery_rebuild_uses_the_new_filtered_catalog_and_handler():
+    scope = ("test-route", "readonly", False)
+    old = {name: tool(name) for name in ("retained", "changed", "removed")}
+    install_tool_discovery(old, defer_builtin_schemas=True, scope=scope)
+    old["tool_search"].run({"names": ["retained", "changed", "removed"]})
+
+    fresh = {
+        "retained": replace(tool("retained"), run=lambda _: {"new_handler": True}),
+        "changed": tool("changed", "Changed schema description"),
+        "new": tool("new"),
+    }
+    install_tool_discovery(fresh, defer_builtin_schemas=True, scope=scope, previous_tools=old)
+    assert set(names(fresh)) == {"tool_search", "retained"}
+    assert fresh["retained"].run({}) == {"new_handler": True}
+    with pytest.raises(ValueError, match="unavailable"):
+        fresh["tool_search"].run({"names": ["removed"]})
+
+    switched = {"retained": tool("retained")}
+    install_tool_discovery(
+        switched,
+        defer_builtin_schemas=True,
+        scope=("other-route", "readonly", False),
+        previous_tools=fresh,
+    )
+    assert names(switched) == ["tool_search"]
 
 
 def test_search_supports_unicode_and_keeps_existing_discovery_entrypoints():

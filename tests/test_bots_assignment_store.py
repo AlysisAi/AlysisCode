@@ -57,7 +57,7 @@ def test_assistant_owl_draft_is_retry_safe_and_available_only_after_completion(t
         TaskInput(message="Βρες ποια βάρδια χρειάζεται βοήθεια.", request_id=uuid4().hex),
     )
     draft = AssistantOwlDraftInput.model_validate(
-        reviewed_setup().model_dump(exclude={"request_id", "start_task", "playbook"})
+        reviewed_setup().model_dump(include=set(AssistantOwlDraftInput.model_fields))
     )
     assert store.claim(OWNER)["id"] == task["id"]
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -91,7 +91,7 @@ def test_assistant_can_only_choose_one_way_to_handle_the_turn(tmp_path, first):
     recipient = store.save_bot(OWNER, BotInput(name="Planner"))
     task, assignment = propose(store, assistant, recipient)
     draft = AssistantOwlDraftInput.model_validate(
-        reviewed_setup().model_dump(exclude={"request_id", "start_task", "playbook"})
+        reviewed_setup().model_dump(include=set(AssistantOwlDraftInput.model_fields))
     )
     questions = ClarificationStore(store, OWNER)
     if first == "question":

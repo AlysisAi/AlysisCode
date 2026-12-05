@@ -730,6 +730,11 @@ class CheckBacks:
                                 db, self.owner
                             ),
                             "check_back": start,
+                            **(
+                                {"assistant_direct_work": True}
+                                if self.store.lead_work_source(db, bot, row["source_task_id"])
+                                else {}
+                            ),
                         }
                     ),
                     now,

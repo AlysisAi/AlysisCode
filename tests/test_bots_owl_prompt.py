@@ -158,7 +158,10 @@ def test_it_is_the_same_bytes_for_every_turn_and_language(tmp_path):
 
 def test_a_route_that_declares_cache_control_gets_it():
     client = AnthropicMessagesClient(
-        base_url=ENDPOINT, api_key="k", model="cache-fixture", provider_key="anthropic"
+        base_url="https://api.anthropic.com/v1",
+        api_key="k",
+        model="cache-fixture",
+        provider_key="anthropic",
     )
     assert client.prompt_cache_control_enabled is False
     policy = owl_prompt.use_prompt_cache(client, owl_id="owl-1")
@@ -168,7 +171,10 @@ def test_a_route_that_declares_cache_control_gets_it():
 def test_a_cache_key_is_kept_per_owl():
     def key(owl_id):
         client = OpenAIResponsesClient(
-            base_url=ENDPOINT, api_key="k", model="cache-fixture", provider_key="openai"
+            base_url="https://api.openai.com/v1",
+            api_key="k",
+            model="cache-fixture",
+            provider_key="openai",
         )
         owl_prompt.use_prompt_cache(client, owl_id=owl_id)
         return client.prompt_cache_key
@@ -178,7 +184,9 @@ def test_a_cache_key_is_kept_per_owl():
 
 
 def test_a_route_without_a_declared_cache_gets_no_fields():
-    client = OpenAICompatClient(base_url=ENDPOINT, api_key="k", model="cache-fixture")
+    client = OpenAICompatClient(
+        base_url=ENDPOINT, api_key="k", model="gpt-4o", provider_key="openai"
+    )
     policy = owl_prompt.use_prompt_cache(client, owl_id="owl-1")
     assert policy.emitted_fields == () and client.prompt_cache_request_field_values == {}
 
@@ -186,7 +194,10 @@ def test_a_route_without_a_declared_cache_gets_no_fields():
 def test_turning_the_engine_cache_off_turns_it_off_for_owls(monkeypatch):
     monkeypatch.setenv("ALYSIS_PROMPT_CACHE_MODE", "off")
     client = AnthropicMessagesClient(
-        base_url=ENDPOINT, api_key="k", model="cache-fixture", provider_key="anthropic"
+        base_url="https://api.anthropic.com/v1",
+        api_key="k",
+        model="cache-fixture",
+        provider_key="anthropic",
     )
     assert owl_prompt.use_prompt_cache(client, owl_id="owl-1").status == "disabled"
     assert client.prompt_cache_control_enabled is False
@@ -227,7 +238,7 @@ def test_every_owl_request_carries_the_cache_marker(tmp_path, text):
         store,
         OWNER,
         lambda _: AnthropicMessagesClient(
-            base_url=ENDPOINT,
+            base_url="https://api.anthropic.com/v1",
             api_key="k",
             model="cache-fixture",
             provider_key="anthropic",

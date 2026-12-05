@@ -238,6 +238,15 @@ from ..prompt_context import (
     scrub_ephemeral_host_images,
 )
 from ..regression_baseline import _regression_baseline_enabled
+from ..reply_check import (
+    REPLY_CHECK_UNAVAILABLE_MESSAGE,
+    REPLY_FINAL,
+    ReplyCheckUnavailable,
+    log_position,
+    repair_feedback,
+    turn_reply_check,
+    unconfirmed_claim_note,
+)
 from ..reproduction_first import (
     REPRODUCTION_FIRST_CONDITIONAL_DIRECTIVE,
     TaskShape,
@@ -344,6 +353,7 @@ from ..verification_result import verification_result_for_model
 from .events import (
     _emit_assistant_message_events,
     _emit_message_delta_event,
+    _emit_reply_check_event,
     _emit_tool_call_completed_event,
     _emit_tool_call_progress_event,
     _emit_tool_call_started_event,
@@ -1515,6 +1525,7 @@ def run_turn(
     def _deliver_completed_children(
         *, step: int, draft_message: dict[str, Any] | None = None
     ) -> bool:
+        nonlocal last_visible_assistant_text
         scheduler = self.child_scheduler
         pending = getattr(scheduler, "pending_completion_notifications", None)
         acknowledge = getattr(scheduler, "acknowledge_completion_notifications", None)
@@ -1547,9 +1558,11 @@ def run_turn(
         # integrate the report before publishing its answer.
         if draft_message is not None:
             self.messages.append(draft_message)
-            self.store.append(
-                "assistant_message",
-                {"content": draft_message.get("content", ""), "message": draft_message},
+            last_visible_assistant_text = self._keep_assistant_draft(
+                text=str(draft_message.get("content") or ""),
+                message=draft_message,
+                prior_visible_text=last_visible_assistant_text,
+                streamed_text_emitted=streamed_text_emitted,
             )
         run_ids = [str(item["run_id"]) for item in notifications]
         self.store.append(
@@ -2893,6 +2906,26 @@ def run_turn(
     user_turn_id = None
     if peer_message is None:
         user_turn_id = self.store.append("user_message", log_payload)
+    # The answer is checked against this turn's own log, from just after the request, when the
+    # session's host asks for it (reply_check.py). The context it reads is the turn's added
+    # context, never part of the request.
+    reply_check = (
+        turn_reply_check(
+            self,
+            request=str(instruction or ""),
+            context=ephemeral_turn_user_messages,
+            log_start=log_position(self.store),
+            earlier_turns=any(
+                message.get("role") == "assistant"
+                for message in self.messages[: self._active_turn_message_start_index]
+                if isinstance(message, dict)
+            ),
+            cancellation_token=cancellation_token,
+            describe_tool=lambda name: str(getattr(turn_tools.get(name), "description", "") or ""),
+        )
+        if peer_message is None and not chat_only
+        else None
+    )
     connector_link_evidence = ConnectorLinkEvidence()
     connector_link_nudge_sent = False
     connector_verification_tools: dict[str, ToolDef] | None = None
@@ -5042,8 +5075,10 @@ def run_turn(
                     or connector_verification_tools.get(name) is tool
                 )
             }
-            turn_tool_list = _registered_tool_schema_list(visible_definitions, turn_tool_list)
             self.tool_list = _registered_tool_schema_list(self.tools, self.tool_list)
+            turn_tool_list = _registered_tool_schema_list(
+                visible_definitions, [*self.tool_list, *turn_tool_list]
+            )
             ephemeral_tools_exposed = ephemeral_tools_exposed or any(
                 model_visible(turn_tools[name]) for name in ephemeral_tool_names
             )
@@ -5058,6 +5093,10 @@ def run_turn(
         steps_attempted = step
         _deliver_completed_children(step=step)
         step_ephemeral_suffix_system_messages: list[str] = []
+        request_wide_prefix_notes: list[str] = []
+        prefix_request_wide_notes = (
+            getattr(self.client, "request_wide_system_notes_in_prefix", False) is True
+        )
         tool_contract_batch_repeat_blocked = False
         if tool_contract_recovery_pending:
             tool_contract_recovery_pending = False
@@ -5100,7 +5139,9 @@ def run_turn(
             remaining_tool_steps_after_this is not None and 0 < remaining_tool_steps_after_this <= 3
         ):
             _append_controller_ephemeral_system_message(
-                step_ephemeral_suffix_system_messages,
+                request_wide_prefix_notes
+                if prefix_request_wide_notes
+                else step_ephemeral_suffix_system_messages,
                 _LOW_STEP_BUDGET_SYSTEM_PROMPT_TEMPLATE.format(
                     remaining_steps=remaining_tool_steps_after_this
                 ),
@@ -5186,6 +5227,8 @@ def run_turn(
             turn_prompts: tuple[str, ...] = tuple(ephemeral_turn_system_messages),
             user_context_messages: tuple[str, ...] = tuple(ephemeral_turn_user_messages),
             suffix_prompts: tuple[str, ...] = tuple(step_ephemeral_suffix_system_messages),
+            prefix_budget_notes: tuple[str, ...] = tuple(request_wide_prefix_notes),
+            prefix_memory_snapshot: bool = prefix_request_wide_notes,
         ) -> list[dict[str, Any]]:
             from ...local_memory import read_source_context
             from ...memory_evidence import (
@@ -5218,12 +5261,22 @@ def run_turn(
                     source_reader=lambda **args: read_source_context(self, **args),
                     bound=kept_receipts,
                 )
+            # Availability notices stay in the suffix. A present (even empty)
+            # snapshot is read afresh and keeps its receipt metadata.
+            memory_in_prefix = prefix_memory_snapshot and bool(supplied)
             request = _request_messages_with_volatile_suffix(
-                messages=messages,
+                # Identity changes only on a model switch. Keeping it at the
+                # end would move it every time a tool extends the history.
+                messages=[
+                    {"role": "system", "content": request_model_identity(self.client)},
+                    *messages,
+                ],
+                prefix_system_prompts=(
+                    *((memory_context,) if memory_in_prefix else ()),
+                    *prefix_budget_notes,
+                ),
                 turn_system_prompts=(
-                    *turn_prompts,
-                    memory_context,
-                    request_model_identity(self.client),
+                    turn_prompts if memory_in_prefix else (*turn_prompts, memory_context)
                 ),
                 turn_user_contexts=user_context_messages,
                 step_system_prompts=suffix_prompts,
@@ -11240,9 +11293,11 @@ def run_turn(
             if background_child_nudges_sent < MAX_BACKGROUND_CHILD_NUDGES_PER_TURN:
                 background_child_nudges_sent += 1
                 self.messages.append(assistant_message)
-                self.store.append(
-                    "assistant_message",
-                    {"content": final_text, "message": assistant_message},
+                last_visible_assistant_text = self._keep_assistant_draft(
+                    text=final_text,
+                    message=assistant_message,
+                    prior_visible_text=last_visible_assistant_text,
+                    streamed_text_emitted=streamed_text_emitted,
                 )
                 nudge = (
                     f"{len(pending_background_run_ids)} background children are unjoined; "
@@ -11267,9 +11322,11 @@ def run_turn(
 
             if policy == "wait" and self.child_scheduler is not None:
                 self.messages.append(assistant_message)
-                self.store.append(
-                    "assistant_message",
-                    {"content": final_text, "message": assistant_message},
+                last_visible_assistant_text = self._keep_assistant_draft(
+                    text=final_text,
+                    message=assistant_message,
+                    prior_visible_text=last_visible_assistant_text,
+                    streamed_text_emitted=streamed_text_emitted,
                 )
                 collected = self.child_scheduler.collect(
                     run_id=pending_background_run_ids,
@@ -11394,9 +11451,11 @@ def run_turn(
                 subagent_required_nudges_sent += 1
                 assistant_message = assistant_message_from_response(resp, content=final_text)
                 self.messages.append(assistant_message)
-                self.store.append(
-                    "assistant_message",
-                    {"content": final_text, "message": assistant_message},
+                last_visible_assistant_text = self._keep_assistant_draft(
+                    text=final_text,
+                    message=assistant_message,
+                    prior_visible_text=last_visible_assistant_text,
+                    streamed_text_emitted=streamed_text_emitted,
                 )
                 nudge = _subagent_required_nudge_message(subagent_turn_policy)
                 _append_controller_system_message(
@@ -11478,9 +11537,11 @@ def run_turn(
                 )
             assistant_message = assistant_message_from_response(resp, content=final_text)
             self.messages.append(assistant_message)
-            self.store.append(
-                "assistant_message",
-                {"content": final_text, "message": assistant_message},
+            last_visible_assistant_text = self._keep_assistant_draft(
+                text=final_text,
+                message=assistant_message,
+                prior_visible_text=last_visible_assistant_text,
+                streamed_text_emitted=streamed_text_emitted,
             )
             _append_controller_system_message(
                 continuation_nudge,
@@ -11756,9 +11817,11 @@ def run_turn(
                                 content=final_text,
                             )
                             self.messages.append(assistant_message)
-                            self.store.append(
-                                "assistant_message",
-                                {"content": final_text, "message": assistant_message},
+                            last_visible_assistant_text = self._keep_assistant_draft(
+                                text=final_text,
+                                message=assistant_message,
+                                prior_visible_text=last_visible_assistant_text,
+                                streamed_text_emitted=streamed_text_emitted,
                             )
                         blocking_finalization_correctives_sent += 1
                         _append_controller_system_message(
@@ -11857,9 +11920,11 @@ def run_turn(
                             content=final_text,
                         )
                         self.messages.append(assistant_message)
-                        self.store.append(
-                            "assistant_message",
-                            {"content": final_text, "message": assistant_message},
+                        last_visible_assistant_text = self._keep_assistant_draft(
+                            text=final_text,
+                            message=assistant_message,
+                            prior_visible_text=last_visible_assistant_text,
+                            streamed_text_emitted=streamed_text_emitted,
                         )
                     _append_controller_system_message(
                         _EMPTY_DIFF_FINALIZATION_CORRECTIVE,
@@ -12195,9 +12260,11 @@ def run_turn(
                 if final_text:
                     assistant_message = assistant_message_from_response(resp, content=final_text)
                     self.messages.append(assistant_message)
-                    self.store.append(
-                        "assistant_message",
-                        {"content": final_text, "message": assistant_message},
+                    last_visible_assistant_text = self._keep_assistant_draft(
+                        text=final_text,
+                        message=assistant_message,
+                        prior_visible_text=last_visible_assistant_text,
+                        streamed_text_emitted=streamed_text_emitted,
                     )
                 spec_faithfulness_advisory = "\n".join(
                     part
@@ -12275,9 +12342,11 @@ def run_turn(
                     last_gate_clear_assistant_text = final_text
                     assistant_message = assistant_message_from_response(resp, content=final_text)
                     self.messages.append(assistant_message)
-                    self.store.append(
-                        "assistant_message",
-                        {"content": final_text, "message": assistant_message},
+                    last_visible_assistant_text = self._keep_assistant_draft(
+                        text=final_text,
+                        message=assistant_message,
+                        prior_visible_text=last_visible_assistant_text,
+                        streamed_text_emitted=streamed_text_emitted,
                     )
                 gate_stage = "adversarial_finalize_review"
                 decision = _build_completion_gate_decision(
@@ -12875,9 +12944,11 @@ def run_turn(
                             resp, content=final_text
                         )
                         self.messages.append(assistant_message)
-                        self.store.append(
-                            "assistant_message",
-                            {"content": final_text, "message": assistant_message},
+                        last_visible_assistant_text = self._keep_assistant_draft(
+                            text=final_text,
+                            message=assistant_message,
+                            prior_visible_text=last_visible_assistant_text,
+                            streamed_text_emitted=streamed_text_emitted,
                         )
                         if not displaced_zero_activity_answer and not repo_tool_activity_observed:
                             # Append-only finalization invariant: remember the zero-activity
@@ -13078,8 +13149,11 @@ def run_turn(
                 )
                 assistant_message = assistant_message_from_response(resp, content=final_text)
                 self.messages.append(assistant_message)
-                self.store.append(
-                    "assistant_message", {"content": final_text, "message": assistant_message}
+                last_visible_assistant_text = self._keep_assistant_draft(
+                    text=final_text,
+                    message=assistant_message,
+                    prior_visible_text=last_visible_assistant_text,
+                    streamed_text_emitted=streamed_text_emitted,
                 )
                 _append_controller_system_message(
                     ConnectorLinkEvidence.nudge(link_evidence),
@@ -13157,6 +13231,54 @@ def run_turn(
                 },
             )
             final_text = preserved_answer + ("\n\n" + superseding_text if superseding_text else "")
+        if reply_check is not None and final_text:
+            # Before the answer is final, a tool-free check compares it with what this turn did.
+            # A draft it withholds is cleared from the stream and sent back with the check's
+            # feedback; the person sees only an answer the check passed.
+            _emit_reply_check_event(self.surface, "started")
+            try:
+                verdict = reply_check.review(final_text)
+            except ReplyCheckUnavailable:
+                _emit_reply_check_event(self.surface, "finished", "unavailable")
+                if streamed_text_emitted:
+                    self.surface.reset_streamed_assistant()
+                self.store.append("reply_check_unavailable", {"step": step, "content": final_text})
+                return _finish_with_host_message(
+                    REPLY_CHECK_UNAVAILABLE_MESSAGE,
+                    reason="reply_check_unavailable",
+                    exit_code=1,
+                    host_failure=True,
+                )
+            next_action = reply_check.decide(verdict, can_continue=not _step_limit_reached(step))
+            self.store.append(
+                "reply_check",
+                {
+                    "step": step,
+                    "decision": verdict.decision,
+                    "issue": verdict.issue,
+                    "reason": verdict.reason,
+                    "false_claim": verdict.false_claim,
+                    "next": next_action,
+                    # The answer as checked, so the log keeps what was held back.
+                    "draft": final_text,
+                },
+            )
+            _emit_reply_check_event(self.surface, "finished", next_action)
+            if next_action != REPLY_FINAL:
+                if streamed_text_emitted:
+                    self.surface.reset_streamed_assistant()
+                self.messages.append(assistant_message_from_response(resp, content=final_text))
+                _append_controller_system_message(
+                    repair_feedback(verdict, final_status=reply_check.status_asked),
+                    intervention_class="reply_check",
+                    detail=verdict.issue or "repair",
+                    step=step,
+                    metadata={"next": next_action},
+                )
+                continue
+            note = unconfirmed_claim_note(verdict)
+            if note and note not in finalization_notes:
+                finalization_notes.append(note)
         if final_text:
             # Retention is terminal metadata, not part of an intermediate model
             # answer that may still pass through completion-gate decision points.

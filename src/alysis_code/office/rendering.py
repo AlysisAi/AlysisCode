@@ -16,7 +16,7 @@ import time
 import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Callable
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from pathlib import Path
 
 from alysis_code.documents.__main__ import _check_execution, _path, _render
@@ -158,12 +158,36 @@ def _converter_process(command, log):
 
 
 def _convert(executable: Path, source: Path, destination: Path, profile: Path, **options) -> None:
-    # LibreOffice creates deeply nested registry paths. On Windows a long workspace path
-    # can leave an incomplete profile, even when the document and result paths fit.
-    with tempfile.TemporaryDirectory(prefix="ao-") if os.name == "nt" else nullcontext() as temp:
-        _convert_with_profile(
-            executable, source, destination, Path(temp) / "p" if temp else profile, **options
-        )
+    if os.name != "nt":
+        _convert_with_profile(executable, source, destination, profile, **options)
+        return
+    # LibreOffice needs conventional filesystem paths and a short private profile.
+    # Python can still stage and publish in the Owl's original long-path workspace.
+    with tempfile.TemporaryDirectory(prefix="ao-") as temp:
+        stage = Path(temp)
+        profile = stage / "p"
+        local_source = _conventional_windows_path(source)
+        local_destination = _conventional_windows_path(destination)
+        extension = options.get("target_format", "pdf").split(":", 1)[0]
+        expected = source.stem + "." + extension
+        if max(len(str(local_source)), len(str(local_destination / expected))) < 248:
+            _convert_with_profile(executable, local_source, local_destination, profile, **options)
+            return
+        short_source = stage / ("document" + source.suffix)
+        short_output = stage / "out"
+        short_output.mkdir()
+        shutil.copyfile(source, short_source)
+        _convert_with_profile(executable, short_source, short_output, profile, **options)
+        result = short_output / ("document." + extension)
+        if result.is_file() and not result.is_symlink():
+            shutil.copyfile(result, destination / expected)
+
+
+def _conventional_windows_path(path: Path) -> Path:
+    text = str(path)
+    if text.startswith("\\\\?\\UNC\\"):
+        return Path("\\\\" + text[8:])
+    return Path(text.removeprefix("\\\\?\\"))
 
 
 def _convert_with_profile(

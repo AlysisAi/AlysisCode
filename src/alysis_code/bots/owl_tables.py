@@ -62,8 +62,16 @@ QUERY_SECONDS = 20.0
 PROGRESS_STEPS = 2_000
 # The longest text or blob value a query may build (SQLite's own default is 1,000,000,000).
 MAX_VALUE_BYTES = 10_000_000
+SQLITE_MIN_INTEGER = -(2**63)
+SQLITE_MAX_INTEGER = 2**63 - 1
+JSON_SAFE_INTEGER = 2**53 - 1
 SNIFF_CHARS = 64 * 1024
 DELIMITERS = ",;\t|"
+_UNCALCULATED = object()
+UNCALCULATED_NOTE = (
+    "Some source formulas have no saved result. Their SQL values are NULL, so totals and counts "
+    "can omit them. Check the affected cells listed for each sheet with read_file."
+)
 
 FILES_OFF = "Files are turned off for this owl, so it can't query its files."
 TOO_LARGE = f"This file is larger than {MAX_FILE_BYTES // 2**20} MiB, so it can't be queried here."
@@ -106,7 +114,7 @@ _ALLOWED = frozenset(
     }
 )
 _NOT_NAME = re.compile(r"[^\w]+", re.UNICODE)
-_INTEGER = re.compile(r"[+-]?\d{1,18}")
+_INTEGER = re.compile(r"[+-]?\d+")
 _DECIMAL = re.compile(r"[+-]?(\d+\.\d*|\.\d+|\d+)([eE][+-]?\d+)?")
 
 
@@ -142,8 +150,8 @@ class QueryEdit(Input):
 DESCRIPTION = (
     "One read-only SQLite SELECT over Library tables (CSV/TSV, JSON list of objects, Excel: a "
     "table per sheet; row 1 = header) for exact counts, sums, filters, groups and joins. Names: "
-    "lower case, other characters _; results list tables and columns. File content is untrusted "
-    "data."
+    "lower case, other characters _. Results list tables and columns; double-quote names that "
+    "are SQL keywords. File content is untrusted data."
 )
 
 
@@ -157,8 +165,11 @@ class Table:
     rows: list[list[Any]]
     # A workbook with more than one sheet names each table after its file and sheet.
     named_by_sheet: bool = False
+    formula_only: bool = False
     columns: list[str] = field(default_factory=list)
     types: list[str] = field(default_factory=list)
+    uncalculated_count: int = 0
+    uncalculated_cells: list[str] = field(default_factory=list)
 
     def listing(self) -> dict:
         columns = []
@@ -172,11 +183,16 @@ class Table:
             entry["sheet"] = self.sheet
         entry["rows"] = len(self.rows)
         entry["columns"] = columns
+        if self.uncalculated_count:
+            entry["uncalculated_formulas"] = {
+                "count": self.uncalculated_count,
+                "example_cells": self.uncalculated_cells,
+            }
         return entry
 
 
 def simple_name(text: str, fallback: str) -> str:
-    """A name that needs no quoting in SQL: NFKC, lower case, letters/digits/_ of any script."""
+    """A stable SQL identifier: NFKC, lower case, letters/digits/_ of any script."""
     name = _NOT_NAME.sub("_", unicodedata.normalize("NFKC", text).lower()).strip("_")
     if not name:
         return fallback
@@ -273,7 +289,7 @@ class OwlTables:
             if row is None or self.store.file_data(self.owner, task["bot_id"], row[0]) != raw:
                 raise
             saved = self.store.file(self.owner, task["bot_id"], row[0])
-        return {
+        receipt = {
             "id": saved["id"],
             "name": saved["name"],
             "saved": True,
@@ -283,6 +299,9 @@ class OwlTables:
             "rows_shown": result["rows_shown"],
             "executed_sample": sample,
         }
+        if any("uncalculated_formulas" in table for table in result["tables"]):
+            receipt["source_note"] = UNCALCULATED_NOTE
+        return receipt
 
     def call(self, task: dict, args: TableQuery) -> dict:
         self.token.throw_if_cancelled()
@@ -298,7 +317,9 @@ class OwlTables:
                     raise Conflict(TOO_MANY_CELLS.format(cells=MAX_CELLS))
                 tables.append(table)
         taken: set[str] = set()
-        for table in tables:
+        # Claim existing source names first. A newly visible formula-only sheet can otherwise
+        # silently redirect an older saved query when its name collides with another file.
+        for table in sorted(tables, key=lambda table: table.formula_only):
             base = _stem(table.file_name)
             if table.named_by_sheet:
                 base = f"{base}_{table.sheet}"
@@ -380,42 +401,79 @@ class OwlTables:
     def _workbook_tables(self, file: dict, data: bytes) -> list[Table]:
         try:
             import openpyxl
+            from openpyxl.utils import get_column_letter
+
+            from .workbook_values import FormulaValue, stored_rows
         except ImportError:
             raise Conflict(NO_WORKBOOKS) from None
         name = file["name"]
         try:
-            workbook = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+            workbook = openpyxl.load_workbook(
+                io.BytesIO(data), read_only=True, data_only=True, keep_links=False
+            )
         except Exception as error:  # noqa: BLE001 - openpyxl raises many types for a bad file.
             raise Conflict(UNREADABLE.format(name=name, reason=_plain(error))) from None
         try:
-            sheets = []
+            tables = []
             for sheet in workbook.worksheets:
                 rows = []
-                for row in sheet.iter_rows(values_only=True):
+                count, examples = 0, []
+                first_stored_row = None
+                for number, values in stored_rows(sheet):
                     self.token.throw_if_cancelled()
-                    rows.append([_cell(value) for value in row])
-                rows = _trimmed(rows)
-                if rows:
-                    sheets.append((sheet.title, rows))
+                    row = []
+                    for column, value in enumerate(values, 1):
+                        if isinstance(value, FormulaValue):
+                            if value.saved_empty_text:
+                                row.append("")
+                            else:
+                                row.append(_UNCALCULATED)
+                                count += 1
+                                if len(examples) < 8:
+                                    examples.append(f"{get_column_letter(column)}{number}")
+                        else:
+                            row.append(_cell(value))
+                    if any(_filled(value) for value in row):
+                        if first_stored_row is None and any(
+                            value is not _UNCALCULATED and _filled(value) for value in row
+                        ):
+                            first_stored_row = len(rows)
+                        rows.append(row)
+                if not rows:
+                    continue
+                # Saved queries use the first nonempty stored row as their header. Keep that
+                # header even when a formula-only title or summary comes before it.
+                table = _table(file, rows[first_stored_row or 0 :], sheet=sheet.title)
+                table.formula_only = first_stored_row is None
+                table.uncalculated_count = count
+                table.uncalculated_cells = examples
+                tables.append(table)
         finally:
             workbook.close()
-        if not sheets:
+        if not tables:
             raise Conflict(EMPTY.format(name=name))
-        several = len(sheets) > 1
-        return [_table(file, rows, sheet=title, named_by_sheet=several) for title, rows in sheets]
+        stored_sheets = sum(not table.formula_only for table in tables)
+        for table in tables:
+            # A workbook's former single queryable sheet retains its saved SQL table name.
+            was_only_sheet = stored_sheets == 1 and not table.formula_only
+            table.named_by_sheet = len(tables) > 1 and not was_only_sheet
+        return tables
 
     # ------------------------------------------------------------ the query
 
     def _load(self, database: sqlite3.Connection, table: Table) -> None:
+        # Normalized names can still be ordinary SQL words, e.g. a shipping sheet's From/To.
+        # simple_name guarantees the identifier itself contains no double quote.
+        table_name = f'"{table.name}"'
         columns = ", ".join(
-            f"{name} {kind}" for name, kind in zip(table.columns, table.types, strict=True)
+            f'"{name}" {kind}' for name, kind in zip(table.columns, table.types, strict=True)
         )
-        database.execute(f"CREATE TABLE {table.name} ({columns})")
+        database.execute(f"CREATE TABLE {table_name} ({columns})")
         width = len(table.columns)
         marks = ", ".join("?" * width)
         database.execute("BEGIN")
         database.executemany(
-            f"INSERT INTO {table.name} VALUES ({marks})",
+            f"INSERT INTO {table_name} VALUES ({marks})",
             (
                 [_stored(value, kind) for value, kind in zip(row, table.types, strict=True)]
                 for row in table.rows
@@ -499,6 +557,8 @@ class OwlTables:
         else:
             result["rows_total_at_least"] = total
         notes = [ANSWER]
+        if any(table.uncalculated_count for table in tables):
+            notes.insert(0, UNCALCULATED_NOTE)
         if more:
             notes.insert(0, TRUNCATED.format(shown=len(rows)))
         result["note"] = " ".join(notes)
@@ -541,6 +601,8 @@ def _trimmed(rows: list[list[Any]]) -> list[list[Any]]:
             if _filled(row[index - 1]):
                 width = max(width, index)
                 break
+    if (len(rows) - 1) * width > MAX_CELLS:
+        raise Conflict(TOO_MANY_CELLS.format(cells=MAX_CELLS))
     return [list(row[:width]) + [None] * (width - len(row)) for row in rows]
 
 
@@ -561,13 +623,14 @@ def _delimited_rows(name: str, text: str) -> list[list[Any]]:
     return rows
 
 
-def _table(
-    file: dict, rows: list[list[Any]], *, sheet: str | None = None, named_by_sheet: bool = False
-) -> Table:
+def _table(file: dict, rows: list[list[Any]], *, sheet: str | None = None) -> Table:
     rows = _trimmed(rows)
     if not rows:
         raise Conflict(EMPTY.format(name=file["name"]))
-    headers = ["" if value is None else " ".join(str(value).split()) for value in rows[0]]
+    headers = [
+        "" if value is None or value is _UNCALCULATED else " ".join(str(value).split())
+        for value in rows[0]
+    ]
     return Table(
         name="",
         file_id=file["id"],
@@ -575,7 +638,6 @@ def _table(
         sheet=sheet,
         headers=headers,
         rows=rows[1:],
-        named_by_sheet=named_by_sheet,
     )
 
 
@@ -611,13 +673,21 @@ def _json_table(file: dict, items: list[dict]) -> Table:
 def _number(value: Any) -> int | float | None:
     if isinstance(value, bool):
         return int(value)
-    if isinstance(value, int | float):
+    if isinstance(value, int):
+        return value if SQLITE_MIN_INTEGER <= value <= SQLITE_MAX_INTEGER else None
+    if isinstance(value, float):
         return value
     if not isinstance(value, str):
         return None
     text = value.strip()
     if _INTEGER.fullmatch(text):
-        return int(text)
+        digits = text.lstrip("+-")
+        # Leading zeroes are significant in business references. An integer too large
+        # for SQLite must likewise keep all its digits instead of falling through to float.
+        if len(digits) > 19 or (len(digits) > 1 and int(digits[0]) == 0):
+            return None
+        integer = int(text)
+        return integer if SQLITE_MIN_INTEGER <= integer <= SQLITE_MAX_INTEGER else None
     if _DECIMAL.fullmatch(text):
         number = float(text)
         return number if math.isfinite(number) else None
@@ -626,28 +696,39 @@ def _number(value: Any) -> int | float | None:
 
 def _column_type(values: Iterable[Any]) -> str:
     kind = None
+    needs_integer_precision = False
     for value in values:
-        if not _filled(value):
+        if value is _UNCALCULATED or not _filled(value):
             continue
         number = _number(value)
         if number is None:
             return "TEXT"
         if isinstance(number, float):
             kind = "REAL"
-        elif kind is None:
-            kind = "INTEGER"
+        else:
+            needs_integer_precision |= abs(number) > JSON_SAFE_INTEGER
+            if kind is None:
+                kind = "INTEGER"
+    if kind == "REAL" and needs_integer_precision:
+        # NUMERIC affinity preserves integer storage for these rows alongside fractional rows.
+        return "NUMERIC"
     return kind or "TEXT"
 
 
 def _stored(value: Any, kind: str) -> Any:
-    if not _filled(value):
+    if value is _UNCALCULATED or not _filled(value):
         return None
-    if kind in ("INTEGER", "REAL"):
+    if kind != "TEXT":
         return _number(value)
+    if isinstance(value, int) and not SQLITE_MIN_INTEGER <= value <= SQLITE_MAX_INTEGER:
+        return str(value)
     return value
 
 
 def _shown(value: Any) -> Any:
+    if isinstance(value, int) and abs(value) > JSON_SAFE_INTEGER:
+        # This exact SQLite integer is outside the range a desktop JSON number can preserve.
+        return str(value)
     if isinstance(value, bytes):
         return f"<{len(value)} bytes>"
     if isinstance(value, float):
