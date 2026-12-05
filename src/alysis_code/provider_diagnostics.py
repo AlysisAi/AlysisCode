@@ -169,7 +169,7 @@ def build_provider_diagnostics(cfg: AppConfig) -> ProviderDiagnostics:
         provider_key=provider_key,
         protocol=protocol,
     )
-    preset = find_preset_for_profile(profile)
+    preset = find_preset_for_profile(profile, effective_base_url=base_url)
     provider_auth = None
     auth_issues: list[str] = []
     try:

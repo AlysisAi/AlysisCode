@@ -40,16 +40,17 @@ def test_later_host_notices_preserve_initial_instructions_and_transcript_order()
     first = adapter.adapt_responses_payload(initial)
     later = adapter.adapt_responses_payload(replay)
 
-    assert (
-        first["instructions"]
-        == later["instructions"]
-        == "Existing base\n\nSystem policy\n\nHost policy"
-    )
+    assert first["instructions"] == later["instructions"] == "Existing base"
+    assert first["input"] == [
+        {"role": "developer", "content": "System policy"},
+        {"role": "developer", "content": [{"type": "input_text", "text": "Host policy"}]},
+        {"role": "user", "content": "Implement the request"},
+    ]
     expected_suffix = copy.deepcopy(suffix)
     expected_suffix[0]["namespace"] = "alysis"
     expected_suffix[2]["role"] = "developer"
     assert later["input"] == first["input"] + expected_suffix
-    assert later["input"][2]["type"] == "function_call_output"
+    assert later["input"][4]["type"] == "function_call_output"
     assert replay == original
     assert adapter.adapt_responses_payload(replay) == later
 
@@ -91,8 +92,9 @@ def test_multimodal_prefix_is_retained_without_losing_content_or_reordering(role
 
     payload = OpenAICodexSubscriptionAuth().adapt_responses_payload(original)
 
-    assert payload["instructions"] == "Stable base"
+    assert "instructions" not in payload
     assert payload["input"] == [
+        {"role": "developer", "content": "Stable base"},
         {"role": "developer", "content": content},
         {"role": "developer", "content": "Constraint after the asset"},
         {"role": "user", "content": "Question"},
@@ -188,9 +190,10 @@ def test_subscription_client_replays_later_notice_with_stable_instructions() -> 
     second = client.chat(messages=messages)
 
     assert first.content == second.content == "Done"
-    assert requests[0]["instructions"] == requests[1]["instructions"] == "Stable host policy"
-    assert requests[1]["input"][:1] == requests[0]["input"]
-    assert requests[1]["input"][0]["content"][1] == {
+    assert all("instructions" not in request for request in requests)
+    assert requests[1]["input"][:2] == requests[0]["input"]
+    assert requests[0]["input"][0] == {"role": "developer", "content": "Stable host policy"}
+    assert requests[1]["input"][1]["content"][1] == {
         "type": "input_image",
         "image_url": "https://example.test/image.png",
     }

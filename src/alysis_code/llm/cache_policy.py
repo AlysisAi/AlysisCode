@@ -55,6 +55,7 @@ class ResolvedPromptCachePolicy:
     min_cacheable_tokens: int | None = None
     request_field_values: tuple[tuple[str, str], ...] = ()
     warnings: tuple[str, ...] = ()
+    request_wide_system_notes_in_prefix: bool = False
 
     @property
     def status(self) -> str:
@@ -163,6 +164,7 @@ def resolve_prompt_cache_policy(
     prompt_cache_namespace: str | None = None,
     cache_capability: EffectiveCacheCapability | None = None,
     force_off: bool = False,
+    base_url: str | None = None,
 ) -> ResolvedPromptCachePolicy:
     mode = "off" if force_off else resolve_prompt_cache_mode(cfg)
     ttl = resolve_anthropic_prompt_cache_ttl(cfg)
@@ -174,6 +176,7 @@ def resolve_prompt_cache_policy(
         provider_key=provider_key,
         protocol=protocol,
         model=model,
+        base_url=base_url,
         transport_capabilities=capabilities,
     )
     if mode == "off" or not effective_capability.enabled:
@@ -270,6 +273,10 @@ def resolve_prompt_cache_policy(
         # Diagnostic-only explicit strategies remain merely available.
         implicit_cache_enabled=strategy
         in {CACHE_STRATEGY_IMPLICIT_PROVIDER, CACHE_STRATEGY_GEMINI_IMPLICIT},
+        request_wide_system_notes_in_prefix=(
+            strategy == CACHE_STRATEGY_IMPLICIT_PROVIDER
+            and effective_capability.request_wide_system_notes_in_prefix
+        ),
         mode=mode,
         strategy=strategy,
         capability_source=effective_capability.source,

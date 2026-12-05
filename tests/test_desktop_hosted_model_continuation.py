@@ -53,7 +53,9 @@ def success(request):
     "provider,model",
     [
         ("alysis", "reflection-beam"),
+        ("alysis", "reflection/Beam-1.0-501B-A23B"),
         ("together", "reflection/Beam-1.0-501B-A23B"),
+        ("together", "Reflection/beam-1.0-501b-a23b"),
     ],
 )
 @pytest.mark.parametrize("stream", [False, True])
@@ -94,6 +96,7 @@ def test_reflection_switch_preserves_public_history_without_foreign_reasoning(
         return success(request)
 
     consumer = client(model, strict_reflection, provider=provider)
+    assert consumer.preserves_late_system_message_position is False
     assert consumer.chat(messages=messages, stream=stream).content == "ORCHID"
     assert messages == original
     wire = captured[0]["messages"]
@@ -146,10 +149,49 @@ def test_reflection_same_route_tool_continuation_keeps_native_reasoning_and_role
     assert wire[1]["tool_calls"] == assistant["tool_calls"]
 
 
+@pytest.mark.parametrize("model,hoists", [("Qwen3.8-2.4T", True), ("glm-5.3-flash", False)])
+def test_current_instructions_use_the_declared_wire_position(model, hoists):
+    captured = []
+
+    def record(request):
+        captured.append(json.loads(request.content))
+        return success(request)
+
+    c = client(model, record)
+    initial = {"role": "system", "content": "Keep the workspace read-only."}
+    later = {"role": "developer", "content": "Report the file count."}
+    history = [initial, {"role": "user", "content": "Έλεγξε τον φάκελο."}, later]
+    assistant = assistant_message_from_response(c.chat(messages=history))
+    continued = [*history, assistant, {"role": "user", "content": "Συνέχισε."}]
+    c.chat(messages=continued)
+    updated = {"role": "system", "content": "Also report any missing files."}
+    c.chat(messages=[*continued, updated])
+    first, second, third = (body["messages"] for body in captured)
+    estimate, _ = c._prompt_payload_for_estimation([*continued, updated], None)
+
+    assert c.preserves_late_system_message_position is (not hoists)
+    assert second[: len(first)] == first
+    assert third == estimate["messages"]
+    if hoists:
+        assert third == [
+            {
+                "role": "system",
+                "content": "\n\n".join(m["content"] for m in (initial, later, updated)),
+            },
+            *second[1:],
+        ]
+    else:
+        assert first[-1] == later
+        assert third == [*second, updated]
+
+
 def test_small_hosted_context_uses_discovery_without_disabling_registered_tools():
     c = client("nemotron-3.5-super-vl", success)
     assert c.prefers_deferred_tool_schemas is True
     assert client("glm-5.3-flash", success).prefers_deferred_tool_schemas is False
+    alias = "nvidia/NVIDIA-Nemotron-3.5-Super-VL"
+    assert client(alias, success).prefers_deferred_tool_schemas is True
+    assert client(alias, success, provider="together").prefers_deferred_tool_schemas is False
     assert (
         client("nemotron-3.5-super-vl", success, provider="nvidia").prefers_deferred_tool_schemas
         is False

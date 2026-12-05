@@ -24,9 +24,13 @@ NETWORK = "network"
 SERVICE = "service"
 # The request needed more than one task may use (its context or model calls).
 TASK_LIMIT = "task_limit"
+# Work ran, but its independent final reply check did not return a usable verdict.
+REPLY_CHECK = "reply_check"
 UNKNOWN = "unknown"
 
-KINDS = frozenset({SIGN_IN, MODEL, PLAN_LIMIT, COMPUTER, NETWORK, SERVICE, TASK_LIMIT, UNKNOWN})
+KINDS = frozenset(
+    {SIGN_IN, MODEL, PLAN_LIMIT, COMPUTER, NETWORK, SERVICE, TASK_LIMIT, REPLY_CHECK, UNKNOWN}
+)
 
 # Provider error codes that say the credentials themselves were refused.
 _CREDENTIAL_CODES = frozenset({"invalid_api_key", "authentication_error"})

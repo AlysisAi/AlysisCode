@@ -18,6 +18,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import shutil
 import tempfile
 import time
@@ -333,6 +334,19 @@ def _relative(root: Path, value: str) -> Path:
     return _path(root, value)
 
 
+def _scratch_place(store_path: Path) -> Path:
+    """Keep private staging beside its store even when generated paths exceed MAX_PATH."""
+    place = Path(store_path).parent / SCRATCH
+    if os.name != "nt":
+        return place
+    path = str(place.resolve())
+    if path.startswith("\\\\?\\"):
+        return Path(path)
+    if path.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + path[2:])
+    return Path("\\\\?\\" + path)
+
+
 class OwlDocuments:
     """One owl's document work for one call; the runtime makes one per tool call."""
 
@@ -341,7 +355,7 @@ class OwlDocuments:
         self.owner = owner
         self.token = token
         # The owl's place: the folder of its database (or of the shared store's scratch).
-        self.place = Path(store.path).parent / SCRATCH
+        self.place = _scratch_place(store.path)
         self._stopped = False
         self._next_poll = 0.0
 

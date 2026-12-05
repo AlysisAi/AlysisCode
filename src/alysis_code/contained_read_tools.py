@@ -32,10 +32,28 @@ class ContainedGitDirectoryError(ConfigError):
     """The fixed read worker reported an explicit native Git directory denial."""
 
 
+# The worker loads this package from its own folder instead of letting Python search
+# sys.path for it. In an editable install that search lists the checkout around the
+# package, which the sandbox does not grant: only the package and the interpreter's
+# installations are readable there. The folder travels as hex so that no quote or
+# other character in it can change how a shell or launcher splits the command.
+_WORKER_BOOTSTRAP = (
+    "import importlib.util, os, runpy, sys; "
+    "package = bytes.fromhex({package_hex!r}).decode('utf-8'); "
+    "spec = importlib.util.spec_from_file_location("
+    "'alysis_code', os.path.join(package, '__init__.py'), submodule_search_locations=[package]); "
+    "module = importlib.util.module_from_spec(spec); "
+    "sys.modules['alysis_code'] = module; "
+    "spec.loader.exec_module(module); "
+    "runpy.run_module('alysis_code.host_read_worker', run_name='__main__', alter_sys=True)"
+)
+
+
 def _worker_argv() -> list[str]:
     if getattr(sys, "frozen", False):
         return [sys.executable, "--alysis-internal-file-worker"]
-    return [sys.executable, "-I", "-B", "-m", "alysis_code.host_read_worker"]
+    package = str(Path(__file__).resolve().parent).encode("utf-8").hex()
+    return [sys.executable, "-I", "-B", "-c", _WORKER_BOOTSTRAP.format(package_hex=package)]
 
 
 class ContainedReadTools:

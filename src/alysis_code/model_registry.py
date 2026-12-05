@@ -14,6 +14,7 @@ from .litellm_static_provider import (
     BUNDLED_MODEL_CATALOG_SOURCE,
     resolve_litellm_static_metadata,
 )
+from .llm.protocols import ANTHROPIC_MESSAGES_PROTOCOL, OPENAI_RESPONSES_PROTOCOL
 from .model_metadata_utils import (
     model_name_variants,
     normalize_base_url,
@@ -23,7 +24,7 @@ from .model_metadata_utils import (
 )
 from .provider_url import known_provider_key_from_base_url
 
-_INT_FIELDS = ("context_window_tokens", "max_output_tokens")
+_INT_FIELDS = ("context_window_tokens", "max_output_tokens", "max_tool_count")
 _FLOAT_FIELDS = (
     "input_cost_per_token",
     "output_cost_per_token",
@@ -37,6 +38,8 @@ _BOOL_FIELDS = ("supports_vision", "supports_reasoning")
 _TRACKED_FIELDS = (
     "context_window_tokens",
     "max_output_tokens",
+    # How many tools the provider takes in one request, when a source declares it.
+    "max_tool_count",
     "supports_vision",
     "supports_reasoning",
     "input_cost_per_token",
@@ -55,6 +58,7 @@ DEFAULT_UNKNOWN_MODEL_MAX_OUTPUT_TOKENS = 32_000
 _FALLBACKS: dict[str, Any] = {
     "context_window_tokens": DEFAULT_UNKNOWN_MODEL_CONTEXT_WINDOW_TOKENS,
     "max_output_tokens": DEFAULT_UNKNOWN_MODEL_MAX_OUTPUT_TOKENS,
+    "max_tool_count": None,
     "supports_vision": False,
     "supports_reasoning": None,
     "input_cost_per_token": None,
@@ -68,6 +72,7 @@ _FALLBACKS: dict[str, Any] = {
 _ENV_FIELD_MAP: dict[str, str] = {
     "context_window_tokens": "ALYSIS_CONTEXT_WINDOW",
     "max_output_tokens": "ALYSIS_MAX_OUTPUT_TOKENS",
+    "max_tool_count": "ALYSIS_MAX_TOOL_COUNT",
     "supports_vision": "ALYSIS_SUPPORTS_VISION",
     "supports_reasoning": "ALYSIS_SUPPORTS_REASONING",
     "input_cost_per_token": "ALYSIS_INPUT_COST_PER_TOKEN",
@@ -1529,6 +1534,8 @@ _OFFICIAL_PROVIDER_MODEL_METADATA: dict[str, dict[str, dict[str, Any]]] = {
         "reflection/Beam-1.0-501B-A23B": {
             "context_window_tokens": 1_000_000,
             "max_output_tokens": 16_384,
+            "openai_compat_requires_initial_instructions": True,
+            "openai_compat_requires_assistant_reasoning": True,
             "input_cost_per_token": 0.0000004,
             "cache_read_input_cost_per_token": 0.00000004,
             "output_cost_per_token": 0.0000012,
@@ -2097,6 +2104,7 @@ _OFFICIAL_PROVIDER_MODEL_METADATA: dict[str, dict[str, dict[str, Any]]] = {
 }
 # Hosted Flash has the same capabilities and token prices as the direct API.
 # Keep legacy IDs resolvable for sessions restored before config migration.
+# Hosted input bounds are gateway admission units, separate from model context.
 _HOSTED_FLASH_IDS = (
     "deepseek-flash",
     "deepseek-v4-flash",
@@ -2109,7 +2117,12 @@ _OFFICIAL_PROVIDER_MODEL_SOURCES["alysis"] = {
     for model in _HOSTED_FLASH_IDS
 }
 _OFFICIAL_PROVIDER_MODEL_METADATA["alysis"] = {
-    model: dict(_OFFICIAL_PROVIDER_MODEL_METADATA["deepseek"]["deepseek-flash"])
+    model: {
+        **_OFFICIAL_PROVIDER_MODEL_METADATA["deepseek"]["deepseek-flash"],
+        "openai_compat_transport": "deepseek",
+        "openai_compat_hosted_input_bound_limit": 1_048_576,
+        "openai_compat_hosted_admission_model": "deepseek-flash",
+    }
     for model in _HOSTED_FLASH_IDS
 }
 _PROVIDER_CANONICAL_MODEL_IDS["alysis"]["glm-5.3-flash"] = "glm-5.3-flash"
@@ -2120,6 +2133,8 @@ _OFFICIAL_PROVIDER_MODEL_SOURCES["alysis"]["glm-5.3-flash"] = (
 _OFFICIAL_PROVIDER_MODEL_METADATA["alysis"]["glm-5.3-flash"] = {
     "context_window_tokens": 1_000_000,
     "max_output_tokens": 131_072,
+    "openai_compat_hosted_input_bound_limit": 1_000_000,
+    "openai_compat_hosted_preserved_thinking_envelope": True,
     # Hosted vision needs a documented conservative image-token bound before
     # it can use credit reservations; text and function tools are enabled now.
     "supports_vision": False,
@@ -2137,6 +2152,7 @@ for _hosted_id, _sources, _meta in (
         {
             "context_window_tokens": 1000000,
             "max_output_tokens": 16384,
+            "openai_compat_hosted_input_bound_limit": 1_000_000,
             "input_cost_per_token": 1.5e-7,
             "cache_read_input_cost_per_token": 1.5e-8,
             "output_cost_per_token": 6e-7,
@@ -2148,6 +2164,7 @@ for _hosted_id, _sources, _meta in (
         {
             "context_window_tokens": 1000000,
             "max_output_tokens": 16384,
+            "openai_compat_hosted_input_bound_limit": 1_000_000,
             "input_cost_per_token": 1.5e-7,
             "cache_read_input_cost_per_token": 1.5e-7,
             "output_cost_per_token": 4.6999999999999995e-7,
@@ -2159,6 +2176,7 @@ for _hosted_id, _sources, _meta in (
         {
             "context_window_tokens": 131072,
             "max_output_tokens": 16384,
+            "openai_compat_hosted_input_bound_limit": 131_072,
             "input_cost_per_token": 1.5e-7,
             "cache_read_input_cost_per_token": 1.5e-7,
             "output_cost_per_token": 6e-7,
@@ -2170,6 +2188,9 @@ for _hosted_id, _sources, _meta in (
         {
             "context_window_tokens": 1000000,
             "max_output_tokens": 16384,
+            "openai_compat_hosted_input_bound_limit": 1_000_000,
+            "openai_compat_requires_initial_instructions": True,
+            "openai_compat_requires_assistant_reasoning": True,
             "input_cost_per_token": 4.0000000000000003e-7,
             "cache_read_input_cost_per_token": 4e-8,
             "output_cost_per_token": 0.0000012,
@@ -2181,6 +2202,8 @@ for _hosted_id, _sources, _meta in (
         {
             "context_window_tokens": 262144,
             "max_output_tokens": 16384,
+            "openai_compat_hosted_input_bound_limit": 262_144,
+            "openai_compat_prefers_deferred_tool_schemas": True,
             "input_cost_per_token": 1.5e-7,
             "cache_read_input_cost_per_token": 2e-8,
             "output_cost_per_token": 5e-7,
@@ -2192,6 +2215,7 @@ for _hosted_id, _sources, _meta in (
         {
             "context_window_tokens": 256000,
             "max_output_tokens": 16384,
+            "openai_compat_hosted_input_bound_limit": 256_000,
             "input_cost_per_token": 1.5e-7,
             "cache_read_input_cost_per_token": 1.5e-8,
             "output_cost_per_token": 6e-7,
@@ -2203,6 +2227,7 @@ for _hosted_id, _sources, _meta in (
         {
             "context_window_tokens": 1000000,
             "max_output_tokens": 16384,
+            "openai_compat_hosted_input_bound_limit": 1_000_000,
             "input_cost_per_token": 0.0000014,
             "cache_read_input_cost_per_token": 2.6e-7,
             "output_cost_per_token": 0.0000044,
@@ -2214,6 +2239,8 @@ for _hosted_id, _sources, _meta in (
         {
             "context_window_tokens": 1000000,
             "max_output_tokens": 16384,
+            "openai_compat_hosted_input_bound_limit": 1_000_000,
+            "openai_compat_requires_initial_instructions": True,
             "input_cost_per_token": 0.000002,
             "cache_read_input_cost_per_token": 2.5e-7,
             "output_cost_per_token": 0.000006,
@@ -2225,6 +2252,7 @@ for _hosted_id, _sources, _meta in (
         {
             "context_window_tokens": 1000000,
             "max_output_tokens": 16384,
+            "openai_compat_hosted_input_bound_limit": 1_000_000,
             "input_cost_per_token": 0.000003,
             "cache_read_input_cost_per_token": 3e-7,
             "output_cost_per_token": 0.000015,
@@ -2236,6 +2264,7 @@ for _hosted_id, _sources, _meta in (
         {
             "context_window_tokens": 1000000,
             "max_output_tokens": 16384,
+            "openai_compat_hosted_input_bound_limit": 1_000_000,
             "input_cost_per_token": 0.000002,
             "cache_read_input_cost_per_token": 0.0000002,
             "output_cost_per_token": 0.00001,
@@ -2245,8 +2274,11 @@ for _hosted_id, _sources, _meta in (
         "gemini-4-carbon",
         ("https://aistudio.google.com/docs/models/gemini-4-carbon",),
         {
+            # Keep Gemini's function-call thought signatures on the hosted route.
+            "openai_compat_transport": "gemini",
             "context_window_tokens": 1000000,
             "max_output_tokens": 16384,
+            "openai_compat_hosted_input_bound_limit": 1_000_000,
             # Time-dependent provider rates come from the hosted billing policy.
         },
     ),
@@ -2256,6 +2288,7 @@ for _hosted_id, _sources, _meta in (
         {
             "context_window_tokens": 1000000,
             "max_output_tokens": 16384,
+            "openai_compat_hosted_input_bound_limit": 1_000_000,
             "input_cost_per_token": 0.00000125,
             "cache_read_input_cost_per_token": 1.5e-7,
             "output_cost_per_token": 0.00000425,
@@ -2265,8 +2298,10 @@ for _hosted_id, _sources, _meta in (
         "deepseek-v4.1-flash",
         ("https://docs.together.ai/docs/serverless/models",),
         {
+            "openai_compat_transport": "deepseek",
             "context_window_tokens": 1_000_000,
             "max_output_tokens": 384_000,
+            "openai_compat_hosted_input_bound_limit": 1_000_000,
             "input_cost_per_token": 0.0000003,
             "cache_read_input_cost_per_token": 0.000000006,
             "output_cost_per_token": 0.0000012,
@@ -2276,8 +2311,10 @@ for _hosted_id, _sources, _meta in (
         "deepseek-v4-pro",
         ("https://docs.together.ai/docs/serverless/models",),
         {
+            "openai_compat_transport": "deepseek",
             "context_window_tokens": 1_048_576,
             "max_output_tokens": 384_000,
+            "openai_compat_hosted_input_bound_limit": 1_048_576,
             "input_cost_per_token": 0.00000132,
             "cache_read_input_cost_per_token": 0.00000013,
             "output_cost_per_token": 0.00000396,
@@ -2289,6 +2326,7 @@ for _hosted_id, _sources, _meta in (
         {
             "context_window_tokens": 524_288,
             "max_output_tokens": 131_072,
+            "openai_compat_hosted_input_bound_limit": 524_288,
             "input_cost_per_token": 0.0000003,
             "cache_read_input_cost_per_token": 0.00000006,
             "output_cost_per_token": 0.0000012,
@@ -2303,6 +2341,7 @@ for _hosted_id, _sources, _meta in (
         {
             "context_window_tokens": 1_000_000,
             "max_output_tokens": 131_072,
+            "openai_compat_hosted_input_bound_limit": 1_000_000,
             "input_cost_per_token": 0.00000136,
             "cache_read_input_cost_per_token": 0.00000014,
             "output_cost_per_token": 0.00000418,
@@ -2419,6 +2458,12 @@ _HOSTED_ASSISTED_IMAGE_MODELS = frozenset(
 for _image_model in _HOSTED_NATIVE_IMAGE_MODELS | _HOSTED_ASSISTED_IMAGE_MODELS:
     if _image_model in _OFFICIAL_PROVIDER_MODEL_METADATA["alysis"]:
         _OFFICIAL_PROVIDER_MODEL_METADATA["alysis"][_image_model]["supports_vision"] = True
+
+# The Alysis gateway refuses a request that carries more than 128 tools, on every route it serves
+# (chat completions, responses and messages), whichever model it routes to.
+ALYSIS_GATEWAY_TOOL_LIMIT = 128
+for _hosted_meta in _OFFICIAL_PROVIDER_MODEL_METADATA["alysis"].values():
+    _hosted_meta["max_tool_count"] = ALYSIS_GATEWAY_TOOL_LIMIT
 
 _BUILT_IN_MODEL_METADATA: dict[str, dict[str, Any]] = {
     "deepseek-chat": {
@@ -2594,6 +2639,8 @@ class ModelMeta:
     field_sources: dict[str, str] = field(default_factory=dict)
     warnings: tuple[str, ...] = ()
     provider_key: str | None = None
+    # How many tools the provider takes in one request; None when no source declares it.
+    max_tool_count: int | None = None
 
 
 @dataclass
@@ -2670,26 +2717,55 @@ def catalog_model_for_provider(model: str, provider_key: str) -> str | None:
     return None
 
 
-# Models whose function tools need OpenAI's Responses route while they reason:
-# their Chat Completions surface accepts tools only at effort none (GPT-6.1
-# Terra) or documents tool calling on Responses only (GPT-6.1 Sol, and GPT-6.2,
-# which also rejects effort none). Declared per serving provider, like the
-# other per-model capabilities in this catalog.
-_RESPONSES_TOOL_ROUTE_MODELS: dict[str, frozenset[str]] = {
-    "openai": frozenset({"gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra"}),
-    "alysis": frozenset({"gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra"}),
+def catalog_openai_compat_option(
+    model: str | None, provider_key: str | None, option: str, *, allow_aliases: bool = True
+) -> str | bool | int | None:
+    """Read a Chat Completions option from the serving catalog, including saved aliases."""
+    name = model or ""
+    if allow_aliases:
+        name = name.strip()
+    models = _OFFICIAL_PROVIDER_MODEL_METADATA.get(provider_key or "", {})
+    if not name or not models:
+        return None
+    record = models.get(name)
+    if record is None and allow_aliases:
+        model_id = catalog_model_for_provider(name, provider_key or "")
+        record = models.get(model_id or "")
+    value = record.get(f"openai_compat_{option}") if record is not None else None
+    return value if isinstance(value, (str, bool, int)) else None
+
+
+# The protocol a provider's route serves a model on, where that differs from the route's own.
+# Models whose function tools need OpenAI's Responses route while they reason: their Chat
+# Completions surface accepts tools only at effort none (GPT-6.1 Terra) or documents tool calling
+# on Responses only (GPT-6.1 Sol, and GPT-6.2, which also rejects effort none). And the Alysis
+# gateway's Claude models, which it serves for reasoning and tools on Anthropic's Messages route
+# only. Declared per serving provider, like the other per-model capabilities in this catalog.
+_MODEL_ROUTE_PROTOCOLS: dict[str, dict[str, str]] = {
+    "openai": dict.fromkeys(
+        ("gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra"),
+        OPENAI_RESPONSES_PROTOCOL,
+    ),
+    "alysis": {
+        **dict.fromkeys(("gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra"), OPENAI_RESPONSES_PROTOCOL),
+        **dict.fromkeys(("claude-sonnet-5-5", "claude-haiku-5-5"), ANTHROPIC_MESSAGES_PROTOCOL),
+    },
 }
 
 
-def requires_responses_tool_route(provider_key: str | None, model: str | None) -> bool:
-    """Whether ``model`` on ``provider_key`` must use the Responses route for tools."""
+def declared_model_protocol(provider_key: str | None, model: str | None) -> str | None:
+    """The protocol this catalog declares for ``model`` on ``provider_key``'s route, or None when
+    the model uses the route's own protocol. Aliases resolve to the provider's catalog id."""
     provider = str(provider_key or "").strip().lower()
-    declared = _RESPONSES_TOOL_ROUTE_MODELS.get(provider)
+    declared = _MODEL_ROUTE_PROTOCOLS.get(provider)
     name = str(model or "").strip()
     if not declared or not name:
-        return False
-    resolved = catalog_model_for_provider(name, provider) or name
-    return resolved.casefold() in {model_id.casefold() for model_id in declared}
+        return None
+    resolved = (catalog_model_for_provider(name, provider) or name).casefold()
+    return next(
+        (protocol for model_id, protocol in declared.items() if model_id.casefold() == resolved),
+        None,
+    )
 
 
 def catalog_model_capabilities(model: str, provider_key: str | None) -> dict[str, Any]:
@@ -3397,6 +3473,7 @@ class ModelRegistry:
             field_sources=field_sources,
             warnings=final_warnings,
             provider_key=self._provider_hint(),
+            max_tool_count=parse_positive_int(resolved_fields["max_tool_count"]),
         )
 
 
@@ -3463,3 +3540,10 @@ def _provider_key_from_base_url(base_url: str | None) -> str | None:
         if part and part not in {"api", "ai", "www", "com", "v1", "v1beta"}
     ]
     return parts[-1] if parts else hostname
+
+
+def model_reads_images(cfg: AppConfig) -> bool:
+    """Whether the session's model takes images, by its declared vision capability. Unknown
+    models read text only, so an image never reaches a model that would refuse the request."""
+    meta = ModelRegistry(cfg=cfg).get(cfg.model, include_provider_auth=False)
+    return meta.supports_vision is True

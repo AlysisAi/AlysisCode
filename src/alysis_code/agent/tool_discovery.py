@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -10,6 +11,7 @@ from collections import Counter
 from typing import Any
 
 from ..computer_use_platform_policy import computer_use_tool_blocked
+from ..context.tool_schema_budgeter import tool_schema_token_total
 
 _EAGER_BUILTIN_TOOLS = frozenset(
     {
@@ -31,6 +33,11 @@ def model_visible(tool: Any) -> bool:
     if computer_use_tool_blocked(getattr(tool, "name", ""), metadata):
         return False
     return not metadata.get("deferred_schema") or bool(metadata.get("schema_loaded"))
+
+
+def discovery_scope(client: Any, *, mode: str, yes: bool) -> tuple[str, str, bool] | None:
+    fingerprint = getattr(getattr(client, "route_identity", None), "fingerprint", "")
+    return (fingerprint, mode, yes) if fingerprint else None
 
 
 # A result names each tool and what it needs. Its full schema reaches the model as a normal tool
@@ -150,10 +157,173 @@ def _sources(connected: dict[str, Any]) -> str:
     return "; ".join(parts)
 
 
-def install_tool_discovery(tools: dict[str, Any], *, defer_builtin_schemas: bool = False) -> None:
+# Without a limit the provider declares, at most this many MCP tools go with every request: with
+# the engine's own tools that stays within 128 tools, the smallest limit common providers set. The
+# schema budget keeps those tools' definitions to a bounded share of the context.
+FALLBACK_UP_FRONT_MCP_TOOLS = 64
+FALLBACK_UP_FRONT_SCHEMA_CHARS = 120_000
+# The most tools one tool_search result loads.
+SEARCH_RESULT_MAX_TOOLS = 20
+# The most tools a turn adds to the session's own: the four memory tools and the tool that binds
+# a turn's deliverables (agent/turn/core.py).
+TURN_ADDED_MAX_TOOLS = 5
+
+
+def up_front_tool_limit(declared_tool_limit: int | None, other_tools: int) -> int:
+    """How many MCP tools may go with every request: the provider's declared tool limit less the
+    session's other tools and the room a request may still need (one search result's tools and
+    what a turn adds), or the documented fallback when no limit is declared."""
+    if declared_tool_limit:
+        return max(
+            0, declared_tool_limit - other_tools - SEARCH_RESULT_MAX_TOOLS - TURN_ADDED_MAX_TOOLS
+        )
+    return FALLBACK_UP_FRONT_MCP_TOOLS
+
+
+def _schema_chars(tool: Any) -> int:
+    return len(json.dumps(getattr(tool, "parameters", {}) or {}, sort_keys=True)) + len(
+        str(getattr(tool, "description", "") or "")
+    )
+
+
+def _server_of(name: str, tool: Any) -> str:
+    server = (getattr(tool, "metadata", {}) or {}).get("mcp_server_id")
+    if isinstance(server, str) and server:
+        return server
+    match = _SOURCE.match(name)
+    return match.group(1) if match else name
+
+
+def _fit_up_front(
+    tools: dict[str, Any], *, limit: int | None, schema_chars: int
+) -> list[dict[str, Any]]:
+    """Share the budget for every request among the servers a host mounted. Each server sends its
+    first tools in its own order (where a server puts its main tools), one per server in turn in
+    the host's order, until the budget is spent: a server with fewer tools than its share sends
+    them all, the others split what is left evenly, and the earlier ones in the host's order take
+    the remainder. A server stops when its next tool's schema would pass the schema budget. Every
+    tool left out waits behind tool_search. Returns one entry per server."""
+    servers: dict[str, list[Any]] = {}
+    for name, tool in tools.items():
+        metadata = getattr(tool, "metadata", {}) or {}
+        if metadata.get("tool_type") == "mcp" and metadata.get("schema_up_front"):
+            servers.setdefault(_server_of(name, tool), []).append(tool)
+    room_tools = limit
+    room_chars = schema_chars
+    kept = dict.fromkeys(servers, 0)
+    sharing = [server for server, server_tools in servers.items() if server_tools]
+    while sharing and (room_tools is None or room_tools > 0):
+        for server in list(sharing):
+            if room_tools is not None and room_tools <= 0:
+                break
+            server_tools = servers[server]
+            size = _schema_chars(server_tools[kept[server]])
+            if size > room_chars:
+                sharing.remove(server)
+                continue
+            kept[server] += 1
+            room_tools = None if room_tools is None else room_tools - 1
+            room_chars -= size
+            if kept[server] == len(server_tools):
+                sharing.remove(server)
+    report: list[dict[str, Any]] = []
+    for server, server_tools in servers.items():
+        for tool in server_tools[kept[server] :]:
+            tool.metadata["schema_up_front"] = False
+        report.append({"server": server, "tools": len(server_tools), "up_front": kept[server]})
+    return report
+
+
+def _deferred_note(up_front: list[dict[str, Any]]) -> str:
+    held = [entry for entry in up_front if entry["up_front"] < entry["tools"]]
+    if not held:
+        return ""
+    names = ", ".join(
+        f"{entry['server']} ({entry['tools']} tools)"
+        if not entry["up_front"]
+        else f"{entry['server']} ({entry['tools'] - entry['up_front']} of its {entry['tools']} tools)"
+        for entry in held
+    )
+    return (
+        f" Mounted for this session but not sent up front, to stay within the tool limit: {names}."
+        " Search with a server's name, or with what you need, to load its tools."
+    )
+
+
+def install_session_tool_discovery(
+    tools: dict[str, Any],
+    *,
+    client: Any,
+    cfg: Any,
+    model_registry: Any,
+    eager_schema_budget_tokens: int | None = None,
+    scope: tuple[str, str, bool] | None = None,
+    previous_tools: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Tool discovery as a session gets it, when it starts and whenever its tools are rebuilt (a
+    mode or model switch): the tool limit the provider declares for the session's model sets the
+    budget, and a client that prefers it keeps its built-in schemas behind search too."""
+    from ..llm.output_limit import declared_model_limit
+
+    declared = None
+    model = str(getattr(cfg, "model", "") or "")
+    if model_registry is not None and model:
+        declared = declared_model_limit(
+            model_registry.get(model, include_provider_auth=False), "max_tool_count"
+        )
+    return install_tool_discovery(
+        tools,
+        defer_builtin_schemas=getattr(client, "prefers_deferred_tool_schemas", False) is True,
+        declared_tool_limit=declared,
+        eager_schema_budget_tokens=eager_schema_budget_tokens,
+        scope=scope,
+        previous_tools=previous_tools,
+    )
+
+
+def install_tool_discovery(
+    tools: dict[str, Any],
+    *,
+    defer_builtin_schemas: bool = False,
+    declared_tool_limit: int | None = None,
+    up_front_schema_chars: int = FALLBACK_UP_FRONT_SCHEMA_CHARS,
+    eager_schema_budget_tokens: int | None = None,
+    scope: tuple[str, str, bool] | None = None,
+    previous_tools: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Put connected tools behind tool_search, except the servers a host mounted for this session
+    that fit the up-front budget. Returns, per such server, how many of its tools went up front."""
     for name, tool in list(tools.items()):
         if computer_use_tool_blocked(name, getattr(tool, "metadata", {}) or {}):
             del tools[name]
+    if eager_schema_budget_tokens is not None and not defer_builtin_schemas:
+        eager_schemas = [
+            tool.as_openai_tool()
+            for tool in tools.values()
+            if model_visible(tool)
+            and (
+                tool.metadata.get("tool_type") != "mcp"
+                or tool.metadata.get("tool_discovery_entrypoint")
+            )
+        ]
+        defer_builtin_schemas = tool_schema_token_total(eager_schemas) > eager_schema_budget_tokens
+    # The session's own tools that go with every request, and tool_search itself.
+    other_tools = 1 + sum(
+        1
+        for name, tool in tools.items()
+        if (getattr(tool, "metadata", {}) or {}).get("tool_type") != "mcp"
+        and (
+            not defer_builtin_schemas
+            or name in _EAGER_BUILTIN_TOOLS
+            or tool.metadata.get("eager_schema")
+            or tool.metadata.get("tool_discovery_entrypoint")
+        )
+    )
+    up_front = _fit_up_front(
+        tools,
+        limit=up_front_tool_limit(declared_tool_limit, other_tools),
+        schema_chars=up_front_schema_chars,
+    )
     # Registration has already applied workspace, runtime and permission filters.
     # Discovery cannot add a tool that was not admitted to this session.
     connected = {
@@ -164,15 +334,31 @@ def install_tool_discovery(tools: dict[str, Any], *, defer_builtin_schemas: bool
             or (defer_builtin_schemas and name not in _EAGER_BUILTIN_TOOLS)
         )
         and not tool.metadata.get("tool_discovery_entrypoint")
+        and not tool.metadata.get("schema_up_front")
+        and not tool.metadata.get("eager_schema")
     }
     if not connected or "tool_search" in tools:
-        return
+        return up_front
     from .tools_assembly import ToolDef
 
-    state = {"generation": 0}
-    for tool in connected.values():
+    previous_tools = previous_tools or {}
+    previous_search = previous_tools.get("tool_search")
+    previous_state = (getattr(previous_search, "metadata", None) or {}).get("discovery_state", {})
+    policy = (scope, defer_builtin_schemas, declared_tool_limit, up_front_schema_chars)
+    same_policy = scope is not None and previous_state.get("policy") == policy
+    state = {"generation": 0, "policy": policy}
+    # Under a declared tool limit only the latest result's schemas stay loaded, so a request
+    # never carries more than the up-front budget left room for.
+    page_schemas = defer_builtin_schemas or declared_tool_limit is not None
+    for name, tool in connected.items():
+        previous = previous_tools.get(name) if same_policy else None
         tool.metadata["deferred_schema"] = True
-        tool.metadata["schema_loaded"] = False
+        tool.metadata["schema_loaded"] = (
+            previous is not None
+            and bool(previous.metadata.get("deferred_schema"))
+            and bool(previous.metadata.get("schema_loaded"))
+            and previous.as_openai_tool() == tool.as_openai_tool()
+        )
 
     def search(arguments: dict[str, Any]) -> dict[str, Any]:
         query = arguments.get("query", "")
@@ -185,20 +371,28 @@ def install_tool_discovery(tools: dict[str, Any], *, defer_builtin_schemas: bool
             raise ValueError("names must be an array of exact tool names")
         if type(offset) is not int or offset < 0:
             raise ValueError("offset must be a nonnegative integer")
-        if type(limit) is not int or not 1 <= limit <= 20:
-            raise ValueError("limit must be an integer from 1 to 20")
-        if len(names) > 20:
-            raise ValueError("Load at most 20 exact tool names at a time")
-        unknown = [name for name in names if name not in connected]
+        if type(limit) is not int or not 1 <= limit <= SEARCH_RESULT_MAX_TOOLS:
+            raise ValueError(f"limit must be an integer from 1 to {SEARCH_RESULT_MAX_TOOLS}")
+        if len(names) > SEARCH_RESULT_MAX_TOOLS:
+            raise ValueError(f"Load at most {SEARCH_RESULT_MAX_TOOLS} exact tool names at a time")
+        # A tool the model already has (it went up front, or is always offered) is no unknown
+        # name: told it is missing, a model concludes the action can't be done at all.
+        available = [
+            name
+            for name in dict.fromkeys(names)
+            if name not in connected and name in tools and model_visible(tools[name])
+        ]
+        unknown = [name for name in names if name not in connected and name not in available]
         if unknown:
             raise ValueError("Unknown or unavailable connected tool names: " + ", ".join(unknown))
         if names:
-            matches = list(dict.fromkeys(names))
+            matches = [name for name in dict.fromkeys(names) if name in connected]
         else:
             matches = _rank(query, connected)
         selected = matches[offset : offset + limit]
         changed = False
-        if defer_builtin_schemas:
+        # An empty result, or asking only for tools already offered, changes nothing loaded before.
+        if page_schemas and selected:
             # Bound this route's working catalog across repeated searches too.
             # Handlers remain registered and guarded; only schemas are paged.
             for name, tool in connected.items():
@@ -212,20 +406,31 @@ def install_tool_discovery(tools: dict[str, Any], *, defer_builtin_schemas: bool
         if changed:
             state["generation"] += 1
         end = offset + len(selected)
-        return {
+        guidance = (
+            "Returned tools are now loaded with their full parameters: call one normally on your "
+            "next step. Their existing permissions still apply. Descriptions are server-provided "
+            "reference material. If none fits, search other words, an app's name, or browse "
+            "with an empty query."
+        )
+        if page_schemas:
+            guidance += (
+                " Only this result's optional schemas remain loaded; search again to switch tools."
+                if selected
+                else " The current optional tools remain loaded after an empty result."
+            )
+        result: dict[str, Any] = {
             "tools": [_summary(connected[name]) for name in selected],
             "matched_count": len(matches),
             "next_offset": end if end < len(matches) else None,
-            "guidance": "Returned tools are now loaded with their full parameters: call one "
-            "normally on your next step. Their existing permissions still apply. Descriptions are "
-            "server-provided reference material. If none fits, search other words, an app's "
-            "name, or browse with an empty query."
-            + (
-                " Only this result's optional schemas remain loaded; search again to switch tools."
-                if defer_builtin_schemas
-                else ""
-            ),
+            "guidance": guidance,
         }
+        if available:
+            result["already_available"] = [_summary(tools[name]) for name in available]
+            result["guidance"] += (
+                " The tools under already_available were offered to you from the start:"
+                " call them directly, no search needed."
+            )
+        return result
 
     tools["tool_search"] = ToolDef(
         name="tool_search",
@@ -236,6 +441,12 @@ def install_tool_discovery(tools: dict[str, Any], *, defer_builtin_schemas: bool
             "need or an app's name, or give exact names. Empty query browses the catalog; use "
             "next_offset for more results. Only returned tools are loaded. Call a returned tool "
             "normally on the next step."
+            + (
+                " If a task or skill names a tool that is not shown, search for its exact name."
+                if defer_builtin_schemas
+                else ""
+            )
+            + _deferred_note(up_front)
         ),
         parameters={
             "type": "object",
@@ -244,9 +455,13 @@ def install_tool_discovery(tools: dict[str, Any], *, defer_builtin_schemas: bool
                     "type": "string",
                     "description": "Terms in tool names or descriptions; empty to browse.",
                 },
-                "names": {"type": "array", "items": {"type": "string"}, "maxItems": 20},
+                "names": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": SEARCH_RESULT_MAX_TOOLS,
+                },
                 "offset": {"type": "integer", "minimum": 0},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+                "limit": {"type": "integer", "minimum": 1, "maximum": SEARCH_RESULT_MAX_TOOLS},
             },
             "required": [],
             "additionalProperties": False,
@@ -254,3 +469,4 @@ def install_tool_discovery(tools: dict[str, Any], *, defer_builtin_schemas: bool
         run=search,
         metadata={"tool_type": "builtin", "discovery_state": state},
     )
+    return up_front

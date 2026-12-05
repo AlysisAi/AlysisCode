@@ -29,7 +29,7 @@ from .llm.protocols import (
 )
 from .profiles import ProfileSpec
 from .prompt_guidance_catalog import ReviewedModel
-from .provider_url import is_alysis_gateway_url
+from .provider_url import is_alysis_gateway_url, is_together_api_url
 from .web_search_adapters import (
     ANTHROPIC_MESSAGES_ADAPTER,
     AUTO_WEB_SEARCH_ADAPTER,
@@ -1848,6 +1848,16 @@ PROFILE_PRESETS: tuple[ProfilePreset, ...] = (
             "deepseek-ai/DeepSeek-V4-Flash-0731": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
             "openai/gpt-oss-20b": "Qwen/Qwen3.5-9B",
         },
+        cache_capability=CacheCapabilitySpec(
+            strategy=CACHE_STRATEGY_IMPLICIT_PROVIDER,
+            enabled=True,
+            supports_prompt_cache_key=True,
+            reports_cache_read_tokens=True,
+            emits_request_fields=True,
+            usage_schema=CACHE_USAGE_SCHEMA_PROVIDER,
+            notes=("Together uses an optional prompt_cache_key for cache affinity.",),
+            source="preset",
+        ),
         validation_model="Qwen/Qwen3.5-9B",
         setup_warning=(
             "Together retires serverless models on a published schedule with no "
@@ -1981,7 +1991,11 @@ PROFILE_PRESETS: tuple[ProfilePreset, ...] = (
             "mistral-large-4",
         ),
         cache_capability=CacheCapabilitySpec(
-            model_family_overrides=(("claude-haiku-5-5", _cache_minimum(512)),), source="preset"
+            model_family_overrides=(("claude-haiku-5-5", _cache_minimum(512)),),
+            model_overrides=(
+                ("glm-5.3-flash", CacheCapabilitySpec(request_wide_system_notes_in_prefix=True)),
+            ),
+            source="preset",
         ),
         # Older releases defaulted to DeepSeek on Free credits. DeepSeek is now
         # paid-only (as deepseek-v4.1-flash), so saved legacy ids move to GLM 5.3
@@ -2138,8 +2152,14 @@ def canonical_model_alias_for_preset(preset: ProfilePreset, model: str) -> str:
     return raw
 
 
-def find_preset_for_profile(profile: ProfileSpec) -> ProfilePreset | None:
+def find_preset_for_profile(
+    profile: ProfileSpec, *, effective_base_url: str | None = None
+) -> ProfilePreset | None:
     """Best-effort mapping from a persisted profile back to a known provider preset."""
+    if profile.protocol == OPENAI_COMPAT_PROTOCOL and is_together_api_url(
+        effective_base_url or profile.base_url
+    ):
+        return get_preset("together")
     name_match = get_preset(profile.name)
     if name_match is not None and _profile_matches_preset(profile, name_match):
         return name_match
@@ -2161,6 +2181,8 @@ def find_preset_for_base_url(base_url: str) -> ProfilePreset | None:
         return None
     if is_alysis_gateway_url(base_url):
         return get_preset("alysis")
+    if is_together_api_url(base_url):
+        return get_preset("together")
     matches: list[ProfilePreset] = []
     for preset in PROFILE_PRESETS:
         if preset.key == "custom":
@@ -2181,6 +2203,8 @@ def _profile_matches_preset(profile: ProfileSpec, preset: ProfilePreset) -> bool
         return False
     if preset.key == "alysis":
         return is_alysis_gateway_url(profile.base_url)
+    if preset.key == "together":
+        return is_together_api_url(profile.base_url)
     profile_url = _normalized_base_url(profile.base_url)
     preset_url = _normalized_base_url(_preset_base_url(preset))
     if not profile_url or not preset_url or profile_url != preset_url:

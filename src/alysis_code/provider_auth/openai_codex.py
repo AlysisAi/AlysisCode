@@ -14,6 +14,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlencode, urlsplit
+from uuid import UUID
 
 from ..cancellation import CooperativeCancellationError
 from ..chatgpt_codex_static_provider import (
@@ -135,13 +136,10 @@ class OpenAICodexSubscriptionAuth:
         reports_cache_read_tokens=True,
         reports_cache_write_tokens=False,
         usage_schema=CACHE_USAGE_SCHEMA_OPENAI,
-        # Without a key, every session's requests route on the shared Alysis
-        # preamble, so only that preamble ever hits. A per-session key keeps one
-        # session's growing prefix on the same cache. Retention is not sent.
         emits_request_fields=True,
         notes=(
-            "Subscription responses cache implicitly; a hashed per-session prompt_cache_key keeps "
-            "one session's growing prefix on the same cache.",
+            "Subscription responses cache implicitly. Alysis uses an opaque HTTP session ID "
+            "for routing and can send a separate hashed prompt cache key.",
         ),
         source="auth_adapter",
     )
@@ -348,6 +346,17 @@ class OpenAICodexSubscriptionAuth:
             "Authorization": f"Bearer {record.access_token}",
             "User-Agent": "Alysis-Code",
         }
+        normalized_session = str(session_id or "").strip()
+        if normalized_url == _RESPONSES_URL and normalized_session:
+            # Use a pseudorandom UUID scoped to this vault generation. Refresh
+            # keeps the scope, but a different account cannot reuse the ID.
+            digest = hashlib.blake2s(
+                normalized_session.encode("utf-8", errors="surrogatepass"),
+                key=bytes.fromhex(credential_scope),
+                person=b"siwc-sid",
+                digest_size=16,
+            ).digest()
+            headers["session-id"] = str(UUID(bytes=digest, version=4))
         return ProviderRequestAuthorization(
             credential_scope=credential_scope,
             headers=headers,
@@ -363,39 +372,27 @@ class OpenAICodexSubscriptionAuth:
             )
         input_items = adapted.get("input")
         if isinstance(input_items, list):
-            instructions: list[str] = []
             retained: list[Any] = []
-            in_instruction_prefix = True
             for item in input_items:
                 host_message = (
                     isinstance(item, dict)
                     and item.get("type", "message") == "message"
                     and item.get("role") in {"system", "developer"}
                 )
-                if in_instruction_prefix and host_message:
-                    text = _message_text(item.get("content"))
-                    if text is not None:
-                        if text:
-                            instructions.append(text)
-                        continue
-                in_instruction_prefix = False
+                if host_message and _message_text(item.get("content")) == "":
+                    continue
                 if isinstance(item, dict):
-                    item = copy.deepcopy(item)
                     item.pop("id", None)
                     item.pop("status", None)
                     if item.get("type") == "function_call" and not item.get("namespace"):
                         item["namespace"] = "alysis"
                     if host_message:
-                        # Native Codex keeps later host context as developer input.
-                        # Hoisting these notices would rewrite the instruction prefix
-                        # and move them ahead of the observations they qualify.
+                        # ChatGPT plan usage accepts developer messages in input. Keep
+                        # reusable setup in its original position because GPT-6.2
+                        # processes top-level instructions beyond cache breakpoints.
                         item["role"] = "developer"
                 retained.append(item)
             adapted["input"] = retained
-            if instructions:
-                existing = str(adapted.get("instructions") or "").strip()
-                combined = "\n\n".join(instructions)
-                adapted["instructions"] = f"{existing}\n\n{combined}" if existing else combined
 
         adapted["store"] = False
         adapted["stream"] = True

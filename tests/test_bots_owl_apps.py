@@ -150,6 +150,68 @@ def ask(store, chat, message="Βρες τις εργασίες μου 今日"):
 # --- choices per owl ------------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("query", "answer"),
+    [
+        ("Retrouve le dossier du comité.", "Dossier retrouvé."),
+        ("Βρες τη σημείωση της σύσκεψης.", "Βρέθηκε η σημείωση."),
+    ],
+)
+def test_lead_chat_uses_its_own_grant_and_delivers_in_the_same_conversation(env, query, answer):
+    store, hub, apps, worker, _, _, runtime = env
+    lead = store.set_assistant("owner", True)["bot"]
+    chat = store.create_chat("owner", lead["id"], "Board")
+    desktop = DesktopApp(hub)
+    try:
+        assert all(not app["enabled"] for app in apps.listing(lead["id"])["apps"])
+        assert any(app["enabled"] for app in apps.listing(worker["id"])["apps"])
+        task = store.enqueue(
+            "owner",
+            chat["id"],
+            TaskInput(message=query, request_id=uuid4().hex, assistant_direct_work=True),
+        )
+        requester = Client(
+            [say(name="need_app", arguments={"app": "custom.notes", "reason": query}), say("…")]
+        )
+        first = runtime(requester)
+        first.run(store.claim("owner"), first.task_token(task["id"]))
+        tools = offered(requester.requests[0])
+        assert {"need_app", "save_file", "propose_owl_assignment"} <= tools
+        assert NOTES_SEARCH not in tools and desktop.calls == []
+        [card] = needs(store, chat, task["id"])
+        assert card["state"] == "off"
+        resumed = apps.decide(
+            lead["id"],
+            card["id"],
+            AppNeedDecision(action="turn_on", expected_revision=card["revision"]),
+        )
+        follow = store.claim("owner")
+        assert (
+            follow["id"] == resumed["resume_task_id"] and follow["config"]["assistant_direct_work"]
+        )
+        assert follow["chat_id"] == task["chat_id"]
+        model = Client(
+            [
+                say(name=NOTES_SEARCH, arguments={"query": query}),
+                say(name="save_file", arguments={"name": "회의록.md", "content": answer}),
+                say(answer),
+            ]
+        )
+        session = runtime(model)
+        session.run(follow, session.task_token(follow["id"]))
+        assert store.task("owner", follow["id"])["output"] == answer
+        assert [call["bot_id"] for call in desktop.calls] == [lead["id"]]
+        assert TODOIST_READ not in offered(model.requests[0])
+        [saved] = store.list_files("owner", lead["id"])
+        assert saved["name"] == "회의록.md" and saved["source_task_id"] == follow["id"]
+        assert store.list_files("owner", worker["id"]) == []
+        assert not store.list_assignments("owner", lead["id"])["items"]
+        switch(apps, lead["id"], "custom.notes", False)
+        assert apps.for_owl(lead["id"]).plugins() == []
+    finally:
+        desktop.close()
+
+
 def test_every_connected_app_starts_on_and_each_owl_keeps_its_own_choice(env):
     store, hub, apps, owl, other, _, _ = env
     hub.publish(CatalogInput(**CATALOG))
@@ -382,8 +444,8 @@ def test_an_owl_asks_for_an_app_that_is_off_with_one_card_and_carries_on_when_tu
             "pending",
         )
         assert card["reason"] == reason
-        receipt = json.loads(tool_results(client.requests[1])[-1])
-        assert receipt["status"] == "card_shown"
+        assert len(client.requests) == 1, "the card itself finishes the turn"
+        assert store.task("owner", task["id"])["output"] == card["reason"]
         (item,) = [i for i in store.needs_you("owner")["items"] if i["kind"] == "app"]
         assert (item["id"], item["text"], item["state"]) == (card["id"], "Todoist", "off")
 
@@ -477,6 +539,43 @@ def test_a_card_is_decided_from_the_apps_id_never_from_the_message(env):
         apps.need({"id": task["id"], "bot_id": owl["id"]}, {"app": "Todoist", "reason": ""})
 
 
+def test_app_card_and_another_call_cannot_run_in_one_batch(env):
+    store, hub, _, _, _, chat, runtime = env
+    desktop = DesktopApp(hub)
+    card = say(name="need_app", arguments={"app": "alysis.linear", "reason": "Lire le dossier"})
+    read = say(name=NOTES_SEARCH, arguments={"query": "取引"})
+    task = ask(store, chat)
+    try:
+        client = Client([replace(card, tool_calls=read.tool_calls + card.tool_calls), card])
+        made = runtime(client)
+        made.run(store.claim("owner"), made.task_token(task["id"]))
+        assert not desktop.calls
+        assert len(client.requests) == 2
+        assert all(
+            json.loads(note)["executed"] is False for note in tool_results(client.requests[1])
+        )
+        assert store.task("owner", task["id"])["status"] == "completed"
+        assert len(needs(store, chat, task["id"])) == 1
+    finally:
+        desktop.close()
+
+
+def test_switching_off_a_desktop_app_during_sign_in_cancels_automatic_access(env):
+    store, hub, apps, owl, _, chat, _ = env
+    hub.publish(CatalogInput(**CATALOG))
+    task = ask(store, chat)
+    apps.need(task, {"app": "alysis.linear", "reason": "Lire le dossier"})
+    (card,) = needs(store, chat, task["id"])
+    apps.decide(owl["id"], card["id"], AppNeedDecision(action="connect", expected_revision=1))
+    switch(apps, owl["id"], "alysis.linear", False)
+    connected = copy.deepcopy(CATALOG)
+    connected["plugins"].append(plugin("alysis.linear", "Linear", [("read", "read")]))
+    hub.publish(CatalogInput(**connected))
+    assert not apps.resume_connected()
+    assert needs(store, chat, task["id"])[0]["status"] == "dismissed"
+    assert "alysis.linear" in apps.switched_off(owl["id"])
+
+
 def test_not_now_closes_the_card_and_the_owl_is_told_if_it_asks_again(env):
     store, hub, apps, owl, _, chat, runtime = env
     hub.publish(CatalogInput(**CATALOG))
@@ -490,6 +589,49 @@ def test_not_now_closes_the_card_and_the_owl_is_told_if_it_asks_again(env):
     with pytest.raises(Conflict):
         apps.decide(owl["id"], card["id"], AppNeedDecision(action="turn_on", expected_revision=1))
     assert [i for i in store.needs_you("owner")["items"] if i["kind"] == "app"] == []
+    later = ask(store, chat, "Autre chose")
+    assert apps.need(later, {"app": "alysis.todoist"})["status"] == "declined"
+    assert needs(store, chat, later["id"]) == []
+    assert (
+        apps.need(later, {"app": "alysis.todoist", "requested_by_person": True})["status"]
+        == "card_shown"
+    )
+
+
+def test_recovery_finishes_a_saved_card_without_another_model_call(env):
+    store, hub, apps, _, _, chat, runtime = env
+    hub.publish(CatalogInput(**CATALOG))
+    task = ask(store, chat)
+    claimed = store.claim("owner")
+    apps.need(task, {"app": "alysis.linear", "reason": "Retrouver le billet."})
+    client = Client([])
+    made = runtime(client)
+    made.run({**claimed, "restarts": 1}, made.task_token(task["id"]))
+    final = store.task("owner", task["id"])
+    assert final["status"] == "completed" and final["output"] == "Retrouver le billet."
+    assert not client.requests
+
+
+def test_offline_desktop_card_cannot_start_sign_in_via_an_online_directory(env, monkeypatch):
+    from alysis_code.bots import desktop_connectors
+    from alysis_code.cloud_connections import ConnectionUnavailable
+
+    store, hub, apps, owl, _, chat, _ = env
+    hub.publish(CatalogInput(**CATALOG))
+    task = ask(store, chat)
+    apps.need(task, {"app": "alysis.linear"})
+    (card,) = needs(store, chat, task["id"])
+    monkeypatch.setattr(desktop_connectors, "DESKTOP_IDLE_S", -1)
+
+    class OnlineDirectory:
+        def settings(self, bot_id):
+            return []
+
+    apps.more_apps = OnlineDirectory()
+    assert apps.need(task, {"app": "alysis.linear"})["status"] == "unavailable"
+    with pytest.raises(ConnectionUnavailable):
+        apps.decide(owl["id"], card["id"], AppNeedDecision(action="connect", expected_revision=1))
+    assert needs(store, chat, task["id"])[0]["status"] == "pending"
 
 
 def test_an_app_already_on_or_out_of_reach_shows_no_card(env, monkeypatch):

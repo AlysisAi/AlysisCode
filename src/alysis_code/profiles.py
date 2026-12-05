@@ -8,11 +8,13 @@ from urllib.parse import urlsplit
 from .llm.cache_capabilities import CacheCapabilitySpec
 from .llm.metadata import canonicalize_extra_headers
 from .llm.protocols import (
+    ANTHROPIC_MESSAGES_PROTOCOL,
     OPENAI_COMPAT_PROTOCOL,
     SUPPORTED_LLM_PROTOCOLS,
     normalize_reasoning_trace_adapter,
     validate_reasoning_trace_adapter_for_protocol,
 )
+from .provider_url import https_service_endpoint
 from .web_search_adapters import normalize_web_search_adapter
 
 if TYPE_CHECKING:
@@ -640,20 +642,26 @@ def validate_base_url(
 
 def resolve_effective_base_url(*, cfg: AppConfig, profile: ProfileSpec | None = None) -> str:
     resolved_profile = profile or get_active_profile(cfg)
-    profile_base_url = validate_base_url(
+    base_url = validate_base_url(
         resolved_profile.base_url,
         key=f"Profile {resolved_profile.name} base_url",
         allow_empty=True,
     ).rstrip("/")
-    if profile_base_url:
-        return profile_base_url
-    cfg_base_url = validate_base_url(
-        str(getattr(cfg, "base_url", "") or ""),
-        key="base_url",
-        allow_empty=True,
-    ).rstrip("/")
-    default_base_url = DEFAULT_OPENAI_BASE_URL.rstrip("/")
-    return cfg_base_url or default_base_url
+    if not base_url:
+        base_url = (
+            validate_base_url(
+                str(getattr(cfg, "base_url", "") or ""),
+                key="base_url",
+                allow_empty=True,
+            ).rstrip("/")
+            or DEFAULT_OPENAI_BASE_URL
+        )
+    if resolved_profile.protocol == ANTHROPIC_MESSAGES_PROTOCOL and https_service_endpoint(
+        base_url
+    ) == ("api.deepseek.com", "/anthropic"):
+        # DeepSeek documents the SDK base. Our native client adds /messages itself.
+        return f"{base_url}/v1"
+    return base_url
 
 
 def connection_fingerprint(cfg: AppConfig) -> tuple[str, ...]:

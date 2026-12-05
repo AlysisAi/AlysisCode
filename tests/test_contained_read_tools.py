@@ -5,6 +5,7 @@ import json
 import subprocess
 import sys
 from dataclasses import asdict
+from pathlib import Path
 
 import pytest
 
@@ -376,3 +377,47 @@ def test_windows_packet_denies_other_writers_and_cleans_its_own_object(tmp_path)
         with pytest.raises(PermissionError):
             packet.unlink()
     assert not packet.exists()
+
+
+def _run_worker(argv: list[str], root, tool: str = "fs_list") -> dict:
+    request = base64.b64encode(json.dumps({"tool": tool, "arguments": {}}).encode()).decode()
+    done = subprocess.run(
+        [*argv, request], cwd=root, capture_output=True, text=True, encoding="utf-8", timeout=60
+    )
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def test_worker_loads_the_package_from_its_own_folder(tmp_path):
+    # The sandbox grants the package folder, not the checkout around it, so the worker
+    # must not depend on finding the package on sys.path (an editable install's checkout).
+    argv = contained._worker_argv()
+    assert "-m" not in argv
+    (tmp_path / "work").mkdir()
+    (tmp_path / "work" / "σημείωση.txt").write_text("γεια", encoding="utf-8")
+    envelope = _run_worker(argv, tmp_path / "work")
+    assert envelope["ok"] is True and "σημείωση.txt" in json.dumps(
+        envelope["result"], ensure_ascii=False
+    )
+
+
+def test_worker_ignores_another_package_of_the_same_name_on_sys_path(tmp_path):
+    decoy = tmp_path / "decoy" / "alysis_code"
+    decoy.mkdir(parents=True)
+    (decoy / "__init__.py").write_text("raise ImportError('decoy package loaded')\n")
+    argv = contained._worker_argv()
+    code = argv.index("-c") + 1
+    argv[code] = f"import sys; sys.path.insert(0, {str(decoy.parent)!r}); " + argv[code]
+    (tmp_path / "work").mkdir()
+    (tmp_path / "work" / "a.txt").write_text("x", encoding="utf-8")
+    assert _run_worker(argv, tmp_path / "work")["ok"] is True
+
+
+def test_worker_command_survives_quotes_and_spaces_in_the_package_folder(monkeypatch):
+    folder = '/tmp/it\'s a "folder" with spaces/alysis_code'
+    monkeypatch.setattr(contained, "__file__", folder + "/contained_read_tools.py")
+    code = contained._worker_argv()[-1]
+    assert folder not in code and '"' not in code
+    namespace: dict = {}
+    exec(code.split("; spec =")[0], namespace)
+    assert namespace["package"] == str(Path(folder).resolve())

@@ -87,6 +87,8 @@ class HubCallResult:
     is_error: bool
     text: str
     sent: bool
+    partial: bool = False
+    omitted_media: bool = False
 
 
 class HubAppsClient:
@@ -214,6 +216,21 @@ class HubAppsClient:
             raise HubAppsError("not_connected")
         return result
 
+    def has_tools(self, app: str, plugin_id: str, connection_id: str, revision: int) -> bool:
+        """Check this exact account grant without executing an operation or changing access."""
+        listing = self.tools(app, connection_id=connection_id)
+        if (
+            listing.get("id") != plugin_id
+            or listing.get("catalog_id") != app
+            or type(listing.get("grant_revision")) is not int
+            or listing["grant_revision"] != revision
+        ):
+            raise HubAppsError("grant_changed")
+        if listing.get("tools") == []:
+            return False
+        _catalog_from(app, listing)  # Validate nonempty lists exactly as tool discovery does.
+        return True
+
     def call(
         self,
         app: str,
@@ -243,7 +260,11 @@ class HubAppsClient:
         if not isinstance(text, str):
             raise HubAppsError("unavailable")
         return HubCallResult(
-            is_error=payload.get("is_error") is True, text=text, sent=payload.get("sent") is True
+            is_error=payload.get("is_error") is True,
+            text=text,
+            sent=payload.get("sent") is True,
+            partial=payload.get("partial") is True,
+            omitted_media=payload.get("omitted_media") is True,
         )
 
 

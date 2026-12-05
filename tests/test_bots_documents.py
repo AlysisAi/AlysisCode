@@ -319,6 +319,60 @@ def test_pptx_slides_tables_groups_and_notes():
     )
 
 
+def test_uncalculated_workbook_formulas_and_saved_empty_text_are_distinguishable():
+    from xml.etree import ElementTree as ET
+
+    from openpyxl import Workbook
+
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Prévision"
+    sheet.append(["=SUM(B2:B3)", "=1-1", "=FALSE", '=""', "=1+1", '=""'])
+    sheet["B2"] = "=A2*2"
+    sheet["B3"] = "=A3*2"
+    sheet["C950000"] = "=B3-B2"
+    book.create_sheet("Κενό")
+    stream = io.BytesIO()
+    book.save(stream)
+
+    def partial_cache(xml):
+        ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+        root = ET.fromstring(xml)
+        cells = {cell.get("r"): cell for cell in root.iter(ns + "c")}
+        cells["B1"].find(ns + "v").text = "0"
+        cells["C1"].set("t", "b")
+        cells["C1"].find(ns + "v").text = "0"
+        # Excel stores formula-returned empty text as an explicitly typed, empty v.
+        cells["D1"].set("t", "str")
+        shared = cells["E1"].find(ns + "f")
+        shared.set("t", "shared")
+        shared.set("si", "0")
+        shared.text = None
+        cells["F1"].set("t", "inlineStr")
+        cells["F1"].remove(cells["F1"].find(ns + "v"))
+        ET.SubElement(ET.SubElement(cells["F1"], ns + "is"), ns + "t")
+        master = cells["B2"].find(ns + "f")
+        master.attrib.update({"t": "shared", "ref": "B2:B3", "si": "3"})
+        cells["B2"].find(ns + "v").text = "4"
+        follower = cells["B3"].find(ns + "f")
+        follower.attrib.update({"t": "shared", "si": "3"})
+        follower.text = None
+        return ET.tostring(root, encoding="utf-8")
+
+    data = replace_part(stream.getvalue(), "xl/worksheets/sheet1.xml", partial_cache)
+    result = read("Résultats.xlsx", data)
+    full = result["content"]
+    assert (
+        "Row 1: [Formula without a saved result: =SUM(B2:B3)]\t0\tFALSE\t[Formula returned empty text]\t[Formula without a saved result]\t[Formula returned empty text]"
+        in full
+    )
+    assert "Row 950000: \t\t[Formula without a saved result: =B3-B2]" in full
+    assert "Row 2: \t4" in full
+    assert "Row 3: \t[Formula without a saved result: =A3*2]" in full
+    assert full.count("[This sheet is empty.]") == 1
+    assert read("Résultats.xlsx", data, offset=15, length=50)["content"] == full[15:65]
+
+
 def test_protected_and_damaged_files_get_a_plain_answer():
     protected = [
         ("κρυφό.pdf", pdf_bytes(GREEK, password="μυστικό")),

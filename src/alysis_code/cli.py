@@ -68,7 +68,7 @@ from .cli_impl.auth_status_entry import create_auth_status_app, is_auth_status_p
 
 if is_auth_status_probe(sys.argv[1:]):
     app = create_auth_status_app()
-elif _desktop_metadata_probe or sys.argv[1:2] == ["ide-bridge"]:
+elif _desktop_metadata_probe or sys.argv[1:2] in (["ide-bridge"], ["acp"]):
     # Root options (including --add-dir) still use the full parser and its context.
     from .cli_impl.desktop_entry import create_desktop_app
 

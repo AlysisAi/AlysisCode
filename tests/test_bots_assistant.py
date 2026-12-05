@@ -61,9 +61,8 @@ def test_assistant_api_is_opt_in_and_does_not_start_work(store, monkeypatch):
     bot = enabled["bot"]
     assert enabled["enabled"] and bot["assistant_enabled"] and bot["managed_assistant"]
     assert {field: bot[field] for field in ASSISTANT_PROFILE} == ASSISTANT_PROFILE
-    # Results stay with the owl that did the work; the Assistant points there instead of
-    # promising the result in its own chat.
-    assert "never say the result will appear in this chat" in bot["instructions"]
+    assert "owl_assistant_direct_work" in client.get("/v1/status").json()["capabilities"]
+    assert bot["files_enabled"] is True
     assert bot["id"] != regular["id"]
     by_id = {item["id"]: item for item in client.get("/v1/bots").json()}
     assert by_id[bot["id"]]["managed_assistant"] is True

@@ -204,7 +204,7 @@ def test_first_status_line_and_suggestions_travel_beside_the_reply(tmp_path):
     store, chat, task, client = run_task(
         tmp_path,
         [
-            response("Saving your notes now.", [save_call()]),
+            response("Saving your notes now.\n---\nAdding a second update.", [save_call()]),
             response("Also tidying the title.", [save_call("again", "notes-2.md")]),
             response(
                 "Saved notes.md.\n<follow_ups>\n- Add a summary\n- Make it shorter\n</follow_ups>"

@@ -10,7 +10,7 @@ from typing import Any
 
 from ..assets.local_tools import LocalAssetViewer
 from ..config import AppConfig
-from ..model_registry import ModelRegistry
+from ..model_registry import model_reads_images
 
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_IMAGES = 4
@@ -31,12 +31,7 @@ class McpVisualDelivery:
             return {"visual_delivered": False, "visual_error": "no_images"}
         if len(self._pending) >= 8:
             return {"visual_delivered": False, "visual_error": "too_many_pending_images"}
-        if (
-            ModelRegistry(cfg=self.cfg)
-            .get(self.cfg.model, include_provider_auth=False)
-            .supports_vision
-            is not True
-        ):
+        if not model_reads_images(self.cfg):
             return {"visual_delivered": False, "visual_error": "model_does_not_support_images"}
         if len(images) > MAX_IMAGES:
             return {"visual_delivered": False, "visual_error": "too_many_images"}

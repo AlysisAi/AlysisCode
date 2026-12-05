@@ -408,7 +408,11 @@ class TriggerStore:
                     self.owner,
                     chat["id"],
                     TaskInput(
-                        message=rule["instructions"], request_id="activation_" + pending[0]["id"]
+                        message=rule["instructions"],
+                        request_id="activation_" + pending[0]["id"],
+                        assistant_direct_work=self.store.lead_work_source(
+                            db, bot, rule["source_task_id"]
+                        ),
                     ),
                 )
                 context = {

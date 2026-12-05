@@ -667,7 +667,7 @@ def test_incomplete_turn_keeps_original_constraints_and_actual_status(store, sta
     # request and outcome must still travel together with their original data.
     from alysis_code.llm.anthropic_messages import _anthropic_messages_from_messages
 
-    system, wire = _anthropic_messages_from_messages(context)
+    system, wire, _ = _anthropic_messages_from_messages(context)
     assert first["id"] not in encode(system).split("Recent Library page")[0]
     assert wire[0]["role"] == "user"
     projected = wire[0]["content"][0]["text"]

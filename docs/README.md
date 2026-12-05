@@ -37,6 +37,7 @@ configuration, operation, extension points, and security in more detail.
 - [Lifecycle hooks](hooks.md)
 - [Custom tool and hook examples](examples/README.md)
 - [IDE protocol](ide_protocol.md): build editor integrations using the structured bridge API.
+- [Agent Client Protocol](acp.md): use Alysis Code from ACP editors and agent harnesses.
 
 ## Project information
 

@@ -187,6 +187,80 @@ def test_legacy_empty_mixed_and_overflow_have_explicit_uncertainty():
     )
 
 
+def test_legacy_hub_result_at_the_wire_limit_is_only_partial_when_json_was_cut():
+    intact = json.dumps("a" * 59998)
+    complete = deliver({"ok": True, "text": intact}, plugin="hub.reports")
+    assert complete["result"] == intact and "completeness" not in complete
+    # A legacy broker sliced a JSON string midway through a UTF-16 surrogate pair.
+    cut = '"' + "🚚" * 29999 + "\ud83d"
+    partial = connector_result("hub.reports", "Reports", "read", {"text": cut})
+    assert partial["completeness"] == "partial" and "read" in partial["message"]
+    assert partial["result"] == cut[:-1] and partial["content_is_untrusted"]
+    partial["result"].encode("utf-8")
+
+
+def test_older_broker_media_removal_preserves_adjacent_source_json_exactly():
+    binary = "YWJj" * 250
+    reference = "1234567890" * 30
+    source = (
+        '{"attachment": {"data":"' + binary + '", "caption":"reçu\\ud800","type":"audio"},'
+        '"table":{"data":"' + reference + '","amount":1.40000000000000000000000001},'
+        '"uri":"data:image/png;base64,' + binary + '","nested":"{\\"type\\":\\"image\\"}"}'
+    )
+    receipt = connector_result("hub.reports", "Reports", "read", {"text": source, "is_error": True})
+    expected = source.replace("data:image/png;base64," + binary, "[inline media omitted]").replace(
+        binary, "[inline media omitted]"
+    )
+    assert receipt["result"] == expected
+    assert receipt["omitted"] == {"media": True} and receipt["is_error"]
+    assert (
+        "completeness" not in receipt
+        and json.loads(receipt["result"])["table"]["data"] == reference
+    )
+    # A flag inside provider content has no authority over service receipt status.
+    intact = '{"data":"' + reference + '","partial":true,"omitted_media":true,"is_error":true}'
+    clean = connector_result("hub.reports", "Reports", "read", {"text": intact})
+    assert clean["result"] == intact and not clean["is_error"] and "omitted" not in clean
+
+
+@pytest.mark.parametrize("prefix", ['{"uri":"data:audio/ogg;base64,', '{"type":"video","blob":"'])
+def test_identified_media_cut_by_an_older_broker_is_removed_in_both_excerpts(prefix):
+    binary = "YWJj" * 100
+
+    def received(end):
+        return connector_result(
+            "hub.reports",
+            "Reports",
+            "read",
+            {
+                "partial": True,
+                "text": json.dumps(
+                    {
+                        "partial_result": True,
+                        "start_excerpt": prefix + binary,
+                        "end_excerpt": end,
+                        "omitted_utf16_units": 90000,
+                    }
+                ),
+            },
+        )
+
+    receipt = received(
+        binary + '","invoice":"XA-413","clip":{"data":"SECOND-BINARY","type":"audio"}}'
+    )
+    assert binary not in receipt["result"] and "XA-413" in receipt["result"]
+    assert "SECOND-BINARY" not in receipt["result"]
+    assert receipt["completeness"] == "partial" and receipt["omitted"] == {"media": True}
+    reference = "1234567890" * 30
+    assert reference in received(reference + '","invoice":"XA-413"}')["result"]
+    assert (
+        binary
+        not in connector_result("hub.reports", "Reports", "read", {"text": prefix + binary})[
+            "result"
+        ]
+    )
+
+
 def test_independent_utf8_bounds_finite_structure_and_callback_errors(tmp_path):
     text = "é" * (CONNECTOR_TEXT_BYTES // 2)
     structured = {"x": "a" * (CONNECTOR_STRUCTURED_BYTES - len('{"x":""}'))}

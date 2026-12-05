@@ -513,6 +513,52 @@ def test_stdio_client_supports_initialize_paginated_list_and_tool_call(
         client.close()
 
 
+@pytest.mark.parametrize("answered", ["2025-06-18", "2025-03-26", "2025-11-25"])
+def test_a_stdio_server_that_answers_a_newer_version_is_used(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answered: str
+) -> None:
+    # A server may answer initialize with the version it prefers (cua-driver answers 2025-06-18
+    # whatever it is offered); the client accepts any version it implements.
+    from alysis_code.mcp.client import _initial_protocol_version_for_transport
+
+    # Servers that speak 2024-11-05 keep negotiating it: it is still what stdio offers.
+    assert _initial_protocol_version_for_transport("stdio") == "2024-11-05"
+    server = _resolved_stdio_server(
+        tmp_path,
+        monkeypatch,
+        {
+            "protocol_version": answered,
+            "tools_pages": [
+                [
+                    {
+                        "name": "click",
+                        "description": "Click at a point",
+                        "inputSchema": {"type": "object", "properties": {}},
+                    }
+                ]
+            ],
+        },
+    )
+    client = McpStdioClient(server=server, workspace_root=tmp_path)
+    try:
+        assert [tool.name for tool in client.list_tools()] == ["click"]
+        assert client.negotiated_protocol_version == answered
+    finally:
+        client.close()
+
+
+def test_a_stdio_server_with_a_version_the_client_does_not_implement_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = _resolved_stdio_server(tmp_path, monkeypatch, {"protocol_version": "2099-01-01"})
+    client = McpStdioClient(server=server, workspace_root=tmp_path)
+    try:
+        with pytest.raises(McpClientError, match="unsupported protocol version '2099-01-01'"):
+            client.list_tools()
+    finally:
+        client.close()
+
+
 def test_stdio_client_captures_bounded_stderr_tail_on_protocol_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -9,6 +9,7 @@ from .branding import PRODUCT_NAME
 _ALYSIS_TRIAL_PROXY_PATH = "/functions/v1/llm"
 # Dedicated gateway hostname.
 _ALYSIS_GATEWAY_HOSTS = frozenset({"api.alysiscode.com"})
+_TOGETHER_API_HOSTS = frozenset({"api.together.ai", "api.together.xyz"})
 _ZAI_CODING_PLAN_PATH = "/api/coding/paas/v4"
 _CHATGPT_CODEX_PATH = "/backend-api/codex"
 
@@ -78,6 +79,36 @@ def is_alysis_gateway_url(base_url: str | None) -> bool:
     return _ALYSIS_TRIAL_PROXY_PATH in path and (
         host == "supabase.co" or host.endswith(".supabase.co")
     )
+
+
+def https_service_endpoint(base_url: str | None) -> tuple[str, str]:
+    """Return the host and base path of a plain HTTPS service endpoint."""
+    try:
+        parts = urlsplit(str(base_url or "").strip())
+        if (
+            parts.scheme == "https"
+            and parts.port in {None, 443}
+            and parts.username is None
+            and not parts.query
+            and not parts.fragment
+        ):
+            return (parts.hostname or "").casefold(), parts.path.rstrip("/")
+    except ValueError:
+        pass
+    return "", ""
+
+
+def is_owned_alysis_gateway_url(base_url: str | None) -> bool:
+    """Authorize routing hints only on the first-party production endpoints."""
+    endpoint = https_service_endpoint(base_url)
+    if endpoint[0] in _ALYSIS_GATEWAY_HOSTS:
+        return endpoint[1] == "/v1"
+    return endpoint == https_service_endpoint(f"{alysis_cloud.DEFAULT_CLOUD_API_URL}/llm/v1")
+
+
+def is_together_api_url(base_url: str | None) -> bool:
+    host, path = https_service_endpoint(base_url)
+    return host in _TOGETHER_API_HOSTS and path == "/v1"
 
 
 def display_host(base_url: str | None) -> str:
