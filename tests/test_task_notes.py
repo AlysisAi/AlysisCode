@@ -14,7 +14,10 @@ from test_batching_guidance_delivery import (
 from test_compactor_prefix_reuse import _compactor
 from test_read_ledger_delivery_boundary import _Client, _response, _session
 
-from alysis_code.agent.prompt_context import _is_host_managed_user_context_message
+from alysis_code.agent.prompt_context import (
+    _is_host_managed_user_context_message,
+    request_model_identity,
+)
 from alysis_code.agent.task_notes import task_notes_index
 from alysis_code.llm.types import LLMResponse, ToolCall
 from alysis_code.runtime_kind import RuntimeKind
@@ -155,9 +158,12 @@ def test_one_turn_reopens_and_updates_notes_after_actual_execution_compaction(
         )
         assert compacted
         after = client.requests[6]
+        # The request opens with the requested model's identity; the session's pinned
+        # prefix follows it.
+        assert after[0]["content"] == request_model_identity(client)
         assert any(
             index in str(message.get("content", ""))
-            for message in after[: session.pinned_prefix_len]
+            for message in after[1 : session.pinned_prefix_len + 1]
         )
         assert not any(message.get("tool_call_id") == "old-notes" for message in after)
         results = {

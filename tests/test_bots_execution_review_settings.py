@@ -15,6 +15,23 @@ from alysis_code.bots.store import encode
 study = execution_study
 
 
+def test_background_execution_keeps_the_checker_failure_and_does_not_rerun_the_worker(study):
+    store, task, manager, instances = study
+    client = ClientFixture(
+        [response("An unpublished summary."), response("invalid"), response("invalid again")]
+    )
+    runtime = BotRuntime(store, "owner", lambda _: client, desktop_computers=manager)
+    runtime.reply_review = ReplyReview(runtime)
+    runtime.limits = replace(runtime.limits, compaction_enabled=False, calls_per_task=5)
+    run_task(runtime, task)
+    final = store.task("owner", task["id"])
+    assert final["status"] == "failed" and final["failure"]["kind"] == "reply_check"
+    assert len(client.requests) == 3 and all(
+        request["tools"] is None for request in client.requests[-2:]
+    )
+    assert not final["output"] and not instances
+
+
 @pytest.mark.parametrize("enabled", [False, True, None])
 def test_background_report_respects_snapshot_and_exact_call_allowance(study, enabled):
     store, task, manager, instances = study

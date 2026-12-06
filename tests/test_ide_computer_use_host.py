@@ -649,7 +649,9 @@ def test_record_search_guidance_reaches_each_provider_step_without_retaining_pri
             for message in messages
             if message.get("role") == "system"
         )
-        assert COMPUTER_USE_SYSTEM_PROMPT in system_text
+        # The prompt reaches the provider without its trailing newline; whether another system
+        # message happens to follow it in the request says nothing about its delivery.
+        assert COMPUTER_USE_SYSTEM_PROMPT.strip() in system_text
         for obligation in (
             "even without the word",
             "loaded DOM was read",

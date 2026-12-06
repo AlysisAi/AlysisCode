@@ -17,6 +17,9 @@ from pathlib import Path
 
 import pytest
 from docx import Document
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
 from openpyxl import load_workbook
 from PIL import Image
 from pptx import Presentation
@@ -74,6 +77,28 @@ def scratch_left(store) -> list[Path]:
     return [path for path in place.rglob("*") if path.is_file()] if place.exists() else []
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows native paths")
+@pytest.mark.parametrize("kind", ["docx", "xlsx", "pptx", "pdf"])
+def test_files_open_from_a_deep_windows_library(tmp_path, no_renderer, kind):
+    # SQLite and the source attachment fit default Win32 limits, while the Owl's
+    # owner/task/call-specific staging and review files take the path past MAX_PATH.
+    directory = tmp_path / ("p" * max(1, 202 - len(str(tmp_path)) - 1))
+    directory.mkdir()
+    store, bot, task = owl(directory)
+    runtime = BotRuntime(store, "owner", lambda _: None)
+    args = {"format": kind, "name": f"Réunion.{kind}"}
+    args.update(
+        {"markdown": "## 東京\n\n予算 48000 EUR"} if kind == "pdf" else {"spec": SPECS[kind]}
+    )
+    made = call(runtime, task, "create_document", args)
+    data = store.file_data("owner", bot["id"], made["id"])
+    assert made["saved"] and made["sha256"] == hashlib.sha256(data).hexdigest()
+    assert {item["status"] for item in made["checks"]} <= {"passed", "not_checked"}
+    assert text_of(kind, data).strip()
+    checked = call(runtime, task, "check_document", {"file_id": made["id"]})
+    assert checked["passed"] and checked["file_id"] == made["id"]
+
+
 SPECS = {
     "docx": {
         "title": "Αναφορά",
@@ -121,6 +146,74 @@ def text_of(kind: str, data: bytes) -> str:
 
 
 # ---------------------------------------------------------------- making each format
+
+
+def test_a_source_link_survives_a_word_brief_and_its_library_revision(tmp_path, no_renderer):
+    store, bot, task = owl(tmp_path)
+    runtime = BotRuntime(store, "owner", lambda _: None)
+    source = Document()
+    paragraph = source.add_paragraph("Evidence: ")
+    url = "https://evidence.invalid/承認?rev=2#decision"
+    label = "Έγκριση της επιτροπής"
+    link = OxmlElement("w:hyperlink")
+    link.set(qn("r:id"), paragraph.part.relate_to(url, RT.HYPERLINK, is_external=True))
+    link.append(paragraph.add_run(label)._r)
+    paragraph._p.append(link)
+    stream = io.BytesIO()
+    source.save(stream)
+    uploaded = store.save_bytes("owner", bot["id"], "Pièces jointes.docx", stream.getvalue())
+    read = runtime._tool(task, "read_file", {"file_id": uploaded["id"]}, ["read_file"])
+    assert f"{label} ({url})" in read["content"]
+    guide = call(runtime, task, "describe_document_format", {"format": "docx"})
+    assert '"runs"' in json.dumps(guide["spec"]) and '"url"' in json.dumps(guide["spec"])
+    made = call(
+        runtime,
+        task,
+        "create_document",
+        {
+            "format": "docx",
+            "name": "Note de décision.docx",
+            "spec": {
+                "blocks": [
+                    {"kind": "paragraph", "text": "État provisoire"},
+                    {
+                        "kind": "paragraph",
+                        "runs": [{"text": "Source — "}, {"text": label, "url": url}],
+                    },
+                ]
+            },
+        },
+    )
+    checked = call(runtime, task, "inspect_document", {"file_id": made["id"]})
+    state, citation = checked["content"]["paragraphs"]
+    assert citation["links"] == [{"text": label, "url": url}]
+    updated = call(
+        runtime,
+        task,
+        "edit_document",
+        {
+            "file_id": made["id"],
+            "spec": {
+                "expected_source_sha256": checked["source_sha256"],
+                "edits": [
+                    {
+                        "locator": state["locator"],
+                        "expected_text_sha256": state["text_sha256"],
+                        "find": "provisoire",
+                        "replace": "final",
+                    }
+                ],
+            },
+        },
+    )
+    assert made["version"] == 1 and updated["version"] == 2
+    for file, status in [(made, "État provisoire"), (updated, "État final")]:
+        data = store.file_data("owner", bot["id"], file["id"])
+        reopened = Document(io.BytesIO(data))
+        assert reopened.paragraphs[0].text == status
+        assert reopened.paragraphs[1].hyperlinks[0].url == url
+        read = runtime._tool(task, "read_file", {"file_id": file["id"]}, ["read_file"])
+        assert f"{label} ({url})" in read["content"]
 
 
 @pytest.mark.parametrize("kind", ["docx", "xlsx", "pptx"])
@@ -805,7 +898,7 @@ def test_stop_during_an_operation_leaves_no_file_and_no_scratch(tmp_path, no_ren
     assert library(store, bot) == []
     # It worked in the owl's place, beside its database, and nothing of it is left.
     place = Path(store.path).parent.resolve() / owl_documents.SCRATCH
-    assert Path(seen["root"]).resolve().is_relative_to(place)
+    assert any(parent.exists() and parent.samefile(place) for parent in Path(seen["root"]).parents)
     assert not Path(seen["root"]).exists() and scratch_left(store) == []
 
 

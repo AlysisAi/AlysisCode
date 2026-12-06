@@ -201,7 +201,15 @@ def test_scoped_client_keeps_identity_and_revision_on_discovery_and_dispatch():
         "slk_fixture", url="https://example.test/apps", owl_id=owl, opener=_opener(routes, seen)
     )
     assert client.tools("notes", connection_id="ca_work")["grant_revision"] == 2
-    assert client.call("notes", "NOTES_READ", {}, connection_id="ca_work", grant_revision=2).sent
+    original = client.call("notes", "NOTES_READ", {}, connection_id="ca_work", grant_revision=2)
+    assert original.sent and not original.omitted_media
+    routes[f"{prefix}/call"][1].update(omitted_media=True, partial=True, is_error=True)
+    flagged = client.call("notes", "NOTES_READ", {}, connection_id="ca_work", grant_revision=2)
+    assert flagged.sent and flagged.omitted_media and flagged.partial and flagged.is_error
+    routes[f"{prefix}/call"][1].update(omitted_media="true", text='{"omitted_media":true}')
+    assert not client.call(
+        "notes", "NOTES_READ", {}, connection_id="ca_work", grant_revision=2
+    ).omitted_media
     assert seen[0].full_url.endswith(prefix + "/tools?app=notes")
     assert json.loads(seen[-1].data)["grant_revision"] == 2
     routes[f"{prefix}/tools"][1]["connection_id"] = "ca_home"
@@ -579,3 +587,35 @@ def test_the_apps_command_passes_the_language_on_and_opens_the_sign_in_page(monk
     assert human.exit_code == 0, human.output
     assert asked == [("gmail", "el"), ("gmail", None)]
     assert opened == ["https://connect.example/ln_1"], "only the person's own run opens a browser"
+
+
+def test_a_mode_or_model_switch_keeps_the_apps_the_session_started_with(
+    tmp_path: Path, monkeypatch
+):
+    # A mode or model switch rebuilds a session's tools. It used to build them without what the
+    # host gave at creation, so the account's apps were gone after any switch: an owl, whose host
+    # picks its model right after the session starts, never had them.
+    from test_read_ledger_delivery_boundary import _Client, _session
+
+    from alysis_code.cli_impl.commands.welcome import _rebuild_session_tools_for_mode
+
+    session = _session(
+        tmp_path,
+        monkeypatch,
+        _Client([]),
+        connector_mcp=[bind_hub_catalog(_catalog(tested=True))],
+    )
+    try:
+
+        def apps() -> list[str]:
+            return sorted(name for name in session.tools if name.startswith("mcp__hub_"))
+
+        started = apps()
+        assert started
+        for mode in ("review", "fullaccess", "auto"):
+            _rebuild_session_tools_for_mode(session=session, mode=mode)
+            assert apps() == started, mode
+            found = session.tools["tool_search"].run({"query": "Αλληλογραφία"})
+            assert found["matched_count"] == len(started), mode
+    finally:
+        session.close()

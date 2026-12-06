@@ -52,6 +52,39 @@ def test_a_scratch_folder_is_created_outside_any_project_and_removed(base):
     assert list(base.iterdir()) == []
 
 
+def test_a_command_is_told_its_folder_by_the_name_windows_gives_it(base, tmp_path, monkeypatch):
+    """A packaged app's new folders are kept in a folder of the app's own.
+
+    Windows keeps what a packaged app, and every program it starts, creates in
+    its application data in the app's own folder, while the parent that
+    already existed stays where it was. The parent's name plus the new
+    folder's then no longer leads to the folder, and the sandbox refused
+    every command: "MXC prototype rejects policy aliases".
+    """
+    kept = tmp_path / "Packages" / "an-app" / "LocalCache" / "Local" / "alysis-code" / "scratch"
+
+    def final_name(path, **_):
+        path = Path(path)
+        # A name can only be asked of something that exists.
+        assert path.exists(), path
+        if path != base and path.is_relative_to(base):
+            return kept / path.relative_to(base)
+        return path
+
+    monkeypatch.setattr(native, "_local_path", final_name)
+    scratch = scratch_module.create_scratch()
+    assert scratch == kept / scratch.name
+    env = scratch_module.scratch_environment(scratch)
+    for value in ("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR"):
+        assert Path(env[value]).is_relative_to(scratch), value
+    # Both names are one folder to Windows; here it moves to its own name.
+    kept.mkdir(parents=True)
+    (base / scratch.name).rename(scratch)
+    # The lock goes by the name it was made under.
+    scratch_module.remove_scratch(scratch)
+    assert not scratch.exists() and list(base.iterdir()) == []
+
+
 def test_every_command_gets_its_own_scratch_folder(base):
     first, second = scratch_module.create_scratch(), scratch_module.create_scratch()
     assert first != second and first.is_dir() and second.is_dir()

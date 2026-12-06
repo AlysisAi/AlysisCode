@@ -167,12 +167,19 @@ def test_refused_streamed_batch_recovers_with_fresh_observation(
             # Exercise the real stateless subscription payload after the refused
             # response, preserving later host correction as developer input
             # after the user turn rather than hoisting it into the prefix.
+            user_index = next(
+                i for i, item in enumerate(body["input"]) if item.get("role") == "user"
+            )
             developer_context = json.dumps(
-                [item for item in body["input"] if item.get("role") == "developer"]
+                [
+                    item
+                    for item in body["input"][user_index + 1 :]
+                    if item.get("role") == "developer"
+                ]
             )
             assert "Computer Use protocol correction" in developer_context
             assert "exactly one Computer Use tool call" in developer_context
-            assert "Computer Use protocol correction" not in body["instructions"]
+            assert "instructions" not in body
             # Subscription functions are namespaced: forced recovery keeps only
             # the selected callable and requires it, rather than sending the
             # bare function selector rejected by the subscription endpoint.
@@ -236,11 +243,18 @@ def test_repeated_streamed_batches_fail_closed_with_precise_diagnostic(tmp_path:
         body = json.loads(request.content)
         requests.append(body)
         if len(requests) > 1:
+            user_index = next(
+                i for i, item in enumerate(body["input"]) if item.get("role") == "user"
+            )
             developer_context = json.dumps(
-                [item for item in body["input"] if item.get("role") == "developer"]
+                [
+                    item
+                    for item in body["input"][user_index + 1 :]
+                    if item.get("role") == "developer"
+                ]
             )
             assert "Computer Use protocol correction" in developer_context
-            assert "Computer Use protocol correction" not in body["instructions"]
+            assert "instructions" not in body
         return _stream_response(
             len(requests), [("computer_state", {}), ("computer_wait", {"duration_ms": 10})]
         )

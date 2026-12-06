@@ -222,6 +222,9 @@ class TaskInput(Input):
     message: str = Field(max_length=20000)
     request_id: str = Field(min_length=8, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
     assistant_screen_requests: bool = Field(default=False, strict=True)
+    # A message from the ordinary lead chat. Older clients and unsolicited Assist offers
+    # use the coordination-only tool set. This flag never grants an app or computer.
+    assistant_direct_work: bool = Field(default=False, strict=True)
     interactive_target: InteractiveTarget | None = None
     # Library files the person attached to this message, in the order they added them.
     file_ids: list[Annotated[str, StringConstraints(min_length=1, max_length=100)]] = Field(
@@ -390,6 +393,7 @@ class _KeepsTaughtSteps(Input):
 
 class AssistantOwlCreateInput(AssistantOwlDraftInput, _KeepsTaughtSteps):
     request_id: str = Field(min_length=8, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    source_task_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     start_task: bool = Field(strict=True)
 
 
@@ -417,6 +421,7 @@ class OwlAssignmentProposal(AssignmentInput):
 
 class AssistantAssignmentApproval(AssignmentInput, _KeepsTaughtSteps):
     request_id: str = Field(min_length=8, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    source_task_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
 
 
 class AssignmentDecision(Input):

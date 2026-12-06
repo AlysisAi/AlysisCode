@@ -1,0 +1,211 @@
+"""The text and images of an ACP ``session/prompt``.
+
+The agent advertises text, images, resource links and embedded text resources
+(``embeddedContext``); audio is not advertised, so a host that sends it gets a clear error instead
+of a turn that silently ignores it.
+
+A text or embedded-resource block whose ``annotations.audience`` leaves out ``"user"`` is meant for
+the model only: text the host added to the person's message (the time, passages recalled from
+earlier conversations, notes). It is the prompt's context, kept apart from the person's request, so
+checks that read the request never take it for something the person asked.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from .errors import invalid_params
+
+MAX_PROMPT_CHARS = 512 * 1024
+MAX_PROMPT_IMAGES = 8
+MAX_PROMPT_IMAGE_BYTES = 10 * 1024 * 1024
+# The image types the engine sends to a model, with the extension each is saved under.
+PROMPT_IMAGE_TYPES = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+}
+
+
+@dataclass(frozen=True)
+class PromptImage:
+    mime_type: str
+    data: bytes
+
+
+@dataclass(frozen=True)
+class Prompt:
+    text: str
+    images: tuple[PromptImage, ...]
+    # Text the host added for the model only, apart from the person's request, in prompt order.
+    context: tuple[str, ...] = ()
+
+
+def read_prompt(blocks: Any) -> Prompt:
+    """The prompt's request, its context and its images. A prompt may be images alone.
+
+    A prompt with context but no words of the person's is read whole as the request, as a prompt
+    without context is, so it still runs.
+    """
+    if not isinstance(blocks, list) or not blocks:
+        raise invalid_params("prompt must be a non-empty list of content blocks.")
+    images = tuple(
+        _image(block, index=index)
+        for index, block in enumerate(blocks)
+        if isinstance(block, Mapping) and block.get("type") == "image"
+    )
+    if len(images) > MAX_PROMPT_IMAGES:
+        raise invalid_params(f"A prompt takes at most {MAX_PROMPT_IMAGES} images.")
+    # Read whole first, so a malformed block is named by its place in the prompt.
+    whole = prompt_text(blocks, allow_empty=bool(images))
+    marked = [isinstance(block, Mapping) and is_context_block(block) for block in blocks]
+    request = [block for block, context in zip(blocks, marked, strict=True) if not context]
+    if not any(marked) or not _has_words(request):
+        return Prompt(text=whole, images=images)
+    context = tuple(
+        part
+        for part in (
+            _part(block, index=index)
+            for index, (block, is_context) in enumerate(zip(blocks, marked, strict=True))
+            if is_context
+        )
+        if part.strip()
+    )
+    if sum(len(part) for part in context) > MAX_PROMPT_CHARS:
+        raise invalid_params("The prompt's context is too long.")
+    return Prompt(
+        text=prompt_text(request, allow_empty=bool(images)), images=images, context=context
+    )
+
+
+def is_context_block(block: Mapping[str, Any]) -> bool:
+    """Whether a text or embedded-resource block is meant for the model only: its annotations name
+    an audience without the user."""
+    if block.get("type") not in {"text", "resource"}:
+        return False
+    annotations = block.get("annotations")
+    audience = annotations.get("audience") if isinstance(annotations, Mapping) else None
+    if not isinstance(audience, list) or not audience:
+        return False
+    return all(isinstance(role, str) for role in audience) and "user" not in audience
+
+
+def _has_words(blocks: list[Any]) -> bool:
+    return any(
+        isinstance(block, Mapping)
+        and block.get("type") in {"text", "resource", "resource_link"}
+        and _part(block, index=index).strip()
+        for index, block in enumerate(blocks)
+    )
+
+
+def prompt_text(blocks: Any, *, allow_empty: bool = False) -> str:
+    if not isinstance(blocks, list) or not blocks:
+        raise invalid_params("prompt must be a non-empty list of content blocks.")
+    parts: list[str] = []
+    for index, block in enumerate(blocks):
+        if not isinstance(block, Mapping):
+            raise invalid_params(f"prompt[{index}] must be a content block.")
+        kind = block.get("type")
+        if kind == "text":
+            text = block.get("text")
+            if not isinstance(text, str):
+                raise invalid_params(f"prompt[{index}] needs text.")
+            parts.append(text)
+        elif kind == "resource_link":
+            parts.append(_resource_link(block, index=index))
+        elif kind == "resource":
+            parts.append(_embedded_resource(block, index=index))
+        elif kind == "image":
+            continue
+        elif kind == "audio":
+            raise invalid_params("This agent does not take audio content in a prompt.")
+        else:
+            raise invalid_params(f"prompt[{index}] has an unknown content type.")
+    text = "\n\n".join(part for part in parts if part)
+    if not text.strip() and not allow_empty:
+        raise invalid_params("The prompt has no text.")
+    if len(text) > MAX_PROMPT_CHARS:
+        raise invalid_params("The prompt is too long.")
+    return text
+
+
+def _part(block: Mapping[str, Any], *, index: int) -> str:
+    """The text one text, resource-link or embedded-resource block contributes."""
+    kind = block.get("type")
+    if kind == "text":
+        text = block.get("text")
+        if not isinstance(text, str):
+            raise invalid_params(f"prompt[{index}] needs text.")
+        return text
+    if kind == "resource_link":
+        return _resource_link(block, index=index)
+    if kind == "resource":
+        return _embedded_resource(block, index=index)
+    return ""
+
+
+def _image(block: Mapping[str, Any], *, index: int) -> PromptImage:
+    mime_type = block.get("mimeType")
+    data = block.get("data")
+    if mime_type not in PROMPT_IMAGE_TYPES:
+        raise invalid_params(
+            f"prompt[{index}] is an image of a type the agent doesn't take; use PNG, JPEG, GIF or WebP."
+        )
+    if not isinstance(data, str) or not data:
+        raise invalid_params(f"prompt[{index}] needs the image's data.")
+    if len(data) > (MAX_PROMPT_IMAGE_BYTES + 2) // 3 * 4:
+        raise invalid_params(f"prompt[{index}] is an image over {MAX_PROMPT_IMAGE_BYTES} bytes.")
+    try:
+        raw = base64.b64decode(data, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise invalid_params(f"prompt[{index}] has image data that isn't base64.") from exc
+    if not raw:
+        raise invalid_params(f"prompt[{index}] needs the image's data.")
+    if not _looks_like(str(mime_type), raw):
+        raise invalid_params(f"prompt[{index}] is not the {mime_type} image it says it is.")
+    return PromptImage(mime_type=str(mime_type), data=raw)
+
+
+def _looks_like(mime_type: str, raw: bytes) -> bool:
+    """Whether the bytes start the way the named image type does, so a model is never sent an
+    image its provider would refuse as malformed."""
+    if mime_type == "image/png":
+        return raw.startswith(b"\x89PNG\r\n\x1a\n")
+    if mime_type == "image/jpeg":
+        return raw.startswith(b"\xff\xd8\xff")
+    if mime_type == "image/gif":
+        return raw.startswith((b"GIF87a", b"GIF89a"))
+    if mime_type == "image/webp":
+        return raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"
+    return False
+
+
+def _resource_link(block: Mapping[str, Any], *, index: int) -> str:
+    uri = block.get("uri")
+    if not isinstance(uri, str) or not uri:
+        raise invalid_params(f"prompt[{index}] needs a uri.")
+    name = block.get("title") or block.get("name")
+    return f"[{name}]({uri})" if isinstance(name, str) and name and name != uri else uri
+
+
+def _embedded_resource(block: Mapping[str, Any], *, index: int) -> str:
+    resource = block.get("resource")
+    if not isinstance(resource, Mapping):
+        raise invalid_params(f"prompt[{index}] needs a resource.")
+    uri = resource.get("uri")
+    text = resource.get("text")
+    if not isinstance(uri, str) or not uri:
+        raise invalid_params(f"prompt[{index}] needs a resource uri.")
+    if not isinstance(text, str):
+        # A binary (blob) resource has no text to read; it is referred to by its address.
+        return uri
+    fence = "```"
+    while fence in text:
+        fence += "`"
+    return f"{uri}\n{fence}\n{text}\n{fence}"

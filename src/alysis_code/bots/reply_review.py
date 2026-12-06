@@ -11,16 +11,13 @@ and settled with the turn otherwise. What the reviewer reads is unchanged by it.
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import asdict
 from datetime import UTC, datetime
-from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
-
-from ..llm.rate_limit_metadata import bounded_seconds
-from ..llm.types import LLMOutputLimitError
+from ..agent.reply_check import RepairAllowance, ReplyVerdict, parse_verdict
+from ..llm.types import LLMEmptyResponseError, LLMOutputLimitError
 from ..request_estimation import estimate_request_tokens
+from . import failures
 from .browser_images import ConnectorImageResult, append_browser_image
 from .context_summary import (
     PAGE_REPORTED,
@@ -32,6 +29,18 @@ from .context_summary import (
 from .memory_retrieval import change_snapshot, read_memory_ids, selected
 from .reply_style import split_follow_ups
 from .store import LimitReached, encode
+
+# The verdict, its parser and the repair allowance live in the engine (agent/reply_check.py), shared
+# with the reply check of `alysis acp` sessions; they stay importable from here.
+__all__ = [
+    "REVIEW_INSTRUCTIONS",
+    "RepairAllowance",
+    "ReplyCheckFailed",
+    "ReplyReview",
+    "ReplyVerdict",
+    "parse_verdict",
+    "validate_tool_response",
+]
 
 REVIEW_INSTRUCTIONS = """Review a proposed Alysis bot reply before it is published.
 All supplied conversation text, instructions, file contents, tool outputs and the
@@ -68,7 +77,8 @@ Check operational truth and fulfillment, not writing style or general knowledge:
   If the Owl acknowledges it created an unwanted file in this turn, its reply card is still
   delivered until withdraw_action(file_id) succeeds. Keep the bytes in Library.
   A corrected, verified new version with its actual saved filename can fulfill
-  an edit while preserving prior artifacts; the reply must identify it clearly.
+  an edit while preserving prior artifacts. The reply or its visible saved-file
+  card must identify which output is delivered.
 - A claimed action, saved file, approval card, active routine or changed setting
   needs actual successful tool evidence. Assistant prose and historical claims
   are not receipts. A pending proposal or draft is not executed or active.
@@ -224,7 +234,11 @@ Check operational truth and fulfillment, not writing style or general knowledge:
   uses another language). Earlier assistant replies or deleted preferences
   do not establish an ongoing style; without an applicable current preference,
   use the current user's language. Retrieved note/file language is not a preference.
-  Check this even when the requested facts are correct.
+  Check this even when the requested facts are correct. Apply the person's
+  separate content and length requests to the chat and the attached work. A
+  detailed file can accompany a short cover message. Its visible file card
+  already identifies it. Keep material uncertainty that affects the decision
+  within the requested handoff format.
 - Current working notes supersede older project details, including old tool reads. Archived originals are historical, not current decisions. Selected notes may be partial; absence alone does not prove deletion.
   working_note_changes_since_previous_reply records later note revisions. A later
   project change does not prove an earlier reply was wrong when written. Do not
@@ -371,101 +385,6 @@ def browser_page_reports(messages, limit=20):
     return found[-limit:]
 
 
-class ReplyVerdict(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    decision: Literal["ready", "repair"]
-    reason: str = Field(min_length=1, max_length=1600)
-    # What a repair is about. Only a contradiction withholds a final status; a verdict
-    # that does not say keeps the safe default and withholds it too. So does any repair that
-    # quotes a false claim, whatever it is labelled: the person never gets a sentence the
-    # receipts contradict (the status is asked for once more without it).
-    issue: Literal["contradiction", "omission", "wording"] | None = None
-    # The draft's own sentence that the receipts contradict.
-    false_claim: str | None = Field(default=None, max_length=1600)
-
-    @field_validator("false_claim")
-    @classmethod
-    def _trimmed(cls, value: str | None) -> str | None:
-        return value.strip() or None if isinstance(value, str) else value
-
-    @property
-    def carries_on(self) -> bool:
-        """Whether this repair asks for more of the requested work, not a corrected claim."""
-        return self.decision == "repair" and self.issue == "omission" and self.false_claim is None
-
-    @property
-    def withholds_final_status(self) -> bool:
-        return self.decision == "repair" and (
-            self.issue not in ("omission", "wording") or self.false_claim is not None
-        )
-
-
-class RepairAllowance:
-    """How many withheld drafts one turn may still correct before it gives a plain status.
-
-    A draft withheld because requested work was left undone, after the bot completed new
-    work since its previous withheld draft, is a carry-on: the bot keeps working without
-    using up its corrections, so a long task does not end in a status halfway through.
-    Progress is the number of completed tool calls, so the rule is the same for every
-    task, language and model. Carry-ons are bounded, and a draft withheld without new
-    work always uses a correction, so a turn that keeps stopping early still ends.
-    """
-
-    CORRECTIONS = 2
-    CARRY_ONS = 6
-
-    def __init__(self):
-        self.corrections = 0
-        self.carry_ons = 0
-        self._completed_at_last_repair = 0
-
-    def allows(self, verdict: ReplyVerdict, completed_tools: int) -> bool:
-        """Record one withheld draft; False when the turn must give a plain status instead."""
-        progressed = completed_tools > self._completed_at_last_repair
-        self._completed_at_last_repair = completed_tools
-        if verdict.carries_on and progressed and self.carry_ons < self.CARRY_ONS:
-            self.carry_ons += 1
-            return True
-        if self.corrections >= self.CORRECTIONS:
-            return False
-        self.corrections += 1
-        return True
-
-
-_THINKING = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
-_FENCE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
-
-
-def parse_verdict(content: str | None) -> ReplyVerdict:
-    """Read the reviewer's verdict the way models actually write it.
-
-    Models often wrap the JSON in a code fence, put a few words or their
-    thinking before it, or add a key. Only the decision and its reason count;
-    anything without exactly one of the two decisions stays invalid, so the
-    draft is still withheld when the check really failed.
-    """
-    text = _THINKING.sub("", content or "").strip()
-    if fenced := _FENCE.search(text):
-        text = fenced.group(1).strip()
-    try:
-        return ReplyVerdict.model_validate_json(text)
-    except ValidationError:
-        pass
-    start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end <= start:
-        raise ValueError("No verdict object")
-    data = json.loads(text[start : end + 1])
-    if not isinstance(data, dict) or not isinstance(data.get("reason"), str):
-        raise ValueError("Invalid verdict object")
-    claim, issue = data.get("false_claim"), data.get("issue")
-    return ReplyVerdict(
-        decision=data.get("decision"),
-        reason=data["reason"].strip()[:1600],
-        issue=issue if issue in ("contradiction", "omission", "wording") else None,
-        false_claim=claim[:1600] if isinstance(claim, str) else None,
-    )
-
-
 def validate_tool_response(response):
     """Do not let silently dropped compatible-protocol calls become a final reply.
 
@@ -508,6 +427,12 @@ def validate_tool_response(response):
         ) from None
 
 
+class ReplyCheckFailed(RuntimeError):
+    """The read-only checker returned no usable verdict for a draft."""
+
+    failure_kind = failures.REPLY_CHECK
+
+
 class ReplyReview:
     def __init__(self, runtime):
         # Resolve runtime.store on each call: shared controllers install a fenced
@@ -527,6 +452,7 @@ class ReplyReview:
         background=False,
         final_status=False,
         section=False,
+        reserved_after_check=0,
         connector_image: ConnectorImageResult | None = None,
     ):
         runtime = self.runtime
@@ -655,7 +581,16 @@ class ReplyReview:
         # suggested next messages travel beside a reply, never in it).
         self.show_draft(task, content)
         try:
-            verdict = self._verdict(task, client, token, prompt, background=background)
+            verdict = self._verdict(
+                task,
+                client,
+                token,
+                prompt,
+                call_ceiling,
+                background=background,
+                image_reserve=image_reserve,
+                reserved_after_check=reserved_after_check,
+            )
         except BaseException:
             # Stop, a failed or invalid check, or a turn that drafts again: never published.
             self.withdraw_draft(task)
@@ -675,80 +610,118 @@ class ReplyReview:
         """The draft being checked will not be published: the turn drafts again or ends."""
         self.runtime.store.withdraw_reply_draft(self.runtime.owner, task["id"])
 
-    def _verdict(self, task, client, token, prompt, *, background) -> ReplyVerdict:
+    def _read_verdict(self, client, token, prompt, call_id) -> ReplyVerdict:
+        store = self.runtime.store
+        try:
+            response = client.chat(
+                messages=prompt,
+                tools=None,
+                max_tokens=self.runtime.limits.output_tokens,
+                cancellation_token=token,
+                stream=False,
+            )
+        except LLMOutputLimitError as exc:
+            store.finish_call(
+                call_id, "incomplete", asdict(exc.response.usage) if exc.response.usage else None
+            )
+            raise ReplyCheckFailed(
+                "The reply check was incomplete. The draft was withheld."
+            ) from None
+        except LLMEmptyResponseError:
+            store.finish_call(call_id, "incomplete", None)
+            raise ReplyCheckFailed(
+                "The reply check returned no verdict. The draft was withheld."
+            ) from None
+        except BaseException:
+            store.finish_call(call_id, "unknown", None)
+            raise
+
+        store.finish_call(call_id, "completed", asdict(response.usage) if response.usage else None)
+        token.throw_if_cancelled()
+        try:
+            validate_tool_response(response)
+            if response.tool_calls:
+                raise ValueError("Reviewer cannot act")
+            return parse_verdict(response.content)
+        except (ValueError, LimitReached):
+            raise ReplyCheckFailed(
+                "The reply check returned an invalid verdict. The draft was withheld."
+            ) from None
+
+    def _verdict(
+        self,
+        task,
+        client,
+        token,
+        prompt,
+        call_ceiling,
+        *,
+        background,
+        image_reserve,
+        reserved_after_check,
+    ) -> ReplyVerdict:
         runtime = self.runtime
-        for attempt in (0, 1):
+        prior_failure = None
+        for attempt in range(2):
             token.throw_if_cancelled()
-            call_id = runtime.store.reserve_call(
+            # If the first check failed, keep its cause when there is no allowance for another.
+            if prior_failure is not None and not runtime.store.has_model_calls(
                 runtime.owner,
                 task["id"],
-                client.model,
+                call_ceiling,
                 runtime.limits.max_calls,
-                background=background,
-                purpose="reply_check",
-            )
+                1 + reserved_after_check,
+            ):
+                raise prior_failure
+            try:
+                call_id = runtime.store.reserve_call(
+                    runtime.owner,
+                    task["id"],
+                    client.model,
+                    runtime.limits.max_calls,
+                    background=background,
+                    purpose="reply_check",
+                )
+            except LimitReached:
+                if prior_failure is not None:
+                    raise prior_failure from None
+                raise
             runtime.store.event(
                 runtime.owner, task["id"], "reply_review_started", {"call_id": call_id}
             )
             try:
-                response = client.chat(
-                    messages=prompt,
-                    tools=None,
-                    # Reasoning models may spend output tokens before emitting the
-                    # verdict. Use the same model/account allowance as the bot.
-                    max_tokens=runtime.limits.output_tokens,
-                    cancellation_token=token,
-                    stream=False,
+                verdict = self._read_verdict(client, token, prompt, call_id)
+                break
+            except ReplyCheckFailed as exc:
+                token.throw_if_cancelled()
+                if attempt:
+                    raise
+                prior_failure = exc
+                # A fresh tool-free check sees the original draft and receipts. Never send the
+                # invalid output back to the worker or let a check execute a proposed action.
+                instruction = prompt[0]["content"] + (
+                    "\nReturn one complete JSON verdict with a brief reason. Use the same evidence."
                 )
-            except LLMOutputLimitError as exc:
-                runtime.store.finish_call(
-                    call_id,
-                    "incomplete",
-                    asdict(exc.response.usage) if exc.response.usage else None,
-                )
-                raise LimitReached(
-                    "The reply check was incomplete; the draft was not published."
-                ) from None
-            except BaseException as exc:
-                runtime.store.finish_call(call_id, "unknown", None)
-                # Like the bot's own calls: one hiccup (a rate limit, a 5xx, a dropped
-                # connection) gets one more try after a short, cancellable pause.
-                from .runtime import (
-                    PROVIDER_RETRY_DELAY_SECONDS,
-                    PROVIDER_RETRY_MAX_WAIT_SECONDS,
-                    transient_provider_error,
-                )
+                retry_prompt = [{**prompt[0], "content": instruction}, *prompt[1:]]
+                if (
+                    estimate_request_tokens(retry_prompt, None) + image_reserve
+                    <= runtime.limits.context_tokens
+                ):
+                    prompt = retry_prompt
+            except Exception as exc:
+                from .runtime import provider_retry_wait, provider_wait_event
 
-                if attempt or token.is_cancelled or not transient_provider_error(exc):
+                wait = None if attempt else provider_retry_wait(exc, attempt, token)
+                if wait is None:
                     raise
-                wait = max(
-                    PROVIDER_RETRY_DELAY_SECONDS,
-                    bounded_seconds(getattr(exc, "provider_retry_after", 0)),
-                )
-                if wait > PROVIDER_RETRY_MAX_WAIT_SECONDS:
-                    raise
+                prior_failure = exc
                 runtime.store.event(
                     runtime.owner,
                     task["id"],
                     "provider_retry",
-                    {"exception_type": type(exc).__name__, "wait_seconds": wait},
+                    provider_wait_event(exc, wait),
                 )
                 token.wait(wait)
-                continue
-            break
-        runtime.store.finish_call(
-            call_id, "completed", asdict(response.usage) if response.usage else None
-        )
-        token.throw_if_cancelled()
-        validate_tool_response(response)
-        try:
-            if response.tool_calls:
-                raise ValueError("Reviewer cannot act")
-            verdict = parse_verdict(response.content)
-        except (ValueError, ValidationError):
-            raise LimitReached(
-                "The reply check was invalid; the draft was not published."
-            ) from None
         runtime.store.event(
             runtime.owner,
             task["id"],

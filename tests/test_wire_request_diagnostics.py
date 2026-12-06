@@ -274,7 +274,15 @@ def test_captured_wire_keeps_persistent_context_order_across_turns(protocol: str
     assert "Read-only permission.</environment_context>" not in encoded
     if protocol == "responses":
         assert requests[-1]["input"][-1]["role"] == "developer"
-        assert requests[-1]["instructions"] == requests[0]["instructions"]
+        assert all("instructions" not in request for request in requests)
+        assert (
+            requests[-1]["input"][0]
+            == requests[0]["input"][0]
+            == {
+                "role": "developer",
+                "content": "Stable host authority.",
+            }
+        )
     elif protocol == "compat":
         assert requests[-1]["messages"][-1]["role"] == "system"
     else:

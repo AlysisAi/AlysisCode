@@ -83,6 +83,65 @@ def response_cut_off_by_output_limit(response: Any) -> LLMResponse | None:
     return None
 
 
+# Sources that declare a model's output limit for the route that serves it: the person's own
+# settings (env:, user:), the signed-in provider's account catalog (provider_auth:) and the
+# official model list of the active provider (official_provider_model_catalog:). A table found
+# by model name alone (the bundled or canonical catalogs, built-in values), a conservative
+# default or the unknown-model fallback may describe the same name on another service, so it is
+# never named as a request's output limit.
+_DECLARED_OUTPUT_LIMIT_SOURCES = (
+    "env:",
+    "user:",
+    "provider_auth:",
+    "official_provider_model_catalog:",
+)
+_GUESSED_SOURCE_SUFFIX = ":conservative-default"
+
+
+def declared_model_limit(model_meta: Any, field: str) -> int | None:
+    """A positive limit (``max_output_tokens``, ``max_tool_count``) the serving route declares for
+    this model, or None when no such source does."""
+    limit = getattr(model_meta, field, None)
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        return None
+    field_sources = getattr(model_meta, "field_sources", None)
+    source = field_sources.get(field) if isinstance(field_sources, Mapping) else None
+    if (
+        not isinstance(source, str)
+        or not source.startswith(_DECLARED_OUTPUT_LIMIT_SOURCES)
+        or source.endswith(_GUESSED_SOURCE_SUFFIX)
+    ):
+        return None
+    return limit
+
+
+def declared_output_limit(model_meta: Any) -> int | None:
+    """The output limit the serving route declares for this model, or None when none does."""
+    return declared_model_limit(model_meta, "max_output_tokens")
+
+
+class DeclaredOutputLimit:
+    """A chat client's declared output limit, kept with the model it belongs to.
+
+    Clients name it on every request that does not name a limit itself, so the provider never
+    applies an unstated default of its own. Callers that switch a client's model in place set it
+    again; a limit recorded for another model is not used.
+    """
+
+    _declared_output_limit: tuple[str, int] | None = None
+
+    def set_declared_output_limit(self, limit: int | None) -> None:
+        model = getattr(self, "model", None)
+        valid = isinstance(limit, int) and not isinstance(limit, bool) and limit > 0
+        self._declared_output_limit = (model, int(limit)) if valid and model else None
+
+    def declared_output_limit_for_model(self) -> int | None:
+        entry = self._declared_output_limit
+        if entry is None or entry[0] != getattr(self, "model", None):
+            return None
+        return entry[1]
+
+
 def catalogued_output_ceiling(model_meta: Any) -> int | None:
     """The model's output ceiling when a catalog states it.
 

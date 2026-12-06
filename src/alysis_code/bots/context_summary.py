@@ -27,6 +27,7 @@ from ..llm.types import LLMOutputLimitError
 from ..memory_evidence import SUMMARY_EVIDENCE_GUIDANCE, _project_receipt
 from ..memory_sources import with_original_source
 from ..token_budget import estimate_tokens, trim_text_to_budget
+from .connector_results import connector_source_status
 from .memory_applicability import MemoryApplicability
 from .memory_retrieval import change_snapshot, selected
 from .regenerate import persons_request, regenerates
@@ -989,13 +990,20 @@ def _receipt_fields(value, *, short_values: bool) -> dict:
     return kept
 
 
-def result_receipt(content) -> dict:
+def result_receipt(content, tool_name=None) -> dict:
     """What a tool result says about its step, kept before the result moves to storage."""
     try:
         value = json.loads(content) if isinstance(content, str) else None
     except ValueError:
         return {}
     kept = _receipt_fields(value, short_values=False)
+    kept.update(connector_source_status(tool_name, value))
+    if (
+        tool_name == "read_tool_result"
+        and isinstance(value, dict)
+        and isinstance(value.get("source_receipt"), dict)
+    ):
+        kept["source_receipt"] = value["source_receipt"]
     if isinstance(value, dict) and isinstance(value.get(OPENED_LINKS), list):
         kept[OPENED_LINKS] = [link for link in value[OPENED_LINKS] if _is_link(link)][
             :_OPENED_LINKS_KEPT
@@ -1028,7 +1036,10 @@ def _step_receipts(exchange: list[dict]) -> list[dict]:
         result = results[call["id"]]
         receipt = {"tool": function.get("name")}
         called = _receipt_fields(arguments, short_values=True)
-        reported = {**result.get(RESULT_RECEIPT_KEY, {}), **result_receipt(result.get("content"))}
+        reported = {
+            **result.get(RESULT_RECEIPT_KEY, {}),
+            **result_receipt(result.get("content"), function.get("name")),
+        }
         nested = (
             []
             if OPENED_LINKS in reported

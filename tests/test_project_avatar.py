@@ -80,6 +80,24 @@ def test_an_empty_description_is_left_out(endpoint):
     assert endpoint["requests"][0][2] == {"name": "Travel"}
 
 
+def test_an_owl_in_owls_asks_for_its_coloured_owl_and_a_project_never_sends_the_field(endpoint):
+    item = account_login.generate_project_avatar(name=" Μάγειρας ", owl="color")
+    assert item["pixels"] == _coin()["pixels"]
+    account_login.generate_project_avatar(name="Travel", owl="project")
+    assert [request[2] for request in endpoint["requests"]] == [
+        {"name": "Μάγειρας", "owl": "color"},
+        {"name": "Travel"},
+    ]
+
+
+@pytest.mark.parametrize("owl", ["blue", "", "COLOR"])
+def test_an_unknown_owl_is_refused_before_anything_is_sent(endpoint, owl):
+    with pytest.raises(account_login.ProjectAvatarError) as error:
+        account_login.generate_project_avatar(name="Travel", owl=owl)
+    assert error.value.reason == "invalid"
+    assert endpoint["requests"] == []
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -167,3 +185,13 @@ def test_the_command_reports_a_stable_reason(endpoint):
     result = CliRunner().invoke(app, ["project-avatar", "--json", "--name=Travel"])
     assert result.exit_code == 1
     assert json.loads(result.output)["error"] == "rate_limited"
+
+
+def test_the_command_designs_for_an_owl_in_owls(endpoint):
+    result = CliRunner().invoke(app, ["project-avatar", "--json", "--name=Chef", "--owl=color"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["ok"] is True
+    assert endpoint["requests"][0][2] == {"name": "Chef", "owl": "color"}
+    refused = CliRunner().invoke(app, ["project-avatar", "--json", "--name=Chef", "--owl=hat"])
+    assert refused.exit_code == 1
+    assert json.loads(refused.output)["error"] == "invalid"

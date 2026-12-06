@@ -35,7 +35,7 @@ from .local_computers import LocalComputerPending
 from .object_storage import ObjectStorageError
 from .owl_models import work_client
 from .repeat_guard import RepeatGuard, with_note
-from .reply_review import RepairAllowance, validate_tool_response
+from .reply_review import RepairAllowance, ReplyCheckFailed, validate_tool_response
 from .reply_style import FOLLOW_UPS_GUIDANCE, PROGRESS_NOTE_GUIDANCE, REPLY_STYLE
 from .runtime import (
     MEMORY_DISCARDS,
@@ -671,6 +671,9 @@ class TaskClient:
                     )
                 except BackgroundInstructionsPending:
                     continue  # Discard the old draft; review did not make a call.
+                except ReplyCheckFailed as exc:
+                    self.fatal = exc
+                    raise
                 except LLMError as exc:
                     if self.room.refused(exc):
                         continue  # The check was too long: make room, draft again.

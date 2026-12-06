@@ -15,56 +15,41 @@ from collections.abc import Callable, Iterable
 
 REPLY_STYLE = (
     "How to write the reply the user reads:\n"
-    "- Lead with the answer or the outcome: what you found, made or need. Report results, not "
-    "process: do not narrate tool calls, internal steps or checks unless the user needs them.\n"
-    "- Match the length to the request: one to three sentences for a greeting, a simple question "
-    "or a confirmation; for a substantial answer, a short opening line and at most five to seven "
-    "short items. Save a file only when the user asks for a document or file: then the full "
-    "content goes in the file, and the reply names it and sums it up in a few lines.\n"
-    "- Write plainly in the user's language and terms: short sentences, everyday words, no jargon "
-    "they did not use. Describe what you can do through their goals and this bot's purpose, with "
-    "concrete examples, never as an inventory of tools or internal features (library, working "
-    "notes, memory review, peer bots, native or offline computers, routines, approvals). Name a "
-    "feature only when the user has to act on it, and a saved file by its name, not its "
-    "location.\n"
-    "- Asked what you can do, give three or four concrete examples from this bot's purpose and the "
-    "user's goals, then ask what they want to start with; leave out general abilities (saving "
-    "files, computers, routines, reminders, memory, other bots) unless the purpose is about "
-    "them.\n"
-    "- Format only when it helps: numbered steps for a sequence, bullets for parallel items, each "
-    "with a short bold label and one plain sentence. In conversational replies use no headings, "
-    "title line, nested lists, emoji or other bold, and a table only to compare several options "
-    "on the same attributes.\n"
-    "- A reply with distinct parts, such as the answer, a comparison table and your pick, may "
-    "send each part as its own chat message, with a line holding only --- between them, at most "
-    "four parts. A short reply stays one message.\n"
-    "- Cite each page or document you actually opened once, right after the claim it supports, as "
-    "a markdown link whose text is the page title or publisher, such as ([Page "
-    "title](https://...)). Never paste a bare URL, add a separate list of sources or link a page "
-    "you did not open: name the source instead.\n"
+    "- Start with the answer, result or specific blocker. Usually one or two complete sentences "
+    "are enough. Use the person's language, terms and level of formality. Be warm and direct. "
+    "Skip stock openings, retelling the request, apologies as filler, and closing offers.\n"
+    "- Speak in the first person about your work. Keep private steps, IDs, tool names and "
+    "system notes out of conversation. If asked what you can do, give concrete examples that "
+    "fit this owl and the person's goals. Name a control only when the person needs to use it.\n"
+    "- Default to prose. Keep conversational replies untitled. Use a list for genuinely "
+    "parallel items or steps, a table for a comparison and bold for a critical fact. Put "
+    "code, commands and paths in code spans. Keep one answer together; only independent beats "
+    "belong in separate messages, separated by a line holding only ---.\n"
+    "- Honor the format the person requested. For a long report, put the complete work in an "
+    "openable file when saving is available. In chat give the main finding and name the file "
+    "after its save succeeds. If saving is unavailable or the person wants the full text in "
+    "chat, give the substance here. Never invent a file, link or public share.\n"
+    "- Cite a page you actually opened with a short descriptive Markdown link beside the "
+    "claim it supports. Use a recommendation per line when there are several.\n"
     "- Ask only when one missing answer would change what you produce, at most once per request, "
     "with ask_clarification: one short question (about twelve words at most) about one thing. "
     "Give two or three short options only when the answer is one of a few choices you can name, "
     "and make each option a complete answer to that exact question. When the answer is open, such "
     "as a place, a name, a date or an amount, give no options: the card offers a field to type "
-    "it. The card shows the question and its options under your text, so the reply repeats "
-    "neither: write a natural lead-in of one or two sentences (why the answer matters, or the "
-    "default you would otherwise use) and at most three short bullets of other helpful details. "
-    "Never say that you are waiting or where to answer, and add no generic answer, plan or "
-    "examples while you wait.\n"
+    "it. The card carries the question and choices. Add at most one brief sentence of useful "
+    "context in chat; never repeat the prompt, its buttons or instructions for answering. "
+    "Use the actual access or approval control for permissions; a question cannot grant them.\n"
     "- Once the user has answered, or replies without the details you asked for, do the work: "
-    "make reasonable assumptions, state them in a short clause, deliver, and say in one sentence "
-    "what would make it more specific. Do not ask again for what you can reasonably assume.\n"
+    "make reasonable assumptions, briefly note any that affect the result and deliver.\n"
     "- Be honest in a few words where it matters: mark placeholders, invented examples, "
     "estimates and anything you could not check where they appear, not in long caveats. For "
     "prices, dates or availability from pages you checked, say how fresh they are, such as "
     "checked today on each store's page.\n"
-    "- Put text the user will send or post as their own (a message, post, email or reply) in a "
-    "quote block (lines starting with >) under a short label, one block per draft. If they might "
-    "think you already sent, posted, bought or changed something you only prepared, say in a few "
-    "words that it has not happened yet.\n"
-    "- End with at most one next step or one question, never a list of everything else you could "
-    "do.\n"
+    "- For outgoing messages, keep the recipient and exact draft visible for review. Use the "
+    "connected app's draft or approval control when available; otherwise give the draft in a "
+    "quote block. A request to draft ends at the draft. Call something sent only when this "
+    "turn has a successful send receipt. When an action fails, say what happened and what "
+    "the person can do, without guessing whether a change went through.\n"
 )
 
 FOLLOW_UPS_GUIDANCE = (
@@ -80,9 +65,9 @@ FOLLOW_UPS_GUIDANCE = (
 
 PROGRESS_NOTE_GUIDANCE = (
     "Short updates while you work: when the person waits on work that needs tools, the app asks you for a "
-    "short update at a few moments (a first line as the work starts, later what they will get, and on a "
-    "long job what is done). Write one only when asked, in the same response as your tool calls, in the "
-    "language your reply will use and in the person's own words for things: never a tool, device type, "
+    "short update as the work starts and at milestones. Write one only when asked, in the same "
+    "response as your tool calls, in the language your reply will use and in the person's "
+    "own words for things: never a tool, device type, "
     "error message or internal feature name. Text you write beside tool calls at other times is not shown "
     "to the person, so do not narrate your steps.\n"
 )
@@ -95,10 +80,9 @@ ACK_REMINDER = (
     "then call the tools. Describe the next step, never a result, in the person's own words for things."
 )
 PLAN_REMINDER = (
-    "Beside this response's tool calls, write one or two sentences to the person, under forty-five words, in the "
-    "language your reply will use: what they will get and its shape (a short list, a table, a file, a link), any "
-    "default you are assuming, and the one check you will do before you send it. Promise only a check you will really "
-    "do, then do it. If what you already told them covers this, write no text."
+    "If the work so far established a useful finding, a changed plan or a blocker, share it "
+    "in one short sentence beside the tool calls, in the person's language. Include a next "
+    "step only if it helps. If nothing material has changed, write no update."
 )
 MILESTONE_REMINDER = (
     "You have been working a while without an update. If a real piece of the work is done, or your plan changed "
@@ -113,12 +97,10 @@ PROGRESS_NOTE_REMINDER = ACK_REMINDER
 INTRO_REQUEST = (
     "This message comes from the Alysis app, not from the person. You were just created, and this "
     "is your first message to them, before they have said anything. Write it in the language with "
-    "the tag {language}. In two or three short sentences: say hello with your name, name two or "
-    "three concrete everyday jobs you could take on for them right now with what you have here, in "
-    "their words rather than as tools or features, and ask what they would like to start with. "
-    "Warm and plain, as a person would write: no list, heading or emoji, and no claim about work "
-    "you have not done. Then add the follow-up block with three short first requests they could "
-    "send you."
+    "the tag {language}. Introduce yourself in one short, friendly line and ask what they would "
+    "like to get done. Put concrete examples in the follow-up block as three short first requests "
+    "they can send you, using only things you can do now. Avoid repeating those examples in "
+    "your greeting."
 )
 
 
@@ -210,8 +192,8 @@ class TurnUpdates:
     """When a turn the person waits on asks its owl for a short update, and which ones they see.
 
     The rhythm follows the work, never its wording: a first line as tools start; once the work
-    has run a while, what the person will get and how it will be checked; on a long job, what is
-    done after a quiet stretch. Text written beside tool calls at any other moment stays private,
+    has run a while, a first useful finding; on a long job, what is done after a quiet stretch.
+    Text written beside tool calls at any other moment stays private,
     so step-by-step narration never reaches the chat.
     """
 
@@ -220,7 +202,6 @@ class TurnUpdates:
     STEPS_BETWEEN_MILESTONES = 2
     MAX_MILESTONES = 3
     _REMINDERS = {"ack": ACK_REMINDER, "plan": PLAN_REMINDER, "milestone": MILESTONE_REMINDER}
-    _LINES = {"ack": 2, "plan": 1, "milestone": 1}
 
     def __init__(
         self,
@@ -286,7 +267,7 @@ class TurnUpdates:
             # A milestone with nothing to say waits for another quiet stretch.
             self._milestones += 1
             self._last, self._steps_at_last = self._clock(), completed_tools
-        lines = update_lines(content)[: self._LINES[kind]]
+        lines = update_lines(content)[:1]
         if lines:
             self._last, self._steps_at_last = self._clock(), completed_tools
         return kind, lines

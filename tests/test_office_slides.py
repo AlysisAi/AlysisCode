@@ -428,3 +428,44 @@ def test_layout_is_not_decided_from_character_width_estimates(tmp_path):
     assert Presentation(source).slides[0].shapes[0].text == text
     assert result["text_overflow"] == "not_verified"
     assert result["visual_review"] == "not_performed"
+
+
+def test_default_body_uses_readable_type_for_wrapped_text_and_respects_explicit_sizes(tmp_path):
+    # The same number of characters and paragraphs produces different physical widths.
+    wide = [" ".join(["MWMW"] * 20)] * 7
+    narrow = [" ".join(["ilil"] * 20)] * 7
+    spec = {
+        "slides": [
+            {"body": wide},
+            {"body": narrow},
+            {"title": "Ενέργειες", "body": ["次の会議", "Révision", "مرحبا"]},
+            {
+                "elements": [
+                    {
+                        "type": "text",
+                        "text": "\n".join(wide),
+                        "font_size": 31,
+                        "x": 0.6,
+                        "y": 1.5,
+                        "width": 12.1,
+                        "height": 5.4,
+                    }
+                ]
+            },
+        ]
+    }
+    path, report = create_deck(tmp_path, spec)
+    deck = Presentation(path)
+    frames = [slide.shapes[-1].text_frame for slide in deck.slides]
+    sizes = [f.paragraphs[0].runs[0].font.size.pt for f in frames]
+    assert 16 <= sizes[0] < sizes[1] == 24
+    assert sizes[2:] == [24, 31]
+    assert frames[0].text == "\n".join(wide) and frames[1].text == "\n".join(narrow)
+    assert report["visual_review"] == "not_performed"
+
+
+def test_default_body_reports_uncut_content_that_needs_another_slide(tmp_path):
+    path = tmp_path / "long.pptx"
+    with pytest.raises(ValueError, match="16 pt"):
+        slides.create({"slides": [{"body": [f"Decision {i}" for i in range(32)]}]}, path, tmp_path)
+    assert not path.exists()

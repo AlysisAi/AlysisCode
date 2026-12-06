@@ -168,7 +168,8 @@ def test_real_child_catalog_keeps_fresh_prefix_through_two_resumes(
             assert set(child.tools) == {"fs_read", "fs_list"}
         for request in requests[1:]:
             if protocol == "responses":
-                assert request["instructions"] == requests[0]["instructions"]
+                assert "instructions" not in request
+                assert request["input"][0] == requests[0]["input"][0]
             elif protocol == "anthropic":
                 assert request["system"] == requests[0]["system"]
         retained = [message.get("content") for message in children[-1].messages]

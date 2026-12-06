@@ -90,6 +90,20 @@ Because the folder goes with the command, nothing a command puts there is
 there for the next one: the download caches of npm, pip and uv, Go's build
 cache. What a tool installs into the project stays.
 
+The command is told where the folder is by the name Windows gives it once it
+exists, not by `%LOCALAPPDATA%` plus the folder's name. When the engine runs
+as a packaged app, or is started by one (the Microsoft Store's Python, a
+virtual environment made from it, an app installed as an MSIX package and
+the programs it starts), Windows keeps what the process creates in its
+local application data in the package's own folder,
+`%LOCALAPPDATA%\Packages\<package>\LocalCache\Local`, while folders that
+already existed stay where they were. A new scratch folder below an existing
+`alysis-code\scratch` then lives in the package's folder, and its name
+below `%LOCALAPPDATA%` is only an alias for it. The helper refuses a policy
+path that is not the path's own name ("MXC prototype rejects policy aliases;
+use canonical long paths"), so before this every command and every contained
+file tool of such an engine failed.
+
 Programs that ask Windows for the local application data instead of reading
 the variable get the app container's own folder, `Packages\<container>\AC`
 below the profile's local data. With the person's real profile, Windows has

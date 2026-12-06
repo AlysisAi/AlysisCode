@@ -190,7 +190,7 @@ _ANTHROPIC_WRITE = {
 
 
 def _replayed_assistant_blocks(response: Any) -> list[list[dict[str, Any]]]:
-    _system, wire = _anthropic_messages_from_messages(
+    _system, wire, _ = _anthropic_messages_from_messages(
         [
             {"role": "user", "content": "Build the budget."},
             assistant_message_from_response(response),

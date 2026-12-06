@@ -52,6 +52,42 @@ def image_urls(request):
     ]
 
 
+@pytest.mark.parametrize("recovered", [True, False])
+def test_unusable_reply_verdict_never_replays_a_connected_app_change(tmp_path, recovered):
+    store = Store(tmp_path / "bots.sqlite3")
+    task = _task(store)
+    hub = DesktopConnectors()
+    app = SyntheticApp(hub, {"text": "Added task OP-9"})
+    try:
+        runtime, client = _runtime(
+            store,
+            tmp_path,
+            hub,
+            [
+                response(name=OWN, arguments={"content": "Follow up on invoices"}),
+                _review("allow"),
+                response("Added the follow-up task OP-9."),
+                response("not a verdict"),
+                response(
+                    '{"decision":"ready","reason":"The receipt confirms OP-9."}'
+                    if recovered
+                    else "still invalid"
+                ),
+            ],
+        )
+        runtime.reply_review = ReplyReview(runtime)
+        runtime.run(store.claim("owner"), runtime.task_token(task["id"]))
+    finally:
+        app.close()
+    assert [call["name"] for call in app.calls] == ["add-tasks"]
+    final = store.task("owner", task["id"])
+    assert final["calls"] == len(client.requests) == 5
+    assert all(request["tools"] is None for request in client.requests[-2:])
+    assert final["status"] == ("completed" if recovered else "failed")
+    if not recovered:
+        assert final["failure"]["kind"] == "reply_check" and not final["output"]
+
+
 @pytest.mark.parametrize("vision", [True, False])
 def test_image_only_change_reaches_eligible_route_once_and_cannot_replay_write(tmp_path, vision):
     store = Store(tmp_path / "bots.sqlite3")

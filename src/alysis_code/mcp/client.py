@@ -45,8 +45,15 @@ MCP_HTTP_SUPPORTED_PROTOCOL_VERSIONS = (
     "2025-06-18",
     "2025-03-26",
 )
+# Stdio offers 2024-11-05, so servers that speak it keep negotiating it. A server that answers
+# with a newer version it prefers is taken at its word when the client implements that version:
+# the newer versions change the HTTP transport, not the messages this client sends and reads.
+MCP_STDIO_SUPPORTED_PROTOCOL_VERSIONS = (
+    MCP_STDIO_PROTOCOL_VERSION,
+    *MCP_HTTP_SUPPORTED_PROTOCOL_VERSIONS,
+)
 _SUPPORTED_PROTOCOL_VERSIONS_BY_TRANSPORT = {
-    "stdio": (MCP_STDIO_PROTOCOL_VERSION,),
+    "stdio": MCP_STDIO_SUPPORTED_PROTOCOL_VERSIONS,
     "http": MCP_HTTP_SUPPORTED_PROTOCOL_VERSIONS,
 }
 # Stdio observes immediate server activity after `notifications/initialized`
@@ -829,12 +836,14 @@ class _BaseMcpClient:
         *,
         tool_name: str,
         arguments: dict[str, Any],
+        meta: dict[str, Any] | None = None,
     ) -> McpToolCallResult:
         response = self.transport.request(
             method="tools/call",
             params={
                 "name": tool_name,
                 "arguments": arguments,
+                **({"_meta": copy.deepcopy(meta)} if meta else {}),
             },
             timeout_s=self.server.call_timeout_s,
         )
@@ -877,6 +886,7 @@ class _BaseMcpClient:
         *,
         tool_name: str,
         arguments: dict[str, Any],
+        meta: dict[str, Any] | None = None,
     ) -> McpToolCallResult:
         self._require_tools_capability(method="tools/call")
         if not isinstance(arguments, dict):
@@ -886,7 +896,7 @@ class _BaseMcpClient:
                 stderr_tail=self._diagnostic_tail(),
                 error_type=McpClientProtocolError,
             )
-        return self._call_tool_once(tool_name=tool_name, arguments=arguments)
+        return self._call_tool_once(tool_name=tool_name, arguments=arguments, meta=meta)
 
     def close(self) -> None:
         self.transport.close()
@@ -1060,6 +1070,7 @@ class McpHttpClient(_BaseMcpClient):
         *,
         tool_name: str,
         arguments: dict[str, Any],
+        meta: dict[str, Any] | None = None,
     ) -> McpToolCallResult:
         self._require_tools_capability(method="tools/call")
         if not isinstance(arguments, dict):
@@ -1070,7 +1081,7 @@ class McpHttpClient(_BaseMcpClient):
                 error_type=McpClientProtocolError,
             )
         try:
-            return self._call_tool_once(tool_name=tool_name, arguments=arguments)
+            return self._call_tool_once(tool_name=tool_name, arguments=arguments, meta=meta)
         except McpHttpTransportSessionExpiredError as exc:
             reinitialize_error: Exception | None = None
             try:

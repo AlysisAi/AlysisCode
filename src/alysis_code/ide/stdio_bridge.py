@@ -106,6 +106,7 @@ from ..config import (
     load_config,
     save_config,
 )
+from ..context.tool_schema_budgeter import DEFAULT_TOOL_SCHEMA_BUDGET_TOKENS
 from ..execution_deadline import DeadlineExhausted
 from ..feedback_report import FeedbackReportError
 from ..host_actions import (
@@ -245,6 +246,7 @@ from .context_blocks import ContextValidationError, sanitize_context_blocks
 from .context_inspection import context_categories
 from .event_stream import EventContext, EventSequencer, ProtocolEventSurface, ProtocolPayloadEvent
 from .health import SUPPORTED_MODES, capabilities_payload, health_payload
+from .host_context import HostContextError, host_context_message, host_context_param
 from .managed_browser import (
     BrowserArtifact,
     BrowserError,
@@ -360,6 +362,7 @@ CHAT_SEND_ALLOWED_FIELDS = frozenset(
         "images",
         "image_paths",
         "context_blocks",
+        "host_context",
         "skill",
         "explicit_plugin_skill",
         "host_image",
@@ -2213,6 +2216,7 @@ class StdioBridge(JsonLineBridge):
                     console=console,
                     surface=surface,
                     non_interactive=True,
+                    eager_tool_schema_budget_tokens=DEFAULT_TOOL_SCHEMA_BUDGET_TOKENS,
                     enable_chat_turn_step_budget=True,
                     chat_turn_fixed_override=(
                         max_steps if _param_is_present(params, "max_steps") else None
@@ -2866,6 +2870,10 @@ class StdioBridge(JsonLineBridge):
             )
         except ContextValidationError as exc:
             raise ProtocolError(exc.code, exc.message, request_id=request.id) from exc
+        try:
+            host_context = host_context_param(params.get("host_context"))
+        except HostContextError as exc:
+            raise ProtocolError("invalid_field", str(exc), request_id=request.id) from exc
         raw_idempotency_key = params.get("idempotency_key")
         if raw_idempotency_key is not None and not isinstance(raw_idempotency_key, str):
             raise ProtocolError(
@@ -2885,6 +2893,8 @@ class StdioBridge(JsonLineBridge):
             "memory_scope": memory_scope,
             "project_folders": project_folders,
         }
+        if host_context:
+            queue_payload["host_context"] = host_context
         if selected is not None:
             queue_payload["explicit_plugin_skill"] = selected
         if task_relation is not None:
@@ -3009,7 +3019,7 @@ class StdioBridge(JsonLineBridge):
         """
 
         params = request.params
-        if params.get("context_blocks"):
+        if params.get("context_blocks") or params.get("host_context"):
             raise ProtocolError(
                 "sensitive_media_restricted",
                 "Sensitive host-context sessions do not accept context blocks.",
@@ -4059,6 +4069,7 @@ class StdioBridge(JsonLineBridge):
             image_paths = payload.get("image_paths", [])
             basket_image_paths = payload.get("basket_image_paths", [])
             context_prompt = payload.get("context_prompt", "")
+            host_context = payload.get("host_context", [])
             try:
                 task_relation = _task_relation_param(session, payload, message, request_id=None)
                 valid_task_relation = True
@@ -4069,6 +4080,7 @@ class StdioBridge(JsonLineBridge):
                 not valid_task_relation
                 or not isinstance(message, str)
                 or not isinstance(context_prompt, str)
+                or not _is_string_list(host_context)
                 or not _is_string_list(image_paths)
                 or not _is_string_list(basket_image_paths)
             ):
@@ -4176,6 +4188,7 @@ class StdioBridge(JsonLineBridge):
                     "memory_scope": payload.get("memory_scope"),
                     "project_folders": payload.get("project_folders"),
                     "task_relation": task_relation,
+                    **({"host_context": list(host_context)} if host_context else {}),
                     **(
                         {"explicit_plugin_skill": payload["explicit_plugin_skill"]}
                         if "explicit_plugin_skill" in payload
@@ -4216,6 +4229,7 @@ class StdioBridge(JsonLineBridge):
         project_folders: list[str] | None = None,
         task_relation: str | None = None,
         peer_message_id: str | None = None,
+        host_context: list[str] | None = None,
     ) -> None:
         session.surface.with_job(job.job_id)
         if peer_message_id is None:
@@ -4318,6 +4332,11 @@ class StdioBridge(JsonLineBridge):
                 # never the accepted instruction or its durable task identity.
                 # Keep their untrusted wrapper in the existing per-turn channel.
                 context_messages = [context_prompt] if context_prompt.strip() else []
+                # What the host added to the person's message (the time, recalled passages,
+                # notes) is context in the same channel, never the request.
+                added = host_context_message(list(host_context or []))
+                if added:
+                    context_messages.insert(0, added)
                 if explicit_plugin_skill is not None:
                     if skill is not None:
                         plugin_projection.fail()
@@ -11431,6 +11450,17 @@ def _message_param(params: dict[str, Any], *, request_id: RequestId) -> str:
     raise ProtocolError("missing_field", "message is required.", request_id=request_id)
 
 
+def _model_reads_images(cfg: Any) -> bool:
+    if not str(getattr(cfg, "model", "") or ""):
+        return False
+    from ..model_registry import model_reads_images
+
+    try:
+        return model_reads_images(cfg)
+    except Exception:  # noqa: BLE001 - an unreadable catalog means text only, never a failed status.
+        return False
+
+
 def _session_status_payload(session: BridgeSession) -> dict[str, Any]:
     cfg = getattr(session.agent_session, "cfg", None)
     sensitive_media = bool(session.sensitive_media)
@@ -11455,6 +11485,10 @@ def _session_status_payload(session: BridgeSession) -> dict[str, Any]:
         "active_job": _job_summary(session.active_job) if session.active_job else None,
         "last_job": _job_summary(session.last_job) if session.last_job else None,
         "model": str(getattr(cfg, "model", "") or ""),
+        # Host-mounted MCP servers: how many of each one's tools go with every request.
+        "mcp_up_front": list(getattr(session.agent_session, "mcp_up_front", None) or []),
+        # Whether the model takes images: in a prompt and in tool results alike.
+        "model_reads_images": _model_reads_images(cfg),
         # The renderer-facing status projection must never receive the raw
         # endpoint selected for a sensitive Computer Use destination.
         "base_url": None

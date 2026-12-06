@@ -15,3 +15,6 @@ project trust, choosing the executable, editor operations and the transport to t
   messages. It is a development preview; see its README for what it supports and what remains.
 
 Unsupported actions are hidden or disabled in the UI and rejected by the host.
+
+Editors that speak the [Agent Client Protocol](acp.md) (Zed, JetBrains AI Assistant and
+others) can start `alysis acp` instead; it runs the same engine and bridge behind ACP.

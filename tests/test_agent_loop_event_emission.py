@@ -11,6 +11,7 @@ import pytest
 from rich.console import Console
 
 from alysis_code.agent.cache_keepalive import ParentCacheKeepalive
+from alysis_code.agent.prompt_context import request_model_identity
 from alysis_code.agent.steering import (
     ResolvedOperation,
     ops_inbox_for,
@@ -346,6 +347,10 @@ def test_consecutive_turn_requests_preserve_context_order_and_refreshes(
 
     assert len(client.call_messages) == 2
     first, second = client.call_messages
+    # Every request opens with the requested model's identity, then the system prompt.
+    identity = {"role": "system", "content": request_model_identity(client)}
+    assert first[0] == second[0] == identity
+    first, second = first[1:], second[1:]
     assert first[0] == second[0] == {"role": "system", "content": "system prompt"}
     assert first[1]["content"] == "<workspace_binding_context>\nroot: one\n"
     assert second[1]["content"] == "<workspace_binding_context>\nroot: two\n"
@@ -1271,7 +1276,9 @@ def test_sync_subagent_wait_refreshes_parent_cache_after_idle_threshold(tmp_path
 
     assert client.keepalive_requests
     first = client.keepalive_requests[0]
-    assert first["messages"][0]["content"] == "system prompt"
+    # A keepalive repeats the cached prefix: the model identity, then the system prompt.
+    assert first["messages"][0]["content"] == request_model_identity(client)
+    assert first["messages"][1]["content"] == "system prompt"
     assert first["max_tokens"] == 16
     assert first["temperature"] == 0.0
     assert first["stream"] is False

@@ -36,6 +36,7 @@ from ._shared import (
     JSON_OPTION_HELP as _JSON_OPTION_HELP,
 )
 from ._shared import Mode, _console, _Table
+from .acp import acp
 from .lazy_groups import LazyCommandGroup, group_export
 
 if TYPE_CHECKING:
@@ -135,6 +136,7 @@ app = typer.Typer(
 
 
 app.command()(capabilities)
+app.command("acp")(acp)
 
 
 @app.callback(invoke_without_command=True)
@@ -1298,9 +1300,14 @@ def account_profile(
 def project_avatar(
     name: str = typer.Option(..., "--name", help="The project's name."),
     about: str = typer.Option("", "--about", help="What the project is for (optional)."),
+    owl: str = typer.Option(
+        "project",
+        "--owl",
+        help="Which owl to design for: project (default) or color, an owl in Owls in its colour.",
+    ),
     json_output: bool = typer.Option(False, "--json", help=_JSON_OPTION_HELP),
 ) -> None:
-    """Design the owl of a desktop app project with your Alysis Code account."""
+    """Design the owl of a desktop app project, or of an owl, with your Alysis Code account."""
     from ... import account_login
 
     def fail(reason: str, message: str) -> None:
@@ -1313,7 +1320,7 @@ def project_avatar(
         raise typer.Exit(code=1)
 
     try:
-        item = account_login.generate_project_avatar(name=name, about=about)
+        item = account_login.generate_project_avatar(name=name, about=about, owl=owl)
     except account_login.ProjectAvatarError as exc:
         fail(exc.reason, str(exc))
         return

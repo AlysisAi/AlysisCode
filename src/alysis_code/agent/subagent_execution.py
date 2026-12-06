@@ -1074,6 +1074,7 @@ class SubagentLauncher:
         managed_browser_owner_id: str | None = None,
         managed_browser_cancel_check: Callable[[], bool] | None = None,
         approval_reviewer: Any | None = None,
+        local_commands: bool = True,
     ) -> None:
         self.root = root
         self.surface = surface
@@ -1123,6 +1124,8 @@ class SubagentLauncher:
         # Children share the parent's approval reviewer: the same user messages decide, and
         # denials count against the same limits.
         self.approval_reviewer = approval_reviewer
+        # A session whose host runs its commands elsewhere starts children without them too.
+        self.local_commands = local_commands
         self._helper_run_lock = RLock()
         self._helper_runs_count = 0
         self._helper_run_names: list[str] = []
@@ -2438,6 +2441,7 @@ class SubagentLauncher:
                 execution_deadline=child_execution_deadline,
                 crash_diagnostic_log_path=crash_diagnostic_log_path,
                 readonly_child_web_tool_names=readonly_child_web_tool_names,
+                local_commands=self.local_commands,
                 managed_browser_service=managed_browser_service,
                 managed_browser_owner_id=managed_browser_owner_id,
                 managed_browser_cancel_check=managed_browser_cancel_check,

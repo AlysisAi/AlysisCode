@@ -1,5 +1,70 @@
 # Changelog
 
+## 0.18.5 - 2026-12-06
+
+- In the terminal chat, an answer the model gives again after a check shows once. The repeat streamed into a block of its own that was never closed, so it stayed on screen under the first.
+- On a Mac, when the desktop app has already resolved the computer a turn works on, the tool that starts it goes with every request. In large catalogs it waited behind tool search, where the model had to find it first.
+- On Windows, commands and the contained file tools work when the engine runs as a packaged app or is started by one: the Microsoft Store's Python or a virtual environment made from it, or a program another packaged app starts. Every command was refused with "MXC prototype rejects policy aliases; use canonical long paths", and every file tool failed with "Contained read worker failed". Windows keeps what such a process creates in its application data in the package's own folder, so the command's new scratch folder was named by a path that only led there, and the sandbox refuses a folder named by another path than its own. The command is now told the folder by the name Windows gives it once it exists.
+- An MCP server can say how each of its tools is approved (`_meta.alysis.effect`: `read`, `own_change` or `asks`). A tool that asks needs a fresh decision on every call: the action reviewer, a saved rule and "allow for this chat" never answer it. Every call to such a tool says how it was approved (`_meta.alysis.approval`), so the server can refuse one that wasn't approved the way the tool needs. A declaration can only make a call stricter. The desktop app's plugins reach owls this way, with Alysis's approval for each plugin action.
+- A mode or model switch keeps the apps, plugins and host actions a session started with. A switch rebuilt the session's tools without them, so after it the account's More apps, the app's plugins, GitHub and Google were gone from the chat. Owls lost their More apps this way, because their host picks the model right after the session starts.
+- Asking `tool_search` by name for a tool the model already has (one that went up front) answers that it is already available, instead of calling it unknown. A model told so concluded the action couldn't be done: an owl reported it couldn't add a comment with a tool it had all along.
+- ACP: a tool from an MCP server is titled with its full name (`mcp__<server>__<tool>`) on its tool call and its approval, as the docs said; before, every one came as "Use connected tool", so a host's card couldn't say which app or action asked. The engine's protocol events carry the full name beside the public one (`tool_call_started.mcp_tool`).
+- ACP: an approval that needs a fresh decision says so (`_meta.alysis.askEveryTime` on its tool call), so a host doesn't answer it from an "Always allow" it saved earlier. A host can also ask for the account's connected More apps in a session (`_meta.alysis.apps`).
+- An ACP host that runs a session's commands on a computer it supplies can turn the engine's own commands off (`_meta.alysis.localCommands: false` in `session/new`). The session then offers no tool that runs programs on the engine's computer and runs no verification commands there, nor do its subagents, through mode and model switches; files, search and questions stay. Owls on the Engine use this, so an owl runs commands only in its own computer.
+- `alysis computer serve` and `alysis computer mcp` give an owl host each owl's own private computer: the sealed Linux computer Alysis Owls use, on this device, with no Docker or other install. The host keeps one computer per owl, held by one turn at a time, stops it when no turn has held it for a while (its files are saved and come back next time), and hands files between it and the person as copies. The MCP server gives the owl's model its computer tools. A person can watch an owl's computer live (RFB over a WebSocket, from the computer's view-only stream) and take control of it; their keys and pointer reach it only while they hold control, and the owl waits meanwhile. See [Owl computers](owl-computer.md).
+- An ACP host can ask for every answer to be checked against what its turn actually did before it is final (`_meta.alysis.replyCheck` in `session/new`). A separate, tool-free model call compares the answer with the turn's tool calls and their results; an answer that claims an action no result shows, or names a file, value or result other than the one a result gives, goes back to the model with what is wrong, and the person sees only the corrected answer. Owls on the Engine use this. It is the reply check Alysis Owls has run on every reply, now in the engine for any host.
+- An ACP host can send text it adds to a person's message (the time, passages recalled from earlier conversations, notes) as context: text blocks whose `annotations.audience` leaves out the user. The engine passes it to the model beside the message, and its checks read only the person's words as the request. Before, a recalled passage could end an answer with "⚠️ Not confirmed: …" about something the person never asked for. `chat.send` takes the same text as `host_context`.
+
+- The protocol a model is reached on comes from the model catalog's declaration for it on its provider's route. Before, the Alysis gateway's Claude models were picked out by name in the client code, so a model added to the catalog also needed a code change.
+- ACP: a message that follows another with no tool call between them starts on a new paragraph. Hosts join an agent's message chunks, so two messages in a row used to run together mid-sentence ("**129**Checked…").
+- An answer the engine goes on past, because a final check or a nudge sends the model back for another look, is closed as soon as the turn moves on. The next response starts a message of its own instead of streaming on after it, so hosts no longer show the answer run together with its restatement (owls on ACP showed it three times).
+- An ACP host that keeps its own memory can turn the engine's long-term memory off for a session (`_meta.alysis.memory: false` in `session/new`). Owls on the Engine use this, so what one owl saves no longer reaches every other owl through the Engine's shared memory.
+- The MCP servers a host mounts for a session share its tool budget. Each sends its first tools with every request, a small server sends all of them, and the others split the rest evenly. Before, the servers first in the host's order went whole and a later one could be left with few or none of its tools up front.
+- A stdio MCP server that answers with a newer protocol version (2025-03-26, 2025-06-18 or 2025-11-25) is used instead of refused. Before, such a server was left out of the session, as an owl's Local VM computer server was.
+- In `alysis acp`, an answer the model gives again after a final check is no longer sent a second time, so the reply shows it once.
+- Switching a session's mode or model keeps tool search. Before, the rebuilt tool set sent every MCP tool with every request, which could pass the provider's tool limit and fail every later turn.
+- Models on the Alysis gateway declare its limit of 128 tools per request, so a session with many MCP tools sends only what fits and keeps the rest behind tool search, instead of the gateway refusing the request.
+- An ACP host can give its standing instructions once, in `session/new`, instead of in every prompt. Before, an owl's own rules arrived as part of the person's request, and the engine's checks reported things the rules mentioned as "not confirmed".
+- `alysis acp` takes images in a prompt. A model that declares vision input sees them; a model that reads text only is told the person attached images it can't see, instead of the request failing.
+- MCP servers no longer disappear from a session when it has more than 64 MCP tools. Tools past the session's budget (the provider's declared tool limit, or 64 when none is declared) wait behind tool search, which names the servers it holds, instead of the whole server being left out without the model or the host knowing. A server that doesn't fit whole sends its first tools with every request and keeps the rest behind search.
+
+- ChatGPT subscription requests use an opaque, account-scoped session header so OpenAI can route requests from the same chat to its prompt cache.
+- ChatGPT subscription requests keep reusable startup directions in the conversation input so GPT‑6.2 can cache them. Claude requests with caching enabled mark the stable startup directions before changing step instructions.
+- Desktop and IDE chats with large tool catalogs start with essential tools and load optional schemas as needed. Discovering a tool keeps its existing permissions.
+- The selected model's identifier stays at the start of each request until the model changes, so it leaves the earlier conversation eligible for cache reuse.
+- Hosted GLM keeps current memory and low-step guidance near the start of the request so unchanged follow-ups can reuse the full previous prefix. A memory or budget change still reaches the next request.
+- Hosted Chat Completions models use the gateway's wire format by default and use provider-specific formats when declared in the catalog.
+- Chat Completions routes use the same instruction placement and tool discovery settings for recognized model aliases. Switching models in an open chat refreshes which tool schemas are loaded.
+- Hosted Chat Completions check the gateway's request size limit for recognized aliases, including routes that use DeepSeek or Gemini's wire format.
+- Together API-key profiles in Auto mode send a chat-scoped routing key to help reuse cached prompts. Hosted Chat Completions can send an opaque chat hint to the Alysis gateway for Together routing.
+- Direct DeepSeek reports its automatic cache reads across its supported protocols. Automatic cache controls follow the configured endpoint, so a custom endpoint gets provider-specific options only through its own declared capability.
+
+- Every request now names the output limit that the model's provider declares for it, instead of leaving the provider's own default in place. On the Alysis gateway that default was 8,192 tokens, which a thinking model could use up before answering. A limit known only from a table matched by model name is never sent.
+- On Windows, the contained file tools (reading, listing and writing files) now work when the engine runs from a development checkout. Before, every call failed with "Contained read worker failed" and the agent had to fall back to shell commands.
+- `alysis acp` runs Alysis Code as an Agent Client Protocol agent, so ACP editors such as Zed and agent harnesses can use it with your Alysis sign-in, models, tools and approvals. MCP servers the host passes are added for that session only, and the editor's mode and model pickers switch the session's approval mode and model. See [ACP](acp.md).
+- Owls lead with the outcome, keep long reports in a file when available, and use their question cards for choices. When work starts, the chat shows one short update.
+- When an owl needs a connected app, its card pauses the work immediately. Dismissing an app offer is remembered in that chat. Turning off access while signing in also cancels the pending continuation.
+
+- If an app account offers no usable operations, choosing a different account in the Owl’s chat can continue the original request immediately. The Owl verifies the reviewed account and access before starting the work.
+
+- Large results from connected account apps identify omitted details and preserve the beginning and end of the record. Owls also recognize results cut off by an older account service.
+
+- Ask an owl for work in an app you have never connected. It can find the app in your account's directory and show its connection card in the conversation.
+
+- Library tables preserve leading-zero reference codes and long integer identifiers in grouping, joins and saved results. Exact integers outside the desktop's safe JSON range appear as text with their full digits.
+
+- Owls can query and present files whose names or column headers are everyday SQL words such as Order, From, To or Group.
+
+- Owls can read the destinations behind linked labels in Word files and create clickable citations in paragraphs, headings and table cells. Document inspection shows the saved labels and addresses.
+
+- Windows Owls can create and check Office and PDF files when a long Library directory and its temporary working folders exceed the Windows path limit.
+
+- PowerPoint files can use clickable source labels in slide text and table cells. Owls can read and inspect existing external links on text and shapes.
+
+- The standard PowerPoint title and body size their text using measured glyph widths and available space. If the standard body needs type below 16 pt, the Owl receives an explanation and can revise the slide before saving it.
+
+- Reading an Excel attachment shows which formulas have no saved result and preserves their expressions when available. A calculated zero or empty string stays distinguishable from an uncalculated formula. Table queries and saved results report affected sheets and cells when totals could omit values.
+
 ## 0.18.4 - 2026-11-28
 
 - Cloud Owl computers can send screen changes while the viewer requests the next frame, reducing the delay after clicks and typing.

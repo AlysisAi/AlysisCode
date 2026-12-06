@@ -307,6 +307,7 @@ class CloudDesktopFactory:
         computer_streams=None,
         retain_browser_while_waiting=False,
         billing=None,
+        device=None,
     ):
         if max_computers is not None and (type(max_computers) is not int or max_computers < 1):
             raise ValueError("Computer capacity must be positive or explicit null.")
@@ -317,6 +318,8 @@ class CloudDesktopFactory:
             raise ValueError("This provider does not support memory-preserving sleep.")
         self.owner, self.provider, self.spec = owner, provider, spec
         self.billing = billing
+        # The device's one count of owls' computers, shared with its other hosts (device_computers.py).
+        self.device = device
         self.max_computers = max_computers
         self.wait_for_capacity = wait_for_capacity
         self.leases = WorkspaceStore(ledger)
@@ -358,6 +361,22 @@ class CloudDesktopFactory:
             + sum(not c._cleaned for c in self._pending),
             "observed_at": time.time(),
         }
+        if self.device is not None:
+            try:
+                self.device.publish(self._capacity_snapshot["active"])
+            except OSError as exc:
+                diagnostics.record("device_computers_unavailable", exc)
+
+    def _device_admits(self, own):
+        """Room on the device for one more computer, counting its other hosts' too (device_computers.py)."""
+        if self.device is None or self.max_computers is None:
+            return True
+        try:
+            return self.device.admit(own, self.max_computers)
+        except OSError as exc:
+            # The count can't be read: this host keeps to its own budget, as before.
+            diagnostics.record("device_computers_unavailable", exc)
+            return True
 
     def reconcile(self):
         if getattr(self.store, "shared", False):
@@ -476,10 +495,9 @@ class CloudDesktopFactory:
                             ticket = object()
                             self._waiters.append(ticket)
                         self._pending = [c for c in self._pending if not c._cleaned]
-                        full = (
-                            self.max_computers is not None
-                            and len(self._instances) + len(self._pending) + len(self._starting)
-                            >= self.max_computers
+                        own = len(self._instances) + len(self._pending) + len(self._starting)
+                        full = self.max_computers is not None and (
+                            own >= self.max_computers or not self._device_admits(own)
                         )
                         if full or (ticket is not None and self._waiters[0] is not ticket):
                             self._update_capacity()

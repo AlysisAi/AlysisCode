@@ -26,10 +26,11 @@ from .config import ConfigError
 # and many Windows programs still stop at 260 characters.
 _FOLDER = ("alysis-code", "scratch")
 _ABANDONED_AFTER_S = 24 * 60 * 60
-# The open lock file of every scratch folder this process owns. Windows
-# refuses to delete a file another process holds open, which is how a later
-# process tells a folder in use from one left behind by a crash.
-_locks: dict[Path, int] = {}
+# The open lock file of every scratch folder this process owns, and the name
+# it was made under. Windows refuses to delete a file another process holds
+# open, which is how a later process tells a folder in use from one left
+# behind by a crash.
+_locks: dict[Path, tuple[int, Path]] = {}
 # Folders of this process that could not be deleted when their command ended.
 _left_behind: set[Path] = set()
 _swept = False
@@ -79,14 +80,23 @@ def create_scratch() -> Path | None:
             remove_scratch(earlier)
         name = secrets.token_hex(5)
         scratch = base / name
-        lock = os.open(base / (name + ".lock"), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        lock_path = base / (name + ".lock")
+        lock = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         try:
             for folder in _folders(scratch):
                 folder.mkdir(parents=True, exist_ok=True)
+            # The command is told where the folder is by the name Windows
+            # gives it now that it exists. The parent's name plus the new
+            # folder's does not always lead there: Windows keeps what a
+            # packaged app, and every program it starts, creates in its
+            # application data in the app's own folder, while the parent
+            # stays where it was. The sandbox refuses a folder named by
+            # another path than its own.
+            scratch = _local_path(scratch)
         except BaseException:
             os.close(lock)
             raise
-        _locks[scratch] = lock
+        _locks[scratch] = (lock, lock_path)
         return scratch
     except (OSError, ConfigError):
         return None
@@ -103,7 +113,7 @@ def remove_scratch(scratch: Path | None, *, wait_s: float = 0.0) -> None:
     """
     if scratch is None:
         return
-    lock = _locks.pop(scratch, None)
+    lock, lock_path = _locks.pop(scratch, (None, scratch.parent / (scratch.name + ".lock")))
     deadline = time.monotonic() + wait_s
     while True:
         # A link the command made inside is removed as a link; what it points
@@ -122,7 +132,7 @@ def remove_scratch(scratch: Path | None, *, wait_s: float = 0.0) -> None:
         return
     _left_behind.discard(scratch)
     try:
-        os.unlink(scratch.parent / (scratch.name + ".lock"))
+        os.unlink(lock_path)
     except OSError:
         pass
 

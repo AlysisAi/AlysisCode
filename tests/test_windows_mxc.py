@@ -503,6 +503,23 @@ def _scratch_report(completed):
     return json.loads(completed.stdout[completed.stdout.index("{") :])
 
 
+def _new_scratch_parent() -> Path:
+    """The name Windows gives a new folder in the scratch base, less the folder.
+
+    That is the base itself, except in a packaged app: Windows keeps what the
+    app creates in its application data in the package's own folder.
+    """
+    from alysis_code.windows_mxc_scratch import scratch_base
+
+    scratch_base().mkdir(parents=True, exist_ok=True)
+    probe = scratch_base() / ("probe-" + uuid.uuid4().hex[:8])
+    probe.mkdir()
+    try:
+        return probe.resolve().parent
+    finally:
+        probe.rmdir()
+
+
 _SCRATCH_PROBE = (
     "$r=[ordered]@{home=$HOME;profile=$env:USERPROFILE;roaming=$env:APPDATA;"
     "local=$env:LOCALAPPDATA;temp=$env:TEMP;net_temp=[IO.Path]::GetTempPath();"
@@ -515,8 +532,6 @@ _SCRATCH_PROBE = (
 
 
 def test_native_command_has_a_local_data_and_a_temp_folder_of_its_own(installed, monkeypatch):
-    from alysis_code.windows_mxc_scratch import scratch_base
-
     root, settings, _ = installed
     persons = _persons_home(root.parent, monkeypatch)
     before = {path.name for path in root.iterdir()}
@@ -540,8 +555,7 @@ def test_native_command_has_a_local_data_and_a_temp_folder_of_its_own(installed,
     local = Path(report["local"])
     scratch = local.parent.parent.parent
     assert (
-        scratch.parent == scratch_base().resolve()
-        and local == scratch / "home" / "AppData" / "Local"
+        scratch.parent == _new_scratch_parent() and local == scratch / "home" / "AppData" / "Local"
     )
     assert Path(report["temp"]) == local / "Temp" == Path(report["net_temp"])
     assert report["written"] == [True, True]
@@ -552,8 +566,6 @@ def test_native_command_has_a_local_data_and_a_temp_folder_of_its_own(installed,
 
 def test_native_command_gets_a_scratch_home_when_the_persons_cannot_be_used(installed, monkeypatch):
     """The arrangement before the person's home was readable, and still the fallback."""
-    from alysis_code.windows_mxc_scratch import scratch_base
-
     root, settings, _ = installed
     monkeypatch.setenv("USERPROFILE", str(root.parent / "no-such-home"))
     before = {path.name for path in root.iterdir()}
@@ -562,7 +574,7 @@ def test_native_command_gets_a_scratch_home_when_the_persons_cannot_be_used(inst
     )
     report = _scratch_report(completed)
     home = Path(report["home"])
-    assert report["profile"] == str(home) and home.parent.parent == scratch_base().resolve()
+    assert report["profile"] == str(home) and home.parent.parent == _new_scratch_parent()
     assert Path(report["roaming"]) == home / "AppData" / "Roaming"
     assert Path(report["local"]) == home / "AppData" / "Local"
     assert Path(report["temp"]) == home / "AppData" / "Local" / "Temp"

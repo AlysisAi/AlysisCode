@@ -20,6 +20,8 @@ from datetime import date, datetime, time, timedelta
 from xml.etree import ElementTree
 
 from ..documents import PDFIUM_LOCK
+from ..office.slide_links import annotated_frame, shape_url
+from ..office.word_links import HYPERLINK_REL, annotated_paragraph
 from .browser_images import MAX_IMAGE_BYTES, FileImageResult, file_image
 
 # Enough of a file's start to recognise every kind below.
@@ -87,8 +89,8 @@ PAGE_NOT_VISIBLE = (
 )
 PAGE_ONLY_PDF = "page applies only to PDF files, so it was ignored."
 FORMULA_NOTE = (
-    "Formulas show the result saved in the file; a formula that was never calculated shows as "
-    "empty."
+    "Formula values are the results saved in the file. Formulas without a saved result are "
+    "marked in their cells. Reading a workbook does not recalculate it."
 )
 NO_TEXT_PAGE = "[This page has no text that can be extracted. It may be a scan or a picture.]"
 
@@ -498,20 +500,6 @@ def _w(name: str) -> str:
     return f"{{{_W}}}{name}"
 
 
-def _paragraph_text(paragraph) -> str:
-    """A paragraph's visible text; text boxes inside it are read as their own paragraphs."""
-    values = []
-    for node in paragraph.iter(_w("t"), _w("tab"), _w("br"), _w("cr")):
-        owner = next(node.iterancestors(_w("p")), None)
-        if owner is not paragraph:
-            continue
-        if node.tag == _w("t"):
-            values.append(node.text or "")
-        elif node.getparent().tag == _w("r"):  # not a tab stop or break setting
-            values.append("\t" if node.tag == _w("tab") else "\n")
-    return clean("".join(values)).strip()
-
-
 def _nested_paragraphs(element) -> list:
     """Paragraphs inside text boxes and tables of an element, skipping the duplicate copies
     that files keep for older readers."""
@@ -576,9 +564,20 @@ def _numbered(settings) -> bool | None:
 
 def _docx_blocks(document) -> Iterator[str]:
     describe = _styles(document)
+    targets = {
+        rid: rel.target_ref
+        for rid, rel in document.part.rels.items()
+        if rel.reltype == HYPERLINK_REL and rel.is_external
+    }
+
+    def paragraph_text(p) -> str:
+        try:
+            return clean(annotated_paragraph(p, targets)).strip()
+        except ValueError as error:
+            raise DocumentError(str(error)) from error
 
     def paragraph(p) -> Iterator[str]:
-        text = _paragraph_text(p)
+        text = paragraph_text(p)
         if text:
             level, listed = describe(p)
             if level:
@@ -586,7 +585,7 @@ def _docx_blocks(document) -> Iterator[str]:
             else:
                 yield f"- {text}\n" if listed else f"{text}\n"
         for nested in _nested_paragraphs(p):
-            text = _paragraph_text(nested)
+            text = paragraph_text(nested)
             if text:
                 yield f"{text}\n"
 
@@ -597,7 +596,7 @@ def _docx_blocks(document) -> Iterator[str]:
                 continue  # a nested table's rows are read as part of their cell
             cells = []
             for cell in row.findall(_w("tc")):
-                texts = (_paragraph_text(p) for p in _nested_paragraphs(cell))
+                texts = (paragraph_text(p) for p in _nested_paragraphs(cell))
                 cells.append(cell_text(" ".join(text for text in texts if text)))
             yield "\t".join(cells).rstrip("\t") + "\n"
         yield "\n"
@@ -644,6 +643,8 @@ def xlsx_text(data: bytes, offset: int, length: int) -> tuple[TextWindow, int]:
     row is one line: its row number, then its cells separated by tabs."""
     try:
         import openpyxl
+
+        from .workbook_values import stored_rows
     except ImportError:
         raise DocumentError(UNAVAILABLE) from None
     try:
@@ -662,10 +663,8 @@ def xlsx_text(data: bytes, offset: int, length: int) -> tuple[TextWindow, int]:
             for number, sheet in enumerate(sheets, 1):
                 hidden = "" if sheet.sheet_state == "visible" else " (hidden)"
                 yield f"--- Sheet {number} of {len(sheets)}: {cell_text(sheet.title)}{hidden} ---\n"
-                # The declared size is not trusted: rows are read as they are stored.
-                sheet.reset_dimensions()
                 empty = True
-                for row_number, row in enumerate(sheet.iter_rows(values_only=True), 1):
+                for row_number, row in stored_rows(sheet):
                     cells = "\t".join(cell_text(value) for value in row).rstrip("\t")
                     if cells.strip():
                         empty = False
@@ -689,15 +688,21 @@ def _shape_lines(shapes) -> Iterator[str]:
     from pptx.shapes.group import GroupShape
 
     for shape in shapes:
+        target = shape_url(shape)
         if isinstance(shape, GroupShape):
             yield from _shape_lines(shape.shapes)
         elif shape.has_table:
             for row in shape.table.rows:
-                yield "\t".join(cell_text(cell.text) for cell in row.cells).rstrip("\t")
+                yield "\t".join(
+                    cell_text(annotated_frame(cell.text_frame)) for cell in row.cells
+                ).rstrip("\t")
         elif shape.has_text_frame:
-            text = clean(shape.text_frame.text).strip()
+            text = clean(annotated_frame(shape.text_frame)).strip()
             if text:
-                yield text
+                yield f"{text} ({target})" if target and text != target else text
+                continue
+        if target:
+            yield f"{shape.name} ({target})"
 
 
 def pptx_text(data: bytes, offset: int, length: int) -> tuple[TextWindow, int]:

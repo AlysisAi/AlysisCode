@@ -726,7 +726,7 @@ def test_readonly_host_write_definition_is_not_published(installed, monkeypatch)
 
 
 def test_missing_policy_withdraws_tools_on_first_and_later_requests(installed, monkeypatch):
-    requests, events, _, _ = run_case(
+    requests, events, _, captured = run_case(
         installed, monkeypatch, "responses", False, [("github_repositories", "{}")], policy="absent"
     )
     assert len(requests) >= 2 and events == []
@@ -734,7 +734,11 @@ def test_missing_policy_withdraws_tools_on_first_and_later_requests(installed, m
         assert "Do not bypass the GitHub plugin policy" in json.dumps(request)
         names = {tool.get("name") for tool in request.get("tools", [])}
         assert "github_repositories" not in names and "github_git_push" not in names
-        assert "connection_status" in names
+    # The session's whole catalog: what goes with each request and what waits behind
+    # tool_search. The GitHub tools are gone from it; the connection status stays.
+    catalog = set(captured["session"].agent_session.tools)
+    assert not {"github_repositories", "github_git_push"} & catalog
+    assert "connection_status" in catalog
 
 
 def test_explicit_all_keeps_native_route_and_description(installed, monkeypatch):
@@ -745,7 +749,7 @@ def test_explicit_all_keeps_native_route_and_description(installed, monkeypatch)
             "_error": dict(code="synthetic_host_refusal", message="Inert host", retryable=False)
         }
 
-    requests, events, _, _ = run_case(
+    requests, events, _, captured = run_case(
         installed,
         monkeypatch,
         "responses",
@@ -755,8 +759,10 @@ def test_explicit_all_keeps_native_route_and_description(installed, monkeypatch)
         host_reply=reply,
     )
     assert len(events) == 1 and events[0]["payload"]["action"] == "github.repo.read"
-    definition = next(t for t in requests[0]["tools"] if t.get("name") == "github_repositories")
-    assert "allow" not in definition["description"].lower()
+    # The definition the model gets, whether it goes with the first request or is loaded
+    # through tool_search.
+    definition = captured["session"].agent_session.tools["github_repositories"]
+    assert "allow" not in definition.description.lower()
 
 
 @pytest.mark.parametrize("protocol", ["responses", "compat"])

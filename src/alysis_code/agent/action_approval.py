@@ -38,6 +38,26 @@ def action_needs_person(request: ApprovalRequest, root: Path) -> bool:
     return False
 
 
+#: Decisions no person made in this call: the approval mode, a routine action, a saved or
+#: operation-level grant, or the automatic reviewer.
+AUTOMATIC_APPROVALS = frozenset(
+    {
+        "allowed_by_mode",
+        "allowed_routine_action",
+        "allowed_by_operation_approval",
+        "allowed_by_policy",
+        "allowed_by_reviewer",
+    }
+)
+
+
+def mcp_call_approval(decision: ApprovalDecision) -> str:
+    """How an allowed call was approved, as it travels with an MCP call to a server that
+    declares its tools' effects: ``automatic``, or ``person`` when the person (or the host
+    that answers for them) said yes to this call."""
+    return "automatic" if decision.status in AUTOMATIC_APPROVALS else "person"
+
+
 def decide_action_approval(
     request: ApprovalRequest,
     *,

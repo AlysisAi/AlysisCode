@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import httpx
 import pytest
@@ -373,6 +374,10 @@ def test_credential_scope_survives_refresh_metadata_changes_and_rotates_on_login
     save_provider_token("openai-codex", original)
     adapter = OpenAICodexSubscriptionAuth()
     original_scope = adapter.route_credential_scope()
+    response_url = "https://api.openai.com/v1/responses"
+    original_session_header = adapter.authorization_headers(
+        response_url, session_id="retained-session"
+    )["session-id"]
 
     refreshed = replace(
         original,
@@ -386,6 +391,10 @@ def test_credential_scope_survives_refresh_metadata_changes_and_rotates_on_login
         == refreshed
     )
     assert adapter.route_credential_scope() == original_scope
+    assert (
+        adapter.authorization_headers(response_url, session_id="retained-session")["session-id"]
+        == original_session_header
+    )
 
     replacement = ProviderTokenRecord(
         access_token="account-b-access",
@@ -398,6 +407,10 @@ def test_credential_scope_survives_refresh_metadata_changes_and_rotates_on_login
     replacement_scope = adapter.route_credential_scope()
 
     assert replacement_scope != original_scope
+    assert (
+        adapter.authorization_headers(response_url, session_id="retained-session")["session-id"]
+        != original_session_header
+    )
     assert len(original_scope) == len(replacement_scope) == 64
     assert "access" not in original_scope
     assert "developer" not in original_scope
@@ -569,9 +582,13 @@ def test_codex_subscription_payload_is_stateless_and_preserves_encrypted_reasoni
         }
     )
 
-    assert payload["instructions"] == "system prompt\n\ndev"
-    assert payload["input"][0] == {"role": "user", "content": "hello"}
-    assert payload["input"][1] == {
+    assert "instructions" not in payload
+    assert payload["input"][:3] == [
+        {"role": "developer", "content": "system prompt"},
+        {"role": "developer", "content": [{"type": "input_text", "text": "dev"}]},
+        {"role": "user", "content": "hello"},
+    ]
+    assert payload["input"][3] == {
         "type": "reasoning",
         "encrypted_content": "opaque-state",
         "summary": [],
@@ -652,12 +669,27 @@ def test_codex_subscription_headers_are_destination_allowlisted(monkeypatch) -> 
     assert "ChatGPT-Account-Id" not in headers
     assert "originator" not in headers
     assert headers["User-Agent"] == "Alysis-Code"
-    assert "session-id" not in headers
-    with pytest.raises(ProviderAuthError, match="non-OpenAI subscription destination"):
-        adapter.authorization_headers("https://example.com/responses")
+    session_header = headers["session-id"]
+    assert str(UUID(session_header, version=4)) == session_header
+    assert "session-1" not in session_header and "account-123" not in session_header
+    assert (
+        adapter.authorization_headers(
+            "https://api.openai.com/v1/responses", session_id="άλλη-session"
+        )["session-id"]
+        != session_header
+    )
+    assert "session-id" not in adapter.authorization_headers("https://api.openai.com/v1/responses")
+    assert "session-id" not in adapter.authorization_headers(
+        "https://api.openai.com/v1/models", session_id="session-1"
+    )
     with pytest.raises(ProviderAuthError, match="non-OpenAI subscription destination"):
         adapter.authorization_headers(
-            "https://api.openai.com/v1/responses?redirect=https://example.com"
+            "https://api.openai.com.example.test/v1/responses", session_id="session-1"
+        )
+    with pytest.raises(ProviderAuthError, match="non-OpenAI subscription destination"):
+        adapter.authorization_headers(
+            "https://api.openai.com/v1/responses?redirect=https://example.com",
+            session_id="session-1",
         )
 
 
@@ -1442,7 +1474,8 @@ def test_responses_client_retries_one_401_with_refreshed_subscription_auth() -> 
     assert requests[0].headers["authorization"] == "Bearer old"
     assert requests[1].headers["authorization"] == "Bearer new"
     sent = json.loads(requests[1].content)
-    assert sent["instructions"] == "system"
+    assert "instructions" not in sent
+    assert sent["input"][0] == {"role": "developer", "content": "system"}
     assert sent["store"] is False
     assert sent["reasoning"] == {"effort": "medium"}
     assert sent["tools"][0]["tools"][0]["strict"] is False

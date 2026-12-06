@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from alysis_code.agent.prompt_context import request_model_identity
 from alysis_code.agent.steering import steer_inbox_for
 from alysis_code.agent.tools_assembly import ToolDef, build_tools
 from alysis_code.agent_loop import create_session
@@ -279,7 +280,9 @@ def test_repeated_question_is_suppressed_until_new_user_steering(tmp_path, revis
             calls.append(list(messages))
             step = len(calls)
             if step == 1:
-                assert "Questions and assumptions" in messages[0]["content"]
+                # The request opens with the requested model's identity, then the system prompt.
+                assert messages[0]["content"] == request_model_identity(self)
+                assert "Questions and assumptions" in messages[1]["content"]
                 return LLMResponse(
                     content="", tool_calls=[ToolCall("q1", "request_user_input", QUESTIONS)], raw={}
                 )

@@ -12,7 +12,13 @@ from alysis_code.bots.reply_review import REVIEW_INSTRUCTIONS, ReplyReview, vali
 from alysis_code.bots.runtime import BotRuntime, RuntimeLimits
 from alysis_code.bots.store import LimitReached, Store
 from alysis_code.cancellation import EventCancellationToken
-from alysis_code.llm.types import LLMResponse, LLMUsage, ToolCall
+from alysis_code.llm.types import (
+    LLMEmptyResponseError,
+    LLMOutputLimitError,
+    LLMResponse,
+    LLMUsage,
+    ToolCall,
+)
 
 
 def response(text="", calls=(), raw=None):
@@ -392,12 +398,77 @@ def test_review_does_not_dispatch_tools_or_publish_an_invalid_verdict(tmp_path):
         [
             response("Nothing happened."),
             response(calls=[ToolCall("bad", "save_file", {"name": "bad.txt", "content": "No"})]),
+            response("Missing a verdict again"),
         ],
     )
     runtime.run(task, token)
-    assert store.task("owner", task["id"])["status"] == "failed"
+    final = store.task("owner", task["id"])
+    assert final["status"] == "failed" and final["failure"]["kind"] == "reply_check"
     assert not store.list_files("owner", task["bot_id"])
-    assert store.usage("owner")["calls"] == 2
+    assert store.usage("owner")["calls"] == 3
+
+
+@pytest.mark.parametrize("malformed", ["invalid", "truncated", "empty", "unfinished_tool"])
+def test_verifier_retry_uses_the_same_receipts_without_repeating_completed_actions(
+    tmp_path, malformed
+):
+    def first_check(request):
+        assert request["tools"] is None
+        if malformed == "truncated":
+            raise LLMOutputLimitError(response('{"decision":'))
+        if malformed == "empty":
+            raise LLMEmptyResponseError("No usable result")
+        if malformed == "unfinished_tool":
+            return response(raw={"choices": [{"finish_reason": "tool_calls"}]})
+        return response("not a verdict")
+
+    store, task, model, runtime, token = study(
+        tmp_path,
+        [
+            response(
+                calls=[ToolCall("save", "save_file", {"name": "receipts.txt", "content": "paid"})]
+            ),
+            response("I saved the receipts."),
+            first_check,
+            verdict("ready"),
+        ],
+    )
+    runtime.run(task, token)
+    final = store.task("owner", task["id"])
+    assert final["status"] == "completed" and final["output"] == "I saved the receipts."
+    assert final["calls"] == 4
+    assert store.usage("owner")["unconfirmed_calls"] == int(malformed in {"truncated", "empty"})
+    checks = model.requests[-2:]
+    assert all(check["tools"] is None for check in checks)
+    assert checks[0]["messages"][1:] == checks[1]["messages"][1:]
+    assert len(store.list_files("owner", task["bot_id"])) == 1
+    assert sum(event["kind"] == "tool_completed" for event in final["events"]) == 1
+
+
+@pytest.mark.parametrize(("task_limit", "workspace_limit"), [(3, None), (8, 3)])
+def test_unusable_verdict_with_no_retry_budget_keeps_the_saved_result_and_its_cause(
+    tmp_path, task_limit, workspace_limit
+):
+    store, task, model, runtime, token = study(
+        tmp_path,
+        [
+            response(
+                calls=[ToolCall("save", "save_file", {"name": "receipts.txt", "content": "paid"})]
+            ),
+            response("I saved the receipts."),
+            response("invalid verdict"),
+        ],
+        limit=task_limit,
+    )
+    runtime.limits = replace(runtime.limits, max_calls=workspace_limit)
+    runtime.run(task, token)
+    final = store.task("owner", task["id"])
+    assert final["failure"]["kind"] == "reply_check"
+    assert final["status"] == "failed" and len(model.requests) == 3
+    assert len(store.list_files("owner", task["bot_id"])) == 1
+    assert not any(
+        m["role"] == "assistant" for m in store.conversation("owner", task["chat_id"])["messages"]
+    )
 
 
 @pytest.mark.parametrize("limit", [1, 3])
@@ -410,6 +481,7 @@ def test_budget_cannot_publish_an_unchecked_reply(tmp_path, limit):
     runtime.run(task, token)
     final = store.task("owner", task["id"])
     assert final["status"] == "failed"
+    assert final["failure"]["kind"] == "task_limit"
     assert len(model.requests) <= limit
     assert not [
         m
@@ -723,6 +795,57 @@ def test_one_transient_error_in_the_check_is_retried_once(tmp_path, monkeypatch)
     assert final["status"] == "completed"
     assert [e["kind"] for e in final["events"]].count("provider_retry") == 1
     assert store.usage("owner")["calls"] == 3
+
+
+def test_a_transport_retry_and_an_invalid_verdict_share_the_same_allowance(tmp_path, monkeypatch):
+    from alysis_code.bots import runtime as runtime_module
+
+    monkeypatch.setattr(runtime_module, "PROVIDER_RETRY_DELAY_SECONDS", 0.01)
+
+    def timeout(_):
+        raise TimeoutError("read timed out")
+
+    store, task, model, runtime, token = study(
+        tmp_path, [response("Summary."), timeout, response("not a verdict")], message="Summarize."
+    )
+    runtime.run(task, token)
+    final = store.task("owner", task["id"])
+    assert final["failure"]["kind"] == "reply_check" and not final["output"]
+    assert len(model.requests) == 3
+    assert all(request["tools"] is None for request in model.requests[-2:])
+
+
+@pytest.mark.parametrize("during_final", [False, True])
+def test_an_optional_section_check_keeps_the_calls_reserved_for_finishing(tmp_path, during_final):
+    from alysis_code.bots import answer_sections
+    from alysis_code.bots.reply_review import ReplyCheckFailed
+
+    reserve = 1 if during_final else 2
+    limit = reserve + 1
+    store, task, model, runtime, token = study(tmp_path, [response("invalid")], limit=limit)
+    context, _, _ = answer_sections.context_at_start(store, task)
+    call = ToolCall("paragraph", answer_sections.NAME, {"number": 1, "text": "A paragraph."})
+    with pytest.raises(ReplyCheckFailed):
+        answer_sections.deliver(
+            runtime, task, call, model, token, [], [], limit, context, during_final=during_final
+        )
+    assert len(model.requests) == 1
+    assert answer_sections.room_for_calls(runtime, task["id"], limit, reserve)
+
+
+def test_cancellation_after_an_incomplete_verdict_wins_over_the_retry(tmp_path):
+    def cancel_review(_):
+        store.cancel("owner", task["id"])
+        token._event.set()
+        raise LLMOutputLimitError(response('{"decision":'))
+
+    store, task, model, runtime, token = study(
+        tmp_path, [response("Summary."), cancel_review], message="Summarize."
+    )
+    runtime.run(task, token)
+    final = store.task("owner", task["id"])
+    assert final["status"] == "cancelled" and not final["output"]
+    assert len(model.requests) == 2
 
 
 def test_work_left_undone_after_progress_is_carried_on_past_the_two_corrections(tmp_path):

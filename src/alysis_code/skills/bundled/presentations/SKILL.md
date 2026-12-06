@@ -14,6 +14,8 @@ Check `capability_status.office`, use `document_operation` with action `describe
 
 Build a coherent argument with clear slide titles, meaningful visual hierarchy and readable text. Choose layouts for the actual content, avoiding repetitive decoration, dense paragraphs and tiny labels. Use editable tables or charts for comparisons across services or categories instead of repeating long metric-filled sentences. Ground factual claims and charts in sources, including units and dates. Keep citations usable without overwhelming the slide.
 
+Give each supplied source a descriptive, clickable label at the point of use or in a compact source row. PowerPoint text runs can carry the exact observed URL inside body paragraphs, positioned text or table cells. Inspect the saved run addresses when the reader needs working references.
+
 Render the deck when a renderer is available and inspect every slide with `asset_view`. Check overflow, overlap, alignment, contrast, labels and image quality, then revise and rerender affected slides. Character-count estimates cannot prove text fits with the selected fonts. If rendering is unavailable, perform structural checks and explicitly leave visual review unverified.
 
 When the task adds, edits or preserves speaker notes, read them back from the final saved deck in slide order. For each slide, compare its linked notes with the slide content and the requested or original notes. State any associations you could not confirm.

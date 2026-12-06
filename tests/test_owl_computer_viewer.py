@@ -1,0 +1,234 @@
+"""Watching an owl's computer, and the person's hands on it: the viewer's picture comes from the
+computer's view-only stream, and its keys and pointer reach the computer only as checked human
+input while the person holds control."""
+
+import base64
+import json
+import os
+import socket
+import struct
+import threading
+import time
+import urllib.request
+
+import pytest
+
+from alysis_code.owl_computer.api import ComputerHostServer
+from alysis_code.owl_computer.host import ControlHeld, NotInControl, OwlComputers
+from alysis_code.owl_computer.viewer import InputQueue, RfbClient, accept_key
+from tests._owl_computer_fakes import Clock, Guest
+
+TOKEN = "t" * 40
+HANDSHAKE = b"RFB 003.008\n" + bytes([1]) + bytes([1])
+
+
+def key(down, keysym):
+    return struct.pack("!BBxxI", 4, int(down), keysym)
+
+
+def pointer(mask, x, y):
+    return struct.pack("!BBHH", 5, mask, x, y)
+
+
+def test_a_viewers_handshake_and_picture_requests_pass_and_its_hands_become_input_events():
+    client = RfbClient()
+    passed, events = client.feed(HANDSHAKE[:5])
+    assert (passed, events) == (b"", [])
+    set_encodings = struct.pack("!BxHii", 2, 2, 7, -223)
+    update = struct.pack("!BBHHHH", 3, 1, 0, 0, 1280, 800)
+    passed, events = client.feed(HANDSHAKE[5:] + set_encodings + update)
+    assert passed == HANDSHAKE + set_encodings + update and events == []
+
+    # Ctrl+A, then a Greek alpha from a Greek keyboard: X11 reads every keysym by number.
+    passed, events = client.feed(
+        key(True, 0xFFE3)
+        + key(True, 0x61)
+        + key(False, 0x61)
+        + key(False, 0xFFE3)
+        + key(True, 0x7E1)
+        + key(False, 0x7E1)
+    )
+    assert passed == b""
+    assert events == [
+        {"kind": "key", "keys": ["0xffe3", "0x61"]},
+        {"kind": "key", "keys": ["0x7e1"]},
+    ]
+    # RFB counts left, middle, right; the computer counts left, right, middle.
+    _, events = client.feed(pointer(1, 10, 20) + pointer(4, 10, 20) + pointer(2, 10, 20))
+    assert [event["buttons"] for event in events] == [1, 2, 4]
+    _, events = client.feed(pointer(8, 5, 6) + pointer(0, 5, 6))
+    assert events == [
+        {"kind": "scroll", "x": 5, "y": 6, "ticks": -1},
+        {"kind": "pointer", "x": 5, "y": 6, "buttons": 0},
+        {"kind": "pointer", "x": 5, "y": 6, "buttons": 0},
+    ]
+    # The person's clipboard stays theirs.
+    text = "Καλημέρα".encode("latin-1", "replace")
+    passed, events = client.feed(struct.pack("!BxxxI", 6, len(text)) + text)
+    assert (passed, events) == (b"", [])
+    with pytest.raises(ValueError):
+        client.feed(bytes([99, 0, 0, 0]))
+
+
+def test_the_persons_input_keeps_its_order_and_only_waiting_moves_merge():
+    sent, gate, taken = [], threading.Event(), threading.Event()
+
+    def send(event):
+        taken.set()
+        gate.wait(5)
+        sent.append(event)
+
+    queue = InputQueue(send)
+    queue.put({"kind": "pointer", "x": 1, "y": 1, "buttons": 0})
+    assert taken.wait(5)
+    for x in range(2, 6):
+        queue.put({"kind": "pointer", "x": x, "y": 1, "buttons": 0})
+    queue.put({"kind": "pointer", "x": 6, "y": 1, "buttons": 1})
+    queue.put({"kind": "key", "keys": ["0x61"]})
+    queue.put({"kind": "pointer", "x": 7, "y": 1, "buttons": 1})
+    gate.set()
+    queue.close({"kind": "release"})
+    assert [(event["kind"], event.get("x"), event.get("buttons")) for event in sent] == [
+        ("pointer", 1, 0),
+        ("pointer", 5, 0),
+        ("pointer", 6, 1),
+        ("key", None, None),
+        ("pointer", 7, 1),
+        ("release", None, None),
+    ]
+
+
+@pytest.fixture
+def api(tmp_path):
+    guest = Guest()
+    computers = OwlComputers(guest, tmp_path / "host", clock=Clock(), idle_check_seconds=None)
+    server = ComputerHostServer(computers, TOKEN)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield guest, computers, server
+    server.shutdown()
+    server.server_close()
+    computers.close()
+
+
+def post(server, path, body):
+    request = urllib.request.Request(
+        server.url + path, data=json.dumps(body).encode(), method="POST"
+    )
+    request.add_header("Authorization", f"Bearer {TOKEN}")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=10) as response:
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        return error.code, json.loads(error.read())
+
+
+class Viewer:
+    """A browser's end of the viewer's WebSocket: masked frames, as RFC 6455 requires."""
+
+    def __init__(self, url, path):
+        host, port = url.removeprefix("http://").split(":")
+        self.sock = socket.create_connection((host, int(port)), timeout=5)
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall(
+            (
+                f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\n"
+                f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            ).encode()
+        )
+        head = b""
+        while b"\r\n\r\n" not in head:
+            head += self.sock.recv(1)
+        self.status = int(head.split(b" ")[1])
+        if self.status == 101:
+            assert f"Sec-WebSocket-Accept: {accept_key(key)}".encode() in head
+
+    def send(self, data):
+        mask = os.urandom(4)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        self.sock.sendall(struct.pack("!BB", 0x82, 0x80 | len(data)) + mask + masked)
+
+    def receive(self, size):
+        data = b""
+        while len(data) < size:
+            head = self.sock.recv(2)
+            length = head[1] & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self.sock.recv(2))[0]
+            payload = b""
+            while len(payload) < length:
+                payload += self.sock.recv(length - len(payload))
+            data += payload
+        return data
+
+
+def wait_for(check, seconds=5):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if check():
+            return True
+        time.sleep(0.02)
+    return check()
+
+
+@pytest.mark.parametrize("duplex", [True, False], ids=["duplex stream", "exchange stream"])
+def test_a_viewer_watches_and_its_hands_reach_the_computer_only_while_the_person_holds_it(
+    api, duplex
+):
+    guest, computers, server = api
+    guest.duplex_stream = duplex
+    computers.start("owl")
+    status, body = post(server, "/v1/owls/owl/viewers", {})
+    assert status == 200 and body["path"].startswith("/v1/viewer/")
+    viewer = Viewer(server.url, body["path"])
+    assert viewer.status == 101
+    assert viewer.receive(12) == b"RFB 003.008\n"
+    viewer.send(HANDSHAKE[:12])
+    assert viewer.receive(2) == bytes([1, 1])
+    viewer.send(HANDSHAKE[12:])
+    assert viewer.receive(4 + 24 + 3)[-3:] == b"owl"
+
+    # Watching only: the viewer's hands go nowhere.
+    viewer.send(pointer(1, 100, 200) + key(True, 0x61))
+    time.sleep(0.3)
+    assert guest.inputs == []
+    status, body = post(server, "/v1/owls/owl/input", {"event": {"kind": "release"}})
+    assert status == 409 and body["error"]["code"] == "not_in_control"
+
+    status, body = post(server, "/v1/owls/owl/control", {"held": True})
+    assert status == 200 and body["control"] == "person"
+    with pytest.raises(ControlHeld):
+        computers.call("owl", "computer_observe", {})
+    viewer.send(pointer(1, 100, 200) + pointer(0, 100, 200) + key(True, 0x7E1))
+    assert wait_for(lambda: len(guest.inputs) >= 3)
+    assert [event for _, event in guest.inputs][:3] == [
+        {"kind": "pointer", "x": 100, "y": 200, "buttons": 1},
+        {"kind": "pointer", "x": 100, "y": 200, "buttons": 0},
+        {"kind": "key", "keys": ["0x7e1"]},
+    ]
+    # Nothing but the handshake reached the computer's stream: its RFB input is never used.
+    (stream,) = guest.viewers.values()
+    assert bytes(stream["received"]) == HANDSHAKE
+
+    status, body = post(server, "/v1/owls/owl/control", {"held": False})
+    assert status == 200 and body["control"] == "owl"
+    assert guest.inputs[-1][1] == {"kind": "release"}
+    computers.call("owl", "computer_observe", {})
+    viewer.sock.close()
+
+
+def test_a_viewer_needs_its_credential_and_it_ends_with_the_computer(api):
+    _, computers, server = api
+    assert Viewer(server.url, "/v1/viewer/" + "x" * 43).status == 404
+    computers.start("owl")
+    secret = computers.viewer("owl")
+    computers.stop("owl")
+    with pytest.raises(NotInControl):
+        computers.viewer_stream(secret)
+    computers.start("owl")
+    with pytest.raises(NotInControl):
+        computers.viewer_stream(secret)
+    with pytest.raises(NotInControl):
+        computers.human_input("owl", {"kind": "release"})

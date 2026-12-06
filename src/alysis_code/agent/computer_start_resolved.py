@@ -468,5 +468,7 @@ class Entry:
             description=ordinary_entry_guidance(resolved=True),
             parameters=schema,
             run=self.run,
-            metadata={"host_owned": True, "ephemeral_io": True},
+            # The host resolved this turn's computer and the model starts it directly, so the
+            # tool goes with every request instead of waiting behind tool_search.
+            metadata={"host_owned": True, "ephemeral_io": True, "eager_schema": True},
         )

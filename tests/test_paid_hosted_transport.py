@@ -1,6 +1,9 @@
+import json
+
 import httpx
 import pytest
 
+from alysis_code import model_registry
 from alysis_code.llm.metadata import assistant_message_from_response
 from alysis_code.llm.openai_compat import (
     OpenAICompatClient,
@@ -67,10 +70,14 @@ def test_expanded_hosted_models_use_their_own_contract_and_replay_final_reasonin
         assert result[-1] == messages[-1]
 
 
-def test_legacy_and_direct_provider_routing_are_unchanged():
+@pytest.mark.parametrize(
+    "model",
+    ["deepseek-flash", "DeepSeek-V4-Flash-Vision-Exp", "deepseek-v4.1-flash"],
+)
+def test_legacy_and_direct_provider_routing_are_unchanged(model):
     assert (
         _transport_provider_key(
-            base_url="https://api.alysiscode.com/v1", provider_key="alysis", model="deepseek-flash"
+            base_url="https://api.alysiscode.com/v1", provider_key=None, model=model
         )
         == "deepseek"
     )
@@ -82,13 +89,138 @@ def test_legacy_and_direct_provider_routing_are_unchanged():
     )
 
 
+def test_new_catalog_alias_uses_hosted_gemini_tool_replay(monkeypatch):
+    alias = "catalog-fixture-portfolio"
+    monkeypatch.setitem(
+        model_registry._PROVIDER_CANONICAL_MODEL_IDS["alysis"], alias, "gemini-4-carbon"
+    )
+    signature = {"google": {"thought_signature": "synthetic-only"}}
+    tool_call = {
+        "id": "read-1",
+        "type": "function",
+        "function": {"name": "fs_read", "arguments": '{"path":"note.txt"}'},
+        "extra_content": signature,
+    }
+    sent = []
+
+    def handle(request):
+        sent.append(json.loads(request.content))
+        message = (
+            {"content": "", "tool_calls": [tool_call]} if len(sent) == 1 else {"content": "Ready"}
+        )
+        return httpx.Response(200, json={"choices": [{"message": message}]})
+
+    client = OpenAICompatClient(
+        base_url=BASE, api_key="fixture-only", model=alias, transport=httpx.MockTransport(handle)
+    )
+    prefix = [
+        {"role": "system", "content": "Preserve the host rules."},
+        {"role": "user", "content": "Διάβασε το σημείωμα."},
+    ]
+    first = client.chat(messages=prefix)
+    messages = [
+        *prefix,
+        assistant_message_from_response(first),
+        {"role": "tool", "tool_call_id": "read-1", "content": "Synthetic result."},
+    ]
+    estimate, provider = client._prompt_payload_for_estimation(messages, None)
+    assert provider == "gemini"
+    assert client.chat(messages=messages).content == "Ready"
+    assert sent[1]["messages"][: len(prefix)] == sent[0]["messages"]
+    assert sent[1]["messages"] == estimate["messages"]
+    [replayed] = sent[1]["messages"][2]["tool_calls"]
+    assert replayed["id"] == "read-1"
+    assert replayed["function"]["name"] == "fs_read"
+    assert json.loads(replayed["function"]["arguments"]) == {"path": "note.txt"}
+    assert replayed["extra_content"] == signature
+    assert (
+        _transport_provider_key(
+            base_url="https://api.openai.com/v1", provider_key=None, model=alias
+        )
+        == "openai"
+    )
+
+
+@pytest.mark.parametrize("base_url,hosted", [(BASE, True), ("https://api.deepseek.com/v1", False)])
+def test_hosted_alias_gets_layout_from_serving_catalog_even_with_a_vendor_dialect(
+    monkeypatch, base_url, hosted
+):
+    model = "catalog-fixture-chat"
+    alias = "catalog-fixture-alias"
+    monkeypatch.setitem(
+        model_registry._OFFICIAL_PROVIDER_MODEL_METADATA["alysis"],
+        model,
+        {
+            "openai_compat_transport": "deepseek",
+            "openai_compat_requires_initial_instructions": True,
+            "openai_compat_prefers_deferred_tool_schemas": True,
+        },
+    )
+    monkeypatch.setitem(model_registry._PROVIDER_CANONICAL_MODEL_IDS["alysis"], alias, model)
+    messages = [
+        {"role": "system", "content": "Keep the workspace read-only."},
+        {"role": "user", "content": "إقرأ الملاحظة."},
+        {"role": "developer", "content": "Summarize in one sentence."},
+    ]
+    sent = []
+
+    def handle(request):
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Ready"}}]})
+
+    client = OpenAICompatClient(
+        base_url=base_url,
+        api_key="fixture-only",
+        model=alias,
+        transport=httpx.MockTransport(handle),
+    )
+    assert client.prefers_deferred_tool_schemas is hosted
+    assert client.preserves_late_system_message_position is (not hosted)
+    assert client.chat(messages=messages).content == "Ready"
+    estimate, provider = client._prompt_payload_for_estimation(messages, None)
+    assert provider == "deepseek"
+    assert estimate["messages"] == sent[0]["messages"]
+    if hosted:
+        assert estimate["messages"] == [
+            {
+                "role": "system",
+                "content": "Keep the workspace read-only.\n\nSummarize in one sentence.",
+            },
+            messages[1],
+        ]
+    else:
+        assert estimate["messages"] == messages
+
+
+@pytest.mark.parametrize("base_url", [BASE, "https://custom-hosted.example.invalid/v1"])
+def test_undeclared_hosted_model_uses_gateway_contract(base_url):
+    sent = []
+
+    def handle(request):
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Ready"}}]})
+
+    client = OpenAICompatClient(
+        base_url=base_url,
+        api_key="fixture-only",
+        model="future-chat-fixture",
+        provider_key="alysis",
+        enable_thinking=False,
+        reasoning_effort="low",
+        transport=httpx.MockTransport(handle),
+    )
+    messages = [{"role": "user", "content": "Inspect the supplied record."}]
+    assert client.chat(messages=messages).content == "Ready"
+    assert "thinking" not in sent[0]
+    assert "reasoning_effort" not in sent[0]
+    assert client.request_capacity_ratio(messages=messages) > 0
+
+
 @pytest.mark.parametrize("model", MODELS)
 def test_hosted_models_send_the_verified_low_reasoning_effort(model):
     sent = []
 
     def handle(request):
-        import json
-
         sent.append(json.loads(request.content))
         return httpx.Response(
             200,

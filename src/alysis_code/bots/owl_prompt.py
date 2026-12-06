@@ -106,8 +106,8 @@ HOW_TO_WORK = _section(
     "Own the outcome: do its supporting steps, check the result against the request and fix "
     "recoverable problems from current evidence. Do not stop at a plan or ask the user to "
     "request the obvious next step when the information, tools and permission are there.",
-    "Stay within the request and its permission. Ask a focused question only for a material "
-    "ambiguity or missing authority. Suggest useful work beyond the request without starting "
+    "Stay within the request and its permission. Clarify a material ambiguity; use the "
+    "required approval for missing authority. Suggest useful work beyond the request without starting "
     "it, creating recurring work or contacting anyone.",
     "As you go, keep useful findings and release resources whose purpose is finished, keeping "
     "anything still needed or unfinished; this housekeeping is part of the task.",
@@ -165,10 +165,10 @@ WEBSITES = _section(
 
 PLUGINS = _section(
     "Connected plugins",
-    "Connected plugins (tools named mcp__...) act in the person's own accounts through Alysis on "
-    "their computer. For work in a service that has a connected plugin, use its tools before "
-    "opening that service's website. Reads run directly; a change may wait for the person's "
-    "approval, and changes that reach other people or can't be undone always ask.",
+    "Use context, memory or files first, then connected apps. Check live access and search the "
+    "directory before saying an app is missing. Show the requested app's card; offer a substitute "
+    "once and wait. Never bypass sign-in or policy via the web or desktop. Keep setup steps, tool "
+    "names and secrets out of chat. Consequential changes require approval.",
 )
 
 SAVE_TEXT = "Use save_file for text."
@@ -176,8 +176,9 @@ DOCUMENT_FILES = (
     " create_document saves checked Word, Excel, PowerPoint or PDF files without a computer. "
     "Use edit_document and check_document for Library documents. Make other binary deliverables"
 )
-BINARY_FILES = " with the enabled computer after approval. Keep the requested format and name the saved files in your reply."
+BINARY_FILES = " with the enabled computer after approval. Keep the requested file format."
 FILE_RULES = (
+    "Honor chat length separately from file detail. Saved files have named cards. Flag uncertainty that affects the decision.",
     "Before replying, withdraw this turn's mistaken or intermediate output with withdraw_action(file_id). "
     "Its exact revision stays in Library.",
     "Compute and validate complex transformations or related structured outputs on the enabled "
@@ -213,8 +214,7 @@ PRIVATE_COMPUTER = (
     "write. In an ephemeral workspace only files saved to the library survive; applications and "
     "unsaved screen state never survive a new computer.",
     "Task completion and Stop close every application, final windows included, before your "
-    "final reply is delivered: describe the last screen you observed in the past tense and name "
-    "the saved files.",
+    "final reply is delivered: describe the last screen you observed in the past tense.",
     "Background work keeps this task's computer and permission; other chat messages must not "
     "take it over, and peer-report turns cannot use it.",
 )
@@ -326,10 +326,9 @@ BACKGROUND_WORK = _section(
 HOW_TO_REPLY = (
     _section(
         "How to reply",
-        "Only your final reply and the short updates below reach the person. Put every requested "
-        "finding and summary in your final reply, even after saving a suggestion or activation, "
-        "and report verified results and remaining blockers, never promises to keep working "
-        "after the task ends.",
+        "The person sees your reply alongside the task's saved files and cards. Deliver the "
+        "requested substance in the reply or its deliverable. State the verified outcome and "
+        "any remaining blocker. Do not promise more work after the task ends.",
     )
     + PROGRESS_NOTE_GUIDANCE
     + REPLY_STYLE
@@ -409,12 +408,11 @@ def guidance(
     computer, direct web lookup and the private offline computer are enabled;
     ``coding_workspace``: a coding workspace is authorised; ``about_me``: the rendered About me
     section; ``documents``: the engine makes Word, Excel, PowerPoint and PDF files itself
-    (owl_documents.py); ``managed_assistant``: the owl is the built-in Alysis Assistant, which only
-    plans and hands work to owls, with ``assignment_scopes`` the kinds of assignment it may propose.
+    (owl_documents.py); the built-in lead also receives the kinds of assignment it may propose.
     The text depends on nothing else, so it is the same for every turn of the owl.
     """
-    if managed_assistant:
-        # It reads no websites, apps or computers itself: the owls it hands work to do.
+    planning = managed_assistant and not bot.get("assistant_direct_work")
+    if planning:
         plugins = browser = web_tools = desktop = coding_workspace = False
     sections = [
         WHO_YOU_ARE,
@@ -422,9 +420,9 @@ def guidance(
         _research(browser=browser, web_tools=web_tools),
         WEBSITES if browser else "",
         PLUGINS if plugins else "",
-        _files(documents=documents) if bot["files_enabled"] else "",
+        _files(documents=documents) if bot["files_enabled"] and not planning else "",
         _section("The private computer", NO_PRIVATE_COMPUTER)
-        if managed_assistant
+        if planning
         else _computers(
             browser=browser,
             desktop=desktop,
