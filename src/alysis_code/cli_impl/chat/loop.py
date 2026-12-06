@@ -923,6 +923,7 @@ _RELOAD_CLIENT_FIELDS = (
     "prompt_cache_retention",
     "prompt_cache_request_field_values",
     "prompt_cache_policy_metadata",
+    "request_wide_system_notes_in_prefix",
     "prompt_cache_control_enabled",
     "prompt_cache_control_ttl",
     "explicit_cached_content_enabled",
@@ -1045,12 +1046,17 @@ def _apply_config_menu_changes_to_session_mutating(*, session: Any, cfg: AppConf
     )
     from ...llm.cache_capabilities import resolve_effective_cache_capability
     from ...llm.cache_policy import build_prompt_cache_namespace, resolve_prompt_cache_policy
-    from ...llm.factory import _session_routing_headers, make_llm_client, resolve_model_protocol
+    from ...llm.factory import (
+        _cache_affinity_for_connection,
+        _session_routing_headers,
+        make_llm_client,
+        resolve_model_protocol,
+    )
     from ...llm.metadata import (
         build_provider_route_identity,
         credential_scope_fingerprint,
     )
-    from ...llm.output_limit import catalogued_output_ceiling
+    from ...llm.output_limit import catalogued_output_ceiling, declared_output_limit
     from ...llm.protocols import (
         ANTHROPIC_MESSAGES_PROTOCOL,
         GEMINI_INTERACTIONS_PROTOCOL,
@@ -1126,7 +1132,7 @@ def _apply_config_menu_changes_to_session_mutating(*, session: Any, cfg: AppConf
             transport=getattr(client, "_transport", None),
         )
         existing_route_identity = getattr(client, "route_identity", None)
-        preset = find_preset_for_profile(active_profile)
+        preset = find_preset_for_profile(active_profile, effective_base_url=effective_base_url)
         provider_key = str(preset.provider_key or "").strip() if preset is not None else ""
         if not provider_key:
             provider_key = resolve_model_provider_key(
@@ -1185,19 +1191,31 @@ def _apply_config_menu_changes_to_session_mutating(*, session: Any, cfg: AppConf
             preset_cache_capability=(preset.cache_capability if preset is not None else None),
             profile_cache_capability=active_profile.cache_capability,
         )
+        client_headers, client_cache_key, cache_namespace = _cache_affinity_for_connection(
+            cfg=session.cfg,
+            base_url=effective_base_url,
+            protocol=protocol,
+            model=model,
+            api_key=session.api_key,
+            session_id=provider_session_id,
+            headers=request_headers,
+            prompt_cache_key=prompt_cache_key,
+            prompt_cache_namespace=build_prompt_cache_namespace(
+                workspace_root=getattr(session, "root", None),
+                role=role,
+                profile_name=active_profile.name,
+            ),
+            enabled=cache_capability.enabled,
+        )
         cache_policy = resolve_prompt_cache_policy(
             cfg=session.cfg,
             capabilities=capabilities,
             provider_key=provider_key,
             protocol=protocol,
             model=model,
-            prompt_cache_key=prompt_cache_key,
+            prompt_cache_key=client_cache_key,
             prompt_cache_retention=prompt_cache_retention,
-            prompt_cache_namespace=build_prompt_cache_namespace(
-                workspace_root=getattr(session, "root", None),
-                role=role,
-                profile_name=active_profile.name,
-            ),
+            prompt_cache_namespace=cache_namespace,
             cache_capability=cache_capability,
         )
         credential_scope = credential_scope_fingerprint(session.api_key)
@@ -1222,7 +1240,7 @@ def _apply_config_menu_changes_to_session_mutating(*, session: Any, cfg: AppConf
             profile_name=active_profile.name,
             auth_provider=active_profile.auth_provider,
             credential_scope=credential_scope,
-            routing_headers=request_headers,
+            routing_headers=client_headers,
             routing_fields=dict(cache_policy.request_field_values),
             reasoning_state_adapter=active_profile.reasoning_trace_adapter,
             protocol_revision=protocol_revision,
@@ -1243,6 +1261,10 @@ def _apply_config_menu_changes_to_session_mutating(*, session: Any, cfg: AppConf
             client.prompt_cache_request_field_values = dict(cache_policy.request_field_values)
         if hasattr(client, "prompt_cache_policy_metadata"):
             client.prompt_cache_policy_metadata = cache_policy.telemetry_metadata()
+        if hasattr(client, "request_wide_system_notes_in_prefix"):
+            client.request_wide_system_notes_in_prefix = (
+                cache_policy.request_wide_system_notes_in_prefix
+            )
         if hasattr(client, "prompt_cache_control_enabled"):
             client.prompt_cache_control_enabled = cache_policy.anthropic_cache_control_enabled
         if hasattr(client, "prompt_cache_control_ttl"):
@@ -1293,7 +1315,7 @@ def _apply_config_menu_changes_to_session_mutating(*, session: Any, cfg: AppConf
         client.enable_thinking = enable_thinking
         client.reasoning_effort = reasoning_effort
         if hasattr(client, "extra_headers"):
-            client.extra_headers = dict(request_headers)
+            client.extra_headers = client_headers
         if hasattr(client, "provider_key"):
             client.provider_key = provider_key
         if hasattr(client, "reasoning_trace_adapter"):
@@ -1304,6 +1326,9 @@ def _apply_config_menu_changes_to_session_mutating(*, session: Any, cfg: AppConf
         set_output_token_ceiling = getattr(client, "set_output_token_ceiling", None)
         if callable(set_output_token_ceiling):
             set_output_token_ceiling(catalogued_output_ceiling(model_meta))
+        set_declared_output_limit = getattr(client, "set_declared_output_limit", None)
+        if callable(set_declared_output_limit):
+            set_declared_output_limit(declared_output_limit(model_meta))
         model_supports_reasoning = model_meta.supports_reasoning
         model_capability_source = model_meta.field_sources.get("supports_reasoning")
         if active_profile.auth_provider and active_profile.reasoning_effort is not None:

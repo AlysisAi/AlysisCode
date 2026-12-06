@@ -42,7 +42,7 @@ def test_controller_continuation_is_not_sent_as_assistant_prefill(role):
         {"role": "assistant", "content": "The change is ready."},
         {"role": role, "content": "Verify the change before finalizing."},
     ]
-    system, wire = _anthropic_messages_from_messages(messages)
+    system, wire, _ = _anthropic_messages_from_messages(messages)
     assert system == "Verify the change before finalizing."
     assert wire[-1] == {
         "role": "user",
@@ -52,8 +52,80 @@ def test_controller_continuation_is_not_sent_as_assistant_prefill(role):
     assert len(messages) == 3  # Wire normalization must not change durable history.
 
 
+def test_cache_breakpoint_stays_at_startup_instructions_when_step_notes_change() -> None:
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        if request.url.path.endswith("/count_tokens"):
+            return httpx.Response(200, json={"input_tokens": 60})
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_done",
+                "model": "claude-haiku-5-5",
+                "role": "assistant",
+                "type": "message",
+                "content": [{"type": "text", "text": "Done."}],
+            },
+        )
+
+    client = AnthropicMessagesClient(
+        base_url="https://api.anthropic.com/v1",
+        api_key="test-key",
+        model="claude-haiku-5-5",
+        prompt_cache_control_enabled=True,
+        transport=httpx.MockTransport(handler),
+    )
+    history = [
+        {"role": "system", "content": "Stable startup instructions."},
+        {"role": "developer", "content": "Always preserve tool permissions."},
+        {"role": "user", "content": "Ποια αποθέματα έχουν αλλάξει;"},
+    ]
+    client.chat(messages=history)
+    client.chat(messages=[*history, {"role": "system", "content": "Check the latest snapshot."}])
+    client.count_input_tokens(
+        messages=[*history, {"role": "developer", "content": "Verify both inventory sources."}]
+    )
+    marked_note = {
+        "type": "text",
+        "text": "Check the latest snapshot.",
+        "cache_control": {"type": "ephemeral"},
+    }
+    client.chat(messages=[*history, {"role": "system", "content": [marked_note]}])
+
+    startup = {
+        "type": "text",
+        "text": "Stable startup instructions.\n\nAlways preserve tool permissions.",
+        "cache_control": {"type": "ephemeral"},
+    }
+    assert [request["system"] for request in requests] == [
+        [startup],
+        [startup, {"type": "text", "text": "Check the latest snapshot."}],
+        [startup, {"type": "text", "text": "Verify both inventory sources."}],
+        [startup, marked_note],
+    ]
+    assert all(request["messages"] == requests[0]["messages"] for request in requests)
+    assert all(request["cache_control"] == {"type": "ephemeral"} for request in requests)
+
+    # A user-specified long marker may be followed by a short one, but a
+    # new short startup marker cannot be inserted ahead of the long one.
+    long_note = {
+        "type": "text",
+        "text": "Review operator instructions.",
+        "cache_control": {"type": "ephemeral", "ttl": "1h"},
+    }
+    client.chat(messages=[*history, {"role": "system", "content": [long_note, marked_note]}])
+    assert requests[-1]["system"] == [
+        {"type": "text", "text": startup["text"]},
+        long_note,
+        marked_note,
+    ]
+    assert requests[-1]["cache_control"] == {"type": "ephemeral"}
+
+
 def test_plain_assistant_prefill_is_not_rewritten_as_controller_continuation():
-    _, wire = _anthropic_messages_from_messages(
+    _, wire, _ = _anthropic_messages_from_messages(
         [
             {"role": "system", "content": "Reply in JSON."},
             {"role": "user", "content": "List two colors."},
@@ -64,7 +136,7 @@ def test_plain_assistant_prefill_is_not_rewritten_as_controller_continuation():
 
 
 def test_controller_nudge_does_not_insert_user_before_pending_tool_result():
-    _, wire = _anthropic_messages_from_messages(
+    _, wire, _ = _anthropic_messages_from_messages(
         [
             {"role": "user", "content": "Read a file."},
             {
@@ -2756,7 +2828,7 @@ def test_anthropic_extra_headers_override_defaults_case_insensitively() -> None:
 def test_attached_images_are_sent_as_base64_and_web_links_as_urls() -> None:
     # Messages refuses a data URL in a URL source; an attached file must be base64.
     png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
-    _system, messages = _anthropic_messages_from_messages(
+    _system, messages, _ = _anthropic_messages_from_messages(
         [
             {
                 "role": "user",

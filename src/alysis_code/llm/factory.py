@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hmac
+import json
 from dataclasses import replace
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
@@ -7,11 +9,16 @@ from uuid import uuid4
 
 import httpx
 
-from ..config import resolve_web_search_adapter, resolve_web_search_mode
+from ..config import (
+    resolve_prompt_cache_key,
+    resolve_prompt_cache_mode,
+    resolve_web_search_adapter,
+    resolve_web_search_mode,
+)
 from ..model_reasoning import client_reasoning_settings
 from ..model_registry import (
     ModelRegistry,
-    requires_responses_tool_route,
+    declared_model_protocol,
     resolve_model_provider_key,
 )
 from ..profile_presets import LOCAL_PROFILE_PRESET_KEYS, find_preset_for_profile
@@ -22,7 +29,7 @@ from ..profiles import (
     resolve_effective_base_url,
 )
 from ..provider_auth import ProviderAuthError, create_provider_auth
-from ..provider_url import is_loopback_endpoint
+from ..provider_url import is_loopback_endpoint, is_owned_alysis_gateway_url, is_together_api_url
 from .base import ChatClient
 from .cache_capabilities import resolve_effective_cache_capability
 from .cache_policy import resolve_prompt_cache_policy
@@ -47,6 +54,8 @@ from .types import BillingMode
 
 if TYPE_CHECKING:
     from ..config import AppConfig
+
+_HOSTED_CACHE_SESSION_HEADER = "x-alysis-cache-session"
 
 
 def make_llm_client(
@@ -126,7 +135,7 @@ def make_llm_client(
             enable_thinking=enable_thinking,
             transport=transport,
         )
-    preset = find_preset_for_profile(resolved_profile)
+    preset = find_preset_for_profile(resolved_profile, effective_base_url=base_url)
     provider_key = str(preset.provider_key or "").strip() if preset is not None else ""
     if not provider_key:
         provider_key = resolve_model_provider_key(
@@ -191,6 +200,18 @@ def make_llm_client(
         preset_cache_capability=(preset.cache_capability if preset is not None else None),
         profile_cache_capability=resolved_profile.cache_capability,
     )
+    request_headers, prompt_cache_key, prompt_cache_namespace = _cache_affinity_for_connection(
+        cfg=cfg,
+        base_url=base_url,
+        protocol=protocol,
+        model=model,
+        api_key=api_key,
+        session_id=session_id,
+        headers=request_headers,
+        prompt_cache_key=prompt_cache_key,
+        prompt_cache_namespace=prompt_cache_namespace,
+        enabled=cache_capability.enabled and not disable_prompt_cache,
+    )
     cache_policy = resolve_prompt_cache_policy(
         cfg=cfg,
         capabilities=capabilities,
@@ -235,7 +256,8 @@ def make_llm_client(
     if protocol == OPENAI_RESPONSES_PROTOCOL:
         from . import openai_responses
 
-        return _attach_reasoning_trace_capability(
+        return _finish_client(
+            model_meta,
             openai_responses.OpenAIResponsesClient(
                 base_url=base_url,
                 api_key=api_key,
@@ -265,7 +287,8 @@ def make_llm_client(
         )
 
     if protocol == ANTHROPIC_MESSAGES_PROTOCOL:
-        return _attach_reasoning_trace_capability(
+        return _finish_client(
+            model_meta,
             anthropic_messages.AnthropicMessagesClient(
                 base_url=base_url,
                 api_key=api_key,
@@ -296,7 +319,8 @@ def make_llm_client(
     if protocol == GEMINI_GENERATE_CONTENT_PROTOCOL:
         from . import gemini_generate_content
 
-        return _attach_reasoning_trace_capability(
+        return _finish_client(
+            model_meta,
             gemini_generate_content.GeminiGenerateContentClient(
                 base_url=base_url,
                 api_key=api_key,
@@ -331,7 +355,8 @@ def make_llm_client(
             raise UnsupportedProtocolError(
                 gemini_interactions.gemini_interactions_disabled_message()
             )
-        return _attach_reasoning_trace_capability(
+        return _finish_client(
+            model_meta,
             gemini_interactions.GeminiInteractionsClient(
                 base_url=base_url,
                 api_key=api_key,
@@ -365,7 +390,8 @@ def make_llm_client(
     from . import openai_compat
     from .output_limit import catalogued_output_ceiling
 
-    return _attach_reasoning_trace_capability(
+    return _finish_client(
+        model_meta,
         openai_compat.OpenAICompatClient(
             base_url=base_url,
             api_key=api_key,
@@ -376,6 +402,7 @@ def make_llm_client(
             prompt_cache_retention=cache_policy.prompt_cache_retention,
             prompt_cache_request_field_values=dict(cache_policy.request_field_values),
             prompt_cache_policy_metadata=cache_policy_metadata,
+            request_wide_system_notes_in_prefix=cache_policy.request_wide_system_notes_in_prefix,
             enable_thinking=resolved_enable_thinking,
             reasoning_effort=resolved_reasoning_effort,
             transport=transport,
@@ -396,15 +423,20 @@ def make_llm_client(
 
 
 def resolve_model_protocol(*, provider_key: str | None, model: str, protocol: str) -> str:
-    """Resolve model-specific transports for both initial connections and live switches."""
-    # Models the catalog declares as needing Responses for reasoning with
-    # function tools. Hosted ones keep the managed endpoint and Alysis device
-    # credential on this route.
-    if requires_responses_tool_route(provider_key, model):
-        return OPENAI_RESPONSES_PROTOCOL
-    if provider_key == "alysis" and model in {"claude-sonnet-5-5", "claude-haiku-5-5"}:
-        return ANTHROPIC_MESSAGES_PROTOCOL
-    return protocol
+    """Resolve model-specific transports for both initial connections and live switches: the
+    protocol the model catalog declares for the model on this provider's route, else the route's
+    own. Hosted models keep the managed endpoint and Alysis device credential on either."""
+    return declared_model_protocol(provider_key, model) or protocol
+
+
+def _finish_client(model_meta: object, client: ChatClient, capability: object) -> ChatClient:
+    """Attach the trace dialect and the output limit the route declares for the model."""
+    from .output_limit import declared_output_limit
+
+    set_limit = getattr(client, "set_declared_output_limit", None)
+    if callable(set_limit):
+        set_limit(declared_output_limit(model_meta))
+    return _attach_reasoning_trace_capability(client, capability)
 
 
 def _attach_reasoning_trace_capability(client: ChatClient, capability: object) -> ChatClient:
@@ -439,3 +471,50 @@ def _session_routing_headers(
         identity = credential_scope_fingerprint(session_id) or uuid4().hex
         headers.setdefault("x-opencode-session", f"alysis-{identity}")
     return headers
+
+
+def _cache_affinity_for_connection(
+    *,
+    cfg: AppConfig,
+    base_url: str,
+    protocol: str,
+    model: str,
+    api_key: str,
+    session_id: str | None,
+    headers: dict[str, str],
+    prompt_cache_key: str | None,
+    prompt_cache_namespace: str | None,
+    enabled: bool,
+) -> tuple[dict[str, str], str | None, str | None]:
+    headers = dict(headers)
+    headers.pop(_HOSTED_CACHE_SESSION_HEADER, None)
+    if protocol != OPENAI_COMPAT_PROTOCOL:
+        return headers, prompt_cache_key, prompt_cache_namespace
+
+    together = is_together_api_url(base_url)
+    hosted = is_owned_alysis_gateway_url(base_url)
+    if not (together or hosted):
+        return headers, prompt_cache_key, prompt_cache_namespace
+
+    mode = resolve_prompt_cache_mode(cfg)
+    configured_key = resolve_prompt_cache_key(cfg)
+    identity = (configured_key or session_id) if together else session_id
+    affinity = None
+    if (
+        enabled
+        and mode != "off"
+        and cfg.cache.prompt_cache_key_enabled
+        and (mode == "auto" or configured_key)
+        and api_key
+        and identity
+    ):
+        scope = json.dumps(
+            ["alysis-cache-affinity:v1", base_url, model, identity], separators=(",", ":")
+        )
+        affinity = hmac.digest(api_key.encode(), scope.encode(), "sha256").hex()
+    if together:
+        # Together keys are opaque even when a session supplied a raw stream key.
+        return headers, affinity, None
+    if affinity is not None:
+        headers[_HOSTED_CACHE_SESSION_HEADER] = affinity
+    return headers, prompt_cache_key, prompt_cache_namespace

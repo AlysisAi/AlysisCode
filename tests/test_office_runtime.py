@@ -224,6 +224,39 @@ def test_preview_directory_publication_is_complete_and_exclusive(tmp_path):
     assert (destination / "page.png").read_bytes() == b"complete"
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows native paths")
+@pytest.mark.parametrize(
+    "target,suffix", [("pdf", ".pdf"), ("xlsx:Calc MS Excel 2007 XML", ".xlsx")]
+)
+def test_windows_converter_receives_short_names_and_returns_the_expected_output(
+    tmp_path, monkeypatch, target, suffix
+):
+    from alysis_code.office import rendering
+
+    folder = Path("\\\\?\\" + str(tmp_path.resolve())) / ("a" * 95) / ("b" * 95)
+    folder.mkdir(parents=True)
+    source = folder / "Etat provisoire.xlsx"
+    source.write_bytes(b"source")
+    output = folder / "converted"
+    output.mkdir()
+    seen = []
+
+    def convert(executable, short_input, short_output, short_profile, **options):
+        assert short_input.read_bytes() == b"source"
+        assert all(
+            len(str(path)) < 248 and not str(path).startswith("\\\\?\\")
+            for path in (short_input, short_output, short_profile)
+        )
+        assert options["target_format"] == target
+        (short_output / (short_input.stem + suffix)).write_bytes(b"result")
+        seen.append(short_input.parent)
+
+    monkeypatch.setattr(rendering, "_convert_with_profile", convert)
+    rendering._convert(Path("soffice"), source, output, folder / "profile", target_format=target)
+    assert (output / (source.stem + suffix)).read_bytes() == b"result"
+    assert source.read_bytes() == b"source" and not seen[0].exists()
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows converter Job Object")
 def test_windows_converter_descendants_are_contained(tmp_path):
     import psutil

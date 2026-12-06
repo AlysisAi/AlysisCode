@@ -236,6 +236,7 @@ class Turn:
     # carrying on once an app is ready (``app_ready``) proposes nothing new.
     coordinator: bool = False
     managed_assistant: bool = False
+    assistant_direct_work: bool = False
     app_ready: bool = False
     # The desktop can ask the person to approve one screenshot for this turn.
     screen_requests: bool = False
@@ -319,7 +320,7 @@ def tool_names(turn: Turn) -> list[str]:
         names.append(NOTHING_TO_REPORT)
     if turn.background:
         names = [name for name in names if name not in NOT_IN_BACKGROUND]
-    if turn.managed_assistant:
+    if turn.managed_assistant and not turn.assistant_direct_work:
         names = [name for name in names if name in MANAGED_ASSISTANT_TOOLS]
     return names
 

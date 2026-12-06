@@ -2,6 +2,8 @@
 # Legacy split module: dependencies are synced by cli_surface.py.
 from __future__ import annotations
 
+from ...agent.llm_calls import _registered_tool_schema_list
+from ...agent.tool_discovery import discovery_scope, install_session_tool_discovery, model_visible
 from ...surface.theme import (
     _hex_to_8bit,
     _load_jsonc_file,
@@ -698,6 +700,10 @@ def _suggest_chat_command(raw_command: str) -> str | None:
 
 
 def _rebuild_session_tools_for_mode(*, session: Any, mode: str) -> None:
+    if getattr(session, "has_exclusive_tool_surface", False) or getattr(
+        session, "sensitive_media", False
+    ):
+        return
     coordinator_holder: dict[str, Any] = {}
     scheduler_holder: dict[str, Any] = {}
     availability_holder: dict[str, Any] = {}
@@ -712,7 +718,24 @@ def _rebuild_session_tools_for_mode(*, session: Any, mode: str) -> None:
         "snapshot", copy_tool_availability_snapshot(snapshot)
     )
     tools = build_tools(**build_kwargs)
-    tool_list = [tool.as_openai_tool() for tool in tools.values()]
+    if getattr(session, "tool_discovery_installed", False):
+        # Rebuild the budget and handlers from the current authorized catalog before
+        # restoring a compatible loaded page.
+        client = getattr(session, "client", None)
+        session.mcp_up_front = install_session_tool_discovery(
+            tools,
+            client=client,
+            cfg=getattr(session, "cfg", None),
+            model_registry=getattr(session, "model_registry", None),
+            eager_schema_budget_tokens=getattr(session, "eager_tool_schema_budget_tokens", None),
+            scope=discovery_scope(client, mode=mode, yes=bool(getattr(session, "yes", False))),
+            previous_tools=getattr(session, "tools", None),
+        )
+    tool_list = (
+        _registered_tool_schema_list(tools, getattr(session, "tool_list", None))
+        if any(tool.metadata.get("schema_loaded") for tool in tools.values())
+        else [tool.as_openai_tool() for tool in tools.values() if model_visible(tool)]
+    )
     previous_scheduler = getattr(session, "child_scheduler", None)
     replacement_coordinator = coordinator_holder.get(
         "coordinator",
@@ -811,13 +834,18 @@ def _session_build_tools_kwargs(*, session: Any, mode: str) -> dict[str, Any]:
         "step_budget_runtime": getattr(session, "step_budget_runtime", None),
         "runtime_kind": getattr(session, "runtime_kind", "interactive_chat"),
         "mcp_manager": getattr(session, "mcp_manager", None),
+        # The host's actions, connected apps and plugins, GitHub and Google, as at creation.
+        **(getattr(session, "host_tool_inputs", None) or {}),
         "custom_tool_session_state": getattr(session, "custom_tool_session_state", None),
         "managed_browser_service": getattr(session, "managed_browser_service", None),
         "managed_browser_owner_id": getattr(session, "managed_browser_owner_id", None),
         "managed_browser_cancel_check": getattr(session, "managed_browser_cancel_check", None),
+        "tool_dispatch_guard": getattr(session, "tool_dispatch_guard", None),
         # Carried across rebuilds so "Approve for me" keeps its reviewer and denial counts
         # through mode, model and persona switches.
         "approval_reviewer": getattr(session, "approval_reviewer", None),
+        # Carried so a mode or model switch never brings back commands the host runs elsewhere.
+        "local_commands": bool(getattr(session, "local_commands", True)),
         "get_active_workdir_relpath": lambda: resolve_session_active_workdir_relpath(session),
         "set_active_workdir_callback": (
             lambda raw_path, source: set_session_active_workdir(

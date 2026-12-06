@@ -162,7 +162,10 @@ def deliver(
         }
     if section.number != len(before) + 1:
         return {"published": False, "reason": "The next section number is " + str(len(before) + 1)}
-    if not room_for_calls(runtime, task_id, ceiling, 2 if during_final else 3):
+    # Keep enough allowance for the whole reply to be written and checked. A streamed
+    # final reply already has its writing call in flight.
+    reserved_after_check = 1 if during_final else 2
+    if not room_for_calls(runtime, task_id, ceiling, 1 + reserved_after_check):
         return {
             "published": False,
             "reason": "Finish the full answer now using the remaining calls.",
@@ -176,6 +179,7 @@ def deliver(
         text,
         ceiling,
         section=True,
+        reserved_after_check=reserved_after_check,
         **({"connector_image": image} if image else {}),
     )
     if verdict.decision != "ready":

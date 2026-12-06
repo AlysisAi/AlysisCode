@@ -329,6 +329,7 @@ def _with_tool_results_after_tool_calls(messages: list[dict[str, Any]]) -> list[
 def _request_messages_with_volatile_suffix(
     *,
     messages: list[dict[str, Any]],
+    prefix_system_prompts: tuple[str, ...] = (),
     turn_system_prompts: list[str] | tuple[str, ...] | None = None,
     turn_user_contexts: list[str] | tuple[str, ...] | None = None,
     step_system_prompts: list[str] | tuple[str, ...] | None = None,
@@ -340,6 +341,20 @@ def _request_messages_with_volatile_suffix(
     cleaned_step_system = [str(prompt or "").strip() for prompt in (step_system_prompts or [])]
     history = without_host_message_keys(provider_history_messages(messages))
     history = _with_tool_results_after_tool_calls(history)
+    if prefix_system_prompts:
+        # Keep the existing startup authority first. Insert only request-wide
+        # notes explicitly selected by the caller, outside the conversation.
+        boundary = next(
+            (
+                index
+                for index, message in enumerate(history)
+                if message.get("role") not in {"system", "developer"}
+            ),
+            len(history),
+        )
+        history = _request_messages_with_ephemeral_system_prompts(
+            messages=history, insert_index=boundary, prompts=prefix_system_prompts
+        )
     return [
         *history,
         *({"role": "system", "content": prompt} for prompt in cleaned_turn_system if prompt),

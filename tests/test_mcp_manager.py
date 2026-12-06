@@ -2618,9 +2618,12 @@ def test_mcp_manager_runs_without_a_server_whose_variable_is_missing(
         manager.close()
 
 
-def test_mcp_manager_skips_the_server_that_would_exceed_the_session_tool_limit(
+def test_mcp_manager_admits_every_server_however_many_tools_the_session_holds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # The manager used to drop the server that took the session past 64 tools, where neither
+    # the model nor the host saw it. Now it admits them all; tool discovery decides which go
+    # with every request and which wait behind tool_search (tests/test_mcp_up_front_budget.py).
     manager = _load_multi_server_manager(
         tmp_path,
         monkeypatch,
@@ -2633,11 +2636,9 @@ def test_mcp_manager_skips_the_server_that_would_exceed_the_session_tool_limit(
     )
     try:
         servers = {binding.server_id for binding in manager.tool_bindings}
-        assert servers == {"alpha", "gamma"}
-        assert len(manager.tool_bindings) == 60
-        errors = manager.server_startup_errors()
-        assert list(errors) == ["beta"]
-        assert "too large for one session (70 tools)" in errors["beta"]
+        assert servers == {"alpha", "beta", "gamma"}
+        assert len(manager.tool_bindings) == 90
+        assert manager.server_startup_errors() == {}
     finally:
         manager.close()
 

@@ -26,6 +26,9 @@ from pptx.enum.text import MSO_ANCHOR, MSO_AUTO_SIZE
 from pptx.util import Inches, Pt
 
 from . import charts
+from .slide_layout import preset_font_size
+from .slide_links import click_url, run_url, shape_url
+from .source_links import source_url
 
 MAX_SLIDES = 50
 MAX_SHAPES = 100
@@ -56,7 +59,20 @@ GUIDE = {
     "format": "pptx",
     "create": {
         "title": "Quarterly review",
-        "slides": [{"title": "Επισκόπηση", "body": ["First point", "Second point"]}],
+        "slides": [
+            {
+                "title": "Επισκόπηση",
+                "body": [
+                    "First point",
+                    {
+                        "runs": [
+                            {"text": "Source: "},
+                            {"text": "Decision record", "url": "https://example.invalid/records/1"},
+                        ]
+                    },
+                ],
+            }
+        ],
     },
     "elements": [
         {
@@ -98,6 +114,13 @@ GUIDE = {
     },
     "locators": "slide, paragraph, run, row and column are 1-based; shape_id is the PPTX shape ID. Include both paragraph and run for precise run edits. Include both row and column for a table cell.",
     "text_editing": TEXT_EDITING,
+    "source_links": "Use short clickable labels for observed sources. Body paragraphs and table "
+    "cells accept a string or {runs: [{text, url?}, ...]}. A positioned text element accepts text, "
+    "runs or paragraphs. Each url is an absolute http, https or mailto address. Inspect returns "
+    "saved run and shape URLs. Put references in a short row when a slide has several sources.",
+    "preset_layout": "The built-in title and body select a readable font size for the available "
+    "space. A body that will not fit at 16 pt should be shortened, split across slides or arranged "
+    "with positioned elements. Positioned text keeps its requested font size. Render to verify fit.",
     "limits": {
         "slides": MAX_SLIDES,
         "shapes_per_slide": MAX_SHAPES,
@@ -165,7 +188,7 @@ def _bounds(element: dict, slide_width: int, slide_height: int) -> tuple[int, ..
     return values
 
 
-def _fit(text: str, width: int, height: int, font_size: float) -> None:
+def _check_text_frame(width: int, height: int) -> None:
     """Validate usable geometry; only rendering can determine text layout."""
     width_pt = width / EMU_PER_INCH * 72 - 14.4
     height_pt = height / EMU_PER_INCH * 72 - 7.2
@@ -175,8 +198,52 @@ def _fit(text: str, width: int, height: int, font_size: float) -> None:
     # the supplied text and report layout as unchecked until page review.
 
 
+def _text_content(values: list, label: str) -> tuple[list[list[tuple[str, str | None]]], int]:
+    """One editable paragraph per source line, with links attached to their own labels."""
+    if not isinstance(values, list) or len(values) > 100:
+        raise ValueError("Provide at most 100 text paragraphs")
+    paragraphs = []
+    characters = max(0, len(values) - 1)
+    for value in values:
+        if isinstance(value, dict):
+            _keys(value, {"runs"}, label)
+            runs = value.get("runs")
+            if not isinstance(runs, list) or not 1 <= len(runs) <= 256:
+                raise ValueError("Provide 1-256 inline runs")
+        else:
+            runs = [{"text": value}]
+        current = []
+        for run in runs:
+            _keys(run, {"text", "url"}, "inline run")
+            text = _text(run.get("text"), label)
+            url = None
+            if "url" in run:
+                url = source_url(run["url"])
+                if not url or not text.strip():
+                    raise ValueError(
+                        "A source URL needs a visible label and an absolute HTTP, HTTPS or mailto address"
+                    )
+            for index, part in enumerate(text.split("\n")):
+                if index:
+                    paragraphs.append(current)
+                    current = []
+                current.append((part, url))
+                characters += len(part) + len(url or "") + int(index > 0)
+                if characters > MAX_TEXT:
+                    raise ValueError(
+                        f"{label} must be text with at most {MAX_TEXT} characters including source URLs"
+                    )
+        paragraphs.append(current)
+    return paragraphs, characters
+
+
 def _write_text(
-    frame, text: str, font_size: float, *, bold: bool = False, color: str = "243247"
+    frame,
+    paragraphs: list[list[tuple[str, str | None]]],
+    font_size: float,
+    *,
+    bold: bool = False,
+    color: str = "243247",
 ) -> None:
     frame.clear()
     frame.word_wrap = True
@@ -184,16 +251,20 @@ def _write_text(
     frame.vertical_anchor = MSO_ANCHOR.TOP
     frame.margin_left = frame.margin_right = Inches(0.1)
     frame.margin_top = frame.margin_bottom = Inches(0.05)
-    for index, line in enumerate(text.split("\n")):
+    for index, contents in enumerate(paragraphs):
         paragraph = frame.paragraphs[0] if index == 0 else frame.add_paragraph()
         paragraph.line_spacing = 1.2
         paragraph.space_before = paragraph.space_after = Pt(0)
-        run = paragraph.add_run()
-        run.text = line
-        run.font.name = "Arial"
-        run.font.size = Pt(font_size)
-        run.font.bold = bold
-        run.font.color.rgb = RGBColor.from_string(color)
+        for text, url in contents:
+            run = paragraph.add_run()
+            run.text = text
+            run.font.name = "Arial"
+            run.font.size = Pt(font_size)
+            run.font.bold = bold
+            run.font.color.rgb = RGBColor.from_string(color)
+            if url:
+                run.hyperlink.address = url
+                run.font.underline = True
 
 
 def _image_bytes(value: object, workspace: Path) -> tuple[bytes, int, int]:
@@ -255,49 +326,54 @@ def create(spec: dict, output: Path, workspace: Path, *, read_guard=None) -> dic
         elements = slide_spec.get("elements", [])
         if not isinstance(elements, list):
             raise ValueError("elements must be a list")
-        elements = list(elements)
+        elements = [(element, None) for element in elements]
         if "title" in slide_spec:
             elements.insert(
                 0,
-                {
-                    "type": "text",
-                    "text": slide_spec["title"],
-                    "x": 0.5,
-                    "y": 0.3,
-                    "width": 12.3,
-                    "height": 1.0,
-                    "font_size": 32,
-                    "bold": True,
-                },
+                (
+                    {
+                        "type": "text",
+                        "text": slide_spec["title"],
+                        "x": 0.5,
+                        "y": 0.3,
+                        "width": 12.3,
+                        "height": 1.0,
+                        "font_size": 32,
+                        "bold": True,
+                    },
+                    24,
+                ),
             )
         if "body" in slide_spec:
             body = slide_spec["body"]
             if isinstance(body, list):
                 if len(body) > 100:
                     raise ValueError("body must have at most 100 paragraphs")
-                body = "\n".join(_text(item, "body paragraph") for item in body)
             elements.insert(
                 1 if "title" in slide_spec else 0,
-                {
-                    "type": "text",
-                    "text": body,
-                    "x": 0.6,
-                    "y": 1.5,
-                    "width": 12.1,
-                    "height": 5.4,
-                    "font_size": 24,
-                },
+                (
+                    {
+                        "type": "text",
+                        **({"paragraphs": body} if isinstance(body, list) else {"text": body}),
+                        "x": 0.6,
+                        "y": 1.5,
+                        "width": 12.1,
+                        "height": 5.4,
+                        "font_size": 24,
+                    },
+                    16,
+                ),
             )
         if not 1 <= len(elements) <= MAX_SHAPES:
             raise ValueError(f"Each slide must contain 1 to {MAX_SHAPES} shapes")
         slide = presentation.slides.add_slide(presentation.slide_layouts[6])
-        for element in elements:
+        for element, preset_minimum in elements:
             if not isinstance(element, dict):
                 raise ValueError("Each element must be an object")
             kind = element.get("type")
             common = {"type", "x", "y", "width", "height"}
             allowed = {
-                "text": {"text", "font_size", "bold", "color"},
+                "text": {"text", "runs", "paragraphs", "font_size", "bold", "color"},
                 "table": {"rows", "font_size", "header"},
                 "image": {"path"},
                 "chart": set(charts.FIELDS),
@@ -309,16 +385,33 @@ def create(spec: dict, output: Path, workspace: Path, *, read_guard=None) -> dic
                 element, presentation.slide_width, presentation.slide_height
             )
             if kind == "text":
-                text = _text(element.get("text"), "text")
+                if sum(field in element for field in ("text", "runs", "paragraphs")) != 1:
+                    raise ValueError("A text element requires one of text, runs or paragraphs")
+                if "runs" in element:
+                    values = [{"runs": element["runs"]}]
+                elif "paragraphs" in element:
+                    values = element["paragraphs"]
+                else:
+                    values = [element["text"]]
+                paragraphs, characters = _text_content(values, "text")
                 size = _number(element.get("font_size", 24), "font_size", 10, 72)
                 bold = _bool(element.get("bold", False), "bold")
                 color = element.get("color", "243247")
                 if not isinstance(color, str) or not re.fullmatch(r"[0-9A-Fa-f]{6}", color):
                     raise ValueError("color must be six hexadecimal RGB digits")
-                _fit(text, width, height, size)
+                _check_text_frame(width, height)
+                if preset_minimum is not None:
+                    size = preset_font_size(
+                        paragraphs,
+                        width / EMU_PER_INCH * 72 - 14.4,
+                        height / EMU_PER_INCH * 72 - 7.2,
+                        int(size),
+                        preset_minimum,
+                        bold=bold,
+                    )
                 shape = slide.shapes.add_textbox(x, y, width, height)
-                _write_text(shape.text_frame, text, size, bold=bold, color=color)
-                total_text += len(text)
+                _write_text(shape.text_frame, paragraphs, size, bold=bold, color=color)
+                total_text += characters
             elif kind == "table":
                 rows = element.get("rows")
                 if (
@@ -336,12 +429,12 @@ def create(spec: dict, output: Path, workspace: Path, *, read_guard=None) -> dic
                 table = slide.shapes.add_table(len(rows), columns, x, y, width, height).table
                 for r, row in enumerate(rows):
                     for c, value in enumerate(row):
-                        text = _text(value, "table cell")
-                        _fit(text, width // columns, height // len(rows), size)
+                        paragraphs, characters = _text_content([value], "table cell")
+                        _check_text_frame(width // columns, height // len(rows))
                         cell = table.cell(r, c)
                         _write_text(
                             cell.text_frame,
-                            text,
+                            paragraphs,
                             size,
                             bold=header and r == 0,
                             color="FFFFFF" if header and r == 0 else "243247",
@@ -350,7 +443,7 @@ def create(spec: dict, output: Path, workspace: Path, *, read_guard=None) -> dic
                         cell.fill.fore_color.rgb = RGBColor.from_string(
                             "243247" if header and r == 0 else ("EEF2F6" if r % 2 else "FFFFFF")
                         )
-                        total_text += len(text)
+                        total_text += characters
                 table.first_row = header
             elif kind == "chart":
                 chart_count += 1
@@ -403,7 +496,12 @@ def _frame_info(frame) -> dict:
                 "text": paragraph.text,
                 "text_sha256": _hash(paragraph.text),
                 "runs": [
-                    {"run": r_index, "text": run.text, "text_sha256": _hash(run.text)}
+                    {
+                        "run": r_index,
+                        "text": run.text,
+                        "text_sha256": _hash(run.text),
+                        **({"url": url} if (url := run_url(run._r, run.part)) else {}),
+                    }
                     for r_index, run in enumerate(paragraph.runs, 1)
                 ],
             }
@@ -438,6 +536,11 @@ def _load(source: Path):
                 for frame in frames:
                     characters += len(frame.text)
                     text_nodes += sum(1 + len(p.runs) for p in frame.paragraphs)
+                    characters += sum(
+                        len(click_url(link, shape.part) or "")
+                        for link in frame._txBody.xpath(".//a:hlinkClick")
+                    )
+                characters += len(shape_url(shape) or "")
                 if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
                     queue.extend((child, depth + 1) for child in shape.shapes)
                 if characters > MAX_TOTAL_TEXT or text_nodes > 20_000:
@@ -476,6 +579,8 @@ def inspect(source: Path) -> dict:
                 or shape.top + shape.height > presentation.slide_height,
                 "text_editable": bool(shape.has_text_frame),
             }
+            if target := shape_url(shape):
+                item["url"] = target
             if shape.has_text_frame:
                 item.update(_frame_info(shape.text_frame))
                 if _is_text_box(shape) and item["text"].strip():
@@ -653,7 +758,7 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
         font_size = run.font.size or paragraph.font.size
         run.text = text
         if _plain_frame(frame) and font_size is not None:
-            _fit(frame.text, width, height, font_size.pt)
+            _check_text_frame(width, height)
         changed_parts[str(slide.part.partname).lstrip("/")] = slide.part
     # Recheck the source before output creation. Publication is the caller's job.
     if source.read_bytes() != original:

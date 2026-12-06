@@ -811,7 +811,10 @@ def test_shift_left_recalls_and_requeues_latest_queued_message(
         assert _wait_until(
             lambda: captured["application"].layout.current_buffer.text == "queued follow-up"
         )
-        assert "queued follow-up" not in _pending_messages_area_text(captured["application"])
+        # The list is redrawn on its own; the composer can show the text first.
+        assert _wait_until(
+            lambda: "queued follow-up" not in _pending_messages_area_text(captured["application"])
+        )
 
         pipe.send_text(" edited\r")
         assert _wait_until(

@@ -776,6 +776,9 @@ class BuiltinToolMetadata:
     built_in_subagent_exposure: str = "hidden"
     optional: bool = False
     optional_unavailable_reason: str | None = None
+    # Keep entry points named by the host protocol or the initial instructions
+    # available even when the session defers optional schemas.
+    eager_schema: bool = False
 
     def copied_parameters(self) -> dict[str, Any]:
         return copy.deepcopy(self.parameters)
@@ -816,6 +819,7 @@ _BUILTIN_TOOL_METADATA: tuple[BuiltinToolMetadata, ...] = (
     ),
     BuiltinToolMetadata(
         name="wait_user_input",
+        eager_schema=True,
         description=(
             "Wait for the request_user_input request_id and receive the user's structured answers. "
             "Call after completing independent work, before work that depends on the answers. "
@@ -838,6 +842,7 @@ _BUILTIN_TOOL_METADATA: tuple[BuiltinToolMetadata, ...] = (
     ),
     BuiltinToolMetadata(
         name="suggest_next_steps",
+        eager_schema=True,
         description=NEXT_STEPS_DESCRIPTION,
         parameters=NEXT_STEPS_PARAMETERS,
         categories=("session",),
@@ -921,6 +926,7 @@ _BUILTIN_TOOL_METADATA: tuple[BuiltinToolMetadata, ...] = (
     ),
     BuiltinToolMetadata(
         name="capability_status",
+        eager_schema=True,
         description="Inspect current-session web, visual, PDF and Office readiness without network requests. Get available creation, editing, recalculation and preview routes here before probing converters.",
         parameters={"type": "object", "properties": {}, "required": []},
         categories=("read", "session"),
@@ -934,6 +940,7 @@ _BUILTIN_TOOL_METADATA: tuple[BuiltinToolMetadata, ...] = (
     ),
     BuiltinToolMetadata(
         name="document_operation",
+        eager_schema=True,
         description="Create, inspect, edit or recalculate bounded local DOCX/XLSX/PPTX files, or create a PDF from Markdown, using the engine's installed libraries even when shell_run is containerized. Start with describe for the format's exact JSON spec. Paths use path_base; image paths inside PPTX specs are workspace-relative. Existing outputs are never overwritten. Use artifact_check and asset_view for final checks.",
         parameters={
             "type": "object",
@@ -971,6 +978,7 @@ _BUILTIN_TOOL_METADATA: tuple[BuiltinToolMetadata, ...] = (
     ),
     BuiltinToolMetadata(
         name="artifact_check",
+        eager_schema=True,
         description="Check a finished DOCX, XLSX, PPTX or PDF against its exact bytes. Reopens structure, checks formula caches against real recalculation when available, and renders page images. Inspect every returned image with asset_view. This does not prove source accuracy or task completeness. It preserves the file and writes only review previews under Task reviews.",
         parameters={
             "type": "object",
@@ -2289,6 +2297,7 @@ _BUILTIN_TOOL_METADATA: tuple[BuiltinToolMetadata, ...] = (
     ),
     BuiltinToolMetadata(
         name="skill_read",
+        eager_schema=True,
         description=(
             "Read a skill or bundle file. With automatic skill selection, match requested "
             "actions, not concept mentions; honor explicit exclusions and prefer the most specific fit. "

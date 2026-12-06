@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
-from collections.abc import Mapping
+import unicodedata
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -613,3 +616,44 @@ def load_resolved_mcp_config(
         project_config_present=project_present,
         servers=resolved_servers,
     )
+
+
+def host_server_id(name: str) -> str:
+    """A valid MCP server id for a server name a session's host chose (any language or script).
+
+    Letters are folded to ASCII where Unicode allows it; anything else becomes ``-``. A name with
+    nothing usable left (one written only in Greek or Chinese, say) gets ``server-<hash>``.
+    """
+    folded = (
+        unicodedata.normalize("NFKD", str(name or "")).encode("ascii", "ignore").decode("ascii")
+    )
+    candidate = re.sub(r"[^a-z0-9._-]+", "-", folded.strip().casefold()).strip("-._")
+    if candidate:
+        return candidate
+    # A name in a script with no ASCII letters keeps an id of its own, the same every time.
+    digest = hashlib.sha256(str(name or "").encode("utf-8")).hexdigest()[:8]
+    return f"server-{digest}"
+
+
+def with_host_servers(
+    config: ResolvedMcpConfig, servers: Sequence[ResolvedMcpServer]
+) -> ResolvedMcpConfig:
+    """``config`` plus MCP servers that the session's host supplied for that session only.
+
+    The person's configured servers stay as they are. A host server whose id is already used gets
+    the next free ``<id>-<n>``, so neither replaces the other.
+    """
+    if not servers:
+        return config
+    taken = {server.id for server in config.servers}
+    added: list[ResolvedMcpServer] = []
+    for server in servers:
+        base = server.id
+        server_id = base
+        suffix = 2
+        while server_id in taken:
+            server_id = f"{base}-{suffix}"
+            suffix += 1
+        taken.add(server_id)
+        added.append(server if server_id == base else replace(server, id=server_id))
+    return replace(config, servers=(*config.servers, *added))

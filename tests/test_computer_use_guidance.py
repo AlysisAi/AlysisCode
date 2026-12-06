@@ -25,6 +25,7 @@ from alysis_code.agent.computer_use_tools import (
     COMPUTER_USE_SYSTEM_PROMPT,
     build_computer_use_tools,
 )
+from alysis_code.agent.prompt_context import request_model_identity
 from alysis_code.agent_loop import create_session
 from alysis_code.cancellation import InteractiveCancellationToken
 from alysis_code.skills.computer_use import computer_use_workflow_instructions
@@ -37,6 +38,13 @@ pytestmark = pytest.mark.usefixtures("mac_computer_use_protocol")
 def inert_tokenizer(monkeypatch):
     # These fixtures measure guidance/delivery, not tokenizer assets or speed.
     monkeypatch.setattr(token_budget, "_token_encoder", lambda: None)
+
+
+def _session_prompt(messages, client):
+    """The session's system prompt. A request opens with the requested model's identity."""
+    systems = [m["content"] for m in messages if m["role"] == "system"]
+    assert systems[0] == request_model_identity(client)
+    return systems[1]
 
 
 def _guidance(prompt):
@@ -179,7 +187,7 @@ def test_next_production_request_has_guidance_and_post_state(tmp_path, monkeypat
     finally:
         session.close()
     request = client.call_records[2]
-    prompt = next(m["content"] for m in request["messages"] if m["role"] == "system")
+    prompt = _session_prompt(request["messages"], client)
     _guidance(prompt)
     outputs = [json.loads(m["content"]) for m in request["messages"] if m.get("role") == "tool"]
     assert outputs, request["messages"]
@@ -298,6 +306,4 @@ def test_delivered_guidance_preserves_terminal_and_recovery_controls(
     # Terminal capture refusal permits only a report; W6b permits one re-observation.
     assert len(calls) == (2 if control == "reobserve" else 1)
     assert client.calls == (1 if control == "stop" else 2)
-    _guidance(
-        next(m["content"] for m in client.call_records[0]["messages"] if m["role"] == "system")
-    )
+    _guidance(_session_prompt(client.call_records[0]["messages"], client))

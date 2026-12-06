@@ -16,6 +16,7 @@ from _prompt_profile_cases import DISTINCT_PARENT_PROFILES
 
 from alysis_code import agent_loop
 from alysis_code.agent import session as session_mod
+from alysis_code.agent.prompt_context import request_model_identity
 from alysis_code.agent.prompt_guidance import render_guidance
 from alysis_code.config import AppConfig
 from alysis_code.llm.types import LLMResponse
@@ -238,12 +239,14 @@ def test_fresh_and_resumed_child_deliver_workflow_and_preserve_ownership(
             )
         ]
         assert retained_positions == sorted(retained_positions)
-        for request in (fresh.requests[0], resumed_request):
+        for client, request in ((fresh, fresh.requests[0]), (continued, resumed_request)):
             assert private not in str(request["messages"])
             names = {tool["function"]["name"] for tool in request["tools"]}
             assert "fs_read" in names
             assert names.isdisjoint({"fs_edit", "fs_write", "verify_run", "shell_run"})
-            assert "Parent conversation is not inherited" in request["messages"][0]["content"]
+            # The request opens with the requested model's identity, then the child's prompt.
+            assert request["messages"][0]["content"] == request_model_identity(client)
+            assert "Parent conversation is not inherited" in request["messages"][1]["content"]
         assert parent.messages == parent_history
     finally:
         parent.close()

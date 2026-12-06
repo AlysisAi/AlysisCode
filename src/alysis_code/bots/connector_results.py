@@ -24,6 +24,11 @@ _INLINE_IMAGE = re.compile(
     r"(?i:data:image/[a-z0-9.+-]+;base64,)[A-Za-z0-9+/=_-]*"
     r"|(?:iVBORw0KGgo|/9j/)[A-Za-z0-9+/=]{24,}"
 )
+_INLINE_HUB_MEDIA = re.compile(
+    r"(?i:data:(?:image|audio|video)/[a-z0-9.+-]+(?:;[a-z0-9-]+=[a-z0-9._+-]+)*;base64,)[A-Za-z0-9+/_=-]*"
+    r'|(?<![^\s"])(?:iVBORw0KGgo|/9j/|R0lGOD[dl]h)[A-Za-z0-9+/=]{24,}'
+)
+_TYPED_MEDIA = re.compile(r'"(?:type|mimeType|mime_type)"\s*:\s*"(?i:image|audio|video)(?:/|")')
 
 
 class ConnectorOmissions(Input):
@@ -72,6 +77,55 @@ class ConnectorResult:
     height: int = 0
 
 
+def _connector_envelope(value):
+    return (
+        isinstance(value, dict)
+        and value.get("content_is_untrusted") is True
+        and isinstance(value.get("plugin"), str)
+        and isinstance(value.get("tool"), str)
+        and isinstance(value.get("is_error"), bool)
+        and (
+            isinstance(value.get("result"), str) or value.get("retention") in ("saved", "not_saved")
+        )
+    )
+
+
+def connector_source_status(name, value):
+    """Bounded source flags from the service's connector envelope, never the app's nested data."""
+    if not isinstance(name, str) or not name.startswith("mcp__") or not _connector_envelope(value):
+        return {}
+    flags = {}
+    if value["is_error"]:
+        flags["is_error"] = True
+    if value.get("completeness") in ("partial", "unknown"):
+        flags["completeness"] = value["completeness"]
+    if value.get("omitted"):
+        flags["omitted_content"] = True
+    if value.get("retention") == "not_saved":
+        flags["retention"] = "not_saved"
+    return {"source_receipt": flags} if flags else {}
+
+
+def archived_connector_evidence(name, content):
+    """Apply current media handling when paging an archive written by an older Owl service."""
+    if not isinstance(name, str) or not name.startswith("mcp__"):
+        return content, {}
+    try:
+        value = json.loads(content)
+    except (ValueError, RecursionError):
+        return content, {}
+    if not _connector_envelope(value):
+        return content, {}
+    if name.startswith("mcp__hub_") and isinstance(value.get("result"), str):
+        text, removed = _hub_receipt_text(value["result"], value.get("completeness") == "partial")
+        if removed and text != value["result"]:
+            value["result"] = text
+            previous = value.get("omitted")
+            value["omitted"] = {**(previous if isinstance(previous, dict) else {}), "media": True}
+            content = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return content, connector_source_status(name, value)
+
+
 def _text_without_images(text: str, image_data: str) -> tuple[str, int]:
     text, removed = _INLINE_IMAGE.subn("[inline image omitted]", text)
     if len(image_data) >= 32 and image_data in text:
@@ -89,8 +143,8 @@ def _structured_without_media(value, image_data):
         return [item for item, _ in parts], any(removed for _, removed in parts)
     if isinstance(value, dict):
         mime = value.get("mimeType") or value.get("mime_type")
-        media = value.get("type") in ("image", "audio") or (
-            isinstance(mime, str) and mime.lower().startswith(("image/", "audio/"))
+        media = value.get("type") in ("image", "audio", "video") or (
+            isinstance(mime, str) and mime.lower().startswith(("image/", "audio/", "video/"))
         )
         fields, omitted = {}, False
         for key, child in value.items():
@@ -106,6 +160,105 @@ def _structured_without_media(value, image_data):
     return value, False
 
 
+_HUB_JSON_TOKEN = re.compile(
+    r'(?P<string>"(?:[^"\\]++|\\(?:.|\Z))*+(?P<closed>"|\Z))(?P<key>\s*:)?|[{}]'
+)
+_HUB_MEDIA_PLACEHOLDER = "[inline media omitted]"
+
+
+@dataclass
+class _JsonObjectMedia:
+    declared: bool = False
+    fields: list[tuple[int, int]] = field(default_factory=list)
+
+
+def _hub_source_text(source):
+    """Redact declared media in place. Other JSON lexemes, including exact decimals, stay intact."""
+    spans = []
+    if _TYPED_MEDIA.search(source):
+        frames = []
+        pending, after = "", 0
+        for token in _HUB_JSON_TOKEN.finditer(source):
+            if token[0] == "{":
+                frames.append(_JsonObjectMedia())
+            elif token[0] == "}":
+                if frames:
+                    obj = frames.pop()
+                    if obj.declared:
+                        spans.extend(obj.fields)
+            elif token["key"]:
+                pending, after = token["string"][1:-1], token.end()
+                continue
+            elif frames and pending and not source[after : token.start()].strip():
+                value, obj = token["string"], frames[-1]
+                if pending in ("data", "blob"):
+                    obj.fields.append((token.start() + 1, token.end() - len(token["closed"])))
+                elif pending == "type" and value in ('"image"', '"audio"', '"video"'):
+                    obj.declared = True
+                elif pending in ("mimeType", "mime_type") and value.lower().startswith(
+                    ('"image/', '"audio/', '"video/')
+                ):
+                    obj.declared = True
+            pending = ""
+        # A legacy broker may have cut the source mid-object or mid-string.
+        for obj in frames:
+            if obj.declared:
+                spans.extend(obj.fields)
+    cut_inside = any(end == len(source) for _, end in spans)
+    if spans:
+        start, parts = 0, []
+        for left, right in sorted(spans):
+            parts.extend((source[start:left], _HUB_MEDIA_PLACEHOLDER))
+            start = right
+        parts.append(source[start:])
+        source = "".join(parts)
+    last_inline_end = -1
+
+    def omit(match):
+        nonlocal last_inline_end
+        last_inline_end = match.end()
+        return _HUB_MEDIA_PLACEHOLDER
+
+    clean, inline = _INLINE_HUB_MEDIA.subn(omit, source)
+    return clean, bool(spans or inline), cut_inside or last_inline_end == len(source)
+
+
+def _hub_receipt_text(text, partial):
+    """Inspect both actual source excerpts when an older broker bounded its reply."""
+    if partial and '"start_excerpt"' in text:
+        try:
+            bounded = json.loads(text)
+        except (ValueError, RecursionError):
+            bounded = None
+        if isinstance(bounded, dict) and bounded.get("partial_result") is True:
+            start, end = bounded.get("start_excerpt"), bounded.get("end_excerpt")
+            if isinstance(start, str) and isinstance(end, str):
+                bounded["start_excerpt"], first, cut_media = _hub_source_text(start)
+                # We may have the tail of a JSON object without its opening delimiter.
+                # A synthetic delimiter lets the scanner locate its complete, visible fields.
+                prefix = "{" if end.lstrip().startswith((",", '"')) else ""
+                if cut_media:
+                    # Only the leading, unattributed fragment can continue the binary string.
+                    # A number or a complete JSON field in this excerpt remains evidence.
+                    end, clipped = re.subn(
+                        r'^(?![0-9]+")[A-Za-z0-9+/=]{24,}(?=")',
+                        "[unattributed fragment omitted]",
+                        end,
+                        count=1,
+                    )
+                    if clipped:
+                        prefix = '{"_cut":"'
+                cleaned, last, _ = _hub_source_text(prefix + end)
+                bounded["end_excerpt"] = cleaned[len(prefix) :]
+                if first or last:
+                    clean = json.dumps(bounded, separators=(",", ":"), ensure_ascii=False)
+                    # A previously sliced UTF-16 string can end on a lone surrogate.
+                    return clean.encode("utf-8", "backslashreplace").decode("utf-8"), True
+                return text, False
+    clean, removed, _ = _hub_source_text(text)
+    return clean, removed
+
+
 def connector_result(
     plugin_id: str, plugin: str, tool: str, result: dict
 ) -> dict | ConnectorResult:
@@ -119,16 +272,47 @@ def connector_result(
     }
     evidence = result.get("evidence")
     if evidence is None:
-        if not plugin_id.startswith("hub."):
+        text = receipt["result"]
+        at_limit = len(text.encode("utf-16-le", errors="surrogatepass")) >= 120000
+        if plugin_id.startswith("hub."):
+            # Older brokers sliced serialized JSON at 60,000 UTF-16 units without a marker.
+            if result.get("partial") is True:
+                receipt["completeness"] = "partial"
+                receipt["message"] = (
+                    "Only the beginning and end fit. Inspect this receipt first. Repeating the same "
+                    "request cannot recover omitted rows. Use a narrower query or page if the tool "
+                    "supports one; otherwise report the gap. Do not repeat a change."
+                )
+            elif at_limit:
+                try:
+                    json.loads(text)
+                except (ValueError, RecursionError):
+                    if text and 0xD800 <= ord(text[-1]) <= 0xDBFF:
+                        receipt["result"] = text[:-1]
+                    receipt["completeness"] = "partial"
+                    receipt["message"] = (
+                        "The app reached its legacy result limit. Inspect this receipt first. "
+                        "To recover missing details, use a narrower or paginated read if available. "
+                        "Otherwise report the gap. Do not repeat a change."
+                    )
+            receipt["result"], removed = _hub_receipt_text(
+                receipt["result"], result.get("partial") is True
+            )
+            if removed or result.get("omitted_media") is True:
+                receipt["omitted"] = {"media": True}
+                receipt["message"] = (
+                    receipt.get("message", "")
+                    + " Embedded media was omitted. Use the retained text and metadata. Do not repeat a change to recover media."
+                ).strip()
+        else:
             # Old desktops drop nontext blocks and slice at 60,000 JavaScript UTF-16 units.
-            text = receipt["result"]
             receipt["result"] = _text_without_images(text, "")[0]
             receipt["completeness"] = "unknown"
             if not text.strip():
                 receipt["message"] = (
                     "The legacy desktop returned no readable evidence. It may have omitted media."
                 )
-            elif len(text.encode("utf-16-le", errors="surrogatepass")) >= 120000:
+            elif at_limit:
                 receipt["message"] = (
                     "The legacy desktop reached its text limit. More content may have been cut off."
                 )

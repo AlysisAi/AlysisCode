@@ -12,7 +12,7 @@ INLINE_CHARACTERS = 16_000
 
 def needs_result_recovery(receipt):
     """Extra replay protection is for incomplete evidence, not a second intentional, fully reported write."""
-    if any(
+    if receipt.get("completeness") == "partial" or any(
         receipt.get(key)
         for key in ("retention", "visual_status", "visual_error", "omitted", "is_error")
     ):

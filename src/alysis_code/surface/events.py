@@ -139,10 +139,16 @@ class ToolCallStarted:
     arguments_preview: str
     worker_id: str | None = None
     role: str | None = None
+    # A tool from an MCP server keeps its full name here (mcp__<server>__<tool>), while `name`
+    # says only that it is an external tool: a host that mounted the server tells its tools apart
+    # by it, for its approval cards and the grants it saves.
+    mcp_tool: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = _to_dict(self)
         data["arguments_preview"] = _truncate_preview(str(data["arguments_preview"]))
+        if data.get("mcp_tool") is None:
+            data.pop("mcp_tool", None)
         return data
 
 

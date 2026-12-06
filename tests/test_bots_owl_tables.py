@@ -279,6 +279,111 @@ def test_a_workbook_with_one_sheet_is_named_after_its_file(tmp_path):
     assert result["tables"][0]["sheet"] == "Hoja1"
 
 
+def test_common_sql_words_in_file_and_column_names_support_saved_query_revisions(tmp_path):
+    store, bot, task = owl(tmp_path)
+    runtime = BotRuntime(store, "owner", lambda _: None)
+    source = text_file(
+        store,
+        bot,
+        "Order.csv",
+        "From,To,Group,Units\nPorto,Łódź,Leste,18\nLyon,Łódź,Leste,14\nBraga,Sevilha,Sul,25",
+    )
+    ids = [source["id"]]
+    sql = 'SELECT "group",SUM(units) AS total FROM "order" GROUP BY "group" ORDER BY total DESC'
+    result = query(runtime, task, ids, sql)
+    assert result["rows"] == [["Leste", 32], ["Sul", 25]]
+    [table] = result["tables"]
+    assert table["table"] == "order"
+    assert [column["name"] for column in table["columns"]] == ["from", "to", "group", "units"]
+
+    def present(statement, previous=None):
+        return runtime._tool(
+            task,
+            "present_table",
+            {
+                "title": "Expedições",
+                "sql": statement,
+                "file_ids": ids,
+                "previous_file_id": previous,
+            },
+            ["present_table"],
+        )
+
+    first = present(sql)
+    revised = present('SELECT "to", units FROM "order" WHERE "from"=\'Porto\'', first["id"])
+    assert revised["series_id"] == first["series_id"] and revised["revision"] == 2
+    assert json.loads(store.file_data("owner", bot["id"], first["id"]))["rows"] == result["rows"]
+    assert json.loads(store.file_data("owner", bot["id"], revised["id"]))["rows"] == [["Łódź", 18]]
+
+
+def test_workbook_sql_keeps_unknown_formulas_null_and_discloses_partial_aggregates(tmp_path):
+    store, bot, task = owl(tmp_path)
+    runtime = BotRuntime(store, "owner", lambda _: None)
+    source = store.save_bytes(
+        "owner",
+        bot["id"],
+        "Ledger.xlsx",
+        workbook(
+            {
+                "Prévision": [["=1+1"]] * 10,
+                "Réservations": [
+                    ["=2+2"],
+                    ["City", "Booked"],
+                    ["Recife", 12],
+                    ["Lyon", "=6+7"],
+                    ["Madrid", 0],
+                    ["=1+1"],
+                ],
+                "Unused": [],
+            }
+        ),
+    )
+    file_ids = [source["id"]]
+    # An existing saved query against the formerly sole readable sheet still runs.
+    sql = "SELECT COUNT(*), COUNT(booked), SUM(booked) FROM ledger"
+    result = query(runtime, task, file_ids, sql)
+    assert result["rows"] == [[4, 2, 12]]
+    tables = {table["sheet"]: table for table in result["tables"]}
+    assert set(tables) == {"Prévision", "Réservations"}
+    assert tables["Réservations"]["columns"][1]["type"] == "INTEGER"
+    assert tables["Réservations"]["uncalculated_formulas"] == {
+        "count": 3,
+        "example_cells": ["A1", "B4", "A6"],
+    }
+    forecast = tables["Prévision"]
+    assert forecast["uncalculated_formulas"] == {
+        "count": 10,
+        "example_cells": [f"A{i}" for i in range(1, 9)],
+    }
+    assert forecast["columns"] == [{"name": "column_1", "type": "TEXT"}]
+    assert query(runtime, task, file_ids, "SELECT COUNT(*), SUM(column_1) FROM ledger_prévision")[
+        "rows"
+    ] == [[9, None]]
+    assert query(runtime, task, file_ids, "SELECT booked FROM ledger WHERE city='Lyon'")[
+        "rows"
+    ] == [[None]]
+    assert "totals and counts can omit" in result["note"]
+    saved = runtime._tool(
+        task,
+        "present_table",
+        {"title": "Totals", "sql": sql, "file_ids": file_ids},
+        ["present_table"],
+    )
+    assert saved["source_note"] in result["note"]
+    card = json.loads(store.file_data("owner", bot["id"], saved["id"]))
+    assert card["tables"] == result["tables"] and card["note"] == result["note"]
+    other = text_file(store, bot, "Ledger Prévision.csv", "region,units\nNord,3")
+    joined_sources = query(
+        runtime, task, [source["id"], other["id"]], "SELECT region,units FROM ledger_prévision"
+    )
+    assert joined_sources["rows"] == [["Nord", 3]]
+    assert [(t["table"], t["file_id"]) for t in joined_sources["tables"]] == [
+        ("ledger_prévision_2", source["id"]),
+        ("ledger", source["id"]),
+        ("ledger_prévision", other["id"]),
+    ]
+
+
 def test_a_json_list_of_objects_is_a_table(tmp_path):
     store, bot, task = owl(tmp_path)
     runtime = BotRuntime(store, "owner", lambda _: None)
@@ -297,6 +402,60 @@ def test_numbers_are_numbers_only_when_every_value_reads_as_one(tmp_path):
     assert result["rows"][1] == ["integer", "real", "1.234,56", "3"]
     types = [column["type"] for column in result["tables"][0]["columns"]]
     assert types == ["INTEGER", "REAL", "TEXT", "TEXT"]
+
+
+def test_distinct_reference_digits_survive_grouping_join_and_saved_json(tmp_path):
+    store, bot, task = owl(tmp_path)
+    runtime = BotRuntime(store, "owner", lambda _: None)
+    first, second = "32101234567890123450", "32101234567890123451"
+    stock = text_file(store, bot, "stock.csv", f"ref,qty\n0007,6\n7,9\n{first},8\n{second},11")
+    labels = text_file(
+        store,
+        bot,
+        "labels.json",
+        json.dumps([{"ref": int(first), "city": "京都"}, {"ref": int(second), "city": "Évora"}]),
+    )
+    sources = [stock["id"], labels["id"]]
+    sql = (
+        "SELECT s.ref,l.city,SUM(s.qty) AS qty FROM stock s LEFT JOIN labels l ON l.ref=s.ref "
+        "GROUP BY s.ref,l.city ORDER BY qty DESC"
+    )
+    result = query(runtime, task, sources, sql)
+    assert result["rows"] == [
+        [second, "Évora", 11],
+        ["7", None, 9],
+        [first, "京都", 8],
+        ["0007", None, 6],
+    ]
+    assert [t["columns"][0]["type"] for t in result["tables"]] == ["TEXT", "TEXT"]
+    saved = runtime._tool(
+        task,
+        "present_table",
+        {"title": "Allocations", "sql": sql, "file_ids": sources},
+        ["present_table"],
+    )
+    assert json.loads(store.file_data("owner", bot["id"], saved["id"]))["rows"] == result["rows"]
+
+
+def test_sqlite_integer_limits_and_mixed_decimal_rows_keep_exact_data(tmp_path):
+    store, bot, task = owl(tmp_path)
+    runtime = BotRuntime(store, "owner", lambda _: None)
+    high, low = 2**63 - 1, -(2**63)
+    ids = text_file(store, bot, "refs.csv", f"ref,pieces\n{high - 1},3\n{high},7\n{low},1")
+    result = query(runtime, task, [ids["id"]], "SELECT ref,typeof(ref) FROM refs ORDER BY ref")
+    assert result["rows"] == [[str(n), "integer"] for n in [low, high - 1, high]]
+    assert query(runtime, task, [ids["id"]], "SELECT max(ref)-min(ref) FROM refs WHERE ref>0")[
+        "rows"
+    ] == [[1]]
+    mixed = text_file(store, bot, "measure.csv", f"value\n{2**53 + 1}\n0.5")
+    measure = query(
+        runtime, task, [mixed["id"]], "SELECT value,typeof(value) FROM measure ORDER BY value"
+    )
+    assert measure["rows"] == [[0.5, "real"], [str(2**53 + 1), "integer"]]
+    unicode_digits = text_file(store, bot, "digits.csv", "code,qty\n٠٧,5\n٧,4")
+    assert query(runtime, task, [unicode_digits["id"]], "SELECT code,qty FROM digits ORDER BY qty")[
+        "rows"
+    ] == [["٧", 4], ["٠٧", 5]]
 
 
 @pytest.mark.parametrize(

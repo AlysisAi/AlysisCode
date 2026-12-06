@@ -817,6 +817,9 @@ def use_limit_reset(reset_id: str, *, timeout_s: float = 20) -> LimitResetUse:
 PROJECT_AVATAR_NAME_MAX = 80
 PROJECT_AVATAR_ABOUT_MAX = 500
 PROJECT_AVATAR_RESPONSE_MAX = 65_536
+# Which owl the accessory is designed for: a desktop project's Alysis owl, or an owl in Owls in
+# the colour the person picked (the account server shows the model that owl's own drawing).
+PROJECT_AVATAR_OWLS = ("project", "color")
 _OWL_LAYER_SIZE = 32
 _OWL_ROW = re.compile(r"[.kdgw1-4]{32}")
 _OWL_COLOR = re.compile(r"#[0-9a-fA-F]{6}")
@@ -869,18 +872,24 @@ def _owl_item(value: object) -> dict[str, list[str]] | None:
 
 
 def generate_project_avatar(
-    *, name: str, about: str = "", timeout_s: float = 170
+    *, name: str, about: str = "", owl: str = "project", timeout_s: float = 170
 ) -> dict[str, list[str]]:
-    """Design the owl of a desktop project from its name and what it is for.
+    """Design the owl of a desktop project, or of an owl in Owls, from its name.
 
     One request to the account server, authenticated with the saved device key. Every project
     shows the Alysis owl itself; the server designs the one pixel accessory it gets (a 32 x 32
-    layer of pixel letters and its colours) and keeps nothing. Raises ProjectAvatarError otherwise.
+    layer of pixel letters and its colours) and keeps nothing. ``owl="color"`` designs it for an
+    owl in Owls, in the colour the person picked. Raises ProjectAvatarError otherwise.
     """
+    if owl not in PROJECT_AVATAR_OWLS:
+        raise ProjectAvatarError("invalid", f"Choose one of: {', '.join(PROJECT_AVATAR_OWLS)}.")
     project_name = _project_avatar_text(name, PROJECT_AVATAR_NAME_MAX)
     if not project_name:
         raise ProjectAvatarError("invalid", "Give the project a name first.")
     body: dict[str, Any] = {"name": project_name}
+    if owl != "project":
+        # Only when it differs, so the request for a project stays the one every server accepts.
+        body["owl"] = owl
     about_text = _project_avatar_text(about, PROJECT_AVATAR_ABOUT_MAX)
     if about_text:
         body["about"] = about_text

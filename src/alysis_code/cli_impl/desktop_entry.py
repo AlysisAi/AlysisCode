@@ -1,4 +1,4 @@
-"""CLI startup for the desktop's version, capability and IDE bridge invocations."""
+"""CLI startup for the desktop's version, capability, IDE bridge and ACP invocations."""
 
 from __future__ import annotations
 
@@ -32,10 +32,12 @@ def _show_version(value: bool) -> None:
 
 
 def create_desktop_app() -> typer.Typer:
+    from .commands.acp import acp
     from .commands.ide_bridge import ide_bridge_app
 
     app = typer.Typer(add_completion=False)
     app.command()(capabilities)
+    app.command("acp")(acp)
     app.add_typer(ide_bridge_app, name="ide-bridge")
 
     @app.callback(invoke_without_command=True)

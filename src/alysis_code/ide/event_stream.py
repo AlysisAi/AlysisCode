@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import uuid
 from collections.abc import Callable, Mapping
@@ -58,6 +59,9 @@ from .protocol import PROTOCOL_VERSION, redact_secrets
 ApprovalEmitter = Callable[[Any], None]
 ApprovalHandler = Callable[[ApprovalRequest, ApprovalEmitter], ApprovalDecision]
 StandingApprovalHandler = Callable[[ApprovalRequest], StandingApproval | None]
+
+#: A tool from an MCP server, as the engine names it: mcp__<server>__<tool>.
+_MCP_TOOL_NAME = re.compile(r"mcp__[A-Za-z0-9_-]+__[A-Za-z0-9_.-]+")
 
 
 def _now_iso() -> str:
@@ -117,6 +121,9 @@ class EventSequencer:
             "type": event_type,
             "payload": redact_secrets(data) if redact_payload else data,
         }
+
+
+REPLY_CHECK_EVENT_TYPE = "reply_check"
 
 
 @dataclass(frozen=True, slots=True)
@@ -353,6 +360,7 @@ class ProtocolEventSurface(NoopSurface):
                 arguments_preview=arguments_preview,
                 worker_id=worker_id,
                 role=role,
+                mcp_tool=name if _MCP_TOOL_NAME.fullmatch(str(name or "")) else None,
             )
         )
         # The agent core talks to this surface through the canonical emit_* path only
@@ -565,6 +573,15 @@ class ProtocolEventSurface(NoopSurface):
                 role=role,
             )
         )
+
+    def emit_reply_check(self, state: str, outcome: str = "") -> None:
+        """A turn's answer is being checked against what the turn did (``started``), or the
+        check ended (``finished``) with what the turn does next: ``final``, ``revise``,
+        ``status`` or ``unavailable``. A draft that isn't final is cleared with a stream reset."""
+        payload: dict[str, Any] = {"state": state}
+        if outcome:
+            payload["outcome"] = outcome
+        self._emit_event(ProtocolPayloadEvent(REPLY_CHECK_EVENT_TYPE, payload))
 
     def emit_approval_reviewed(
         self,

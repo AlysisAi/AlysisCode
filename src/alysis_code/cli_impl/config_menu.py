@@ -1485,7 +1485,7 @@ def _effective_cache_capability_for_state(
             provider_key=provider_key,
             protocol=protocol,
         )
-        preset = find_preset_for_profile(preview_profile)
+        preset = find_preset_for_profile(preview_profile, effective_base_url=base_url)
         from ..provider_auth import create_provider_auth
 
         provider_auth = (
@@ -1528,7 +1528,9 @@ def _resolved_cache_policy_with_error_for_state(
         profile = ProfileSpec.from_dict(state.active_profile, state.profiles[state.active_profile])
         cfg = state._resolution_cfg()
         model = str(state.fields.get("model", profile.default_model) or profile.default_model)
-        base_url = str(state.fields.get("base_url", profile.base_url) or profile.base_url)
+        base_url = str(
+            state.fields.get("base_url", profile.base_url) or profile.base_url or cfg.base_url
+        )
         provider_key = (
             resolve_model_provider_key(
                 cfg=cfg,
@@ -1560,6 +1562,7 @@ def _resolved_cache_policy_with_error_for_state(
             prompt_cache_retention=str(state.fields.get("prompt_cache_retention", "") or ""),
             prompt_cache_namespace=None,
             cache_capability=cache_capability,
+            base_url=base_url,
         )
         return policy, None
     except Exception as exc:

@@ -151,6 +151,7 @@
         "idempotency_key",
         "task_relation",
         "context_blocks",
+        "host_context",
         "temperature",
         "stream",
         "verify_cmd",

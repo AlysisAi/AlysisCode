@@ -10,7 +10,7 @@ import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from ..runtime_kind import RuntimeKind, normalize_runtime_kind
 from ..tools.errors import ToolError
@@ -41,9 +41,7 @@ _LIVE_TOOL_RUNTIMES = frozenset(
         RuntimeKind.ONE_SHOT,
     }
 )
-_MAX_EXPOSED_MCP_TOOLS = 64
 _MAX_SINGLE_TOOL_SCHEMA_BYTES = 32_000
-_MAX_TOTAL_SCHEMA_BYTES = 120_000
 _TOOL_ALIAS_MAX_LEN = 64
 _MAX_STRUCTURED_CONTENT_BYTES = 24_000
 _MAX_STRUCTURED_STRING_CHARS = 2_000
@@ -91,7 +89,9 @@ class _McpLiveClient(Protocol):
     def list_prompts(self) -> tuple[McpListedPrompt, ...]: ...
     def read_resource(self, *, resource_uri: str, allowed_uris: Any = None) -> Any: ...
     def get_prompt(self, *, name: str, arguments: dict[str, str] | None = None) -> Any: ...
-    def call_tool(self, *, tool_name: str, arguments: dict[str, Any]) -> Any: ...
+    def call_tool(
+        self, *, tool_name: str, arguments: dict[str, Any], meta: dict[str, Any] | None = None
+    ) -> Any: ...
     def close(self) -> None: ...
 
 
@@ -262,9 +262,14 @@ class _McpClientLease:
         with self._lock:
             return self._require_client().get_prompt(name=name, arguments=arguments)
 
-    def call_tool(self, *, tool_name: str, arguments: dict[str, Any]) -> Any:
+    def call_tool(
+        self, *, tool_name: str, arguments: dict[str, Any], meta: dict[str, Any] | None = None
+    ) -> Any:
         with self._lock:
-            return self._require_client().call_tool(tool_name=tool_name, arguments=arguments)
+            client = self._require_client()
+            if meta is None:
+                return client.call_tool(tool_name=tool_name, arguments=arguments)
+            return client.call_tool(tool_name=tool_name, arguments=arguments, meta=meta)
 
     def disable(self) -> bool:
         with self._lock:
@@ -475,6 +480,34 @@ def mcp_tool_approval_hints(raw_tool: Any) -> tuple[bool, bool]:
     return read_only, destructive
 
 
+#: How a call to a tool is approved, as a server may declare it in the tool's
+#: ``_meta.alysis.effect``: ``read`` runs, ``own_change`` follows the approval mode, and
+#: ``asks`` needs a fresh decision on every call (a person, or a host grant that covers it).
+McpToolEffect = Literal["read", "own_change", "asks"]
+MCP_TOOL_EFFECTS: frozenset[str] = frozenset({"read", "own_change", "asks"})
+#: How a call was approved, as it travels with the call: a person (or the host that answers for
+#: them) said yes, or the approval mode, a saved rule or the automatic reviewer allowed it.
+MCP_CALL_APPROVALS: frozenset[str] = frozenset({"person", "automatic"})
+
+
+def mcp_tool_declared_effect(raw_tool: Any) -> McpToolEffect | None:
+    """The approval effect a listed tool declares in ``_meta.alysis.effect``, if it declares one.
+
+    A declaration can only make a call stricter than the tool's annotations allow: ``read``
+    counts only for a tool whose annotations also say it only reads, and anything else a
+    server writes there (an unknown word, a wrong type) is no declaration.
+    """
+    meta = raw_tool.get("_meta") if isinstance(raw_tool, dict) else None
+    alysis = meta.get("alysis") if isinstance(meta, dict) else None
+    effect = alysis.get("effect") if isinstance(alysis, dict) else None
+    if not isinstance(effect, str) or effect not in MCP_TOOL_EFFECTS:
+        return None
+    read_only, _destructive = mcp_tool_approval_hints(raw_tool)
+    if effect == "read" and not read_only:
+        return None
+    return effect  # type: ignore[return-value]
+
+
 @dataclass(frozen=True)
 class McpToolBinding:
     server_id: str
@@ -490,20 +523,31 @@ class McpToolBinding:
     # From the server's tool annotations; they decide whether a call asks for approval.
     read_only_hint: bool = False
     destructive_hint: bool = False
+    # The approval effect the server declares for the tool (mcp_tool_declared_effect).
+    declared_effect: McpToolEffect | None = None
 
     def bind_session_mode(self, session_mode: str | None) -> McpToolBinding:
         normalized = str(session_mode or "").strip().lower() or None
         return replace(self, session_mode=normalized)
 
-    def run(self, arguments: dict[str, Any]) -> dict[str, Any]:
+    def run(self, arguments: dict[str, Any], *, approval: str | None = None) -> dict[str, Any]:
+        """Calls the tool. ``approval`` says how a call to a tool that declares an effect was
+        approved (``person`` or ``automatic``); it goes with the call in ``_meta.alysis``, so
+        the server can check it before it acts. Other servers' calls carry nothing new."""
         if self.session_mode == "readonly":
             raise ToolError(
                 f"Blocked in readonly mode: MCP tool '{self.tool_alias}' is not available.",
                 denial_code="readonly_denied",
             )
+        receipt = (
+            {"meta": {"alysis": {"approval": approval}}}
+            if self.declared_effect is not None and approval in MCP_CALL_APPROVALS
+            else {}
+        )
         result = self.client.call_tool(
             tool_name=self.tool_name,
             arguments=arguments,
+            **receipt,
         )
         content_items: list[dict[str, Any]] = []
         images: list[dict[str, Any]] = []
@@ -1735,6 +1779,7 @@ class McpManager:
                             ),
                             read_only_hint=read_only_hint,
                             destructive_hint=destructive_hint,
+                            declared_effect=mcp_tool_declared_effect(record.tool.raw_payload),
                         )
                     )
                 server_catalogs.append(
@@ -1842,12 +1887,12 @@ class McpManager:
     ) -> list[_AdmittedCatalog]:
         """Check each server's catalog on its own and keep the session inside its limits.
 
-        A server whose tools or resources cannot be exposed, or that would take the session
-        past a limit, is left out with its error recorded. Servers before it keep theirs.
+        A server whose tools or resources cannot be exposed, or whose resources would take the
+        session past a limit, is left out with its error recorded. Servers before it keep theirs.
+        The number and size of tools never leaves a server out: tools past the session's
+        up-front budget wait behind tool_search (agent/tool_discovery.py).
         """
         admitted: list[_AdmittedCatalog] = []
-        tool_count = 0
-        schema_bytes = 0
         resource_count = 0
         for catalog in catalogs:
             server = catalog.server
@@ -1856,26 +1901,12 @@ class McpManager:
                     (tool, _validate_function_tool_schema(server=server, tool=tool))
                     for tool in catalog.filtered_tools
                 ]
-                server_schema_bytes = sum(_stable_json_size(schema) for _tool, schema in tools)
                 server_resources = len(catalog.listed_resources)
                 if server_resources > _MAX_LISTED_MCP_RESOURCES_PER_SERVER:
                     raise ConfigError(
                         "MCP resource exposure is too large for server "
                         f"'{server.id}' ({server_resources} resources). Narrow server-side "
                         "resource exposure or disable resources_mode."
-                    )
-                if tool_count + len(tools) > _MAX_EXPOSED_MCP_TOOLS:
-                    raise ConfigError(
-                        f"MCP server '{server.id}' was not loaded: MCP tool exposure is too large "
-                        f"for one session ({tool_count + len(tools)} tools). Narrow exposure with "
-                        "allowed_tools."
-                    )
-                if schema_bytes + server_schema_bytes > _MAX_TOTAL_SCHEMA_BYTES:
-                    raise ConfigError(
-                        f"MCP server '{server.id}' was not loaded: MCP tool exposure schema "
-                        "footprint is too large for one session "
-                        f"({schema_bytes + server_schema_bytes} bytes). Narrow exposure with "
-                        "allowed_tools."
                     )
                 if resource_count + server_resources > _MAX_LISTED_MCP_RESOURCES_TOTAL:
                     raise ConfigError(
@@ -1887,8 +1918,6 @@ class McpManager:
                 self._server_startup_errors[server.id] = exc
                 self._discard_failed_server(server.id, catalog.client)
                 continue
-            tool_count += len(tools)
-            schema_bytes += server_schema_bytes
             resource_count += server_resources
             admitted.append((catalog, tools))
         return admitted

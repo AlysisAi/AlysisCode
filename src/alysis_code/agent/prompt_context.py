@@ -978,7 +978,12 @@ def _local_date() -> date:
 
 
 def _shell_execution_context_line(
-    cfg: Any, *, mode: str, sensitive_media: bool = False, runner: Any = None
+    cfg: Any,
+    *,
+    mode: str,
+    sensitive_media: bool = False,
+    runner: Any = None,
+    local_commands: bool = True,
 ) -> str:
     """Describe shell_run syntax without resolving or starting a lazy helper.
 
@@ -987,7 +992,7 @@ def _shell_execution_context_line(
     its runner across config edits, so prefer its captured settings or actual
     loaded backend over newly resolved configuration.
     """
-    if mode == "readonly" or sensitive_media:
+    if mode == "readonly" or sensitive_media or not local_commands:
         return "shell_run: disabled in this session."
     try:
         from ..sandbox_runner import (
@@ -1341,6 +1346,7 @@ def refresh_session_environment_context_message(session: Any) -> bool:
             mode=mode,
             sensitive_media=bool(getattr(session, "sensitive_media", False)),
             runner=getattr(session, "shell_runner", None),
+            local_commands=bool(getattr(session, "local_commands", True)),
         ),
     )
 
@@ -2356,6 +2362,7 @@ def prepare_session_prompt_context(
     workspace_trust_prompt: WorkspaceTrustPromptFn | None = None,
     sensitive_media: bool = False,
     plugin_skills: tuple[PluginSkill, ...] = (),
+    local_commands: bool = True,
 ) -> PreparedSessionPromptContext:
     verification_enabled = bool(verification_enabled and not sensitive_media)
     if workspace_binding is None:
@@ -2630,7 +2637,7 @@ def prepare_session_prompt_context(
             session_cfg
         ).additional_workspace_roots,
         shell_execution=_shell_execution_context_line(
-            session_cfg, mode=mode, sensitive_media=sensitive_media
+            session_cfg, mode=mode, sensitive_media=sensitive_media, local_commands=local_commands
         ),
     )
     if sensitive_media:

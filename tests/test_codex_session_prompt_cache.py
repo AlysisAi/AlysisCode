@@ -4,20 +4,26 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import httpx
 import pytest
 
 from alysis_code.agent_loop import create_session
 from alysis_code.config import AppConfig
+from alysis_code.llm.base import require_stateless_responses
+from alysis_code.llm.cache_capabilities import CacheCapabilitySpec
 from alysis_code.llm.cache_policy import derive_prompt_cache_stream_key
+from alysis_code.llm.factory import make_llm_client
+from alysis_code.llm.request_plan import LLMRequestPlan, RequestCachePlan
 from alysis_code.profiles import ProfileSpec, add_profile, set_active_profile
-from alysis_code.provider_auth import ProviderRequestAuthorization, openai_codex
+from alysis_code.provider_auth import openai_codex
+from alysis_code.provider_auth.store import ProviderTokenRecord
 from alysis_code.surface.noop_surface import NoopSurface
 
-_SCOPE = "offline-subscription-cache-scope"
 _KEY_RE = re.compile(r"alysis:codex:[0-9a-f]{32}")
 
 
@@ -29,22 +35,30 @@ def _offline_subscription(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
         pytest.fail("Subscription cache tests must use MockTransport, never a provider.")
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", fail_request)
-    monkeypatch.setattr(openai_codex, "load_provider_token", lambda *_a, **_k: None)
+    records = [
+        ProviderTokenRecord(
+            access_token="offline-access",
+            refresh_token="offline-refresh",
+            expires_at=time.time() + 3600,
+            client_id="oaiapp_fixture",
+            subject="offline-user",
+            scopes=("chatgpt.tokens.use.direct",),
+        )
+    ]
+    monkeypatch.setattr(openai_codex, "load_provider_token", lambda _provider: records[-1])
+
+    def save_refresh(_provider, *, expected, refreshed):
+        assert expected == records[-1]
+        records.append(refreshed)
+        return refreshed
+
+    monkeypatch.setattr(openai_codex, "save_refreshed_provider_token", save_refresh)
     monkeypatch.setattr(
         openai_codex.OpenAICodexSubscriptionAuth, "list_models", lambda _self, **_k: ()
     )
-    monkeypatch.setattr(
-        openai_codex.OpenAICodexSubscriptionAuth, "route_credential_scope", lambda _self: _SCOPE
-    )
-
-    def authorize(_self, _url, *, expected_credential_scope=None, **_kwargs):
-        assert expected_credential_scope in (None, _SCOPE)
-        return ProviderRequestAuthorization(credential_scope=_SCOPE, headers={})
-
-    monkeypatch.setattr(openai_codex.OpenAICodexSubscriptionAuth, "authorize_request", authorize)
 
 
-def _cfg(mode: str = "manual") -> AppConfig:
+def _cfg(mode: str = "manual", **profile_overrides: Any) -> AppConfig:
     cfg = AppConfig(
         model="gpt-5.6-luna",
         prompt_cache_mode=mode,
@@ -62,6 +76,7 @@ def _cfg(mode: str = "manual") -> AppConfig:
             auth_provider="openai-codex",
             default_model="gpt-5.6-luna",
             reasoning_effort="high",
+            **profile_overrides,
         ),
     )
     set_active_profile(cfg, "chatgpt-codex")
@@ -79,16 +94,22 @@ def _sse(response: dict[str, Any]) -> httpx.Response:
     )
 
 
-@pytest.mark.parametrize("mode", ["manual", "auto"])
-def test_consecutive_session_requests_share_instructions_tools_and_hashed_cache_key(
-    tmp_path: Path, mode: str
+@pytest.mark.parametrize(
+    ("mode", "body_key_enabled"), [("manual", True), ("auto", True), ("auto", False), ("off", True)]
+)
+def test_consecutive_session_requests_keep_a_private_cache_affinity(
+    tmp_path: Path,
+    mode: str,
+    body_key_enabled: bool,
 ) -> None:
     requests: list[dict[str, Any]] = []
+    session_headers: list[str | None] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/responses/input_tokens"):
             return httpx.Response(200, json={"object": "response.input_tokens", "input_tokens": 1})
         requests.append(json.loads(request.content))
+        session_headers.append(request.headers.get("session-id"))
         if len(requests) == 1:
             output = [
                 {
@@ -119,8 +140,10 @@ def test_consecutive_session_requests_share_instructions_tools_and_hashed_cache_
         )
 
     (tmp_path / "notes.txt").write_text("synthetic\n", encoding="utf-8")
+    cfg = _cfg(mode)
+    cfg.cache.prompt_cache_key_enabled = body_key_enabled
     session = create_session(
-        cfg=_cfg(mode),
+        cfg=cfg,
         root=tmp_path,
         mode="auto",
         yes=True,
@@ -142,13 +165,22 @@ def test_consecutive_session_requests_share_instructions_tools_and_hashed_cache_
 
     assert len(requests) >= 2
     first, second = requests[0], requests[1]
-    # Default (Manual) and Automatic modes both send the session key on this route.
-    assert first["prompt_cache_key"] == second["prompt_cache_key"]
-    assert _KEY_RE.fullmatch(first["prompt_cache_key"])
-    assert "cachefix" not in first["prompt_cache_key"]
+    if mode == "off":
+        assert set(session_headers) == {None}
+    else:
+        header = session_headers[0]
+        assert header is not None and str(UUID(header, version=4)) == header
+        assert set(session_headers) == {header}
+    if mode != "off" and body_key_enabled:
+        assert first["prompt_cache_key"] == second["prompt_cache_key"]
+        assert _KEY_RE.fullmatch(first["prompt_cache_key"])
+        assert "cachefix" not in first["prompt_cache_key"]
+    else:
+        assert all("prompt_cache_key" not in request for request in requests)
     assert "prompt_cache_retention" not in first
     # The cacheable prefix is byte-stable across the turn's requests.
-    assert first["instructions"] == second["instructions"]
+    assert all("instructions" not in request for request in (first, second))
+    assert first["input"][0]["role"] == "developer"
     assert first["tools"] == second["tools"]
     # Per-turn host notes are a volatile suffix re-sent after new items, by design;
     # everything before them is a shared prefix.
@@ -159,6 +191,115 @@ def test_consecutive_session_requests_share_instructions_tools_and_hashed_cache_
     assert second["input"][: len(stable)] == stable
     assert second["input"][len(stable)]["type"] == "function_call"
     assert plans is not None
+
+
+def test_subscription_factory_strips_profile_affinity_and_keeps_retry_in_the_same_session() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "auth.openai.com":
+            assert "session-id" not in request.headers
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "offline-access-refreshed",
+                    "refresh_token": "offline-refresh-refreshed",
+                    "expires_in": 3600,
+                },
+            )
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(401, json={"error": {"message": "expired"}})
+        return _sse(
+            {
+                "id": "response-refreshed",
+                "model": "gpt-5.6-luna",
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Done."}],
+                    }
+                ],
+            }
+        )
+
+    cfg = _cfg(
+        extra_headers={
+            "SESSION-ID": "caller-session",
+            "X-Session-Id": "caller-alias",
+            "X-Session-Affinity": "caller-affinity",
+            "Authorization": "Bearer caller-token",
+            "Host": "lookalike.example.test",
+            "X-Fixture": "ordinary-profile-header",
+        }
+    )
+    client = make_llm_client(
+        cfg=cfg,
+        api_key="",
+        model=cfg.model,
+        session_id="private-protected-session",
+        transport=httpx.MockTransport(handler),
+    )
+    require_stateless_responses(client)
+    assert client.chat(messages=[{"role": "user", "content": "Inspect this."}]).content == "Done."
+
+    first, retried = requests
+    assert first.headers["authorization"] == "Bearer offline-access"
+    assert retried.headers["authorization"] == "Bearer offline-access-refreshed"
+    assert first.headers["session-id"] == retried.headers["session-id"]
+    assert str(UUID(first.headers["session-id"], version=4)) == first.headers["session-id"]
+    for request in requests:
+        assert request.headers["host"] == "api.openai.com"
+        assert request.headers["x-fixture"] == "ordinary-profile-header"
+        assert "x-session-id" not in request.headers
+        assert "x-session-affinity" not in request.headers
+        assert "private-protected-session" not in str(request.headers)
+        assert json.loads(request.content)["store"] is False
+
+
+@pytest.mark.parametrize("override_source", ["profile", "request"])
+def test_subscription_factory_respects_explicit_cache_opt_out(override_source: str) -> None:
+    cfg = _cfg(
+        "auto",
+        cache_capability=CacheCapabilitySpec(enabled=False)
+        if override_source == "profile"
+        else None,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert "session-id" not in request.headers
+        assert "prompt_cache_key" not in json.loads(request.content)
+        return _sse(
+            {
+                "id": "response-no-affinity",
+                "model": cfg.model,
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Done."}],
+                    }
+                ],
+            }
+        )
+
+    client = make_llm_client(
+        cfg=cfg,
+        api_key="",
+        model=cfg.model,
+        session_id="internal-session",
+        transport=httpx.MockTransport(handler),
+    )
+    messages = [{"role": "user", "content": "Review the file."}]
+    plan = (
+        LLMRequestPlan.from_chat_args(messages=messages, cache=RequestCachePlan(mode="off"))
+        if override_source == "request"
+        else None
+    )
+    assert client.chat(messages=messages, request_plan=plan).content == "Done."
 
 
 def test_wire_diagnostics_report_stable_instructions_and_tools_across_session_calls(
@@ -239,6 +380,14 @@ def test_wire_diagnostics_report_stable_instructions_and_tools_across_session_ca
     assert plan_2["wire_previous_instructions_unchanged"] is True
     assert plan_2["wire_previous_tools_unchanged"] is True
     assert plan_2["wire_previous_history_prefix_preserved"] is True
+    assert (
+        sent[0]["input"][0]
+        == sent[1]["input"][0]
+        == {
+            "role": "developer",
+            "content": "Stable host policy",
+        }
+    )
     assert sent[0]["prompt_cache_key"] == sent[1]["prompt_cache_key"]
     assert _KEY_RE.fullmatch(sent[0]["prompt_cache_key"])
 

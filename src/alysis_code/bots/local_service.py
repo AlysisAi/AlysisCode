@@ -312,6 +312,7 @@ async def _serve(announce) -> None:
     if value.get("computer_bundle"):
         from .cloud_desktop import CloudDesktopFactory
         from .compute import ComputerSpec
+        from .device_computers import DeviceComputers
         from .local_resources import CPU_PER_COMPUTER, MEMORY_PER_COMPUTER, LocalResources
 
         if sys.platform == "win32":
@@ -337,6 +338,7 @@ async def _serve(announce) -> None:
             store=store,
             max_computers=resources.max_computers,
             wait_for_capacity=True,
+            device=DeviceComputers.from_environment(),
             retain_browser_while_waiting=True,
             browser_state_key=hashlib.sha256(
                 b"alysis-local-browser-v1\0" + settings.token.encode()

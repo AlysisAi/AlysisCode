@@ -61,6 +61,7 @@ from .metadata import (
     merge_canonical_headers,
     stamp_response_for_route,
 )
+from .output_limit import DeclaredOutputLimit
 from .protocols import (
     OPENAI_RESPONSES_PROTOCOL,
     get_provider_protocol_capabilities,
@@ -2102,7 +2103,7 @@ class _OpenAIResponsesStreamAccumulator:
         )
 
 
-class OpenAIResponsesClient:
+class OpenAIResponsesClient(DeclaredOutputLimit):
     # Requests may continue server-side via previous_response_id. Replaying the
     # visible messages is a different cache stream and cannot refresh that prefix.
     cache_keepalive_transport = "response_continuation"
@@ -2112,8 +2113,7 @@ class OpenAIResponsesClient:
     )
     supports_tool_calling = True
     supports_forced_tool_choice = True
-    # The subscription adapter lifts only the initial instruction prefix;
-    # later system/developer messages retain their position in input.
+    # The subscription adapter normalizes host roles in place.
     preserves_late_system_message_position = True
     # Neither serialization nor retry removes an explicit non-executing choice.
     preserves_tool_choice_none = True
@@ -2245,6 +2245,7 @@ class OpenAIResponsesClient:
         *,
         force_refresh: bool = False,
         cancellation_token: Any | None = None,
+        suppress_session_affinity: bool = False,
     ) -> dict[str, str]:
         headers = {
             "Content-Type": "application/json",
@@ -2256,10 +2257,19 @@ class OpenAIResponsesClient:
             headers["Authorization"] = f"Bearer {self.api_key}"
         headers = merge_canonical_headers(headers, self.extra_headers)
         if self.provider_auth is not None:
+            cache_policy = self.prompt_cache_policy_metadata or {}
+            affinity_session_id = self.session_id
+            if (
+                suppress_session_affinity
+                or cache_policy.get("mode") == "off"
+                or cache_policy.get("enabled") is False
+            ):
+                affinity_session_id = None
             for key in tuple(headers):
                 if key.casefold() in {
                     "authorization",
                     "chatgpt-account-id",
+                    "host",
                     "originator",
                     "session-id",
                     "x-session-affinity",
@@ -2275,7 +2285,7 @@ class OpenAIResponsesClient:
                     )
                 authorization_kwargs: dict[str, Any] = {
                     "force_refresh": force_refresh,
-                    "session_id": self.session_id,
+                    "session_id": affinity_session_id,
                     "expected_credential_scope": expected_scope or None,
                 }
                 if cancellation_token is not None and _callable_accepts_keyword(
@@ -2299,7 +2309,7 @@ class OpenAIResponsesClient:
                 authorization_headers = self.provider_auth.authorization_headers
                 authorization_kwargs = {
                     "force_refresh": force_refresh,
-                    "session_id": self.session_id,
+                    "session_id": affinity_session_id,
                 }
                 if cancellation_token is not None and _callable_accepts_keyword(
                     authorization_headers,
@@ -2540,6 +2550,8 @@ class OpenAIResponsesClient:
         )
         temperature = plan.temperature
         max_tokens = plan.max_tokens
+        if max_tokens is None:
+            max_tokens = self.declared_output_limit_for_model()
         if max_tokens is not None:
             max_tokens = _clamp_responses_max_output_tokens(max_tokens)
         tool_mapping = _responses_tools(
@@ -2942,6 +2954,7 @@ class OpenAIResponsesClient:
                                     url,
                                     force_refresh=auth_refresh_used,
                                     cancellation_token=cancellation_token,
+                                    suppress_session_affinity=plan.cache.mode == "off",
                                 ),
                                 content=_transport_payload_bytes(),
                             ) as response:
@@ -3009,6 +3022,7 @@ class OpenAIResponsesClient:
                                 url,
                                 force_refresh=auth_refresh_used,
                                 cancellation_token=cancellation_token,
+                                suppress_session_affinity=plan.cache.mode == "off",
                             ),
                             content=_transport_payload_bytes(),
                         )

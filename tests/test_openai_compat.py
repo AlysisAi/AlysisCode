@@ -5348,11 +5348,11 @@ def _content_handler(message: dict[str, object]):  # type: ignore[no-untyped-def
     return handler
 
 
-def _trial_client(handler) -> OpenAICompatClient:  # type: ignore[no-untyped-def]
+def _trial_client(handler, *, model: str = "mimo-v2.5-pro") -> OpenAICompatClient:  # type: ignore[no-untyped-def]
     return OpenAICompatClient(
         base_url=_ALYSIS_TRIAL_BASE_URL,
         api_key="test",
-        model="mimo-v2.5-pro",
+        model=model,
         provider_key="alysis",
         transport=httpx.MockTransport(handler),
     )
@@ -5432,8 +5432,8 @@ def test_stream_keeps_content_over_reasoning() -> None:
 
 
 def test_alysis_hosted_proxy_resolves_to_deepseek_provider_key() -> None:
-    # The proxy forwarded to OpenRouter only during the retired MiMo trial; it
-    # now forwards to DeepSeek.
+    # The shared URL classifier retains the legacy DeepSeek hint. Transport
+    # selection for hosted models uses the serving catalog.
     assert _provider_key_from_base_url(_ALYSIS_TRIAL_BASE_URL) == "deepseek"
     # A plain supabase host without the LLM proxy path must NOT be captured.
     assert _provider_key_from_base_url("https://other.example.invalid/rest/v1") != "deepseek"
@@ -5457,12 +5457,11 @@ def test_zai_coding_plan_endpoint_resolves_without_capturing_general_api() -> No
     )
 
 
-def test_hosted_proxy_captures_reasoning_into_deepseek_provider_metadata() -> None:
-    # The hosted proxy is classified as deepseek (its upstream), so a
-    # reasoning_content field on a normal (non-empty content) completion is
-    # preserved under the deepseek provider_metadata key.
+def test_hosted_deepseek_captures_reasoning_into_deepseek_provider_metadata() -> None:
     handler = _content_handler({"content": "ok", "reasoning_content": "hidden reasoning"})
-    resp = _trial_client(handler).chat(messages=[{"role": "user", "content": "hi"}])
+    resp = _trial_client(handler, model="deepseek-v4.1-flash").chat(
+        messages=[{"role": "user", "content": "hi"}]
+    )
     assert resp.content == "ok"
     assert resp.provider_metadata is not None
     assert resp.provider_metadata["deepseek"] == {"reasoning_content": "hidden reasoning"}
@@ -5590,6 +5589,7 @@ def test_openai_compat_count_gates_foreign_route_before_transport_projection(
         provider_key: str | None,
         reasoning_provider_key: str | None = None,
         model: str | None = None,
+        serving_provider_key: str | None = None,
     ) -> list[dict[str, object]]:
         projected_inputs.append(messages)
         return original(
@@ -5597,6 +5597,7 @@ def test_openai_compat_count_gates_foreign_route_before_transport_projection(
             provider_key=provider_key,
             reasoning_provider_key=reasoning_provider_key,
             model=model,
+            serving_provider_key=serving_provider_key,
         )
 
     monkeypatch.setattr(openai_compat_mod, "_messages_for_transport", capture_projection)

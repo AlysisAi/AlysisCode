@@ -431,7 +431,11 @@ class ProposalStore:
                     db,
                     self.owner,
                     self.store._reply_chat(db, self.owner, source),
-                    TaskInput(message=row["instructions"], request_id="proposal_" + proposal_id),
+                    TaskInput(
+                        message=row["instructions"],
+                        request_id="proposal_" + proposal_id,
+                        assistant_direct_work=bool(source["config"].get("assistant_direct_work")),
+                    ),
                     bot_id=bot_id,
                 )
                 task_id, status = task["id"], "accepted"

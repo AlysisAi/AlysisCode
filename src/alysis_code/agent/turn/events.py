@@ -47,6 +47,12 @@ def _emit_message_end_event(
         handler(text, worker_id=worker_id, role=role)
 
 
+def _emit_reply_check_event(surface: Surface | object, state: str, outcome: str = "") -> None:
+    handler = getattr(surface, "emit_reply_check", None)
+    if callable(handler):
+        handler(state, outcome)
+
+
 def _emit_assistant_message_events(
     surface: Surface | object,
     text: str,

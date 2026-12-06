@@ -42,6 +42,7 @@ from .metadata import (
     merge_canonical_headers,
     stamp_response_for_route,
 )
+from .output_limit import DeclaredOutputLimit
 from .protocols import reasoning_trace_callback
 from .provider_limits import (
     DEFAULT_PROVIDER_CONCURRENCY_CAPS,
@@ -1553,7 +1554,7 @@ class _GeminiStreamAccumulator:
         return data
 
 
-class GeminiGenerateContentClient:
+class GeminiGenerateContentClient(DeclaredOutputLimit):
     usage_contract = UsageContract(
         response_usage_confidence=UsageConfidence.AUTHORITATIVE,
         input_token_count_strategy="gemini_count_tokens",
@@ -2190,6 +2191,8 @@ class GeminiGenerateContentClient:
         )
         if self.prompt_cache_key or self.prompt_cache_retention:
             raise LLMError("Gemini GenerateContent does not support prompt_cache_key settings")
+        if max_tokens is None:
+            max_tokens = self.declared_output_limit_for_model()
 
         messages = gate_messages_for_provider_route(messages, self.route_identity)
         system_instruction, contents = _gemini_contents_from_messages(messages)

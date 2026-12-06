@@ -2,10 +2,16 @@ from __future__ import annotations
 
 import fnmatch
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
+from .. import alysis_cloud
+from ..provider_url import (
+    https_service_endpoint,
+    is_owned_alysis_gateway_url,
+    known_provider_key_from_base_url,
+)
 from .protocols import (
     ANTHROPIC_MESSAGES_PROTOCOL,
     GEMINI_GENERATE_CONTENT_PROTOCOL,
@@ -13,6 +19,7 @@ from .protocols import (
     OPENAI_COMPAT_PROTOCOL,
     OPENAI_RESPONSES_PROTOCOL,
     ProviderProtocolCapabilities,
+    get_provider_protocol_capabilities,
 )
 
 if TYPE_CHECKING:
@@ -113,6 +120,7 @@ class CacheCapabilitySpec:
     model_overrides: tuple[tuple[str, CacheCapabilitySpec], ...] = ()
     model_family_overrides: tuple[tuple[str, CacheCapabilitySpec], ...] = ()
     endpoint_overrides: tuple[tuple[str, CacheCapabilitySpec], ...] = ()
+    request_wide_system_notes_in_prefix: bool | None = None
 
     def __post_init__(self) -> None:
         strategy = normalize_cache_strategy(
@@ -187,6 +195,10 @@ class CacheCapabilitySpec:
                 value.get("supports_explicit_cached_content"),
                 field_name=f"{source} cache supports_explicit_cached_content",
             ),
+            request_wide_system_notes_in_prefix=_optional_bool(
+                value.get("request_wide_system_notes_in_prefix"),
+                field_name=f"{source} cache request_wide_system_notes_in_prefix",
+            ),
             reports_cache_read_tokens=_optional_bool(
                 value.get("reports_cache_read_tokens"),
                 field_name=f"{source} cache reports_cache_read_tokens",
@@ -241,6 +253,7 @@ class CacheCapabilitySpec:
             "supports_prompt_cache_retention",
             "supports_cache_control",
             "supports_explicit_cached_content",
+            "request_wide_system_notes_in_prefix",
             "reports_cache_read_tokens",
             "reports_cache_write_tokens",
             "emits_request_fields",
@@ -297,6 +310,7 @@ class EffectiveCacheCapability:
     trusted_usage_fields: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
+    request_wide_system_notes_in_prefix: bool = False
 
     @property
     def status(self) -> str:
@@ -354,6 +368,25 @@ class _CacheCapabilityState:
     min_cacheable_tokens: int | None
     source: str
     notes: tuple[str, ...]
+    request_wide_system_notes_in_prefix: bool = False
+
+
+_CACHE_TRANSPORT_ENDPOINTS = {
+    ("api.openai.com", "/v1"): "openai",
+    ("chatgpt.com", "/backend-api/codex"): "openai",
+    ("api.anthropic.com", "/v1"): "anthropic",
+    ("generativelanguage.googleapis.com", "/v1"): "gemini",
+    ("generativelanguage.googleapis.com", "/v1beta"): "gemini",
+    ("api.moonshot.ai", "/v1"): "moonshot",
+    ("api.moonshot.cn", "/v1"): "moonshot",
+    ("api.kimi.com", "/coding/v1"): "moonshot",
+    ("api.z.ai", "/api/coding/paas/v4"): "zai_coding_plan",
+}
+_DEEPSEEK_CACHE_PATHS = {
+    OPENAI_COMPAT_PROTOCOL: frozenset({"", "/v1", "/beta"}),
+    OPENAI_RESPONSES_PROTOCOL: frozenset({"", "/v1"}),
+    ANTHROPIC_MESSAGES_PROTOCOL: frozenset({"/anthropic", "/anthropic/v1"}),
+}
 
 
 def resolve_effective_cache_capability(
@@ -379,7 +412,11 @@ def resolve_effective_cache_capability(
     normalized_protocol = _safe_text(protocol).lower()
     normalized_model = _safe_text(model)
 
-    state = _state_from_transport_capabilities(transport_capabilities)
+    state = _state_from_cache_endpoint(
+        base_url=base_url,
+        protocol=normalized_protocol,
+        transport_capabilities=transport_capabilities,
+    )
     auth_spec = _coerce_spec(auth_cache_capability, source="auth_adapter")
     preset_spec = _coerce_spec(preset_cache_capability, source="preset")
     profile_spec = _coerce_spec(profile_cache_capability, source="profile")
@@ -466,6 +503,7 @@ def resolve_effective_cache_capability(
         supports_prompt_cache_retention=PROMPT_CACHE_RETENTION_FIELD in allowed_fields,
         supports_cache_control=CACHE_CONTROL_FIELD in allowed_fields,
         supports_explicit_cached_content=CACHED_CONTENT_FIELD in allowed_fields,
+        request_wide_system_notes_in_prefix=state.request_wide_system_notes_in_prefix,
         reports_cache_read_tokens=state.reports_cache_read_tokens,
         reports_cache_write_tokens=state.reports_cache_write_tokens,
         emits_request_fields=state.emits_request_fields,
@@ -560,6 +598,7 @@ def _coerce_spec(
             supports_prompt_cache_retention=value.supports_prompt_cache_retention,
             supports_cache_control=value.supports_cache_control,
             supports_explicit_cached_content=value.supports_explicit_cached_content,
+            request_wide_system_notes_in_prefix=value.request_wide_system_notes_in_prefix,
             reports_cache_read_tokens=value.reports_cache_read_tokens,
             reports_cache_write_tokens=value.reports_cache_write_tokens,
             emits_request_fields=value.emits_request_fields,
@@ -703,6 +742,43 @@ def _state_from_transport_capabilities(
     )
 
 
+def _state_from_cache_endpoint(
+    *,
+    base_url: str | None,
+    protocol: str,
+    transport_capabilities: ProviderProtocolCapabilities | None,
+) -> _CacheCapabilityState:
+    # Callers resolving a provider descriptor without a destination still see
+    # its declared defaults. A concrete destination owns automatic cache fields.
+    if base_url is None:
+        return _state_from_transport_capabilities(transport_capabilities)
+    host, path = https_service_endpoint(base_url)
+    if not host:
+        return _state_from_transport_capabilities(None)
+    if host == "api.deepseek.com" and path in _DEEPSEEK_CACHE_PATHS.get(protocol, ()):
+        state = replace(_state_from_transport_capabilities(None), notes=())
+        return _apply_spec(state, _DEEPSEEK_CACHE_CAPABILITY, origin="endpoint")
+
+    provider = _CACHE_TRANSPORT_ENDPOINTS.get((host, path), "")
+    if is_owned_alysis_gateway_url(base_url):
+        provider = "alysis"
+    elif not provider:
+        try:
+            configured_gateway = alysis_cloud.gateway_base_url()
+        except alysis_cloud.AlysisCloudConfigError:
+            configured_gateway = ""
+        if (host, path) == https_service_endpoint(configured_gateway):
+            provider = "alysis"
+        elif (
+            path == "/openai/v1" or path.startswith("/openai/deployments/")
+        ) and known_provider_key_from_base_url(base_url) == "azure":
+            provider = "openai"
+
+    return _state_from_transport_capabilities(
+        get_provider_protocol_capabilities(provider_key=provider, protocol=protocol)
+    )
+
+
 def _apply_spec(
     state: _CacheCapabilityState,
     spec: CacheCapabilitySpec,
@@ -761,6 +837,10 @@ def _apply_spec(
         supports_explicit_cached_content=_merge_bool(
             state.supports_explicit_cached_content,
             spec.supports_explicit_cached_content,
+        ),
+        request_wide_system_notes_in_prefix=_merge_bool(
+            state.request_wide_system_notes_in_prefix,
+            spec.request_wide_system_notes_in_prefix,
         ),
         reports_cache_read_tokens=_merge_bool(
             state.reports_cache_read_tokens,
@@ -997,3 +1077,14 @@ def _dedupe(values: tuple[str, ...]) -> tuple[str, ...]:
         seen.add(text)
         result.append(text)
     return tuple(result)
+
+
+_DEEPSEEK_CACHE_CAPABILITY = CacheCapabilitySpec(
+    strategy=CACHE_STRATEGY_IMPLICIT_PROVIDER,
+    enabled=True,
+    reports_cache_read_tokens=True,
+    emits_request_fields=False,
+    usage_schema=CACHE_USAGE_SCHEMA_PROVIDER,
+    notes=("DeepSeek manages context caching automatically and reports cache reads.",),
+    source="endpoint",
+)

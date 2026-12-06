@@ -206,6 +206,10 @@ Supported event types are the existing surface event types, including `message_d
 `subagent_state_changed`, `verify_gate_result`, `approval_reviewed`, `error_raised`, `prompt_for_input`,
 `config_form_request`, and the opt-in reasoning events below.
 
+`tool_call_started` names a tool by its public operation; a tool from an MCP server is
+`external_tool`, and its payload also carries the tool's full name in `mcp_tool`
+(`mcp__<server>__<tool>`). Other tools' payloads have no `mcp_tool`.
+
 Hosts can opt in to `session.create.stream_reset` if `features.run_chat_options.stream_reset` is true.
 When a provider restarts an unfinished streamed response, a `message_delta` with
 `{"text": "", "reset": true}` clears the current partial message for that session and job.
@@ -232,6 +236,13 @@ request flag are not asked for summaries. Clients advertise support by checking
 `features.reasoning_trace` in `health`/`getCapabilities`. A block may end without
 `reasoning_ended` when a turn is cancelled, so clients should also close an open block on
 `message_end` or when the job ends.
+
+`reply_check` reports the check of a turn's answer against what the turn did, in sessions whose
+host asked for it (`alysis acp` with `_meta.alysis.replyCheck`): `{"state": "started"}` when an
+answer is being checked, then `{"state": "finished", "outcome": ...}` with what the turn does next:
+`final` (the answer is final), `revise` or `status` (the draft goes back to the model, and a
+streamed draft is cleared with a `reset` delta), or `unavailable` (no verdict; the turn ends with a
+message saying the answer was not shown).
 
 `approval_reviewed` reports an approval that the reviewer answered in `auto` ("Approve for me")
 instead of a person: `outcome` is `allow`, `deny` or `ask_person` (a normal approval
@@ -351,7 +362,10 @@ immediately. Runtime output is sent as structured events. A client-supplied `ide
 prevents duplicate submission after retries or reconnects. `context_blocks` accepts bounded,
 validated IDE context (selection, visible/open files, diagnostics, terminal selection, Git diff,
 symbols, or references); context is treated as untrusted data and workspace paths remain subject to
-containment, ignore, and sensitive-file policy.
+containment, ignore, and sensitive-file policy. `host_context` takes text the host added to the
+person's message (the time, recalled passages, notes): a list of strings, up to 32 parts and 512 KB
+in all. It reaches the model as context for that turn under a line saying the app added it, never
+as the request; the turn's requirement checks and the approval reviewer read only `message`.
 
 ```json
 {
