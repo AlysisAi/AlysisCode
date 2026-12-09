@@ -1815,6 +1815,7 @@ def _run_alysis_account_section(state: ConfigMenuState, console: Console) -> Non
             account_login.login(
                 cfg,
                 output_write=lambda message: console.print(message, highlight=False),
+                choose_source=True,
             )
             profile = get_profile(cfg, PROFILE_KEY)
             if profile is not None:

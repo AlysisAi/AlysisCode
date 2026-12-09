@@ -571,6 +571,9 @@ when the provider supplies a complete consistent partition, it contains measured
 provider counts. The ChatGPT subscription route has supplied this attribution in live tests, but it
 is not a guarantee for every provider or response.
 
+`compactions_applied` counts how many times the session's conversation has been compacted since
+the session started, so a client can tell a summary from a drop in the numbers.
+
 ```json
 {"protocol_version":"1","id":"context-1","method":"session.context","params":{"session_id":"20260519T100000Z_abcd1234"}}
 ```
@@ -827,7 +830,8 @@ provider. Clients must check method support before offering a live provider swit
 ### session.setModel
 
 Changes the live session model and optional `base_url` override. Secret-bearing URL userinfo is
-rejected.
+rejected. An optional `profile` names the saved provider profile the model runs on, for this session
+only: unlike `session.setProfile`, nothing is saved. `session.create` takes the same `profile`.
 
 ```json
 {"protocol_version":"1","id":"model-1","method":"session.setModel","params":{"session_id":"20260519T100000Z_abcd1234","model":"gpt-4o-mini"}}

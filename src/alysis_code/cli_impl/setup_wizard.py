@@ -26,6 +26,7 @@ from ..config import (
     load_config,
     save_config,
     save_persisted_profile_key,
+    saved_keys_path,
     set_config_value,
 )
 from ..llm.factory import make_llm_client
@@ -362,7 +363,9 @@ def _maybe_offer_alysis_login(
 
     try:
         result = account_login.login(
-            cfg, output_write=lambda message: console.print(message, highlight=False)
+            cfg,
+            output_write=lambda message: console.print(message, highlight=False),
+            choose_source=True,
         )
     except (account_login.AlysisLoginError, ConfigError) as exc:
         console.print(f"[yellow]{exc}[/yellow]")
@@ -1404,7 +1407,9 @@ def _commit_setup(
     workspace_result: _WorkspaceStepResult,
     console: Console,
 ) -> AppConfig:
-    snapshots = [_snapshot_file(config_path()), _snapshot_file(credentials_path())]
+    snapshots = [
+        _snapshot_file(path) for path in (config_path(), credentials_path(), saved_keys_path())
+    ]
     try:
         cfg = load_config()
         cfg.execution.backend = "native"
@@ -1462,7 +1467,9 @@ def _commit_delegated_setup(
     if execution_result.backend != "delegated" or not runtime_id:
         raise ConfigError("AI subscription setup requires a provider connection.")
 
-    snapshots = [_snapshot_file(config_path()), _snapshot_file(credentials_path())]
+    snapshots = [
+        _snapshot_file(path) for path in (config_path(), credentials_path(), saved_keys_path())
+    ]
     try:
         from ..config import AgentRuntimeSettings
 

@@ -343,6 +343,8 @@ makes a hub call.
 - A session that asks for them (`session.create` `hub_apps: true`) gets the account's connected
   apps, loaded by the engine (`hub_apps.load_hub_catalogs`); its result says how many loaded,
   which failed, or why none did (`hub_apps`). Failing to load them never fails the session.
+  `hub_apps_exclude: [app id, ...]` leaves named apps out of that session: their tools are never
+  listed or loaded for it.
 - The engine decides each action's effect by one rule (`mcp/plugin_hub.py`): an action whose
   hints say it only reads runs when Alysis tested the app, and otherwise follows the approval
   mode; any other action (creates, updates, deletes, or declares nothing) asks a person on every

@@ -619,6 +619,9 @@ class ConversationCompactor:
         # Input ceilings a provider has proven by refusing a request as too long, per model.
         self._learned_input_ceilings: dict[str, int] = {}
         self._stage_made_no_progress = False
+        # How many times this session's conversation has been compacted since it started, so a
+        # host can tell a summary from the numbers it is shown (ide session.context).
+        self.compactions_applied = 0
         self._history_dir = self._artifact_layout.artifact_fs_path("history")
         self._memory_dir = self._artifact_layout.artifact_fs_path("memory")
         self._summary_path = self._memory_dir / "summary.json"
@@ -3107,14 +3110,16 @@ class ConversationCompactor:
         focus: str | None = None,
         request_messages_builder: RequestMessagesBuilder | None = None,
     ) -> tuple[list[dict[str, Any]], bool]:
-        return self._compact_loop(
-            messages=messages,
-            tool_list=tool_list,
-            main_model=main_model,
-            cache_policy=cache_policy,
-            focus=focus,
-            force=False,
-            request_messages_builder=request_messages_builder,
+        return self._counted(
+            self._compact_loop(
+                messages=messages,
+                tool_list=tool_list,
+                main_model=main_model,
+                cache_policy=cache_policy,
+                focus=focus,
+                force=False,
+                request_messages_builder=request_messages_builder,
+            )
         )
 
     def compact_now(
@@ -3128,14 +3133,16 @@ class ConversationCompactor:
         request_messages_builder: RequestMessagesBuilder | None = None,
     ) -> tuple[list[dict[str, Any]], bool]:
         self._store.append("compaction_forced", {"focus": (focus or "").strip()})
-        return self._compact_loop(
-            messages=messages,
-            tool_list=tool_list,
-            main_model=main_model,
-            cache_policy=cache_policy,
-            focus=focus,
-            force=True,
-            request_messages_builder=request_messages_builder,
+        return self._counted(
+            self._compact_loop(
+                messages=messages,
+                tool_list=tool_list,
+                main_model=main_model,
+                cache_policy=cache_policy,
+                focus=focus,
+                force=True,
+                request_messages_builder=request_messages_builder,
+            )
         )
 
     def compact_for_overflow(
@@ -3159,15 +3166,17 @@ class ConversationCompactor:
         # and the size is learned afterwards, for the compactions that follow.
         refused = list(messages)
         try:
-            return self._compact_loop(
-                messages=messages,
-                tool_list=tool_list,
-                main_model=main_model,
-                cache_policy=cache_policy,
-                focus=focus,
-                force=True,
-                hard_pressure=True,
-                request_messages_builder=request_messages_builder,
+            return self._counted(
+                self._compact_loop(
+                    messages=messages,
+                    tool_list=tool_list,
+                    main_model=main_model,
+                    cache_policy=cache_policy,
+                    focus=focus,
+                    force=True,
+                    hard_pressure=True,
+                    request_messages_builder=request_messages_builder,
+                )
             )
         finally:
             self._learn_input_ceiling(
@@ -3177,6 +3186,13 @@ class ConversationCompactor:
                 cache_policy=cache_policy,
                 request_messages_builder=request_messages_builder,
             )
+
+    def _counted(
+        self, result: tuple[list[dict[str, Any]], bool]
+    ) -> tuple[list[dict[str, Any]], bool]:
+        if result[1]:
+            self.compactions_applied += 1
+        return result
 
     def _input_budget(self, main_model: str) -> int:
         budget = compute_input_budget(

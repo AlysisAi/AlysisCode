@@ -88,20 +88,26 @@ def test_hard_deadline_interrupts_real_network_fault(phase: str, stream: bool) -
     token = BudgetCancellationToken(watchdog.event, error_class=CooperativeCancellationError)
     errors: list[BaseException] = []
 
-    with _fault_server(phase) as (url, connected):
+    # Construct the client before the deadline, as the transient test below does: the deadline is
+    # for the request and its fault, not for loading the HTTP transport on a loaded runner. Built
+    # inside the deadline, the client could still be loading when the deadline ended, and the
+    # request never reached the server.
+    with (
+        _fault_server(phase) as (url, connected),
+        httpx.Client(timeout=10, verify=False, trust_env=False) as client,
+    ):
 
         def request() -> None:
             try:
-                with httpx.Client(timeout=10, verify=False, trust_env=False) as client:
-                    with cancellable_httpx_request(
-                        client=client,
-                        cancellation_token=token,
-                        method="GET",
-                        url=url,
-                        stream=stream,
-                    ) as response:
-                        if stream:
-                            list(response.iter_raw())
+                with cancellable_httpx_request(
+                    client=client,
+                    cancellation_token=token,
+                    method="GET",
+                    url=url,
+                    stream=stream,
+                ) as response:
+                    if stream:
+                        list(response.iter_raw())
             except BaseException as exc:
                 errors.append(exc)
 

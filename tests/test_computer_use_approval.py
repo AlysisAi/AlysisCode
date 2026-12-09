@@ -101,7 +101,10 @@ def test_real_approval_emits_required_and_times_out_without_dispatch(
     tmp_path: Path, monkeypatch
 ) -> None:
     bridge, out, session, job = _bridge_session(tmp_path)
-    bridge._approval_timeout_seconds = 0.01
+    # The deadline starts before the approval policy runs, and an approval whose deadline
+    # passed before it was shown expires unshown. Leave the host time to be asked; nobody
+    # answers, so it still expires.
+    bridge._approval_timeout_seconds = 0.5
     calls = []
     monkeypatch.setattr(
         bridge, "_exchange_computer_use", lambda *args: calls.append(args) or challenge()

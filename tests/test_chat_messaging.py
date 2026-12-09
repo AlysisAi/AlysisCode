@@ -824,7 +824,9 @@ def test_peer_budget_enforced_even_when_chat_policy_is_autonomous(tmp_path):
             if e["type"] == "turn_step_budget_resolved"
         ]
         assert resolutions[-1]["resolved_max_steps"] == 3
-        assert b.chat_turn_fixed_override is None
+        # The message is settled as delivered just before the peer turn hands the session's own
+        # step limits back.
+        wait_until(lambda: b.chat_turn_fixed_override is None)
     finally:
         b.close()
         a.close()

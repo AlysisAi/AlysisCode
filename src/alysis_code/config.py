@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from io import BufferedRandom
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import TYPE_CHECKING, Any, Literal, Self
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -59,6 +59,9 @@ from .windows_verification_command import (
     is_windows_verifier_command,
     split_windows_verifier_command,
 )
+
+if TYPE_CHECKING:
+    from .saved_keys import ProtectedKeys
 
 if os.name == "nt":  # pragma: no cover - exercised on Windows
     import msvcrt
@@ -981,6 +984,11 @@ def credentials_path() -> Path:
     return _config_dir() / "credentials.json"
 
 
+def saved_keys_path() -> Path:
+    """The protected store of saved API keys (saved_keys.py), beside the plain file."""
+    return _config_dir() / "saved_keys.json"
+
+
 def default_sessions_dir() -> Path:
     return _data_dir() / "sessions"
 
@@ -1534,8 +1542,7 @@ def _save_credentials_data(data: dict[str, Any]) -> None:
         if path.exists():
             path.unlink()
         return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(clean_data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    atomic_write_json(path, clean_data, ensure_ascii=True)
     try:
         os.chmod(path, 0o600)
     except OSError:
@@ -1552,79 +1559,115 @@ def save_persisted_api_key(api_key: str) -> None:
     normalized = str(api_key or "").strip()
     if not normalized:
         raise ConfigError("API key is empty.")
-    data = _load_credentials_data()
-    data["api_key"] = normalized
-    _save_credentials_data(data)
+    from . import saved_keys
+
+    with saved_keys.locked(saved_keys_path()):
+        data = _load_credentials_data()
+        data["api_key"] = normalized
+        _save_credentials_data(data)
 
 
 def clear_persisted_api_key() -> bool:
-    data = _load_credentials_data()
-    if "api_key" not in data:
-        return False
-    data.pop("api_key", None)
-    _save_credentials_data(data)
-    return True
+    from . import saved_keys
+
+    with saved_keys.locked(saved_keys_path()):
+        data = _load_credentials_data()
+        if "api_key" not in data:
+            return False
+        data.pop("api_key", None)
+        _save_credentials_data(data)
+        return True
 
 
 def load_persisted_profile_keys() -> dict[str, str]:
-    raw = _load_credentials_data().get("profile_keys")
-    if not isinstance(raw, dict):
-        return {}
-    keys: dict[str, str] = {}
-    for name, value in raw.items():
-        profile_name = str(name or "").strip().lower()
-        key = str(value or "").strip()
-        if profile_name and key:
-            keys[profile_name] = key
-    return keys
+    from . import saved_keys
+
+    return saved_keys.read_keys(saved_keys_path(), _load_credentials_data())
+
+
+def _shared_key_profiles() -> frozenset[str]:
+    """The profiles whose saved key every version on the computer reads from the plain file:
+    the Alysis account's sign-in."""
+    from .alysis_cloud import PROFILE_KEY
+
+    return frozenset({PROFILE_KEY})
 
 
 def save_persisted_profile_key(profile_name: str, value: str) -> None:
+    from . import saved_keys
     from .profiles import ProfileSpec
 
     normalized_name = ProfileSpec(name=str(profile_name or "").strip().lower()).name
     normalized_key = str(value or "").strip()
     if not normalized_key:
         raise ConfigError("API key is empty.")
-    data = _load_credentials_data()
-    profile_keys = data.get("profile_keys")
-    if not isinstance(profile_keys, dict):
-        profile_keys = {}
-    profile_keys[normalized_name] = normalized_key
-    data["profile_keys"] = dict(sorted(profile_keys.items()))
-    _save_credentials_data(data)
+    save = (
+        saved_keys.save_plain_key
+        if normalized_name in _shared_key_profiles()
+        else saved_keys.save_key
+    )
+    save(
+        saved_keys_path(),
+        normalized_name,
+        normalized_key,
+        load=_load_credentials_data,
+        save=_save_credentials_data,
+    )
 
 
 def clear_persisted_profile_key(profile_name: str) -> bool:
+    from . import saved_keys
     from .profiles import ProfileSpec
 
-    normalized_name = ProfileSpec(name=str(profile_name or "").strip().lower()).name
-    data = _load_credentials_data()
-    profile_keys = data.get("profile_keys")
-    if not isinstance(profile_keys, dict) or normalized_name not in profile_keys:
-        return False
-    profile_keys.pop(normalized_name, None)
-    if profile_keys:
-        data["profile_keys"] = dict(sorted(profile_keys.items()))
-    else:
-        data.pop("profile_keys", None)
-    _save_credentials_data(data)
-    return True
+    return saved_keys.remove_key(
+        saved_keys_path(),
+        ProfileSpec(name=str(profile_name or "").strip().lower()).name,
+        load=_load_credentials_data,
+        save=_save_credentials_data,
+    )
 
 
 def rename_persisted_profile_key(old_name: str, new_name: str) -> bool:
+    from . import saved_keys
     from .profiles import ProfileSpec
 
-    old_profile = ProfileSpec(name=str(old_name or "").strip().lower()).name
-    new_profile = ProfileSpec(name=str(new_name or "").strip().lower()).name
-    data = _load_credentials_data()
-    profile_keys = data.get("profile_keys")
-    if not isinstance(profile_keys, dict) or old_profile not in profile_keys:
-        return False
-    profile_keys[new_profile] = profile_keys.pop(old_profile)
-    data["profile_keys"] = dict(sorted(profile_keys.items()))
-    _save_credentials_data(data)
-    return True
+    return saved_keys.rename_key(
+        saved_keys_path(),
+        ProfileSpec(name=str(old_name or "").strip().lower()).name,
+        ProfileSpec(name=str(new_name or "").strip().lower()).name,
+        load=_load_credentials_data,
+        save=_save_credentials_data,
+    )
+
+
+def plain_profile_keys() -> tuple[str, ...]:
+    """The profiles whose key is in the plain file and could be protected, by name."""
+    from . import saved_keys
+
+    shared = _shared_key_profiles()
+    names = saved_keys.plain_keys(_load_credentials_data())
+    return tuple(sorted(name for name in names if name not in shared))
+
+
+def copied_profile_keys() -> tuple[str, ...]:
+    """Of those, the profiles whose key has been copied into the protected store, by name."""
+    from . import saved_keys
+
+    copied = saved_keys.protected_names(_load_credentials_data())
+    return tuple(name for name in plain_profile_keys() if name in copied)
+
+
+def protect_persisted_profile_keys(*, remove_plain: bool = False) -> ProtectedKeys:
+    """Copy the plain file's keys into the protected store. Only ever run because a person asked."""
+    from . import saved_keys
+
+    return saved_keys.protect_plain_keys(
+        saved_keys_path(),
+        load=_load_credentials_data,
+        save=_save_credentials_data,
+        shared=_shared_key_profiles(),
+        remove_plain=remove_plain,
+    )
 
 
 def resolve_profile_api_key(
@@ -1814,6 +1857,15 @@ def ensure_subscription_menu_managed_key(cfg: AppConfig, key: str) -> None:
         )
 
 
+def _saved_key_locked(profile_name: str) -> bool:
+    from . import saved_keys
+
+    try:
+        return profile_name in saved_keys.locked_names(saved_keys_path(), _load_credentials_data())
+    except ConfigError:
+        return False
+
+
 def _missing_api_key_message(cfg: AppConfig) -> str:
     suggestions: list[str] = ["set ALYSIS_API_KEY"]
     try:
@@ -1828,6 +1880,11 @@ def _missing_api_key_message(cfg: AppConfig) -> str:
     except ConfigError:
         profile = None
         effective_base_url = ""
+    if profile is not None and _saved_key_locked(profile.name):
+        return (
+            f"The API key saved for {profile.name} can't be unlocked on this computer any more. "
+            f"Add it again in settings, or run `alysis profile set-key {profile.name}`."
+        )
     is_openai_endpoint = effective_base_url.rstrip("/") == DEFAULT_OPENAI_BASE_URL.rstrip("/")
     if profile is not None:
         if profile.api_key_env and (profile.api_key_env != "OPENAI_API_KEY" or is_openai_endpoint):

@@ -7,8 +7,12 @@ WORKDIR /opt/alysis
 COPY scripts/bots-cloud/install-chrome.sh /opt/alysis/install-chrome.sh
 COPY scripts/bots-cloud/install-desktop-languages.sh /opt/alysis/install-desktop-languages.sh
 RUN sh /opt/alysis/install-chrome.sh && sh /opt/alysis/install-desktop-languages.sh && rm -rf /var/lib/apt/lists/*
-RUN apt-get update && apt-get install -y --no-install-recommends x11vnc && rm -rf /var/lib/apt/lists/*
-RUN test -x /usr/bin/tint2 && test -x /usr/bin/hsetroot && test -x /usr/bin/xdotool && test -x /usr/bin/pcmanfm && test -x /usr/bin/xterm
+# The same desktop as the Mac and Windows images (scripts/bots-local): a plain text editor, the time zone database its clock
+# reads, PDF tools, icons, and the window elements owls read (bots/desktop_accessibility.py).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    adwaita-icon-theme at-spi2-core fonts-dejavu libreoffice-gtk3 mousepad poppler-utils python3-gi tzdata x11vnc xauth \
+    && rm -rf /var/lib/apt/lists/*
+RUN test -x /usr/bin/tint2 && test -x /usr/bin/hsetroot && test -x /usr/bin/xdotool && test -x /usr/bin/pcmanfm && test -x /usr/bin/xterm && test -x /usr/bin/mousepad && test -f /usr/share/zoneinfo/UTC
 COPY pyproject.toml uv.lock README.md hatch_build.py ./
 # A reused runtime may contain modules removed from this revision.
 RUN rm -rf /opt/alysis/src

@@ -11,7 +11,17 @@ API key resolution order:
 
 Notes:
 
-- Persisted credentials are stored in the user config directory at `credentials.json`.
+- API keys you save for a provider (`alysis profile set-key`, setup, settings) are stored encrypted
+  in the user config directory at `saved_keys.json`, with the key sources described under
+  [OAuth token storage](#oauth-token-storage). `credentials.json` names the providers that have one
+  and never holds the key.
+- Your Alysis sign-in and the key saved by `alysis config set-api-key` stay in `credentials.json`,
+  readable only by you, because every version on the computer shares them.
+- Keys that versions up to 0.18.5 saved in `credentials.json` keep working there. `alysis profile
+  protect-keys` copies them into the encrypted store and checks each copy; `--remove-plain` also
+  takes them out of `credentials.json`, after which those earlier versions no longer see them.
+- If the store can't be unlocked any more (a reset keyring, a lost key file), only its keys are
+  affected. Add them again: the file that couldn't be opened is kept beside the new one.
 - The main `config.json` still stores non-secret settings such as `model` and `base_url`.
 - `alysis config show` reports whether an API key is available and which source won.
 - `alysis setup` can save an API key into the local credentials store.
