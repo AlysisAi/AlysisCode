@@ -2669,7 +2669,10 @@ class ConfigFlow:
                 if self._subscription_switch_account:
                     account_login.logout(self.cfg)
                 result = account_login.login(
-                    self.cfg, timeout_s=300, output_write=lambda _message: None
+                    self.cfg,
+                    timeout_s=300,
+                    output_write=lambda _message: None,
+                    choose_source=True,
                 )
                 self._alysis_login_result = result
                 status = ProviderAccountStatus(

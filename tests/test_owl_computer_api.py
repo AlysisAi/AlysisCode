@@ -210,6 +210,19 @@ def test_the_mcp_server_lists_the_computer_tools_and_leaves_out_what_the_host_as
     # Only tools that look are marked; anything that clicks, types, navigates or saves is not.
     assert marked <= READ_ONLY
     assert not marked & {"computer_click", "computer_type", "browser_navigate", "browser_click"}
+    # What acts only inside the owl's own computer says so (person_request.py); website input
+    # doesn't.
+    inside = {
+        t["name"]
+        for t in answers[2]["result"]["tools"]
+        if t.get("_meta") == {"alysis": {"ownComputer": True}}
+    }
+    assert "computer_observe" in inside
+    # Pointer and keyboard input can land in the browser's window on the one desktop.
+    assert not inside & {"computer_click", "computer_type", "computer_key", "computer_scroll"}
+    if "browser_click" in names:
+        assert "browser_navigate" in inside
+        assert not inside & {"browser_click", "browser_type", "browser_fill", "browser_upload"}
 
 
 def test_a_screenshot_reaches_the_model_as_an_image_and_a_refusal_as_an_error(api):

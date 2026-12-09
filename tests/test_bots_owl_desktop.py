@@ -26,6 +26,7 @@ def test_dock_lists_installed_apps_in_order(tmp_path):
     assert [p.rsplit("/", 1)[-1].rsplit("\\", 1)[-1] for p in launchers] == [
         "files.desktop",
         "libreoffice.desktop",
+        "text.desktop",
         "terminal.desktop",
     ]
     files = (tmp_path / "files.desktop").read_text()
@@ -41,8 +42,8 @@ def test_the_bar_never_hides_or_closes_a_window_and_shows_a_clock_in_digits(tmp_
     # Closing the browser's last window would end the owl's browser.
     assert values["mouse_left"] == "activate"
     assert values["mouse_middle"] == values["mouse_right"] == "none"
-    # Digits and the zone name only: no month or day names in any one language, and no claim
-    # that the computer's time is the person's.
+    # Digits and the zone name only: no month or day names in any one language, and the zone
+    # says whose time it is (the person's once the host has told the computer, else UTC).
     clock = values["time1_format"]
     assert "%a" not in clock and "%b" not in clock and "%Z" in clock
 
@@ -51,7 +52,7 @@ def test_missing_apps_get_no_launcher(tmp_path):
     settings = write_dock(tmp_path, available=lambda path: path.endswith("xterm"))
     assert settings.read_text().count("launcher_item_app") == 1
     assert not (tmp_path / "files.desktop").exists()
-    assert len(DOCK_APPS) == 3
+    assert len(DOCK_APPS) == 4
 
 
 def test_browser_bar_button_asks_the_controller_and_starts_no_browser(tmp_path):
@@ -86,4 +87,4 @@ def test_shared_cloud_dock_opens_managed_chrome_via_request(tmp_path):
     assert "Name=Google Chrome" in launcher
     assert "Icon=google-chrome" in launcher
     assert f"Exec=/usr/bin/touch {request}" in launcher
-    assert settings.read_text().count("launcher_item_app") == 4
+    assert settings.read_text().count("launcher_item_app") == 5

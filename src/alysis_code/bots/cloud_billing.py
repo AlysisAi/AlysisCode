@@ -40,7 +40,8 @@ class CloudCreditsExhausted(BillingUnavailable):
 
 
 class CloudBilling:
-    def __init__(self, url, key, *, client=None):
+    def __init__(self, url, key, *, client=None, function="/rest/v1/rpc/cloud_computer_billing"):
+        """``key`` is None where ``client`` signs in by itself."""
         parsed = urlsplit(url)
         if (
             parsed.scheme != "https"
@@ -51,10 +52,10 @@ class CloudBilling:
             or parsed.fragment
         ):
             raise ValueError("Use an HTTPS Cloud billing service URL.")
-        if not isinstance(key, str) or not key:
+        if not (isinstance(key, str) and key or key is None and client is not None):
             raise ValueError("Cloud billing requires a controller credential.")
-        self._url = url.rstrip("/") + "/rest/v1/rpc/cloud_computer_billing"
-        self._key = key
+        self._url = url.rstrip("/") + function
+        self._headers = {"apikey": key, "Authorization": "Bearer " + key} if key else {}
         self._client = client or httpx.Client(timeout=5, follow_redirects=False)
 
     def close(self):
@@ -75,11 +76,7 @@ class CloudBilling:
             # The database returns its original receipt, without another debit.
             for attempt in range(2):
                 try:
-                    response = self._client.post(
-                        self._url,
-                        json=body,
-                        headers={"apikey": self._key, "Authorization": "Bearer " + self._key},
-                    )
+                    response = self._client.post(self._url, json=body, headers=self._headers)
                     response.raise_for_status()
                     value = response.json()
                     if value.get("schema_version") != 1 or type(value.get("can_run")) is not bool:
@@ -149,6 +146,11 @@ class BillingSession:
         self._lock = threading.Lock()
         self._ended = False
         self.running = running
+
+    @property
+    def active(self):
+        """Whether this computer's time is being metered now."""
+        return not (self._stop.is_set() or self._ended)
 
     def _confirmed_running(self):
         try:

@@ -51,14 +51,24 @@ from . import alysis_cloud as cloud
 from .config import (
     AppConfig,
     clear_persisted_profile_key,
+    config_transaction,
     load_persisted_profile_keys,
+    resolve_profile_api_key,
     save_config,
     save_persisted_profile_key,
 )
 from .device_identity import get_installation_id
 from .host_browser import is_wsl, open_url
 from .profile_presets import canonical_model_alias_for_preset, get_preset, make_profile_from_preset
-from .profiles import ProfileSpec, add_profile, get_profile, set_active_profile
+from .profiles import (
+    DEFAULT_OPENAI_BASE_URL,
+    STOCK_PROFILE_NAME,
+    ProfileSpec,
+    add_profile,
+    get_profile,
+    list_profiles,
+    set_active_profile,
+)
 
 # Matches the server-side device-code expiry (15 min) so we poll until the code
 # itself dies rather than giving up while the user is still signing in.
@@ -82,6 +92,9 @@ class LoginResult:
     profile_name: str
     base_url: str
     model: str
+    # Whether the account is what the agent thinks with now. Signing in leaves a source the
+    # person chose as it is.
+    active: bool = True
 
 
 @dataclass(frozen=True)
@@ -118,6 +131,12 @@ class AccountProfile:
     avatar_url: str | None
 
 
+KEPT_SOURCE_NOTE = (
+    "Your model stays as it is. To think with your Alysis plan instead, run "
+    f"`alysis profile use {cloud.PROFILE_KEY}`."
+)
+
+
 class AccountProfileError(RuntimeError):
     """A profile change that did not happen; ``reason`` is a stable code for callers."""
 
@@ -136,11 +155,16 @@ def login(
     browser_opener: Callable[[str], bool] | None = None,
     output_write: Callable[[str], None] | None = None,
     use_code: bool = False,
+    choose_source: bool = False,
 ) -> LoginResult:
     """Sign in and persist the resulting gateway key.
 
     The browser sign-in is used when a browser on this computer can reach it; ``use_code``
     (``alysis login --device``) asks for the code page instead.
+
+    Signing in never changes the model or the AI source the person chose: only where nothing
+    was chosen yet does the account become the first source. ``choose_source`` is for the setup
+    screens where picking Alysis as the AI to use is what the person just did.
     """
     writer = output_write or (lambda _msg: None)
 
@@ -171,11 +195,13 @@ def login(
         key = _poll_for_key(grant, timeout_s=timeout_s)
 
     try:
-        # Create + activate the profile first (this saves config); only then
-        # persist the key, so a save failure never leaves a stored key pointing
-        # at an unconfigured profile. resolve_api_key then returns the gateway
-        # key as the Bearer for the `alysis` profile (no other wiring).
-        result = _activate_alysis_profile(cfg, email=None)
+        # Save the profile first; only then persist the key, so a save failure never
+        # leaves a stored key pointing at an unconfigured profile. resolve_api_key then
+        # returns the gateway key as the Bearer for the `alysis` profile (no other wiring).
+        if choose_source:
+            result = _activate_alysis_profile(cfg, email=None)
+        else:
+            result = _connect_alysis_profile()
         save_persisted_profile_key(cloud.PROFILE_KEY, key)
     except OSError as exc:
         raise AlysisLoginError(f"Logged in, but couldn't save your session locally: {exc}") from exc
@@ -1062,6 +1088,15 @@ def account_model_catalog(key: str) -> list[dict[str, Any]] | None:
     (the rule of billing_with_model_availability). Without one (Free, or the plan couldn't be
     read) the gateway's own listing for this key is the catalog. None when neither was read.
     """
+    rows = account_model_rows(key)
+    if rows is None:
+        return None
+    return [{name: value for name, value in row.items() if name != "plan"} for row in rows]
+
+
+def account_model_rows(key: str) -> list[dict[str, Any]] | None:
+    """``account_model_catalog`` with what the plan says of each model (its tier, its rates, what
+    it reads) under ``plan``: None where no plan catalog names the model."""
     from .account_images import picture_models
     from .profile_presets import model_display_name
 
@@ -1090,13 +1125,14 @@ def account_model_catalog(key: str) -> list[dict[str, Any]] | None:
                     "model": row["model"],
                     "label": row.get("label") or model_display_name(row["model"]),
                     "unavailable": unavailable,
+                    "plan": row,
                 }
             )
         return rows
     if served is None:
         return None
     return [
-        {"model": model, "label": model_display_name(model), "unavailable": None}
+        {"model": model, "label": model_display_name(model), "unavailable": None, "plan": None}
         for model in served
     ]
 
@@ -1704,6 +1740,77 @@ def _activate_alysis_profile(cfg: AppConfig, *, email: str | None) -> LoginResul
     supported choices. Retired Free DeepSeek ids are remapped to
     `glm-5.3-flash` via the preset's model_aliases, including on re-login.
     """
+    profile = _alysis_profile(cfg)
+    add_profile(cfg, profile)
+    _make_active(cfg, profile)
+    save_config(cfg)
+
+    return LoginResult(
+        email=email,
+        profile_name=profile.name,
+        base_url=profile.base_url,
+        model=profile.default_model,
+    )
+
+
+def _connect_alysis_profile() -> LoginResult:
+    """Save the account's profile beside the others, leaving the chosen source as it is.
+
+    A browser sign-in can stay open for minutes while a setting changes elsewhere, so the saved
+    config is read again and changed in one locked step, never written from the copy the sign-in
+    started with.
+    """
+    with config_transaction() as saved:
+        profile = _alysis_profile(saved)
+        add_profile(saved, profile)
+        if not ai_source_chosen(saved):
+            _make_active(saved, profile)
+        active = str((saved.extra_fields or {}).get("active_profile") or "").strip()
+    return LoginResult(
+        email=None,
+        profile_name=profile.name,
+        base_url=profile.base_url,
+        model=profile.default_model,
+        active=active == profile.name,
+    )
+
+
+def ai_source_chosen(cfg: AppConfig) -> bool:
+    """Whether the person already chose what the agent thinks with, working right now or not.
+
+    Nothing is chosen only in a config nobody has set up: the one profile every config starts
+    with, on its stock address, with no model, no key of its own and no outside agent. A chosen
+    source whose key is missing today (an environment variable another shell sets, a sign-in
+    that ran out) is still the person's choice.
+    """
+    if cfg.execution.backend != "native" or cfg.execution.runtime:
+        return True
+    profiles = list_profiles(cfg)
+    active = str((cfg.extra_fields or {}).get("active_profile") or "").strip()
+    stock = [profile for profile in profiles if profile.name == STOCK_PROFILE_NAME]
+    if active != STOCK_PROFILE_NAME or not stock:
+        return any(profile.name == active for profile in profiles)
+    others = [p for p in profiles if p.name not in {STOCK_PROFILE_NAME, cloud.PROFILE_KEY}]
+    profile = stock[0]
+    return bool(
+        others
+        or profile.base_url.rstrip("/") != DEFAULT_OPENAI_BASE_URL.rstrip("/")
+        or profile.default_model
+        or str(getattr(cfg, "model", "") or "").strip()
+        or resolve_profile_api_key(cfg, profile.name).key
+    )
+
+
+def _make_active(cfg: AppConfig, profile: ProfileSpec) -> None:
+    set_active_profile(cfg, profile.name)
+    # Hosted account access uses the native agent loop. Keep configured
+    # delegated runtimes available, but stop routing this session through one.
+    cfg.execution.backend = "native"
+    cfg.execution.runtime = None
+
+
+def _alysis_profile(cfg: AppConfig) -> ProfileSpec:
+    """The account's profile as a sign-in saves it, with the model the person chose on it."""
     preset = get_preset(cloud.PROFILE_KEY)
     if preset is not None:
         profile = make_profile_from_preset(preset, name=cloud.PROFILE_KEY)
@@ -1718,7 +1825,7 @@ def _activate_alysis_profile(cfg: AppConfig, *, email: str | None) -> LoginResul
 
     # Always pin to the live gateway URL (env-overridable for tests); keep the
     # user's chosen model.
-    profile = ProfileSpec(
+    return ProfileSpec(
         name=profile.name,
         protocol=profile.protocol,
         base_url=cloud.gateway_base_url(),
@@ -1734,21 +1841,6 @@ def _activate_alysis_profile(cfg: AppConfig, *, email: str | None) -> LoginResul
         web_search_adapter=profile.web_search_adapter,
         web_search_model=profile.web_search_model,
         notes=profile.notes,
-    )
-
-    add_profile(cfg, profile)
-    set_active_profile(cfg, profile.name)
-    # Hosted account access uses the native agent loop. Keep configured
-    # delegated runtimes available, but stop routing this session through one.
-    cfg.execution.backend = "native"
-    cfg.execution.runtime = None
-    save_config(cfg)
-
-    return LoginResult(
-        email=email,
-        profile_name=profile.name,
-        base_url=profile.base_url,
-        model=profile.default_model,
     )
 
 

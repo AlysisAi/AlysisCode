@@ -57,7 +57,7 @@
 
 **Open and affordable.** Plans from $1, on an open-source Apache-2.0 engine you can read, change and run yourself.
 
-Shell commands run in a sandbox by default. Verification commands also default to strict sandboxing: strict mode refuses execution when no backend is available. Work that reaches other people, pays, publishes or deletes waits for your approval. [How permissions work](https://alysiscode.com/docs/safety/approval-prompts) · [Shell sandbox](https://github.com/AlysisAi/AlysisCode/blob/main/docs/shell_sandbox.md)
+Shell commands run in a sandbox by default. Verification commands also default to strict sandboxing: strict mode refuses execution when no backend is available. Work that reaches other people, pays, publishes or deletes waits for your approval, unless you choose Full access. New owls in the desktop app start with Full access, and one setting makes them ask first. [How permissions work](https://alysiscode.com/docs/safety/approval-prompts) · [Shell sandbox](https://github.com/AlysisAi/AlysisCode/blob/main/docs/shell_sandbox.md)
 
 ## Get started
 

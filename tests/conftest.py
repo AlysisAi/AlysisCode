@@ -13,7 +13,11 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import httpx
 import pytest
 
-from alysis_code.mcp.oauth import build_pkce_challenge
+# Saving a key or a sign-in encrypts it with the operating system's keyring where there is one.
+# Tests never read or write the real one; a test of the keyring brings its own.
+os.environ.setdefault("PYTHON_KEYRING_BACKEND", "keyring.backends.null.Keyring")
+
+from alysis_code.mcp.oauth import build_pkce_challenge  # noqa: E402
 
 
 @pytest.fixture

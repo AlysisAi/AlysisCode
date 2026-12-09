@@ -37,6 +37,7 @@ _CREDENTIAL_FILE_NAMES = {
     "dockerconfigjson",
     "kubeconfig",
     "netrc",
+    "saved_keys.json",
     "service-account.json",
     "service_account.json",
 }

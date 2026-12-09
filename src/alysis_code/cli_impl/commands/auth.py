@@ -160,7 +160,9 @@ def login_connection_interactively(
             raise typer.Exit(code=1) from exc
         who = f" as [bold]{result.email}[/bold]" if result.email else ""
         output.print(f"[green]Logged in{who}.[/green] Your Alysis Code account is connected.")
-        if result.model:
+        if not result.active:
+            output.print(account_login.KEPT_SOURCE_NOTE)
+        elif result.model:
             output.print(
                 f"Active profile: [bold]{result.profile_name}[/bold] · default model: "
                 f"[bold]{result.model}[/bold]"
@@ -591,8 +593,17 @@ def auth_login(
         "--switch-account",
         help="Connect a different account without disconnecting the current account first.",
     ),
+    use: bool = typer.Option(
+        False,
+        "--use",
+        help="Also use it from now on, in place of the model you chose.",
+    ),
 ) -> None:
-    """Connect a provider subscription and activate it in Alysis Code."""
+    """Connect a provider subscription.
+
+    The model you chose stays. The subscription becomes what Alysis uses when you haven't chosen
+    one yet, or with --use.
+    """
 
     cfg = _patchable("load_config", load_config)()
     resolved = _cli_runtime_id(cfg, runtime_id)
@@ -612,7 +623,7 @@ def auth_login(
             )
             if not status.connected:
                 raise ProviderAuthError(status.detail or "Authentication failed.")
-            _activate_direct_provider(cfg, resolved, adapter)
+            used = _connect_direct_provider(cfg, resolved, adapter, use=use)
             _patchable("save_config", save_config)(cfg)
         except ProviderAuthError as exc:
             console.print(f"[red]Authentication failed:[/red] {exc}")
@@ -622,6 +633,8 @@ def auth_login(
             "[dim]Alysis Code stores refreshable credentials in its encrypted provider vault "
             "and keeps the native agent/TUI active.[/dim]"
         )
+        if not used:
+            console.print("Your model stays as it is. To use this account instead:")
         console.print(
             "[dim]Choose the subscription model and reasoning effort in "
             "`/config` → Default model.[/dim]"
@@ -690,7 +703,7 @@ def login_provider_interactively(
 ) -> None:
     """Run a provider login flow from the unified login entry point."""
 
-    auth_login(runtime_id=runtime_id, device_code=device_code, switch_account=False)
+    auth_login(runtime_id=runtime_id, device_code=device_code, switch_account=False, use=False)
 
 
 def _cli_runtime_id(cfg: AppConfig, requested: str | None) -> str:
@@ -753,7 +766,27 @@ def _active_auth_provider(cfg: AppConfig) -> str | None:
         return None
 
 
-def _activate_direct_provider(cfg: AppConfig, provider_id: str, adapter: object) -> None:
+def _connect_direct_provider(
+    cfg: AppConfig, provider_id: str, adapter: object, *, use: bool
+) -> bool:
+    """Save a connected account's profile, and say whether it is what Alysis uses now.
+
+    Signing in to an account never takes the place of what the person chose: it does only when
+    they ask for that, were already using this account, or never chose anything.
+    """
+    from ...account_login import ai_source_chosen
+
+    chosen = _active_auth_provider(cfg) != provider_id and ai_source_chosen(cfg)
+    if use or not chosen:
+        _activate_direct_provider(cfg, provider_id, adapter)
+        return True
+    _save_direct_provider(cfg, provider_id, adapter)
+    return False
+
+
+def _save_direct_provider(
+    cfg: AppConfig, provider_id: str, adapter: object
+) -> tuple[ProfileSpec, Any]:
     models = adapter.list_models(refresh=True)  # type: ignore[attr-defined]
     if not models:
         raise ProviderAuthError("The connected account did not advertise any available models.")
@@ -783,6 +816,11 @@ def _activate_direct_provider(cfg: AppConfig, provider_id: str, adapter: object)
         cache_capability=(existing_profile.cache_capability if preserve_existing else None),
     )
     add_profile(cfg, profile, allow_auth_profile_update=True)
+    return profile, models
+
+
+def _activate_direct_provider(cfg: AppConfig, provider_id: str, adapter: object) -> None:
+    profile, models = _save_direct_provider(cfg, provider_id, adapter)
     set_active_profile(cfg, profile.name)
     cfg.execution.backend = "native"
     cfg.execution.runtime = None

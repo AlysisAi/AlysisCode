@@ -564,6 +564,13 @@ DOCK_NAMES = {
         "fr": "Terminal",
         "zh_CN": "终端",
     },
+    "Text editor": {
+        "de": "Texteditor",
+        "el": "Επεξεργαστής κειμένου",
+        "es": "Editor de texto",
+        "fr": "Éditeur de texte",
+        "zh_CN": "文本编辑器",
+    },
     "Browser": {
         "de": "Browser",
         "el": "Περιηγητής",
@@ -583,6 +590,8 @@ def desktop_names(title):
 DOCK_APPS = (
     ("files", "Files", "folder", ["/usr/bin/pcmanfm", "/workspace"]),
     ("libreoffice", "LibreOffice", "libreoffice-startcenter", ["/usr/bin/libreoffice", "--nologo"]),
+    # A plain text editor, for notes, code and any file LibreOffice would turn into a document.
+    ("text", "Text editor", "org.xfce.mousepad", ["/usr/bin/mousepad"]),
     (
         "terminal",
         "Terminal",
@@ -671,8 +680,8 @@ mouse_right = none
 mouse_scroll_up = none
 mouse_scroll_down = none
 
-# Digits only, in any language; the zone name says whose time it is (the computer's, not the
-# person's).
+# Digits only, in any language, with the zone's name: the person's time zone once the host has
+# told the computer (TZ), else UTC, and the name says which.
 time1_format = %H:%M %Z
 time1_font = DejaVu Sans 9
 clock_font_color = #ffffff 85
@@ -941,7 +950,7 @@ class Computer:
             "HOME": "/tmp/home",
             # The outer launcher supplies the selected locale to this private namespace.
             "LANG": os.environ.get("LANG", "C.UTF-8"),
-            **{key: os.environ[key] for key in ("LC_ALL", "LANGUAGE") if key in os.environ},
+            **{key: os.environ[key] for key in ("LC_ALL", "LANGUAGE", "TZ") if key in os.environ},
         }
         # Before any application starts, so commands and dock apps share the same settings.
         self.package_indexes, self.package_relay = package_installs(self.env)

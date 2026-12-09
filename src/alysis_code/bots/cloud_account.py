@@ -102,7 +102,9 @@ def desktop_access(
     try:
         key = key_loader().get(alysis_cloud.PROFILE_KEY)
         value = discover(key, client=client)
-        if connect and value["status"] == "available" and value.get("address"):
+        # The account's own desktop app, whatever its plan: what each service lets the key do is that
+        # service's to say.
+        if connect:
             from cryptography.hazmat.primitives import hashes, serialization
             from cryptography.hazmat.primitives.asymmetric import padding, rsa
 

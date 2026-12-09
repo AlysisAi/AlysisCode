@@ -202,8 +202,11 @@ def test_setup_wizard_can_persist_api_key(monkeypatch, tmp_path: Path) -> None:
     )
     assert result.exit_code == 0
 
-    credentials = json.loads((tmp_path / "cfg" / "credentials.json").read_text(encoding="utf-8"))
-    assert credentials["profile_keys"]["openai-responses"] == "persisted-key"
+    # The key itself is in the protected store; the plain file only says that there is one.
+    credentials = (tmp_path / "cfg" / "credentials.json").read_text(encoding="utf-8")
+    assert list(json.loads(credentials)["protected_keys"]) == ["openai-responses"]
+    for saved in (tmp_path / "cfg").iterdir():
+        assert b"persisted-key" not in saved.read_bytes(), saved.name
 
     show = runner.invoke(alysis_app, ["config", "show"], env=_env(tmp_path))
     assert show.exit_code == 0

@@ -89,6 +89,11 @@ def mcp_tool(schema: dict) -> dict:
     }
     if function["name"] in READ_ONLY:
         tool["annotations"] = {"readOnlyHint": True}
+    meta = schema.get("_meta")
+    if isinstance(meta, dict) and meta:
+        # What the computer host says about the tool (host.OWN_COMPUTER_META): an owl host that
+        # vouches for the person's own request runs these without a card (person_request.py).
+        tool["_meta"] = meta
     return tool
 
 

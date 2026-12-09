@@ -12,7 +12,7 @@ This report is generated from `docs/generated/ide_cli_parity_matrix.json` and th
 | `experimental_with_gate` | 0 |
 | `implemented_in_bridge_only` | 48 |
 | `implemented_in_extension` | 309 |
-| `intentionally_cli_only` | 50 |
+| `intentionally_cli_only` | 51 |
 | `not_applicable_to_ide` | 28 |
 | `planned_for_protocol` | 0 |
 
@@ -20,7 +20,7 @@ This report is generated from `docs/generated/ide_cli_parity_matrix.json` and th
 
 - Backend action metadata entries: 104
 - CLI chat slash commands: 34
-- CLI commands and groups: 136
+- CLI commands and groups: 137
 - IDE bridge methods: 182
 - VS Code package/chat commands: 45
 - VS Code slash commands and aliases: 38
@@ -318,7 +318,7 @@ _No entries._
 ### cli.commands.intentional_cli_only
 
 - Surface: `cli_command`
-- Features: `auth list`, `auth reasoning`, `auth status`, `config clear-api-key`, `config menu`, `config set-api-key`, `profile check`, `profile clear-key`, `profile set-key`, `server start`, `setup`, `whoami`
+- Features: `auth list`, `auth reasoning`, `auth status`, `config clear-api-key`, `config menu`, `config set-api-key`, `profile check`, `profile clear-key`, `profile protect-keys`, `profile set-key`, `server start`, `setup`, `whoami`
 - Rationale: These commands are terminal setup/maintenance, provider-account inspection, legacy asset migration, local sandbox image management, server startup, or secret mutation flows; they must not be terminal-scraped or accept unsafe inline secrets through IDE protocol params.
 
 ### cli.commands.chat_messaging

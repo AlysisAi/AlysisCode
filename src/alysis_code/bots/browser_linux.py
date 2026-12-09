@@ -21,7 +21,7 @@ from ..ide.managed_browser import BrowserCancelledError, ManagedBrowserConfig, M
 from .browser import BrowserStartupCleanupError
 from .cloud_browser import OPERATIONS
 from .computer import LinuxScreenCapture
-from .computer_locale import locale_environment
+from .computer_locale import locale_environment, time_zone_environment
 from .desktop_worker import TINT2_SETTINGS, WALLPAPER, desktop_exec, desktop_names
 from .files import MAX_FILE_BYTES
 from .human_input import HumanInput
@@ -86,7 +86,12 @@ class LinuxBrowserComputer:
         self._stop_watching = threading.Event()
         self.lifetime = "Temporary browser. Idle shutdown clears tabs and browser storage."
         root = Path(self._directory.name)
-        env = {"PATH": "/usr/bin:/bin", "HOME": str(root), **locale_environment(language)}
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(root),
+            **locale_environment(language),
+            **time_zone_environment(),
+        }
         read_fd, write_fd = os.pipe()
         try:
             from .browser_trust import PrivateBrowserLauncher, prepare_system_trust

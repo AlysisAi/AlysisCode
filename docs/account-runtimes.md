@@ -31,6 +31,9 @@ alysis auth login openai-codex
 alysis config menu
 ```
 
+The model you use now stays. Alysis uses the subscription when you haven't chosen a model yet, when
+you choose one of its models, or when you connect it with `--use`.
+
 The `openai-codex` connection ID and `chatgpt-codex` profile name are retained for
 compatibility. The current adapter uses browser sign-in for Alysis. Its
 `--device-code` option is unsupported. Under WSL, the browser callback must reach

@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from .computer_locale import time_zone_name
 from .desktop_linux import DesktopError, OfflineLinuxDesktop
 from .files import FILE_CHUNK_BYTES, MAX_FILE_BYTES
 from .models import FileInput
@@ -361,6 +362,11 @@ def serve(session, *, memory_sleep=False, language=None):
                             if browser is not None:
                                 raise ValueError("Browser already started.")
                             language = args.get("language") or language
+                            # The person's time zone, before the desktop and its browser start, so
+                            # the clock, the apps and the owl's commands show their time.
+                            zone = time_zone_name(args.get("time_zone"))
+                            if zone and desktop is None:
+                                os.environ["TZ"] = zone
                             ensure_desktop(shared=True)
                             browser = BrowserBridge(
                                 session,

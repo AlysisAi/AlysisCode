@@ -653,6 +653,50 @@ def profile_clear_key(name: str = typer.Argument(..., help="Profile name.")) -> 
     _console().print(f"No stored API key found for profile {name}.")
 
 
+@profile_app.command("protect-keys")
+def profile_protect_keys(
+    remove_plain: bool = typer.Option(
+        False,
+        "--remove-plain",
+        help="Also take each key out of the plain file once the protected store holds it.",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit a JSON object."),
+) -> None:
+    """Copy the API keys saved in the plain credentials file into the protected store.
+
+    Each copy is checked. The plain file stays as it is, for earlier versions on this computer,
+    unless --remove-plain is given.
+    """
+    from ...config import protect_persisted_profile_keys
+
+    console = _console()
+    try:
+        result = protect_persisted_profile_keys(remove_plain=remove_plain)
+    except ConfigError as exc:
+        console.print(f"[red]Profile error:[/red] {exc}")
+        raise typer.Exit(code=2) from exc
+    if json_output:
+        typer.echo(
+            json.dumps(
+                {
+                    "protected": list(result.protected),
+                    "removed_from_plain": list(result.removed_from_plain),
+                },
+                sort_keys=True,
+            )
+        )
+        return
+    if not result.protected:
+        console.print("No API keys are saved in the plain file.")
+        return
+    console.print(f"Protected the API keys of: {', '.join(result.protected)}.")
+    if not result.removed_from_plain:
+        console.print(
+            "[dim]The plain file still has them, for earlier versions on this computer. "
+            "Run again with --remove-plain to take them out.[/dim]"
+        )
+
+
 @profile_app.command("check")
 def profile_check(
     name: str = typer.Argument(..., help="Profile name or preset key."),

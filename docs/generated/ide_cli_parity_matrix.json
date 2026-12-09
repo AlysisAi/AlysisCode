@@ -679,6 +679,7 @@
         "config set-api-key",
         "profile check",
         "profile clear-key",
+        "profile protect-keys",
         "profile set-key",
         "server start",
         "setup",

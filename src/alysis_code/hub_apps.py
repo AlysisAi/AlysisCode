@@ -308,17 +308,54 @@ def _catalog_from(app: str, listing: dict[str, Any]) -> dict[str, Any]:
     return catalog
 
 
+_APP_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+MAX_EXCLUDED_APPS = 64
+
+
+def hub_app_id(value: str) -> str:
+    """An app's id as a host names it to leave the app out: the broker's id, case-folded."""
+    return value.strip().casefold()
+
+
+def excluded_hub_apps(value: Any) -> frozenset[str]:
+    """The apps a host leaves out of one session (``hub_apps_exclude``), or ValueError.
+
+    A host leaves an app out when its own rules for the session go further than the app's tools
+    can keep to (an owl whose GitHub is off, or limited to some repositories): the app's tools
+    must not reach that session at all."""
+    if value is None:
+        return frozenset()
+    if not isinstance(value, list | tuple) or len(value) > MAX_EXCLUDED_APPS:
+        raise ValueError("hub_apps_exclude must be a list of at most 64 app ids.")
+    apps: set[str] = set()
+    for item in value:
+        if not isinstance(item, str) or not _APP_ID.fullmatch(hub_app_id(item)):
+            raise ValueError("hub_apps_exclude must name apps by their ids.")
+        apps.add(hub_app_id(item))
+    return frozenset(apps)
+
+
 def load_hub_catalogs(
-    client: HubAppsClient | None = None, *, now: Callable[[], float] = time.monotonic
+    client: HubAppsClient | None = None,
+    *,
+    now: Callable[[], float] = time.monotonic,
+    exclude: frozenset[str] = frozenset(),
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """The signed-in account's connected apps, bound with each tool's effect, and a status the
-    session reports (``hub_apps``). Failing to load never fails the session: it has no apps."""
+    session reports (``hub_apps``). Failing to load never fails the session: it has no apps.
+
+    ``exclude`` names apps the host leaves out of this session (``excluded_hub_apps``): their
+    tools are never listed or loaded for it, and the status counts them under ``excluded``."""
     try:
         client = client or HubAppsClient.from_saved_account(timeout_s=_LOAD_TIMEOUT_S)
         listed = client.connections()
         grouped: dict[str, list[dict[str, Any]]] = {}
+        left_out: set[str] = set()
         for row in listed.get("connections") or []:
             if isinstance(row, dict) and isinstance(row.get("app"), str):
+                if hub_app_id(row["app"]) in exclude:
+                    left_out.add(hub_app_id(row["app"]))
+                    continue
                 grouped.setdefault(row["app"], []).append(row)
         # Only the broker can say which provider identity is selected. Old brokers
         # cannot pin calls. A public app added without a sign-in has no identity.
@@ -335,8 +372,9 @@ def load_hub_catalogs(
             if len(active) == 1:
                 chosen[app] = active[0]
         apps = sorted(chosen)[:MAX_HUB_APPS]
+        excluded = {"excluded": len(left_out)} if left_out else {}
         if not apps:
-            return [], {"loaded": 0, "allowance": listed.get("allowance")}
+            return [], {"loaded": 0, **excluded, "allowance": listed.get("allowance")}
         key = client._key  # noqa: SLF001 - the cache belongs to one account.
 
         def tools(app: str) -> dict[str, Any]:
@@ -382,6 +420,7 @@ def load_hub_catalogs(
         return catalogs, {
             "loaded": len(catalogs),
             **({"failed": failed} if failed else {}),
+            **excluded,
             "allowance": listed.get("allowance"),
         }
     except HubAppsError as exc:
