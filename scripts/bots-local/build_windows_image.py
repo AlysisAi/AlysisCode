@@ -218,6 +218,10 @@ def cloud_config(agent: str, service: str, setup: str, inventory: dict) -> dict:
             "hsetroot",
             "pcmanfm",
             "xterm",
+            # A plain text editor (GTK 3, so its window elements reach owls too), and the time
+            # zone database the clock reads the person's zone from.
+            "mousepad",
+            "tzdata",
             "x11vnc",
             "adwaita-icon-theme",
             "libreoffice-writer",

@@ -180,6 +180,7 @@ from ..permission_policy import (
     PolicyEffect,
     default_permission_policy_path,
 )
+from ..person_request import OwnComputerGrant, PersonRequestError, own_computer_grant
 from ..personas import (
     BUILTIN_PERSONAS,
     DEFAULT_PERSONA,
@@ -363,6 +364,7 @@ CHAT_SEND_ALLOWED_FIELDS = frozenset(
         "image_paths",
         "context_blocks",
         "host_context",
+        "person_request",
         "skill",
         "explicit_plugin_skill",
         "host_image",
@@ -400,6 +402,7 @@ RUN_START_SESSION_FIELDS = frozenset(
         "google_mcp",
         "connector_mcp",
         "hub_apps",
+        "hub_apps_exclude",
     }
 )
 RUN_START_TURN_FIELDS = CHAT_SEND_ALLOWED_FIELDS - {"session_id", "task_relation"}
@@ -1912,6 +1915,7 @@ class StdioBridge(JsonLineBridge):
         with attribution.phase("config"):
             cfg = clone_cfg(load_config())
             if computer_use_destination is None:
+                _apply_session_profile(cfg, params, request_id=request.id)
                 _apply_config_overrides(cfg, params, request_id=request.id)
             else:
                 _apply_computer_use_route_overrides(
@@ -2033,12 +2037,18 @@ class StdioBridge(JsonLineBridge):
         # signed-in account's connected apps itself and runs their calls with the account's own
         # key; the app only asks for them. Failing to load them never fails the session: the
         # result says why (hub_apps).
+        # hub_apps_exclude leaves named apps out of this session entirely: the host's own rules
+        # for it go further than those apps' tools can keep to.
         hub_status: dict[str, Any] | None = None
+        try:
+            hub_exclude = hub_apps.excluded_hub_apps(params.get("hub_apps_exclude"))
+        except ValueError as exc:
+            raise ProtocolError("invalid_field", str(exc), request_id=request.id) from exc
         if (
             _optional_bool(params, "hub_apps", default=False, request_id=request.id)
             and not sensitive_media
         ):
-            hub_catalogs, hub_status = hub_apps.load_hub_catalogs()
+            hub_catalogs, hub_status = hub_apps.load_hub_catalogs(exclude=hub_exclude)
             connector_mcp = [*connector_mcp, *hub_catalogs]
         if mode == "readonly":
             connector_mcp = [
@@ -2874,6 +2884,12 @@ class StdioBridge(JsonLineBridge):
             host_context = host_context_param(params.get("host_context"))
         except HostContextError as exc:
             raise ProtocolError("invalid_field", str(exc), request_id=request.id) from exc
+        try:
+            # The host vouches that the person's own request started this turn, and names what
+            # that permits inside the owl's own computer (person_request.py).
+            own_computer = own_computer_grant(params.get("person_request"))
+        except PersonRequestError as exc:
+            raise ProtocolError("invalid_field", str(exc), request_id=request.id) from exc
         raw_idempotency_key = params.get("idempotency_key")
         if raw_idempotency_key is not None and not isinstance(raw_idempotency_key, str):
             raise ProtocolError(
@@ -2895,6 +2911,8 @@ class StdioBridge(JsonLineBridge):
         }
         if host_context:
             queue_payload["host_context"] = host_context
+        if own_computer is not None:
+            queue_payload["own_computer_grant"] = own_computer.to_payload()
         if selected is not None:
             queue_payload["explicit_plugin_skill"] = selected
         if task_relation is not None:
@@ -4076,8 +4094,15 @@ class StdioBridge(JsonLineBridge):
             except ProtocolError:
                 task_relation = None
                 valid_task_relation = False
+            try:
+                queued_grant = OwnComputerGrant.from_payload(payload.get("own_computer_grant"))
+                valid_grant = True
+            except PersonRequestError:
+                queued_grant = None
+                valid_grant = False
             if (
                 not valid_task_relation
+                or not valid_grant
                 or not isinstance(message, str)
                 or not isinstance(context_prompt, str)
                 or not _is_string_list(host_context)
@@ -4189,6 +4214,7 @@ class StdioBridge(JsonLineBridge):
                     "project_folders": payload.get("project_folders"),
                     "task_relation": task_relation,
                     **({"host_context": list(host_context)} if host_context else {}),
+                    **({"own_computer_grant": queued_grant} if queued_grant else {}),
                     **(
                         {"explicit_plugin_skill": payload["explicit_plugin_skill"]}
                         if "explicit_plugin_skill" in payload
@@ -4230,11 +4256,16 @@ class StdioBridge(JsonLineBridge):
         task_relation: str | None = None,
         peer_message_id: str | None = None,
         host_context: list[str] | None = None,
+        own_computer_grant: OwnComputerGrant | None = None,
     ) -> None:
         session.surface.with_job(job.job_id)
         if peer_message_id is None:
             session.agent_session.memory_scope = memory_scope
             session.agent_session.project_folders = project_folders or []
+        # Set for every turn, so a grant never reaches a turn the person didn't start.
+        session.agent_session.own_computer_grant = (
+            own_computer_grant if peer_message_id is None else None
+        )
         host_image_binding = job.host_image_binding
         heartbeat_stop = threading.Event()
         heartbeat_lost = threading.Event()
@@ -4634,6 +4665,7 @@ class StdioBridge(JsonLineBridge):
                 )
         finally:
             heartbeat_stop.set()
+            session.agent_session.own_computer_grant = None
             with self._state_lock:
                 # A completed/cancelled/failed job can be retained in history;
                 # the raw one-shot descriptor must never be retained with it.
@@ -5063,6 +5095,7 @@ class StdioBridge(JsonLineBridge):
                 "dynamic_context_percent_left": _float_or_none(
                     getattr(context_left, "dynamic_context_percent_left", None)
                 ),
+                "compactions_applied": _compactions_applied(session.agent_session),
             }
         used_input_tokens = int(breakdown["total_tokens"])
         return {
@@ -5086,6 +5119,7 @@ class StdioBridge(JsonLineBridge):
             "effective_input_budget": None,
             "effective_remaining_tokens": None,
             "effective_percent_left": None,
+            "compactions_applied": _compactions_applied(session.agent_session),
         }
 
     def _session_compact(self, request: ProtocolRequest) -> dict[str, Any]:
@@ -5653,12 +5687,43 @@ class StdioBridge(JsonLineBridge):
                 "config_error", "Session config is unavailable.", request_id=request.id
             )
         model = _required_str(request.params, "model", request_id=request.id)
+        profile = _optional_str(request.params, "profile", request_id=request.id)
+        extra = getattr(cfg, "extra_fields", None) or {}
+        if profile and profile != str(extra.get("active_profile") or ""):
+            return self._session_use_profile(session, profile, model, request_id=request.id)
         cfg.model = model
         base_url = _optional_str(request.params, "base_url", request_id=request.id)
         if base_url:
             _apply_config_overrides(cfg, {"base_url": base_url}, request_id=request.id)
         _refresh_agent_session_config(session.agent_session, cfg)
         session.surface.emit_status_update(mode=session.mode, model=model)
+        return _session_status_payload(session)
+
+    def _session_use_profile(
+        self, session: BridgeSession, profile: str, model: str, *, request_id: RequestId
+    ) -> dict[str, Any]:
+        """Run this one session on another saved profile. Unlike session.setProfile it saves
+        nothing: what the person uses everywhere else stays as it is."""
+        from .provider_switch import switch_session_provider
+
+        with self._state_lock:
+            _reconcile_session_job_state(session)
+            if _session_busy(session):
+                raise ProtocolError(
+                    "session_busy",
+                    "Finish or stop the current task before switching providers.",
+                    request_id=request_id,
+                )
+            # The profile as it is saved now, with this conversation's own settings.
+            cfg = clone_cfg(session.agent_session.cfg)
+            _use_saved_profile(cfg, load_config(), profile, model=model, request_id=request_id)
+            switch_session_provider(
+                session.agent_session,
+                cfg,
+                refresh=_refresh_agent_session_config,
+                persist=lambda: None,
+            )
+        session.surface.emit_status_update(mode=session.mode, model=cfg.model)
         return _session_status_payload(session)
 
     def _session_set_profile(self, request: ProtocolRequest) -> dict[str, Any]:
@@ -10492,6 +10557,50 @@ def _apply_session_sandbox_profile(
             apply_sandbox_mode_to_config(cfg, profile)
 
 
+def _apply_session_profile(cfg: Any, params: dict[str, Any], *, request_id: RequestId) -> None:
+    """session.create's profile: the saved profile this one session runs on."""
+    profile = _optional_str(params, "profile", request_id=request_id)
+    if profile:
+        model = str(params.get("model") or "").strip()
+        _use_saved_profile(cfg, cfg, profile, model=model, request_id=request_id)
+
+
+def _use_saved_profile(
+    cfg: Any, saved: Any, name: str, *, model: str, request_id: RequestId
+) -> None:
+    """Put one session's config on a saved profile, and on ``model`` when it names one."""
+    from ..profiles import (
+        SUBSCRIPTION_SELECTION_REQUIRED_KEY,
+        get_profile,
+        update_active_profile_defaults,
+    )
+
+    profile = get_profile(saved, name)
+    if profile is None:
+        raise ProtocolError(
+            "config_error", f"Unknown provider profile: {name}", request_id=request_id
+        )
+    if saved is not cfg:
+        add_profile(cfg, profile, allow_auth_profile_update=True)
+    set_active_profile(cfg, profile.name)
+    # A session on a profile runs the engine's own agent on it.
+    cfg.execution.backend = "native"
+    cfg.execution.runtime = None
+    if model and profile.auth_provider:
+        # A subscription runs only on a model the person chose, and for this session they chose
+        # this one. The effort they chose belongs to the model they chose it with.
+        effort = profile.reasoning_effort if profile.default_model == model else None
+        update_active_profile_defaults(
+            cfg,
+            default_model=model,
+            reasoning_effort=effort or "auto",
+            allow_subscription_selection=True,
+        )
+        cfg.extra_fields.pop(SUBSCRIPTION_SELECTION_REQUIRED_KEY, None)
+    if model:
+        cfg.model = model
+
+
 def _apply_config_overrides(cfg: Any, params: dict[str, Any], *, request_id: RequestId) -> None:
     model = str(params.get("model") or "").strip()
     base_url = str(params.get("base_url") or "").strip()
@@ -12231,6 +12340,14 @@ def _pinned_prefix_len(agent_session: Any, messages: list[dict[str, Any]]) -> in
         except (TypeError, ValueError):
             pinned_prefix_len = 0
     return max(0, min(pinned_prefix_len, len(messages)))
+
+
+def _compactions_applied(agent_session: Any) -> int:
+    """How many times the session's conversation has been compacted since it started."""
+    count = getattr(
+        getattr(agent_session, "conversation_compactor", None), "compactions_applied", 0
+    )
+    return count if type(count) is int and count > 0 else 0
 
 
 def _call_context_left(agent_session: Any) -> Any | None:

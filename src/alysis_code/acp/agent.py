@@ -8,12 +8,18 @@ approvals, sandbox, cancellation and redaction as the desktop app and the editor
 ACP                                   engine (IDE protocol v1)
 initialize                            capabilities of this agent
 session/new {cwd, mcpServers}         session.create (the servers are added for that session only)
+session/load {sessionId, cwd, ...}    session.create under the saved session's id, its conversation
+                                      reopened from its log (session_reopen.py) and replayed
 session/prompt                        chat.send; the reply waits for the job to end
 session/update (agent -> host)        message, reasoning and tool events
 session/request_permission (a -> h)   an approval prompt; the answer goes to approval.respond
 session/cancel                        session.cancel for the running job
 session/set_mode                      session.setMode (default = review, auto, read_only)
 session/set_config_option             "mode": session.setMode; "model": session.setModel
+
+After each model call a turn makes, the host gets ``usage_update`` with how much of the model's
+window the session's context now fills (``used``, ``size``), marked ``_meta.alysis.compacted``
+on the first one after the engine summarised the session.
 
 The mode is offered twice: as ``modes`` for hosts that predate config options, and as the
 first config option for hosts that use config options only, as the protocol asks.
@@ -39,6 +45,18 @@ from typing import Any, TextIO
 
 from .. import __version__
 from ..agent.tool_discovery import FALLBACK_UP_FRONT_SCHEMA_CHARS
+from ..ai_sources import (
+    AUTO,
+    MAXI,
+    AiSources,
+    Choice,
+    ModelNotOffered,
+    SourceCatalog,
+    SourceNotConnected,
+    credits_spent,
+    value_of,
+)
+from ..person_request import PersonRequestError, own_computer_grant
 from .errors import (
     INTERNAL_ERROR,
     INVALID_REQUEST,
@@ -46,6 +64,8 @@ from .errors import (
     PARSE_ERROR,
     AcpError,
     invalid_params,
+    session_not_found,
+    source_unavailable,
 )
 from .mcp_servers import resolve_acp_mcp_servers
 from .prompt import PROMPT_IMAGE_TYPES, PromptImage, read_prompt
@@ -58,6 +78,9 @@ MAX_LINE_CHARS = 8 * 1024 * 1024
 APPROVAL_TIMEOUT_S = 15 * 60
 # How often a running turn's job is checked when no event has arrived for it.
 JOB_POLL_S = 1.0
+# How often, and for how long at most, an ended turn's answer waits for the engine to put it away.
+SETTLE_POLL_S = 0.01
+SETTLE_S = 5.0
 FINAL_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
 # Streaming events never end a job; any other event may be the last one of a turn.
 _STREAMING_EVENTS = frozenset({"message_delta", "reasoning_delta", "tool_call_progress"})
@@ -100,8 +123,11 @@ class _Prompt:
     request_id: Any
     job_id: str
     usage_before: dict[str, Any]
+    by_model_before: list[dict[str, Any]] = field(default_factory=list)
     # The job has ended; the reply waits until every event it wrote has been sent.
     ended: dict[str, Any] | None = None
+    # When its reply goes even if the engine hasn't put the ended turn away.
+    settle_by: float | None = None
 
 
 @dataclass
@@ -114,6 +140,14 @@ class _Session:
     updates: SessionUpdates
     prompt: _Prompt | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
+    # What the host was last told of the session's context: the model calls counted then, the
+    # summaries the engine had made, and the numbers sent.
+    calls_reported: int = 0
+    summaries_reported: int = 0
+    context_sent: tuple[int, int | None] | None = None
+    # The AI source and model the host picked, when it takes sources: what ``model`` runs on.
+    choice: Choice | None = None
+    sources: AiSources | None = None
 
 
 @dataclass
@@ -196,6 +230,7 @@ class AcpAgent:
         bridge_factory: Callable[[TextIO, Callable[..., Any]], Any] = _default_bridge,
         create_session_fn: Callable[..., Any] = _default_create_session,
         model_catalog: Callable[[], tuple[str, ...]] = account_models,
+        source_catalog: SourceCatalog | None = None,
         job_poll_seconds: float = JOB_POLL_S,
     ) -> None:
         self._stdin = stdin
@@ -214,9 +249,15 @@ class AcpAgent:
         self._sessions_without_memory: set[str] = set()
         self._sessions_without_local_commands: set[str] = set()
         self._sessions_checking_replies: set[str] = set()
+        # Sessions session/load is creating again: the engine session made for each, until its
+        # conversation is reopened.
+        self._reopening: dict[str, Any] = {}
         self._create_session_fn = create_session_fn
         self._model_catalog = model_catalog
         self._catalog: tuple[str, ...] | None = None
+        self._source_catalog = source_catalog or SourceCatalog()
+        self._host_takes_sources = False
+        self._host_needs_sign_in = False
         self._job_poll_seconds = job_poll_seconds
         self._closed = threading.Event()
         self._bridge = bridge_factory(_BridgeOutput(self._from_bridge), self._create_session)
@@ -284,6 +325,7 @@ class AcpAgent:
             "initialize": self._initialize,
             "authenticate": lambda _params: {},
             "session/new": self._new_session,
+            "session/load": self._load_session,
             "session/set_mode": self._set_mode,
             "session/set_config_option": self._set_config_option,
             "session/set_model": self._set_model,
@@ -297,7 +339,7 @@ class AcpAgent:
                 raise AcpError(METHOD_NOT_FOUND, f"Unknown method: {method}")
             result = handler(params)
         except AcpError as error:
-            self._send_error(request_id, error.code, error.message)
+            self._send_error(request_id, error.code, error.message, error.data)
             return
         except BridgeError as error:
             self._send_error(request_id, INTERNAL_ERROR, error.message)
@@ -349,12 +391,15 @@ class AcpAgent:
     # ACP methods -----------------------------------------------------------------------------
 
     def _initialize(self, params: dict[str, Any]) -> dict[str, Any]:
+        capabilities = params.get("clientCapabilities")
+        self._host_takes_sources = _host_says(capabilities, "aiSources")
+        self._host_needs_sign_in = _host_says(capabilities, "aiSourcesNeedSignIn")
         return {
             "protocolVersion": ACP_PROTOCOL_VERSION,
             "agentInfo": {"name": "alysis", "title": "Alysis Code", "version": __version__},
             "authMethods": [],
             "agentCapabilities": {
-                "loadSession": False,
+                "loadSession": True,
                 "promptCapabilities": {"image": True, "audio": False, "embeddedContext": True},
                 "mcpCapabilities": {"http": True, "sse": False},
                 # How much MCP tool schema a session sends with every request, so a host can share
@@ -373,6 +418,23 @@ class AcpAgent:
                 # toolCall carries _meta.alysis.askEveryTime needs a fresh decision: no saved or
                 # session-wide grant may answer it. An MCP tool may declare its approval effect in
                 # _meta.alysis.effect; its calls then carry _meta.alysis.approval.
+                # session/prompt takes _meta.alysis.personRequest: the host vouches that the
+                # person's own request started this prompt, and names the tools of the owl's own
+                # computer it permits ({"ownComputer": {server: true | [tool, ...]}}); those
+                # calls run without a review or a card (person_request.py).
+                # session/load reopens a saved session by its id with the setup the load sends
+                # (as session/new takes it) and the conversation the engine kept, summaries
+                # included; _meta.alysis.replay false skips replaying it. contextUsage: after each model call the host gets usage_update with
+                # the context's size (used, size), with _meta.alysis.compacted on the first one
+                # after the engine summarised the session.
+                # aiSources: a host that says so in initialize's clientCapabilities
+                # (_meta.alysis.aiSources true) picks each session's AI source with its model.
+                # The model option then lists every connected source as a group, the Alysis plan
+                # first; a session starts on the plan and runs only on the source its model
+                # names; one that isn't connected is refused (errors.source_unavailable). Each
+                # session/prompt answer names the source and model that ran in _meta.alysis. With
+                # aiSourcesNeedSignIn true as well, no session runs on any source while nobody is
+                # signed in to Alysis.
                 "_meta": {
                     "alysis": {
                         "mcpToolSchemaBytes": FALLBACK_UP_FRONT_SCHEMA_CHARS,
@@ -381,28 +443,68 @@ class AcpAgent:
                         "replyCheck": True,
                         "promptContext": True,
                         "apps": True,
+                        "appsExclude": True,
                         "askEveryTime": True,
                         "mcpToolEffects": True,
                         "sessionLocalCommands": True,
+                        "ownComputerByRequest": True,
+                        "contextUsage": True,
+                        "aiSources": True,
                     }
                 },
             },
         }
 
     def _new_session(self, params: dict[str, Any]) -> dict[str, Any]:
-        cwd = params.get("cwd")
-        if not isinstance(cwd, str) or not os.path.isabs(cwd):
-            raise invalid_params("cwd must be an absolute path.")
-        workspace = Path(cwd)
-        if not workspace.is_dir():
-            raise invalid_params("cwd must be an existing folder.")
+        workspace = _workspace(params.get("cwd"))
+        reply, _session, _reopened = self._open_session(
+            f"acp-{uuid.uuid4().hex}", workspace, params
+        )
+        return reply
+
+    def _load_session(self, params: dict[str, Any]) -> dict[str, Any]:
+        session_id = params.get("sessionId")
+        if not isinstance(session_id, str) or not session_id:
+            raise invalid_params("sessionId must be the id of a session.")
+        workspace = _workspace(params.get("cwd"))
+        replay = _host_wants_replay(params.get("_meta"))
+        log = _saved_session_log(session_id)
+        if log is None:
+            raise session_not_found(session_id)
+        reply, session, reopened = self._open_session(
+            session_id, workspace, params, reopen=log, replay=replay
+        )
+        # As ACP asks: the conversation is replayed first, then the load is answered.
+        for update in _replay_updates(reopened.transcript if reopened is not None else []):
+            self._notify(session, update)
+        del reply["sessionId"]
+        return reply
+
+    def _open_session(
+        self,
+        session_id: str,
+        workspace: Path,
+        params: dict[str, Any],
+        *,
+        reopen: Path | None = None,
+        replay: bool = True,
+    ) -> tuple[dict[str, Any], _Session, Any]:
+        """Start an engine session for session/new, or for session/load under the saved id.
+
+        Either way the host's setup (instructions, memory, servers, local commands, apps) is the
+        one this request sends; a load then brings back the conversation saved under the id.
+        """
+        cwd = os.fspath(workspace)
         servers = resolve_acp_mcp_servers(params.get("mcpServers"), http=True)
         instructions = _host_instructions(params.get("_meta"))
         host_keeps_memory = _host_keeps_memory(params.get("_meta"))
         checks_replies = _host_checks_replies(params.get("_meta"))
-        wants_apps = _host_wants_apps(params.get("_meta"))
+        wants_apps, apps_excluded = _host_apps(params.get("_meta"))
         local_commands = _local_commands(params.get("_meta"))
-        session_id = f"acp-{uuid.uuid4().hex}"
+        live = self._session_or_none(session_id) if reopen is not None else None
+        if live is not None:
+            # Opened again from what was saved, with the setup this load sends.
+            self._retire(live)
         self._session_servers[session_id] = servers
         if instructions:
             self._session_instructions[session_id] = instructions
@@ -412,16 +514,28 @@ class AcpAgent:
             self._sessions_checking_replies.add(session_id)
         if not local_commands:
             self._sessions_without_local_commands.add(session_id)
+        if reopen is not None:
+            self._reopening[session_id] = None
+        sources = choice = None
+        if self._host_takes_sources:
+            sources = self._source_catalog.sources()
+            choice = _first_choice(sources)
         try:
             created = self._call(
                 "session.create",
                 {
                     "session_id": session_id,
+                    **({"profile": choice.source.profile, "model": choice.model} if choice else {}),
                     "workspace": cwd,
                     "mode": _ENGINE_MODES["default"],
                     "reasoning_trace": True,
                     "stream_reset": True,
                     **({"hub_apps": True} if wants_apps else {}),
+                    **(
+                        {"hub_apps_exclude": sorted(apps_excluded)}
+                        if wants_apps and apps_excluded
+                        else {}
+                    ),
                 },
             )
         finally:
@@ -430,6 +544,10 @@ class AcpAgent:
             self._sessions_without_memory.discard(session_id)
             self._sessions_checking_replies.discard(session_id)
             self._sessions_without_local_commands.discard(session_id)
+            engine_session = self._reopening.pop(session_id, None)
+        reopened = None
+        if reopen is not None:
+            reopened = self._reopen(session_id, engine_session, reopen, replay=replay)
         status = self._call("session.status", {"session_id": session_id})
         model = str(status.get("model") or "")
         session = _Session(
@@ -437,7 +555,9 @@ class AcpAgent:
             workspace=Path(str(created.get("workspace_root") or cwd)),
             mode_id="default",
             model=model,
-            models=self._models_with(model),
+            models=() if choice else self._models_with(model),
+            choice=choice,
+            sources=sources,
             updates=SessionUpdates(
                 Path(str(created.get("workspace_root") or cwd)), checked_answers=checks_replies
             ),
@@ -461,7 +581,35 @@ class AcpAgent:
             meta["apps"] = apps
         if meta:
             reply["_meta"] = {"alysis": meta}
-        return reply
+        return reply, session, reopened
+
+    def _reopen(self, session_id: str, engine_session: Any, log: Path, *, replay: bool) -> Any:
+        """Bring back the conversation saved under ``session_id`` into its new engine session."""
+        from ..session_reopen import reopen_session
+
+        try:
+            store_path = getattr(getattr(engine_session, "store", None), "path", None)
+            if store_path is None or Path(store_path).resolve() != log.resolve():
+                # The new session does not write where the saved one did: it would start empty.
+                raise RuntimeError("the new session's log is not the saved one")
+            return reopen_session(engine_session, transcript=replay)
+        except Exception as error:  # noqa: BLE001 - its text may carry paths
+            _log(f"session/load failed: {type(error).__name__}")
+            with suppress(BridgeError):
+                self._call("session.close", {"session_id": session_id})
+            raise AcpError(
+                INTERNAL_ERROR, "The saved conversation could not be opened again."
+            ) from None
+
+    def _retire(self, session: _Session) -> None:
+        """Close a live session of this process so it can be opened again from what was saved."""
+        with session.lock:
+            if session.prompt is not None:
+                raise invalid_params("This session is working on a prompt.")
+            with self._sessions_lock:
+                self._sessions.pop(session.session_id, None)
+        with suppress(BridgeError):
+            self._call("session.close", {"session_id": session.session_id})
 
     def _set_mode(self, params: dict[str, Any]) -> dict[str, Any]:
         self._switch_mode(self._session(params.get("sessionId")), params.get("modeId"))
@@ -494,6 +642,11 @@ class AcpAgent:
         if not isinstance(model, str) or not model.strip():
             raise invalid_params("Choose a model.")
         model = model.strip()
+        if self._host_takes_sources:
+            self._require_sign_in()
+            sources = self._source_catalog.sources()
+            self._run_on(session, _picked(sources, model), sources)
+            return
         if len(session.models) > 1 and model not in session.models:
             raise invalid_params(f"{model} is not one of this session's models.")
         status = self._call("session.setModel", {"session_id": session.session_id, "model": model})
@@ -501,13 +654,56 @@ class AcpAgent:
         if session.model not in session.models:
             session.models = (*session.models, session.model)
 
+    def _run_on(self, session: _Session, choice: Choice, sources: AiSources) -> None:
+        """Run the session on the source and model the host picked."""
+        self._require_source(choice)
+        was = session.choice
+        if was is None or was.source.profile != choice.source.profile or was.model != choice.model:
+            status = self._call(
+                "session.setModel",
+                {
+                    "session_id": session.session_id,
+                    "profile": choice.source.profile,
+                    "model": choice.model,
+                },
+            )
+            session.model = str(status.get("model") or choice.model)
+        session.choice = choice
+        session.sources = sources
+
+    def _require_sign_in(self) -> None:
+        """Where the host wants an Alysis account for every source: refused as if none were
+        connected, so it offers the sign-in."""
+        if self._host_needs_sign_in and not self._source_catalog.signed_in():
+            raise source_unavailable("notConnected", "Sign in to Alysis first.", None)
+
+    def _require_source(self, choice: Choice) -> None:
+        try:
+            self._source_catalog.require(choice.source)
+        except SourceNotConnected as error:
+            raise source_unavailable("notConnected", str(error), error.name) from None
+
+    def _ready_source(self, session: _Session, *, images: bool) -> None:
+        """Before a prompt: its source must still be connected, and Auto and Maxi choose the
+        model for what this prompt carries."""
+        choice = session.choice
+        if choice is None:
+            return
+        self._require_sign_in()
+        self._require_source(choice)
+        if choice.value in (AUTO, MAXI):
+            sources = self._source_catalog.sources()
+            self._run_on(session, _picked(sources, choice.value, images=images), sources)
+
     def _start_prompt(self, request_id: Any, params: dict[str, Any]) -> None:
         session = self._session(params.get("sessionId"))
         prompt = read_prompt(params.get("prompt"))
+        person_request = _person_request(params.get("_meta"))
         with session.lock:
             if session.prompt is not None:
                 raise invalid_params("This session is already working on a prompt.")
-            usage_before = self._usage(session)
+            self._ready_source(session, images=bool(prompt.images))
+            usage_before, by_model_before = self._usage(session)
             send: dict[str, Any] = {
                 "session_id": session.session_id,
                 "message": prompt.text,
@@ -516,6 +712,8 @@ class AcpAgent:
             if prompt.context:
                 # What the host added for the model only: context for the turn, not the request.
                 send["host_context"] = list(prompt.context)
+            if person_request is not None:
+                send["person_request"] = person_request
             if prompt.images:
                 saved = _save_prompt_images(session.workspace, prompt.images)
                 status = self._call("session.status", {"session_id": session.session_id})
@@ -530,7 +728,10 @@ class AcpAgent:
             if not job_id:
                 raise AcpError(INTERNAL_ERROR, "The engine did not start the turn.")
             session.prompt = _Prompt(
-                request_id=request_id, job_id=job_id, usage_before=usage_before
+                request_id=request_id,
+                job_id=job_id,
+                usage_before=usage_before,
+                by_model_before=by_model_before,
             )
         # The reply is sent when the job ends (see _finish_prompt).
         self._events.put({"type": "acp.check_job", "session_id": session.session_id})
@@ -552,6 +753,9 @@ class AcpAgent:
                 part for part in (kwargs.get("trusted_system_prompt_append"), instructions) if part
             )
         session = self._create_session_fn(**kwargs)
+        if session_id in self._reopening:
+            # session/load reopens this one's conversation once session.create has set it up.
+            self._reopening[session_id] = session
         if session_id in self._sessions_without_memory:
             # The host keeps this session's memory: no saved-memory context, no memory tools.
             session.memory_managed_externally = True
@@ -626,6 +830,7 @@ class AcpAgent:
         for update in session.updates.updates(event_type, payload):
             self._notify(session, update)
         if event_type not in _STREAMING_EVENTS:
+            self._report_context(session)
             self._check_job(session)
 
     def _ask_permission(self, session: _Session, payload: dict[str, Any]) -> None:
@@ -663,13 +868,32 @@ class AcpAgent:
             job = self._call("job.status", {"job_id": prompt.job_id})
         except BridgeError:
             job = {"status": "failed", "error": "The turn's state is no longer available."}
-        if job.get("status") not in FINAL_JOB_STATUSES:
+        if job.get("status") not in FINAL_JOB_STATUSES or self._settling(session, prompt):
             return
         prompt.ended = job
         # The job wrote all its events before it ended, so they are queued ahead of this marker.
         self._events.put(
             {"type": "acp.finish", "session_id": session.session_id, "job_id": prompt.job_id}
         )
+
+    def _settling(self, session: _Session, prompt: _Prompt) -> bool:
+        """Whether the engine is still putting the ended turn away, and refuses the next request for
+        the session until it has. The answer waits for that, so a host that sends its next prompt or
+        picks a model as soon as it has the answer is not told the session is busy."""
+        now = time.monotonic()
+        if prompt.settle_by is None:
+            prompt.settle_by = now + SETTLE_S
+        try:
+            status = self._call("session.status", {"session_id": session.session_id})
+        except BridgeError:
+            return False
+        if status.get("active_job") is None or now >= prompt.settle_by:
+            return False
+        again = {"type": "acp.check_job", "session_id": session.session_id}
+        timer = threading.Timer(SETTLE_POLL_S, self._events.put, [again])
+        timer.daemon = True
+        timer.start()
+        return True
 
     def _finish(self, session: _Session, job_id: Any) -> None:
         with session.lock:
@@ -679,6 +903,7 @@ class AcpAgent:
             session.prompt = None
         for update in session.updates.finish():
             self._notify(session, update)
+        self._report_context(session, turn_ended=True)
         self._finish_prompt(session, prompt, prompt.ended)
 
     def _finish_prompt(self, session: _Session, prompt: _Prompt, job: Mapping[str, Any]) -> None:
@@ -705,19 +930,69 @@ class AcpAgent:
         else:
             stop_reason = "end_turn"
         result: dict[str, Any] = {"stopReason": stop_reason}
+        by_model: list[dict[str, Any]] | None = None
         try:
-            usage, cost = _usage_delta(prompt.usage_before, self._usage(session))
+            totals, by_model = self._usage(session)
+            usage, cost = _usage_delta(prompt.usage_before, totals)
         except BridgeError:
             usage, cost = None, None
         if usage is not None:
             result["usage"] = usage
-        if cost is not None:
-            result["_meta"] = {"alysis": {"costUsd": cost}}
+        meta: dict[str, Any] = {} if cost is None else {"costUsd": cost}
+        if session.choice is not None:
+            # Which source paid for this prompt, and, on the plan, how many of its credits.
+            source = session.choice.source
+            meta["aiSource"] = {"id": source.profile, "kind": source.kind, "name": source.name}
+            meta["model"] = session.choice.model
+            spent = (
+                None
+                if by_model is None
+                else credits_spent(source, prompt.by_model_before, by_model)
+            )
+            if spent is not None:
+                meta["creditsMicrousd"] = spent
+        if meta:
+            result["_meta"] = {"alysis": meta}
         self._send({"jsonrpc": "2.0", "id": prompt.request_id, "result": result})
 
-    def _usage(self, session: _Session) -> dict[str, Any]:
-        totals = self._call("session.usage", {"session_id": session.session_id}).get("totals")
-        return dict(totals) if isinstance(totals, dict) else {}
+    def _usage(self, session: _Session) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """The session's usage so far: its totals, and the same by model."""
+        answer = self._call("session.usage", {"session_id": session.session_id})
+        totals, rows = answer.get("totals"), answer.get("by_model")
+        return (
+            dict(totals) if isinstance(totals, dict) else {},
+            [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else [],
+        )
+
+    def _report_context(self, session: _Session, *, turn_ended: bool = False) -> None:
+        """Tell the host how much of the model's window the session's context fills, after each
+        model call (ACP usage_update), and mark the first report after the engine summarised the
+        session, which a host can't tell from the numbers alone: a summary leaves the context
+        well above half of what it was."""
+        try:
+            calls = _int(
+                self._call("session.usage", {"session_id": session.session_id}).get("call_count")
+            )
+            if calls == session.calls_reported and not turn_ended:
+                return
+            session.calls_reported = calls
+            context = self._call("session.context", {"session_id": session.session_id})
+        except BridgeError:
+            return
+        used = _int(context.get("used_input_tokens"))
+        size = _int(context.get("context_window_tokens")) or _int(context.get("max_input_tokens"))
+        summaries = _int(context.get("compactions_applied"))
+        summarised = summaries > session.summaries_reported
+        if used <= 0 or (not summarised and session.context_sent == (used, size or None)):
+            return
+        session.summaries_reported = summaries
+        session.context_sent = (used, size or None)
+        update: dict[str, Any] = {"sessionUpdate": "usage_update", "used": used}
+        if size:
+            update["size"] = size
+        if summarised:
+            update["_meta"] = {"alysis": {"compacted": True}}
+        self._notify(session, update)
 
     # Helpers ---------------------------------------------------------------------------------
 
@@ -757,10 +1032,13 @@ class AcpAgent:
             }
         )
 
-    def _send_error(self, request_id: Any, code: int, message: str) -> None:
-        self._send(
-            {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
-        )
+    def _send_error(
+        self, request_id: Any, code: int, message: str, data: dict[str, Any] | None = None
+    ) -> None:
+        error: dict[str, Any] = {"code": code, "message": message}
+        if data is not None:
+            error["data"] = data
+        self._send({"jsonrpc": "2.0", "id": request_id, "error": error})
 
     def _send(self, message: dict[str, Any]) -> None:
         line = json.dumps(message, ensure_ascii=True, separators=(",", ":")) + "\n"
@@ -809,6 +1087,58 @@ MAX_HOST_INSTRUCTIONS_CHARS = 256 * 1024
 HOST_INSTRUCTIONS_HEADING = "Instructions from the app that runs this session:"
 
 
+def _workspace(cwd: Any) -> Path:
+    if not isinstance(cwd, str) or not os.path.isabs(cwd):
+        raise invalid_params("cwd must be an absolute path.")
+    workspace = Path(cwd)
+    if not workspace.is_dir():
+        raise invalid_params("cwd must be an existing folder.")
+    return workspace
+
+
+def _saved_session_log(session_id: str) -> Path | None:
+    """The log the engine saved under ``session_id``, where its sessions are kept for the
+    signed-in account's configuration, or None when it has none by that id."""
+    from ..ide import stdio_bridge
+    from ..session_reopen import saved_session_log
+    from ..session_store import resolve_sessions_dir
+
+    return saved_session_log(resolve_sessions_dir(stdio_bridge.load_config()), session_id)
+
+
+def _replay_updates(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A reopened conversation as ACP replays history: the person's messages, the answers and
+    the tool calls made, in order."""
+    updates: list[dict[str, Any]] = []
+    for message in messages:
+        role = message.get("role")
+        content = message.get("content")
+        if role == "user" and isinstance(content, str) and content.strip():
+            updates.append(_text_update("user_message_chunk", content))
+        elif role == "assistant":
+            if isinstance(content, str) and content.strip():
+                updates.append(_text_update("agent_message_chunk", content))
+            for call in message.get("tool_calls") or []:
+                if not isinstance(call, Mapping) or not call.get("id"):
+                    continue
+                function = call.get("function") if isinstance(call.get("function"), Mapping) else {}
+                name = call.get("name") or function.get("name") or "tool"
+                updates.append(
+                    {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": str(call["id"]),
+                        "title": str(name),
+                        "kind": "other",
+                        "status": "completed",
+                    }
+                )
+    return updates
+
+
+def _text_update(kind: str, text: str) -> dict[str, Any]:
+    return {"sessionUpdate": kind, "content": {"type": "text", "text": text}}
+
+
 def _host_instructions(meta: Any) -> str:
     """The host's instructions for a session from session/new's _meta.alysis.systemPrompt."""
     alysis = meta.get("alysis") if isinstance(meta, Mapping) else None
@@ -847,16 +1177,39 @@ def _host_checks_replies(meta: Any) -> bool:
     return value
 
 
-def _host_wants_apps(meta: Any) -> bool:
-    """Whether session/new's _meta.alysis.apps is true: the host asks for the signed-in account's
-    connected More apps in the session (hub_apps.load_hub_catalogs)."""
+def _host_wants_replay(meta: Any) -> bool:
+    """Whether session/load replays the conversation: false when its _meta.alysis.replay is false,
+    because the host keeps its own copy of what was said (a long conversation takes a while)."""
+    alysis = meta.get("alysis") if isinstance(meta, Mapping) else None
+    value = alysis.get("replay") if isinstance(alysis, Mapping) else None
+    if value is None:
+        return True
+    if not isinstance(value, bool):
+        raise invalid_params("_meta.alysis.replay must be true or false.")
+    return value
+
+
+def _host_apps(meta: Any) -> tuple[bool, frozenset[str]]:
+    """session/new's _meta.alysis.apps: whether the host asks for the signed-in account's
+    connected More apps in the session (hub_apps.load_hub_catalogs), and which it leaves out.
+
+    ``true`` asks for all of them; ``{"exclude": [app id, ...]}`` asks for all but those. A host
+    leaves an app out when its rules for the session go further than the app's tools can keep
+    to, such as an owl whose GitHub is off or limited to some repositories."""
     alysis = meta.get("alysis") if isinstance(meta, Mapping) else None
     value = alysis.get("apps") if isinstance(alysis, Mapping) else None
     if value is None:
-        return False
-    if not isinstance(value, bool):
-        raise invalid_params("_meta.alysis.apps must be true or false.")
-    return value
+        return False, frozenset()
+    if isinstance(value, bool):
+        return value, frozenset()
+    if isinstance(value, Mapping) and set(value) <= {"exclude"}:
+        from ..hub_apps import excluded_hub_apps
+
+        try:
+            return True, excluded_hub_apps(value.get("exclude"))
+        except ValueError:
+            pass
+    raise invalid_params('_meta.alysis.apps must be true, false or {"exclude": [app id, ...]}.')
 
 
 def _apps_status(raw: Any) -> dict[str, Any] | None:
@@ -868,10 +1221,27 @@ def _apps_status(raw: Any) -> dict[str, Any] | None:
     loaded = raw.get("loaded")
     if type(loaded) is int and loaded >= 0:
         status["loaded"] = loaded
+    excluded = raw.get("excluded")
+    if type(excluded) is int and excluded > 0:
+        status["excluded"] = excluded
     error = raw.get("error")
     if isinstance(error, str) and re.fullmatch(r"[a-z_]{1,64}", error):
         status["error"] = error
     return status or None
+
+
+def _person_request(meta: Any) -> dict[str, Any] | None:
+    """session/prompt's _meta.alysis.personRequest: what the person's own request permits inside
+    the owl's own computer, as the host vouches for it. None when the host sends none."""
+    alysis = meta.get("alysis") if isinstance(meta, Mapping) else None
+    value = alysis.get("personRequest") if isinstance(alysis, Mapping) else None
+    if value is None:
+        return None
+    try:
+        grant = own_computer_grant(value)
+    except PersonRequestError as error:
+        raise invalid_params(f"_meta.alysis.{error}") from None
+    return dict(value) if grant is not None else None
 
 
 def _local_commands(meta: Any) -> bool:
@@ -920,7 +1290,72 @@ def _mode_option(session: _Session) -> dict[str, Any]:
     }
 
 
+def _host_says(capabilities: Any, name: str) -> bool:
+    """Whether the host's initialize says so in its clientCapabilities (_meta.alysis.<name> true)."""
+    for part in ("_meta", "alysis"):
+        capabilities = capabilities.get(part) if isinstance(capabilities, dict) else None
+    return isinstance(capabilities, dict) and capabilities.get(name) is True
+
+
+def _first_choice(sources: AiSources) -> Choice:
+    try:
+        return sources.first()
+    except SourceNotConnected as error:
+        raise source_unavailable("notConnected", str(error), error.name) from None
+    except ModelNotOffered:
+        raise source_unavailable("modelNotOffered", "Choose a model first.", None) from None
+
+
+def _picked(sources: AiSources, value: str, *, images: bool = False) -> Choice:
+    try:
+        return sources.pick(value, images=images)
+    except SourceNotConnected as error:
+        raise source_unavailable("notConnected", str(error), error.name) from None
+    except ModelNotOffered:
+        plan = sources.plan
+        message = (
+            "Maxi isn't available on your plan. Choose Auto."
+            if value == MAXI
+            else "That model isn't available any more. Choose another one."
+        )
+        raise source_unavailable(
+            "modelNotOffered", message, plan.name if plan is not None else None
+        ) from None
+
+
+def _source_groups(sources: AiSources) -> list[dict[str, Any]]:
+    """Every connected source with its models, as ACP's grouped choices."""
+    groups = []
+    for source in sources.sources:
+        options = [
+            {"value": value_of(source, model.id), "name": model.name} for model in source.models
+        ]
+        if source.kind == "plan":
+            picks = [{"value": AUTO, "name": "Auto"}]
+            if sources.offers_maxi():
+                picks.append({"value": MAXI, "name": "Maxi"})
+            options = picks + options
+        groups.append(
+            {
+                "group": source.profile,
+                "name": source.name,
+                "options": options,
+                "_meta": {"alysis": {"kind": source.kind}},
+            }
+        )
+    return groups
+
+
 def _model_option(session: _Session) -> dict[str, Any]:
+    if session.choice is not None and session.sources is not None:
+        return {
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": session.choice.value,
+            "options": _source_groups(session.sources),
+        }
     return {
         "id": "model",
         "name": "Model",

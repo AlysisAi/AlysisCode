@@ -83,6 +83,7 @@ from ...llm.types import (
     LLMResponse,
 )
 from ...next_steps import DISPLAY_ONLY_TOOL_NAMES
+from ...person_request import turn_tools as person_request_turn_tools
 from ...project_folders import scoped_turn
 from ...project_folders import turn_tools as project_turn_tools
 from ...runtime_kind import RuntimeKind
@@ -2557,6 +2558,8 @@ def run_turn(
         self.step_budget_runtime.last_resolution = None
 
     turn_tools, folder_context = project_turn_tools(self, dict(self.tools))
+    # A turn the person started may run what stays inside the owl's own computer without asking.
+    turn_tools = person_request_turn_tools(self, turn_tools)
     if folder_context and not chat_only:
         ephemeral_turn_system_messages.append(folder_context)
     turn_memory = None

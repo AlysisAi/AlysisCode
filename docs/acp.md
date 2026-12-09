@@ -22,8 +22,9 @@ approvals, sandbox, cancellation and secret redaction as the desktop app and the
 |---|---|
 | `initialize` | Protocol version 1; capabilities below |
 | `session/new` (`cwd`, `mcpServers`) | `session.create` in `cwd`, in "Ask for approval" mode |
+| `session/load` (`sessionId`, `cwd`, `mcpServers`) | `session.create` under the saved session's id; its conversation comes back |
 | `session/prompt` | `chat.send`; the reply comes when the turn's job ends |
-| `session/update` (agent to host) | The reply, the provider's reasoning text and each tool call |
+| `session/update` (agent to host) | The reply, the provider's reasoning text, each tool call, and how full the context is |
 | `session/request_permission` (agent to host) | An approval the engine needs from a person |
 | `session/cancel` | Cancels the running turn; the prompt ends with `cancelled` |
 | `session/set_mode`, `session/set_config_option` (`mode`) | `session.setMode` |
@@ -43,7 +44,45 @@ approval" (`default`), "Approve for me" (`auto`) and "Read only" (`read_only`).
   not taken: a prompt with it is refused rather than run without it.
 - MCP servers: stdio and HTTP (`mcpCapabilities.http`); an HTTP server's address must be `https`,
   or `http` on this computer, the same rule as for your own MCP servers. SSE is not offered.
-- `session/load` is not offered yet: a host that restarts the process starts a new session.
+- `session/load` (`loadSession: true`): a saved session opens again by its id, after the process
+  was restarted or the host let the session go. See [Opening a session again](#opening-a-session-again).
+- How full the context is: `usage_update` after each model call (`_meta.alysis.contextUsage`).
+- AI sources: a host can choose what each session thinks with (`_meta.alysis.aiSources`). See
+  [Choosing the AI source](#choosing-the-ai-source).
+
+## Choosing the AI source
+
+By default a session uses the active profile, like the CLI. A host that runs several agents can
+give each its own: the Alysis plan, a subscription, or an API key. It says so in `initialize`:
+
+```json
+{"clientCapabilities": {"_meta": {"alysis": {"aiSources": true}}}}
+```
+
+The `model` option then lists every connected source as a group, the plan first. A choice names
+its source:
+
+| Choice | Runs on |
+|---|---|
+| `auto` | The plan's everyday model, chosen for each message (one that reads pictures when there is one) |
+| `maxi` | A stronger model of the plan; offered when the plan has one |
+| `<model>` | That model, on the plan |
+| `<profile>::<model>` | That model, on a subscription or API key |
+
+A session starts on `auto`; without an Alysis sign-in, on the active profile, or else the first
+connected source. It never moves to another source by itself. When the one its model names is not
+connected or doesn't offer the model, the request fails with `-32010` and
+`data: {"alysis": {"aiSource": {"reason", "name"}}}` (`reason` is `notConnected` or
+`modelNotOffered`; a `name` of null means that no source is connected at all). Choosing a source
+for a session changes nothing in the CLI, the desktop app or another session.
+
+A host whose agents should think only while someone is signed in to Alysis, also those on a
+subscription or a key, adds `"aiSourcesNeedSignIn": true`. While nobody is, every choice and every
+prompt is refused as if no source were connected.
+
+Each `session/prompt` result names what ran in `_meta.alysis`: `aiSource` (`id`, `kind`: `plan`,
+`account` or `key`, and `name`), `model`, and on the plan `creditsMicrousd`, the credits the
+prompt's calls cost at the plan's rates, left out when a rate isn't known.
 
 ## MCP servers from the host
 
@@ -168,6 +207,14 @@ true`), and `allow_session` is not offered. A host must not answer such a reques
 grant or one remembered for the chat ("Always allow"): only a person's answer, or a grant the
 person gave for everything in the chat, does.
 
+The request for an MCP tool's call also says what the tool declares about itself, so a host can
+tell the person in plain words what the call does instead of showing the tool's id:
+`_meta.alysis.tool` on its tool call holds `server` and `name`, the tool's own `title` (its MCP
+`title`, else `annotations.title`) and the first paragraph of its `description`, the server's
+`serverTitle` (`serverInfo.title`), each only where the server declares it, and `readOnly` and
+`destructive` as the call was judged for approval. The tool call's `title` stays the tool's full
+name. Nothing in it grants anything.
+
 ## Tools that declare their approval
 
 An MCP server can say how each tool's calls are approved, in the tool's
@@ -192,6 +239,56 @@ connected under More apps (`initialize` says `agentCapabilities._meta.alysis.app
 engine lists and calls them itself with the account's key; each action asks as its own effect
 says. The reply's `_meta.alysis.apps` says how many joined (`loaded`) or, when none could, why
 (`error`, a code such as `signed_out`). Failing to load them never fails the session.
+
+A host can leave some of those apps out of one session with `_meta.alysis.apps:
+{"exclude": [app id, ...]}` (`initialize` says `agentCapabilities._meta.alysis.appsExclude:
+true`). A left-out app's tools are never listed or loaded for that session, and the reply counts
+them (`excluded`). A host does this when its own rules for the session go further than an app's
+tools can keep to: an owl whose GitHub is switched off, or limited to some repositories, gets no
+GitHub app from More apps, because those tools can reach every repository the account can. App ids
+are the ones the account's More apps use, compared case-folded.
+
+## Opening a session again
+
+Every session is saved as it goes, under its id, in the engine's sessions folder for this
+computer's account (the data folder, or `session_log_dir` in the settings). Nothing removes a
+session because of its age. `session/load` takes the id `session/new` gave and the same setup
+`session/new` takes:
+
+- The setup is the load's: the instructions in `_meta.alysis.systemPrompt`, `memory`,
+  `localCommands`, `apps` and `replyCheck`, and the `mcpServers` (their addresses may have changed
+  since). What the session started with before does not come back.
+- The conversation is the saved one: what the model saw before, including the engine's summary of
+  older parts and its pinned notes, the tool results it moved to files and the provider's last
+  reading of the context size. Provider-specific state on old messages (reasoning items, response
+  ids) is not reused, because the model may be chosen again afterwards.
+- Before the answer, the conversation is replayed as ACP asks: the person's messages
+  (`user_message_chunk`), the answers (`agent_message_chunk`) and the tool calls made (`tool_call`,
+  completed), from the start (or the latest `/clear`), parts the model now sees only as a summary
+  included. A host that keeps its own copy of the conversation can skip this with
+  `_meta.alysis.replay: false`: a conversation that has gone on for months takes a while to replay.
+- The answer has the same `modes`, `configOptions` and `_meta` as `session/new`'s, without
+  `sessionId`.
+
+A session this process still has open is closed and opened again the same way, unless it is
+working on a prompt (then the load is refused as invalid). An id the engine has no session for is
+answered with error `-32002`, message `Session "<id>" not found.` and `data` holding only
+`{"sessionId": "<id>"}`, so a host can tell "gone" from a failure and start a new session. A
+saved session that can't be read is a failure (`-32603`), not "gone".
+
+Two processes must not open the same session at once: both would write its log.
+
+## How full the context is
+
+After each model call of a turn, the host gets
+`{"sessionUpdate": "usage_update", "used": <tokens>, "size": <tokens>}`: `used` is how much the
+session's context now holds (what the next request will send, as the engine measures it), `size`
+the model's window (its input budget when the window is not known). Nothing is sent when the
+numbers have not changed.
+
+The engine summarises a session's older parts as the context nears the model's window. The first
+`usage_update` after a summary carries `_meta.alysis.compacted: true`, because a summary may leave
+the context well above half of what it was and a host can't tell it from the numbers alone.
 
 ## Modes and models
 

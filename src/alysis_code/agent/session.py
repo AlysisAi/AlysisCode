@@ -1092,6 +1092,9 @@ class AgentSession:
     provider_session_id: str | None = None
     prompt_guidance_profile: str | None = None
     project_folders: list[str] = field(default_factory=list, init=False, repr=False)
+    # What the person's own request permits inside the owl's own computer, for the turn running
+    # now (person_request.py); the host vouches for it per prompt and it never outlives the turn.
+    own_computer_grant: Any = field(default=None, init=False, repr=False)
     memory_scope: dict[str, Any] | None = field(default=None, init=False, repr=False)
     memory_managed_externally: bool = field(default=False, init=False, repr=False)
     # The host asks for each answer to be checked against what its turn did before it is final

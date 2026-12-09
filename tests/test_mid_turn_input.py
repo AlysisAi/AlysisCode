@@ -1520,9 +1520,20 @@ def test_ctrl_q_queues_follow_up_in_order() -> None:
 
 
 def test_ctrl_q_queue_warns_when_full(monkeypatch: pytest.MonkeyPatch) -> None:
+    from alysis_code.cli_impl.tui.transcript import TuiTranscript
+
     _app_module, captured = _capture_tui_application(monkeypatch)
     started = threading.Event()
+    warned = threading.Event()
     calls: list[str] = []
+    original_append = TuiTranscript.append
+
+    def observe_append(transcript: TuiTranscript, role: str, text: str) -> None:
+        original_append(transcript, role, text)
+        if role == "warn" and "Queue is full" in text:
+            warned.set()
+
+    monkeypatch.setattr(TuiTranscript, "append", observe_append)
 
     class BlockingSession:
         def __init__(self, surface: Any) -> None:
@@ -1543,7 +1554,8 @@ def test_ctrl_q_queue_warns_when_full(monkeypatch: pytest.MonkeyPatch) -> None:
         assert started.wait(timeout=STATE_TIMEOUT)
         for index in range(MAX_PENDING_STEER_MESSAGES + 1):
             pipe.send_text(f"queued {index}\x11")
-        time.sleep(0.2)
+        # The app reads the keys on its own loop: exit once it has answered the last one.
+        assert warned.wait(timeout=STATE_TIMEOUT)
         application = captured["application"]
         application.loop.call_soon_threadsafe(application.exit)
 

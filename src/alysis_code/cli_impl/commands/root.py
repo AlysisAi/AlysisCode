@@ -1130,7 +1130,9 @@ def login(
 
     who = f" as [bold]{result.email}[/bold]" if result.email else ""
     console.print(f"[green]Logged in{who}.[/green] Your Alysis Code account is connected.")
-    if result.model:
+    if not result.active:
+        console.print(account_login.KEPT_SOURCE_NOTE)
+    elif result.model:
         console.print(
             f"Active profile: [bold]{result.profile_name}[/bold] · default model: "
             f"[bold]{result.model}[/bold]"
@@ -1164,6 +1166,7 @@ def logout() -> None:
 def _whoami_payload(cfg: AppConfig) -> dict[str, Any]:
     """Build the Alysis Code account status contract for a supervising app."""
     from ... import account_login
+    from ...ai_sources import connections
 
     status = account_login.login_status(cfg)
     trial = account_login.fetch_trial_status(cfg) if status.logged_in else None
@@ -1176,7 +1179,7 @@ def _whoami_payload(cfg: AppConfig) -> dict[str, Any]:
         detail = f"Connected. Manage your plan and credits at {site_host()}/account."
     else:
         detail = account_login.format_trial_status_line(trial) or None
-    return _auth_status_payload(
+    payload = _auth_status_payload(
         connection="alysis",
         authenticated=status.logged_in,
         account_label=(trial.email if trial is not None else None),
@@ -1202,6 +1205,9 @@ def _whoami_payload(cfg: AppConfig) -> dict[str, Any]:
         ),
         account_url=account_login.cloud.account_url(),
     )
+    # A supervising app can work without an Alysis account when another AI is connected.
+    payload["ai_connected"] = bool(connections(cfg))
+    return payload
 
 
 @app.command()

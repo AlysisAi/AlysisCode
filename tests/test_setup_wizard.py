@@ -2216,8 +2216,8 @@ def test_setup_offers_login_for_alysis_preset(monkeypatch) -> None:
     monkeypatch.setattr(setup_wizard_mod, "_prompt_yes_no", lambda *a, **k: True)
     calls: list[bool] = []
 
-    def fake_login(cfg: Any, *, output_write: Any = None) -> Any:
-        calls.append(True)
+    def fake_login(cfg: Any, *, output_write: Any = None, choose_source: bool = False) -> Any:
+        calls.append(choose_source)
         return Mock(email="user@example.com")
 
     monkeypatch.setattr(account_login_mod, "login", fake_login)
@@ -2226,6 +2226,7 @@ def test_setup_offers_login_for_alysis_preset(monkeypatch) -> None:
         console, profile_result=_profile_step_for(_alysis_login_preset()), cfg=Mock()
     )
 
+    # Picking Alysis in setup is choosing it, not only signing in.
     assert calls == [True]
 
 

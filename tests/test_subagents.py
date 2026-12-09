@@ -1061,7 +1061,9 @@ def test_background_tools_spawn_status_and_wait_preserve_child_result(
         "orchestration_note",
     }
     assert "Completed reports arrive automatically" in spawned["orchestration_note"]
-    assert spawned["summary"] == "1 child: 1 running"
+    # The child starts in its own worker: when spawn answers it may not have started yet.
+    assert spawned["state"] in {"spawned", "running"}
+    assert spawned["summary"] == f"1 child: 1 {spawned['state']}"
     assert spawned["label"] == "Inspect the source tree"
     assert status["children"][0]["run_id"] == spawned["run_id"]
     assert status["children"][0]["subagent"] == "explorer"
@@ -2730,6 +2732,7 @@ def test_child_scheduler_queues_fifo_and_joins_on_collect(
         )
     }
     first_release = threading.Event()
+    first_started = threading.Event()
     second_started = threading.Event()
     start_order: list[int] = []
     children_lock = threading.Lock()
@@ -2746,6 +2749,7 @@ def test_child_scheduler_queues_fifo_and_joins_on_collect(
             _ = (task, cancellation_token)
             start_order.append(self.index)
             if self.index == 0:
+                first_started.set()
                 assert first_release.wait(timeout=2.0)
             else:
                 second_started.set()
@@ -2768,9 +2772,12 @@ def test_child_scheduler_queues_fifo_and_joins_on_collect(
     assert scheduler is not None
 
     first = scheduler.spawn({"name": "explorer", "task": "Inspect first"})
+    # The first child starts in its own worker: when spawn answers it may not have started yet.
+    assert first["state"] in {"spawned", "running"}
+    assert first.get("summary") == f"1 child: 1 {first['state']}"
+    assert first_started.wait(timeout=2.0)
     second = scheduler.spawn({"name": "explorer", "task": "Inspect second"})
 
-    assert first.get("summary") == "1 child: 1 running"
     assert second.get("summary") == "2 children: 1 running, 1 queued"
     assert second["state"] == "queued"
     assert not second_started.is_set()

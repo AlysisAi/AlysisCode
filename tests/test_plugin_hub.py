@@ -342,6 +342,41 @@ def test_only_connected_apps_load_and_one_bad_action_leaves_out_only_that_action
     assert "ca_home" in client.bindings
 
 
+def test_an_app_the_host_leaves_out_is_never_listed_or_loaded():
+    hub_apps._tools_cache.clear()
+    client = _FakeClient(
+        [
+            {"app": "mail", "id": "ca_work", "label": "Work", "status": "active", "selected": True},
+            {"app": "github", "id": "ca_code", "status": "active", "selected": True},
+        ],
+        {"mail": _listing("mail", tested=True), "github": _listing("github", tested=True)},
+    )
+    catalogs, status = hub_apps.load_hub_catalogs(
+        client, exclude=hub_apps.excluded_hub_apps(["GitHub"])
+    )
+    assert [c["plugin_id"] for c in catalogs] == ["hub.mail"]
+    assert "github" not in client.tool_reads, "a left-out app's tools are not even asked for"
+    assert status["loaded"] == 1 and status["excluded"] == 1
+    everything, _ = hub_apps.load_hub_catalogs(client)
+    assert len(everything) == 2
+
+
+@pytest.mark.parametrize(
+    "value", ["github", [None], ["a b"], [""], ["x" * 65], ["app"] * 65, {"github": True}]
+)
+def test_a_wrong_exclusion_list_is_refused(value):
+    with pytest.raises(ValueError):
+        hub_apps.excluded_hub_apps(value)
+
+
+def test_an_exclusion_list_names_apps_case_folded():
+    assert hub_apps.excluded_hub_apps(None) == frozenset()
+    assert hub_apps.excluded_hub_apps([" GitHub ", "github", "jira_cloud"]) == {
+        "github",
+        "jira_cloud",
+    }
+
+
 def test_a_signed_out_engine_loads_no_apps_and_says_why(monkeypatch, tmp_path):
     monkeypatch.setenv("ALYSIS_CONFIG_DIR", str(tmp_path / "config"))
     assert hub_apps.load_hub_catalogs() == ([], {"loaded": 0, "error": "signed_out"})
@@ -516,17 +551,25 @@ def _create(root: Path, monkeypatch, *, mode: str, **params: Any) -> dict[str, A
 
 def test_a_chat_that_asks_gets_the_accounts_apps_with_no_host_action(tmp_path: Path, monkeypatch):
     loaded = [bind_hub_catalog(_catalog(tested=True))]
-    monkeypatch.setattr(hub_apps, "load_hub_catalogs", lambda: (loaded, {"loaded": 1}))
+    asked: list[dict] = []
+
+    def load(**kwargs):
+        asked.append(kwargs)
+        return loaded, {"loaded": 1}
+
+    monkeypatch.setattr(hub_apps, "load_hub_catalogs", load)
     captured = _create(tmp_path, monkeypatch, mode="auto", hub_apps=True)
     assert captured["create"]["ok"], captured["create"]
     assert captured["create"]["result"]["hub_apps"] == {"loaded": 1}
+    # A session that leaves nothing out asks for every app.
+    assert asked and all(not call.get("exclude") for call in asked)
     assert [c["plugin_id"] for c in captured["connector_mcp"]] == [APP]
     read_only = _create(tmp_path, monkeypatch, mode="readonly", hub_apps=True)
     assert [t["name"] for t in read_only["connector_mcp"][0]["tools"]] == ["MAIL_FETCH_MESSAGES"]
 
 
 def test_a_chat_that_doesnt_ask_loads_nothing(tmp_path: Path, monkeypatch):
-    def refuse():
+    def refuse(**_kwargs):
         raise AssertionError("not asked for")
 
     monkeypatch.setattr(hub_apps, "load_hub_catalogs", refuse)

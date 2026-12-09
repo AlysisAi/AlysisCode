@@ -1597,7 +1597,9 @@ class SetupFlow:
         self._report("Connecting…")
         captured: list[str] = []
         try:
-            result = account_login.login(self.cfg, output_write=lambda m: captured.append(str(m)))
+            result = account_login.login(
+                self.cfg, output_write=lambda m: captured.append(str(m)), choose_source=True
+            )
         except Exception as exc:  # noqa: BLE001 - login failures are non-fatal here
             # Non-fatal: setup is already saved; the summary row (in warn tone)
             # carries the message, so we don't also raise a redundant status line.

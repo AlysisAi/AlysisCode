@@ -90,14 +90,23 @@ def test_storage_capacity_refreshes_for_autonomous_work_after_plan_downgrade(tmp
     assert store.library_usage(owner)["limit_bytes"] == 3_000_000_000
 
 
-def test_discovery_seals_credentials_to_native_main_without_printing_plaintext():
+@pytest.mark.parametrize(
+    "status,address",
+    [
+        ("available", {"address": "https://cloud.example.test"}),
+        # The app's own key, whatever the plan and wherever the account's Cloud is.
+        ("available", {}),
+        ("upgrade_required", {}),
+    ],
+)
+def test_discovery_seals_credentials_to_native_main_without_printing_plaintext(status, address):
     identity, key = str(uuid4()), "slk_fixture_account_credential"
     body = {
         "schema_version": 1,
-        "status": "available",
+        "status": status,
         "account_id": identity,
         "plan": "plan_5",
-        "address": "https://cloud.example.test",
+        **address,
     }
     client = httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=body)))
     keys = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -112,7 +121,7 @@ def test_discovery_seals_credentials_to_native_main_without_printing_plaintext()
         key_loader=lambda: {"alysis": key},
         client=client,
     )
-    assert result["status"] == "available"
+    assert result["status"] == status
     assert key not in json.dumps(result)
     plaintext = keys.decrypt(
         base64.b64decode(result["sealed_credential"]),

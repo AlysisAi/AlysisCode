@@ -9,11 +9,16 @@ import pytest
 
 from alysis_code import account_login, alysis_cloud
 from alysis_code.config import (
+    AgentRuntimeSettings,
+    AppConfig,
+    ExecutionConfig,
     load_config,
     load_persisted_profile_keys,
     resolve_api_key,
+    save_config,
 )
 from alysis_code.profile_presets import get_preset, make_profile_from_preset
+from alysis_code.profiles import ProfileSpec, add_profile, get_profile, set_active_profile
 
 _GATEWAY_KEY = "slk_test-1111-2222-3333-4444"
 _USER_CODE = "ABCD-EFGH"
@@ -261,6 +266,93 @@ def test_login_full_flow_wires_gateway_key_as_bearer(tmp_path: Path, monkeypatch
         stub.close()
 
 
+@pytest.mark.parametrize("chosen", ["key", "subscription", "environment", "local", "agent"])
+def test_signing_in_never_changes_the_source_the_person_chose(
+    tmp_path: Path, monkeypatch, chosen: str
+) -> None:
+    """Whatever the agent thinks with stays, working right now or not."""
+    _config_env(tmp_path, monkeypatch)
+    stub = _StubDeviceFlowServer()
+    monkeypatch.setenv("ALYSIS_CLOUD_API_URL", f"{stub.base_url}/functions/v1")
+    cfg = load_config()
+    if chosen == "environment":
+        # The stock profile with a model; its key is in a variable this shell doesn't have.
+        cfg.model = "gpt-made-up"
+    elif chosen == "agent":
+        cfg.agent_runtimes["outside-agent"] = AgentRuntimeSettings(
+            adapter="sample-cli", executable="outside-agent"
+        )
+        cfg.execution = ExecutionConfig(backend="delegated", runtime="outside-agent")
+    else:
+        add_profile(
+            cfg,
+            ProfileSpec(
+                name="mine",
+                base_url={
+                    "key": "https://api.example.test/v1",
+                    "subscription": "https://plan.example.test/v1",
+                    "local": "http://127.0.0.1:11434/v1",
+                }[chosen],
+                default_model="μοντέλο-1" if chosen == "local" else "model-1",
+            ),
+        )
+        set_active_profile(cfg, "mine")
+    save_config(cfg)
+    before = load_config()
+    try:
+        # The config a sign-in starts with may be minutes old: it must not be written back.
+        result = account_login.login(
+            AppConfig(model="stale"), browser_opener=_noop_browser([]), timeout_s=10
+        )
+    finally:
+        stub.close()
+
+    after = load_config()
+    assert result.active is False
+    assert after.extra_fields["active_profile"] == before.extra_fields["active_profile"]
+    assert (after.model, after.base_url) == (before.model, before.base_url)
+    assert after.execution == before.execution
+    # Signed in all the same, with the plan ready to be chosen.
+    assert load_persisted_profile_keys()["alysis"] == _GATEWAY_KEY
+    assert get_profile(after, "alysis") is not None
+
+
+def test_the_account_is_the_first_source_where_nothing_was_chosen(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _config_env(tmp_path, monkeypatch)
+    stub = _StubDeviceFlowServer()
+    monkeypatch.setenv("ALYSIS_CLOUD_API_URL", f"{stub.base_url}/functions/v1")
+    # An app may save settings of its own before anyone signs in.
+    cfg = load_config()
+    cfg.update_check_enabled = False
+    save_config(cfg)
+    try:
+        result = account_login.login(load_config(), browser_opener=_noop_browser([]), timeout_s=10)
+    finally:
+        stub.close()
+    assert result.active is True
+    assert load_config().extra_fields["active_profile"] == "alysis"
+    assert load_config().update_check_enabled is False
+
+
+def test_setup_where_the_person_picks_alysis_chooses_it(tmp_path: Path, monkeypatch) -> None:
+    _config_env(tmp_path, monkeypatch)
+    stub = _StubDeviceFlowServer()
+    monkeypatch.setenv("ALYSIS_CLOUD_API_URL", f"{stub.base_url}/functions/v1")
+    cfg = load_config()
+    add_profile(cfg, ProfileSpec(name="mine", base_url="https://api.example.test/v1"))
+    set_active_profile(cfg, "mine")
+    save_config(cfg)
+    try:
+        account_login.login(
+            load_config(), browser_opener=_noop_browser([]), timeout_s=10, choose_source=True
+        )
+    finally:
+        stub.close()
+    assert load_config().extra_fields["active_profile"] == "alysis"
+
+
 def test_login_denied_persists_nothing(tmp_path: Path, monkeypatch) -> None:
     _config_env(tmp_path, monkeypatch)
     stub = _StubDeviceFlowServer(terminal="denied")
@@ -329,7 +421,7 @@ def test_login_preserves_user_chosen_model_across_relogin(tmp_path: Path, monkey
 
 
 @pytest.mark.parametrize("existing_hosted_profile", [False, True])
-def test_login_activates_native_execution_after_delegated_runtime(
+def test_choosing_the_account_replaces_an_outside_agent(
     tmp_path: Path, monkeypatch, existing_hosted_profile: bool
 ) -> None:
     from dataclasses import replace
@@ -371,7 +463,9 @@ def test_login_activates_native_execution_after_delegated_runtime(
         cfg.agent_runtimes["sample-agent"] = runtime
         save_config(cfg)
 
-        result = account_login.login(load_config(), browser_opener=_noop_browser([]), timeout_s=10)
+        result = account_login.login(
+            load_config(), browser_opener=_noop_browser([]), timeout_s=10, choose_source=True
+        )
 
         reloaded = load_config()
         assert reloaded.execution.backend == "native"

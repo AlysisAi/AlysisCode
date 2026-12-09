@@ -59,8 +59,8 @@ def _failure(kind, message, **facts):
 
 
 def _error_code(response, deadline):
-    """Azure's own code for a refused request: its ``x-ms-error-code`` header, or ``error.code``
-    in its JSON body. Only an identifier is kept, never the error's message."""
+    """Azure's own code for a refused request: its ``x-ms-error-code`` header, or ``error.code`` or
+    ``title`` in its JSON body. Only an identifier is kept, never the error's message."""
     code = response.headers.get("x-ms-error-code")
     if code is None:
         body = bytearray()
@@ -72,8 +72,9 @@ def _error_code(response, deadline):
             value = json.loads(body)
         except (httpx.HTTPError, ValueError):
             return None
-        detail = value.get("error") if isinstance(value, dict) else None
-        code = detail.get("code") if isinstance(detail, dict) else None
+        value = value if isinstance(value, dict) else {}
+        detail = value.get("error")
+        code = detail.get("code") if isinstance(detail, dict) else value.get("title")
     return code if isinstance(code, str) and _ERROR_CODE.fullmatch(code) else None
 
 
@@ -449,6 +450,11 @@ class AzureComputers:
         self._request("DELETE", self._resource_path(ref))
         return self._after_change(ref)
 
+    def stream_target(self, ref):
+        """Where a program in this computer is opened as a WebSocket, and as whom."""
+        path = self._resource_path(ref) + "/exec/stream?api-version=" + API_VERSION
+        return self._endpoint.replace("https:", "wss:") + path, self._authorization()
+
     def open_stream(self, ref, argv, *, valid):
         from websockets.sync.client import connect
 
@@ -461,19 +467,14 @@ class AzureComputers:
 
         if not admitted() or self.status(ref).state != "running":
             raise ComputeError("Start the owned computer before opening its stream.")
-        url = (
-            self._endpoint.replace("https:", "wss:")
-            + self._resource_path(ref)
-            + "/exec/stream?api-version="
-            + API_VERSION
-        )
 
         def open_channel():
             if not admitted():
                 raise ComputeUncertain("Computer stream ownership ended.")
+            url, headers = self.stream_target(ref)
             websocket = connect(
                 url,
-                additional_headers=self._authorization(),
+                additional_headers=headers,
                 proxy=None,
                 open_timeout=10,
                 close_timeout=2,

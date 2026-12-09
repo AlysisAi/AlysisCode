@@ -15,6 +15,7 @@ from ...config import (
     credentials_path,
     ensure_subscription_menu_managed_key,
     load_config,
+    plain_profile_keys,
     resolve_api_key,
     save_persisted_api_key,
     set_config_value,
@@ -39,6 +40,8 @@ def config_show() -> None:
     # keeping the credential itself outside this machine-readable snapshot.
     data["credential_id"] = credential_scope_fingerprint(api_key.key)
     data["credentials_path"] = os.fspath(credentials_path())
+    # The profiles whose saved key is still in the plain file: names, never keys.
+    data["unprotected_keys"] = list(plain_profile_keys())
     data["active_profile"] = str((cfg.extra_fields or {}).get("active_profile") or "")
     role_models = (cfg.extra_fields or {}).get("role_models")
     data["role_models"] = dict(role_models) if isinstance(role_models, dict) else {}

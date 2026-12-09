@@ -10,6 +10,10 @@ ends: the turn holds the computer, a second turn of the same owl is refused (``B
 ends, and a computer no turn has used for ``idle_seconds`` is stopped. Either way, stopping
 saves the workspace, and the computer starts again from there.
 
+Where the computers can sleep with their memory (the Cloud, cloud.py), stopping one puts it to
+sleep instead: its programs, its browser and its sign-ins are there when the owl's next work wakes
+it, also after this host was restarted or ended unexpectedly. It is deleted only with its owl.
+
 The computers and their tools are the old Owls runtime's (``bots/cloud_desktop.py``,
 ``bots/desktop.py``), used unchanged: the same VM drivers, image, desktop and tool rules.
 """
@@ -27,6 +31,7 @@ from pathlib import Path, PurePosixPath
 
 from ..bots.browser import BrowserComputers
 from ..bots.browser_tools import DEFINITIONS as BROWSER_DEFINITIONS
+from ..bots.browser_tools import NO_WEBSITE_APPROVAL_TOOLS
 from ..bots.cloud_desktop import CloudDesktopFactory, CloudDesktopFiles
 from ..bots.compute import ComputerSpec
 from ..bots.computer import ComputerControlPause, ComputerViews
@@ -41,6 +46,38 @@ DEFAULT_IDLE_SECONDS = 300
 WORKSPACE = "/workspace"
 IDLE_CHECK_SECONDS = 5
 TOOL_NAMES = (*DEFINITIONS, *BROWSER_DEFINITIONS)
+# Said of each tool that acts only inside the owl's own computer (person_request.py).
+OWN_COMPUTER_META = {"alysis": {"ownComputer": True}}
+
+
+# The desktop tools that act only inside the owl's own computer: its files, commands, programs,
+# windows and clipboard, and looking at its screen. Pointer and keyboard input (click, type,
+# keys, scroll, pointer, element) is not here: it lands in whichever window is under it or has
+# the keyboard, and the owl's browser is one of the windows on its one desktop, so such input
+# can reach a website.
+DESKTOP_INSIDE = frozenset(
+    {
+        "computer_check_file",
+        "computer_import_file",
+        "computer_save_file",
+        "computer_observe",
+        "computer_run",
+        "computer_launch",
+        "computer_stop_process",
+        "computer_process",
+        "computer_focus_window",
+        "computer_read_clipboard",
+    }
+)
+
+
+def stays_inside(name: str) -> bool:
+    """Whether a tool acts only inside the owl's own computer: its programs and files, and its
+    browser's reading and moving about. Input to a website reaches past it, so neither a browser
+    tool that gives input nor desktop input that can land in the browser's window says so, and
+    neither does a tool these lists don't know (a browser tool is giving input unless
+    NO_WEBSITE_APPROVAL_TOOLS lists it)."""
+    return (name in DESKTOP_INSIDE and name in DEFINITIONS) or name in NO_WEBSITE_APPROVAL_TOOLS
 
 
 class Busy(Exception):
@@ -128,6 +165,7 @@ class OwlComputers:
         clock: Callable[[], float] = time.monotonic,
         idle_check_seconds: float | None = IDLE_CHECK_SECONDS,
         browser: bool = True,
+        time_zone: str | None = None,
         device=None,
     ):
         if idle_seconds is not None and (type(idle_seconds) is not int or idle_seconds < 0):
@@ -137,12 +175,17 @@ class OwlComputers:
         self.provider = provider
         self.idle_seconds = idle_seconds
         self.clock = clock
-        self.state = HostState(directory, language=language)
+        spec = spec or default_spec()
+        # These computers sleep with their memory instead of being saved and deleted.
+        self.sleeps = spec.suspend_mode == "Memory"
+        self.state = HostState(
+            directory, language=language, time_zone=time_zone, sleeps=self.sleeps
+        )
         self.views = ComputerViews()
         self.factory = CloudDesktopFactory(
             owner,
             provider,
-            spec or default_spec(),
+            spec,
             directory / "computer-leases",
             persist_workspace=True,
             store=self.state,
@@ -154,6 +197,7 @@ class OwlComputers:
             # it; a page waiting for the person's answer is kept.
             browser_enabled=browser,
             retain_browser_while_waiting=browser,
+            keep_computers=self.sleeps,
         )
         self.factory.lifecycle = lambda owl, phase: self.views.set_lifecycle(owner, owl, phase)
         self.desktops = DesktopComputers(
@@ -252,7 +296,11 @@ class OwlComputers:
             schemas += self.browsers.schemas(
                 task, True, image_input=image_input, input_by_request=True
             )
-        return [schema for schema in schemas if schema["function"]["name"] not in leave_out]
+        return [
+            {**schema, "_meta": OWN_COMPUTER_META} if stays_inside(name) else schema
+            for schema in schemas
+            if (name := schema["function"]["name"]) not in leave_out
+        ]
 
     def call(
         self,
@@ -397,6 +445,12 @@ class OwlComputers:
         if owl is not None:
             # The person's hold ends with the computer: the next one starts with the owl's hands.
             self.views.fence(self.owner, owl, False)
+        if self.sleeps:
+            # Its session goes on when it wakes, whether or not its sleep could be confirmed now.
+            self.state.sleep(session)
+            if owl is not None:
+                self._sleep(owl, session)
+            return
         outcome = "cancelled" if cancelled else "completed"
         try:
             self.desktops.release(session, cancelled=cancelled)
@@ -406,6 +460,14 @@ class OwlComputers:
             raise
         finally:
             self.state.end(session, outcome)
+
+    def _sleep(self, owl: str, session: str) -> None:
+        """Put the owl's computer to sleep with its memory, a copy of its workspace kept first."""
+        self.factory.keep_workspace(owl)
+        # The computer sleeps when the last of its users lets go of it.
+        if self.browsers is not None:
+            self.browsers.suspend(session, session, bot_id=owl)
+        self.desktops.suspend(session, session, bot_id=owl)
 
     def delete(self, owl: str) -> None:
         """The owl is gone: stop its computer without saving, and remove what it kept."""
@@ -420,6 +482,11 @@ class OwlComputers:
                 self._stop_locked(entry, cancelled=True)
             finally:
                 self.desktops.end(owl)
+            if self.sleeps:
+                if self.browsers is not None:
+                    self.browsers.end(owl)
+                # Asleep it would be kept, and paid for, with nobody left to wake it.
+                self.factory.delete_sleeping(owl)
             lease = self.factory.leases.acquire(self.owner, owl)
             folder = Path(lease.name).parent
             lease.cleanup()
@@ -626,7 +693,9 @@ class OwlComputers:
         if self._idle_thread is not None:
             self._idle_thread.join(timeout=IDLE_CHECK_SECONDS * 2)
         try:
-            self.desktops.close()
+            # A computer that could not be put to sleep just now goes to sleep by itself.
+            if not self.sleeps:
+                self.desktops.close()
         finally:
             close = getattr(self.provider, "close", None)
             if callable(close):

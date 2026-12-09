@@ -9,8 +9,10 @@ from ..computer_use_attribution import phase
 from ..config import (
     AppConfig,
     config_path,
+    copied_profile_keys,
     credentials_path,
     load_config,
+    plain_profile_keys,
     resolve_api_key,
     resolve_profile_api_key,
 )
@@ -96,6 +98,10 @@ def _config_get(_params: dict[str, Any], request_id: RequestId) -> dict[str, Any
             # The saved-keys file (`credentials_path` above is hidden by that redactor): the
             # app watches it for key changes. A file location, not credential material.
             "saved_keys_path": str(credentials_path()),
+            # The profiles whose saved key is still in that plain file: names, never keys.
+            "unprotected": list(plain_profile_keys()),
+            # Those of them the protected store has a copy of.
+            "unprotected_copied": list(copied_profile_keys()),
             "secret_values_included": False,
         }
 

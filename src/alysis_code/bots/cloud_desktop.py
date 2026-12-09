@@ -308,6 +308,7 @@ class CloudDesktopFactory:
         retain_browser_while_waiting=False,
         billing=None,
         device=None,
+        keep_computers=False,
     ):
         if max_computers is not None and (type(max_computers) is not int or max_computers < 1):
             raise ValueError("Computer capacity must be positive or explicit null.")
@@ -316,7 +317,16 @@ class CloudDesktopFactory:
             and getattr(provider, "supports_memory_sleep", False) is not True
         ):
             raise ValueError("This provider does not support memory-preserving sleep.")
+        if keep_computers and (
+            spec.suspend_mode != "Memory"
+            or not getattr(provider, "find_is_complete", False)
+            or getattr(store, "shared", False)
+        ):
+            raise ValueError("Only computers that sleep, recorded by one host, can be kept.")
         self.owner, self.provider, self.spec = owner, provider, spec
+        # Each owl keeps its one computer, asleep between uses and after any failure, until the
+        # owl is deleted (delete_sleeping); otherwise a computer lasts as long as its work.
+        self.keep_computers = keep_computers
         self.billing = billing
         # The device's one count of owls' computers, shared with its other hosts (device_computers.py).
         self.device = device
@@ -427,6 +437,45 @@ class CloudDesktopFactory:
             elif state != "missing":
                 raise DesktopError("Computer recovery is waiting for its state to settle.")
             ledger.save(bot_id, {**record, "state": "deleted"})
+
+    def keep_workspace(self, bot_id):
+        """A copy of the owl's workspace as it is now, for a computer whose sleep is lost. One that
+        can't be taken (it is too large, or still changing) leaves the last copy in place."""
+        with self._condition:
+            entry = self._instances.get(bot_id)
+        if entry is None or entry[0]._closed:
+            return
+        try:
+            entry[0].copy_workspace()
+        except Exception as exc:
+            diagnostics.record("workspace_copy_not_kept", exc)
+
+    def delete_sleeping(self, bot_id):
+        """The owl is gone: delete the computer it left asleep."""
+        from .compute import ComputerRef
+
+        with self._operations.hold(bot_id):
+            lease = self.leases.acquire(self.owner, bot_id)
+            try:
+                path = Path(lease.name) / "allocation.json"
+                record = json.loads(path.read_text()) if path.exists() else None
+                if not record or record["state"] == "deleted":
+                    return
+                if record["scope"] != self.provider.scope:
+                    raise DesktopError("Previous allocation belongs to another provider scope.")
+                identity = ComputerIdentity(self.owner, bot_id, record["allocation_id"])
+                found = self.provider.find(identity)
+                if found is not None:
+                    ref = ComputerRef(found.provider, found.scope, found.resource_id, identity)
+                    if self.provider.status(ref).state == "running":
+                        self.provider.stop(ref)
+                        wait_for(self.provider, ref, "stopped", timeout=60)
+                    if self.provider.status(ref).state != "missing":
+                        self.provider.delete(ref)
+                        wait_for(self.provider, ref, "missing", timeout=60)
+                path.unlink()
+            finally:
+                lease.cleanup()
 
     def __call__(self, bot_id, _workspace, *, cancel):
         surface = self._acquire(bot_id, "desktop", cancel)
@@ -833,6 +882,9 @@ class CloudDesktop:
         self._input_sequence = 0
         self._sleep_intent = False
         self._retained_memory = False
+        # Once it works, a kept computer is only ever put to sleep here (close).
+        self._kept = factory.keep_computers
+        self._opened = False
         # Set once the durable record says "resuming": a wake-up that then fails
         # must put the record back to what the provider confirms.
         self._wake_marked = False
@@ -861,14 +913,26 @@ class CloudDesktop:
             if previous is not None:
                 if previous["state"] != "deleted" and previous["scope"] != self.provider.scope:
                     raise DesktopError("Previous allocation belongs to another provider scope.")
-                if previous.get("resume_kind") == "memory" and previous["state"] in {
-                    "sleeping",
-                    "sleep_requested",
-                    "sleep_lost",
-                    "resuming",
-                }:
+                asleep = previous.get("resume_kind") == "memory" and (
+                    previous["state"] in {"sleeping", "sleep_requested", "sleep_lost", "resuming"}
+                    # A kept computer whose host ended without putting it to sleep: this host
+                    # holds the owl's lease, so nothing else uses it.
+                    or (self._kept and previous["state"] == "allocated")
+                )
+                if asleep and self._kept:
+                    self.identity = ComputerIdentity(
+                        factory.owner, bot_id, previous["allocation_id"]
+                    )
+                    if self.provider.find(self.identity) is None:
+                        # Gone for good: the owl starts again from its last copy.
+                        self.ref = None
+                        self._save("deleted")
+                        previous = {**previous, "state": "deleted"}
+                        asleep = False
+                if asleep:
                     self._retained_memory = True
                     self._resume_memory(factory, previous, cancel)
+                    self._opened = True
                     return
                 if previous["state"] != "deleted":
                     self.identity = ComputerIdentity(
@@ -960,6 +1024,7 @@ class CloudDesktop:
                 target=self._keepalive, name="alysis-computer-lease", daemon=True
             )
             self._keepalive_thread.start()
+            self._opened = True
         except DesktopCapacityBusy:
             # Reservation was definitely refused before provider.create.
             self._closed = self._cleaned = True
@@ -1228,12 +1293,17 @@ class CloudDesktop:
                     "browser_restore", {"transfer_id": prepared["transfer_id"]}, cancel=cancel
                 )
         language = self._store.browser_language(self._account) if self._store is not None else None
+        # The person's time zone, where the store knows it (an owl computer's host): the computer's
+        # clock, apps and commands show it. A worker from before it ignores the field.
+        time_zone = getattr(self._store, "computer_time_zone", None)
+        zone = time_zone(self._account) if callable(time_zone) else None
         started = self._request(
             "browser_start",
             {
                 "preview_urls": list(previews),
                 "persistent": self._browser_states is not None,
                 **({"language": language} if language else {}),
+                **({"time_zone": zone} if zone else {}),
             },
             cancel=cancel,
         )
@@ -2197,8 +2267,37 @@ class CloudDesktop:
             },
         )
 
+    def copy_workspace(self):
+        """Keep a copy of the workspace beside this computer's record, with the computer still on."""
+        temporary = self._snapshot.with_suffix(".copy")
+        with self._lock:
+            receipt = self._request("workspace_checkpoint", {}, cancel=lambda: False)
+            path = CloudDesktopFiles._path(self, receipt["path"], "export-")
+            size = receipt["bytes"]
+            if type(size) is not int or not 0 <= size <= MAX_FILE_BYTES:
+                raise DesktopError("Workspace copy exceeds its allowance.")
+            try:
+                digest = hashlib.sha256()
+                with (
+                    closing(
+                        self.provider.download(self.ref, path, size=size, cancel=lambda: False)
+                    ) as chunks,
+                    temporary.open("wb") as stream,
+                ):
+                    for chunk in chunks:
+                        digest.update(chunk)
+                        stream.write(chunk)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                if digest.hexdigest() != receipt["sha256"]:
+                    raise DesktopError("Workspace copy integrity check failed.")
+                os.replace(temporary, self._snapshot)
+                sync_directory(self._snapshot.parent)
+            finally:
+                temporary.unlink(missing_ok=True)
+
     def close(self):
-        if self._sleep_intent and not self._cleaned:
+        if not self._cleaned and (self._sleep_intent or (self._kept and self._opened)):
             return self.hibernate()
         self._stop.set()
         if self._stream:

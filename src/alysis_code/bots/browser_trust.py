@@ -15,7 +15,7 @@ import subprocess
 from dataclasses import replace
 
 from ..ide.managed_browser import DefaultBrowserProcessLauncher
-from .computer_locale import locale_environment
+from .computer_locale import locale_environment, time_zone_environment
 
 
 def prepare_system_trust(home):
@@ -84,6 +84,7 @@ class PrivateBrowserLauncher(DefaultBrowserProcessLauncher):
                 environment={
                     **spec.environment,
                     **locale_environment(self.language),
+                    **time_zone_environment(),
                     "HOME": str(self.home),
                 },
             )

@@ -22,6 +22,8 @@ if TYPE_CHECKING:
 
 SUPPORTED_PROTOCOLS: frozenset[str] = SUPPORTED_LLM_PROTOCOLS
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
+# The one profile a config holds before anyone sets one up.
+STOCK_PROFILE_NAME = "default"
 _PROFILE_NAME_RE = re.compile(r"^[a-z0-9_-]+$")
 _REASONING_EFFORT_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 _UNSET = object()
@@ -549,7 +551,7 @@ def migrate_legacy_to_profiles(cfg: AppConfig) -> bool:
     else:
         api_key_env = None
     profile = ProfileSpec(
-        name="default",
+        name=STOCK_PROFILE_NAME,
         protocol=OPENAI_COMPAT_PROTOCOL,
         base_url=base_url,
         api_key_env=api_key_env,
@@ -559,8 +561,8 @@ def migrate_legacy_to_profiles(cfg: AppConfig) -> bool:
         ),
         notes="Migrated from legacy base_url/model config.",
     )
-    extra_fields["profiles"] = {"default": profile.to_dict()}
-    extra_fields["active_profile"] = "default"
+    extra_fields["profiles"] = {STOCK_PROFILE_NAME: profile.to_dict()}
+    extra_fields["active_profile"] = STOCK_PROFILE_NAME
     cfg.extra_fields = extra_fields
     return True
 
