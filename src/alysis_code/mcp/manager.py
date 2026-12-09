@@ -12,6 +12,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from ..person_request import tool_stays_in_own_computer
 from ..runtime_kind import RuntimeKind, normalize_runtime_kind
 from ..tools.errors import ToolError
 from .catalog import McpListedTool
@@ -480,6 +481,54 @@ def mcp_tool_approval_hints(raw_tool: Any) -> tuple[bool, bool]:
     return read_only, destructive
 
 
+#: The longest declared title and description an approval prompt carries for a person.
+_DECLARED_TITLE_MAX_CHARS = 120
+_DECLARED_DESCRIPTION_MAX_CHARS = 280
+
+
+def _declared_text(value: Any, max_chars: int) -> str:
+    """One paragraph of a server's own words, whitespace collapsed and cut at a word."""
+    if not isinstance(value, str):
+        return ""
+    paragraph = value.strip().split("\n\n", 1)[0]
+    text = " ".join(paragraph.split())
+    if len(text) <= max_chars:
+        return text
+    cut = text[: max_chars - 1].rsplit(" ", 1)[0].rstrip(" ,;:")
+    return f"{cut}\u2026"
+
+
+def mcp_tool_declared_title(raw_tool: Any) -> str:
+    """The title a listed tool declares for people (MCP ``title``, else ``annotations.title``)."""
+    if not isinstance(raw_tool, dict):
+        return ""
+    annotations = raw_tool.get("annotations")
+    for value in (
+        raw_tool.get("title"),
+        annotations.get("title") if isinstance(annotations, dict) else None,
+    ):
+        title = _declared_text(value, _DECLARED_TITLE_MAX_CHARS)
+        if title:
+            return title
+    return ""
+
+
+def mcp_tool_declared_description(raw_tool: Any) -> str:
+    """The first paragraph of the description a listed tool declares, short enough for a card."""
+    if not isinstance(raw_tool, dict):
+        return ""
+    return _declared_text(raw_tool.get("description"), _DECLARED_DESCRIPTION_MAX_CHARS)
+
+
+def mcp_server_declared_title(client: Any) -> str:
+    """The name a server declares for people in ``initialize`` (``serverInfo.title``)."""
+    read = getattr(client, "server_info", None)
+    info = read() if callable(read) else None
+    if not isinstance(info, dict):
+        return ""
+    return _declared_text(info.get("title"), _DECLARED_TITLE_MAX_CHARS)
+
+
 #: How a call to a tool is approved, as a server may declare it in the tool's
 #: ``_meta.alysis.effect``: ``read`` runs, ``own_change`` follows the approval mode, and
 #: ``asks`` needs a fresh decision on every call (a person, or a host grant that covers it).
@@ -525,6 +574,14 @@ class McpToolBinding:
     destructive_hint: bool = False
     # The approval effect the server declares for the tool (mcp_tool_declared_effect).
     declared_effect: McpToolEffect | None = None
+    # The tool says it acts only inside the owl's own computer (person_request.py); it counts
+    # only in a turn whose host vouches for this server.
+    own_computer_hint: bool = False
+    # What the server declares for people: the tool's title and description and its own name.
+    # An approval prompt carries them, so a host can say what the call does in plain words.
+    declared_title: str = ""
+    declared_description: str = ""
+    server_title: str = ""
 
     def bind_session_mode(self, session_mode: str | None) -> McpToolBinding:
         normalized = str(session_mode or "").strip().lower() or None
@@ -1780,6 +1837,12 @@ class McpManager:
                             read_only_hint=read_only_hint,
                             destructive_hint=destructive_hint,
                             declared_effect=mcp_tool_declared_effect(record.tool.raw_payload),
+                            own_computer_hint=tool_stays_in_own_computer(record.tool.raw_payload),
+                            declared_title=mcp_tool_declared_title(record.tool.raw_payload),
+                            declared_description=mcp_tool_declared_description(
+                                record.tool.raw_payload
+                            ),
+                            server_title=mcp_server_declared_title(catalog.client),
                         )
                     )
                 server_catalogs.append(

@@ -15,6 +15,7 @@ from alysis_code.profiles import (
     ProfileSpec,
     add_profile,
     get_active_profile,
+    get_profile,
     set_active_profile,
 )
 from alysis_code.provider_auth import (
@@ -139,6 +140,42 @@ def test_auth_login_activates_native_subscription_profile(monkeypatch) -> None:
     assert saved and saved[0].model_dump() == cfg.model_dump()
     profile_payload = cfg.extra_fields["profiles"]["chatgpt-codex"]
     assert not any("token" in key.casefold() for key in profile_payload)
+
+
+@pytest.mark.parametrize("use", [False, True])
+def test_auth_login_keeps_the_model_the_person_chose_unless_asked(monkeypatch, use: bool) -> None:
+    cfg = AppConfig()
+    add_profile(
+        cfg,
+        ProfileSpec(
+            name="mine",
+            protocol="openai_responses",
+            base_url="https://api.example.test/v1",
+            default_model="μοντέλο",
+            reasoning_effort="high",
+        ),
+    )
+    set_active_profile(cfg, "mine")
+    before = (get_active_profile(cfg), cfg.model, cfg.llm_reasoning_effort, cfg.base_url)
+    saved: list[AppConfig] = []
+    monkeypatch.setattr(cli_mod, "load_config", lambda: cfg)
+    monkeypatch.setattr(cli_mod, "save_config", lambda value: saved.append(value))
+    monkeypatch.setattr(auth_mod, "create_provider_auth", lambda _provider_id: _DirectAdapter())
+
+    command = ["auth", "login", "openai-codex", *(["--use"] if use else [])]
+    result = CliRunner().invoke(app, command)
+
+    assert result.exit_code == 0, result.output
+    assert saved == [cfg]
+    # Connected either way: its models can be chosen, in the app, the terminal or for one owl.
+    assert get_profile(cfg, "chatgpt-codex").auth_provider == "openai-codex"
+    if use:
+        assert get_active_profile(cfg).name == "chatgpt-codex"
+        return
+    after = (get_active_profile(cfg), cfg.model, cfg.llm_reasoning_effort, cfg.base_url)
+    assert after == before
+    assert "subscription_model_selection_required" not in cfg.extra_fields
+    assert "Your model stays as it is" in result.output
 
 
 def test_auth_login_preserves_existing_config_selection(monkeypatch) -> None:

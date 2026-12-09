@@ -117,7 +117,9 @@ class _FakeSession:
 
 
 class _Host:
-    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, turn: Turn) -> None:
+    def __init__(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, turn: Turn, **agent: Any
+    ) -> None:
         monkeypatch.setenv("ALYSIS_CONFIG_DIR", os.fspath(tmp_path / "config"))
         monkeypatch.setenv("ALYSIS_DATA_DIR", os.fspath(tmp_path.parent / f"{tmp_path.name}-data"))
         monkeypatch.setattr(stdio_bridge, "load_config", lambda: AppConfig(model="model-a"))
@@ -152,6 +154,7 @@ class _Host:
             create_session_fn=create,
             model_catalog=lambda: ("model-a", "model-b"),
             job_poll_seconds=0.05,
+            **agent,
         )
         self._thread = threading.Thread(target=self.agent.run, daemon=True)
         self._thread.start()
@@ -214,6 +217,9 @@ def test_initialize_offers_what_the_engine_takes(host_for) -> None:
     assert capabilities["mcpCapabilities"] == {"http": True, "sse": False}
     assert capabilities["promptCapabilities"]["image"] is True
     assert capabilities["_meta"]["alysis"]["mcpToolSchemaBytes"] == 120_000
+    # Saved sessions open again by id, and the host hears how full each one's context is.
+    assert capabilities["loadSession"] is True
+    assert capabilities["_meta"]["alysis"]["contextUsage"] is True
     assert result["authMethods"] == []
 
 
@@ -413,6 +419,37 @@ def test_a_failed_turn_ends_with_an_error_and_the_session_takes_the_next_prompt(
     assert second["stopReason"] == "end_turn"
 
 
+def test_the_session_takes_the_next_request_as_soon_as_the_host_has_the_answer(
+    host_for, monkeypatch
+) -> None:
+    drain = stdio_bridge.StdioBridge._drain_prompt_queue
+
+    def slow_to_put_the_turn_away(bridge: Any, session: Any) -> None:
+        job = session.active_job
+        if job is not None and job.thread is threading.current_thread():
+            # The turn has ended and its worker has not returned yet. A busy machine stays here
+            # for a while, and the engine refuses the session's next request meanwhile.
+            time.sleep(0.3)
+        drain(bridge, session)
+
+    monkeypatch.setattr(stdio_bridge.StdioBridge, "_drain_prompt_queue", slow_to_put_the_turn_away)
+
+    def turn(session: _FakeSession, message: str, token: Any) -> int:
+        session.surface.emit_message_end("Έτοιμο.")
+        return 0
+
+    host = host_for(turn)
+    session_id = host.new_session()
+    prompt = {"sessionId": session_id, "prompt": [{"type": "text", "text": "Γεια"}]}
+    assert host.call("session/prompt", prompt)["stopReason"] == "end_turn"
+    assert host.call("session/prompt", prompt)["stopReason"] == "end_turn"
+    host.call(
+        "session/set_config_option",
+        {"sessionId": session_id, "configId": "model", "value": "model-b"},
+    )
+    assert host.call("session/prompt", prompt)["stopReason"] == "end_turn"
+
+
 def test_model_and_mode_are_chosen_through_acp(host_for) -> None:
     host = host_for(lambda session, message, token: 0)
     host.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
@@ -467,7 +504,8 @@ def test_model_and_mode_are_chosen_through_acp(host_for) -> None:
             {"sessionId": "missing", "prompt": [{"type": "text", "text": "x"}]},
             -32602,
         ),
-        ("session/load", {"sessionId": "x", "cwd": "/", "mcpServers": []}, -32601),
+        ("session/load", {"sessionId": "x", "cwd": "relative/path", "mcpServers": []}, -32602),
+        ("session/fork", {"sessionId": "x"}, -32601),
     ],
 )
 def test_bad_requests_get_errors_not_silence(host_for, method, params, code) -> None:
@@ -775,9 +813,14 @@ def test_an_approval_that_asks_every_time_is_marked_for_the_host(host_for) -> No
         )
     host.out.wait_for(lambda m: m.get("id") == prompt_id)
     first, second = (request["params"] for request in asked)
-    assert first["toolCall"]["_meta"] == {"alysis": {"askEveryTime": True}}
+    declared = {"server": "alysis-notion", "readOnly": False, "destructive": False}
+    assert first["toolCall"]["_meta"] == {
+        "alysis": {"askEveryTime": True, "tool": {**declared, "name": "notion-create-comment"}}
+    }
     assert [o["kind"] for o in first["options"]] == ["allow_once", "reject_once"]
-    assert "_meta" not in second["toolCall"]
+    assert second["toolCall"]["_meta"] == {
+        "alysis": {"tool": {**declared, "name": "notion-create-pages"}}
+    }
 
 
 def test_a_host_can_ask_for_the_accounts_connected_apps(host_for, monkeypatch) -> None:
@@ -822,3 +865,166 @@ def test_a_host_can_ask_for_the_accounts_connected_apps(host_for, monkeypatch) -
     )
     reply = host.out.wait_for(lambda m: m.get("id") == request_id and "method" not in m)
     assert reply["error"]["code"] == -32602
+
+
+def test_a_host_can_leave_apps_out_of_one_session(host_for, monkeypatch) -> None:
+    from alysis_code import hub_apps
+
+    excluded: list[frozenset[str]] = []
+
+    def load(
+        *_args: Any, exclude: frozenset[str] = frozenset(), **_kwargs: Any
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        excluded.append(exclude)
+        return [], {"loaded": 0, "excluded": len(exclude), "allowance": {"calls_used": 1}}
+
+    monkeypatch.setattr(hub_apps, "load_hub_catalogs", load)
+    host = host_for(lambda session, message, token: 0)
+    initialized = host.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+    assert initialized["agentCapabilities"]["_meta"]["alysis"]["appsExclude"] is True
+
+    # An owl whose GitHub is off or limited: the account's GitHub app never joins its session,
+    # whatever the case of the id the host sends; every other app still does.
+    asked = host.call(
+        "session/new",
+        {
+            "cwd": os.fspath(host.workspace),
+            "mcpServers": [],
+            "_meta": {"alysis": {"apps": {"exclude": ["GitHub", "slack"]}}},
+        },
+    )
+    assert excluded == [frozenset({"github", "slack"})]
+    assert asked["_meta"]["alysis"]["apps"] == {"loaded": 0, "excluded": 2}
+
+    host.call(
+        "session/new",
+        {"cwd": os.fspath(host.workspace), "mcpServers": [], "_meta": {"alysis": {"apps": True}}},
+    )
+    assert excluded[-1] == frozenset()
+
+    for wrong in (
+        {"exclude": "github"},
+        {"exclude": [7]},
+        {"only": ["github"]},
+        {"exclude": ["a b"]},
+    ):
+        request_id = host.request(
+            "session/new",
+            {
+                "cwd": os.fspath(host.workspace),
+                "mcpServers": [],
+                "_meta": {"alysis": {"apps": wrong}},
+            },
+        )
+        reply = host.out.wait_for(lambda m, i=request_id: m.get("id") == i and "method" not in m)
+        assert reply["error"]["code"] == -32602, wrong
+    assert len(excluded) == 2, "a wrong exclusion list never loads the apps"
+
+
+def test_the_persons_own_request_permits_the_owls_own_computer_for_that_prompt_only(
+    host_for,
+) -> None:
+    from alysis_code.person_request import OwnComputerGrant
+
+    seen: list[Any] = []
+    host = host_for(
+        lambda session, message, token: (
+            seen.append(getattr(session, "own_computer_grant", None)) or 0
+        )
+    )
+    initialized = host.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+    assert initialized["agentCapabilities"]["_meta"]["alysis"]["ownComputerByRequest"] is True
+    session_id = host.new_session()
+    grant = {"ownComputer": {"computer": True, "agents": ["vm_exec"]}}
+    host.call(
+        "session/prompt",
+        {
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "Φτιάξε ένα γράφημα με τις πωλήσεις"}],
+            "_meta": {"alysis": {"personRequest": grant}},
+        },
+    )
+    # A routine's run, an activation or another owl: the host vouches for nothing.
+    host.call(
+        "session/prompt",
+        {"sessionId": session_id, "prompt": [{"type": "text", "text": "Daily check-in"}]},
+    )
+    assert seen == [
+        OwnComputerGrant(frozenset({"computer"}), frozenset({("agents", "vm_exec")})),
+        None,
+    ]
+    # The grant never outlives its turn.
+    assert host.sessions[-1].own_computer_grant is None
+    for bad in ({"ownComputer": {"computer": "yes"}}, {"ownComputer": ["computer"]}, "all"):
+        request_id = host.request(
+            "session/prompt",
+            {
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "x"}],
+                "_meta": {"alysis": {"personRequest": bad}},
+            },
+        )
+        reply = host.out.wait_for(lambda m, request_id=request_id: m.get("id") == request_id)
+        assert reply["error"]["code"] == -32602
+    assert len(seen) == 2
+
+
+def test_the_host_hears_how_full_the_context_is_after_each_model_call(host_for) -> None:
+    from types import SimpleNamespace
+
+    class _Calls:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def totals(self) -> dict[str, Any]:
+            return {"calls": self.calls, "prompt_tokens": 100 * self.calls}
+
+        def by_model_rows(self) -> list[Any]:
+            return []
+
+        def records(self) -> list[Any]:
+            return []
+
+    def model_call(session: _FakeSession, used: int) -> None:
+        # The call counts once its context is there to read: the report of an earlier event may
+        # be reading both at this moment.
+        session.context_left = lambda: SimpleNamespace(
+            model_name="model-a",
+            max_input_tokens=180_000,
+            used_input_tokens=used,
+            context_window_tokens=200_000,
+        )
+        session.usage_summary.calls += 1
+
+    def turn(session: _FakeSession, message: str, token: Any) -> int:
+        session.usage_summary = _Calls()
+        session.conversation_compactor = SimpleNamespace(compactions_applied=0)
+        surface = session.surface
+        model_call(session, 150_000)
+        surface.emit_tool_call_started("call-1", "fs_read", json.dumps({"path": "a.txt"}))
+        surface.emit_tool_call_completed("call-1", True, "...")
+        # A real model call takes far longer than the host's report of the one before it.
+        hosts[0].out.wait_for(lambda m: "usage_update" in json.dumps(m))
+        # The engine summarises the session (90% -> 70% of its window), then calls the model.
+        session.conversation_compactor.compactions_applied = 1
+        model_call(session, 100_000)
+        surface.emit_message_end("Έτοιμο.")
+        return 0
+
+    hosts: list[_Host] = []
+    host = host_for(turn)
+    hosts.append(host)
+    session_id = host.new_session()
+    host.call(
+        "session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": "Go"}]}
+    )
+    usage = [u for u in host.updates(session_id) if u["sessionUpdate"] == "usage_update"]
+    assert usage == [
+        {"sessionUpdate": "usage_update", "used": 150_000, "size": 200_000},
+        {
+            "sessionUpdate": "usage_update",
+            "used": 100_000,
+            "size": 200_000,
+            "_meta": {"alysis": {"compacted": True}},
+        },
+    ]

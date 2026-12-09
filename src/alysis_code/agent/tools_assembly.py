@@ -118,7 +118,12 @@ from ..mcp.github_host import (
     wrap_mcp_result,
 )
 from ..mcp.google_host import GOOGLE_MCP_ACTION, assert_google_current, wrap_google_result
-from ..mcp.manager import McpManager, McpToolBinding
+from ..mcp.manager import (
+    McpManager,
+    McpToolBinding,
+    mcp_tool_declared_description,
+    mcp_tool_declared_title,
+)
 from ..mcp.models import ResolvedMcpConfig, ResolvedMcpServer
 from ..mcp.native_relay_guard import (
     legacy_windows_description_max_chars,
@@ -130,6 +135,7 @@ from ..mcp.untrusted_content import build_host_owned_mcp_tool_description
 from ..mcp.visual_delivery import McpVisualDelivery
 from ..model_registry import ModelRegistry
 from ..open_panels import PANEL_READ_TOOL_NAMES
+from ..person_request import permitted_by_request
 from ..personas import is_persona_name, persona_modes_enabled
 from ..pipeline_facts import resolve_pipeline_stage_status
 from ..policy import evaluate_shell_command
@@ -7500,6 +7506,19 @@ def build_tools(
                                 "mcp_tool": _tool["name"],
                                 "mcp_server_id": _catalog["server_id"],
                                 "mcp_tool_id": _tool["name"],
+                                # The app's and the action's own words, for a host's prompt.
+                                **{
+                                    key: value
+                                    for key, value in (
+                                        ("mcp_tool_title", mcp_tool_declared_title(_tool)),
+                                        (
+                                            "mcp_tool_description",
+                                            mcp_tool_declared_description(_tool),
+                                        ),
+                                        ("mcp_server_title", str(_catalog.get("name") or "")),
+                                    )
+                                    if value
+                                },
                                 "connector_context": {
                                     "connector": "Hub",
                                     "service": _catalog["name"],
@@ -7638,7 +7657,16 @@ def build_tools(
                     if server_id is not None
                     else "permission_mode"
                 )
-                every_call = rule == "every_call" or declared == "asks"
+                # The person's own request in the owl's chat is the permission for what stays
+                # inside the owl's own computer (person_request.py): no review and no card, in
+                # any mode. A tool that asks every time still asks; read-only mode and deny
+                # rules still hold.
+                by_request = declared != "asks" and permitted_by_request(
+                    server_id,
+                    binding.tool_name,
+                    getattr(binding, "own_computer_hint", False) is True,
+                )
+                every_call = not by_request and (rule == "every_call" or declared == "asks")
                 arguments = json.dumps(redact_secrets(args), ensure_ascii=True, sort_keys=True)
                 decision = _request_action_approval(
                     ApprovalRequest(
@@ -7667,6 +7695,20 @@ def build_tools(
                             "mcp_server_id": getattr(binding, "server_id", binding.tool_alias),
                             "mcp_tool_id": binding.tool_name,
                             "destructive": getattr(binding, "destructive_hint", False),
+                            # What the server declares for people, so a host's prompt can say
+                            # what the call does in plain words instead of the tool's id.
+                            **{
+                                key: value
+                                for key, value in (
+                                    ("mcp_tool_title", getattr(binding, "declared_title", "")),
+                                    (
+                                        "mcp_tool_description",
+                                        getattr(binding, "declared_description", ""),
+                                    ),
+                                    ("mcp_server_title", getattr(binding, "server_title", "")),
+                                )
+                                if isinstance(value, str) and value
+                            },
                             **(
                                 {
                                     "mandatory_explicit_approval": True,
@@ -7684,10 +7726,15 @@ def build_tools(
                                 if declared in ("own_change", "asks")
                                 else {}
                             ),
+                            **({"own_computer_by_request": True} if by_request else {}),
                         },
                     ),
                     requires_authorization=(
-                        every_call or not read_only if rule == "permission_mode" else every_call
+                        False
+                        if by_request
+                        else every_call or not read_only
+                        if rule == "permission_mode"
+                        else every_call
                     ),
                 )
                 if not decision.allow:

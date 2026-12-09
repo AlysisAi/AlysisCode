@@ -36,10 +36,8 @@ def _locked(path: Path) -> Iterator[None]:
     lock.parent.mkdir(parents=True, exist_ok=True)
     with open(lock, "a+b") as handle:
         if os.name == "nt":  # pragma: no cover - exercised on Windows
-            handle.seek(0, os.SEEK_END)
-            if handle.tell() == 0:
-                handle.write(b"\0")
-                handle.flush()
+            # Windows locks a byte even past the end of the file, so the lock file stays empty: writing a first byte
+            # into a new one would collide with a host that already holds that byte, and fail.
             handle.seek(0)
             # LK_LOCK retries for about ten seconds before it gives up with OSError.
             msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)

@@ -4938,15 +4938,18 @@ class SubagentCoordinator:
             else:
                 self._transition(run_id, "queued")
                 self._background_queue.append(run_id)
-            record = self.registry.get(run_id)
+            # A background child moves on in its own worker, so every record is read once: the
+            # answer's state and its summary describe the same moment.
+            records = {
+                candidate: candidate_record
+                for candidate in self._children
+                if (candidate_record := self.registry.get(candidate)) is not None
+            }
+            record = records.get(run_id)
             state = record.state if record is not None else "spawned"
             child_session_id = record.child_session_id if record is not None else None
             summary = _children_state_summary(
-                [
-                    {"state": candidate_record.state}
-                    for candidate in self._children
-                    if (candidate_record := self.registry.get(candidate)) is not None
-                ]
+                [{"state": candidate_record.state} for candidate_record in records.values()]
             )
         return {
             "run_id": run_id,

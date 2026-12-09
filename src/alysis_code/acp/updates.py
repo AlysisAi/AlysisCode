@@ -362,14 +362,48 @@ def permission_tool_call(
     if isinstance(reason, str) and reason.strip():
         call["content"] = [{"type": "content", "content": {"type": "text", "text": reason}}]
     metadata = payload.get("metadata")
+    alysis: dict[str, Any] = {}
     if isinstance(metadata, Mapping) and any(
         metadata.get(flag) is True for flag in _FRESH_DECISION_FLAGS
     ):
         # The engine wants a fresh decision for this one: a host must not answer it from a saved
         # or session-wide grant ("Always allow"), only from a person (or a grant that covers
         # everything the person chose for the whole chat).
-        call["_meta"] = {"alysis": {"askEveryTime": True}}
+        alysis["askEveryTime"] = True
+    declared = declared_tool(metadata)
+    if declared is not None:
+        alysis["tool"] = declared
+    if alysis:
+        call["_meta"] = {"alysis": alysis}
     return call
+
+
+def declared_tool(metadata: Any) -> dict[str, Any] | None:
+    """What an MCP tool declares about itself, for a host to say in plain words what a call does.
+
+    ``server`` and ``name`` identify the tool; ``title``, ``description`` and ``serverTitle`` are
+    the server's own words for people, present only where the server declares them; ``readOnly``
+    and ``destructive`` are how the call was judged for approval (the person's marks and the
+    tool's annotations). Nothing here grants anything: it only describes the call.
+    """
+    if not isinstance(metadata, Mapping):
+        return None
+    server = metadata.get("mcp_server") or metadata.get("mcp_server_id")
+    name = metadata.get("mcp_tool") or metadata.get("mcp_tool_id")
+    if not (isinstance(server, str) and server and isinstance(name, str) and name):
+        return None
+    tool: dict[str, Any] = {"server": server, "name": name}
+    for field, key in (
+        ("title", "mcp_tool_title"),
+        ("description", "mcp_tool_description"),
+        ("serverTitle", "mcp_server_title"),
+    ):
+        value = metadata.get(key)
+        if isinstance(value, str) and value.strip():
+            tool[field] = value.strip()
+    tool["readOnly"] = metadata.get("access") == "read"
+    tool["destructive"] = metadata.get("destructive") is True
+    return tool
 
 
 #: Approval metadata that makes a request one-time: it asks every call, or this one needs a fresh

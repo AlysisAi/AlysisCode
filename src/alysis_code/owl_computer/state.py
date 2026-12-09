@@ -37,6 +37,8 @@ SHELF = "shelf"
 # kept only to explain recent history.
 ENDED_KEPT = 20
 RUNNING = "running"
+# Its computer sleeps with its memory: the owl's next work goes on in the same session.
+ASLEEP = "asleep"
 ENDINGS = frozenset({"completed", "failed", "cancelled", "interrupted"})
 
 
@@ -58,9 +60,17 @@ class HostState:
     objects = None
     shared = False
 
-    def __init__(self, directory: Path, *, language: str | None = None):
+    def __init__(
+        self,
+        directory: Path,
+        *,
+        language: str | None = None,
+        time_zone: str | None = None,
+        sleeps: bool = False,
+    ):
         self.directory = directory
         self.language = language
+        self.time_zone = time_zone
         self._lock = threading.RLock()
         self._sessions_path = directory / SESSIONS
         self._shelf = directory / SHELF
@@ -74,11 +84,15 @@ class HostState:
                 raise ValueError("The computer host's session record is invalid.")
             self._sessions = loaded["sessions"]
         # A session still running when the host last stopped never finished: its unsaved work
-        # is not kept, and the owl starts again from its last saved workspace.
+        # is not kept, and the owl starts again from its last saved workspace. A computer that
+        # sleeps with its memory outlives the host: its session goes on where it was.
         changed = False
         for session in self._sessions.values():
             if session.get("status") == RUNNING:
-                session.update(status="interrupted", ended_at=time.time())
+                if sleeps:
+                    session.update(status=ASLEEP)
+                else:
+                    session.update(status="interrupted", ended_at=time.time())
                 changed = True
         if changed:
             self._save()
@@ -89,6 +103,14 @@ class HostState:
         owl_key(owl)
         session_id = uuid4().hex
         with self._lock:
+            asleep = [
+                k for k, v in self._sessions.items() if v["owl"] == owl and v["status"] == ASLEEP
+            ]
+            if asleep:
+                session_id = max(asleep, key=lambda key: self._sessions[key]["started_at"])
+                self._sessions[session_id]["status"] = RUNNING
+                self._save()
+                return session_id
             self._sessions[session_id] = {
                 "owl": owl,
                 "status": RUNNING,
@@ -108,6 +130,16 @@ class HostState:
             session.update(status=status, ended_at=time.time())
             self.phases.pop(session_id, None)
             self._prune(session["owl"])
+            self._save()
+
+    def sleep(self, session_id: str) -> None:
+        """Its computer sleeps with its memory; ``begin`` goes on in the same session."""
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None or session["status"] != RUNNING:
+                return
+            session["status"] = ASLEEP
+            self.phases.pop(session_id, None)
             self._save()
 
     def session(self, session_id: str) -> dict | None:
@@ -133,7 +165,7 @@ class HostState:
             (
                 (session["ended_at"] or 0, session_id)
                 for session_id, session in self._sessions.items()
-                if session["owl"] == owl and session["status"] != RUNNING
+                if session["owl"] == owl and session["status"] not in (RUNNING, ASLEEP)
             ),
             reverse=True,
         )
@@ -168,6 +200,10 @@ class HostState:
 
     def browser_language(self, owner: str) -> str | None:
         return self.language
+
+    def computer_time_zone(self, owner: str) -> str | None:
+        """The person's time zone (an IANA name), for the clock on each owl's computer."""
+        return self.time_zone
 
     def event(self, owner: str, task_id: str, kind: str, data: dict) -> None:
         phase = data.get("phase") if isinstance(data, dict) else None

@@ -10,27 +10,35 @@ end with it (on Windows they are tied to the host's session with the computer se
 from __future__ import annotations
 
 import json
+import os
 import sys
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..bots.computer_locale import time_zone_name
 from .api import PROTOCOL, ComputerHostServer
+from .cloud import CloudComputers, CloudService, cloud_spec
 from .host import DEFAULT_IDLE_SECONDS, OwlComputers
 
 MAX_BOOTSTRAP_BYTES = 16 * 1024
-FIELDS = {"directory", "token", "bundle", "resources", "idle_seconds", "language"}
+# The person's time zone, as an IANA name, from the owner's environment rather than the bootstrap:
+# an engine from before it ignores the variable, where an unknown bootstrap field is refused.
+TIME_ZONE_ENV = "ALYSIS_TIME_ZONE"
+FIELDS = {"directory", "token", "bundle", "resources", "idle_seconds", "language", "cloud"}
 
 
 @dataclass(frozen=True)
 class Bootstrap:
     directory: Path
     token: str
-    bundle: Path
+    # The computer image on this device; none on a Cloud server, whose computers are the service's.
+    bundle: Path | None
     resources: object
     idle_seconds: int | None
     language: str | None
+    cloud: CloudService | None = None
 
 
 def read_bootstrap(line: bytes) -> Bootstrap:
@@ -40,10 +48,11 @@ def read_bootstrap(line: bytes) -> Bootstrap:
     if not isinstance(value, dict) or set(value) - FIELDS:
         raise ValueError("Invalid computer host bootstrap.")
     directory = Path(value.get("directory") or "")
+    cloud = CloudService.parse(value["cloud"]) if value.get("cloud") is not None else None
     bundle = Path(value.get("bundle") or "")
     if not directory.is_absolute() or directory.is_symlink():
         raise ValueError("An owned absolute data directory is required.")
-    if not bundle.is_absolute():
+    if cloud is None and not bundle.is_absolute():
         raise ValueError("A trusted absolute computer image folder is required.")
     token = value.get("token")
     if not isinstance(token, str) or len(token) < 32:
@@ -55,7 +64,15 @@ def read_bootstrap(line: bytes) -> Bootstrap:
     language = value.get("language")
     if language is not None and (not isinstance(language, str) or len(language) > 35):
         raise ValueError("Invalid language.")
-    return Bootstrap(directory, token, bundle, value.get("resources"), idle, language)
+    return Bootstrap(
+        directory,
+        token,
+        bundle if cloud is None else None,
+        value.get("resources"),
+        idle,
+        language,
+        cloud,
+    )
 
 
 def local_provider(bundle: Path, directory: Path):
@@ -95,14 +112,26 @@ def serve(
         # What the computers report about their own failures stays in this folder, for support.
         diagnostics.configure(bootstrap.directory)
 
-        resources = LocalResources.parse(bootstrap.resources)
+        if bootstrap.cloud is not None:
+            # The computers are the Cloud service's: this server's own memory limits nothing.
+            placed = {
+                "provider": CloudComputers(bootstrap.cloud),
+                "spec": cloud_spec(),
+                "max_computers": None,
+            }
+        else:
+            placed = {
+                "provider": provider_for(bootstrap.bundle, bootstrap.directory),
+                "max_computers": LocalResources.parse(bootstrap.resources).max_computers,
+                "device": DeviceComputers.from_environment(),
+            }
         computers = OwlComputers(
-            provider_for(bootstrap.bundle, bootstrap.directory),
-            bootstrap.directory,
-            max_computers=resources.max_computers,
+            directory=bootstrap.directory,
             idle_seconds=bootstrap.idle_seconds,
             language=bootstrap.language,
-            device=DeviceComputers.from_environment(),
+            # Checked as a name only: the computer checks its own time zone files.
+            time_zone=time_zone_name(os.environ.get(TIME_ZONE_ENV), check_files=False),
+            **placed,
         )
         server = ComputerHostServer(computers, bootstrap.token)
         thread = threading.Thread(

@@ -25,7 +25,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from ..cancellation import CooperativeCancellationError
-from .computer_locale import locale_environment
+from .computer_locale import locale_environment, time_zone_environment
 from .screen_channel import capture as capture_screen
 
 MAX_REPLY_BYTES = 4 * 1024 * 1024
@@ -284,7 +284,10 @@ class OfflineLinuxDesktop:
                 "C.UTF-8",
             ]
         )
-        for name, value in locale_environment(self.language).items():
+        for name, value in {
+            **locale_environment(self.language),
+            **time_zone_environment(),
+        }.items():
             args.extend(["--setenv", name, value])
         if self.shared_display is not None:
             # Only this computer's X socket and launcher requests cross the jail.

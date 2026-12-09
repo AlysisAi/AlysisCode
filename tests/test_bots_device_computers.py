@@ -7,11 +7,20 @@ counting; a host that holds none is not listed. A factory with the count waits f
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 import threading
+import time
 
 from alysis_code.bots.cloud_desktop import CloudDesktopFactory
 from alysis_code.bots.compute import CommandReceipt, ComputerRef, ComputerSpec, ComputerStatus
 from alysis_code.bots.device_computers import ENV, DeviceComputers
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 
 def hosts(path):
@@ -43,6 +52,71 @@ def test_a_host_whose_process_ended_stops_counting(tmp_path):
     running.discard(202)
     assert today.admit(0, 2) is True
     assert {entry["pid"] for entry in hosts(path).values()} == {101}
+
+
+HOST = """
+import sys, time
+from pathlib import Path
+from alysis_code.bots.device_computers import DeviceComputers
+path, start, release = Path(sys.argv[1]), float(sys.argv[2]), Path(sys.argv[3])
+while time.time() < start:
+    time.sleep(0.001)
+try:
+    admitted = DeviceComputers(path).admit(0, 2)
+except OSError as error:
+    print("error", error, flush=True)
+    raise SystemExit
+print("admitted" if admitted else "full", flush=True)
+while admitted and not release.exists():
+    time.sleep(0.05)
+"""
+
+
+def test_hosts_that_start_at_once_on_a_new_device_get_exactly_its_room(tmp_path):
+    # Separate processes, as today's Owls and New Owls are, all asking the first time the device is used.
+    path, release = tmp_path / "owl-computers.json", tmp_path / "release"
+    start = time.time() + 1.5
+    hosts = [
+        subprocess.Popen(
+            [sys.executable, "-c", HOST, str(path), str(start), str(release)],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(8)
+    ]
+    answers = [host.stdout.readline().strip() for host in hosts]
+    release.touch()
+    for host in hosts:
+        host.wait(timeout=30)
+    assert sorted(answers) == ["admitted"] * 2 + ["full"] * 6, answers
+    # Their processes ended: the device has its whole room again.
+    assert DeviceComputers(path, pid=1).others() == 0
+
+
+def test_a_host_waits_for_one_that_holds_a_new_lock_file_instead_of_failing(tmp_path):
+    # The first host to use the device holds the lock of a lock file that is still empty; the second asks meanwhile.
+    path, release = tmp_path / "owl-computers.json", tmp_path / "release"
+    with open(tmp_path / "owl-computers.json.lock", "a+b") as held:
+        held.seek(0)
+        if os.name == "nt":
+            msvcrt.locking(held.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+        second = subprocess.Popen(
+            [sys.executable, "-c", HOST, str(path), "0", str(release)],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        time.sleep(1.5)
+        held.seek(0)
+        if os.name == "nt":
+            msvcrt.locking(held.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+    answer = second.stdout.readline().strip()
+    release.touch()
+    second.wait(timeout=30)
+    assert answer == "admitted"
 
 
 def test_a_damaged_file_counts_as_empty_and_is_written_again(tmp_path):

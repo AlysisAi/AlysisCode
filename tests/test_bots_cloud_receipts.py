@@ -386,6 +386,8 @@ def test_azure_receipt_facts_are_identifiers_never_upstream_text():
     for response, code in [
         (httpx.Response(409, json={"error": {"code": "SandboxNotRunning"}}), "SandboxNotRunning"),
         (httpx.Response(500, headers={"x-ms-error-code": "Throttled"}), "Throttled"),
+        (httpx.Response(401, json={"title": "RegistryAuthFailed"}), "RegistryAuthFailed"),
+        (httpx.Response(500, json={"title": UPSTREAM}), None),
         (httpx.Response(500, json={"error": {"code": UPSTREAM}}), None),
         (httpx.Response(500, json={"error": {"code": "x" * 81}}), None),
         (httpx.Response(500, json={"error": "flat"}), None),
