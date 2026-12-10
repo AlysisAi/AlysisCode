@@ -243,3 +243,18 @@ def test_the_turn_reserve_covers_every_tool_a_turn_can_add() -> None:
     names = {name for pair in memory_tools for name in pair if name}
     # The memory tools plus the one that binds a turn's deliverables.
     assert names and len(names) + 1 <= TURN_ADDED_MAX_TOOLS
+
+
+def test_eager_builtins_use_slots_without_adding_unregistered_tools() -> None:
+    tools = {**_builtin(3), **_mcp("guest", 150)}
+    report = install_tool_discovery(
+        tools,
+        defer_builtin_schemas=True,
+        declared_tool_limit=128,
+        eager_builtin_tool_names=frozenset({"builtin_0", "builtin_1", "unregistered"}),
+    )
+    assert report == [{"server": "guest", "tools": 150, "up_front": 100}]
+    assert model_visible(tools["builtin_0"])
+    assert model_visible(tools["builtin_1"])
+    assert not model_visible(tools["builtin_2"])
+    assert "unregistered" not in tools

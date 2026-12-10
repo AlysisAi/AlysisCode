@@ -22,6 +22,7 @@ SECURITY_FIXES = {
     "http-cache-semantics": "4.3.0",
     "ip-address": "10.7.3",
     "picomatch": "file:vendor/picomatch-4.0.8-alysis.1.tgz",
+    "tar": "8.1.7",
 }
 VENDOR_ARCHIVE = "picomatch-4.0.8-alysis.1.tgz"
 VENDOR_SHA256 = "8c61f1661413ac40be9e4cdff256dd836f8af1fe31aa66c3822d17d46262d0c8"
@@ -111,6 +112,30 @@ def verify_runtime(root: Path, lock: dict) -> list[dict[str, str]]:
     return inventory
 
 
+def verify_tar_callers(root: Path, *, patched: bool) -> None:
+    hashes = read_json(HERE / "tar-v8-callers.json")
+    for path, pair in hashes.items():
+        if sha256(root / path) != pair[int(patched)]:
+            raise ValueError(f"Unexpected npm tar caller source: {path}")
+
+
+def patch_tar_callers(root: Path) -> None:
+    verify_tar_callers(root, patched=False)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "apply",
+            "--whitespace=nowarn",
+            str(HERE / "tar-v8-callers.patch"),
+        ],
+        check=True,
+        timeout=30,
+    )
+    verify_tar_callers(root, patched=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work-dir", required=True, type=Path)
@@ -197,6 +222,7 @@ def main() -> None:
         check=True,
         timeout=30,
     )
+    patch_tar_callers(runtime)
     # Re-bundle every dependency after rebuilding the complete node_modules tree.
     # Upstream generated docs and licenses are retained; no lifecycle scripts run.
     manifest["bundleDependencies"] = sorted(manifest["dependencies"])
@@ -217,6 +243,11 @@ def main() -> None:
     extract_distribution(result, work / "verification", dependencies=True)
     if inventory != verify_runtime(work / "verification" / "package", lock):
         raise ValueError("Packed archive differs from the installed runtime")
+    installed = work / "verification" / "package"
+    verify_tar_callers(installed, patched=True)
+    subprocess.run(
+        ["node", str(HERE / "smoke.cjs"), str(installed)], env=env, check=True, timeout=120
+    )
     write_json(output / "dependency-inventory.json", inventory)
     # Retain the content-addressed registry inputs, but not npm logs or credentials.
     with tarfile.open(output / "dependency-cache.tgz", "w:gz") as cache:
@@ -230,12 +261,15 @@ def main() -> None:
         "manifest_sha256": sha256(HERE / "package.json"),
         "lock_sha256": lock_hash,
         "builder_sha256": sha256(Path(__file__)),
+        "tar_callers_patch_sha256": sha256(HERE / "tar-v8-callers.patch"),
+        "tar_callers_manifest_sha256": sha256(HERE / "tar-v8-callers.json"),
         "node_version": subprocess.check_output(["node", "--version"], text=True).strip(),
         "bootstrap_npm_version": run(["--version"]).strip(),
         "runtime_packages": len(inventory),
         "offline_clean_install": "passed",
         "packed_inventory": "passed",
         "dependency_audit": "passed",
+        "packed_cli_smoke": "passed",
         "archive": result.name,
         "archive_sha256": sha256(result),
         "cache_sha256": sha256(output / "dependency-cache.tgz"),

@@ -411,7 +411,9 @@ class AcpAgent:
                 # is checked against what its turn did before it is final; and
                 # _meta.alysis.localCommands false: the host runs the session's commands on a
                 # computer it supplies, so the engine offers no tools that run programs on this
-                # one. A prompt's text blocks
+                # one. _meta.alysis.managedBrowser false leaves the engine's own browser
+                # off without affecting web lookup or the host's computer tools.
+                # A prompt's text blocks
                 # whose annotations.audience leaves out "user" are context, not the request.
                 # _meta.alysis.apps true: the signed-in account's connected More apps join the
                 # session, each action approved by its own effect. A permission request whose
@@ -447,6 +449,7 @@ class AcpAgent:
                         "askEveryTime": True,
                         "mcpToolEffects": True,
                         "sessionLocalCommands": True,
+                        "sessionManagedBrowser": True,
                         "ownComputerByRequest": True,
                         "contextUsage": True,
                         "aiSources": True,
@@ -491,7 +494,7 @@ class AcpAgent:
     ) -> tuple[dict[str, Any], _Session, Any]:
         """Start an engine session for session/new, or for session/load under the saved id.
 
-        Either way the host's setup (instructions, memory, servers, local commands, apps) is the
+        Either way the host's setup (instructions, memory, servers, local commands, browser, apps) is the
         one this request sends; a load then brings back the conversation saved under the id.
         """
         cwd = os.fspath(workspace)
@@ -501,6 +504,7 @@ class AcpAgent:
         checks_replies = _host_checks_replies(params.get("_meta"))
         wants_apps, apps_excluded = _host_apps(params.get("_meta"))
         local_commands = _local_commands(params.get("_meta"))
+        managed_browser = _managed_browser(params.get("_meta"))
         live = self._session_or_none(session_id) if reopen is not None else None
         if live is not None:
             # Opened again from what was saved, with the setup this load sends.
@@ -530,6 +534,7 @@ class AcpAgent:
                     "mode": _ENGINE_MODES["default"],
                     "reasoning_trace": True,
                     "stream_reset": True,
+                    **({"managed_browser_enabled": False} if not managed_browser else {}),
                     **({"hub_apps": True} if wants_apps else {}),
                     **(
                         {"hub_apps_exclude": sorted(apps_excluded)}
@@ -1254,6 +1259,17 @@ def _local_commands(meta: Any) -> bool:
         return True
     if not isinstance(value, bool):
         raise invalid_params("_meta.alysis.localCommands must be true or false.")
+    return value
+
+
+def _managed_browser(meta: Any) -> bool:
+    """Whether the session uses the engine's native browser, not the host's computer."""
+    alysis = meta.get("alysis") if isinstance(meta, Mapping) else None
+    if not isinstance(alysis, Mapping) or "managedBrowser" not in alysis:
+        return True
+    value = alysis["managedBrowser"]
+    if not isinstance(value, bool):
+        raise invalid_params("_meta.alysis.managedBrowser must be true or false.")
     return value
 
 

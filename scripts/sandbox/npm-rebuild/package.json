@@ -1,5 +1,5 @@
 {
-  "version": "11.20.0-alysis.3",
+  "version": "11.20.0-alysis.4",
   "name": "npm",
   "description": "a package manager for JavaScript",
   "files": [
@@ -99,7 +99,7 @@
     "spdx-expression-parse": "4.0.0",
     "ssri": "13.0.1",
     "supports-color": "10.2.2",
-    "tar": "7.5.22",
+    "tar": "8.1.7",
     "text-table": "0.2.0",
     "tiny-relative-date": "2.0.2",
     "treeverse": "3.0.0",
@@ -116,7 +116,8 @@
     "undici": "6.29.1",
     "http-cache-semantics": "4.3.0",
     "ip-address": "10.7.3",
-    "picomatch": "file:vendor/picomatch-4.0.8-alysis.1.tgz"
+    "picomatch": "file:vendor/picomatch-4.0.8-alysis.1.tgz",
+    "tar": "8.1.7"
   },
   "alysisRebuild": {
     "upstreamVersion": "11.20.0",

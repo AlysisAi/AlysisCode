@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -186,8 +187,12 @@ def test_docker_toolchains_and_external_images_are_immutable_inputs() -> None:
     assert "python /opt/npm-rebuild-source/build.py" in dockerfile
     npm_install = dockerfile.split("FROM dev-tools AS dev", 1)[1].split("FROM dev AS server", 1)[0]
     assert npm_install.index('e["archive_sha256"]') < npm_install.index("tar -xzf")
-    assert 'test "$(npm --version)" = "11.20.0-alysis.3"' in npm_install
-    assert 'test "$(npx --version)" = "11.20.0-alysis.3"' in npm_install
+    manifest = json.loads((DOCKERFILE.parent / "npm-rebuild" / "package.json").read_text())
+    npm_version = manifest["version"]
+    assert re.fullmatch(r"\d+\.\d+\.\d+-alysis\.\d+", npm_version)
+    assert f"/opt/npm-rebuild/npm-{npm_version}.tgz" in npm_install
+    assert f'test "$(npm --version)" = "{npm_version}"' in npm_install
+    assert f'test "$(npx --version)" = "{npm_version}"' in npm_install
     assert re.search(r"ARG GO_LINUX_AMD64_SHA256=[0-9a-f]{64}", dockerfile)
     assert re.search(r"ARG GO_LINUX_ARM64_SHA256=[0-9a-f]{64}", dockerfile)
     assert re.search(r"ARG RUSTUP_LINUX_AMD64_SHA256=[0-9a-f]{64}", dockerfile)

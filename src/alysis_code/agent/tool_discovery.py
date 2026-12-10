@@ -257,6 +257,7 @@ def install_session_tool_discovery(
     cfg: Any,
     model_registry: Any,
     eager_schema_budget_tokens: int | None = None,
+    eager_builtin_tool_names: frozenset[str] = frozenset(),
     scope: tuple[str, str, bool] | None = None,
     previous_tools: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
@@ -276,6 +277,7 @@ def install_session_tool_discovery(
         defer_builtin_schemas=getattr(client, "prefers_deferred_tool_schemas", False) is True,
         declared_tool_limit=declared,
         eager_schema_budget_tokens=eager_schema_budget_tokens,
+        eager_builtin_tool_names=eager_builtin_tool_names,
         scope=scope,
         previous_tools=previous_tools,
     )
@@ -288,6 +290,7 @@ def install_tool_discovery(
     declared_tool_limit: int | None = None,
     up_front_schema_chars: int = FALLBACK_UP_FRONT_SCHEMA_CHARS,
     eager_schema_budget_tokens: int | None = None,
+    eager_builtin_tool_names: frozenset[str] = frozenset(),
     scope: tuple[str, str, bool] | None = None,
     previous_tools: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
@@ -307,6 +310,9 @@ def install_tool_discovery(
             )
         ]
         defer_builtin_schemas = tool_schema_token_total(eager_schemas) > eager_schema_budget_tokens
+    # Host priorities apply only to already registered built-ins. Count them before fitting
+    # connected tools so adding a priority cannot spend another slot in the provider's limit.
+    eager_builtins = _EAGER_BUILTIN_TOOLS | eager_builtin_tool_names
     # The session's own tools that go with every request, and tool_search itself.
     other_tools = 1 + sum(
         1
@@ -314,7 +320,7 @@ def install_tool_discovery(
         if (getattr(tool, "metadata", {}) or {}).get("tool_type") != "mcp"
         and (
             not defer_builtin_schemas
-            or name in _EAGER_BUILTIN_TOOLS
+            or name in eager_builtins
             or tool.metadata.get("eager_schema")
             or tool.metadata.get("tool_discovery_entrypoint")
         )
@@ -331,7 +337,7 @@ def install_tool_discovery(
         for name, tool in tools.items()
         if (
             (getattr(tool, "metadata", {}) or {}).get("tool_type") == "mcp"
-            or (defer_builtin_schemas and name not in _EAGER_BUILTIN_TOOLS)
+            or (defer_builtin_schemas and name not in eager_builtins)
         )
         and not tool.metadata.get("tool_discovery_entrypoint")
         and not tool.metadata.get("schema_up_front")

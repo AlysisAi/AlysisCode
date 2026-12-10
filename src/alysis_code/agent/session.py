@@ -1068,6 +1068,7 @@ class AgentSession:
     # cannot rewrite the authority of an in-flight turn.
     tool_availability_snapshot: ToolAvailabilitySnapshot = field(default_factory=dict)
     eager_tool_schema_budget_tokens: int | None = None
+    eager_builtin_tool_names: frozenset[str] = frozenset()
     has_exclusive_tool_surface: bool = False
     tool_dispatch_guard: ToolDispatchGuard | None = field(default=None, repr=False)
     _cache_efficiency_summary_recorded: bool = field(
@@ -3353,6 +3354,7 @@ def create_session(
     shell_runner_override: Any | None = None,
     tools_override: dict[str, ToolDef] | None = None,
     eager_tool_schema_budget_tokens: int | None = None,
+    eager_builtin_tool_names: frozenset[str] = frozenset(),
     hooks_enabled: bool = True,
     console: Any | None = None,
     deny_write_prefixes: list[str] | None = None,
@@ -4574,6 +4576,7 @@ def create_session(
                 cfg=session_cfg,
                 model_registry=registry,
                 eager_schema_budget_tokens=eager_tool_schema_budget_tokens,
+                eager_builtin_tool_names=eager_builtin_tool_names,
                 scope=discovery_scope(client, mode=mode, yes=yes),
             )
             if mcp_up_front:
@@ -5005,6 +5008,7 @@ def create_session(
                 if not sensitive_media and tools_override is None
                 else None
             ),
+            eager_builtin_tool_names=eager_builtin_tool_names,
             has_exclusive_tool_surface=tools_override is not None,
             tool_dispatch_guard=tool_dispatch_guard,
             startup_messages=startup_messages,
