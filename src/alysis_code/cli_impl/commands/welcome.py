@@ -728,6 +728,7 @@ def _rebuild_session_tools_for_mode(*, session: Any, mode: str) -> None:
             cfg=getattr(session, "cfg", None),
             model_registry=getattr(session, "model_registry", None),
             eager_schema_budget_tokens=getattr(session, "eager_tool_schema_budget_tokens", None),
+            eager_builtin_tool_names=getattr(session, "eager_builtin_tool_names", frozenset()),
             scope=discovery_scope(client, mode=mode, yes=bool(getattr(session, "yes", False))),
             previous_tools=getattr(session, "tools", None),
         )

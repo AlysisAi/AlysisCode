@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.18.7 - 2026-12-10
+
+- ACP: a host can leave out the Engine-managed browser in a session whose browser runs on the computer the host provides. The setting is supported for new and reopened sessions. Desktop Code and Work retain their existing browser behavior.
+- When the host turns off the Engine-managed browser, connected tools no longer crowd web search and fetch out of the first model request. The Engine keeps the provider's tool limit and only includes tools that are already available to the session.
+
 ## 0.18.6 - 2026-12-09
 
 - ACP: a host can say that the person's own message started a turn, and name the tools of the agent's own sealed computer (`_meta.alysis.personRequest` on `session/prompt`). Those calls run without an approval for that turn. A tool that asks every time still asks, read-only mode and deny rules still hold, and a routine or another agent gets no such permission. Clicks and typing on the computer's desktop keep their approval, because they can land in its browser.

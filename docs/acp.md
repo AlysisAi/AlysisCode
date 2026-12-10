@@ -157,6 +157,14 @@ preview server), runs no verification commands there, and starts its helpers and
 way; a mode or model switch keeps it so. Its file, search and question tools stay. Without the
 setting, or with `true`, a session runs commands as before.
 
+## Browser on a computer the host supplies
+
+A host can turn off the engine's native managed browser for a session. If `initialize` advertises
+`agentCapabilities._meta.alysis.sessionManagedBrowser: true`, pass `_meta.alysis.managedBrowser: false`
+on both `session/new` and `session/load`. The engine's browser tools are not available in that
+session. This does not disable engine web search/fetch or computer tools the host mounts through MCP.
+Omitting the setting or setting it to `true` preserves the usual browser behavior.
+
 ## Checked answers
 
 A host can ask for each answer to be checked against what its turn actually did before it is
@@ -256,7 +264,7 @@ session because of its age. `session/load` takes the id `session/new` gave and t
 `session/new` takes:
 
 - The setup is the load's: the instructions in `_meta.alysis.systemPrompt`, `memory`,
-  `localCommands`, `apps` and `replyCheck`, and the `mcpServers` (their addresses may have changed
+  `localCommands`, `managedBrowser`, `apps` and `replyCheck`, and the `mcpServers` (their addresses may have changed
   since). What the session started with before does not come back.
 - The conversation is the saved one: what the model saw before, including the engine's summary of
   older parts and its pinned notes, the tool results it moved to files and the provider's last

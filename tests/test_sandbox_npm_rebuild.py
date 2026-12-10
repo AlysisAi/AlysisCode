@@ -80,3 +80,21 @@ def test_security_regressions_are_available_inside_the_restricted_image_context(
     assert "!scripts/security/test-picomatch.cjs" in rules
     assert "!scripts/security/**" not in rules
     assert "COPY scripts/security/test-picomatch.cjs" in (sandbox / "Dockerfile").read_text()
+
+
+def test_tar_upgrade_keeps_one_audited_registry_version_and_validates_rebuilt_callers() -> None:
+    lock = json.loads((SCRIPT.parent / "package-lock.json").read_text())
+    manifest = json.loads((SCRIPT.parent / "package.json").read_text())
+    tar_packages = [package for path, package in lock["packages"].items() if path.endswith("/tar")]
+    assert len(tar_packages) == 1
+    assert tar_packages[0]["version"] == manifest["dependencies"]["tar"]
+    assert tar_packages[0]["version"] == BUILDER.SECURITY_FIXES["tar"]
+    assert tar_packages[0]["resolved"].startswith("https://registry.npmjs.org/tar/")
+    hashes = json.loads((SCRIPT.parent / "tar-v8-callers.json").read_text())
+    diff = (SCRIPT.parent / "tar-v8-callers.patch").read_text()
+    assert set(hashes) == {
+        line.split("+++ b/", 1)[1] for line in diff.splitlines() if line.startswith("+++ b/")
+    }
+    assert all(
+        len(before) == len(after) == 64 and before != after for before, after in hashes.values()
+    )

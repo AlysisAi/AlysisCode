@@ -697,6 +697,7 @@ class BridgeSession:
     checkpoint_failure: str | None = None
     structured_state: DurableStructuredState | None = None
     managed_browser: ManagedBrowserService | None = None
+    managed_browser_enabled: bool = True
     requested_workspace: Path | None = None
     active_job: BridgeJob | None = None
     last_job: BridgeJob | None = None
@@ -1814,6 +1815,9 @@ class StdioBridge(JsonLineBridge):
             default=False,
             request_id=request.id,
         )
+        managed_browser_enabled = _optional_bool(
+            params, "managed_browser_enabled", default=True, request_id=request.id
+        )
         computer_use_evidence_version = params.get("computer_use_evidence_version")
         if "computer_use_evidence_version" in params and (
             type(computer_use_evidence_version) is not int or computer_use_evidence_version != 1
@@ -2126,12 +2130,14 @@ class StdioBridge(JsonLineBridge):
         # explicit browser.* protocol calls share one owner-scoped lifecycle.
         # The constructor is side-effect free; Chromium is launched only after
         # the corresponding approval-gated browser_start operation.
-        try:
-            managed_browser = self._managed_browser_factory(workspace_root=root)
-        except BrowserError as exc:
-            raise ProtocolError(
-                "managed_browser_unavailable", str(exc), request_id=request.id
-            ) from exc
+        managed_browser = None
+        if managed_browser_enabled:
+            try:
+                managed_browser = self._managed_browser_factory(workspace_root=root)
+            except BrowserError as exc:
+                raise ProtocolError(
+                    "managed_browser_unavailable", str(exc), request_id=request.id
+                ) from exc
 
         def _managed_browser_cancelled() -> bool:
             bridge_session = session_ref.get("session")
@@ -2227,6 +2233,13 @@ class StdioBridge(JsonLineBridge):
                     surface=surface,
                     non_interactive=True,
                     eager_tool_schema_budget_tokens=DEFAULT_TOOL_SCHEMA_BUDGET_TOKENS,
+                    # An Owl host uses public web tools before waking its own computer.
+                    # This only prioritizes schemas that normal tool registration admits.
+                    **(
+                        {"eager_builtin_tool_names": frozenset({"web_search", "web_fetch"})}
+                        if not managed_browser_enabled and not sensitive_media
+                        else {}
+                    ),
                     enable_chat_turn_step_budget=True,
                     chat_turn_fixed_override=(
                         max_steps if _param_is_present(params, "max_steps") else None
@@ -2377,8 +2390,9 @@ class StdioBridge(JsonLineBridge):
             if agent_session is not None:
                 with suppress(Exception):
                     agent_session.close()
-            with suppress(Exception):
-                managed_browser.close_all()
+            if managed_browser is not None:
+                with suppress(Exception):
+                    managed_browser.close_all()
             with self._state_lock:
                 self._remove_session_locked(session_id)
             if isinstance(exc, ProtocolUnavailable):
@@ -2406,8 +2420,9 @@ class StdioBridge(JsonLineBridge):
                 _assert_task_budget_client_supported(agent_session)
             except TaskBudgetRefused:
                 agent_session.close()
-                with suppress(Exception):
-                    managed_browser.close_all()
+                if managed_browser is not None:
+                    with suppress(Exception):
+                        managed_browser.close_all()
                 raise ProtocolError(
                     "task_budget_unavailable",
                     "This protected provider configuration does not support the exact task budget contract.",
@@ -2436,6 +2451,7 @@ class StdioBridge(JsonLineBridge):
             artifact_store=ArtifactStore(roots),
             checkpoint_guard=checkpoint_guard,
             managed_browser=managed_browser,
+            managed_browser_enabled=managed_browser_enabled,
             requested_workspace=binding.requested_path,
             workspace_trusted=workspace_trusted,
             host_actions=host_actions,
@@ -3804,6 +3820,12 @@ class StdioBridge(JsonLineBridge):
     def _managed_browser_for_session(
         self, session: BridgeSession, *, request_id: RequestId
     ) -> ManagedBrowserService:
+        if not session.managed_browser_enabled:
+            raise ProtocolError(
+                "managed_browser_disabled",
+                "The host disabled the engine's browser for this session.",
+                request_id=request_id,
+            )
         if session.managed_browser is None:
             try:
                 session.managed_browser = self._managed_browser_factory(workspace_root=session.root)
