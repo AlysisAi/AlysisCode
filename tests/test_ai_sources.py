@@ -306,3 +306,85 @@ def test_the_list_is_read_again_when_a_source_is_connected_and_from_time_to_time
     with pytest.raises(SourceNotConnected, match="OpenAI"):
         catalog.require(_OPENAI)
     catalog.require(TIERED)
+
+
+def test_a_listing_that_timed_out_is_not_kept_as_the_models() -> None:
+    """A read that comes back with no models for a source that had them is a listing that timed
+    out, not a source that lost its models. Keeping it hid every model from the host for the whole
+    keep window, so a session opened with only Auto to pick."""
+    reads: list[int] = []
+    now = [0.0]
+    full = AiSources((TIERED,))
+    empty = AiSources((AiSource(TIERED.profile, TIERED.kind, TIERED.name, (), ""),))
+
+    def read() -> AiSources:
+        reads.append(1)
+        # The second read is the one that timed out; the third is a healthy listing again.
+        return empty if len(reads) == 2 else full
+
+    catalog = SourceCatalog(
+        read=read,
+        connected=lambda: frozenset({TIERED.profile}),
+        keep_seconds=60,
+        clock=lambda: now[0],
+    )
+    assert [m.id for m in catalog.sources().get(TIERED.profile).models] == [
+        m.id for m in TIERED.models
+    ]
+    now[0] = 61
+    # The listing timed out: this read has no models, and must not be kept.
+    assert catalog.sources().get(TIERED.profile).models == ()
+    # The next call reads again instead of serving the empty list from the cache.
+    assert [m.id for m in catalog.sources().get(TIERED.profile).models] == [
+        m.id for m in TIERED.models
+    ]
+    assert len(reads) == 3
+
+
+def test_a_source_that_never_had_models_is_still_kept() -> None:
+    """Only a source that had models and lost them is re-read; one that never had any is kept, so
+    a plan whose catalog is unreadable does not make every call go to the network."""
+    reads: list[int] = []
+    empty = AiSources((AiSource(TIERED.profile, TIERED.kind, TIERED.name, (), ""),))
+
+    def read() -> AiSources:
+        reads.append(1)
+        return empty
+
+    catalog = SourceCatalog(
+        read=read,
+        connected=lambda: frozenset({TIERED.profile}),
+        keep_seconds=60,
+        clock=lambda: 0.0,
+    )
+    catalog.sources()
+    catalog.sources()
+    assert len(reads) == 1
+
+
+def test_a_model_whose_availability_could_not_be_checked_is_still_offered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``unchecked`` is the availability check failing just now, not the plan refusing the model.
+
+    Dropping it hid every model from the host whenever the gateway's listing couldn't be read, so
+    an ACP session opened with nothing but Auto to pick. ``pending`` is the real refusal and stays
+    out.
+    """
+    _add(_ALYSIS)
+    save_persisted_profile_key("alysis", "slk_made_up")
+    rows = [
+        {"model": "open", "label": "Open", "unavailable": None, "plan": {"price_tier": "economy"}},
+        {
+            "model": "unverified",
+            "label": "Unverified",
+            "unavailable": "unchecked",
+            "plan": {"price_tier": "economy"},
+        },
+        {"model": "soon", "label": "Soon", "unavailable": "pending", "plan": {}},
+    ]
+    monkeypatch.setattr(account_login, "account_model_rows", lambda _key: rows)
+    sources = ai_sources.read_sources()
+    assert [one.id for one in sources.plan.models] == ["open", "unverified"]
+    # The gateway is the judge of a model the plan's own list couldn't confirm.
+    assert sources.pick("unverified").model == "unverified"

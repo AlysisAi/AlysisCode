@@ -37,8 +37,9 @@ SEPARATOR = "::"
 # The price tier of a plan's everyday models. Every other tier it declares is above it.
 _EVERYDAY_TIER = "economy"
 # A model list is read over the network when a session opens; past this the session opens with
-# what is known offline.
-_READ_SECONDS = 5.0
+# what is known offline. The gateway's listing regularly takes 3-11 seconds, so a shorter deadline
+# opened sessions with no models to pick from.
+_READ_SECONDS = 12.0
 
 
 @dataclass(frozen=True)
@@ -303,6 +304,19 @@ def read_sources(seconds: float = _READ_SECONDS) -> AiSources:
     )
 
 
+def _lost_models(before: AiSources, after: AiSources) -> bool:
+    """Whether ``after`` knows fewer models than ``before`` for a source that is still connected.
+
+    A listing that timed out comes back with an empty list; a source that really lost its models
+    is rare and the next read settles it. Either way the fresh read is the one to use.
+    """
+    for source in after.sources:
+        was = before.get(source.profile)
+        if was is not None and was.models and not source.models:
+            return True
+    return False
+
+
 class SourceCatalog:
     """The sources as a running host sees them: read again when one is connected or removed, and
     from time to time for their models."""
@@ -331,6 +345,11 @@ class SourceCatalog:
                 if names == connected and now - read_at < self._keep_seconds:
                     return sources
             sources = self._read()
+            # A read that came back with no models for a source that had them is a listing that
+            # timed out, not a source that lost its models. Keeping it would hide every model from
+            # the host for the whole keep window, so the next call reads again.
+            if self._known is not None and _lost_models(self._known[2], sources):
+                return sources
             self._known = (connected, now, sources)
             return sources
 
@@ -440,7 +459,13 @@ def _plan_models(key: str) -> tuple[SourceModel, ...] | None:
     models: list[SourceModel] = []
     for row in rows:
         # The models the account makes pictures with are not models to think with.
-        if row["unavailable"] is not None or row["model"] in pictures:
+        if row["model"] in pictures:
+            continue
+        # "pending" is the plan saying this account can't use the model yet. "unchecked" is only
+        # the availability check failing just now, which is not the same thing: dropping it hid
+        # every model from the host whenever the gateway's listing couldn't be read, and a session
+        # opened with nothing but Auto to pick. The gateway is the judge of a model it is asked for.
+        if row["unavailable"] == "pending":
             continue
         plan = row["plan"] or {}
         rates = plan.get("microusd_per_million")
