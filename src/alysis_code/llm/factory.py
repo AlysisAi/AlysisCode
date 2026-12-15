@@ -17,6 +17,7 @@ from ..config import (
 )
 from ..model_reasoning import client_reasoning_settings
 from ..model_registry import (
+    ModelMeta,
     ModelRegistry,
     declared_model_protocol,
     resolve_model_provider_key,
@@ -75,6 +76,7 @@ def make_llm_client(
     profile: ProfileSpec | None = None,
     session_id: str | None = None,
     fixed_reasoning_effort: str | None = None,
+    model_registry: ModelRegistry | None = None,
 ) -> ChatClient:
     """Build an LLM client using the resolved provider profile protocol.
 
@@ -144,7 +146,14 @@ def make_llm_client(
             base_url=base_url,
             profile_name=resolved_profile.name,
         )
-    protocol = resolve_model_protocol(provider_key=provider_key, model=model, protocol=protocol)
+    # An explicit connection can differ from the selected profile, even for
+    # the same provider and model. Keep the active plan off that connection.
+    registry = model_registry if profile is None else None
+    registry = registry or ModelRegistry(cfg=cfg, api_key=api_key, profile=profile)
+    model_meta = registry.get(model, include_provider_auth=False)
+    protocol = resolve_model_protocol(
+        provider_key=provider_key, model=model, protocol=protocol, model_meta=model_meta
+    )
     capabilities = get_provider_protocol_capabilities(
         provider_key=provider_key,
         protocol=protocol,
@@ -174,10 +183,6 @@ def make_llm_client(
     else:
         billing_mode = BillingMode.UNKNOWN
     usage_contract = replace(usage_contract, billing_mode=billing_mode)
-    model_meta = ModelRegistry(cfg=cfg, api_key=api_key).get(
-        model,
-        include_provider_auth=False,
-    )
     model_supports_reasoning = model_meta.supports_reasoning
     model_capability_source = model_meta.field_sources.get("supports_reasoning")
     if resolved_profile.auth_provider and resolved_profile.reasoning_effort is not None:
@@ -319,6 +324,10 @@ def make_llm_client(
     if protocol == GEMINI_GENERATE_CONTENT_PROTOCOL:
         from . import gemini_generate_content
 
+        search_mode = resolve_web_search_mode(cfg)
+        # The gateway accepts function calls, not Google Search grounding.
+        if provider_key == "alysis" and search_mode != "off":
+            search_mode = "external"
         return _finish_client(
             model_meta,
             gemini_generate_content.GeminiGenerateContentClient(
@@ -335,7 +344,7 @@ def make_llm_client(
                 transport=transport,
                 extra_headers=request_headers,
                 provider_key=provider_key,
-                web_search_mode=resolve_web_search_mode(cfg),
+                web_search_mode=search_mode,
                 web_search_adapter=resolve_web_search_adapter(cfg),
                 explicit_cached_content_enabled=(
                     cache_policy.gemini_explicit_cached_content_enabled
@@ -422,17 +431,29 @@ def make_llm_client(
     )
 
 
-def resolve_model_protocol(*, provider_key: str | None, model: str, protocol: str) -> str:
+def resolve_model_protocol(
+    *, provider_key: str | None, model: str, protocol: str, model_meta: ModelMeta | None = None
+) -> str:
     """Resolve model-specific transports for both initial connections and live switches: the
     protocol the model catalog declares for the model on this provider's route, else the route's
     own. Hosted models keep the managed endpoint and Alysis device credential on either."""
+    if (
+        provider_key == "alysis"
+        and model_meta is not None
+        and model_meta.provider_key == provider_key
+        and model_meta.long_decode
+    ):
+        return GEMINI_GENERATE_CONTENT_PROTOCOL
     return declared_model_protocol(provider_key, model) or protocol
 
 
-def _finish_client(model_meta: object, client: ChatClient, capability: object) -> ChatClient:
+def _finish_client(model_meta: ModelMeta, client: ChatClient, capability: object) -> ChatClient:
     """Attach the trace dialect and the output limit the route declares for the model."""
-    from .output_limit import declared_output_limit
+    from .output_limit import bind_request_context, declared_output_limit
 
+    bind_request_context(client, model_meta)
+    if getattr(client, "provider_key", None) == "alysis" and model_meta.plan_output_ceiling:
+        client._plan_output_limit = client.model, model_meta.effective_max_output_tokens
     set_limit = getattr(client, "set_declared_output_limit", None)
     if callable(set_limit):
         set_limit(declared_output_limit(model_meta))

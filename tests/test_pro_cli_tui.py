@@ -36,7 +36,7 @@ EFFORTS = {
     "gemini-4-carbon": ("low", "medium", "high"),
     "gpt-6.1-sol": ("low", "medium", "high", "xhigh", "max"),
     "claude-sonnet-5-5": ("between_tools", "low", "medium", "high", "xhigh", "max"),
-    "kimi-k3.1-pro": ("low",),
+    "kimi-k3.1-pro": ("low", "high", "max"),
 }
 
 

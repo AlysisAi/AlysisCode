@@ -37,9 +37,16 @@ from ..llm.protocols import ANTHROPIC_MESSAGES_PROTOCOL, OPENAI_RESPONSES_PROTOC
 from ..llm.provider_limits import ProviderRetrySettings
 from ..provider_auth import create_provider_auth
 from ..provider_url import is_alysis_gateway_url
+from . import move_claims
 from .about_me import AboutMeDecision, AboutMeSettings
 from .action_review import ApprovalDecision as ActionReviewDecision
-from .action_review import ReviewSettings, RuleInput, RuleRevision, RuleUpdate
+from .action_review import (
+    OwlPermissionSettings,
+    ReviewSettings,
+    RuleInput,
+    RuleRevision,
+    RuleUpdate,
+)
 from .assignment_work import workbook_available
 from .browser import BrowserComputers
 from .browser_sign_ins import SignIns, SignOutInput
@@ -72,6 +79,7 @@ from .models import (
     BotInput,
     BotOrganizeInput,
     BrowserLanguageSettings,
+    CancelTaskInput,
     ChatInput,
     ConversationPageQuery,
     CoordinatorInput,
@@ -91,6 +99,7 @@ from .models import (
     TaskInput,
     TimeZoneSettings,
 )
+from .move_claims import MoveClaimInput, MoveClaimRef
 from .owl_models import (
     ModelConnection,
     ModelUnavailable,
@@ -116,7 +125,7 @@ from .owl_tables import OwlTables, QueryEdit, TableQuery
 from .playbooks import PlaybookUndo
 from .proposals import ActionDecision, SetupDecision
 from .queued_messages import QueuedMessageChange, QueuedMessages
-from .reactions import ReactionInput
+from .reactions import ReactionInput, TapbackInput
 from .rooms import RoomChange, RoomCreate, RoomMessage
 from .routine_access import RoutineAccessDecision
 from .routine_suggestions import RoutineSuggestionDecision
@@ -950,6 +959,7 @@ def create_app(
             "usage": store.usage(settings.owner),
             "capabilities": [
                 "conversations",
+                "owl_permissions_v1",
                 "memory_review",
                 "text_files",
                 "history_retrieval",
@@ -1046,6 +1056,10 @@ def create_app(
                 # and POST .../move/export read it here, /v1/owl-moves takes it in there, and
                 # POST .../move/finish deletes the original once its copy is complete.
                 "owl_move",
+                # POST /v1/bots/{id}/move/claim, .../release and .../moved hold an owl in place in
+                # the database while the desktop app moves it to New Owls (move_claims.py); GET
+                # .../move carries the claim, and owls carry move "moving" or "moved".
+                "owl_move_claim",
                 # POST /v1/bots/{id}/move/export takes model: true and then carries the owl's
                 # model in its owl record (model, model_name); /v1/owl-moves keeps it when this
                 # place offers it (that id, else its one offer of the same model), otherwise the
@@ -1081,6 +1095,7 @@ def create_app(
                 # PUT/DELETE /v1/bots/{id}/messages/{id}/reaction: thumbs up or down on an owl's
                 # reply with an optional note (task reactions), read back by later turns.
                 "reply_reactions",
+                "owl_tapbacks_v1",
                 # Owls in GET /v1/bots carry next_routine_at: when their next routine run is due
                 # (a routine that is on, or a failed run's retry), null for an archived owl or
                 # one without. The desktop app keeps its computer awake for it.
@@ -1124,6 +1139,7 @@ def create_app(
                 # being checked (reply_drafts): the reply, and what quotes or travels with it, is
                 # read once the task has ended.
                 "live_task_events",
+                "conversation_stop",
                 # While the reply checker checks the owl's reply, the task's events (GET
                 # /v1/tasks/{id} and the feed above) carry it as reply_draft (draft: its number,
                 # text: the reply as it would be published), to show marked as being checked. The
@@ -1344,6 +1360,18 @@ def create_app(
     def owl_move_export(bot_id: str, data: MoveExport):
         return export_page(store, settings.owner, bot_id, data, models=runtime.models)
 
+    @app.post("/v1/bots/{bot_id}/move/claim")
+    def owl_move_claim(bot_id: str, data: MoveClaimInput):
+        return move_claims.claim(store, settings.owner, bot_id, data)
+
+    @app.post("/v1/bots/{bot_id}/move/release")
+    def owl_move_release(bot_id: str, data: MoveClaimRef):
+        return move_claims.release(store, settings.owner, bot_id, data)
+
+    @app.post("/v1/bots/{bot_id}/move/moved")
+    def owl_move_moved(bot_id: str, data: MoveClaimRef):
+        return move_claims.moved(store, settings.owner, bot_id, data)
+
     @app.post("/v1/bots/{bot_id}/move/finish", status_code=204)
     def owl_move_finish(bot_id: str, data: MoveFinish):
         """The copy is complete in the other place: delete this original, unless it changed."""
@@ -1478,8 +1506,11 @@ def create_app(
         return await follow_task(store, settings.owner, task_id, data)
 
     @app.post("/v1/tasks/{task_id}/cancel")
-    def cancel(task_id: str):
-        return public_task(runtime.cancel(task_id))
+    def cancel(task_id: str, data: CancelTaskInput | None = None):
+        scope = data.scope if data is not None else "task"
+        return public_task(
+            runtime.cancel(task_id, owl=scope == "owl", conversation=scope == "conversation")
+        )
 
     @app.post("/v1/tasks/{task_id}/regenerate", status_code=202)
     def regenerate(task_id: str, data: RegenerateInput):
@@ -1509,6 +1540,10 @@ def create_app(
     @app.delete("/v1/bots/{bot_id}/messages/{message_id}/reaction")
     def remove_reaction(bot_id: str, message_id: str):
         return runtime.reactions.remove(bot_id, message_id)
+
+    @app.put("/v1/bots/{bot_id}/messages/{message_id}/tapbacks")
+    def set_tapback(bot_id: str, message_id: str, data: TapbackInput):
+        return runtime.reactions.tapback(bot_id, message_id, data)
 
     @app.get("/v1/bots/{bot_id}/exchanges")
     def peer_exchanges(bot_id: str):
@@ -1594,6 +1629,14 @@ def create_app(
     @app.patch("/v1/bots/{bot_id}/action-review-settings")
     def update_action_review_settings(bot_id: str, data: ReviewSettings):
         return runtime.action_reviews.settings(bot_id, data)
+
+    @app.get("/v1/bots/{bot_id}/permissions")
+    def owl_permissions(bot_id: str):
+        return runtime.action_reviews.settings(bot_id, include_full=True)
+
+    @app.patch("/v1/bots/{bot_id}/permissions")
+    def update_owl_permissions(bot_id: str, data: OwlPermissionSettings):
+        return runtime.action_reviews.settings(bot_id, data, include_full=True)
 
     @app.get("/v1/bots/{bot_id}/action-review-rules")
     def action_review_rules(bot_id: str):

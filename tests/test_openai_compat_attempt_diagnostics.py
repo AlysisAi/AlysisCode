@@ -320,6 +320,50 @@ def test_stream_error_event_cannot_be_delivered_as_success():
     assert "PRIVATE ERROR" not in json.dumps(summary)
 
 
+@pytest.mark.parametrize(
+    ("code", "status", "cause"),
+    [
+        ("hosted_capacity_exceeded", 429, "providerRateLimited"),
+        ("hosted_routing_unavailable", 503, "providerOutage"),
+    ],
+)
+@pytest.mark.parametrize(
+    "message",
+    ["Hosted accounts are busy.", "Οι λογαριασμοί είναι απασχολημένοι.", "托管账户繁忙。"],
+)
+def test_a_gateway_refusal_in_a_started_stream_is_treated_like_its_http_twin(
+    code, status, cause, message
+):
+    from alysis_code.owls_failures import exception_facts, model_cause
+
+    refusal = json.dumps(
+        {"error": {"type": code, "code": code, "message": message}}, ensure_ascii=False
+    ).encode()
+    calls = []
+
+    def handler(_request):
+        calls.append(_request)
+        if len(calls) == 1:
+            return httpx.Response(200, content=b": ping\n\ndata: " + refusal + b"\n\n")
+        return httpx.Response(
+            200, content=b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n'
+        )
+
+    # Retried like the same refusal sent as an HTTP status.
+    assert _chat(_client(handler)).content == "ok"
+    assert len(calls) == 2
+    # Once no retry is left, the owl names the cause instead of an unknown failure.
+    calls.clear()
+    client = _client(handler)
+    client.provider_retry_settings = ProviderRetrySettings(max_retries=0)
+    with pytest.raises(LLMError) as raised:
+        _chat(client)
+    facts = exception_facts(raised.value, structured=True)
+    assert facts["status"] == status
+    assert model_cause(facts, "plan").value == cause
+    assert message not in repr(facts)
+
+
 def test_repeated_stream_options_rejection_cannot_loop_after_field_was_removed():
     requests = []
 

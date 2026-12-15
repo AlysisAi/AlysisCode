@@ -141,6 +141,38 @@ def test_document_activity_keeps_each_declared_action_through_out_of_order_compl
     assert not surface._activity_tool_names
 
 
+@pytest.mark.parametrize("extra", [{}, {"command_outcome": "failed"}])
+def test_legacy_document_failure_keeps_declared_summary_with_exit_code(extra):
+    emitted = []
+    surface = ProtocolEventSurface(
+        context=EventContext(session_id="documents"),
+        emit=emitted.append,
+        semantic_activity_events=True,
+    )
+    surface.on_tool_start(
+        ToolStartEvent(
+            tool_call_id="doc",
+            name="document_operation",
+            args={"action": "inspect", "source": "report.xlsx"},
+            step=1,
+        )
+    )
+    surface.on_tool_end(
+        ToolEndEvent(
+            tool_call_id="doc",
+            name="document_operation",
+            status="failed",
+            elapsed_ms=5,
+            meta={"exit_code": 7, **extra},
+        )
+    )
+    started, ended = [event["payload"] for event in emitted if event["type"] == "activity_update"]
+    assert ended["operation"] == "inspect_document"
+    assert ended["summary"] == started["summary"]
+    assert ended["status"] == "failed"
+    assert ended["metadata"]["exit_code"] == 7
+
+
 def test_patch_activity_preserves_safe_diff_and_exact_stats(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -8,8 +8,6 @@ from importlib import metadata as importlib_metadata
 from pathlib import Path
 from urllib.parse import urlparse
 
-from platformdirs import user_config_dir, user_data_dir
-
 PRODUCT_NAME = "Alysis Code"
 CANONICAL_APP_NAME = "alysis"
 CANONICAL_SERVER_APP_NAME = "alysis-code-server"
@@ -79,14 +77,20 @@ def default_sandbox_docker_image(variant: str = "dev") -> str:
 
 
 def canonical_user_config_dir() -> Path:
+    from platformdirs import user_config_dir
+
     return Path(user_config_dir(CANONICAL_APP_NAME, CANONICAL_APP_NAME))
 
 
 def canonical_user_data_dir() -> Path:
+    from platformdirs import user_data_dir
+
     return Path(user_data_dir(CANONICAL_APP_NAME, CANONICAL_APP_NAME))
 
 
 def canonical_server_data_dir() -> Path:
+    from platformdirs import user_data_dir
+
     return Path(user_data_dir(CANONICAL_SERVER_APP_NAME, CANONICAL_APP_NAME))
 
 

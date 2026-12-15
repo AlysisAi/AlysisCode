@@ -26,11 +26,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from typing import Any
 
 from . import failures
-from .store import LimitReached
+from .store import LimitReached, NotFound
 
 
 @dataclass(frozen=True)
@@ -86,14 +87,23 @@ class RepeatGuard:
     def __init__(self, *, watched: bool) -> None:
         self.limits = WATCHED if watched else UNWATCHED
         self._calls: dict[str, _Call] = {}
+        self._missing_results: set[str] = set()
         self._step = 0
         # The step of the last call that worked (a result, not an error).
         self._worked = 0
         # The key of the previous call, for back-to-back repeats.
         self._previous: str | None = None
 
-    @staticmethod
-    def _key(name: str, arguments: Any) -> str:
+    def _key(self, name: str, arguments: Any) -> str:
+        # A missing task result cannot be recovered with a different page
+        # or search term. Valid pages and correctable offset errors stay distinct.
+        if name == "read_tool_result" and isinstance(arguments, dict):
+            reference = arguments.get("result_id")
+            if not isinstance(reference, str) or not re.fullmatch(r"[a-f0-9]{32}", reference):
+                return _digest([name, "invalid_reference"])
+            key = _digest([name, reference])
+            if key in self._missing_results:
+                return key
         return _digest([name, arguments])
 
     def remember_change(self, name: str, arguments: Any, result_id: str | None) -> str:
@@ -199,6 +209,8 @@ class RepeatGuard:
 
     def raised(self, name: str, arguments: Any, exc: BaseException) -> None:
         """Record a call that raised: its outcome is the error's type and text."""
+        if name == "read_tool_result" and isinstance(exc, NotFound) and isinstance(arguments, dict):
+            self._missing_results.add(_digest([name, arguments.get("result_id")]))
         self.after(name, arguments, {"error": [type(exc).__name__, str(exc)]})
 
 

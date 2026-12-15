@@ -93,6 +93,29 @@ class PromptState(str, Enum):
 TERMINAL_STATES = frozenset({PromptState.COMPLETED, PromptState.CANCELLED, PromptState.FAILED})
 
 
+@dataclass(frozen=True, slots=True)
+class HistoricalVerification:
+    """Bounded, diagnostic-only receipt; it carries no task or file authority."""
+
+    outcome: str
+    observed_passing_checks: int
+    artifact_check_count: int
+
+    def valid(self) -> bool:
+        return self.outcome in ("verified_success", "completed_unverified") and all(
+            type(value) is int and 0 <= value <= 10_000
+            for value in (self.observed_passing_checks, self.artifact_check_count)
+        )
+
+    def as_payload(self) -> dict[str, Any]:
+        return {
+            "schema_version": 1,
+            "outcome": self.outcome,
+            "observed_passing_checks": self.observed_passing_checks,
+            "artifact_check_count": self.artifact_check_count,
+        }
+
+
 class PromptQueueError(RuntimeError):
     """Base error with messages safe to surface or log."""
 
@@ -587,14 +610,49 @@ class DurablePromptQueue:
                 expires_at=expires_at,
             )
 
-    def complete(self, *, session_id: str, prompt_id: str, lease_token: str) -> PromptQueueItem:
+    def complete(
+        self,
+        *,
+        session_id: str,
+        prompt_id: str,
+        lease_token: str,
+        historical_verification: HistoricalVerification | None = None,
+    ) -> PromptQueueItem:
         return self._finish(
             session_id=session_id,
             prompt_id=prompt_id,
             lease_token=lease_token,
             state=PromptState.COMPLETED,
             error_code=None,
+            historical_verification=historical_verification,
         )
+
+    def completed_historical_verification(
+        self, *, session_id: str, prompt_id: str, sequence: int
+    ) -> HistoricalVerification | None:
+        """Read only the exact, already-admitted completed queue identity."""
+        if type(sequence) is not int or sequence < 1:
+            return None
+        try:
+            with self._connection() as connection:
+                row = connection.execute(
+                    """
+                    SELECT r.schema_version, r.outcome, r.passed_checks, r.artifact_checks
+                    FROM prompt_queue_verification_receipts AS r
+                    JOIN prompt_queue_items AS q ON q.sequence = r.sequence
+                    WHERE q.session_id = ? AND q.prompt_id = ? AND q.sequence = ?
+                        AND q.state = 'completed' AND q.execution_started_at IS NOT NULL
+                    """,
+                    (session_id, prompt_id, sequence),
+                ).fetchone()
+        except sqlite3.Error:
+            return None  # An unreadable optional receipt is not a live verdict.
+        if row is None or row["schema_version"] != 1:
+            return None
+        receipt = HistoricalVerification(
+            row["outcome"], row["passed_checks"], row["artifact_checks"]
+        )
+        return receipt if receipt.valid() else None
 
     def mark_execution_started(
         self, *, session_id: str, prompt_id: str, lease_token: str
@@ -843,6 +901,7 @@ class DurablePromptQueue:
         lease_token: str,
         state: PromptState,
         error_code: str | None,
+        historical_verification: HistoricalVerification | None = None,
     ) -> PromptQueueItem:
         session_id, prompt_id, lease_token = _validate_lease_identifiers(
             session_id, prompt_id, lease_token
@@ -867,6 +926,25 @@ class DurablePromptQueue:
                 """,
                 (state.value, now, now, error_code, row["sequence"]),
             )
+            if (
+                state is PromptState.COMPLETED
+                and row["execution_started_at"] is not None
+                and isinstance(historical_verification, HistoricalVerification)
+                and historical_verification.valid()
+            ):
+                connection.execute(
+                    """
+                    INSERT INTO prompt_queue_verification_receipts
+                        (sequence, schema_version, outcome, passed_checks, artifact_checks)
+                    VALUES (?, 1, ?, ?, ?)
+                    """,
+                    (
+                        row["sequence"],
+                        historical_verification.outcome,
+                        historical_verification.observed_passing_checks,
+                        historical_verification.artifact_check_count,
+                    ),
+                )
             finished = connection.execute(
                 "SELECT * FROM prompt_queue_items WHERE sequence = ?", (row["sequence"],)
             ).fetchone()
@@ -952,6 +1030,14 @@ class DurablePromptQueue:
                             (state != 'running' AND lease_token IS NULL
                                 AND lease_owner IS NULL AND lease_expires_at IS NULL)
                         )
+                    );
+                    CREATE TABLE IF NOT EXISTS prompt_queue_verification_receipts (
+                        sequence INTEGER PRIMARY KEY REFERENCES prompt_queue_items(sequence)
+                            ON DELETE CASCADE,
+                        schema_version INTEGER NOT NULL,
+                        outcome TEXT NOT NULL,
+                        passed_checks INTEGER NOT NULL,
+                        artifact_checks INTEGER NOT NULL
                     );
                     CREATE INDEX IF NOT EXISTS prompt_queue_session_order
                         ON prompt_queue_items (session_id, sequence);

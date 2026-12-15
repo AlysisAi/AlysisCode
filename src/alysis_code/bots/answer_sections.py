@@ -8,7 +8,7 @@ from pydantic import Field, ValidationError
 
 from ..llm.types import ToolCall
 from .models import Input
-from .reply_style import split_follow_ups
+from .reply_style import grounded_reply, split_follow_ups
 from .store import encode
 
 NAME = "publish_reply_section"
@@ -55,6 +55,14 @@ def _entries(db, task_id):
     ]
 
 
+def stopped_reply(db, task):
+    """Only keep sections the person already saw, after the last correction."""
+    entries = _entries(db, task["id"])
+    if not entries or entries[-1].get("context") != _context_key(db, task):
+        return ""
+    return "\n\n".join(item["text"] for item in entries)
+
+
 def _context_key(db, task):
     """Read the mutable inputs to this Owl's reply in one database snapshot.
 
@@ -98,6 +106,10 @@ def context_at_start(store, task):
     return key, changed, [] if changed else [entry["text"] for entry in entries]
 
 
+# Reserve the existing final reply check after checking a milestone.
+CHECKED_REPLY_CALLS = 4
+
+
 def room_for_calls(runtime, task_id, ceiling, needed):
     return runtime.store.has_model_calls(
         runtime.owner, task_id, ceiling, runtime.limits.max_calls, needed
@@ -138,7 +150,7 @@ def deliver(
             "published": False,
             "reason": "Supply one numbered section of 1 to 5000 characters.",
         }
-    text = section.text.strip()
+    text = grounded_reply(section.text.strip())
     if not text:
         return {"published": False, "reason": "The section is empty."}
     if split_follow_ups(text)[0] != text:

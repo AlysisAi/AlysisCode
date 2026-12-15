@@ -392,7 +392,11 @@ def test_stop_fences_admission_and_waits_for_running_ack(study, claimed):
     if claimed:
         local.decide(D, job["id"], LocalDecision(action="claim", session_id=S))
     stopped = store.cancel("owner", task["id"])
-    assert stopped["status"] == ("cancelling" if claimed else "cancelled")
+    if claimed:
+        # Keep the foreground slot free while waiting for the local acknowledgement.
+        assert (stopped["status"], stopped["wait_reason"]) == ("waiting", "stopping")
+    else:
+        assert stopped["status"] == "cancelled"
     if not claimed:
         with pytest.raises(Conflict):
             local.decide(D, job["id"], LocalDecision(action="claim", session_id=S))
@@ -404,6 +408,35 @@ def test_stop_fences_admission_and_waits_for_running_ack(study, claimed):
                 action="result", session_id=S, result={"status": "stopped", "executed": True}
             ),
         )
+    assert store.task("owner", task["id"])["status"] == "cancelled"
+    assert BackgroundStore(store, "owner").claim() is None
+
+
+def test_stop_reaches_the_device_and_blocks_repeated_admission(study):
+    store, task, local = study
+    job = pending(study)
+    claim = LocalDecision(action="claim", session_id=S)
+    assert local.decide(D, job["id"], claim)["claimed"]
+    store.cancel("owner", task["id"])
+    current = local.connect(D, DeviceConnection(session_id=S, name="Test Mac", platform="darwin"))[
+        "requests"
+    ][0]
+    assert current["cancel_requested"]
+    assert not current["ready"]
+    with pytest.raises(Conflict):
+        local.decide(D, job["id"], claim)
+
+
+def test_late_local_success_settles_stop_without_restarting_the_task(study):
+    store, task, local = study
+    job = pending(study)
+    local.decide(D, job["id"], LocalDecision(action="claim", session_id=S))
+    store.cancel("owner", task["id"])
+    receipt = LocalDecision(
+        action="result", session_id=S, result={"status": "completed", "executed": True}
+    )
+    assert local.decide(D, job["id"], receipt) == {"recorded": True}
+    assert local.decide(D, job["id"], receipt) == {"recorded": True}
     assert store.task("owner", task["id"])["status"] == "cancelled"
     assert BackgroundStore(store, "owner").claim() is None
 

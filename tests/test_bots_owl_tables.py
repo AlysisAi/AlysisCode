@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import threading
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -62,7 +63,8 @@ def test_presented_query_reopens_and_reruns_only_against_recorded_owl_sources(tm
         store.save_file(
             owner, bot, FileInput(name=saved["name"], content="{}", previous_file_id=saved["id"])
         )
-    with TestClient(app, raise_server_exceptions=True) as client:
+    # This test owns the live turn. Starting the service here would recover it as abandoned.
+    with closing(TestClient(app, raise_server_exceptions=True)) as client:
         path = f"/v1/bots/{bot}/files/{saved['id']}/data-result"
         assert client.get(path).status_code == 401
         client.headers["Authorization"] = "Bearer " + settings.token

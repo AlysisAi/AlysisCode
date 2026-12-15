@@ -28,8 +28,13 @@ from alysis_code.llm.protocols import (
     OPENAI_RESPONSES_PROTOCOL,
     resolve_reasoning_trace_capability,
 )
-from alysis_code.llm.provider_limits import ProviderRetrySettings
-from alysis_code.llm.types import LLMError, LLMStreamNoProgressError, ReasoningOutputKind
+from alysis_code.llm.provider_limits import ProviderRetrySettings, owl_provider_retry_scope
+from alysis_code.llm.types import (
+    LLMError,
+    LLMStreamInterruptedError,
+    LLMStreamNoProgressError,
+    ReasoningOutputKind,
+)
 from alysis_code.provider_auth import (
     ProviderCredentialScopeMismatchError,
     ProviderRequestAuthorization,
@@ -2295,7 +2300,11 @@ def test_chat_streaming_malformed_event_is_clear() -> None:
 
 
 def test_chat_streaming_early_termination_is_clear() -> None:
+    attempts = 0
+
     def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
         return _sse_response(
             [
                 (
@@ -2312,11 +2321,150 @@ def test_chat_streaming_early_termination_is_clear() -> None:
             ]
         )
 
-    with pytest.raises(LLMError, match="ended before response.completed"):
-        _client(httpx.MockTransport(handler)).chat(
+    # Asked again while retries last (nothing was shown), then reported as it is.
+    with pytest.raises(LLMStreamInterruptedError, match="ended before response.completed"):
+        _retrying_client(handler).chat(
             messages=[{"role": "user", "content": "hello"}],
             stream=True,
         )
+    assert attempts > 1
+
+
+def _created(response_id: str) -> tuple[str, dict[str, object]]:
+    return (
+        "response.created",
+        {
+            "type": "response.created",
+            "response": {"id": response_id, "status": "in_progress", "output": []},
+        },
+    )
+
+
+def _text_delta(response_id: str, text: str) -> tuple[str, dict[str, object]]:
+    return (
+        "response.output_text.delta",
+        {
+            "type": "response.output_text.delta",
+            "response_id": response_id,
+            "item_id": f"msg_{response_id}",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": text,
+        },
+    )
+
+
+def _completed_reply(response_id: str, text: str) -> httpx.Response:
+    return _sse_response(
+        [
+            _created(response_id),
+            _text_delta(response_id, text),
+            (
+                "response.completed",
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "id": response_id,
+                        "status": "completed",
+                        "output_text": text,
+                        "output": [
+                            {
+                                "type": "message",
+                                "id": f"msg_{response_id}",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": text}],
+                            }
+                        ],
+                    },
+                },
+            ),
+        ]
+    )
+
+
+def _retrying_client(handler) -> OpenAIResponsesClient:
+    return OpenAIResponsesClient(
+        base_url="https://api.openai.com/v1",
+        api_key="test-key",
+        model="search-model",
+        transport=httpx.MockTransport(handler),
+        provider_retry_settings=ProviderRetrySettings(max_retries=3),
+        provider_sleep_fn=lambda _seconds: None,
+    )
+
+
+@pytest.mark.parametrize("owl", [False, True])
+def test_a_stream_cut_off_before_any_output_is_asked_again(owl: bool) -> None:
+    """A provider stream that ends before its response is complete never finished, so nothing in
+    it was used: asking again repeats no work, as for a dropped connection (owls included)."""
+    attempts = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return _sse_response([_created("resp_cut")])
+        return _completed_reply("resp_ok", "Ο δήμαρχος είναι ο Στέλιος Αγγελούδης.")
+
+    with owl_provider_retry_scope(owl):
+        response = _retrying_client(handler).chat(
+            messages=[{"role": "user", "content": "Ποιος είναι ο δήμαρχος Θεσσαλονίκης;"}],
+            stream=True,
+        )
+    assert attempts == 2
+    assert response.content == "Ο δήμαρχος είναι ο Στέλιος Αγγελούδης."
+
+
+def test_a_stream_cut_off_after_shown_text_is_asked_again_once_the_surface_erases_it() -> None:
+    """Text of the cut-off reply already reached the surface: one that can erase it (the
+    stream_restart channel, as for Chat Completions) does so right before the reply is asked
+    again, so the finished reply never shows doubled."""
+    attempts = 0
+    shown: list[str] = []
+    restarts: list[int] = []
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return _sse_response([_created("resp_cut"), _text_delta("resp_cut", "La population")])
+        return _completed_reply("resp_ok", "La population de Lyon est de 519 127 habitants.")
+
+    def on_text_delta(delta: str) -> None:
+        shown.append(delta)
+
+    def restart() -> None:
+        restarts.append(len(shown))
+        shown.clear()
+
+    on_text_delta.stream_restart = restart  # type: ignore[attr-defined]
+    with owl_provider_retry_scope(True):
+        response = _retrying_client(handler).chat(
+            messages=[{"role": "user", "content": "Quelle est la population de Lyon ?"}],
+            stream=True,
+            on_text_delta=on_text_delta,
+        )
+    assert attempts == 2
+    assert restarts == [1]
+    assert "".join(shown) == "La population de Lyon est de 519 127 habitants."
+    assert response.content == "La population de Lyon est de 519 127 habitants."
+
+
+def test_a_stream_cut_off_after_shown_text_is_not_asked_again_when_nothing_can_erase_it() -> None:
+    attempts = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return _sse_response([_created("resp_cut"), _text_delta("resp_cut", "La tasa de paro")])
+
+    with pytest.raises(LLMStreamInterruptedError, match="ended before response.completed"):
+        _retrying_client(handler).chat(
+            messages=[{"role": "user", "content": "¿Cuál es la tasa de paro en España?"}],
+            stream=True,
+            on_text_delta=lambda _delta: None,
+        )
+    assert attempts == 1
 
 
 def test_chat_reasoning_only_stream_without_completed_routes_to_recovery() -> None:

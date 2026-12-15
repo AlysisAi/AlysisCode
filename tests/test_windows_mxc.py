@@ -1338,6 +1338,60 @@ def test_native_git_job_changes_configuration_only_with_the_metadata(installed):
         _git_job(settings, root, ["config", "--global", "user.name", "Changed"], approved=True)
 
 
+def test_native_git_unset_preserves_observation_on_failure(installed, approved_local_checks):
+    from contextlib import closing
+
+    from test_subagent_mode_parity import ScriptedClient
+
+    from alysis_code.agent_loop import create_session
+    from alysis_code.config import AppConfig
+    from alysis_code.ide.event_stream import EventContext, ProtocolEventSurface
+    from alysis_code.llm.types import LLMResponse, ToolCall
+    from alysis_code.surface import ApprovalDecision
+
+    root, settings, _ = _repository_project(installed, "git-unset")
+    call = ToolCall(
+        id="lookup", name="shell_run", arguments={"cmd": "git config --local --get fixture.missing"}
+    )
+    final = LLMResponse(content="The local config key is unset.", tool_calls=[], raw={})
+    client = ScriptedClient([LLMResponse(content="", tool_calls=[call], raw={}), *[final] * 5])
+    emitted = []
+    surface = ProtocolEventSurface(
+        context=EventContext(session_id="git-unset"),
+        emit=emitted.append,
+        semantic_activity_events=True,
+        approval_handler=lambda request, _: ApprovalDecision(request.kind == "shell_run"),
+    )
+    with closing(
+        create_session(
+            cfg=AppConfig(model=client.model, routing_mode="code_only"),
+            root=root,
+            mode="fullaccess",
+            yes=True,
+            max_steps=5,
+            no_log=False,
+            shell_runner_override=build_shell_runner_from_settings(settings, root),
+            client_override=client,
+            surface=surface,
+            session_log_dir_override=root / "logs",
+        )
+    ) as session:
+        session.run_turn("Read the local value of fixture.missing.")
+    result = json.loads(
+        next(m["content"] for m in client.requests[1] if m.get("tool_call_id") == "lookup")
+    )
+    assert result["git_observation"] == {"kind": "local-config-key-unset", "key": "fixture.missing"}
+    assert result["exit_code"] == 1
+    assert result["command_outcome"] == "exited"
+    terminal = [
+        e["payload"]
+        for e in emitted
+        if e["type"] == "activity_update" and e["payload"]["activity_id"] == "lookup"
+    ][-1]
+    assert terminal["status"] == "succeeded"
+    assert terminal["metadata"]["exit_code"] == 1
+
+
 def test_native_shell_tool_changes_git_configuration_only_for_an_approved_command(installed):
     """The whole way: the shell tool, the route it picks, the sandbox."""
     from alysis_code.tools.shell import shell_run

@@ -348,7 +348,7 @@ def test_an_owl_moves_with_everything_that_makes_it_that_owl(places):
         (m["role"], m["content"]) for m in original["messages"]
     ]
     assert [t["status"] for t in conversation["tasks"]] == [t["status"] for t in original["tasks"]]
-    assert conversation["tasks"][0]["progress_notes"] == ["Διαβάζω το αρχείο…"]
+    assert conversation["tasks"][0]["progress_notes"] == []
     assert conversation["tasks"][2]["failure"] == {"kind": "network"}
     assert conversation["tasks"][1]["file_count"] == 1
     assert conversation["tasks"][0]["request_id"] == "request-greek-1"

@@ -102,7 +102,8 @@ def test_model_context_replaces_prototype_caps(tmp_path, monkeypatch):
     limits = RuntimeLimits.for_model(
         model="capacity-fixture", base_url="https://example.invalid/v1"
     )
-    assert limits.context_tokens == 256000 - 16000 - 512
+    assert limits.output_tokens == 16_000
+    assert limits.context_tokens == 256_000 - 12_800 - 512
     assert limits.history_tokens > 6000
     assert limits.context_characters is None
     store = Store(tmp_path / "bots.db")

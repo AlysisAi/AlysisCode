@@ -22,6 +22,7 @@ from alysis_code.profile_presets import (
 )
 from alysis_code.profiles import get_active_profile
 from alysis_code.reasoning_contracts import ALWAYS_ON, OFF_IMPOSSIBLE, reasoning_contract_for
+from alysis_code.token_budget import compute_input_budget
 
 
 @pytest.fixture
@@ -58,8 +59,10 @@ def test_catalog_contains_public_model_with_official_metadata(isolated_config):
 
     meta = ModelRegistry(cfg=_config()).get("grok-4.7")
     assert meta.context_window_tokens == 500_000
-    # Alysis reserves 1/8 of a shared context window for output.
-    assert meta.max_output_tokens == 62_500
+    # The catalog retains the shared ceiling. History budgeting separately
+    # reserves 5% for generation before applying any counting margin.
+    assert meta.max_output_tokens == meta.context_window_tokens
+    assert compute_input_budget(meta, safety_margin=0) == 475_000
     assert meta.supports_vision is True
     assert meta.supports_reasoning is True
     assert meta.input_cost_per_token == 0.000002

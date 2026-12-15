@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import socket
+import zlib
 
 import httpx
 import pytest
@@ -154,6 +156,39 @@ def test_safe_http_request_preserves_explicit_accept_encoding(
     )
 
     assert response.json() == {"ok": True}
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "deflate"])
+@pytest.mark.parametrize("truncate", [False, True])
+def test_a_body_compressed_although_identity_was_asked_is_read_once_decoded(
+    monkeypatch: pytest.MonkeyPatch, encoding: str, truncate: bool
+) -> None:
+    # A cache served its compressed copy to a request that asked for Accept-Encoding: identity.
+    # The body was decoded while it was read, then the response rebuilt from it kept the
+    # Content-Encoding header and was decoded again, so every such page failed to read.
+    _mock_getaddrinfo(monkeypatch, {"example.com": ["93.184.216.34"]})
+    page = "<!DOCTYPE html><title>Καιρός</title><p>Lyon : 5 à 10 °C, très nuageux.</p>".encode()
+    body = gzip.compress(page) if encoding == "gzip" else zlib.compress(page)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["accept-encoding"] == "identity"
+        return httpx.Response(
+            200,
+            headers={
+                "content-encoding": encoding,
+                "content-length": str(len(body)),
+                "content-type": "text/html; charset=utf-8",
+            },
+            content=body,
+        )
+
+    _use_transport(monkeypatch, httpx.MockTransport(handler))
+
+    response = _run(safe_http_request("GET", "https://example.com/path", truncate=truncate))
+
+    assert response.content == page
+    assert "content-encoding" not in response.headers
+    assert response.text.startswith("<!DOCTYPE html>")
 
 
 def test_safe_http_request_wraps_invalid_compressed_response(

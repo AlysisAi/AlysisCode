@@ -91,12 +91,34 @@ def contract_reasoning_capabilities(contract: ReasoningContract) -> dict[str, An
     }
 
 
-def hosted_model_capabilities(model: str) -> dict[str, Any]:
+def hosted_model_capabilities(
+    model: str,
+    *,
+    plan_max_output_tokens: int | None = None,
+    route_max_output_tokens: int | None = None,
+) -> dict[str, Any]:
     """The hosted route's capacities and choices for account JSON and terminal views."""
-    from .model_registry import catalog_model_capabilities
+    from .model_registry import catalog_model_capabilities, paid_output_ceiling
 
+    plan_max_output_tokens = paid_output_ceiling(
+        model, plan_max_output_tokens, route_max_output_tokens
+    )
+    # Only an explicit route grant can enable a new transport. Pass the
+    # negotiated value so older account ceilings still constrain that grant.
+    route = catalog_model_capabilities(
+        model,
+        "alysis",
+        route_max_output_tokens=(
+            plan_max_output_tokens
+            if type(route_max_output_tokens) is int and route_max_output_tokens > 0
+            else None
+        ),
+    )
+    output = route.get("max_output_tokens")
+    if type(plan_max_output_tokens) is int and plan_max_output_tokens > 0 and output:
+        route = {**route, "max_output_tokens": min(output, plan_max_output_tokens)}
     return {
-        **catalog_model_capabilities(model, "alysis"),
+        **route,
         **contract_reasoning_capabilities(reasoning_contract_for("alysis", model)),
     }
 
@@ -228,7 +250,9 @@ def model_reasoning_capabilities(
         efforts = _contract_efforts(contract)
         default = contract.default if any(item.id == contract.default for item in efforts) else ""
         preset = find_preset_for_profile(profile)
-        capacity = catalog_model_capabilities(model, preset.provider_key if preset else None)
+        capacity = catalog_model_capabilities(
+            model, preset.provider_key if preset else None, protocol=profile.protocol
+        )
     return {
         **capacity,
         "id": model,

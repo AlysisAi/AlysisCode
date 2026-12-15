@@ -217,6 +217,10 @@ class InteractiveStateWrite(Input):
         return value
 
 
+class CancelTaskInput(Input):
+    scope: Literal["task", "owl", "conversation"] = "task"
+
+
 class TaskInput(Input):
     # Words, files or both: a message may be only the files the person attached.
     message: str = Field(max_length=20000)

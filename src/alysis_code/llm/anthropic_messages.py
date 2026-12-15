@@ -31,7 +31,7 @@ from .cache_control_blocks import (
 )
 from .cache_policy import merge_cache_policy_metadata
 from .cancellable_http import cancellation_aware_httpx_client, provider_httpx_client
-from .error_metadata import apply_provider_error_metadata
+from .error_metadata import apply_provider_error_metadata, stream_error_status
 from .http_cancellation import (
     cancellable_httpx_request,
     cancellable_httpx_send,
@@ -48,7 +48,13 @@ from .metadata import (
     merge_canonical_headers,
     stamp_response_for_route,
 )
-from .output_limit import anthropic_reply_hit_output_limit, finished_text_blocks
+from .output_limit import (
+    anthropic_reply_hit_output_limit,
+    finished_text_blocks,
+    fit_request_output,
+    inline_media_estimate,
+    plan_limited_output,
+)
 from .protocols import reasoning_trace_callback
 from .provider_limits import (
     DEFAULT_PROVIDER_CONCURRENCY_CAPS,
@@ -1385,10 +1391,12 @@ class _AnthropicStreamAccumulator:
             return
         if event_type == "error":
             message = _extract_error_message(data)
+            # Classified by the status its fields stand for, as its HTTP twin would be.
+            detail = provider_error_detail(data)
             raise apply_provider_error_metadata(
                 LLMError(f"Anthropic Messages stream error: {message or data!r}"),
-                status=None,
-                detail=provider_error_detail(data),
+                status=stream_error_status(detail),
+                detail=detail,
             )
 
         self._append_unknown(frame=frame, data=data)
@@ -1743,7 +1751,7 @@ class AnthropicMessagesClient:
             model=self.model,
             enable_thinking=self.enable_thinking,
             reasoning_effort=self.reasoning_effort,
-            max_tokens=self.default_max_tokens,
+            max_tokens=plan_limited_output(self, self.default_max_tokens),
             request_summary=False,
             force_omitted_display=force_omitted_display,
         )
@@ -1889,8 +1897,8 @@ class AnthropicMessagesClient:
             adapter=self.web_search_adapter,
             provider_key=self.provider_key,
         )
-        effective_max_tokens = (
-            int(max_tokens) if max_tokens is not None else self.default_max_tokens
+        effective_max_tokens = plan_limited_output(
+            self, int(max_tokens) if max_tokens is not None else self.default_max_tokens
         )
         force_omitted_display = omitted_reasoning_display_required(self)
         thinking_plan = _anthropic_thinking_plan(
@@ -2020,7 +2028,7 @@ class AnthropicMessagesClient:
             input_mode: str = "full",
         ) -> dict[str, Any]:
             input_estimate_tokens = estimate_provider_payload_tokens(
-                _prompt_estimation_payload(current_payload)
+                inline_media_estimate(_prompt_estimation_payload(current_payload))
             )
             return {
                 "input_estimate_tokens": input_estimate_tokens,
@@ -2032,6 +2040,21 @@ class AnthropicMessagesClient:
 
         request_shape = _request_shape_metadata(payload)
         token_reconciliation = _token_reconciliation_metadata(payload)
+        thinking = payload.get("thinking") or {}
+        manual = "budget_tokens" in thinking
+        fitted = fit_request_output(
+            self,
+            payload["max_tokens"],
+            token_reconciliation["input_estimate_tokens"],
+            minimum=_ANTHROPIC_MIN_MANUAL_THINKING_BUDGET + 1 if manual else 1,
+        )
+        if fitted < payload["max_tokens"]:
+            payload["max_tokens"] = fitted
+            if manual:
+                thinking["budget_tokens"] = min(
+                    thinking["budget_tokens"],
+                    _manual_thinking_budget(effort=self.reasoning_effort, max_tokens=fitted),
+                )
         request_plan_extra: dict[str, Any] = {}
         if temperature_omit_reason is not None:
             request_plan_extra.update(

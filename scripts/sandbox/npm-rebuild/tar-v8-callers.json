@@ -1,0 +1,34 @@
+{
+  "lib/utils/tar.js": [
+    "6d53ea7bf72553d9b96ab41eb2cbe7f2012ad786798f9f850dde9a1618e74fff",
+    "37e94411f4fb2a78cc733c9a5c5e5253b09473aae442e85d94bc7cffc18ee1f1"
+  ],
+  "lib/commands/stage/download.js": [
+    "2db24308b3221cb1a0260c654961727c648c4490d8910c0c10c1f4c24e0546c5",
+    "0834152b7a7820eed402c6fac673cec6fab3e8802435fc35f1815a2f3d1416f7"
+  ],
+  "node_modules/pacote/lib/dir.js": [
+    "185f5bc3ec548b1a6adfe963e4ed2275159e3654b6ca0d136a45671bf642c0df",
+    "715b98771b3bbe45d9fd22cd3fc2ae13175a08ab144c298935b992ed0c9fd49f"
+  ],
+  "node_modules/pacote/lib/fetcher.js": [
+    "97dbf9a402ad3329c517aa35928da4c115a2e3a77b51f513729a8e253ee1144a",
+    "53375857ddb3bc9726d95321b865b161363facd29543dea584b13e78dc863379"
+  ],
+  "node_modules/pacote/lib/util/tar-create-options.js": [
+    "87c387d44fea5d1aaef41decd6896e19c45a8a8dfd560334777db2f2cf02a840",
+    "27ac8a96bdb70d11dee91fd7133aac2e851d70b6b59a02f9f0d3ae369e817d32"
+  ],
+  "node_modules/libnpmdiff/lib/tarball.js": [
+    "ff15dbdd5bacdeff5500c6ef220808958e59a04af45e39d584c21743a53b9ea0",
+    "019ee9dc955f840ad9274fe558398fa19f7c796f3b90a8776ff53ce4861c1d57"
+  ],
+  "node_modules/libnpmdiff/lib/untar.js": [
+    "945beeab5e36f3f0097570fb52767e51b1dd0fb5b214c32ac3028f71ea37a9f2",
+    "e6597c0f4fa644f443bc4e8e29ce8607cd0bb22b0637b47fe716c6d932ba258a"
+  ],
+  "node_modules/node-gyp/lib/install.js": [
+    "f0a0017fec48692a8eb8922b6eaff8d12f4a4eb1af4e42f23efa3e8797dff2c3",
+    "bb269714efd45e899fbe57a91bfabbaf90d86052ad40ea4a916cdd0b971a67f9"
+  ]
+}

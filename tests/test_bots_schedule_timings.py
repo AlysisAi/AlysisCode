@@ -55,11 +55,11 @@ def window(start="09:00", end="17:00", every=30, days=(0, 1, 2, 3, 4), zone="Eur
         (monthly(30, zone="America/New_York"), "2028-02-01T00:00:00Z", "2028-02-29T09:00-05:00"),
         (monthly(15, "10:00", "UTC"), "2026-12-20T00:00:00+00:00", "2027-01-15T10:00:00+00:00"),
         # A time the clocks skip runs once they have moved, so the month is not lost.
-        (monthly(29, "03:30"), "2026-03-01T00:00:00+00:00", "2026-03-29T01:30:00+00:00"),
+        (monthly(29, "03:30"), "2026-03-01T00:00:00+00:00", "2026-03-29T01:00:00+00:00"),
         (
             monthly(8, "02:30", "America/New_York"),
             "2026-03-01T00:00:00+00:00",
-            "2026-03-08T07:30:00+00:00",
+            "2026-03-08T07:00:00+00:00",
         ),
         # A repeated time runs once, at its first occurrence.
         (

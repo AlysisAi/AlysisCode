@@ -826,7 +826,7 @@ def _resolve_effective_verification_selection(
     )
 
 
-def _sandbox_git_policy_line(cfg: Any) -> str | None:
+def _sandbox_git_policy_line(cfg: Any, *, local_commands: bool = True) -> str | None:
     """One environment-context line disclosing the sandbox git policy.
 
     Users previously discovered `.git` was read-only only after the work was
@@ -834,6 +834,14 @@ def _sandbox_git_policy_line(cfg: Any) -> str | None:
     can commit directly (safe commands) or disclose the limitation before
     accepting a commit-shaped task.
     """
+    if not local_commands:
+        # A host may expose dedicated file, Git or remote tools but no local
+        # command runner. Shell grants cannot be requested in such a session.
+        return (
+            "git_policy: Local shell commands are disabled. Use only available tools within "
+            "their approved scope. Respect .git protections and sandbox boundaries. Never "
+            "probe or expose credentials, bypass a denial or disable TLS verification."
+        )
     try:
         from ..sandbox_runner import select_shell_sandbox_backend
         from ..sandbox_settings import resolve_shell_sandbox_settings
@@ -1339,7 +1347,10 @@ def refresh_session_environment_context_message(session: Any) -> bool:
         one_shot_execution=one_shot_execution,
         additional_workspace_roots=runner_workspace_roots(getattr(session, "shell_runner", None)),
         persona_allow_write_globs=persona_allow_write_globs,
-        git_policy=_sandbox_git_policy_line(getattr(session, "cfg", None)),
+        git_policy=_sandbox_git_policy_line(
+            getattr(session, "cfg", None),
+            local_commands=bool(getattr(session, "local_commands", True)),
+        ),
         shell=getattr(session, "shell_environment", None),
         shell_execution=_shell_execution_context_line(
             getattr(session, "cfg", None),
@@ -2091,14 +2102,48 @@ def _image_attachment_instruction_text(instruction: str, *, image_count: int) ->
     return f"{instruction}\n\n{note}"
 
 
+def archived_owl_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep earlier requests in saved context without serializing or replaying inline uploads."""
+    archived = []
+    for message in messages:
+        parts = message.get("content")
+        if message.get("role") != "user" or not isinstance(parts, list):
+            archived.append(message)
+            continue
+        retained = [
+            part
+            for part in parts
+            if not (isinstance(part, dict) and part.get("type") == "image_url")
+        ]
+        if len(retained) == len(parts):
+            archived.append(message)
+            continue
+        # The final part of a native image prompt describes its current image
+        # blocks. A saved request no longer has those blocks.
+        note = _image_attachment_instruction_text("", image_count=len(parts) - len(retained))
+        if retained and isinstance(retained[-1], dict) and retained[-1].get("type") == "text":
+            last = retained[-1]
+            text = str(last.get("text") or "").removesuffix(note).rstrip()
+            if text:
+                retained[-1] = {**last, "text": text}
+            else:
+                retained.pop()
+        retained.append(
+            {"type": "text", "text": "[Earlier image data omitted from saved history.]"}
+        )
+        archived.append({**message, "content": retained})
+    return archived
+
+
 def _build_user_message(
     *,
     root: Path,
     instruction: str,
     image_paths: list[str] | None,
+    owl_authored: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     log_payload: dict[str, Any] = {"content": instruction}
-    display_content = extract_user_visible_instruction(instruction)
+    display_content = instruction if owl_authored else extract_user_visible_instruction(instruction)
     if display_content and display_content != instruction:
         log_payload["display_content"] = display_content
     if not image_paths:
@@ -2631,7 +2676,7 @@ def prepare_session_prompt_context(
             verification_metadata.get("verification_authoritative", False)
         ),
         one_shot_execution=effective_one_shot_execution,
-        git_policy=_sandbox_git_policy_line(cfg),
+        git_policy=_sandbox_git_policy_line(cfg, local_commands=local_commands),
         shell=shell_environment,
         additional_workspace_roots=resolve_shell_sandbox_settings(
             session_cfg

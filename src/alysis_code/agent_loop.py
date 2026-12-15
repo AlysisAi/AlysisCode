@@ -340,8 +340,6 @@ from .agent.verification import (  # noqa: F401
     _COMPLETION_GATE_PROBLEM_LABELS,
     _MATERIAL_EDIT_TOOL_NAMES,
     _ONE_SHOT_COMPLETION_GATE_NUDGE_PREFIX,
-    _RUNTIME_DEFAULT_LANGUAGE,
-    _RUNTIME_MESSAGE_CATALOG,
     _VERIFICATION_SHELL_MARKERS,
     TurnExecutionState,
     _build_interactive_turn_verify_task,
@@ -358,7 +356,6 @@ from .agent.verification import (  # noqa: F401
     _refresh_execute_turn_verification_selection,
     _refresh_interactive_turn_verification_selection,
     _runtime_message,
-    _runtime_message_locale,
     _sorted_missing_verification_commands,
     _successful_verification_claim_kind,
     _verification_attempt_passed,
@@ -530,6 +527,7 @@ def run_agent(
     session_source: str = "startup",
     session_source_metadata: dict[str, Any] | None = None,
     tool_dispatch_guard: Any | None = None,
+    manage_cli_plan_limits: bool = False,
 ) -> int:
     runtime_kind_text = str(getattr(runtime_kind, "value", runtime_kind) or "").strip()
     if execution_deadline is not None and run_deadline_seconds is not None:
@@ -709,6 +707,10 @@ def run_agent(
         )
         watchdog.arm()
     try:
+        if manage_cli_plan_limits:
+            from .plan_limits import DesktopPlanLimits
+
+            DesktopPlanLimits().apply_cli(session)
         if seed_messages:
             session.messages.extend(seed_messages)
         turn_kwargs: dict[str, Any] = {

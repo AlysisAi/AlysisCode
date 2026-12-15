@@ -22,6 +22,44 @@ from alysis_code.token_budget import compute_input_budget
 from alysis_code.usage_tracker import compute_context_left
 
 
+def test_equal_output_and_window_keep_catalog_ceiling():
+    cfg = AppConfig(
+        model="shared-window",
+        extra_fields={
+            "model_metadata_overrides": {
+                "models": {
+                    "shared-window": {
+                        "context_window_tokens": 1_000_000,
+                        "max_output_tokens": 1_000_000,
+                    }
+                }
+            }
+        },
+    )
+    meta = ModelRegistry(cfg=cfg).get(cfg.model)
+    assert meta.max_output_tokens == 1_000_000
+    assert compute_input_budget(meta) == 949_488
+
+
+def test_bundled_input_cap_survives_dynamic_output_reservation(monkeypatch):
+    static = _bundled_meta(context_window_tokens=100_000, max_output_tokens=40_000)
+    static.raw_metadata["max_input_tokens"] = 60_000
+    monkeypatch.setattr(
+        model_registry_mod, "resolve_litellm_static_metadata", lambda *a, **k: static
+    )
+    registry = ModelRegistry(cfg=AppConfig(model="independent"))
+    assert compute_input_budget(registry.get("independent")) == 59_488
+    cfg = AppConfig(
+        model="independent",
+        extra_fields={
+            "model_metadata_overrides": {
+                "models": {"independent": {"context_window_tokens": 200_000}}
+            }
+        },
+    )
+    assert compute_input_budget(ModelRegistry(cfg=cfg).get("independent")) == 189_488
+
+
 def _bundled_meta(
     *,
     context_window_tokens: int | None,
@@ -1014,7 +1052,7 @@ def test_official_moonshot_k3_metadata_preserves_large_input_budget() -> None:
     assert meta.input_cost_per_token == 0.000003
     assert meta.output_cost_per_token == 0.000015
     assert meta.cache_read_input_cost_per_token == 0.0000003
-    assert compute_input_budget(meta) == 916_992
+    assert compute_input_budget(meta) == 995_635
 
 
 def test_official_moonshot_k26_metadata_overrides_stale_bundled_capacity() -> None:
@@ -1240,7 +1278,8 @@ def test_official_xai_metadata_covers_grok_46_newer_than_snapshot() -> None:
     meta = ModelRegistry(cfg=cfg).get("grok-4.6")
 
     assert meta.context_window_tokens == 500_000
-    assert meta.max_output_tokens == 62_500
+    assert meta.max_output_tokens == 500_000
+    assert compute_input_budget(meta) == 474_488
     assert meta.supports_vision is True
     assert meta.supports_reasoning is True
     assert meta.input_cost_per_token == 0.000002

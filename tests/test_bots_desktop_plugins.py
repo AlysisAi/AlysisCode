@@ -244,7 +244,7 @@ def test_an_owl_reads_through_a_plugin_without_asking(tmp_path, hub):
     tools = {schema["function"]["name"] for schema in client.requests[0]["tools"]}
     assert {READ, OWN, ASKS} <= tools
     system = client.requests[0]["messages"][0]["content"]
-    assert "Connected plugins" in system
+    assert "Connected apps" in system
 
 
 def test_an_own_change_follows_the_automatic_reviewer(tmp_path, hub):

@@ -241,6 +241,7 @@ class ToolOutputOffloader:
             payload["artifact_locator"] = artifact_locator
             if artifact_handle:
                 payload["artifact_handle"] = artifact_handle
+                payload["artifact_reader"] = "session_artifact_read"
                 payload["artifact_read"] = {"handle": artifact_handle}
             payload["artifact_saved"] = artifact_saved
             payload["artifact_readable_via_fs"] = artifact_readable_via_fs

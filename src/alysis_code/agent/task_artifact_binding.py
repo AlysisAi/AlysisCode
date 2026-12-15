@@ -14,8 +14,6 @@ from itertools import islice
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
-from jsonschema import Draft202012Validator
-
 from ..branding import env_get
 from .acceptance_contract import (
     _RESOURCE_LOCATOR_RE,
@@ -565,6 +563,8 @@ def bind_path_interpretation(
     `entry_refs`, when given, receives the path each entry became, in entry
     order, with None for an entry that is not a path.
     """
+    from jsonschema import Draft202012Validator
+
     working_directory = validated_path_base(root, working_directory)
     parameters = binding_parameters(output_directory, working_directory)
     problems = list(islice(Draft202012Validator(parameters).iter_errors(arguments), 5))

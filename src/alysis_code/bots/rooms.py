@@ -776,7 +776,7 @@ class Rooms:
             # Earlier turns in the room, the answers to this same message included: a later
             # request belongs to a later turn.
             rows = db.execute(
-                "SELECT m.role,m.content,t.bot_id,t.config FROM messages m "
+                "SELECT m.id,m.role,m.content,t.bot_id,t.config FROM messages m "
                 "JOIN tasks t ON t.id=m.task_id WHERE m.chat_id=? AND m.task_id<>? "
                 "AND (t.created_at<? OR (t.created_at=? AND t.id<?)) "
                 "ORDER BY m.created_at DESC,m.rowid DESC LIMIT ?",
@@ -818,7 +818,7 @@ class Rooms:
             else:
                 name = names.get(row["bot_id"]) or json.loads(row["config"] or "{}").get("name")
                 entry = {"from": "owl", "name": name or "", "said": said}
-            messages.append(entry)
+            messages.append({**entry, "message_id": row["id"]})
         messages.reverse()
         return {
             "id": room["id"],

@@ -13,7 +13,7 @@ from alysis_code.bots.models import BotInput, HistoryQuery, MemoryInput, NoteInp
 from alysis_code.bots.runtime import BotRuntime, RuntimeLimits
 from alysis_code.bots.store import NotFound, Store, encode
 from alysis_code.cancellation import CooperativeCancellationError, EventCancellationToken
-from alysis_code.llm.types import ToolCall
+from alysis_code.llm.types import LLMError, ToolCall
 from alysis_code.request_estimation import estimate_request_tokens
 
 
@@ -506,7 +506,7 @@ def test_running_history_is_a_cursor_barrier_and_recent_turns_stay_unsummarized(
     sources = json.loads(client.requests[0][1]["content"])["settled_tasks"]
     assert sources[0]["status"] == "interrupted"
     assert sources[0]["error"] == "Unknown write outcome"
-    assert not {t["id"] for t in history[-4:]} & {r["task_id"] for r in sources}
+    assert not {t["id"] for t in history[-6:]} & {r["task_id"] for r in sources}
 
 
 def test_compaction_shares_task_call_allowance_and_tools_remain_exact(case):
@@ -692,3 +692,61 @@ def test_summary_input_contains_original_observation_for_its_historical_task(cas
     evidence = archived_tasks[0]["memory_delivery_receipts"]
     assert evidence[0]["turn_id"] == history[0]["id"]
     assert "Historical project source text." in encode(evidence)
+
+
+@pytest.mark.parametrize("retry_succeeds", [True, False])
+def test_context_refusal_gets_one_smaller_summary_and_keeps_source_history(case, retry_succeeds):
+    store, bot, chat, task, history, runtime, payload = case
+    before = store.conversation("alice", chat["id"])["messages"]
+    first = LLMError("Provider context refusal")
+    first.provider_error_code = "context_length_exceeded"
+    second = response(encode(payload)) if retry_succeeds else first
+
+    class ContextRefusingClient(ScriptedClient):
+        def chat(self, **kwargs):
+            self.requests.append(kwargs["messages"])
+            output = next(self.responses)
+            if isinstance(output, Exception):
+                raise output
+            return output
+
+    client = ContextRefusingClient([first, second])
+    state = prepare(case, client)
+    assert len(client.requests) == 2
+    planned, smaller = [
+        json.loads(request[1]["content"])["settled_tasks"] for request in client.requests
+    ]
+    assert len(encode(smaller)) < len(encode(planned))
+    assert all(record["task_id"] not in {turn["id"] for turn in history[-6:]} for record in smaller)
+    events = store.task("alice", task["id"])["events"]
+    compacted = [event["data"] for event in events if event["kind"] == "context_compacted"]
+    assert store.conversation("alice", chat["id"])["messages"] == before
+    wire = runtime._fit_context(task, runtime._context(task, mark_history=True))
+    assert any(msg["role"] == "user" and msg["content"] == task["message"] for msg in wire)
+    if retry_succeeds:
+        ids = [message["id"] for record in smaller for message in record["messages"]]
+        assert compacted[0]["record"] == {
+            "type": "compaction",
+            "covers": [ids[0], ids[-1]],
+            "summary": payload,
+            "model": client.model,
+            "created_at": pytest.approx(state["updated_at"]),
+        }
+        assert payload["items"][0]["text"] in encode(wire)
+    else:
+        assert not compacted and not state["through_id"]
+        assert len([event for event in events if event["kind"] == "context_compaction_failed"]) == 2
+
+
+def test_owl_input_budget_uses_the_same_headroom_as_the_engine():
+    limits = RuntimeLimits.for_model(
+        model="test-model",
+        base_url="http://127.0.0.1:8787",
+        output_tokens=1024,
+        metadata_overrides={
+            "models": {"test-model": {"context_window_tokens": 32000, "max_output_tokens": 2048}}
+        },
+    )
+    assert limits.model_window_tokens == 32_000
+    assert limits.context_tokens == 32_000 - 1024 - 512
+    assert limits.history_tokens < limits.context_tokens

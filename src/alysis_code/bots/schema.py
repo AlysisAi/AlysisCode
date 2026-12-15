@@ -53,7 +53,10 @@
 # 60 unifies the two lines. Setup installs missing tables and columns on either shape
 # before allowing workers to open the database at the combined version.
 # 61 remembers the browser language selected in each owner's desktop app.
-SCHEMA_VERSION = 61
+# 71 records confirmed legacy Owl Full access separately from the two-mode settings.
+# 72 records tapbacks by message, actor and emoji.
+# 73 binds independent worker briefs to their originating foreground task.
+SCHEMA_VERSION = 73
 
 # The queued_messages columns schema 49 adds, for a database made before it, and the index that
 # finds the messages a running turn has still to read (steering.py).
@@ -109,6 +112,16 @@ _DDL = """
                     created_at {real} NOT NULL, updated_at {real} NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS bots_owner ON bots(owner);
+                -- A move claim (move_claims.py): the owl is held in place while the desktop app
+                -- moves it to New Owls, and stays archived for good once moved_at is set. It needs
+                -- no schema version: workers that predate it never claim an owl.
+                CREATE TABLE IF NOT EXISTS owl_move_claims (
+                    bot_id TEXT PRIMARY KEY, owner TEXT NOT NULL, claim TEXT NOT NULL,
+                    claimed_at {real} NOT NULL,
+                    was_archived INTEGER NOT NULL CHECK(was_archived IN (0,1)),
+                    moved_at {real}
+                );
+                CREATE INDEX IF NOT EXISTS owl_move_claims_owner ON owl_move_claims(owner);
                 CREATE TABLE IF NOT EXISTS bot_create_requests (
                     owner TEXT NOT NULL, request_id TEXT NOT NULL,
                     bot_id TEXT NOT NULL REFERENCES bots(id), setup_hash TEXT NOT NULL,
@@ -128,6 +141,9 @@ _DDL = """
                 );
                 CREATE TABLE IF NOT EXISTS bot_review_settings (
                     bot_id TEXT PRIMARY KEY REFERENCES bots(id), mode TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS owl_full_access (
+                    bot_id TEXT PRIMARY KEY REFERENCES bots(id) ON DELETE CASCADE
                 );
                 CREATE TABLE IF NOT EXISTS bot_action_rules (
                     id TEXT PRIMARY KEY, bot_id TEXT NOT NULL REFERENCES bots(id),
@@ -425,6 +441,12 @@ _DDL = """
                     task_id TEXT PRIMARY KEY REFERENCES tasks(id), state TEXT NOT NULL,
                     summary TEXT NOT NULL, messages TEXT NOT NULL, applied_seq INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS owl_worker_briefs (
+                    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+                    parent_task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                    interruption_reported INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS owl_worker_parent ON owl_worker_briefs(parent_task_id);
                 CREATE TABLE IF NOT EXISTS background_instructions (
                     seq {sequence}, task_id TEXT NOT NULL REFERENCES background_turns(task_id),
                     source_task_id TEXT NOT NULL REFERENCES tasks(id), content TEXT NOT NULL,
@@ -640,6 +662,12 @@ CREATE TABLE IF NOT EXISTS reply_reactions (
 );
 CREATE INDEX IF NOT EXISTS reply_reactions_bot ON reply_reactions(bot_id,updated_at);
 CREATE INDEX IF NOT EXISTS reply_reactions_task ON reply_reactions(task_id);
+CREATE TABLE IF NOT EXISTS owl_tapbacks (
+ message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+ actor_id TEXT NOT NULL, actor_name TEXT, emoji TEXT NOT NULL,
+ note TEXT NOT NULL, updated_at {real} NOT NULL,
+ PRIMARY KEY(message_id,actor_id,emoji)
+);
 -- A routine an owl suggested under its reply (routine_suggestions.py): name, prompt, timing and
 -- needs as the card shows them (as turned on, after the person's changes), and the draft routine
 -- it saved (schedule_id: none once declined or removed). fingerprint and title_fingerprint digest

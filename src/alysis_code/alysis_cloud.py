@@ -18,22 +18,28 @@ from urllib.parse import urlsplit
 
 from .branding import env_get
 
-# Product site: serves the /activate device-approval page and /account.
+# Product site: docs and the /.well-known client configuration.
+#
+# Account site: the browser sign-in page (/connect, /connect/done), the
+# device-approval page (/activate) and /account.
 #
 # ---------------------------------------------------------------------------
-# Everything user-visible that names the site derives from _DEFAULT_SITE_URL —
-# help text, proxy error messages, the /activate and /account links, and the
-# tests asserting on them. test_branding.py checks that site overrides reach
-# account links in proxy errors.
+# Everything user-visible that names a site derives from these two constants —
+# help text, proxy error messages, the /connect, /activate and /account links,
+# and the tests asserting on them. test_branding.py checks that site overrides
+# reach account links in proxy errors.
 #
-# The device-login flow depends on this host actually serving /activate against
-# the configured hosted API. The CLI sends Pro users there to approve a login
-# code, so the two must move together — a client pointed at a host that does
-# not serve the page breaks sign-in with no client-side workaround.
+# Sign-in depends on the account site actually serving /connect and /activate
+# against the configured hosted API, and on that API accepting the site's
+# origin (DEVICE_APPROVAL_ORIGINS for desktop-sign-in and device-approve). The
+# two must move together — a client pointed at a host that does not serve the
+# pages, or that the API refuses, breaks sign-in with no client-side
+# workaround.
 #
 # ---------------------------------------------------------------------------
 PRODUCT_SITE_URL = "https://alysiscode.com"
 _DEFAULT_SITE_URL = PRODUCT_SITE_URL
+ACCOUNT_SITE_URL = "https://alysisai.com"
 
 # Public device-login and gateway API. This address is not a credential; the
 # service authenticates device keys server-side. No project keys are bundled.
@@ -51,7 +57,7 @@ class AlysisCloudConfigError(ValueError):
     """Raised when a configured Alysis Code cloud URL is unsafe (e.g. cleartext http)."""
 
 
-def _clean(url: str) -> str:
+def _clean(url: str | None) -> str:
     return str(url or "").strip().rstrip("/")
 
 
@@ -114,12 +120,30 @@ def _project_url() -> str:
 
 
 def site_url() -> str:
-    return _checked(env_get("ALYSIS_SITE_URL") or _DEFAULT_SITE_URL)
+    return _checked(_clean(env_get("ALYSIS_SITE_URL")) or _DEFAULT_SITE_URL)
 
 
 def site_host() -> str:
     """Bare hostname of the product site, for prose that reads better without a scheme."""
     return urlsplit(site_url()).netloc
+
+
+def account_site_url() -> str:
+    """Where browser sign-in, device approval and the account pages open.
+
+    ALYSIS_ACCOUNT_SITE_URL moves only these pages (for example back to the
+    product site); ALYSIS_SITE_URL, the staging override, still moves both.
+    """
+    return _checked(
+        _clean(env_get("ALYSIS_ACCOUNT_SITE_URL"))
+        or _clean(env_get("ALYSIS_SITE_URL"))
+        or ACCOUNT_SITE_URL
+    )
+
+
+def account_site_host() -> str:
+    """Bare hostname of the account site, for prose that reads better without a scheme."""
+    return urlsplit(account_site_url()).netloc
 
 
 def account_url() -> str:
@@ -129,7 +153,7 @@ def account_url() -> str:
     moving the site is the single constant above and not a search-and-replace
     across help text, error messages, and docs.
     """
-    return f"{site_url()}/account"
+    return f"{account_site_url()}/account"
 
 
 def gateway_base_url() -> str:
@@ -206,7 +230,7 @@ def owl_share_recipients_url() -> str:
 
 def activate_url() -> str:
     """The website page where a signed-in user approves a device code."""
-    return f"{site_url()}/activate"
+    return f"{account_site_url()}/activate"
 
 
 def images_base_url() -> str:

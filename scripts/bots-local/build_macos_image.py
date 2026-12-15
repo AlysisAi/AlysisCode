@@ -184,9 +184,13 @@ def main():
         "builder_sha256": digest(Path(__file__)),
     }
     agent = (ROOT / "src/alysis_code/bots/vm_guest.py").read_text(encoding="utf-8")
+    # The bridge answers the host only once the network is up (or its wait below has ended):
+    # the host then starts the desktop and the browser, whose first page would otherwise be cut
+    # when the address arrives.
     service = """[Unit]
 Description=Alysis host-only computer bridge
-After=systemd-modules-load.service
+After=systemd-modules-load.service network-online.target
+Wants=network-online.target
 [Service]
 ExecStart=/usr/bin/python3 -I /usr/local/lib/alysis-vm-guest.py
 Restart=on-failure
@@ -235,13 +239,27 @@ chmod -R go-w /opt/alysis
 # retain cloud-init's MAC-specific match from the image-building computer.
 rm -f /etc/netplan/50-cloud-init.yaml
 install -d /etc/systemd/network
+# IPv4 alone: the Mac's NAT routes IPv4, and its IPv6 router advertisement (router lifetime 0)
+# only adds an address with no way out, seconds after the browser starts. Chrome fails the loads in
+# flight at each address change (ERR_NETWORK_CHANGED), so the computer takes no IPv6 address.
 cat > /etc/systemd/network/00-alysis-computer.network <<'NETWORK'
 [Match]
 Type=ether
 [Network]
-DHCP=yes
+DHCP=ipv4
+LinkLocalAddressing=no
+IPv6AcceptRA=no
 NETWORK
-systemctl enable systemd-networkd systemd-resolved
+# The bridge waits for an IPv4 address (alysis-vm-guest.service), for at most 20 s: well inside
+# the host's wait for a starting computer (local_vm READY_WAIT_SECONDS), so a computer whose network
+# never comes up still starts, without internet.
+install -d /etc/systemd/system/systemd-networkd-wait-online.service.d
+cat > /etc/systemd/system/systemd-networkd-wait-online.service.d/10-alysis.conf <<'WAIT'
+[Service]
+ExecStart=
+ExecStart=/usr/lib/systemd/systemd-networkd-wait-online --ipv4 --timeout=20
+WAIT
+systemctl enable systemd-networkd systemd-resolved systemd-networkd-wait-online
 rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub /var/lib/systemd/random-seed
 truncate -s 0 /etc/machine-id
 rm -f /var/lib/dbus/machine-id

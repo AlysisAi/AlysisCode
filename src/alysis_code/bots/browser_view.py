@@ -33,8 +33,9 @@ from ..ide.managed_browser import (
 from . import diagnostics
 from .browser_tools import (
     ELEMENT_IDENTITY,
+    BrowserInputNotSent,
+    BrowserNotSent,
     BrowserObservationExpired,
-    BrowserRefusal,
     declared_operations,
 )
 
@@ -330,12 +331,15 @@ def observe(
         return {
             "source_id": source_id,
             "source_kind": "page_observation",
+            **({"find": page_view["find"]} if "find" in page_view else {}),
+            **({"first_match": page_view["first_match"]} if "first_match" in page_view else {}),
+            # Ahead of the page itself, so a preview of a large page still names it.
+            **_browser_named(executor),
             "pages": pages["pages"],
             "source_chars": len(raw),
             "url": page_view["url"],
             "title": page_view["title"],
             "page_view": page_view["text"],
-            **({"find": page_view["find"]} if "find" in page_view else {}),
             "untrusted_page_data": True,
             "lifetime": getattr(
                 executor,
@@ -346,8 +350,12 @@ def observe(
     return {
         "source_id": source_id,
         "source_kind": "page_observation",
+        **_browser_named(executor),
         "pages": pages["pages"],
         "source_chars": len(raw),
+        # Ahead of the page itself, as in the page view's shape: the element view and the text of
+        # a large page are long, and a preview or a client that shortens them still names the page.
+        **_active_page_named(pages["pages"]),
         **(
             {
                 "page_view_unavailable": f"The page view is unavailable: {unavailable}. This "
@@ -360,7 +368,6 @@ def observe(
         **(
             {
                 "read_only_text": True,
-                "url": original["url"],
                 "content": raw[:8000],
                 "next_offset": 8000 if len(raw) > 8000 else None,
                 "truncated": original.get("truncated", False),
@@ -377,6 +384,24 @@ def observe(
             "Temporary browser. Idle shutdown clears tabs and browser storage.",
         ),
     }
+
+
+def _active_page_named(pages: list) -> dict:
+    """The address and title of the page the browser shows (its active tab), where it reports them."""
+    active = next((page for page in pages if isinstance(page, dict) and page.get("active")), None)
+    if active is None:
+        return {}
+    return {
+        key: active[key]
+        for key in ("url", "title")
+        if isinstance(active.get(key), str) and active[key]
+    }
+
+
+def _browser_named(executor) -> dict:
+    """The browser application that showed the page, where the computer declares it."""
+    application = getattr(executor, "application", None)
+    return {"browser": application} if isinstance(application, str) and application else {}
 
 
 def _page_view(
@@ -470,7 +495,7 @@ def resolve_refs(state: dict, current: dict, args, *, frame_tree: Callable[[], d
         current["command_generation"] != state["generation"]
         or page_document(current["data"]) != state["document"]
     ):
-        raise BrowserObservationExpired(STALE_PAGE)
+        raise BrowserInputNotSent(STALE_PAGE)
     nodes, update = [], {}
     tree = None
     # Each ref an action names: its field, and its place in a list of refs (option_nodes).
@@ -486,7 +511,7 @@ def resolve_refs(state: dict, current: dict, args, *, frame_tree: Callable[[], d
             continue
         identity = (state.get("frame_refs") or {}).get(ref)
         if ref not in state["refs"] and identity is None:
-            raise BrowserRefusal(
+            raise BrowserNotSent(
                 f"e{ref} is not a ref in that observation, so no input was sent. Use the number "
                 "of an element's [ref=eN] from the page view as node."
             )
@@ -494,7 +519,7 @@ def resolve_refs(state: dict, current: dict, args, *, frame_tree: Callable[[], d
             backend, name = state["refs"][ref]
             found = page_view_element(current["data"], state["document"], backend, name)
             if found is None:
-                raise BrowserObservationExpired(STALE_REF)
+                raise BrowserInputNotSent(STALE_REF)
             resolved, records = found
         elif identity[0] is None:
             _, _, backend, name = identity
@@ -502,7 +527,7 @@ def resolve_refs(state: dict, current: dict, args, *, frame_tree: Callable[[], d
                 current["data"], state["document"], backend, name, by_identity=True
             )
             if found is None:
-                raise BrowserObservationExpired(STALE_REF)
+                raise BrowserInputNotSent(STALE_REF)
             resolved, records = found
             records = [
                 {**records[0], "identity": {"frame": None, "backend": backend}},
@@ -514,7 +539,7 @@ def resolve_refs(state: dict, current: dict, args, *, frame_tree: Callable[[], d
                 tree = frame_tree()
             element = frame_element(tree or {}, frame, loader, backend)
             if element is None or element["role"] != role:
-                raise BrowserObservationExpired(STALE_REF)
+                raise BrowserInputNotSent(STALE_REF)
             resolved = -ref
             records = [
                 {

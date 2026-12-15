@@ -203,6 +203,13 @@ def run(args) -> dict:
                 ),
                 cancel_check=getattr(args, "cancel_check", None),
             )
+            if (
+                details.get("edit_profile") == "preserve_package_cells"
+                and calculation["state"] != "passed"
+            ):
+                raise ValueError(
+                    "Fresh calculation of the preserved edit failed; the candidate was not published."
+                )
             staged_output = calculated
             if args.command == "recalculate":
                 details = calculation

@@ -497,3 +497,30 @@ def test_passing_read_only_checks_are_reported_without_claiming_whole_task_succe
     record = task_outcome_record(exit_code=0, reason="completed", state=state)
     assert "Observed checks passed" not in task_outcome_notice(record)
     assert "checks failed" in task_outcome_notice(record)
+
+
+def test_a_reply_verified_but_for_its_unopened_links_says_so():
+    # Everything checked out except whether each link in the reply was opened: not verified
+    # success, but verified except for its links, which the reply's notice names.
+    state = {
+        **_sufficient_check_state(),
+        "connector_link_evidence": {"unchecked_links": ["https://example.test/ωρες"]},
+    }
+    record = task_outcome_record(exit_code=0, reason="completed", task_id="t", state=state)
+    assert record["problems"] == ["connector_links_unverified"]
+    assert record["verified_success"] is False and record["verified_except_links"] is True
+    # Any other gap, or no sufficient check, is not that.
+    other = {**state, "verification_coverage_stale": True, "verification_expected": True}
+    assert (
+        task_outcome_record(exit_code=0, reason="completed", state=other)["verified_except_links"]
+        is False
+    )
+    unchecked = {"connector_link_evidence": state["connector_link_evidence"]}
+    assert (
+        task_outcome_record(exit_code=0, reason="completed", state=unchecked)[
+            "verified_except_links"
+        ]
+        is False
+    )
+    clean = task_outcome_record(exit_code=0, reason="completed", state=_sufficient_check_state())
+    assert clean["verified_success"] is True and clean["verified_except_links"] is False

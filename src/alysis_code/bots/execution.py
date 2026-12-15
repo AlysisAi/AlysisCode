@@ -963,13 +963,9 @@ def execute(runtime, task, client, token, schemas, dispatch, context):
                 raise task_client.fatal
             runtime.background.assert_current(task["id"])
             if exit_code != 0:
-                # The engine run ended without saying why: no allowance was reached.
-                raise failures.with_kind(
-                    LimitReached(
-                        "The execution did not finish. Review saved partial files before continuing."
-                    ),
-                    failures.UNKNOWN,
-                )
+                # The worker.failed event carries the client-facing code. Keep
+                # the typed cause without adding a second, untranslated report.
+                raise failures.with_kind(LimitReached(), failures.UNKNOWN)
             # The shared Code engine may append its own acceptance-contract
             # commentary after the model reply. Bots use remote tool receipts
             # and their own review, not local-shell acceptance checks. Publish
@@ -990,12 +986,7 @@ def execute(runtime, task, client, token, schemas, dispatch, context):
                 )
             )
             if not content:
-                raise failures.with_kind(
-                    LimitReached(
-                        "Execution returned no final report. Saved files remain available."
-                    ),
-                    failures.MODEL,
-                )
+                raise failures.with_kind(LimitReached(), failures.MODEL)
             return content, task_client.reply_review_enabled and not task_client.status_only
         except (ComputerControlPause, LocalComputerPending):
             # Preserve the actual Code tool protocol and receipts across the human pause.

@@ -12,7 +12,14 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from ..person_request import tool_stays_in_own_computer
+from ..acp.owl_operations import OwlOperation, parse_owl_operation
+from ..person_request import (
+    tool_gives_no_website_input,
+    tool_only_browses,
+    tool_shows_screen,
+    tool_stays_in_own_computer,
+    tool_up_front_with,
+)
 from ..runtime_kind import RuntimeKind, normalize_runtime_kind
 from ..tools.errors import ToolError
 from .catalog import McpListedTool
@@ -348,7 +355,9 @@ def _omitted_structured_value(reason: str, *, detail: str | None = None) -> dict
     return payload
 
 
-def _sanitize_structured_content_value(value: Any, *, depth: int = 0) -> Any:
+def _sanitize_structured_content_value(
+    value: Any, *, depth: int = 0, string_limit: int = _MAX_STRUCTURED_STRING_CHARS
+) -> Any:
     if value is None or isinstance(value, (bool, int)):
         return value
     if isinstance(value, float):
@@ -361,7 +370,7 @@ def _sanitize_structured_content_value(value: Any, *, depth: int = 0) -> Any:
                 "binary_like_string",
                 detail=f"binary-like string omitted ({len(value)} chars)",
             )
-        if len(value) > _MAX_STRUCTURED_STRING_CHARS:
+        if len(value) > string_limit:
             return _omitted_structured_value(
                 "string_too_large",
                 detail=f"long string omitted ({len(value)} chars)",
@@ -373,11 +382,16 @@ def _sanitize_structured_content_value(value: Any, *, depth: int = 0) -> Any:
             detail="nested structured content omitted",
         )
     if isinstance(value, list):
-        return [_sanitize_structured_content_value(item, depth=depth + 1) for item in value]
+        return [
+            _sanitize_structured_content_value(item, depth=depth + 1, string_limit=string_limit)
+            for item in value
+        ]
     if isinstance(value, dict):
         sanitized: dict[str, Any] = {}
         for key, item in value.items():
-            sanitized[str(key)] = _sanitize_structured_content_value(item, depth=depth + 1)
+            sanitized[str(key)] = _sanitize_structured_content_value(
+                item, depth=depth + 1, string_limit=string_limit
+            )
         return sanitized
     return _omitted_structured_value(
         "unsupported_type",
@@ -385,8 +399,25 @@ def _sanitize_structured_content_value(value: Any, *, depth: int = 0) -> Any:
     )
 
 
-def _normalize_prompt_structured_content(value: Any) -> Any:
-    sanitized = _sanitize_structured_content_value(copy.deepcopy(value))
+def _page_address(value: Any) -> bool:
+    from ..web_research import normalize_web_url
+
+    return isinstance(value, str) and normalize_web_url(value) is not None
+
+
+def _normalize_prompt_structured_content(value: Any, *, owl_limit: int | None = None) -> Any:
+    sanitized = _sanitize_structured_content_value(
+        copy.deepcopy(value), string_limit=owl_limit or _MAX_STRUCTURED_STRING_CHARS
+    )
+    # A page observation's address is the page's identity: the step's receipt says which page it
+    # shows by it. A valid web address stays whole however long, within the overall size bound.
+    if (
+        isinstance(value, dict)
+        and isinstance(sanitized, dict)
+        and value.get("source_kind") == "page_observation"
+        and _page_address(value.get("url"))
+    ):
+        sanitized["url"] = value["url"]
     try:
         content_bytes = _stable_json_size(sanitized)
     except TypeError:
@@ -394,7 +425,7 @@ def _normalize_prompt_structured_content(value: Any) -> Any:
             "non_serializable",
             detail="non-serializable structured content omitted",
         )
-    if content_bytes > _MAX_STRUCTURED_CONTENT_BYTES:
+    if content_bytes > (owl_limit or _MAX_STRUCTURED_CONTENT_BYTES):
         return _omitted_structured_value(
             "structured_content_too_large",
             detail=f"structured content omitted ({content_bytes} bytes)",
@@ -446,12 +477,17 @@ def _wrap_tool_result_text(
     tool_name: str,
     text: str,
     mime_type: str | None = None,
+    byte_limit: int | None = None,
 ) -> str:
     original_char_count = len(text)
     truncated = False
     wrapped_text = text
     if _looks_like_binary_blob(text):
         wrapped_text = "(omitted: binary-like text)"
+    elif byte_limit is not None:
+        encoded = text.encode("utf-8", errors="replace")
+        truncated = len(encoded) > byte_limit
+        wrapped_text = encoded[:byte_limit].decode("utf-8", errors="ignore")
     elif len(text) > MCP_UNTRUSTED_TEXT_CHAR_LIMIT:
         wrapped_text = text[:MCP_UNTRUSTED_TEXT_CHAR_LIMIT]
         truncated = True
@@ -539,6 +575,13 @@ MCP_TOOL_EFFECTS: frozenset[str] = frozenset({"read", "own_change", "asks"})
 MCP_CALL_APPROVALS: frozenset[str] = frozenset({"person", "automatic"})
 
 
+def mcp_tool_owl_operation(server: ResolvedMcpServer, raw_tool: Any) -> OwlOperation | None:
+    """Only a live App mount attested by this ACP host may supply reviewed semantics."""
+    if not server.owl_plugin_id or not mcp_tool_declared_effect(raw_tool):
+        return None
+    return parse_owl_operation(raw_tool["_meta"]["alysis"].get("owlOperation"))
+
+
 def mcp_tool_declared_effect(raw_tool: Any) -> McpToolEffect | None:
     """The approval effect a listed tool declares in ``_meta.alysis.effect``, if it declares one.
 
@@ -574,14 +617,24 @@ class McpToolBinding:
     destructive_hint: bool = False
     # The approval effect the server declares for the tool (mcp_tool_declared_effect).
     declared_effect: McpToolEffect | None = None
+    owl_operation: OwlOperation | None = None
     # The tool says it acts only inside the owl's own computer (person_request.py); it counts
     # only in a turn whose host vouches for this server.
     own_computer_hint: bool = False
+    # Of those, it gives no input a website could receive: a page it shows was only looked at.
+    no_website_input_hint: bool = False
+    # Of those, it only moves about or reads pages in its browser: a failed one changed nothing.
+    only_browses_hint: bool = False
+    shows_screen_hint: bool = False
+    # The tools of its server it says go up front with it (person_request.tool_up_front_with).
+    up_front_with: tuple[str, ...] = ()
     # What the server declares for people: the tool's title and description and its own name.
     # An approval prompt carries them, so a host can say what the call does in plain words.
     declared_title: str = ""
     declared_description: str = ""
     server_title: str = ""
+    # Owl turns archive large receipts for paging with the session reader.
+    owl_result: bool = False
 
     def bind_session_mode(self, session_mode: str | None) -> McpToolBinding:
         normalized = str(session_mode or "").strip().lower() or None
@@ -601,6 +654,10 @@ class McpToolBinding:
             if self.declared_effect is not None and approval in MCP_CALL_APPROVALS
             else {}
         )
+        if self.owl_operation is not None:
+            receipt.setdefault("meta", {}).setdefault("alysis", {})["owlOperationRevision"] = (
+                self.owl_operation.revision
+            )
         result = self.client.call_tool(
             tool_name=self.tool_name,
             arguments=arguments,
@@ -608,6 +665,12 @@ class McpToolBinding:
         )
         content_items: list[dict[str, Any]] = []
         images: list[dict[str, Any]] = []
+        remaining = structured_limit = None
+        if self.owl_result:
+            from ..bots.connector_results import CONNECTOR_STRUCTURED_BYTES, CONNECTOR_TEXT_BYTES
+
+            remaining = CONNECTOR_TEXT_BYTES
+            structured_limit = CONNECTOR_STRUCTURED_BYTES
         for item in result.content:
             if item.get("type") == "image":
                 # Preserve the existence of rejected/oversized images so the model
@@ -624,7 +687,10 @@ class McpToolBinding:
                     tool_name=self.tool_name,
                     text=item_text,
                     mime_type=mime_type if isinstance(mime_type, str) else None,
+                    byte_limit=remaining,
                 )
+                if remaining is not None:
+                    remaining = max(0, remaining - len(item_text.encode("utf-8", errors="replace")))
             content_items.append(payload_item)
         payload: dict[str, Any] = {
             "server_id": self.server_id,
@@ -636,8 +702,17 @@ class McpToolBinding:
         }
         if result.structured_content is not None:
             payload["structured_content"] = _normalize_prompt_structured_content(
-                result.structured_content
+                result.structured_content, owl_limit=structured_limit
             )
+        if result.is_error and call_not_performed(result.raw_payload):
+            # The server refused before it acted (the owl's computer was held by another turn, or
+            # the call had to wait for it): nothing changed, and the same call may be tried again.
+            payload["dispatched"] = False
+            payload["dispatch_state"] = "not_dispatched"
+        elif not result.is_error and call_completed(getattr(result, "raw_payload", None)):
+            # The server says the step ran to its end and succeeded (a command that exited 0).
+            # It counts only for a server the host vouches for (person_request.receiptServers).
+            payload["completed"] = True
         # Each text block is already fenced in content, in its original order.
         # Repeating extracted_text here doubles escaped states and can offload a
         # small paginated response before the model can use its observed targets.
@@ -653,6 +728,23 @@ class McpToolBinding:
                     if item.get("type") == "image":
                         item["summary"] = "image delivered separately"
         return payload
+
+
+def call_not_performed(raw_result: Any) -> bool:
+    """Whether a failed call's result says the server never performed it:
+    ``_meta.alysis.dispatched`` is false. Trusted as a tool's own read-only mark is (the server
+    knows what it did)."""
+    meta = raw_result.get("_meta") if isinstance(raw_result, dict) else None
+    alysis = meta.get("alysis") if isinstance(meta, dict) else None
+    return isinstance(alysis, dict) and alysis.get("dispatched") is False
+
+
+def call_completed(raw_result: Any) -> bool:
+    """Whether a successful call's result says the server saw the step through to its end:
+    ``_meta.alysis.completed`` is true. Trusted as a tool's own read-only mark is."""
+    meta = raw_result.get("_meta") if isinstance(raw_result, dict) else None
+    alysis = meta.get("alysis") if isinstance(meta, dict) else None
+    return isinstance(alysis, dict) and alysis.get("completed") is True
 
 
 @dataclass(frozen=True)
@@ -1803,6 +1895,10 @@ class McpManager:
                 for record in flat_records:
                     if record.server.id != catalog.server.id:
                         continue
+                    operation = mcp_tool_owl_operation(catalog.server, record.tool.raw_payload)
+                    if catalog.server.owl_plugin_id and operation is None:
+                        # No permissive fallback after a missing or malformed review.
+                        continue
                     tool_alias = alias_map[record.unique_key]
                     exposed_aliases.append(tool_alias)
                     exposed_tool_names.append(record.tool.name)
@@ -1837,7 +1933,14 @@ class McpManager:
                             read_only_hint=read_only_hint,
                             destructive_hint=destructive_hint,
                             declared_effect=mcp_tool_declared_effect(record.tool.raw_payload),
+                            owl_operation=operation,
                             own_computer_hint=tool_stays_in_own_computer(record.tool.raw_payload),
+                            no_website_input_hint=tool_gives_no_website_input(
+                                record.tool.raw_payload
+                            ),
+                            only_browses_hint=tool_only_browses(record.tool.raw_payload),
+                            shows_screen_hint=tool_shows_screen(record.tool.raw_payload),
+                            up_front_with=tool_up_front_with(record.tool.raw_payload),
                             declared_title=mcp_tool_declared_title(record.tool.raw_payload),
                             declared_description=mcp_tool_declared_description(
                                 record.tool.raw_payload

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import tempfile
 import threading
 import time
@@ -24,6 +25,7 @@ from .computer_context import opening_for
 from .computer_readiness import start_failed
 from .desktop_linux import (
     DesktopError,
+    DesktopNotSent,
     DesktopStartupCleanupError,
     OfflineLinuxDesktop,
     declared_features,
@@ -44,6 +46,16 @@ class Observe(Input):
 # requests (LONG_COMMANDS), else the first images' bound.
 COMMAND_SECONDS = 300
 SHORT_COMMAND_SECONDS = 30
+
+# What each receipt says becomes of the computer's applications when a task ends, where its host
+# closes them all before the reply (the old runtime). A host that keeps its computers on after a
+# reply says what it does with them instead (DesktopComputers' ``after_task``).
+APPLICATIONS_CLOSE_AT_TASK_END = (
+    "This receipt describes the computer at observation time. Task completion or Stop closes all "
+    "applications. The final reply is delivered AFTER the applications have closed. Describe "
+    "windows as last observed, in the past tense; do not say they are currently open or will "
+    "close later."
+)
 
 
 class Launch(Input):
@@ -254,11 +266,11 @@ DEFINITIONS = {
     ),
     "computer_click": (
         Click,
-        "Click current desktop-image pixel coordinates using its source_id. Button 1 is left, 2 middle, 3 right. Requires an unchanged, unused frame under 60 seconds old. Inspect the returned fresh image and dispatch receipt before repeating input.",
+        "Click current desktop-image pixel coordinates using its source_id. Button 1 is left, 2 middle, 3 right. Requires an unchanged, unused frame under 60 seconds old. Returns a dispatch receipt and a fresh image, not proof of the effect.",
     ),
     "computer_type": (
         Text,
-        "Paste exact UTF-8 text into the currently focused control using this private display's clipboard and Ctrl+V. Requires the current source_id. Applications with different paste shortcuts are not supported by this operation; inspect the actual result. Never enter credentials.",
+        "Paste exact UTF-8 text into the currently focused control using this private display's clipboard and Ctrl+V. Pasting sends nothing. Requires the current source_id. Applications with different paste shortcuts are not supported by this operation. Never enter credentials.",
     ),
     "computer_key": (
         Key,
@@ -273,9 +285,9 @@ DEFINITIONS = {
         "application's own accessibility interface, else clicks the element's centre; a field "
         "whose text can't be set directly gets the text typed at its cursor "
         "(typed_at_cursor). A ref stays usable while its element stays on the screen, also "
-        "after other actions; if it closed or changed you are told to observe again and "
-        "nothing is sent. Returns a dispatch receipt and an updated observation, not proof of "
-        "the effect: check it (confirmed, checked, selected, value_matches) before repeating. "
+        "after other actions; if it closed or changed, nothing is sent and you are told so. "
+        "Returns a dispatch receipt and an updated observation (confirmed, checked, selected, "
+        "value_matches), not proof of the effect. "
         "Never enter credentials.",
     ),
     "computer_scroll": (
@@ -379,6 +391,12 @@ class _Computer:
     task_id: str | None
     generation: str | None = None
     frame: str | None = None
+    # The screen image of that observation, as the owl's model saw it.
+    frame_png: bytes | None = field(default=None, repr=False)
+    # When it arrived (time.monotonic()).
+    frame_at: float | None = None
+    # Where keys and text go, as far as the owl's own steps show (_typing_at); None: unknown.
+    typing_at: tuple[int, int] | None = None
     retired: bool = False
     cancelled: Callable[[], bool] | None = None
     # Element refs, kept for the computer's life (an element keeps its ref while it lives), and
@@ -401,9 +419,13 @@ class DesktopComputers:
         store: Store | None = None,
         workspaces: WorkspaceStore | None = None,
         file_transfer=None,
+        after_task: str | None = None,
     ):
         self.owner, self.views, self.factory = owner, views, factory
         self.store = store
+        # What becomes of the applications after a task, for a host that keeps them open; by
+        # default they all close before the reply (APPLICATIONS_CLOSE_AT_TASK_END).
+        self.after_task = after_task
         self.workspaces = workspaces
         self.file_transfer = file_transfer
         self.max_computers = max_computers
@@ -421,7 +443,9 @@ class DesktopComputers:
     def _operation(self, bot_id):
         with self._operations.hold(bot_id, blocking=False) as admitted:
             if not admitted:
-                raise DesktopError("The offline computer is busy; wait for its current operation.")
+                raise DesktopNotSent(
+                    "The offline computer is busy; wait for its current operation."
+                )
             try:
                 yield
             finally:
@@ -610,7 +634,7 @@ class DesktopComputers:
                 and len(self._computers) + len(self._starting) >= self.max_computers
             ):
                 self.views.release_claim(self.owner, bot_id, task_id, "desktop")
-                raise DesktopError("All offline computer slots are busy.")
+                raise DesktopNotSent("All offline computer slots are busy.")
             self._starting.add(bot_id)
         directory = (
             self.workspaces.acquire(self.owner, bot_id)
@@ -742,14 +766,14 @@ class DesktopComputers:
             computer = self._computers.get(bot_id)
             created = computer is None
             if computer and (computer.retired or computer.task_id not in (None, task["id"])):
-                raise DesktopError("This bot's computer is busy with another task.")
+                raise DesktopNotSent("This bot's computer is busy with another task.")
             elements = computer is not None and computer.reads_elements()
             if name in TEXT_READABLE and image_input is not True and not elements:
                 # Without images only the element view describes the screen.
                 raise DesktopError("This computer tool is unavailable for the configured model.")
             if name in ELEMENT_TOOLS:
                 if computer is None:
-                    raise DesktopError("Observe or start work on the computer first.")
+                    raise DesktopError("This task has not observed or started its computer yet.")
                 if not elements:
                     raise DesktopError(
                         "This computer cannot read its windows' elements; use the screen image."
@@ -764,7 +788,7 @@ class DesktopComputers:
                     "computer_save_file",
                     *HANDS,
                 }:
-                    raise DesktopError("Observe or start work on the computer first.")
+                    raise DesktopError("This task has not observed or started its computer yet.")
                 try:
                     computer = self._create(bot_id, task["id"], lambda: token.is_cancelled)
                 except ComputeCreationRefused as exc:
@@ -788,9 +812,10 @@ class DesktopComputers:
                 "computer_session_id": computer.generation,
                 "computer_created": created,
                 "workspace_persistent": self.workspaces is not None,
-                "applications_retained_after_task": False,
+                "applications_retained_after_task": self.after_task is not None,
                 "lifetime": (
-                    "This receipt describes the computer at observation time. Task completion or Stop closes all applications. The final reply is delivered AFTER the applications have closed. Describe windows as last observed, in the past tense; do not say they are currently open or will close later. "
+                    (self.after_task or APPLICATIONS_CLOSE_AT_TASK_END)
+                    + " "
                     + (
                         computer.executor.workspace_lifetime
                         if getattr(computer.executor, "workspace_persistent", False)
@@ -812,13 +837,11 @@ class DesktopComputers:
                     workspace_unclean_shutdown=computer.directory.recovered,
                 )
             if name in INPUTS and args.source_id != computer.frame:
-                raise DesktopError("The desktop observation expired; observe again before input.")
+                raise DesktopNotSent("The desktop observation expired. No input was sent.")
             target = None
             if name in ELEMENT_TOOLS:
                 if args.source_id not in computer.element_sources:
-                    raise DesktopError(
-                        "The desktop observation expired; observe again before acting."
-                    )
+                    raise DesktopNotSent("The desktop observation expired. Nothing was done.")
                 target = desktop_elements.target(computer.elements, args.ref)
                 if review_action:
                     # The same rules as any input on this private computer, with the element
@@ -868,6 +891,20 @@ class DesktopComputers:
                     private_computer=True,
                 )
                 token.throw_if_cancelled()
+            # Input aimed at an observation the owl's model saw a while ago (it waited for a
+            # decision, or thought long) goes with a new one that still shows the same where it
+            # acts (_fresh_frame); a recent one goes as it is, and the computer checks it.
+            fresh = None
+            if (name in INPUTS or (aimed is not None and "frame_id" in aimed)) and (
+                computer.frame_png is not None
+                and computer.frame_at is not None
+                and time.monotonic() - computer.frame_at >= _RELOOK_AFTER
+            ):
+                fresh = self._fresh_frame(
+                    computer, bot_id, _points(name, args, computer.typing_at), token
+                )
+                if aimed is not None:
+                    aimed["frame_id"] = fresh
             if name in FILE_TOOLS:
                 computer.frame = None
             if name == "computer_import_file":
@@ -934,6 +971,8 @@ class DesktopComputers:
             payload = args.model_dump()
             if name in INPUTS:
                 payload["frame_id"] = payload.pop("source_id")
+                if fresh is not None:
+                    payload["frame_id"] = fresh
             if target is not None:
                 payload = {
                     "element": {key: target[key] for key in ("bus", "path", "role")},
@@ -978,13 +1017,19 @@ class DesktopComputers:
                 if name == "computer_focus_window":
                     raise desktop_elements.window_refusal(result["refused"])
                 raise desktop_elements.refusal(result["refused"])
+            computer.typing_at = _typing_at(computer.typing_at, name, args)
+            # What pasting did, ahead of the screen's text, so a shortened answer still says it.
+            typed = _typed_note(args.text) if name == "computer_type" else {}
             if name == "computer_read_clipboard":
                 result = {**result, "untrusted_computer_data": True, **_clipboard_note(result)}
             observation = result if name == "computer_observe" else result.pop("observation", None)
             if observation is not None:
                 computer.frame = observation["frame_id"]
                 pixels = observation.pop("png", None)
+                computer.frame_png = base64.b64decode(pixels) if pixels else None
+                computer.frame_at = time.monotonic()
                 view = {
+                    **typed,
                     **({} if name == "computer_observe" else result),
                     "source_id": observation["frame_id"],
                     "untrusted_computer_data": True,
@@ -1015,7 +1060,34 @@ class DesktopComputers:
                 return view
             if name == "computer_run":
                 return {**result, **_command_note(result, args.timeout), **session}
-            return {**result, **session}
+            return {**typed, **result, **session}
+
+    @staticmethod
+    def _fresh_frame(computer, bot_id, points, token) -> str:
+        """A new observation for input the owl's model aimed at an older one: it must show what
+        that one did where the step acts (_looks_the_same), so a screen that changed only
+        elsewhere meanwhile (a clock, an animation) changes nothing the step does, and the time
+        the step waited (for a person's decision) never expires it. A blinking caret returns to
+        its state within a moment, so the screen is looked at a few times (_SETTLE_LOOKS,
+        _SETTLE_SECONDS) before a change counts. The computer acts only on its newest
+        observation, so the model's is used up either way; it still checks the new one against
+        its screen just before the input."""
+        aimed = computer.frame_png
+        computer.frame = None
+        deadline = time.monotonic() + _SETTLE_SECONDS
+        for _ in range(_SETTLE_LOOKS):
+            now = computer.executor.call(bot_id, "observe", {}, cancel=lambda: token.is_cancelled)
+            token.throw_if_cancelled()
+            png = now.get("png") if isinstance(now, dict) else None
+            if not isinstance(png, str) or not now.get("frame_id"):
+                raise DesktopNotSent("The desktop could not be seen again. No input was sent.")
+            if _looks_the_same(aimed, base64.b64decode(png), points):
+                return now["frame_id"]
+            if time.monotonic() >= deadline:
+                break
+        raise DesktopNotSent(
+            "The screen changed where this step acts since it was observed. No input was sent."
+        )
 
     @staticmethod
     def _element_view(computer, observation) -> dict:
@@ -1198,6 +1270,89 @@ def _admit(computer, name: str, args, image_input) -> None:
         raise DesktopError("This computer tool is unavailable for the configured model.")
 
 
+# How far around its point a pointer step's screen must look as it did: the control, its label
+# and what sits right beside it.
+_AIM_REACH = 48
+# How old the observation input is aimed at may be before the screen is looked at again first.
+# A turn's steps come a few seconds apart and go as they are; a step that waited for a person's
+# decision comes later, and is checked where it acts (_fresh_frame).
+_RELOOK_AFTER = 10.0
+# How often, and for how long at most, the screen is looked at again for the state the model
+# saw: a text caret blinks about twice a second (the computer waits as long).
+_SETTLE_LOOKS = 6
+_SETTLE_SECONDS = 1.5
+
+
+def _points(name: str, args, typing_at) -> list[tuple[int, int]]:
+    """Where on the screen a step acts: its point, a drag's two. Keys and text go to what has
+    focus: where the owl last clicked, while only text followed (``typing_at``); else nowhere
+    known, so the whole screen counts."""
+    if name in {"computer_click", "computer_scroll"}:
+        return [(args.x, args.y)]
+    if name == "computer_pointer":
+        return [
+            (x, y)
+            for x, y in ((args.x, args.y), (args.to_x, args.to_y))
+            if x is not None and y is not None
+        ]
+    return [typing_at] if typing_at is not None else []
+
+
+# What pasting text did: it put the text in the focused control and sent nothing, unless a line
+# break in it did (in a chat or terminal, a line break sends).
+TYPED_TEXT = "The text was pasted into the focused control once; nothing was sent."
+TYPED_LINES = (
+    "The text was pasted into the focused control once. It has line breaks, which some "
+    "applications take as sending."
+)
+
+
+def _typed_note(text: str) -> dict:
+    """The receipt of pasted text: whether it was sent (``submitted``)."""
+    if set(text) & {"\n", "\r"}:
+        return {"message": TYPED_LINES}
+    return {"submitted": False, "message": TYPED_TEXT}
+
+
+def _typing_at(before, name: str, args):
+    """Where keys and text go after this step, as far as the owl's own steps show: the point of
+    its last left click (or double click), while only text without a line break or tab followed.
+    Any other step may move the focus (keys, scrolling, commands, windows), so after it nothing
+    is known. Looking and reading change nothing."""
+    if name == "computer_observe" or name in READS or name in FILE_TOOLS:
+        return before
+    if name == "computer_click":
+        return (args.x, args.y) if args.button == 1 else None
+    if name == "computer_pointer":
+        return (args.x, args.y) if args.action == "double_click" and args.x is not None else None
+    if name == "computer_type" and not set(args.text) & {"\n", "\r", "\t"}:
+        return before
+    return None
+
+
+def _looks_the_same(before: bytes, after: bytes, points: list[tuple[int, int]]) -> bool:
+    """Whether the screen image ``after`` shows what ``before`` did where a step acts: within
+    _AIM_REACH of each of its points, or the whole screen for a step without one."""
+    from PIL import Image
+
+    with Image.open(io.BytesIO(before)) as first, Image.open(io.BytesIO(after)) as second:
+        a, b = first.convert("RGB"), second.convert("RGB")
+    if a.size != b.size:
+        return False
+    if not points:
+        return a.tobytes() == b.tobytes()
+    for x, y in points:
+        box = (
+            max(0, x - _AIM_REACH),
+            max(0, y - _AIM_REACH),
+            min(a.width, x + _AIM_REACH + 1),
+            min(a.height, y + _AIM_REACH + 1),
+        )
+        if a.crop(box).tobytes() != b.crop(box).tobytes():
+            return False
+    return True
+
+
 def _aim(computer, name: str, args, *, review: bool) -> tuple[dict, dict]:
     """The computer request of a pointer action, or of a window to bring to the front, from
     the observation its source_id names; and what its review sees (the screen image for
@@ -1205,9 +1360,9 @@ def _aim(computer, name: str, args, *, review: bool) -> tuple[dict, dict]:
     pixels = name == "computer_pointer" and args.pixels()
     refs = [args.ref] if name == "computer_focus_window" else args.refs()
     if pixels and args.source_id != computer.frame:
-        raise DesktopError("The desktop observation expired; observe again before input.")
+        raise DesktopNotSent("The desktop observation expired. No input was sent.")
     if refs and args.source_id not in computer.element_sources:
-        raise DesktopError("The desktop observation expired; observe again before acting.")
+        raise DesktopNotSent("The desktop observation expired. Nothing was done.")
     context = {"environment": "private Linux desktop"}
     if name == "computer_focus_window":
         window = desktop_elements.window_target(computer.elements, args.ref)

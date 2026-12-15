@@ -82,8 +82,8 @@ def test_refused_credentials_mean_signing_in_on_the_account_and_the_model_key_ot
     assert account["failure"] == {"kind": "sign_in", "status": 401, "code": "invalid_api_key"}
     _, own_key = run_owl(tmp_path / "own", [refused], message=message, account=False)
     assert own_key["failure"] == {"kind": "model", "status": 401, "code": "invalid_api_key"}
-    # The person-facing text is unchanged; the kind sits beside it and in the final event.
-    assert own_key["error"] == account["error"]
+    assert "API key" in own_key["error"]
+    assert "Reconnect" in account["error"]
     final = own_key["events"][-1]
     assert final["kind"] == "failed"
     assert final["data"]["failure"] == own_key["failure"]

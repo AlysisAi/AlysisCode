@@ -12,7 +12,7 @@ from typing import Any
 
 from .bounded_capture import run_capture
 from .file_classification import BROAD_SOURCE_EXTENSIONS, INFERRED_FILE_EXTENSIONS, classify_path
-from .git_safe import build_git_process_env
+from .git_safe import build_git_process_env, git_listing_may_apply
 from .runtime_artifacts import is_runtime_artifact_path
 from .sandbox_bookkeeping import command_file_signature, is_reservation_file
 
@@ -984,6 +984,8 @@ def resolve_workspace_git_base(root: Path) -> str | None:
 
     if shutil.which("git") is None:
         return None
+    if not git_listing_may_apply(root):
+        return _EMPTY_TREE["sha1"]
     head = _run_git_capture(
         root,
         ["rev-parse", "--verify", "HEAD^{commit}"],
@@ -1024,7 +1026,7 @@ def list_untracked_entries(root: Path, *, limit: int = 5000) -> tuple[str, ...]:
     Windows sandbox, while a background command runs) is left out: the engine
     takes it back later, and that is not something a turn did.
     """
-    if shutil.which("git") is None:
+    if shutil.which("git") is None or not git_listing_may_apply(root):
         return ()
     found: list[str] = []
     for arguments in (

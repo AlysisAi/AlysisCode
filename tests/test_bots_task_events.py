@@ -101,9 +101,10 @@ def test_a_waiting_request_answers_as_soon_as_an_event_is_written(tmp_path):
         assert response.status_code == 200
         body = response.json()
         assert elapsed < 4, "the answer came only when the wait ran out"
-        assert [event["kind"] for event in body["events"]] == ["tool_started"]
+        assert [event["kind"] for event in body["events"]] == ["tool_started", "presence"]
+        assert body["events"][1]["data"]["text"] == "Searching the web"
         assert body["events"][0]["data"] == {"name": "web_search", "topic": "ξενοδοχεία"}
-        assert body["after"] == body["events"][0]["seq"] > after
+        assert body["after"] == body["events"][1]["seq"] > body["events"][0]["seq"] > after
         assert body["status"] == "running" and body["more"] is False
         # Nobody is left waiting once the answer is out.
         assert task["id"] not in store.task_signals._waiters
@@ -369,6 +370,8 @@ def test_the_shared_database_store_wakes_followers_after_its_commit(monkeypatch)
         def putconn(self, _raw):
             pass
 
+    # This pool only records transaction boundaries and has no event history to query.
+    monkeypatch.setattr("alysis_code.bots.store.project_presence", lambda *_: None)
     store = object.__new__(PostgresStore)
     store._pool, store._fence, store.task_signals = Pool(), None, TaskSignals()
     woken = []

@@ -184,6 +184,7 @@ def stays(page: Page, node, name: str, args) -> bool:
 TYPE = step("browser_type", text="βραστήρας 水壶 kettle")
 FILL = step("browser_fill", text="βραστήρας")
 FILL_SUBMIT = step("browser_fill", text="βραστήρας", submit=True)
+TYPE_SUBMIT = step("browser_type", text="βραστήρας 水壶 kettle", submit=True)
 ENTER = step("browser_key", key="Enter")
 CLICK = step("browser_click")
 CHECK = step("browser_check", checked=True)
@@ -192,6 +193,7 @@ STAYS = [
     ("type-search", lambda w: finder(w), "box", TYPE),
     ("fill-search", lambda w: finder(w), "box", FILL),
     ("fill-and-send-search", lambda w: finder(w), "box", FILL_SUBMIT),
+    ("type-and-send-search", lambda w: finder(w), "box", TYPE_SUBMIT),
     ("enter-in-search", lambda w: finder(w), "box", ENTER),
     ("send-button", lambda w: finder(w), "submit", CLICK),
     ("enter-on-send-button", lambda w: finder(w), "submit", ENTER),
@@ -266,6 +268,20 @@ STAYS_NOT = [
         lambda w: finder(w, submit={"formaction": OTHER_SITE}),
         "box",
         FILL_SUBMIT,
+    ),  # fmt: skip
+    # Typing that presses Enter after it submits the form exactly as a fill that does.
+    (
+        "typed-and-sent-elsewhere",
+        lambda w: finder(w, submit={"formaction": OTHER_SITE}),
+        "box",
+        TYPE_SUBMIT,
+    ),  # fmt: skip
+    ("typed-and-sent-by-post", lambda w: finder(w, form={"method": "post"}), "box", TYPE_SUBMIT),
+    (
+        "typed-and-sent-to-another-site",
+        lambda w: finder(w, form={"action": OTHER_SITE}),
+        "box",
+        TYPE_SUBMIT,
     ),  # fmt: skip
     ("new-tab-form", lambda w: finder(w, form={"target": "_blank"}), "submit", CLICK),
     ("new-tab-button", lambda w: finder(w, submit={"formtarget": "_blank"}), "submit", CLICK),

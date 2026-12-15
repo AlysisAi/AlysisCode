@@ -63,6 +63,7 @@ _SAFE_METADATA_KEYS = frozenset(
         "attempt",
         "cached",
         "exit_code",
+        "command_outcome",
         "file_count",
         "line_count",
         "output_bytes",
@@ -209,6 +210,7 @@ _TOOL_SEMANTICS: dict[str, ToolSemantic] = {
     "asset_view": ToolSemantic("read", "view_asset", "Inspect image or video", ("path",)),
     "tool_search": ToolSemantic("search", "discover_tools", "Search connected tools", ("query",)),
     "suggest_next_steps": ToolSemantic("plan", "suggest_next_steps", "Suggest next steps"),
+    "update_plan": ToolSemantic("plan", "update_plan", "Update plan"),
     # The desktop connection tools (desktop_connections.CONNECTION_TOOLS).
     "connection_status": ToolSemantic(
         "plan", "check_account_connection", "Check account connection", ("connector",)

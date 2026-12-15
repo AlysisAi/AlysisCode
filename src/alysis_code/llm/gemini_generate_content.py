@@ -24,7 +24,7 @@ from ..web_search_adapters import AUTO_WEB_SEARCH_ADAPTER, GEMINI_GROUNDING_ADAP
 from .base import input_token_count_request, scoped_input_token_counter
 from .cache_policy import merge_cache_policy_metadata
 from .cancellable_http import cancellation_aware_httpx_client, provider_httpx_client
-from .error_metadata import apply_provider_error_metadata
+from .error_metadata import apply_provider_error_metadata, stream_error_status
 from .http_cancellation import (
     cancellable_httpx_request,
     cancellable_httpx_send,
@@ -42,7 +42,12 @@ from .metadata import (
     merge_canonical_headers,
     stamp_response_for_route,
 )
-from .output_limit import DeclaredOutputLimit
+from .output_limit import (
+    DeclaredOutputLimit,
+    fit_request_output,
+    inline_media_estimate,
+    plan_limited_output,
+)
 from .protocols import reasoning_trace_callback
 from .provider_limits import (
     DEFAULT_PROVIDER_CONCURRENCY_CAPS,
@@ -60,6 +65,7 @@ from .types import (
     InputTokenCount,
     LLMEmptyResponseError,
     LLMError,
+    LLMOutputLimitError,
     LLMResponse,
     LLMUsage,
     ReasoningOutput,
@@ -1102,7 +1108,11 @@ def _parse_usage(raw: Any) -> LLMUsage | None:
         input_tokens_uncached_derived=input_tokens_uncached is not None,
         # Internal tool prompts are folded into billing input above. Their sum
         # is not a measurement of a single model context.
-        input_tokens_scope="interaction" if tool_use_prompt_tokens else "request",
+        input_tokens_scope=(
+            "interaction"
+            if tool_use_prompt_tokens or "initialPromptTokenCount" in raw
+            else "request"
+        ),
         cache_read_input_tokens=cached_tokens,
         reasoning_tokens=thoughts_tokens,
         raw_provider_usage=copy.deepcopy(raw),
@@ -1437,12 +1447,14 @@ class _GeminiStreamAccumulator:
         _ = frame
         error_message = _extract_error_message(data)
         if data.get("error"):
+            # Classified by the status its fields stand for, as its HTTP twin would be.
+            detail = provider_error_detail(data)
             raise apply_provider_error_metadata(
                 LLMError(
                     f"Gemini GenerateContent stream error: {error_message or 'provider error'}"
                 ),
-                status=None,
-                detail=provider_error_detail(data),
+                status=stream_error_status(detail),
+                detail=detail,
             )
         self.stream_metadata["chunks"] = int(self.stream_metadata["chunks"]) + 1
         if not data:
@@ -1665,6 +1677,10 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
             },
             self.extra_headers,
         )
+        if self.provider_key == "alysis":
+            headers.pop("x-goog-api-key", None)
+            headers["authorization"] = f"Bearer {self.api_key}"
+            headers["accept"] = "text/event-stream"
         return _headers_with_default_accept_encoding(headers)
 
     @staticmethod
@@ -1693,7 +1709,7 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
         tools: list[dict[str, Any]] | None = None,
         tool_choice: Any | None = None,
     ) -> InputTokenCount | None:
-        if self._input_token_count_available is False:
+        if self.provider_key == "alysis" or self._input_token_count_available is False:
             return None
         messages = gate_messages_for_provider_route(messages, self.route_identity)
         system_instruction, contents = _gemini_contents_from_messages(messages)
@@ -2145,6 +2161,8 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
         lifecycle: dict[str, Any],
         cancellation_token: Any | None = None,
     ) -> None:
+        if self.provider_key == "alysis":
+            return
         lifecycle["delete_attempt_count"] = int(lifecycle.get("delete_attempt_count") or 0) + 1
         try:
             response = cancellable_httpx_send(
@@ -2184,15 +2202,22 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
         max_tokens: int | None = None,
         cancellation_token: Any | None = None,
     ) -> LLMResponse:
+        from ..model_registry import catalog_model_capabilities
+
+        hosted = self.provider_key == "alysis"
+        catalog = catalog_model_capabilities(self.model, "alysis" if hosted else "gemini")
+        native_decode = hosted or catalog.get("long_decode") is True
+        wire_stream = hosted or stream
         on_reasoning_delta = reasoning_trace_callback(
             on_reasoning_delta,
             capability=getattr(self, "reasoning_trace_capability", None),
             stream=stream,
         )
-        if self.prompt_cache_key or self.prompt_cache_retention:
+        if not hosted and (self.prompt_cache_key or self.prompt_cache_retention):
             raise LLMError("Gemini GenerateContent does not support prompt_cache_key settings")
         if max_tokens is None:
             max_tokens = self.declared_output_limit_for_model()
+        max_tokens = plan_limited_output(self, max_tokens)
 
         messages = gate_messages_for_provider_route(messages, self.route_identity)
         system_instruction, contents = _gemini_contents_from_messages(messages)
@@ -2223,7 +2248,7 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
         if thinking_config:
             generation_config["thinkingConfig"] = thinking_config
 
-        explicit_cached_content_requested = self.explicit_cached_content_enabled
+        explicit_cached_content_requested = self.explicit_cached_content_enabled and not hosted
         explicit_cached_content_disabled_reason = (
             "tools_or_tool_config_present"
             if explicit_cached_content_requested and tool_mapping.tools
@@ -2322,12 +2347,25 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
             for key in ("systemInstruction", "tools", "toolConfig", "cachedContent"):
                 if key in payload:
                     estimation_payload[key] = payload[key]
+            if text_config:
+                estimation_payload["generationConfig"] = text_config
             return estimation_payload
 
         payload = _build_payload(request_contents=contents)
         full_input_estimate_tokens = estimate_provider_payload_tokens(
-            _prompt_estimation_payload(payload)
+            inline_media_estimate(_prompt_estimation_payload(payload))
         )
+        if native_decode and max_tokens is None:
+            # Directly constructed clients can lack the factory's bound route.
+            # Still send an explicit total that leaves room for the original prompt.
+            window, output = catalog.get("context_window_tokens"), catalog.get("max_output_tokens")
+            if not window or not output:
+                raise LLMError("Missing native Gemini generation allowance")
+            max_tokens = min(output, window - full_input_estimate_tokens)
+        if max_tokens is not None:
+            generation_config["maxOutputTokens"] = fit_request_output(
+                self, int(max_tokens), full_input_estimate_tokens
+            )
 
         def _token_reconciliation_metadata(
             current_payload: dict[str, Any],
@@ -2335,7 +2373,7 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
             input_mode: str,
         ) -> dict[str, Any]:
             sent_input_estimate_tokens = estimate_provider_payload_tokens(
-                _prompt_estimation_payload(current_payload)
+                inline_media_estimate(_prompt_estimation_payload(current_payload))
             )
             return {
                 "input_estimate_tokens": full_input_estimate_tokens,
@@ -2431,6 +2469,8 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
             encoded_model = quote(self.model, safe="")
             operation = "streamGenerateContent?alt=sse" if stream else "generateContent"
             url = f"{self.base_url}/models/{encoded_model}:{operation}"
+            if hosted:
+                url = f"{self.base_url}/generateContent"
             try:
                 client_context = (
                     cancellation_aware_httpx_client(
@@ -2438,7 +2478,7 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
                         transport=self._transport,
                         cancellation_token=cancellation_token,
                     )
-                    if cancellation_token is not None and not stream
+                    if cancellation_token is not None and not wire_stream
                     else provider_httpx_client(timeout=self.timeout_s, transport=self._transport)
                 )
                 with client_context as client:
@@ -2559,6 +2599,61 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
                             )
                         )
                     telemetry.set_cache_policy(cache_metadata)
+                    if native_decode:
+                        from .gemini_continuation import generate
+
+                        summary = _gemini_payload_requests_thought_summaries(request_payload)
+                        accumulator = _GeminiStreamAccumulator(
+                            on_text_delta=_tracked_text_delta if stream else None,
+                            on_reasoning_delta=_tracked_reasoning_delta if summary else None,
+                        )
+                        try:
+                            usage = generate(
+                                client=client,
+                                url=url,
+                                headers=self._headers(),
+                                request=request_payload,
+                                hosted_model=self.model if hosted else None,
+                                stream=wire_stream,
+                                accept=accumulator.handle,
+                                cancellation_token=cancellation_token,
+                            )
+                        except (LLMError, CooperativeCancellationError):
+                            raise
+                        except Exception:
+                            # A malformed response or transport error can include the cursor.
+                            raise_if_cancelled(cancellation_token)
+                            raise LLMError("Gemini generation interrupted") from None
+                        accumulator.usage_metadata = usage
+                        data = accumulator.finish()
+                        if not wire_stream:
+                            data.pop("streamMetadata", None)
+                        if accumulator.finish_reason == "MAX_TOKENS":
+                            # Never replay a truncated tool part or let it execute.
+                            partial = _extract_text(accumulator.parts)
+                            data["candidates"][0]["content"]["parts"] = [{"text": partial}]
+                            parsed_response = LLMResponse(
+                                content=partial, tool_calls=[], raw=data, usage=_parse_usage(usage)
+                            )
+                        else:
+                            parsed_response = self._parse_generation_data(
+                                data, reasoning_is_summary=summary
+                            )
+                        if "initialPromptTokenCount" in usage and parsed_response.usage is not None:
+                            parsed_response = replace(
+                                parsed_response,
+                                usage=replace(
+                                    parsed_response.usage,
+                                    initial_prompt_tokens=usage["initialPromptTokenCount"],
+                                ),
+                            )
+                        _consume_pending_cache_creation_tokens()
+                        return _response_with_cache_metadata(
+                            parsed_response,
+                            cache_metadata,
+                            active_request_plan_metadata,
+                            cache_creation_input_tokens=cache_creation_input_tokens,
+                        )
                     while True:
                         if stream:
                             with cancellable_httpx_request(
@@ -2796,13 +2891,17 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
                 cache_creation_input_tokens=cache_creation_input_tokens,
             )
 
-        return stamp_response_for_route(
+        result = stamp_response_for_route(
             telemetry.run(
                 lambda: run_provider_limited_call(
                     call=_send_request,
                     provider_key=provider_key,
                     provider_concurrency_caps=self.provider_concurrency_caps,
-                    retry_settings=self.provider_retry_settings,
+                    retry_settings=(
+                        replace(self.provider_retry_settings, disable_retries=True)
+                        if native_decode
+                        else self.provider_retry_settings
+                    ),
                     operation="gemini_generate_content_chat",
                     sleep_fn=self._provider_sleep_fn,
                     random_fn=self._provider_random_fn,
@@ -2818,6 +2917,9 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
             ),
             self.route_identity,
         )
+        if native_decode and (_candidate(result.raw) or {}).get("finishReason") == "MAX_TOKENS":
+            raise LLMOutputLimitError(result)
+        return result
 
     @staticmethod
     def _parse_stream_response(
@@ -2859,6 +2961,17 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
             )
         except Exception as e:  # noqa: BLE001
             raise LLMError("Gemini GenerateContent returned non-JSON response") from e
+        return GeminiGenerateContentClient._parse_generation_data(
+            data, on_reasoning_delta=on_reasoning_delta, reasoning_is_summary=reasoning_is_summary
+        )
+
+    @staticmethod
+    def _parse_generation_data(
+        data: dict[str, Any],
+        *,
+        on_reasoning_delta: Callable[[str], None] | None = None,
+        reasoning_is_summary: bool = False,
+    ) -> LLMResponse:
         if not isinstance(data, dict):
             raise LLMError("Unexpected Gemini GenerateContent payload: expected JSON object")
         candidate = _candidate(data)

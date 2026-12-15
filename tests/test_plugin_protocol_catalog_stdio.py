@@ -49,6 +49,16 @@ def bridge_port(tmp_path, monkeypatch):
         bridge.close()
 
 
+def _snapshot(root):
+    # Windows locks the bridge's empty queue-owner file until shutdown. Keep
+    # every path in the comparison and read the full contents of nonempty files.
+    return {
+        str(p.relative_to(root)): p.read_bytes() if p.stat().st_size else b""
+        for p in root.rglob("*")
+        if p.is_file()
+    }
+
+
 @pytest.mark.parametrize(
     "source",
     [
@@ -73,18 +83,14 @@ def test_raw_developer_source_refuses_before_clone_review_or_write(
     params = {"source": source, **approval}
     if workspace:
         params.update(workspace=str(tmp_path), workspace_trusted=True)
-    before = {
-        str(p.relative_to(tmp_path)): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()
-    }
+    before = _snapshot(tmp_path)
     reply = request(bridge, out, params)
     assert reply["ok"] is False
     assert reply["error"]["code"] == (
         "invalid_extension_source" if workspace else "workspace_trust_required"
     )
     assert clones == []
-    assert {
-        str(p.relative_to(tmp_path)): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()
-    } == before
+    assert _snapshot(tmp_path) == before
 
 
 def test_raw_unknown_catalog_refuses_before_clone(bridge_port, tmp_path):

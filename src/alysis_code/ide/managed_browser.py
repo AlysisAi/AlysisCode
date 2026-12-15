@@ -56,7 +56,7 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 from ..branding import canonical_user_data_dir, env_get
 from ..command_text import command_text
 from .browser_egress_proxy import BrowserEgressProxy
-from .browser_observation import _fold, _fold_marks, redact_form_secrets
+from .browser_observation import _entry_form, _fold, _fold_marks, redact_form_secrets
 from .browser_profiles import BrowserProfileLease
 from .protocol import redact_secrets
 
@@ -1998,9 +1998,15 @@ class ManagedBrowserService:
         # The page's own process may show its frames inside the main tree, so they are always
         # described; another process's frame is described when its tree is added.
         described = [describe(frames[0]), *(describe(frame) for frame in frames[1:])]
-        nodes = _framed_accessibility(
-            call("Accessibility.getFullAXTree", {}, page).get("nodes"), frames[0]["id"], None
-        )
+        try:
+            whole = call("Accessibility.getFullAXTree", {}, page)
+        except BrowserLimitError:
+            # Larger than the browser's control link carries (a very long page): it could never
+            # fit the snapshot limit either, so the page's tree is reported cut, unread.
+            return _bounded_payload(
+                {"nodes": [], "omitted_frames": len(pending), "frames": described}, limit
+            ) | {"truncated": True}
+        nodes = _framed_accessibility(whole.get("nodes"), frames[0]["id"], None)
         used = _json_size({"nodes": nodes, "omitted_frames": 0, "frames": described})
         added: list[int] = []  # how many nodes each added frame contributed, in order
         omitted = 0
@@ -2014,6 +2020,10 @@ class ManagedBrowserService:
                 continue
             try:
                 raw = call("Accessibility.getFullAXTree", {"frameId": frame["id"]}, cdp_session)
+            except BrowserLimitError:
+                omitted += 1
+                used = limit + 1  # a frame too large to receive no longer fits: stop here
+                continue
             except BrowserError as exc:
                 if not _frame_gone(exc):
                     raise
@@ -2256,7 +2266,7 @@ class ManagedBrowserService:
     ) -> BrowserVisualFrame:
         options = dict(session_id=session.cdp_session_id, timeout=timeout, cancel=cancel)
         tree = session.transport.call("Page.getFrameTree", {}, **options)
-        url = tree.get("frameTree", {}).get("frame", {}).get("url")
+        url = cdp_frame_url(tree.get("frameTree", {}).get("frame", {}))
         metrics = session.transport.call("Page.getLayoutMetrics", {}, **options)
         viewport = metrics.get("cssLayoutViewport", {})
         css_width, css_height = viewport.get("clientWidth"), viewport.get("clientHeight")
@@ -2285,7 +2295,7 @@ class ManagedBrowserService:
         if not 1 <= width <= 8192 or not 1 <= height <= 8192:
             raise BrowserLimitError("Visual frame dimensions exceed the allowance.")
         after = session.transport.call("Page.getFrameTree", {}, **options)
-        if after.get("frameTree", {}).get("frame", {}).get("url") != url:
+        if cdp_frame_url(after.get("frameTree", {}).get("frame", {})) != url:
             raise BrowserStaleFrameError("Page changed during capture; take a new screenshot.")
         return BrowserVisualFrame(
             session.owner_id,
@@ -3129,6 +3139,7 @@ class ManagedBrowserService:
                 with tempfile.TemporaryDirectory(prefix="download-", dir=directory) as temporary:
                     pending = set()
                     completed = None
+                    clicked = False
                     try:
                         transport.call(
                             "Browser.setDownloadBehavior",
@@ -3141,6 +3152,7 @@ class ManagedBrowserService:
                             cancel=cancel,
                         )
                         self._click(act, element, verify=expected_backend_node_id is not None)
+                        clicked = True
                         deadline = time.monotonic() + max(call_timeout, 120)
                         while completed is None:
                             _check_cancel(cancel)
@@ -3229,6 +3241,12 @@ class ManagedBrowserService:
                             )
                         finally:
                             os.close(descriptor)
+                    except BrowserError as exc:
+                        # The click went out before this failure: it was sent, whatever the
+                        # failure says (browser.py reads input_sent).
+                        if clicked:
+                            exc.input_sent = True
+                        raise
                     finally:
                         for guid in pending:
                             if guid != completed:
@@ -3396,20 +3414,40 @@ class ManagedBrowserService:
             session, cancel=cancel, mutation=True, expected_generation=expected_generation
         ) as generation:
             call_timeout = _bounded_timeout(timeout, self._config.operation_timeout_seconds)
-            with _Actions(
-                session, timeout=call_timeout, cancel=cancel, dialog=answer, report=True
-            ) as act:
+            entered = _Entry()
+            with (
+                entered,
+                _Actions(
+                    session, timeout=call_timeout, cancel=cancel, dialog=answer, report=True
+                ) as act,
+            ):
                 element = self._locate(act, *target)
                 self._focus(act, element)
                 if replace:
-                    self._clear(act, element)
+                    self._clear_entry(act, element, entered)
                 self._assert_focused(act, element)
                 act.call("Input.insertText", {"text": text})
+                entered.sent = True
+                # What the field shows now, when it should hold only this text: a page that
+                # ignored or changed the typing is reported, so nothing sends it unseen. The
+                # typing went in either way: a field the page can't be read back from says
+                # nothing about it.
+                shown = None
+                if replace:
+                    try:
+                        shown = self._read(act, element).get("value")
+                    except BrowserError:
+                        shown = None
                 return {
                     "session_id": session.session_id,
                     "command_generation": generation,
                     "typed": True,
                     "character_count": len(text),
+                    **(
+                        {"value_matches": _entry_form(shown) == _entry_form(text)}
+                        if isinstance(shown, str)
+                        else {}
+                    ),
                     **act.report(),
                 }
 
@@ -3433,10 +3471,11 @@ class ManagedBrowserService:
 
         The field must show and take focus. It is confirmed empty after clearing (otherwise
         nothing is typed and :class:`BrowserInputUnconfirmedError` is raised), and its value is
-        read back afterwards in an isolated world: ``value_matches`` compares it with ``text``,
-        Unicode-normalised and case-folded the same way for every language. A page may reformat
-        what was typed (a phone number, a date), so a difference is reported, never retried.
-        The value itself is not returned."""
+        read back afterwards in an isolated world: ``value_matches`` compares it with ``text``
+        the same way for every language (browser_observation._entry_form): a field that changed
+        its letters, their case or its characters' forms holds other text. A page may reformat
+        what was typed (a phone number, a date), so a difference is reported, never retried, and
+        the field is never sent. The value itself is not returned."""
         session = self._owned_session(owner_id, session_id)
         target = _validated_target(selector, expected_backend_node_id, frame_id)
         answer = _dialog_answer(dialog, dialog_text)
@@ -3448,12 +3487,16 @@ class ManagedBrowserService:
             session, cancel=cancel, mutation=True, expected_generation=expected_generation
         ) as generation:
             call_timeout = _bounded_timeout(timeout, self._config.operation_timeout_seconds)
-            with _Actions(
-                session, timeout=call_timeout, cancel=cancel, dialog=answer, report=True
-            ) as act:
+            entered = _Entry()
+            with (
+                entered,
+                _Actions(
+                    session, timeout=call_timeout, cancel=cancel, dialog=answer, report=True
+                ) as act,
+            ):
                 element = self._locate(act, *target)
                 self._focus(act, element)
-                self._clear(act, element)
+                self._clear_entry(act, element, entered)
                 if str(self._read(act, element).get("value") or "").strip("\n"):
                     raise BrowserInputUnconfirmedError(
                         "The field kept its text after it was cleared, so nothing was typed. "
@@ -3462,9 +3505,12 @@ class ManagedBrowserService:
                 self._assert_focused(act, element)
                 if text:
                     act.call("Input.insertText", {"text": text})
+                    entered.sent = True
                 value = self._read(act, element).get("value")
-                matches = isinstance(value, str) and _fold(value).strip() == _fold(text).strip()
-                if submit:
+                matches = isinstance(value, str) and _entry_form(value) == _entry_form(text)
+                # A field that refused or changed the text is never sent.
+                submitted = submit and matches
+                if submitted:
                     self._assert_focused(act, element)
                     self._press(act, _key_chord("Enter", False, ()))
                 _check_cancel(cancel)
@@ -3474,7 +3520,7 @@ class ManagedBrowserService:
                     "filled": True,
                     "character_count": len(text),
                     "value_matches": matches,
-                    "submitted": submit,
+                    "submitted": submitted,
                     **act.report(),
                 }
 
@@ -4170,6 +4216,13 @@ class ManagedBrowserService:
         act.call("DOM.focus", element.ref, session=element.session)
         self._assert_focused(act, element)
 
+    def _clear_entry(self, act: _Actions, element: _Element, entered: _Entry) -> None:
+        """Clear a field before an entry: once it holds text, clearing it changes the page, so
+        the entry counts as sent from there (a failure after it never says nothing was sent)."""
+        if str(self._read(act, element).get("value") or "").strip("\n"):
+            entered.sent = True
+        self._clear(act, element)
+
     def _clear(self, act: _Actions, element: _Element) -> None:
         modifier = 4 if os.sys.platform == "darwin" else 2  # Meta or Control CDP mask.
         act.call(
@@ -4659,6 +4712,22 @@ class ManagedBrowserService:
             # stability after the check.
             raise BrowserNotFoundError(_CHANGED_ELEMENT)
         return backend
+
+
+class _Entry:
+    """Text an operation entered into a page: set ``sent`` once the page received it. A failure
+    after that (the field replaced, its value unreadable, its Enter refused) came after input
+    went out, so it never says that nothing was sent (browser.py reads ``input_sent``)."""
+
+    def __init__(self) -> None:
+        self.sent = False
+
+    def __enter__(self) -> _Entry:
+        return self
+
+    def __exit__(self, _type, error, _traceback) -> None:
+        if self.sent and isinstance(error, BrowserError):
+            error.input_sent = True
 
 
 _INHERIT: Any = object()
@@ -5287,6 +5356,16 @@ def _open_dialog(
 ) -> tuple[str, dict[str, Any]] | None:
     """The first JavaScript dialog shown on one of these CDP sessions, and its session."""
     return next(_open_dialogs(session, cdp_sessions), None)
+
+
+def cdp_frame_url(frame: Mapping[str, Any]) -> str | None:
+    """Chrome splits the fragment (including its #) from the URL in Page.Frame."""
+    url, fragment = frame.get("url"), frame.get("urlFragment", "")
+    if not isinstance(url, str) or not isinstance(fragment, str):
+        return None
+    if fragment and not fragment.startswith("#"):
+        return None
+    return url + fragment
 
 
 def _frames_of(tree: Mapping[str, Any]) -> list[dict[str, Any]]:

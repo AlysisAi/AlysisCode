@@ -311,8 +311,8 @@ class DesktopConnectors:
                                 else "Nothing was sent."
                             ),
                             dispatched=call.claimed,
-                        )
-                    self._lock.wait(min(remaining, 1.0))
+                        ) from TimeoutError()
+                    self._lock.wait(min(remaining, 0.1))
             finally:
                 self._calls.pop(call.id, None)
         return call.result

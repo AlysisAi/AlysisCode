@@ -1,0 +1,20 @@
+event config_snapshot
+event session_start
+run_turn
+event turn_outcome
+event user_message
+surface on_user_message
+event progress
+surface on_progress_update
+event session_task_evidence
+event language_decision
+event turn_intent_resolved
+event acceptance_contract
+event controller_intervention
+event subagent_turn_policy
+model turn
+event turn_outcome
+event terminal_error
+event finish_evidence
+end_turn
+event subagent_workspace_cleanup_summary

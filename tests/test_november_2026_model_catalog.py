@@ -34,8 +34,8 @@ CURRENT_MODELS = (
     # Sonnet 5.5 can skip up-front thinking ("between tools") at high effort or below.
     ("anthropic", "claude-sonnet-5-5", 1_128_000, 128_000, ("between_tools", *ALL_FIVE), "high"),
     ("anthropic", "claude-fable-5-2", 1_128_000, 128_000, ALL_FIVE, "high"),
-    ("gemini", "gemini-4-neon", 1_048_576, 65_536, GEMINI_4_WITH_XHIGH, "high"),
-    ("gemini", "gemini-4-hydrogen", 1_048_576, 65_536, GEMINI_4_WITH_XHIGH, "high"),
+    ("gemini", "gemini-4-neon", 1_048_576, 1_048_576, GEMINI_4_WITH_XHIGH, "high"),
+    ("gemini", "gemini-4-hydrogen", 1_048_576, 1_048_576, GEMINI_4_WITH_XHIGH, "high"),
     ("gemini", "gemini-4-carbon", 1_048_576, 65_536, GEMINI_4_TO_HIGH, "medium"),
     ("gemini", "gemini-4-argon", 1_048_576, 65_536, GEMINI_4_TO_HIGH, "medium"),
     # Qwen4 Max can also answer without thinking (enable_thinking=false).
@@ -221,7 +221,14 @@ def _gemini_capture(model, **kwargs):
         captured.append(json.loads(request.content.decode("utf-8")))
         return httpx.Response(
             200,
-            json={"candidates": [{"content": {"role": "model", "parts": [{"text": "Γεια σου"}]}}]},
+            json={
+                "candidates": [
+                    {
+                        "content": {"role": "model", "parts": [{"text": "Γεια σου"}]},
+                        "finishReason": "STOP",
+                    }
+                ]
+            },
         )
 
     response = GeminiGenerateContentClient(
@@ -297,3 +304,32 @@ def test_gateway_routes_inherit_the_models_documented_window(provider_key, model
     capabilities = catalog_model_capabilities(model, provider_key)
     assert capabilities["context_window_tokens"] == window
     assert capabilities["max_output_tokens"]
+
+
+@pytest.mark.parametrize(
+    "active,selected,declared,window",
+    [
+        ("gemini", "gemini-compat", None, 1_048_576),
+        ("gemini-compat", "gemini", 1_048_576, 1_048_576),
+        ("gemini", "alysis", 65_536, 1_000_000),
+    ],
+)
+def test_explicit_profile_does_not_inherit_the_active_generation_limit(
+    active, selected, declared, window
+):
+    from alysis_code.config import AppConfig
+    from alysis_code.llm.factory import make_llm_client
+    from alysis_code.profile_presets import make_profile_from_preset
+    from alysis_code.profiles import add_profile, set_active_profile
+
+    cfg = AppConfig(model="gemini-4-neon")
+    base = make_profile_from_preset(get_preset(active))
+    add_profile(cfg, base)
+    set_active_profile(cfg, base.name)
+    before = cfg.model_dump()
+    profile = make_profile_from_preset(get_preset(selected))
+    client = make_llm_client(cfg=cfg, model="gemini-4-neon", profile=profile, api_key="fixture")
+    assert client.route_identity.protocol == profile.protocol
+    assert client.declared_output_limit_for_model() == declared
+    assert client._request_context[2] == window
+    assert cfg.model_dump() == before

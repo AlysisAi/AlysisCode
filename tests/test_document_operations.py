@@ -54,6 +54,15 @@ def test_native_operation_creates_and_inspects_without_a_shell(tmp_path, format_
     tools = tools_for(tmp_path)
     tool = tools["document_operation"]
     description = tool.run({"action": "describe", "format": format_name})
+    if format_name != "xlsx":
+        assert set(description) == {
+            "format",
+            "guide",
+            "example",
+            "edit_call",
+            "edit_example",
+            "edit_guidance",
+        }
     spec = description["example"]
     (tmp_path / "request.json").write_text(json.dumps(spec))
     result = tool.run(
@@ -84,9 +93,10 @@ def test_native_pdf_creation_uses_local_markdown_and_keeps_source(tmp_path):
     source = "# Έκθεση\n\nRevenue EUR 31,700. Contribution excludes overhead.\n"
     (tmp_path / "draft.md").write_text(source)
     tool = tools_for(tmp_path)["document_operation"]
-    result = tool.run(
-        {"action": "create", "format": "pdf", "source": "draft.md", "output": "report.pdf"}
-    )
+    description = tool.run({"action": "describe", "format": "pdf"})
+    assert set(description) == {"format", "guide", "example"}
+    assert "spec" not in description["example"]
+    result = tool.run(description["example"])
     assert result["status"] == "created"
     assert result["page_count"] == 1
     assert (tmp_path / result["pages"][0]["image"]).is_file()
@@ -301,3 +311,154 @@ def test_native_document_mutations_are_tracked_but_inspection_is_not(tmp_path):
     assert state.touched_repo_paths == {"Work outputs/report.docx"}
     assert "document_operation" in state.material_edit_tools
     assert not state.accepted_verification_evidence
+
+
+def test_xlsx_native_create_points_missing_spec_to_json_path(tmp_path):
+    tool = tools_for(tmp_path)["document_operation"]
+    with pytest.raises(ValueError, match=r"Required fields: spec\. .*path of a JSON file"):
+        tool.run(
+            {
+                "action": "create",
+                "format": "xlsx",
+                "source": "request.json",
+                "output": "report.xlsx",
+            }
+        )
+
+
+def test_xlsx_description_preview_has_executable_create_and_spec(tmp_path):
+    from alysis_code.compaction.settings import CompactionSettings
+    from alysis_code.compaction.tool_output_offload import ToolOutputOffloader
+    from alysis_code.session_artifacts import SessionArtifactLayout
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    tool = tools_for(workspace)["document_operation"]
+    description = tool.run({"action": "describe", "format": "xlsx"})
+    settings = CompactionSettings()
+    content_json = json.dumps(description, ensure_ascii=False, separators=(",", ":"))
+    outcome = ToolOutputOffloader(
+        artifact_layout=SessionArtifactLayout(tmp_path / "host"),
+        workspace_root=workspace,
+        threshold_chars=settings.tool_output_offload_threshold_chars,
+        preview_chars=settings.tool_output_preview_chars,
+    ).maybe_offload(
+        tool_name="document_operation",
+        tool_call_id="doc",
+        step=1,
+        result=description,
+        content_json=content_json,
+    )
+    assert outcome.offloaded
+    message = json.loads(outcome.content_for_message)
+    preview = message["preview"]
+    # A model need not expand the full guide to see the invocation or one accepted spec.
+    keys = ("create_call", "spec_contract", "example")
+    for key in keys:
+        encoded = json.dumps({key: description[key]}, ensure_ascii=False, separators=(",", ":"))
+        assert encoded[1:-1] in preview
+    assert message["artifact_read"] == {"handle": message["artifact_handle"]}
+    assert "chart" in description["guide"]
+    call = description["create_call"]
+    assert set(call) == {"action", "format", "spec", "output"}
+    spec = description["example"]
+    (workspace / call["spec"]).write_text(json.dumps(spec))
+    assert tool.run(call)["status"] == "created"
+    assert (workspace / call["output"]).is_file()
+
+
+def _document_preview(tmp_path, result):
+    from alysis_code.compaction.settings import CompactionSettings
+    from alysis_code.compaction.tool_output_offload import ToolOutputOffloader
+    from alysis_code.session_artifacts import SessionArtifactLayout
+
+    settings = CompactionSettings()
+    content_json = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+    outcome = ToolOutputOffloader(
+        artifact_layout=SessionArtifactLayout(tmp_path / "host"),
+        workspace_root=tmp_path,
+        threshold_chars=settings.tool_output_preview_chars,
+        preview_chars=settings.tool_output_preview_chars,
+    ).maybe_offload(
+        tool_name="document_operation",
+        tool_call_id="doc",
+        step=1,
+        result=result,
+        content_json=content_json,
+    )
+    assert outcome.offloaded
+    return json.loads(outcome.content_for_message)["preview"]
+
+
+@pytest.mark.parametrize("format_name", list(FORMATS))
+def test_offloaded_describe_exposes_valid_native_edit_recipe(tmp_path, format_name):
+    result = tools_for(tmp_path)["document_operation"].run(
+        {"action": "describe", "format": format_name}
+    )
+    preview = _document_preview(tmp_path, result)
+    for key in ("edit_call", "edit_example"):
+        assert (
+            json.dumps({key: result[key]}, ensure_ascii=False, separators=(",", ":"))[1:-1]
+            in preview
+        )
+    assert result["edit_call"] == {
+        "action": "edit",
+        "source": f"original.{format_name}",
+        "spec": "edit.json",
+        "output": f"revised.{format_name}",
+    }
+    assert "expected_source_sha256" in result["edit_example"]
+    if format_name != "xlsx":
+        assert result["edit_example"] == result["guide"]["edit"]
+
+
+def test_pdf_describe_does_not_advertise_an_edit_command(tmp_path):
+    result = tools_for(tmp_path)["document_operation"].run({"action": "describe", "format": "pdf"})
+    assert "edit_call" not in result and "edit_example" not in result
+
+
+@pytest.mark.parametrize("empty_protection_marker", [True, False])
+def test_offloaded_xlsx_inspect_exposes_eligibility_without_contents(
+    tmp_path, empty_protection_marker
+):
+    from openpyxl import Workbook
+
+    workbook = Workbook()
+    if not empty_protection_marker:
+        workbook.security = None
+    sheet = workbook.active
+    for _ in range(35):
+        sheet.append(["fixture data, not guidance", 2, "=B1+1"])
+    filename = tmp_path / "report.xlsx"
+    workbook.save(filename)
+    result = tools_for(tmp_path)["document_operation"].run(
+        {"action": "inspect", "source": filename.name}
+    )
+    preview = _document_preview(tmp_path, result)
+    assert result["content"]["editable"] is not empty_protection_marker
+    brief = result["edit_feasibility"]
+    assert brief["editable"] is not empty_protection_marker
+    assert brief["blocker_count"] == int(empty_protection_marker)
+    assert "fixture data" not in json.dumps(brief)
+    assert json.dumps({"edit_feasibility": brief}, separators=(",", ":"))[1:-1] in preview
+    if empty_protection_marker:
+        assert result["content"]["edit_blockers"] == [
+            "Unsupported workbook feature: workbookProtection"
+        ]
+
+
+@pytest.mark.parametrize(
+    "format_name,scope", [("docx", "per paragraph"), ("pptx", "per shape or table cell")]
+)
+def test_native_inspect_exposes_scope_not_global_editability(tmp_path, format_name, scope):
+    tool = tools_for(tmp_path)["document_operation"]
+    description = tool.run({"action": "describe", "format": format_name})
+    (tmp_path / "request.json").write_text(json.dumps(description["example"]))
+    output = f"result.{format_name}"
+    tool.run({"action": "create", "format": format_name, "spec": "request.json", "output": output})
+    result = tool.run({"action": "inspect", "source": output})
+    assert result["edit_feasibility"]["scope"] == scope
+    assert "editable" not in result["edit_feasibility"]
+    preview = _document_preview(tmp_path, result)
+    assert '"edit_feasibility"' in preview
+    assert f'"scope":"{scope}"' in preview

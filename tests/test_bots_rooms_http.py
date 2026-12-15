@@ -215,7 +215,13 @@ def test_two_owls_answer_a_message_in_order_and_the_room_reads_like_a_chat(tmp_p
         second = next(
             m["content"] for m in model.reads[-1] if str(m["content"]).startswith("This turn")
         )
-        assert '{"from":"owl","name":"さくら","said":"さくら: εντάξει / 了解"}' in second
+        transcript = json.loads(second.rsplit("\n", 1)[-1])
+        assert {
+            "from": "owl",
+            "name": "さくら",
+            "said": "さくら: εντάξει / 了解",
+            "message_id": page["messages"][1]["id"],
+        } in transcript["messages"]
         listed = client.get(f"/v1/rooms/{room['id']}").json()
         assert listed["unread"] and listed["latest_activity"]["bot_id"] == owls[0]["id"]
         read = client.post(

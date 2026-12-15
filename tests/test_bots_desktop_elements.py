@@ -419,7 +419,7 @@ def test_a_large_window_is_bounded_with_a_clear_stopped_line():
     view = desktop_elements.render(reading, desktop_elements.new_state())
     assert len(view["text"]) < desktop_elements.ELEMENT_VIEW_CHARS + 600
     last = view["text"].splitlines()[-1]
-    assert last.startswith("[Stopped at") and "observe again" in last
+    assert last.startswith("[Stopped at") and last.endswith("left out.]")
     assert view["complete"] is False
     # A container that manages its own children is not enumerated: one line says so.
     bus.objects[(":1.6", bus.find("Items")["path"])]["refs"] = []

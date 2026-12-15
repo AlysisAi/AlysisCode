@@ -11,7 +11,7 @@ from PIL import Image
 from alysis_code.bots.browser import BrowserImageResult
 from alysis_code.bots.computer import ComputerViews
 from alysis_code.bots.desktop import DesktopComputers
-from alysis_code.bots.desktop_linux import DesktopError, DesktopStartupCleanupError
+from alysis_code.bots.desktop_linux import DesktopError, DesktopNotSent, DesktopStartupCleanupError
 from alysis_code.cancellation import EventCancellationToken
 
 
@@ -148,7 +148,8 @@ def test_replaced_computer_is_announced_and_old_frames_remain_invalid(lab, first
     assert after["computer_created"] is True
     assert after["computer_session_id"] != before["computer_session_id"]
     assert not old_workspace.exists()
-    with pytest.raises(DesktopError, match="expired"):
+    # Aimed at a look the computer no longer shows: refused before any input was sent.
+    with pytest.raises(DesktopNotSent, match="expired"):
         call("computer_click", {"source_id": before["source_id"], "x": 0, "y": 0})
     clicked = call("computer_click", {"source_id": after["source_id"], "x": 0, "y": 0})
     assert clicked["computer_created"] is False
@@ -208,7 +209,7 @@ def test_frames_and_viewer_are_bound_to_bot_and_task(lab):
         )
     source = result.observation["source_id"]
     manager.release("task", cancelled=False)
-    with pytest.raises(DesktopError, match="first"):
+    with pytest.raises(DesktopError, match="has not observed or started"):
         manager.call(
             task("next"),
             "computer_click",
@@ -366,7 +367,7 @@ def test_selective_stop_requires_existing_owned_authorized_computer(lab):
     args = {"process_id": "owned-job"}
     with pytest.raises(DesktopError, match="approval"):
         manager.call(task(), "computer_stop_process", args, token())
-    with pytest.raises(DesktopError, match="first"):
+    with pytest.raises(DesktopError, match="has not observed or started"):
         manager.call(task(), "computer_stop_process", args, token(), approved=True)
     assert not instances
     frame = manager.call(task(), "computer_observe", {}, token(), approved=True, image_input=True)
@@ -383,3 +384,67 @@ def test_selective_stop_requires_existing_owned_authorized_computer(lab):
             approved=True,
             image_input=True,
         )
+
+
+def test_a_refusal_before_any_input_crosses_from_the_computer_as_not_sent():
+    from alysis_code.bots import desktop_elements
+    from alysis_code.bots.cloud_desktop_worker import rejected_reply
+
+    # Whichever class refused before any input reached the desktop, it crosses as that one kind,
+    # so the host rebuilds it as not performed; any other failure keeps its own kind.
+    gone = desktop_elements.refusal("gone")
+    assert isinstance(gone, DesktopNotSent)
+    assert rejected_reply(gone, fatal=False)["error_type"] == "DesktopNotSent"
+    assert rejected_reply(gone, fatal=False)["error_class"] == "ElementRefusal"
+    assert rejected_reply(DesktopError("Computer disconnected."), fatal=False)["error_type"] == (
+        "DesktopError"
+    )
+
+
+def test_the_desktops_own_refusal_crosses_with_its_reason_and_a_quoted_one_does_not():
+    from alysis_code.bots.cloud_desktop_worker import rejected_reply
+    from alysis_code.bots.desktop_linux import DesktopError, DesktopNotSent
+
+    fixed = DesktopNotSent("Desktop pixels changed; observe again. No input was sent.")
+    fixed.fixed_reason = True
+    reply = rejected_reply(fixed, fatal=False)
+    assert reply["error_type"] == "DesktopNotSent"
+    assert reply["error_detail"] == "Desktop pixels changed; observe again. No input was sent."
+    quoted = DesktopError("Invalid document: <what the file said>")
+    assert "error_detail" not in rejected_reply(quoted, fatal=False)
+
+
+def test_the_guest_worker_says_when_it_refused_before_any_input():
+    import io
+    import json as _json
+    import sys as _sys
+
+    from alysis_code.bots import desktop_worker
+
+    class Computer:
+        processes = ()
+
+        def dispatch(self, operation, _arguments):
+            if operation == "click":
+                raise desktop_worker.NotSent(
+                    "Desktop pixels changed; observe again. No input was sent."
+                )
+            raise desktop_worker.Rejected("Invalid bounded command.")
+
+    replies = []
+    for operation in ("click", "run"):
+        stdin = io.BytesIO(
+            (
+                _json.dumps({"id": operation, "operation": operation, "arguments": {}}) + "\n"
+            ).encode()
+        )
+        stdout = io.StringIO()
+        old_in, old_out = _sys.stdin, _sys.stdout
+        _sys.stdin, _sys.stdout = io.TextIOWrapper(stdin), stdout
+        try:
+            desktop_worker.serve(Computer())
+        finally:
+            _sys.stdin, _sys.stdout = old_in, old_out
+        replies.append(_json.loads(stdout.getvalue()))
+    assert replies[0]["error_type"] == "DesktopNotSent"
+    assert "error_type" not in replies[1]

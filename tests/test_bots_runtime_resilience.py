@@ -790,3 +790,32 @@ def test_damaged_images_and_documents_say_so_plainly(tmp_path, name, data):
         assert result["content"] is None
         assert "damaged or incomplete" in result["message"]
         assert "Binary file" not in result["message"]
+
+
+def test_broken_arguments_go_back_for_correction_without_dispatch(tmp_path):
+    malformed = ToolCall("broken", "save_file", {"_raw_arguments": '{"name":"private'})
+    corrected = ToolCall("fixed", "save_file", {"name": "notes.md", "content": "Notes"})
+    store, bot, task, client = run_task(
+        tmp_path,
+        [response("", [malformed]), response("", [corrected]), response("Saved notes.md.")],
+    )
+    assert task["status"] == "completed"
+    assert kinds(task).count("tool_started") == 1
+    feedback = next(m for m in client.requests[1] if m.get("tool_call_id") == "broken")
+    result = json.loads(feedback["content"])
+    assert not result["executed"] and result["error_code"] == "invalid_tool_arguments_json"
+    assert "private" not in feedback["content"]
+    assert len(store.list_files("alice", bot["id"])) == 1
+
+
+def test_failed_step_diagnostics_never_reach_the_live_draft(tmp_path, monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("A failed step's details reached the draft")
+
+    monkeypatch.setattr(Store, "show_reply_draft", unexpected)
+    bad = ToolCall("bad", "save_file", {"_raw_arguments": "invalid"})
+    detail = 'ValueError: {"error":"private detail"}'
+    _, _, task, _ = run_task(tmp_path, [response("", [bad]), response(detail)])
+    assert task["status"] == "failed"
+    assert not task["output"] and "private detail" not in task["error"]
+    assert "reply_draft" not in kinds(task)

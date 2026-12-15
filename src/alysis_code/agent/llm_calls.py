@@ -10,7 +10,9 @@ its own provider calls.
 from __future__ import annotations
 
 import inspect
+import logging
 import re
+import threading
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -36,7 +38,35 @@ TOOL_CONTEXT_MESSAGE_KEY = "alysis_tool_context"
 # for one). It belongs to that turn's request for as long as the request is
 # being worked on. Removed before a request.
 TURN_SETUP_MESSAGE_KEY = "alysis_turn_setup"
-HOST_MESSAGE_KEYS = (TOOL_CONTEXT_MESSAGE_KEY, TURN_SETUP_MESSAGE_KEY)
+HOST_MESSAGE_KEYS = (TOOL_CONTEXT_MESSAGE_KEY, TURN_SETUP_MESSAGE_KEY, "_owl_source")
+
+
+_LOG = logging.getLogger(__name__)
+
+
+class RequestPhaseFailures:
+    """Reports a host callback that fails to take provider request phases.
+
+    Phases are display-only, so the request goes on either way. Keep one instance per turn: it
+    logs the first failure as a warning with its traceback and later ones at debug level, so a
+    callback that fails on every request is reported once a turn.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._reported = False
+
+    def report(self, phase: str) -> None:
+        """Log the exception being handled. Call it from an ``except`` block."""
+        with self._lock:
+            first = not self._reported
+            self._reported = True
+        _LOG.log(
+            logging.WARNING if first else logging.DEBUG,
+            "The host did not take the provider request phase %r; the request continues.",
+            phase,
+            exc_info=True,
+        )
 
 
 def without_host_message_keys(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -151,12 +181,14 @@ def _main_agent_chat(
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]] | None,
     stream: bool,
-    on_text_delta: Callable[[str], None] | None,
+    on_text_delta: Callable[[str], bool | None] | None,
     on_reasoning_delta: Callable[[str], None] | None = None,
     temperature: float | None = None,
     max_tokens: int | None = None,
     cancellation_token: Any | None = None,
     tool_choice: Any | None = None,
+    on_request_phase: Callable[[str], None] | None = None,
+    request_phase_failures: RequestPhaseFailures | None = None,
 ) -> Any:
     tools = effective_tools_for_client(client, tools)
     if tools is None:
@@ -203,7 +235,36 @@ def _main_agent_chat(
             parameter = parameters.get(name)
             if parameter is None or parameter.kind not in keyword_kinds:
                 kwargs.pop(name, None)
-    return client.chat(**kwargs)
+    if on_request_phase is None:
+        return client.chat(**kwargs)
+
+    failures = (
+        request_phase_failures if request_phase_failures is not None else RequestPhaseFailures()
+    )
+
+    def notify(phase: str) -> None:
+        try:
+            on_request_phase(phase)
+        except Exception:
+            # Display-only progress must not affect the request; report the failure instead.
+            failures.report(phase)
+
+    if on_text_delta is not None:
+
+        def visible_delta(delta: str) -> None:
+            # Only the main-turn filter explicitly acknowledges emitted text.
+            if on_text_delta(delta) is True:
+                notify("output_started")
+
+        restart = getattr(on_text_delta, "stream_restart", None)
+        if callable(restart):
+            visible_delta.stream_restart = restart  # type: ignore[attr-defined]
+        kwargs["on_text_delta"] = visible_delta
+    notify("started")
+    try:
+        return client.chat(**kwargs)
+    finally:
+        notify("settled")
 
 
 def _client_supports_tool_calling(client: Any) -> bool:

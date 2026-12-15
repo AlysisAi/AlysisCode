@@ -16,6 +16,8 @@ def isolated_cloud_configuration(monkeypatch):
         "ALYSIS_SUPABASE_URL",
         "ALYSIS_GATEWAY_URL",
         "ALYSIS_ALLOW_INSECURE_URLS",
+        "ALYSIS_SITE_URL",
+        "ALYSIS_ACCOUNT_SITE_URL",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -38,6 +40,10 @@ def test_public_build_defaults_to_hosted_services_without_a_client_key():
 def test_blank_deployment_overrides_keep_the_hosted_default(monkeypatch, value):
     monkeypatch.setenv("ALYSIS_CLOUD_API_URL", value)
     monkeypatch.setenv("ALYSIS_SUPABASE_URL", value)
+    monkeypatch.setenv("ALYSIS_SITE_URL", value)
+    monkeypatch.setenv("ALYSIS_ACCOUNT_SITE_URL", value)
+    assert cloud.site_url() == cloud.PRODUCT_SITE_URL
+    assert cloud.account_site_url() == cloud.ACCOUNT_SITE_URL
     assert cloud.cloud_api_url() == cloud.DEFAULT_CLOUD_API_URL
 
 
@@ -122,3 +128,41 @@ def test_remote_cleartext_api_is_rejected(monkeypatch):
     monkeypatch.setenv("ALYSIS_CLOUD_API_URL", "http://cloud.example.invalid/api")
     with pytest.raises(cloud.AlysisCloudConfigError, match="https is required"):
         cloud.device_code_url()
+
+
+def test_sign_in_and_account_pages_open_on_the_account_site():
+    assert cloud.account_site_url() == "https://alysisai.com"
+    assert cloud.account_site_host() == "alysisai.com"
+    assert cloud.account_url() == "https://alysisai.com/account"
+    assert account_login._approval_url("", user_code="ABCD-EFGH") == (
+        "https://alysisai.com/activate?code=ABCD-EFGH"
+    )
+
+
+def test_docs_and_client_configuration_stay_on_the_product_site():
+    # /.well-known/alysis-client.json and /docs are served by the product site only.
+    assert cloud.site_url() == "https://alysiscode.com"
+    assert cloud.site_host() == "alysiscode.com"
+
+
+def test_account_site_override_moves_only_the_account_pages(monkeypatch):
+    monkeypatch.setenv("ALYSIS_ACCOUNT_SITE_URL", "https://alysiscode.com/")
+    assert cloud.account_url() == "https://alysiscode.com/account"
+    monkeypatch.setenv("ALYSIS_ACCOUNT_SITE_URL", "https://account.example.test")
+    assert cloud.account_site_url() == "https://account.example.test"
+    assert cloud.site_url() == "https://alysiscode.com"
+
+
+def test_staging_site_override_moves_both_sites(monkeypatch):
+    monkeypatch.setenv("ALYSIS_SITE_URL", "https://staging.example.test")
+    assert cloud.site_url() == "https://staging.example.test"
+    assert cloud.account_site_url() == "https://staging.example.test"
+    monkeypatch.setenv("ALYSIS_ACCOUNT_SITE_URL", "https://account.example.test")
+    assert cloud.account_site_url() == "https://account.example.test"
+    assert cloud.site_url() == "https://staging.example.test"
+
+
+def test_cleartext_account_site_is_rejected(monkeypatch):
+    monkeypatch.setenv("ALYSIS_ACCOUNT_SITE_URL", "http://alysisai.com")
+    with pytest.raises(cloud.AlysisCloudConfigError, match="https is required"):
+        cloud.account_site_url()

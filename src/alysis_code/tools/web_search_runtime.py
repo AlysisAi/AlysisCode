@@ -61,7 +61,7 @@ class WebSearchError(RuntimeError):
     """Raised for any web_search failure.
 
     ``recoverable=True`` marks failures the calling model can fix by adjusting its
-    own tool arguments (input validation, argument-contract violations). The agent
+    own tool arguments or retrying a temporary search failure. The agent
     loop returns those to the model as plain errors instead of disabling web tools
     for the rest of the turn.
     """
@@ -332,6 +332,8 @@ def _resolve_provider_override(
     cfg: AppConfig | None,
     strict: bool = False,
 ) -> tuple[str | None, str | None]:
+    if getattr(cfg, "_owl_search", False):
+        return _DDGS_PROVIDER, None
     raw_value = str(env_get(_WEB_SEARCH_ADAPTER_ENV) or "").strip().lower()
     if not raw_value:
         raw_value = str(env_get(_WEB_SEARCH_PROVIDER_ENV) or "").strip().lower()
@@ -1078,6 +1080,8 @@ def _resolve_backend_readiness_map(
     cfg: AppConfig | None,
     api_key: str | None,
 ) -> dict[str, _BackendReadiness]:
+    if getattr(cfg, "_owl_search", False):
+        return {_DDGS_PROVIDER: _resolve_ddgs_readiness(cfg=cfg)}
     return {
         _OPENAI_RESPONSES_PROVIDER: _resolve_openai_readiness(cfg=cfg, api_key=api_key),
         _XAI_RESPONSES_PROVIDER: _resolve_xai_responses_readiness(cfg=cfg, api_key=api_key),

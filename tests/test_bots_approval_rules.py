@@ -11,6 +11,8 @@ from alysis_code.bots.action_review import (
     ApprovalDecision,
     ApprovalRequired,
     BotActionReviewer,
+    OwlPermissionSettings,
+    ReviewSettings,
     RuleInput,
     RuleRevision,
     RuleUpdate,
@@ -27,6 +29,44 @@ def reviewer_for(study, answers=()):
     runtime, client = runtime_for(study, list(answers))
     reviewer = BotActionReviewer(runtime, study[1], client, runtime.task_token(study[1]["id"]))
     return runtime, client, reviewer
+
+
+def test_full_access_needs_confirmation_and_legacy_writes_revoke_it(study):
+    store, task, _, _ = study
+    bot_id = task["bot_id"]
+    reviews = ActionReviews(store, "owner")
+    assert reviews.settings(bot_id, include_full=True)["mode"] == "auto"
+    with pytest.raises(Conflict, match="Confirm Full access"):
+        reviews.settings(bot_id, OwlPermissionSettings(mode="full"), include_full=True)
+
+    confirmed = OwlPermissionSettings(mode="full", confirm_full_access=True)
+    assert reviews.settings(bot_id, confirmed, include_full=True)["mode"] == "full"
+    assert ActionReviews(store, "owner").settings(bot_id, include_full=True)["mode"] == "full"
+    with pytest.raises(Conflict, match="Update the app"):
+        reviews.settings(bot_id)
+    assert reviews.settings(bot_id, ReviewSettings(mode="review"))["mode"] == "review"
+    assert reviews.settings(bot_id, include_full=True)["mode"] == "review"
+
+
+def test_full_access_skips_only_the_routine_reviewer(study):
+    runtime, client, reviewer = reviewer_for(study, [review_response("ask_person")])
+    settings = OwlPermissionSettings(mode="full", confirm_full_access=True)
+    runtime.action_reviews.settings(study[1]["bot_id"], settings, include_full=True)
+    reviewer.check("computer_run", {"command": "printf summary > report.txt"})
+    assert not client.requests
+
+    with pytest.raises(ApprovalRequired):
+        reviewer.check("browser_click", {"node": 4}, website_effects=())
+    assert len(client.requests) == 1
+
+
+def test_full_access_keeps_actions_that_always_ask(study):
+    runtime, client, reviewer = reviewer_for(study)
+    settings = OwlPermissionSettings(mode="full", confirm_full_access=True)
+    runtime.action_reviews.settings(study[1]["bot_id"], settings, include_full=True)
+    with pytest.raises(ApprovalRequired):
+        reviewer.check("connector", {"action": "share_file"}, always_ask=True)
+    assert not client.requests
 
 
 @pytest.mark.parametrize(

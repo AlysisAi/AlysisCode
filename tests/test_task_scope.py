@@ -22,6 +22,19 @@ from alysis_code.task_scope import (
 )
 
 
+def test_plain_owl_folder_needs_no_git_process_at_turn_start(tmp_path, monkeypatch):
+    from alysis_code.agent.turn.snapshot import _snapshot_workspace_for_command_mutation_detection
+
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(shutil, "which", lambda name: name)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("unexpected process"))
+    (tmp_path / "note.txt").write_text("First note", encoding="utf-8")
+    assert resolve_workspace_git_base(tmp_path) == "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    assert list_untracked_entries(tmp_path) == ()
+    assert "note.txt" in _snapshot_workspace_for_command_mutation_detection(tmp_path)
+
+
 def test_normalize_repo_path_entry_rejects_prose_and_accepts_repo_paths() -> None:
     assert normalize_repo_path_entry("index.html") == "index.html"
     assert normalize_repo_path_entry("docs/") == "docs/**"

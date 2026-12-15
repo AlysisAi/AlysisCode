@@ -571,6 +571,32 @@ def _write_runs(paragraph, runs: list[dict], *, bold: bool = False) -> None:
             paragraph._p.append(link)
 
 
+def table_width(rows: list) -> int:
+    """Check the supported table dimensions before constructing any Word cells."""
+    if (
+        not isinstance(rows, list)
+        or not 1 <= len(rows) <= 200
+        or not isinstance(rows[0], list)
+        or not 1 <= len(rows[0]) <= 8
+    ):
+        raise ValueError("A table needs 1-200 rows and 1-8 columns")
+    return len(rows[0])
+
+
+def add_table(document, texts: list[list[str]]):
+    """Create an empty table with a repeating header and content-based widths."""
+    section = document.sections[0]
+    table = document.add_table(rows=len(texts), cols=len(texts[0]))
+    table.style = "Table Grid"
+    _fit_columns(
+        table,
+        texts,
+        int((section.page_width - section.left_margin - section.right_margin) / 635),
+    )
+    table.rows[0]._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
+    return table
+
+
 def create(spec: dict, output: Path, workspace: Path) -> dict:
     """Create an editable, text-led DOCX at a new staged output path."""
     _spec(spec, {"title", "blocks"})
@@ -620,14 +646,7 @@ def create(spec: dict, output: Path, workspace: Path) -> dict:
         elif kind == "table":
             _object(block, {"kind", "rows"}, "table block")
             rows = block.get("rows")
-            if (
-                not isinstance(rows, list)
-                or not 1 <= len(rows) <= 200
-                or not isinstance(rows[0], list)
-                or not 1 <= len(rows[0]) <= 8
-            ):
-                raise ValueError("A table needs 1-200 rows and 1-8 columns")
-            width = len(rows[0])
+            width = table_width(rows)
             paragraph_count += len(rows) * width
             table_texts[number] = []
             for row in rows:
@@ -680,13 +699,7 @@ def create(spec: dict, output: Path, workspace: Path) -> dict:
                 document.add_paragraph(block["text"], style)
         else:
             rows = block["rows"]
-            table = document.add_table(rows=len(rows), cols=len(rows[0]))
-            table.style = "Table Grid"
-            _fit_columns(
-                table,
-                table_texts[number],
-                int((section.page_width - section.left_margin - section.right_margin) / 635),
-            )
+            table = add_table(document, table_texts[number])
             for row_index, values in enumerate(rows):
                 for cell, value in zip(table.rows[row_index].cells, values, strict=True):
                     if isinstance(value, dict):
@@ -696,7 +709,6 @@ def create(spec: dict, output: Path, workspace: Path) -> dict:
                     if row_index == 0:
                         for run in cell.paragraphs[0].runs:
                             run.bold = True
-            table.rows[0]._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
     stream = BytesIO()
     document.save(stream)
     data = stream.getvalue()

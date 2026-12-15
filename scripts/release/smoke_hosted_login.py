@@ -72,6 +72,9 @@ def main() -> None:
             return io.BytesIO(json.dumps(reply).encode())
 
         with (
+            # This synthetic server implements device login. Exercise the
+            # default headless flow even when the build host has a browser.
+            patch.object(account_login, "_browser_sign_in_possible", return_value=False),
             patch("urllib.request.urlopen", respond),
             patch.object(account_login, "_open_browser", lambda url: opened.append(url) or True),
         ):

@@ -149,7 +149,7 @@ def test_an_owl_stopped_by_a_plan_limit_keeps_the_plans_answer(tmp_path, status,
     _, task = run_owl(tmp_path, [gateway_error(status, code, message, retry_after=7200)] * 4)
     assert task["status"] == "failed"
     assert task["error"] != PROVIDER_INTERRUPTED
-    assert task["error"].startswith(message.split(" (or at")[0])
+    assert "Alysis plan limit" in task["error"] and "Settings" in task["error"]
     assert "Check the model connection" not in task["error"]
 
 

@@ -73,7 +73,7 @@ TASK_STATE_HEADING = (
 )
 
 CODING_REPORT_GUIDANCE = (
-    "Treat verification.checks as the controller's later evidence, separate from the worker's "
+    "Treat verification.checks as the controller's later evidence, separate from the original "
     "earlier summary and typed outcome: when they disagree, report the actual command results, "
     "and do not repeat an earlier claim that checks are missing when receipts are present. A "
     "completed_unverified outcome does not mean that tests were not run: say which checks passed "
@@ -129,7 +129,7 @@ HOW_TO_WORK = _section(
     "A ready-to-use draft is just the requested text: no unrequested translations or "
     "self-certifying compliance notes, and no invented commitments, eligibility rules or "
     "arrangements; leave unknown details out or mark optional suggestions clearly.",
-    "Use readable bot names; internal IDs are for tool calls unless the user asks to debug them.",
+    "Use readable bot names; internal IDs are for internal use unless the user asks to debug them.",
 )
 
 WEBSITES = _section(
@@ -164,7 +164,7 @@ WEBSITES = _section(
 )
 
 PLUGINS = _section(
-    "Connected plugins",
+    "Connected apps",
     "Use context, memory or files first, then connected apps. Check live access and search the "
     "directory before saying an app is missing. Show the requested app's card; offer a substitute "
     "once and wait. Never bypass sign-in or policy via the web or desktop. Keep setup steps, tool "
@@ -231,7 +231,7 @@ COMPUTER_HANDOFF = (
 
 CODING = (
     "coding_task does code work in the authorized workspace, isolated in Linux with no network. "
-    "You remain the bot handling the request: keep internal agent names, delegation and worker "
+    "You remain the bot handling the request: keep internal agent names, delegation and execution "
     "setup out of the conversation, and never upgrade unverified or incomplete work to verified "
     "success.",
     CODING_REPORT_GUIDANCE.strip(),
@@ -317,9 +317,11 @@ BACKGROUND_WORK = _section(
     "to ask for background work. When they do ask for it, call continue_in_background before "
     "starting computer or browser work: saying you will work in the background does not start "
     "it.",
+    "Only claim work is underway or promise a later update with a live background job. "
+    "Never restart a stopped request on an unrelated turn.",
     "Never wait in a turn: to come back later, call check_back and end it.",
     "A queued correction is passed on, not applied: describe its outcome as pending, never guess "
-    "which step the worker has reached or when an in-flight action will take it in, keep "
+    "how far the work has progressed or when an in-flight action will take it in, keep "
     "internal revision numbers out of replies and never start duplicate work.",
 )
 
@@ -336,7 +338,13 @@ HOW_TO_REPLY = (
 )
 
 
-def _research(*, browser: bool, web_tools: bool) -> str:
+def _research(*, browser: bool, web_tools: bool, web_fetch: bool) -> str:
+    if web_fetch and not web_tools:
+        return _section(
+            "Research and reading pages",
+            "Use web_fetch to read known public URLs and follow links. "
+            "Cite the pages you read and say what you could not verify.",
+        )
     if not browser and not web_tools:
         return _section(
             "Research and reading pages", "Looking things up online is unavailable here."
@@ -375,7 +383,7 @@ def _computers(*, browser: bool, desktop: bool, coding_workspace: bool, document
         execution = _section(
             "Code",
             "Use only the enabled computer tools for local execution; do not ask the user to "
-            "configure internal workers.",
+            "configure internal processes.",
         )
     else:
         execution = _section(
@@ -383,7 +391,7 @@ def _computers(*, browser: bool, desktop: bool, coding_workspace: bool, document
             "Private Linux execution and the coding workspace are unavailable. The person's "
             "connected computers are separate: find them with list_local_computers and use "
             "local_command for a native command they explicitly asked for. Do not ask the user "
-            "to configure internal workers.",
+            "to configure internal processes.",
         )
     return computer + execution
 
@@ -394,6 +402,7 @@ def guidance(
     plugins: bool,
     browser: bool,
     web_tools: bool,
+    web_fetch: bool = False,
     desktop: bool,
     coding_workspace: bool,
     about_me: str,
@@ -413,11 +422,11 @@ def guidance(
     """
     planning = managed_assistant and not bot.get("assistant_direct_work")
     if planning:
-        plugins = browser = web_tools = desktop = coding_workspace = False
+        plugins = browser = web_tools = web_fetch = desktop = coding_workspace = False
     sections = [
         WHO_YOU_ARE,
         HOW_TO_WORK,
-        _research(browser=browser, web_tools=web_tools),
+        _research(browser=browser, web_tools=web_tools, web_fetch=web_fetch),
         WEBSITES if browser else "",
         PLUGINS if plugins else "",
         _files(documents=documents) if bot["files_enabled"] and not planning else "",

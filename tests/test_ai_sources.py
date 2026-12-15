@@ -262,6 +262,23 @@ def test_the_plans_models_come_from_its_catalog(monkeypatch: pytest.MonkeyPatch)
     assert sources.pick(MAXI).model == "b"
 
 
+def test_partial_listing_only_routes_confirmed_models(monkeypatch: pytest.MonkeyPatch) -> None:
+    _add(_ALYSIS)
+    save_persisted_profile_key("alysis", "fixture-account")
+    rows = [
+        {"model": "open", "label": "Διαθέσιμο", "unavailable": None, "plan": {}},
+        {"model": "unverified", "label": "未確認", "unavailable": "unchecked", "plan": {}},
+        {"model": "soon", "label": "Soon", "unavailable": "pending", "plan": {}},
+    ]
+    monkeypatch.setattr(account_login, "account_model_rows", lambda _key: rows)
+    sources = ai_sources.read_sources()
+    assert [model.id for model in sources.plan.models] == ["open"]
+    assert sources.pick("open").model == "open"
+    for model in ("unverified", "soon"):
+        with pytest.raises(ModelNotOffered):
+            sources.pick(model)
+
+
 def test_a_list_that_is_slow_or_broken_never_holds_up_the_others(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -278,8 +295,9 @@ def test_a_list_that_is_slow_or_broken_never_holds_up_the_others(
         ("alysis", []),
         ("mine", ["μ"]),
     ]
-    # Nothing is known of the plan's models, so the gateway is the judge of the one picked.
-    assert sources.pick("some-model").model == "some-model"
+    assert sources.plan.discovery_incomplete
+    with pytest.raises(ModelNotOffered):
+        sources.pick("some-model")
 
 
 def test_the_list_is_read_again_when_a_source_is_connected_and_from_time_to_time() -> None:
@@ -308,83 +326,311 @@ def test_the_list_is_read_again_when_a_source_is_connected_and_from_time_to_time
     catalog.require(TIERED)
 
 
-def test_a_listing_that_timed_out_is_not_kept_as_the_models() -> None:
-    """A read that comes back with no models for a source that had them is a listing that timed
-    out, not a source that lost its models. Keeping it hid every model from the host for the whole
-    keep window, so a session opened with only Auto to pick."""
-    reads: list[int] = []
-    now = [0.0]
+@pytest.mark.parametrize("recovers", [False, True])
+def test_a_vanished_listing_gets_one_fresh_read_without_reusing_old_routes(recovers):
     full = AiSources((TIERED,))
-    empty = AiSources((AiSource(TIERED.profile, TIERED.kind, TIERED.name, (), ""),))
-
-    def read() -> AiSources:
-        reads.append(1)
-        # The second read is the one that timed out; the third is a healthy listing again.
-        return empty if len(reads) == 2 else full
-
+    empty = AiSources((AiSource(TIERED.profile, TIERED.kind, TIERED.name),))
+    after = full if recovers else empty
+    reads = iter((full, empty, after))
+    now = [0.0]
     catalog = SourceCatalog(
-        read=read,
+        read=lambda: next(reads),
         connected=lambda: frozenset({TIERED.profile}),
         keep_seconds=60,
         clock=lambda: now[0],
     )
-    assert [m.id for m in catalog.sources().get(TIERED.profile).models] == [
-        m.id for m in TIERED.models
-    ]
-    now[0] = 61
-    # The listing timed out: this read has no models, and must not be kept.
-    assert catalog.sources().get(TIERED.profile).models == ()
-    # The next call reads again instead of serving the empty list from the cache.
-    assert [m.id for m in catalog.sources().get(TIERED.profile).models] == [
-        m.id for m in TIERED.models
-    ]
-    assert len(reads) == 3
+    assert catalog.sources() == full
+    now[0] += 61
+    missing = catalog.sources()
+    assert missing == empty and missing.previous_plan is None
+    with pytest.raises(ModelNotOffered):
+        missing.pick(TIERED.models[0].id)
+    assert catalog.sources() == after
+    assert catalog.sources() == after
+    assert next(reads, None) is None
 
 
-def test_a_source_that_never_had_models_is_still_kept() -> None:
-    """Only a source that had models and lost them is re-read; one that never had any is kept, so
-    a plan whose catalog is unreadable does not make every call go to the network."""
-    reads: list[int] = []
-    empty = AiSources((AiSource(TIERED.profile, TIERED.kind, TIERED.name, (), ""),))
+def test_a_source_that_never_had_models_is_still_kept():
+    empty = AiSources((AiSource(TIERED.profile, TIERED.kind, TIERED.name),))
+    reads = iter((empty,))
+    catalog = SourceCatalog(read=lambda: next(reads), connected=lambda: frozenset({TIERED.profile}))
+    assert catalog.sources() == empty
+    assert catalog.sources() == empty
 
-    def read() -> AiSources:
-        reads.append(1)
-        return empty
 
-    catalog = SourceCatalog(
-        read=read,
-        connected=lambda: frozenset({TIERED.profile}),
-        keep_seconds=60,
-        clock=lambda: 0.0,
+def test_plan_discovery_overlaps_independent_lookups_and_distinguishes_empty(monkeypatch):
+    from types import SimpleNamespace
+
+    from alysis_code import account_images
+
+    rendezvous = threading.Barrier(3, timeout=1)
+
+    def answer(value):
+        rendezvous.wait()
+        return value
+
+    status = SimpleNamespace(
+        billing={
+            "paid": {"credit_unit_version": "paid-base-display-v1", "models": [{"model": "a"}]}
+        }
     )
-    catalog.sources()
-    catalog.sources()
-    assert len(reads) == 1
+    monkeypatch.setattr(account_login, "gateway_models", lambda key, **kw: answer(["a"]))
+    monkeypatch.setattr(account_login, "fetch_trial_status", lambda cfg, key: answer(status))
+    monkeypatch.setattr(account_images, "picture_models", lambda key: answer(frozenset()))
+    assert [m.id for m in ai_sources._plan_models("fixture")] == ["a"]
+
+    monkeypatch.setattr(account_images, "picture_models", lambda key: frozenset())
+    monkeypatch.setattr(account_login, "fetch_trial_status", lambda cfg, key: status)
+    monkeypatch.setattr(account_login, "gateway_models", lambda key, **kw: None)
+    assert ai_sources._plan_models("fixture") is None
+    monkeypatch.setattr(account_login, "gateway_models", lambda key, **kw: [])
+    assert ai_sources._plan_models("fixture") == ()
+    monkeypatch.setattr(account_login, "gateway_models", lambda key, **kw: ["a"])
+    monkeypatch.setattr(account_login, "fetch_trial_status", lambda cfg, key: None)
+    assert ai_sources._plan_models("fixture") is None
 
 
-def test_a_model_whose_availability_could_not_be_checked_is_still_offered(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``unchecked`` is the availability check failing just now, not the plan refusing the model.
-
-    Dropping it hid every model from the host whenever the gateway's listing couldn't be read, so
-    an ACP session opened with nothing but Auto to pick. ``pending`` is the real refusal and stays
-    out.
-    """
+def test_discovery_recovers_late_response_without_duplicate_requests_or_account_leak(monkeypatch):
     _add(_ALYSIS)
-    save_persisted_profile_key("alysis", "slk_made_up")
-    rows = [
-        {"model": "open", "label": "Open", "unavailable": None, "plan": {"price_tier": "economy"}},
-        {
-            "model": "unverified",
-            "label": "Unverified",
-            "unavailable": "unchecked",
-            "plan": {"price_tier": "economy"},
-        },
-        {"model": "soon", "label": "Soon", "unavailable": "pending", "plan": {}},
-    ]
-    monkeypatch.setattr(account_login, "account_model_rows", lambda _key: rows)
-    sources = ai_sources.read_sources()
-    assert [one.id for one in sources.plan.models] == ["open", "unverified"]
-    # The gateway is the judge of a model the plan's own list couldn't confirm.
-    assert sources.pick("unverified").model == "unverified"
+    save_persisted_profile_key("alysis", "fixture-first")
+    ready, release = threading.Event(), threading.Event()
+    calls = []
+
+    def lookup(key):
+        calls.append(True)
+        ready.set()
+        if len(calls) == 1:
+            assert release.wait(5)
+            return TIERED.models
+        return None if len(calls) < 4 else ()
+
+    monkeypatch.setattr(ai_sources, "_plan_models", lookup)
+    now = [0.0]
+    catalog = SourceCatalog(clock=lambda: now[0], read_seconds=0.1)
+    try:
+        initial = catalog.sources()
+        assert ready.is_set() and initial.plan.discovery_incomplete
+        assert initial.plan.discovery_pending
+        assert not initial.plan.models and initial.previous_plan is None
+    finally:
+        release.set()
+    recovered = catalog.sources()
+    assert recovered.plan.models == TIERED.models and len(calls) == 1
+    assert not recovered.plan.discovery_incomplete
+    assert not recovered.plan.discovery_pending
+    now[0] += 301
+    incomplete = catalog.sources()
+    assert incomplete.plan.discovery_incomplete and not incomplete.plan.models
+    assert not incomplete.plan.discovery_pending
+    assert incomplete.previous_plan == recovered.plan
+    save_persisted_profile_key("alysis", "fixture-second")
+    switched = catalog.sources()
+    assert switched.plan.discovery_incomplete and switched.previous_plan is None
+    with pytest.raises(SourceNotConnected):
+        catalog.require(recovered.plan)
+    verified = catalog.sources()
+    assert not verified.plan.discovery_incomplete and verified.previous_plan is None
+    with pytest.raises(ModelNotOffered):
+        verified.pick(TIERED.models[0].id)
+    assert not verified.plan.models and len(calls) == 4
+
+
+@pytest.mark.parametrize("code, expected", [(401, []), (403, []), (429, None), (503, None)])
+def test_gateway_denial_differs_from_temporary_failure(monkeypatch, code, expected):
+    import urllib.error
+
+    class Denied:
+        def open(self, *args, **kwargs):
+            raise urllib.error.HTTPError("https://example.invalid", code, "", {}, None)
+
+    monkeypatch.setattr(account_login.urllib.request, "build_opener", lambda *args: Denied())
+    assert account_login.gateway_models("fixture") == expected
+
+
+@pytest.fixture
+def listing(monkeypatch):
+    import io
+    import json
+    import urllib.error
+
+    from alysis_code import account_images
+
+    _add(_ALYSIS)
+    save_persisted_profile_key("alysis", "fixture-account")
+    status = json.loads((Path(__file__).parent / "fixtures/account-status.json").read_bytes())
+    status["billing"].update(
+        unlimited_credits=True, free_allowance_microusd=None, burn_7d_microusd=600000
+    )
+    state = {
+        "status": (200, status),
+        "gateway": (200, {"data": [{"id": "glm-5.3-flash"}, {"id": "picture"}]}),
+        "reads": [],
+    }
+
+    class Service:
+        def open(self, request, timeout):
+            if request.full_url.endswith("/account-status"):
+                code, payload = state["status"]
+            elif request.full_url.endswith("/models"):
+                state["reads"].append(True)
+                code, payload = state["gateway"]
+            elif request.full_url.endswith("/capabilities"):
+                code, payload = 200, {"available": True, "models": {"generate": "picture"}}
+            else:
+                pytest.fail("Unexpected discovery endpoint")
+            body = io.BytesIO(json.dumps(payload).encode())
+            if code != 200:
+                raise urllib.error.HTTPError(request.full_url, code, "", {}, body)
+            return body
+
+    monkeypatch.setenv("ALYSIS_CLOUD_API_URL", "https://relay.example.invalid/functions/v1")
+    monkeypatch.setenv("ALYSIS_GATEWAY_URL", "https://relay.example.invalid/functions/v1/llm/v1")
+    monkeypatch.setattr(account_login, "account_opener", lambda *args: Service())
+    monkeypatch.setattr(account_images, "account_opener", lambda *args: Service())
+    monkeypatch.setattr(account_images, "_answers", {})
+    return state
+
+
+@pytest.mark.parametrize("paid", [False, True])
+def test_listing_obeys_served_models_without_inferring_a_limit_from_funding(listing, paid):
+    import json
+
+    billing = listing["status"][1]["billing"]
+    if paid:
+        catalog = json.loads(
+            (Path(__file__).parent / "fixtures/pro-plan-catalog.json").read_bytes()
+        )
+        billing.update(
+            tier="pro",
+            paid=dict(catalog, burn_5h_microusd=0),
+            unlimited_credits=False,
+            free_allowance_microusd=0,
+        )
+    plan = SourceCatalog().sources().plan
+    assert not plan.discovery_incomplete
+    assert [model.id for model in plan.models] == ["glm-5.3-flash"]
+    assert bool(plan.models[0].plan_id) is paid
+
+
+@pytest.mark.parametrize("code", [401, 403, 429, 503])
+def test_status_read_failure_never_invents_plan_access_or_weekly_limit(listing, code):
+    listing["status"] = (code, {"error": "rate_limited"})
+    plan = SourceCatalog().sources().plan
+    assert plan.discovery_incomplete and not plan.models
+    assert not plan.discovery_pending and not plan.discovery_limit
+
+
+def test_model_limit_does_not_wait_for_slow_status_or_pictures(listing, monkeypatch):
+    from alysis_code import account_images
+
+    release = threading.Event()
+    listing["gateway"] = (429, {"error": {"code": "rate_limit_exceeded"}})
+    monkeypatch.setattr(account_login, "fetch_trial_status", lambda *a, **kw: release.wait(5))
+    monkeypatch.setattr(account_images, "picture_models", lambda key: release.wait(5))
+    try:
+        catalog = SourceCatalog(read_seconds=0.5)
+        refused = catalog.sources().plan
+        assert not refused.discovery_pending
+        assert refused.discovery_limit == "rateLimited"
+        assert catalog.sources().plan == refused
+        assert len(listing["reads"]) == 1
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize(
+    "code, body, limit",
+    [
+        (429, {"error": {"code": "plan_limit_reached"}}, "usageLimit"),
+        (429, {"error": {"code": "rate_limited_week"}}, "rateLimited"),
+        (
+            429,
+            {
+                "error": {
+                    "code": "rate_limit_exceeded",
+                    "type": "rate_limit_exceeded",
+                    "message": "Weekly fair-use limit reached (your account credit allowance in 7 days). Retry as usage ages out.",
+                }
+            },
+            "rateLimited",
+        ),
+        (429, {"error": {"message": "plan_limit_reached"}}, "rateLimited"),
+        (429, {"error": {"code": "plan_limit_reached", "padding": "x" * 4097}}, "rateLimited"),
+        (429, {"error": "busy"}, "rateLimited"),
+        (429, {"error": {"code": "rate_limited_5h"}}, "rateLimited"),
+        (503, {"error": {"code": "rate_limited_week"}}, None),
+        (403, {"error": {"code": "rate_limited_week"}}, None),
+    ],
+)
+def test_model_limit_is_typed_scoped_and_recovers(listing, code, body, limit):
+    from alysis_code.acp.agent import _first_choice
+    from alysis_code.acp.errors import AcpError
+
+    now = [0.0]
+    catalog = SourceCatalog(clock=lambda: now[0])
+    success = listing["gateway"]
+    assert catalog.sources().plan.models
+    now[0] += 301
+    listing["gateway"] = (code, body)
+    denied = catalog.sources()
+    assert not denied.plan.models and not denied.plan.discovery_pending
+    assert denied.plan.discovery_incomplete is (code != 403)
+    with pytest.raises(AcpError) as failure:
+        _first_choice(denied)
+    source = failure.value.data["alysis"]["aiSource"]
+    assert source.get("modelDiscoveryLimit") == limit
+    assert "modelDiscoveryPending" not in source
+    assert source["reason"] == ("modelNotOffered" if code == 403 else "modelDiscoveryIncomplete")
+    if limit:
+        assert denied.previous_plan is None
+        assert catalog.sources().plan.discovery_limit == limit
+        assert len(listing["reads"]) == 2
+        save_persisted_profile_key("alysis", "different-account")
+        assert catalog.sources().plan.discovery_limit == limit
+        assert len(listing["reads"]) == 3
+        now[0] += 31
+        listing["gateway"] = success
+        assert catalog.sources().plan.models
+        assert len(listing["reads"]) == 4
+
+
+def test_account_replaced_while_discovery_in_flight_discards_old_result(monkeypatch):
+    first = ai_sources.Connection(_ALYSIS, "plan", "Alysis", "fixture-first")
+    second = ai_sources.Connection(_ALYSIS, "plan", "Alysis", "fixture-second")
+    connected = [first]
+    monkeypatch.setattr(ai_sources, "connections", lambda *args: tuple(connected))
+
+    def discover(key):
+        connected[0] = second
+        return TIERED.models
+
+    monkeypatch.setattr(ai_sources, "_plan_models", discover)
+    result = SourceCatalog().sources()
+    assert result.plan.account_scope == second.account_scope
+    assert result.plan.discovery_incomplete and not result.plan.models
+    assert result.previous_plan is None
+
+
+@pytest.mark.parametrize("signed_in, other", [(False, False), (False, True), (True, False)])
+def test_owls_connections_only_is_local_and_minimal(monkeypatch, signed_in, other):
+    from alysis_code.cli_impl.commands.root import _whoami_payload
+
+    _add(_ALYSIS, _MINE)
+    if signed_in:
+        save_persisted_profile_key("alysis", "fixture-account")
+    if other:
+        save_persisted_profile_key("mine", "fixture-provider")
+    monkeypatch.setenv("ALYSIS_OWLS_CONNECTIONS_ONLY", "1")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("The local connection probe must not read account or gateway data")
+
+    monkeypatch.setattr(account_login, "fetch_trial_status", unexpected)
+    monkeypatch.setattr(account_login, "gateway_models", unexpected)
+    assert _whoami_payload(load_config()) == {
+        "authenticated": signed_in,
+        "ai_connected": signed_in or other,
+    }
+    monkeypatch.setenv("ALYSIS_OWLS_CONNECTIONS_ONLY", "0")
+    monkeypatch.setattr(account_login, "fetch_trial_status", lambda cfg: None)
+    assert "billing_status" in _whoami_payload(load_config())

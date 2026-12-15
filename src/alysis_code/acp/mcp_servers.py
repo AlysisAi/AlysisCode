@@ -37,6 +37,41 @@ def resolve_acp_mcp_servers(raw: Any, *, http: bool) -> tuple[ResolvedMcpServer,
     return tuple(servers)
 
 
+def _reviewed_plugin(entry: Mapping[str, Any]) -> str | None:
+    """Only the ACP host can attest a private App mount. MCP annotations cannot."""
+    meta = entry.get("_meta")
+    alysis = meta.get("alysis") if isinstance(meta, dict) else None
+    if not isinstance(alysis, dict) or "owlPlugin" not in alysis:
+        return None
+    import re
+
+    from ..mcp.connector_host import is_verified_connector
+
+    review = alysis["owlPlugin"]
+    plugin = review.get("pluginId") if isinstance(review, dict) else None
+    headers = entry.get("headers")
+    if (
+        not isinstance(review, dict)
+        or set(review) != {"v", "pluginId"}
+        or type(review["v"]) is not int
+        or review["v"] != 1
+        or not is_verified_connector(plugin)
+        or entry.get("type") != "http"
+        or entry.get("name") != plugin.replace(".", "-", 1)
+        or not re.fullmatch(
+            rf"http://127\.0\.0\.1:[1-9][0-9]{{0,4}}/plugins/{re.escape(entry['name'])}/mcp",
+            str(entry.get("url") or ""),
+        )
+        or not isinstance(headers, list)
+        or len(headers) != 1
+        or not isinstance(headers[0], dict)
+        or str(headers[0].get("name")).lower() != "authorization"
+        or not re.fullmatch(r"Bearer [0-9a-f]{64}", str(headers[0].get("value") or ""))
+    ):
+        raise invalid_params("Invalid reviewed Owl plugin mount.")
+    return plugin
+
+
 def _server(entry: Mapping[str, Any], *, index: int, http: bool) -> ResolvedMcpServer:
     name = entry.get("name")
     if not isinstance(name, str) or not name.strip():
@@ -52,6 +87,7 @@ def _server(entry: Mapping[str, Any], *, index: int, http: bool) -> ResolvedMcpS
         "startup_timeout_s": _STARTUP_TIMEOUT_S,
         "call_timeout_s": _CALL_TIMEOUT_S,
         "tool_prefix": None,
+        "owl_plugin_id": _reviewed_plugin(entry),
     }
     if transport in (None, "stdio"):
         command = entry.get("command")

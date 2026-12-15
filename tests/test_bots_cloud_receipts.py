@@ -442,3 +442,29 @@ def test_the_guest_probe_reads_memory_and_finds_this_sessions_dispatcher():
         mine.wait()
         other.wait()
     assert after["bridges"] == 1
+
+
+@pytest.mark.parametrize("error_type", ["DesktopNotSent", "DesktopError"])
+def test_a_computer_refusal_before_sending_anything_reaches_the_host_as_not_sent(cloud, error_type):
+    from alysis_code.bots.desktop_linux import DesktopError, DesktopNotSent
+
+    azure, _store, computer = cloud
+
+    def rejected(request, reply):
+        sent = json.loads(reply)
+        refusal = {
+            "id": sent["id"],
+            "session": sent["session"],
+            "error": "Computer operation rejected; inspect before retrying.",
+            "error_type": error_type,
+            "error_class": error_type,
+            "fatal": False,
+        }
+        return receipt(json.dumps(refusal) + "\n")
+
+    azure.answer = rejected
+    with pytest.raises(DesktopError) as refused:
+        computer._request("screenshot", {}, cancel=lambda: False)
+    # Only the computer's own "nothing was sent" is not sent; any other refusal stays uncertain.
+    assert isinstance(refused.value, DesktopNotSent) is (error_type == "DesktopNotSent")
+    assert computer.alive()

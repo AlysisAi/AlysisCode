@@ -516,7 +516,8 @@ def test_actual_skill_is_valid_and_selected_by_package_builders_without_building
     assert validation.instructions in computer_use_workflow_instructions()
     for builder, prefix in ((WheelBuilder, ""), (SdistBuilder, "src/")):
         included = {
-            f.distribution_path: f.path for f in builder(str(root)).recurse_included_files()
+            Path(f.distribution_path).as_posix(): f.path
+            for f in builder(str(root)).recurse_included_files()
         }
         path = prefix + "alysis_code/skills/bundled/computer-use/SKILL.md"
         assert Path(included[path]).read_bytes() == entry.read_bytes()

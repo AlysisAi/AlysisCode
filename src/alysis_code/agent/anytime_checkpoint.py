@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from ..artifact_filesystem import ArtifactFilesystemOperations
 from ..atomic_io import atomic_write_json
 from ..checkpoint_settings import CheckpointSettings
+from ..git_listing import git_listing_may_apply
 from ..runtime_artifacts import is_runtime_artifact_path
 from ..sensitive_paths import sensitive_path_category
 
@@ -23,27 +24,6 @@ if TYPE_CHECKING:
 
 class CheckpointUnavailable(ValueError):
     pass
-
-
-def _git_listing_may_apply(root: Path) -> bool:
-    """Avoid process startup only when no repository can be discovered.
-
-    A Git indirection file, bare repository, inherited Git location, or an
-    unreadable ancestor still requires Git's own decision. Do not cache this:
-    the second snapshot must observe changes to repository metadata too.
-    """
-    if any(os.environ.get(key) for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")):
-        return True
-    for directory in (root, *root.parents):
-        for name in (".git", "HEAD"):
-            try:
-                (directory / name).lstat()
-            except FileNotFoundError:
-                continue
-            except OSError:
-                return True
-            return True
-    return False
 
 
 class AnytimeCheckpointManager:
@@ -222,7 +202,7 @@ class AnytimeCheckpointManager:
         omitted: list[str] = []
         total = 0
         allowed_paths: set[str] | None = None
-        if _git_listing_may_apply(self.root):
+        if git_listing_may_apply(self.root):
             import subprocess
 
             try:
