@@ -104,6 +104,7 @@ def _write_plugin_tree(
             components=components,
         ),
         encoding="utf-8",
+        newline="\n",  # Match the bytes used for the pinned manifest digest on every OS.
     )
     if not components:
         return

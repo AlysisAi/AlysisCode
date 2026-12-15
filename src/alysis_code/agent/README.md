@@ -32,5 +32,5 @@ changes narrow and test the runtime path being changed.
 
 ## See Also
 
-- [Architecture](../../../docs/architecture.md)
+- [Architecture](../../../docs/cli-architecture.md)
 - [Security model](../../../docs/security_model.md)

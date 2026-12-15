@@ -164,7 +164,7 @@ def test_polling_returns_nothing_until_something_changes_then_only_the_change(tm
     assert working["messages"] == []
     assert [t["id"] for t in working["tasks"]] == [task["id"]]
     assert working["tasks"][0]["status"] == "running"
-    assert working["tasks"][0]["progress_notes"] == ["Ψάχνω 探しています"]
+    assert working["tasks"][0]["progress_notes"] == []
     shown["version"] = working["version"]
 
     store.finish("alice", task["id"], "completed", content="Έτοιμο 完了")
@@ -295,8 +295,13 @@ def test_page_requests_say_which_way_they_read():
 
 def test_a_page_reads_only_its_own_tasks_updates(tmp_path):
     store, _, chat = setup(tmp_path)
-    old = turn(store, chat, 0)
-    store.event("alice", old["id"], "progress_note", {"text": "Παλιό"})
+    old = send(store, chat, "Ερώτηση 0 質問")
+    assert store.claim("alice")["id"] == old["id"]
+    store.event("alice", old["id"], "tool_completed", {"name": "read_file"})
+    receipt = store.task("alice", old["id"])["events"][-1]["seq"]
+    store.event("alice", old["id"], "progress_note", {"text": "Παλιό", "receipt_seq": receipt})
+    store.finish("alice", old["id"], "completed", content="Απάντηση 0 答え")
+    store.event("alice", old["id"], "progress_note", {"text": "Late", "receipt_seq": receipt})
     for number in range(1, 4):
         turn(store, chat, number)
     latest = page(store, chat, limit=2)

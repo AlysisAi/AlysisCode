@@ -78,7 +78,8 @@ def test_catalog_identity_names_and_route_limits(hosted, upstream, label, effort
         assert canonical_model_id(model, preset) == hosted
         metadata = ModelRegistry(cfg=config(preset, model)).get(model, include_provider_auth=False)
         assert metadata.context_window_tokens == context
-        assert metadata.max_output_tokens == 16_384
+        hosted_limit = 524_288 if hosted == "minimax-m3.1-flash" else 131_072
+        assert metadata.max_output_tokens == (hosted_limit if preset == "alysis" else 16_384)
         assert metadata.supports_reasoning is True
         # The hosted route takes images for every model it offers, natively or through
         # the disclosed helper; the direct route says what the model itself can see.

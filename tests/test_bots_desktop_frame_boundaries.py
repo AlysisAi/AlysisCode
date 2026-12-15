@@ -84,6 +84,7 @@ def capture():
 computer.capture = capture
 computer.paste_text = lambda text: Path({str(dispatched)!r}).write_text(text)
 computer.observe = lambda: {{'frame_id': 'next'}}
+computer.focus_area = lambda: None
 result = computer.dispatch(request['operation'], request['arguments'])
 print(json.dumps({{'id': request['id'], 'result': result}}), flush=True)
 time.sleep(30)

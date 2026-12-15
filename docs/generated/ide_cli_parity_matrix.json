@@ -1202,6 +1202,15 @@
       "rationale": "Machine-readable commands consumed by the Alysis Code desktop host or release validation. VS Code uses its existing typed IDE protocol and does not launch the desktop Host v2 lifecycle."
     },
     {
+      "id": "cli.commands.cloud_plan_profile",
+      "surface": "cli_command",
+      "names": [
+        "prepare-cloud-plan-profile"
+      ],
+      "status": "intentionally_cli_only",
+      "rationale": "A managed Cloud host registers its plan profile before saving its own key. This hidden command preserves the active model and does not sign in. VS Code does not provision managed hosts."
+    },
+    {
       "id": "cli.commands.acp_agent",
       "surface": "cli_command",
       "names": [

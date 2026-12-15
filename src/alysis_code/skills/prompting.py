@@ -29,6 +29,7 @@ def build_skill_advertise_block(
     skills_auto_invoke: bool,
     max_chars: int = SKILL_ADVERTISE_FALLBACK_MAX_CHARS,
     max_items: int = SKILL_ADVERTISE_MAX_ITEMS,
+    compact_shared_source: bool = False,
 ) -> str | None:
     if not skills:
         return None
@@ -57,23 +58,31 @@ def build_skill_advertise_block(
         *usage_lines,
         "available_skills:",
     ]
+    summaries: list[str] = []
+    labels: set[str] = set()
     truncated = False
     for idx, skill in enumerate(skills):
         if idx >= max_items:
             truncated = True
             break
         description = _truncate_text(skill.description, max_chars=140)
-        line = (
-            f"- {skill.name} | {description} | source={skill.source_scope}/{skill.source_kind} "
-            f"| trust={skill.trust_level}"
-        )
+        summary = f"- {skill.name} | {description}"
+        label = f"source={skill.source_scope}/{skill.source_kind} | trust={skill.trust_level}"
+        line = f"{summary} | {label}"
         projected = "\n".join([*lines, line, "</skill_context>"])
         if len(projected) > max_chars:
             truncated = True
             break
         lines.append(line)
+        if compact_shared_source:
+            summaries.append(summary)
+            labels.add(label)
     if truncated:
         lines.append("- ...(truncated)")
+    elif len(summaries) > 1 and len(labels) == 1:
+        # Apply the original catalog bounds first. A mixed or partial list
+        # keeps each label attached to its own entry.
+        lines[-len(summaries) :] = [f"All listed skills | {labels.pop()}", *summaries]
     lines.append("</skill_context>")
     return _bounded_block("\n".join(lines).strip() + "\n", max_chars=max_chars)
 

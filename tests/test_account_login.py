@@ -189,10 +189,11 @@ def test_approval_url_pins_host_to_configured_site(monkeypatch) -> None:
     """The server never gets to choose which website login opens.
 
     A remote response with a different origin cannot redirect sign-in away
-    from the configured product site.
+    from the configured account site.
     """
     monkeypatch.delenv("ALYSIS_SITE_URL", raising=False)
-    site = alysis_cloud.site_url()
+    monkeypatch.delenv("ALYSIS_ACCOUNT_SITE_URL", raising=False)
+    site = alysis_cloud.account_site_url()
 
     supplied = f"https://example.com/activate?code={_USER_CODE}"
     assert (
@@ -214,6 +215,7 @@ def test_approval_url_pins_host_to_configured_site(monkeypatch) -> None:
 
 def test_approval_url_follows_site_override(monkeypatch) -> None:
     """Staging/local deployments still steer the browser via ALYSIS_SITE_URL."""
+    monkeypatch.delenv("ALYSIS_ACCOUNT_SITE_URL", raising=False)
     monkeypatch.setenv("ALYSIS_SITE_URL", "https://staging.example.test")
     assert (
         account_login._approval_url(
@@ -235,7 +237,7 @@ def test_login_full_flow_wires_gateway_key_as_bearer(tmp_path: Path, monkeypatch
         # The browser was pointed at the approval page with the code prefilled,
         # on OUR site — not the "https://example.test" host the stub returned.
         assert opened and _USER_CODE in opened[0]
-        assert opened[0].startswith(alysis_cloud.site_url())
+        assert opened[0].startswith(alysis_cloud.account_site_url())
         assert "example.test" not in opened[0]
         # The CLI kept polling until approval.
         assert stub.polls == 3
@@ -727,7 +729,9 @@ def test_browser_sign_in_hands_the_key_back_without_a_code(tmp_path: Path, monke
         )
         website.join()
         # The page is on our site, whatever the server said, and no code is shown anywhere.
-        assert website.opened == [f"{alysis_cloud.site_url()}/connect?session={_SESSION_ID}"]
+        assert website.opened == [
+            f"{alysis_cloud.account_site_url()}/connect?session={_SESSION_ID}"
+        ]
         assert not any("one-time code" in line.lower() for line in printed)
         assert any(line.startswith("Continue in your browser:") for line in printed)
         # PKCE: the verifier redeemed is the one whose S256 started the session.
@@ -739,9 +743,36 @@ def test_browser_sign_in_hands_the_key_back_without_a_code(tmp_path: Path, monke
         assert 1024 <= start["redirect_port"] <= 65535
         assert start["installation_id"] and start["client_name"].startswith("alysis-cli @ ")
         # The browser tab ends on the website's outcome page.
-        assert website.locations == [f"302 {alysis_cloud.site_url()}/connect/done"]
+        assert website.locations == [f"302 {alysis_cloud.account_site_url()}/connect/done"]
         assert result.profile_name == "alysis"
         assert load_persisted_profile_keys()["alysis"] == _GATEWAY_KEY
+    finally:
+        stub.close()
+
+
+@pytest.mark.parametrize("failure", ["profile", "key"])
+def test_browser_reports_failure_if_the_desktop_cannot_save_the_session(
+    tmp_path: Path, monkeypatch, failure: str
+) -> None:
+    _config_env(tmp_path, monkeypatch)
+    stub = _StubDesktopSignInServer()
+    _browser_env(monkeypatch, stub.base_url)
+    website = _FakeWebsite(stub)
+
+    def fail_save(*args: object) -> None:
+        raise OSError("Local storage unavailable")
+
+    target = "_connect_alysis_profile" if failure == "profile" else "save_persisted_profile_key"
+    monkeypatch.setattr(account_login, target, fail_save)
+    try:
+        with pytest.raises(account_login.AlysisLoginError, match="couldn't save"):
+            account_login.login(load_config(), browser_opener=website, timeout_s=30)
+        website.join()
+        assert len(stub.tokens) == 1
+        assert "alysis" not in load_persisted_profile_keys()
+        assert website.locations == [
+            f"302 {alysis_cloud.account_site_url()}/connect/done?status=failed"
+        ]
     finally:
         stub.close()
 
@@ -758,7 +789,7 @@ def test_browser_sign_in_ignores_another_tab_and_reports_an_expired_code(
         with pytest.raises(account_login.AlysisLoginError, match="expired"):
             account_login.login(load_config(), browser_opener=website, timeout_s=30)
         website.join()
-        done = f"{alysis_cloud.site_url()}/connect/done?status=failed"
+        done = f"{alysis_cloud.account_site_url()}/connect/done?status=failed"
         assert website.locations == [f"302 {done}", f"302 {done}"]
         assert len(stub.tokens) == 1
         assert "alysis" not in load_persisted_profile_keys()

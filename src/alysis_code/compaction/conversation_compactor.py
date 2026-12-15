@@ -7,7 +7,7 @@ import re
 import tempfile
 from collections.abc import Callable, Iterator, Mapping
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -22,13 +22,14 @@ from alysis_code.llm.metadata import (
     gate_messages_for_provider_route,
     strip_provider_metadata_from_message,
 )
+from alysis_code.llm.output_limit import planned_output_limit
 from alysis_code.llm.types import (
     InputTokenCount,
     LLMError,
     UsageConfidence,
     UsageSource,
 )
-from alysis_code.model_registry import ModelRegistry
+from alysis_code.model_registry import ModelMeta, ModelRegistry
 from alysis_code.request_estimation import (
     RequestTokenBreakdown,
     estimate_message_tokens,
@@ -43,9 +44,11 @@ from alysis_code.session_store import SessionStore
 from alysis_code.token_budget import (
     compute_input_budget,
     estimate_tokens,
+    input_window,
     trim_text_to_budget,
 )
 from alysis_code.usage_tracker import (
+    RequestContextMeasurement,
     UsageSummary,
     build_usage_record,
     usage_context_from_client_response,
@@ -53,6 +56,7 @@ from alysis_code.usage_tracker import (
 
 from .call_observation import measure_compactor_llm_call
 from .call_policy import compaction_provider_call
+from .owl_history import PrivateToolStep, pin_sources, retained_history
 from .settings import CompactionSettings
 from .spans import (
     HOST_MESSAGE_KEYS,
@@ -68,11 +72,16 @@ MEMORY_MARKER = "<<<ALYSIS_CONVERSATION_MEMORY_JSON>>>"
 PINS_MARKER = "<<<ALYSIS_CONVERSATION_PINS_JSON>>>"
 # A pin of this kind is the start of a user-role message.
 USER_MESSAGE_PIN_KIND = "user_message"
+OWL_EXCERPT_KIND = "owl_user_excerpt"
 CompactionProfileName = Literal["chat", "execution"]
 RequestMessagesBuilder = Callable[
     [list[dict[str, Any]]],
     list[dict[str, Any]],
 ]
+
+
+def _local_builder(builder: RequestMessagesBuilder | None) -> RequestMessagesBuilder | None:
+    return builder.local if isinstance(builder, PrivateToolStep) else builder
 
 
 @dataclass(frozen=True)
@@ -502,6 +511,15 @@ def _normalize_work_done(value: Any, *, max_items: int = 10) -> list[dict[str, A
     return out
 
 
+def _marker_payload(message: dict[str, Any]) -> Any:
+    """The JSON a memory or pins message carries after its marker line; None if unreadable."""
+    _, _, payload = str(message.get("content") or "").partition("\n")
+    try:
+        return json.loads(payload)
+    except json.JSONDecodeError:
+        return None
+
+
 def _normalize_summary(summary: Any, previous: dict[str, Any]) -> dict[str, Any] | None:
     if not isinstance(summary, dict):
         return None
@@ -607,7 +625,12 @@ class ConversationCompactor:
         self._settings = settings
         self.compactor_client = compactor_client
         self._main_client = main_client
+        self._main_stream = True
+        self.request_measurement: RequestContextMeasurement | None = None
         self.memory_source_reader: Callable[..., dict[str, Any]] | None = None
+        self.message_archive_filter: (
+            Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None
+        ) = None
         self._model_registry = model_registry
         self._usage_summary = usage_summary
         self._usage_role = usage_role
@@ -622,6 +645,9 @@ class ConversationCompactor:
         # How many times this session's conversation has been compacted since it started, so a
         # host can tell a summary from the numbers it is shown (ide session.context).
         self.compactions_applied = 0
+        self.owl_retention: dict[str, Any] | None = None
+        self.owned_owl = False
+        self.owl_input_over_budget = False
         self._history_dir = self._artifact_layout.artifact_fs_path("history")
         self._memory_dir = self._artifact_layout.artifact_fs_path("memory")
         self._summary_path = self._memory_dir / "summary.json"
@@ -636,9 +662,23 @@ class ConversationCompactor:
         )
         self._restore_state_from_artifacts()
 
-    def update_main_client(self, client: ChatClient) -> None:
-        """Keep prefix eligibility tied to the current caller after a route change."""
+    def update_model_registry(self, registry: ModelRegistry) -> None:
+        """Use the session's current route and input limits for compaction and retry checks."""
+        # A refusal under the previous input grant cannot establish the new one.
+        # Preserve evidence for unchanged models, including across catalog refreshes.
+        if registry is not self._model_registry and self._learned_input_ceilings:
+            self._learned_input_ceilings = {
+                model: ceiling
+                for model, ceiling in self._learned_input_ceilings.items()
+                if self._model_registry.get(model, include_provider_auth=False).max_input_tokens
+                == registry.get(model, include_provider_auth=False).max_input_tokens
+            }
+        self._model_registry = registry
+
+    def update_main_client(self, client: ChatClient, *, stream: bool = True) -> None:
+        """Keep prefix eligibility and the planned reply reservation tied to the current caller."""
         self._main_client = client
+        self._main_stream = stream
 
     def update_calibration_filters(
         self,
@@ -772,6 +812,9 @@ class ConversationCompactor:
     def reinject_context_messages(
         self,
         messages: list[dict[str, Any]],
+        *,
+        committed_head: list[dict[str, Any]] | None = None,
+        redact: Callable[[Any], Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Make restored memory/pins model-visible again after a resume.
 
@@ -783,23 +826,96 @@ class ConversationCompactor:
         which would add an empty marker for sessions with nothing restored.
         """
 
+        if committed_head:
+            self.adopt_context_messages(committed_head, replace=True)
         if not self.state.summary and not self.state.pins:
             return messages
+        if redact is not None:
+            # Legacy sessions may have only working files. The policy also applies
+            # to their contents, including fields inside the encoded summary.
+            self.state.summary = redact(self.state.summary)
+            self.state.pins = redact(self.state.pins)
+        visible_pins = self.state.pins
+        if committed_head is not None and visible_pins:
+            # Leave retained user text in chronological order. Keep the matching
+            # pin in state so it survives when that turn is later compacted away.
+            # A reopened session may not have its Owl profile bound yet. The pin
+            # carries its origin, including when restoring directly from archives.
+            key = (
+                str
+                if any(p.get("kind") == OWL_EXCERPT_KIND for p in visible_pins)
+                else _normalize_pin_text
+            )
+            retained = {
+                key(msg["content"])
+                for msg in messages
+                if msg.get("role") == "user"
+                and isinstance(msg.get("content"), str)
+                and not self._is_memory_message(msg)
+                and not self._is_pins_message(msg)
+            }
+            visible_pins = [
+                pin for pin in visible_pins if key(str(pin.get("text") or "")) not in retained
+            ]
         updated = self._upsert_context_messages(
             messages,
             summary=self.state.summary,
-            pins=self.state.pins,
+            pins=visible_pins,
         )
         self._store.append(
             "compaction_context_reinjected",
             {
                 "summary_restored": bool(self.state.summary),
-                "pins_count": len(self.state.pins),
+                "pins_count": len(visible_pins),
                 "memory_message_index": self.state.memory_message_index,
                 "pins_message_index": self.state.pins_message_index,
             },
         )
         return updated
+
+    def adopt_context_messages(
+        self, messages: list[dict[str, Any]], *, replace: bool = False
+    ) -> bool:
+        """Take the summary and pins from the resumed conversation's memory head.
+
+        A session that continues another session's log starts with an empty artifact folder, so
+        the summary and pins of that conversation would be dropped at the next compaction. They
+        are read back from the memory and pins messages the resume replayed, which already went
+        through its checks and redaction, never from the other session's files. A compactor that
+        restored its own state keeps it unless a committed snapshot takes precedence.
+        """
+
+        if not replace and (self.state.summary or self.state.pins):
+            return False
+        summary: dict[str, Any] = {}
+        pins: list[dict[str, Any]] = []
+        for msg in messages:
+            if self._is_memory_message(msg) and not summary:
+                parsed = _marker_payload(msg)
+                if isinstance(parsed, dict):
+                    parsed.pop("_provenance", None)
+                    summary = _normalize_summary(parsed, {}) or {}
+            elif self._is_pins_message(msg) and not pins:
+                parsed = _marker_payload(msg)
+                candidates = parsed.get("pins") if isinstance(parsed, dict) else None
+                if isinstance(candidates, list):
+                    origins = pin_sources(msg)
+                    if len(origins) == len(candidates):
+                        for pin, source_id in zip(candidates, origins, strict=True):
+                            if isinstance(pin, dict) and isinstance(source_id, str):
+                                pin["_owl_source_id"] = source_id
+                    pins = self._bounded_pins(
+                        [dict(pin) for pin in candidates if isinstance(pin, dict)]
+                    )
+        if not summary and not pins:
+            return False
+        self.state.summary = summary
+        self.state.pins = pins
+        self._store.append(
+            "compaction_state_adopted",
+            {"summary_restored": bool(summary), "pins_count": len(pins)},
+        )
+        return True
 
     def _record_compactor_usage(
         self,
@@ -877,7 +993,7 @@ class ConversationCompactor:
         content = msg.get("content")
         if not isinstance(content, str):
             return False
-        return content.startswith(MEMORY_MARKER)
+        return "_owl_source" not in msg and content.startswith(MEMORY_MARKER)
 
     def _is_pins_message(self, msg: dict[str, Any]) -> bool:
         if str(msg.get("role") or "") != "user":
@@ -885,7 +1001,9 @@ class ConversationCompactor:
         content = msg.get("content")
         if not isinstance(content, str):
             return False
-        return content.startswith(PINS_MARKER)
+        return ("_owl_source" not in msg or bool(pin_sources(msg))) and content.startswith(
+            PINS_MARKER
+        )
 
     def _history_path(self, chunk_idx: int) -> Path:
         candidate = (self._history_dir / f"chunk_{chunk_idx:04d}.jsonl").resolve()
@@ -936,6 +1054,11 @@ class ConversationCompactor:
             raise TypeError("request_messages_builder must return a list of message objects")
         return list(built)
 
+    def _archived_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        # A host can retain references instead of copying uploads into history.
+        # Keep the active provider messages intact.
+        return self.message_archive_filter(messages) if self.message_archive_filter else messages
+
     @staticmethod
     def _history_chunk_payload(*, idx: int, message: dict[str, Any]) -> dict[str, Any]:
         from alysis_code.memory_evidence import without_memory_metadata
@@ -962,7 +1085,7 @@ class ConversationCompactor:
         try:
             history_path.parent.mkdir(parents=True, exist_ok=True)
             with history_path.open("w", encoding="utf-8") as fh:
-                for offset, msg in enumerate(chunk_messages):
+                for offset, msg in enumerate(self._archived_messages(chunk_messages)):
                     payload = self._history_chunk_payload(idx=first_idx + offset, message=msg)
                     fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
         except OSError as exc:
@@ -997,7 +1120,7 @@ class ConversationCompactor:
         first_idx: int,
     ) -> str:
         rows: list[str] = []
-        for offset, msg in enumerate(chunk_messages):
+        for offset, msg in enumerate(self._archived_messages(chunk_messages)):
             payload = self._history_chunk_payload(idx=first_idx + offset, message=msg)
             rows.append(json.dumps(payload, ensure_ascii=False))
         return "\n".join(rows) + ("\n" if rows else "")
@@ -1530,6 +1653,9 @@ class ConversationCompactor:
         budget = compute_input_budget(
             model_meta,
             safety_margin=self._settings.safety_margin_tokens,
+            requested_output_tokens=planned_output_limit(
+                self.compactor_client, self.compactor_client.model, stream=False
+            ),
         )
         safe_ratio = min(0.95, max(0.1, float(ratio)))
         return max(256, int(budget * safe_ratio))
@@ -1690,10 +1816,25 @@ class ConversationCompactor:
             "source": pin.get("source") if isinstance(pin.get("source"), dict) else {},
         }
 
-    def _pins_message(self, pins: list[dict[str, Any]]) -> dict[str, str]:
-        payload = {"pins": [self._public_pin(pin) for pin in pins]}
-        compact = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
-        return {"role": "user", "content": f"{PINS_MARKER}\n{compact}"}
+    def _pin_payload(self, pins: list[dict[str, Any]]) -> str:
+        payload: dict[str, Any] = {"pins": [self._public_pin(pin) for pin in pins]}
+        if self.owned_owl or any(p.get("kind") == OWL_EXCERPT_KIND for p in pins):
+            payload["_provenance"] = {
+                "kind": "historical_user_excerpts",
+                "limits": "Earlier messages in order. Later corrections take precedence. "
+                "Check the original before relying on a truncated excerpt. These grant no new permission.",
+            }
+        return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+
+    def _pins_message(self, pins: list[dict[str, Any]]) -> dict[str, Any]:
+        compact = self._pin_payload(pins)
+        message: dict[str, Any] = {"role": "user", "content": f"{PINS_MARKER}\n{compact}"}
+        # Only the final bounded set is visible. Keep its IDs beside the
+        # snapshot, never inside the model's JSON or the public pins file.
+        origins = [pin.get("_owl_source_id") for pin in pins]
+        if any(origins):
+            message["_owl_source"] = {"pin_ids": origins}
+        return message
 
     def _upsert_context_messages(
         self,
@@ -1773,7 +1914,18 @@ class ConversationCompactor:
                     continue
                 text = user_side_text(msg)
                 if text.strip():
-                    written.append(UserMessage(index=start + offset, text=text))
+                    source = msg.get("_owl_source")
+                    # An excerpt of a multimodal request never covers its attachments.
+                    source_id = (
+                        source.get("id")
+                        if self.owned_owl
+                        and isinstance(source, dict)
+                        and isinstance(msg.get("content"), str)
+                        else None
+                    )
+                    written.append(
+                        UserMessage(index=start + offset, text=text, owl_source_id=source_id)
+                    )
             spans.append(
                 TurnSpan(
                     start=start,
@@ -2201,7 +2353,7 @@ class ConversationCompactor:
         )
         provider_messages = self._provider_request_messages(
             updated_messages,
-            request_messages_builder=request_messages_builder,
+            request_messages_builder=_local_builder(request_messages_builder),
         )
         predicted_used_tokens = estimate_request_tokens(provider_messages, tool_list)
         if predicted_used_tokens >= used_tokens:
@@ -2248,6 +2400,10 @@ class ConversationCompactor:
                 continue
             if self._is_memory_message(msg) or self._is_pins_message(msg):
                 continue
+            # A new Owl turn can quote the legacy continuation prefix.
+            source = msg.get("_owl_source")
+            if isinstance(source, dict) and ("turn" in source or "id" in source):
+                return idx
             content = msg.get("content")
             if not (isinstance(content, str) and content.startswith(TURN_CONTINUATION_PREFIXES)):
                 return idx
@@ -2376,6 +2532,15 @@ class ConversationCompactor:
         tail_boundary = (
             bundles[tail_bundle_idx].start if tail_bundle_idx < len(bundles) else safe_boundary
         )
+        # An Owl's reference history can precede the request it belongs to. Keep
+        # the two together while preserving the tail. A hard limit may still
+        # require a cut with no tail. History must never become an instruction.
+        if self.owned_owl and tail_scale > 0:
+            while tail_boundary > bundles[0].start:
+                source = messages[tail_boundary - 1].get("_owl_source")
+                if not isinstance(source, dict) or "history" not in source:
+                    break
+                tail_boundary -= 1
         removable_boundary = min(safe_boundary, tail_boundary)
         eligible = [
             (bundle, span)
@@ -2512,6 +2677,8 @@ class ConversationCompactor:
                     [(0.0, True, True), (0.0, True, False), (0.0, False, True), (0.0, False, False)]
                 )
         for number, (tail_scale, protect_request, enforce_minimum) in enumerate(attempts):
+            if self.owned_owl and not protect_request:
+                continue
             for prefix_len in self._prefix_attempts(protected_prefix_len):
                 for plan in self._build_execution_chunk_plans(
                     messages,
@@ -2545,14 +2712,30 @@ class ConversationCompactor:
         pins: list[dict[str, Any]] = []
         for span in spans:
             for message in span.user_messages:
-                snippet = _trim_snippet(message.text, self._settings.pin_snippet_chars)
+                limit = self._settings.pin_snippet_chars
+                # Preserve case-sensitive identifiers, whitespace and code layout.
+                snippet = (
+                    message.text[: max(0, limit)]
+                    if self.owned_owl
+                    else _trim_snippet(message.text, limit)
+                )
                 if not snippet:
                     continue
                 pins.append(
                     {
-                        "kind": USER_MESSAGE_PIN_KIND,
+                        "kind": OWL_EXCERPT_KIND if self.owned_owl else USER_MESSAGE_PIN_KIND,
                         "text": snippet,
+                        **(
+                            {"_owl_source_id": message.owl_source_id}
+                            if message.owl_source_id and snippet == message.text
+                            else {}
+                        ),
                         "source": {
+                            **(
+                                {"truncated": True}
+                                if self.owned_owl and len(message.text) > limit
+                                else {}
+                            ),
                             "history_path": history_rel_path,
                             "idx_range": [message.index, message.index],
                         },
@@ -2573,7 +2756,8 @@ class ConversationCompactor:
         ordered = sorted(pins, key=_pin_age)  # stable: equal ages keep list order
         latest_by_text: dict[str, dict[str, Any]] = {}
         for pin in ordered:
-            key = _normalize_pin_text(str(pin.get("text") or ""))
+            text = str(pin.get("text") or "")
+            key = text if pin.get("kind") == OWL_EXCERPT_KIND else _normalize_pin_text(text)
             if not key:
                 continue
             latest_by_text.pop(key, None)
@@ -2582,20 +2766,18 @@ class ConversationCompactor:
         if len(kept) > self._settings.max_pins:
             kept = kept[-self._settings.max_pins :]
 
-        token_limit = (
-            max(
-                self._settings.max_pins_chars // _PIN_CHARS_PER_TOKEN,
-                int(budget_tokens * _PINS_MAX_BUDGET_SHARE),
-            )
-            if budget_tokens
-            else None
-        )
+        token_limit = None
+        if budget_tokens:
+            token_limit = int(budget_tokens * _PINS_MAX_BUDGET_SHARE)
+            # Owl excerpts share the window with the host's instructions and
+            # tools. A fixed minimum can exceed the remaining room after a
+            # switch to a smaller model, even with no older turns left to fold.
+            if not self.owned_owl:
+                token_limit = max(
+                    token_limit, self._settings.max_pins_chars // _PIN_CHARS_PER_TOKEN
+                )
         while kept:
-            payload = json.dumps(
-                {"pins": [self._public_pin(pin) for pin in kept]},
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
+            payload = self._pin_payload(kept)
             if len(payload) <= self._settings.max_pins_chars and (
                 token_limit is None or estimate_tokens(payload) <= token_limit
             ):
@@ -2634,11 +2816,14 @@ class ConversationCompactor:
         # Candidates already tried on the conversation as it stands, without gain.
         tried = 0
 
+        private = isinstance(request_messages_builder, PrivateToolStep)
+        local_builder = _local_builder(request_messages_builder)
         while True:
-            budget = self._input_budget(main_model)
+            meta = self._model_registry.get(main_model)
+            budget = self._input_budget(main_model, meta)
             provider_request_messages = self._provider_request_messages(
                 working,
-                request_messages_builder=request_messages_builder,
+                request_messages_builder=local_builder,
             )
             capacity_ratio = self._request_capacity_ratio(provider_request_messages, tool_list)
             request_has_media = request_contains_media(provider_request_messages)
@@ -2683,8 +2868,36 @@ class ConversationCompactor:
                 if self._settings.cache_aware_compaction
                 else used_tokens
             )
-            trigger_tokens = int(budget * adjusted_trigger_ratio)
-            target_tokens = int(budget * self._settings.target_ratio)
+            # A continued generation may include extensive hidden thinking.
+            # Carry its measured size only while the same history remains intact.
+            anchor = self.request_measurement
+            projected = False
+            if (
+                anchor
+                and anchor.generated_tokens
+                and anchor.matches_route(
+                    requested_model=main_model,
+                    provider_key=self._calibration_filters.get("provider_key"),
+                    protocol=self._calibration_filters.get("protocol"),
+                    base_url_host=self._calibration_filters.get("base_url_host"),
+                )
+            ):
+                kind = anchor.projection_kind(messages=working, tool_list=tool_list)
+                if kind:
+                    projection = anchor.projected_tokens(kind, used_tokens, working)
+                    projected = projection > comparison_tokens
+                    comparison_tokens = max(comparison_tokens, projection)
+            # Measure the trigger against the window once. The input budget already
+            # leaves generation headroom and remains the upper bound for custom settings.
+            window = min(
+                input_window(meta),
+                self._learned_input_ceilings.get(main_model, meta.context_window_tokens),
+            )
+            # Scale both thresholds together if a large custom margin binds first.
+            scale = min(window, budget / self._settings.trigger_ratio)
+            configured_trigger = min(budget, int(scale * self._settings.trigger_ratio))
+            trigger_tokens = min(configured_trigger, int(scale * adjusted_trigger_ratio))
+            target_tokens = int(scale * self._settings.target_ratio)
             input_measurement: InputTokenCount | None = None
             # Client-owned measurement is reserved for the policy-defined
             # uncertainty band between target and trigger. Native transports can
@@ -2696,7 +2909,9 @@ class ConversationCompactor:
                 or hard_pressure
                 or request_has_media
             )
-            if self._input_token_counter is not None and input_measurement_required:
+            # A native count can be a second network request. A private projection
+            # is for local sizing and the authorized main model dispatch only.
+            if not private and self._input_token_counter is not None and input_measurement_required:
                 try:
                     input_measurement = self._input_token_counter(
                         provider_request_messages,
@@ -2726,12 +2941,21 @@ class ConversationCompactor:
                     else 1.0
                 ),
             )
+            if projected and input_measurement is None:
+                comparison_source = UsageSource.MIXED.value
             media_input_uncertain = request_has_media and (
                 input_measurement is None
                 or input_measurement.confidence != UsageConfidence.AUTHORITATIVE
             )
             effective_trigger_tokens = (
                 min(trigger_tokens, target_tokens) if media_input_uncertain else trigger_tokens
+            )
+            # Reuse the complete provider projection, including transient notes, schemas
+            # and any authoritative count. A fallback or learned trigger is not a hard cap.
+            self.owl_input_over_budget = (
+                self.owned_owl
+                and comparison_tokens > budget
+                and self.exceeds_declared_input_limit(main_model, comparison_tokens)
             )
             # A compaction costs a model call, and afterwards the provider
             # reads the whole conversation again, so each one has to buy room
@@ -2740,7 +2964,7 @@ class ConversationCompactor:
             # trigger (and never below half the target). Without this a
             # trigger lowered to just above the target, or to the target
             # itself for a picture, meant a compaction at every step.
-            configured_distance = max(0, int(budget * self._settings.trigger_ratio) - target_tokens)
+            configured_distance = configured_trigger - target_tokens
             cut_to_tokens = min(
                 target_tokens,
                 max(target_tokens // 2, effective_trigger_tokens - configured_distance),
@@ -2796,8 +3020,34 @@ class ConversationCompactor:
             ):
                 return working, changed
 
+            # A pending private batch is indivisible until the main model sees it.
+            # Even under hard pressure only earlier bundles are eligible for a fold.
+            eligible = working
+            if private:
+                for index in reversed(range(len(working))):
+                    if self._assistant_has_tool_calls(working[index]):
+                        eligible = working[:index]
+                        break
             # Envelope pressure can arrive well before the advertised token window.
-            hard_pressure = hard_pressure or capacity_ratio >= 1.0
+            if self.owl_input_over_budget:
+                # Folding unrelated history cannot fix an oversized current request.
+                prefix = self.state.pinned_prefix_len
+                active = self._active_request_index(eligible, scan_start=prefix)
+                if (
+                    active is not None
+                    and comparison_confidence != UsageConfidence.AUTHORITATIVE.value
+                ):
+                    minimum = self._provider_request_messages(
+                        eligible[:prefix]
+                        + eligible[active : self._request_end(eligible, active)]
+                        + working[len(eligible) :],
+                        request_messages_builder=local_builder,
+                    )
+                    if estimate_request_tokens(minimum, tool_list) > self._advertised_input_budget(
+                        main_model
+                    ):
+                        return working, changed
+            hard_pressure = hard_pressure or capacity_ratio >= 1.0 or self.owl_input_over_budget
             execution_chunk_plans: list[_ChunkPlan] | None = None
             chunk_plan: _ChunkPlan | None
             protected_prefix_len = prefix_shape.protected_prefix_message_count
@@ -2818,7 +3068,7 @@ class ConversationCompactor:
             chosen = next(
                 itertools.islice(
                     self._candidate_plans(
-                        working,
+                        eligible,
                         protected_prefix_len=protected_prefix_len,
                         budget_tokens=budget,
                         tokens_to_free=(
@@ -2928,9 +3178,13 @@ class ConversationCompactor:
                     separators=(",", ":"),
                     ensure_ascii=False,
                 )
+                retention = retained_history(
+                    working, preview.updated_messages, self.state.history_chunk_index
+                )
                 self._store.append(
                     "conversation_summary_updated",
                     {
+                        **({"owl_retention": retention} if retention else {}),
                         "summary_bytes": len(summary_json.encode("utf-8")),
                         "history_chunk_index": self.state.history_chunk_index,
                         "history_path": history_rel_path,
@@ -2939,10 +3193,13 @@ class ConversationCompactor:
                         "pins_count": len(self.state.pins),
                         "dropped_without_summary_update": preview.dropped_without_summary,
                         "active_conversation_messages": deepcopy(
-                            preview.updated_messages[self.state.pinned_prefix_len :]
+                            self._archived_messages(
+                                preview.updated_messages[self.state.pinned_prefix_len :]
+                            )
                         ),
                     },
                 )
+                self.owl_retention = retention
                 working = preview.updated_messages
                 changed = True
                 forced_once = True
@@ -2956,15 +3213,30 @@ class ConversationCompactor:
             predicted_history_rel_path = self.artifact_display_reference(next_history_path)
 
             compactor_budget = self._compactor_request_budget(ratio=0.85)
-            prepared_chunk = self._prepare_chunk_messages_for_compactor(
-                chunk_messages,
-                compactor_budget,
-            )
-            prompt_messages = self._build_compactor_messages(
-                existing_summary=self.state.summary,
-                prepared_chunk_messages=prepared_chunk,
-                focus=focus,
-            )
+            while True:
+                prepared_chunk = self._prepare_chunk_messages_for_compactor(
+                    chunk_messages, 0 if self.owned_owl else compactor_budget
+                )
+                prompt_messages = self._build_compactor_messages(
+                    existing_summary=self.state.summary,
+                    prepared_chunk_messages=prepared_chunk,
+                    focus=focus,
+                )
+                if (
+                    not self.owned_owl
+                    or estimate_request_tokens(prompt_messages, None) <= compactor_budget
+                ):
+                    break
+                # A switch to a smaller window can make the old turns too large even
+                # for the summarizer. Shorten the range, never the evidence inside it.
+                spans = chunk_plan.spans[: len(chunk_plan.spans) // 2]
+                if not spans or not self._cut_is_closed(working, chunk_plan.start, spans[-1].end):
+                    self._store.append(
+                        "compaction_warning", {"warning": "owl_exchange_over_summary_budget"}
+                    )
+                    return working, changed
+                chunk_plan = replace(chunk_plan, end=spans[-1].end, spans=spans)
+                chunk_messages = working[chunk_plan.start : chunk_plan.end]
             prefix_request = (
                 None
                 if hard_pressure
@@ -2987,9 +3259,13 @@ class ConversationCompactor:
 
             if new_summary is None:
                 retry_budget = self._compactor_request_budget(ratio=0.60)
-                retry_chunk = self._prepare_chunk_messages_for_compactor(
-                    chunk_messages,
-                    retry_budget,
+                retry_chunk = (
+                    prepared_chunk
+                    if self.owned_owl
+                    else self._prepare_chunk_messages_for_compactor(
+                        chunk_messages,
+                        retry_budget,
+                    )
                 )
                 retry_prompt_messages = self._build_compactor_messages(
                     existing_summary=self.state.summary,
@@ -3040,7 +3316,7 @@ class ConversationCompactor:
                 )
                 provider_updated_messages = self._provider_request_messages(
                     updated_messages,
-                    request_messages_builder=request_messages_builder,
+                    request_messages_builder=local_builder,
                 )
                 new_used_tokens = estimate_request_tokens(provider_updated_messages, tool_list)
                 if new_used_tokens < used_tokens:
@@ -3067,31 +3343,36 @@ class ConversationCompactor:
                 return working, changed
             history_rel_path = self.artifact_display_reference(artifact_commit.history_path)
             self.state.history_chunk_index = artifact_commit.history_chunk_index
-            self.state.summary = deepcopy(new_summary)
-            self.state.pins = deepcopy(next_pins)
-            self.state.memory_message_index = trial_state.memory_message_index
-            self.state.pins_message_index = trial_state.pins_message_index
             summary_json = json.dumps(new_summary, separators=(",", ":"), ensure_ascii=False)
+            retention = retained_history(working, updated_messages, self.state.history_chunk_index)
             self._store.append(
                 "conversation_summary_updated",
                 {
+                    **({"owl_retention": retention} if retention else {}),
                     "summary_bytes": len(summary_json.encode("utf-8")),
                     "history_chunk_index": self.state.history_chunk_index,
                     "history_path": history_rel_path,
                     "chunk_strategy": chunk_plan.strategy,
                     "recent_tail_share_kept": tail_kept,
-                    "pins_count": len(self.state.pins),
+                    "pins_count": len(next_pins),
                     # Of this step's user-side messages, how many were not
                     # pinned (to keep the step's gain, or at a limit).
                     "pins_left_to_summary": len(new_pins)
                     - sum(any(pin is new for new in new_pins) for pin in next_pins),
                     "dropped_without_summary_update": False,
                     "active_conversation_messages": deepcopy(
-                        updated_messages[self.state.pinned_prefix_len :]
+                        self._archived_messages(updated_messages[self.state.pinned_prefix_len :])
                     ),
                 },
             )
 
+            # Reserve the archive index even if the event write fails. A live retry must
+            # see the same last committed memory as a process reopening this session.
+            self.state.summary = deepcopy(new_summary)
+            self.state.pins = deepcopy(next_pins)
+            self.state.memory_message_index = trial_state.memory_message_index
+            self.state.pins_message_index = trial_state.pins_message_index
+            self.owl_retention = retention
             working = updated_messages
             changed = True
             forced_once = True
@@ -3194,11 +3475,26 @@ class ConversationCompactor:
             self.compactions_applied += 1
         return result
 
-    def _input_budget(self, main_model: str) -> int:
-        budget = compute_input_budget(
-            self._model_registry.get(main_model),
+    def exceeds_declared_input_limit(self, main_model: str, tokens: int) -> bool:
+        meta = self._model_registry.get(main_model)
+        if meta.field_sources.get("context_window_tokens") == "fallback":
+            return (
+                meta.max_input_tokens is not None
+                and tokens > meta.max_input_tokens - meta.input_counting_margin
+            )
+        return tokens > self._advertised_input_budget(main_model)
+
+    def _advertised_input_budget(self, main_model: str, meta: ModelMeta | None = None) -> int:
+        return compute_input_budget(
+            meta if meta is not None else self._model_registry.get(main_model),
             safety_margin=self._settings.safety_margin_tokens,
+            requested_output_tokens=planned_output_limit(
+                self._main_client, main_model, stream=self._main_stream
+            ),
         )
+
+    def _input_budget(self, main_model: str, meta: ModelMeta | None = None) -> int:
+        budget = self._advertised_input_budget(main_model, meta)
         learned = self._learned_input_ceilings.get(main_model)
         return min(budget, learned) if learned else budget
 
@@ -3294,17 +3590,15 @@ class ConversationCompactor:
     ) -> bool:
         """Verify that a rebuilt request fits the model's usable input budget."""
 
+        private = isinstance(request_messages_builder, PrivateToolStep)
         provider_messages = self._provider_request_messages(
             messages,
-            request_messages_builder=request_messages_builder,
+            request_messages_builder=_local_builder(request_messages_builder),
         )
         capacity_ratio = self._request_capacity_ratio(provider_messages, tool_list)
         request_has_media = request_contains_media(provider_messages)
-        model_meta = self._model_registry.get(main_model)
-        budget = compute_input_budget(
-            model_meta,
-            safety_margin=self._settings.safety_margin_tokens,
-        )
+        # A retry checks the actual reservation, without the learned trigger ceiling.
+        budget = self._advertised_input_budget(main_model)
         local_used_tokens = estimate_request_tokens(provider_messages, tool_list)
         calibration = self._usage_summary.recent_calibration_snapshot(
             requested_model=main_model,
@@ -3326,7 +3620,7 @@ class ConversationCompactor:
             ratio = 1.0
         calibrated_used_tokens = math.ceil(local_used_tokens * max(1.0, ratio))
         counted: InputTokenCount | None = None
-        if self._input_token_counter is not None:
+        if not private and self._input_token_counter is not None:
             try:
                 counted = self._input_token_counter(provider_messages, tool_list)
             except (DeadlineExhausted, CooperativeCancellationError):

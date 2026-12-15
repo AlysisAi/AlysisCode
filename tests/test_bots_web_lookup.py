@@ -12,6 +12,7 @@ from alysis_code.bots.store import Conflict, Store
 from alysis_code.cancellation import EventCancellationToken
 from alysis_code.llm.types import LLMResponse, LLMUsage, ToolCall
 from alysis_code.tools import web as web_tool
+from alysis_code.tools import web_search as shared_search
 from alysis_code.tools import web_search_ddgs
 
 
@@ -43,7 +44,7 @@ def test_search_results_are_titles_addresses_and_short_snippets(monkeypatch):
             ]
         }
 
-    monkeypatch.setattr(web_search_ddgs, "ddgs_search", search)
+    monkeypatch.setattr(shared_search, "ddgs_search", search)
     found = web_lookup.web_search("Αθήνα πληθυσμός", 3)
     assert [r["url"] for r in found["results"]] == [
         "https://example.org/a",
@@ -56,7 +57,7 @@ def test_a_failed_search_tells_the_owl_what_to_try(monkeypatch):
     def search(**kwargs):
         raise web_search_ddgs.DdgsSearchError("boom")
 
-    monkeypatch.setattr(web_search_ddgs, "ddgs_search", search)
+    monkeypatch.setattr(shared_search, "ddgs_search", search)
     with pytest.raises(Conflict, match="other wording"):
         web_lookup.web_search("anything", 5)
 
@@ -82,7 +83,6 @@ def test_pages_are_read_whole_up_to_the_limit_and_by_their_content(monkeypatch):
     assert seen == {
         "url": "https://example.org/start",
         "max_chars": 5000,
-        "truncate_oversized": True,
         "main_content": True,
         "include_links": True,
         "max_bytes": 6_000_000,
@@ -200,3 +200,39 @@ def test_a_pdf_is_read_as_its_pages_text():
         web_tool._pdf_text(buffer.getvalue(), truncated=True)
     with pytest.raises(web_tool.WebFetchError, match="could not be opened"):
         web_tool._pdf_text(b"%PDF-1.4 not really", truncated=False)
+
+
+def test_only_page_reads_remain_without_ddgs(monkeypatch):
+    from alysis_code.bots import independent_workers, owl_toolset
+
+    monkeypatch.setattr(web_search_ddgs, "ddgs_package_available", lambda: False)
+    assert web_lookup.web_tool_names() == ["web_fetch"]
+    assert independent_workers.worker_tools({"config": {"files_enabled": False}}) == ["web_fetch"]
+    names = owl_toolset.tool_names(
+        owl_toolset.Turn(
+            answers_person=True,
+            tool_calling=True,
+            web_lookup=web_lookup.web_tools_available(),
+            web_fetch=web_lookup.web_fetch_available(),
+        )
+    )
+    assert "web_fetch" in names and "web_search" not in names and "research_helpers" not in names
+    monkeypatch.setenv("ALYSIS_WEB_TOOLS", "off")
+    assert web_lookup.web_tool_names() == []
+
+
+def test_legacy_search_uses_shared_ddgs_even_with_an_adapter_override(monkeypatch):
+    monkeypatch.setenv("ALYSIS_WEB_SEARCH_ADAPTER", "unknown")
+    monkeypatch.setattr(
+        web_search_ddgs,
+        "_default_text_search",
+        lambda *a, **k: [
+            {"href": "/go/v1/no-target"},
+            {"href": "/l/?uddg=https%3A%2F%2Fnews.example%2F"},
+        ],
+    )
+    assert web_lookup.web_search("noticias", 3)["results"] == [
+        {"url": "https://news.example/", "title": ""}
+    ]
+    monkeypatch.setattr(web_search_ddgs, "_default_text_search", lambda *a, **k: [])
+    assert "Try" in web_lookup.web_search("noticias", 3)["note"]

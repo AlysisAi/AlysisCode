@@ -219,6 +219,19 @@ def test_stop_interrupts_in_flight_operation_and_viewer_never_queues(pipe_comput
     assert not thread.is_alive() and isinstance(errors[0], CooperativeCancellationError)
 
 
+def test_focus_area_reads_numeric_fields_without_decoding_other_output(monkeypatch):
+    worker = Computer.__new__(Computer)
+    worker.env = {}
+
+    def geometry(*args, **kwargs):
+        return subprocess.CompletedProcess(
+            args, 0, stdout=b"OTHER=\xff\nX=-3\nY=5\nWIDTH=80\nHEIGHT=40\n"
+        )
+
+    monkeypatch.setattr(subprocess, "run", geometry)
+    assert worker.focus_area() == (0, 5, 77, 45)
+
+
 @pytest.fixture
 def worker():
     worker = Computer.__new__(Computer)
@@ -230,6 +243,7 @@ def worker():
     worker.move_pointer = lambda x, y: worker.calls.append(("move", x, y))
     worker.paste_text = lambda text: worker.calls.append(("paste", text))
     worker.observe = lambda: {"frame_id": "new", "png": "image"}
+    worker.focus_area = lambda: None  # no front window known: the whole screen counts
     return worker
 
 
@@ -260,6 +274,121 @@ def test_waiting_for_pixels_never_extends_original_frame_age(worker, monkeypatch
     with pytest.raises(Rejected, match="pixels changed"):
         worker.dispatch("click", {"frame_id": "frame", "x": 20, "y": 20})
     assert worker.calls == [] and worker.frame is None
+
+
+class _FakeX11:
+    """libX11 for key names, without a display."""
+
+    def __init__(self):
+        self.XStringToKeysym = lambda _name: 1
+
+
+def _screen(*marks):
+    """A desktop-sized screen image with small squares painted at ``marks``."""
+    import io
+
+    from PIL import Image
+
+    image = Image.new("RGB", (1280, 800), "white")
+    for x, y in marks:
+        image.paste((200, 0, 0), (x, y, x + 6, y + 6))
+    out = io.BytesIO()
+    image.save(out, format="PNG")
+    return out.getvalue()
+
+
+def test_a_change_away_from_where_a_click_acts_does_not_stop_it(worker):
+    # The dock's clock ticked at the bottom of the screen after the look; the click is far above.
+    worker.frame = ("frame", time.monotonic(), _screen())
+    worker.capture = lambda: _screen((1240, 790))
+    result = worker.dispatch("click", {"frame_id": "frame", "x": 300, "y": 200})
+    assert result["dispatched"] and ("move", 300, 200) in worker.calls
+
+
+def test_a_change_where_a_click_acts_still_stops_it(worker):
+    worker.frame = ("frame", time.monotonic(), _screen())
+    worker.capture = lambda: _screen((310, 205))
+    with pytest.raises(Rejected, match="pixels changed"):
+        worker.dispatch("click", {"frame_id": "frame", "x": 300, "y": 200})
+    assert worker.calls == []
+
+
+@pytest.mark.parametrize("operation", ["key", "type"])
+def test_keys_and_text_check_the_front_window_they_go_to(worker, monkeypatch, operation):
+    arguments = {"keys": ["Return"]} if operation == "key" else {"text": "Μουσείο Πράδο"}
+    monkeypatch.setattr("ctypes.CDLL", lambda _name: _FakeX11())
+    worker.focus_area = lambda: (0, 0, 1280, 760)
+    # The clock below the front window changed: the key still goes.
+    worker.frame = ("frame", time.monotonic(), _screen())
+    worker.capture = lambda: _screen((1240, 780))
+    assert worker.dispatch(operation, {"frame_id": "frame", **arguments})["dispatched"]
+    # A change inside the front window stops it.
+    worker.calls.clear()
+    worker.frame = ("frame", time.monotonic(), _screen())
+    worker.capture = lambda: _screen((640, 400))
+    with pytest.raises(Rejected, match="pixels changed"):
+        worker.dispatch(operation, {"frame_id": "frame", **arguments})
+    assert worker.calls == []
+
+
+def test_without_a_front_window_to_tell_the_whole_screen_must_match(worker, monkeypatch):
+    monkeypatch.setattr("ctypes.CDLL", lambda _name: _FakeX11())
+    worker.focus_area = lambda: None
+    worker.frame = ("frame", time.monotonic(), _screen())
+    worker.capture = lambda: _screen((1240, 780))
+    with pytest.raises(Rejected, match="pixels changed"):
+        worker.dispatch("key", {"frame_id": "frame", "keys": ["Return"]})
+    assert worker.calls == []
+
+
+def test_the_computers_fixed_reason_reaches_the_host_and_quoted_text_does_not(pipe_computer):
+    for fixed in (True, False):
+        computer = pipe_computer(
+            "import json, sys\n"
+            "request = json.loads(sys.stdin.readline())\n"
+            "print(json.dumps({'id': request['id'], 'error': 'Supply one to four X11 key names.'"
+            + (", 'fixed': True" if fixed else "")
+            + "}), flush=True)\n"
+            "import time; time.sleep(30)"
+        )
+        with pytest.raises(DesktopError) as refused:
+            computer.call("owner", "key", {"keys": []})
+        assert refused.value.fixed_reason is fixed
+        computer.close()
+
+
+def test_the_guest_marks_its_own_words_and_never_a_quoted_error():
+    import io as _io
+    import json as _json
+    import sys as _sys
+
+    from alysis_code.bots import desktop_worker
+
+    class Guest:
+        processes = ()
+
+        def dispatch(self, operation, _arguments):
+            if operation == "check_file_result":
+                raise desktop_worker.Quoting("Invalid document: <contents>")
+            raise desktop_worker.NotSent("Desktop pixels changed; observe again.")
+
+    replies = []
+    for operation in ("click", "check_file_result"):
+        stdin = _io.BytesIO(
+            (
+                _json.dumps({"id": operation, "operation": operation, "arguments": {}}) + "\n"
+            ).encode()
+        )
+        stdout = _io.StringIO()
+        old_in, old_out = _sys.stdin, _sys.stdout
+        _sys.stdin, _sys.stdout = _io.TextIOWrapper(stdin), stdout
+        try:
+            desktop_worker.serve(Guest())
+        finally:
+            _sys.stdin, _sys.stdout = old_in, old_out
+        replies.append(_json.loads(stdout.getvalue()))
+    assert replies[0]["fixed"] is True and replies[0]["error_type"] == "DesktopNotSent"
+    assert "fixed" not in replies[1]
 
 
 def test_observation_waits_for_actual_focus_paint_without_combining_frames(worker, monkeypatch):
@@ -454,3 +583,22 @@ def test_selective_stop_never_escalates_and_confirms_actual_exit(monkeypatch, ru
     assert computer.frame is None
     with pytest.raises(Rejected, match="not found"):
         computer.dispatch("stop_process", {"process_id": "unowned"})
+
+
+@pytest.mark.parametrize(("error_type", "not_sent"), [("DesktopNotSent", True), (None, False)])
+def test_the_workers_word_that_nothing_was_sent_reaches_the_host(
+    pipe_computer, error_type, not_sent
+):
+    from alysis_code.bots.desktop_linux import DesktopNotSent
+
+    extra = f', "error_type": "{error_type}"' if error_type else ""
+    computer = pipe_computer(
+        "import json, sys\n"
+        "request = json.loads(sys.stdin.readline())\n"
+        "print(json.dumps({'id': request['id'], 'error': 'Desktop frame expired or was used; "
+        "observe again. No input was sent.'" + extra.replace('"', "'") + "}), flush=True)\n"
+        "import time; time.sleep(30)"
+    )
+    with pytest.raises(DesktopError) as refused:
+        computer.call("owner", "click", {"x": 1, "y": 1})
+    assert isinstance(refused.value, DesktopNotSent) is not_sent

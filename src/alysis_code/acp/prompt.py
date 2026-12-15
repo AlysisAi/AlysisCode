@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -44,49 +45,84 @@ class Prompt:
     images: tuple[PromptImage, ...]
     # Text the host added for the model only, apart from the person's request, in prompt order.
     context: tuple[str, ...] = ()
+    history: str = ""
+    attachments: str = ""
 
 
-def read_prompt(blocks: Any) -> Prompt:
+def read_prompt(blocks: Any, *, owl: bool = False) -> Prompt:
     """The prompt's request, its context and its images. A prompt may be images alone.
 
-    A prompt with context but no words of the person's is read whole as the request, as a prompt
-    without context is, so it still runs.
+    A plain ACP prompt of context alone runs as a request. Owls always separate file content
+    and host context, including on turns where the person attached something without typing.
     """
     if not isinstance(blocks, list) or not blocks:
         raise invalid_params("prompt must be a non-empty list of content blocks.")
-    images = tuple(
-        _image(block, index=index)
+    image_blocks = [
+        (index, block)
         for index, block in enumerate(blocks)
         if isinstance(block, Mapping) and block.get("type") == "image"
-    )
-    if len(images) > MAX_PROMPT_IMAGES:
+    ]
+    if len(image_blocks) > MAX_PROMPT_IMAGES:
         raise invalid_params(f"A prompt takes at most {MAX_PROMPT_IMAGES} images.")
+    images = tuple(_image(block, index=index) for index, block in image_blocks)
     # Read whole first, so a malformed block is named by its place in the prompt.
     whole = prompt_text(blocks, allow_empty=bool(images))
-    marked = [isinstance(block, Mapping) and is_context_block(block) for block in blocks]
+    marked = [
+        is_context_block(block) or (owl and block["type"] in {"resource", "resource_link"})
+        for block in blocks
+    ]
     request = [block for block, context in zip(blocks, marked, strict=True) if not context]
-    if not any(marked) or not _has_words(request):
+    if not any(marked):
         return Prompt(text=whole, images=images)
-    context = tuple(
-        part
-        for part in (
-            _part(block, index=index)
-            for index, (block, is_context) in enumerate(zip(blocks, marked, strict=True))
-            if is_context
-        )
-        if part.strip()
-    )
-    if sum(len(part) for part in context) > MAX_PROMPT_CHARS:
-        raise invalid_params("The prompt's context is too long.")
+    if not images and not _has_words(request):
+        if not owl:
+            return Prompt(text=whole, images=images)
+        if not any(block["type"] in {"resource", "resource_link"} for block in blocks):
+            raise invalid_params("The prompt has only context and no request.")
+        request = [{"type": "text", "text": "[Files attached without a written request.]"}]
+    context: list[str] = []
+    history = ""
+    attachments = ""
+    for index, (block, is_context) in enumerate(zip(blocks, marked, strict=True)):
+        if not is_context:
+            continue
+        part = _part(block, index=index)
+        if not part.strip():
+            continue
+        meta = block.get("_meta")
+        flags = meta.get("alysis") if isinstance(meta, Mapping) else None
+        if (
+            owl
+            and block["type"] == "text"
+            and isinstance(flags, Mapping)
+            and flags.get("owlHistory") is True
+        ):
+            if history:
+                raise invalid_params("A prompt can carry only one conversation history.")
+            history = part
+        else:
+            context.append(part)
+            if (
+                owl
+                and block["type"] == "text"
+                and block["annotations"]["audience"] == ["assistant"]
+                and isinstance(flags, Mapping)
+                and flags.get("owlAttachments") is True
+            ):
+                attachments = part
     return Prompt(
-        text=prompt_text(request, allow_empty=bool(images)), images=images, context=context
+        text=prompt_text(request, allow_empty=bool(images)),
+        images=images,
+        context=tuple(context),
+        history=history,
+        attachments=attachments,
     )
 
 
 def is_context_block(block: Mapping[str, Any]) -> bool:
-    """Whether a text or embedded-resource block is meant for the model only: its annotations name
+    """Whether a text or resource block is meant for the model only: its annotations name
     an audience without the user."""
-    if block.get("type") not in {"text", "resource"}:
+    if block.get("type") not in {"text", "resource", "resource_link"}:
         return False
     annotations = block.get("annotations")
     audience = annotations.get("audience") if isinstance(annotations, Mapping) else None
@@ -153,7 +189,7 @@ def _part(block: Mapping[str, Any], *, index: int) -> str:
 def _image(block: Mapping[str, Any], *, index: int) -> PromptImage:
     mime_type = block.get("mimeType")
     data = block.get("data")
-    if mime_type not in PROMPT_IMAGE_TYPES:
+    if not isinstance(mime_type, str) or mime_type not in PROMPT_IMAGE_TYPES:
         raise invalid_params(
             f"prompt[{index}] is an image of a type the agent doesn't take; use PNG, JPEG, GIF or WebP."
         )
@@ -167,6 +203,8 @@ def _image(block: Mapping[str, Any], *, index: int) -> PromptImage:
         raise invalid_params(f"prompt[{index}] has image data that isn't base64.") from exc
     if not raw:
         raise invalid_params(f"prompt[{index}] needs the image's data.")
+    if len(raw) > MAX_PROMPT_IMAGE_BYTES:
+        raise invalid_params(f"prompt[{index}] is an image over {MAX_PROMPT_IMAGE_BYTES} bytes.")
     if not _looks_like(str(mime_type), raw):
         raise invalid_params(f"prompt[{index}] is not the {mime_type} image it says it is.")
     return PromptImage(mime_type=str(mime_type), data=raw)
@@ -205,7 +243,6 @@ def _embedded_resource(block: Mapping[str, Any], *, index: int) -> str:
     if not isinstance(text, str):
         # A binary (blob) resource has no text to read; it is referred to by its address.
         return uri
-    fence = "```"
-    while fence in text:
-        fence += "`"
+    longest = max((m.end() - m.start() for m in re.finditer(r"`{3,}", text)), default=2)
+    fence = "`" * (longest + 1)
     return f"{uri}\n{fence}\n{text}\n{fence}"

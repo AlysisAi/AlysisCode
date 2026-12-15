@@ -78,6 +78,10 @@ def _read_marks(path: Path) -> dict[str, Any]:
         return {}
     try:
         info = os.fstat(fd)
+        # Some systems lack O_NOFOLLOW. Only trust the regular file at this exact path.
+        entry = path.lstat()
+        if not stat.S_ISREG(entry.st_mode) or not os.path.samestat(entry, info):
+            return {}
         if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_READ_MARKS_BYTES:
             return {}
         with os.fdopen(fd, "rb") as handle:

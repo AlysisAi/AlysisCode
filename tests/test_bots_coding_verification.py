@@ -1,6 +1,7 @@
 """Fixture sessions test receipt/repair semantics; real Linux coverage is separate."""
 
 import shlex
+import subprocess
 import sys
 import threading
 from types import SimpleNamespace
@@ -112,12 +113,18 @@ def test_independent_failure_repairs_once_without_resetting_budget(
                 returncode=next(responses), stdout="real receipt fixture", stderr=""
             )
 
+    class RunningJob:
+        # A cold start can cross the monitor's first status check.
+        def post(self, path):
+            assert path == f"jobs/{job['id']}/status"
+            return {"status": "running"}
+
     monkeypatch.setattr(coding_worker, "make_session", lambda *args: Session())
     result = coding_worker.execute(
         job,
         workspace=workspace,
         state=state,
-        broker=None,
+        broker=RunningJob(),
         settings={"verify": []},
         stop=threading.Event(),
         runner=Runner(),
@@ -192,7 +199,8 @@ def test_final_real_checks_refresh_stale_evidence_without_overriding_completion(
     from alysis_code.run_outcome import task_outcome_record
     from alysis_code.sandbox_runner import HostShellRunner
 
-    command = shlex.quote(sys.executable) + " -m unittest discover -v"
+    args = [sys.executable, "-m", "unittest", "discover", "-v"]
+    command = subprocess.list2cmdline(args) if sys.platform == "win32" else shlex.join(args)
     if test_body:
         (tmp_path / "test_final.py").write_text(
             "import unittest\nclass FinalCheck(unittest.TestCase):\n"

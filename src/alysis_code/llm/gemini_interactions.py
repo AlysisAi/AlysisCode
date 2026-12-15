@@ -10,6 +10,7 @@ import httpx
 from ..branding import env_get
 from ..error_text import sanitize_error_text_for_output
 from ..provider_telemetry import ProviderCallTelemetryRecorder
+from ..request_estimation import estimate_provider_payload_tokens
 from .base import input_token_count_request, scoped_input_token_counter
 from .cancellable_http import provider_httpx_client
 from .error_metadata import apply_provider_error_metadata
@@ -24,6 +25,7 @@ from .metadata import (
     merge_canonical_headers,
     stamp_response_for_route,
 )
+from .output_limit import DeclaredOutputLimit, fit_request_output
 from .protocols import reasoning_trace_callback
 from .provider_limits import (
     DEFAULT_PROVIDER_CONCURRENCY_CAPS,
@@ -74,7 +76,7 @@ def gemini_interactions_disabled_message() -> str:
     )
 
 
-class GeminiInteractionsClient:
+class GeminiInteractionsClient(DeclaredOutputLimit):
     """Minimal text-only prototype for Google's beta Gemini Interactions API."""
 
     usage_contract = UsageContract(
@@ -289,8 +291,13 @@ class GeminiInteractionsClient:
                 generation_config["temperature"] = float(temperature)
             elif self.temperature is not None:
                 generation_config["temperature"] = self.temperature
+        if max_tokens is None:
+            max_tokens = self.declared_output_limit_for_model()
         if max_tokens is not None:
-            generation_config["max_output_tokens"] = int(max_tokens)
+            max_tokens = fit_request_output(
+                self, int(max_tokens), estimate_provider_payload_tokens({"input": prompt})
+            )
+            generation_config["max_output_tokens"] = max_tokens
         if on_reasoning_delta is not None and self._thinking_summaries_supported is not False:
             generation_config["thinking_summaries"] = "auto"
         if generation_config:

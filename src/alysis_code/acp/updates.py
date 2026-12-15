@@ -5,7 +5,8 @@ What is sent:
 - the assistant's text (top-level only; a subagent reports back through its tool result) as
   ``agent_message_chunk``;
 - the provider's reasoning display text as ``agent_thought_chunk``;
-- each tool call as ``tool_call``, then ``tool_call_update`` when it ends.
+- each tool call as ``tool_call``, then ``tool_call_update`` when it ends;
+- the plan, whenever the model changes it, as ACP's ``plan`` update (``plan_update.py``).
 
 ACP v1 cannot take back text already sent. When a provider restarts a streamed answer, the
 retried text is held: if it repeats what was sent and goes on, only the new part is sent; if it
@@ -32,7 +33,9 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from ..agent.plan_state import PLAN_UPDATED_EVENT
 from ..ide.activity_events import tool_activity
+from .plan_update import acp_plan_update
 
 # Engine activity kinds as ACP tool kinds (read, edit, delete, move, search, execute, think,
 # fetch, switch_mode, other).
@@ -51,13 +54,52 @@ _PATH_KINDS = frozenset({"read", "edit", "delete", "move"})
 MAX_TOOL_TEXT_CHARS = 4000
 REPLY_CHECK_EVENT = "reply_check"
 REPLY_CHECK_TITLE = "Checking the answer against what was done"
+_INTERNAL_TRACE = {"alysis": {"traceVisibility": "internal"}}
+_INTERNAL_TOOLS = frozenset(
+    {
+        "reply_check",
+        "update_plan",
+        "write_plan",
+        "todo_write",
+        "todowrite",
+        "think",
+        "list_memories",
+        "read_memory",
+        "memory_history",
+        "memory_source_read",
+        "search_history",
+        "read_message",
+        "read_working_note",
+        "search_working_notes",
+        "save_working_note",
+        "consolidate_working_notes",
+        "tool_search",
+        "tool_details",
+        "list_peer_bots",
+        "task_artifacts",
+        "send_owl_message",
+        "suggest_next_steps",
+        "check_account_connection",
+        "select_working_folder",
+    }
+)
+
+
+def internal_owl_tool(payload: Mapping[str, Any]) -> bool:
+    name = payload.get("name")
+    return payload.get("visibility") == "internal" or (
+        isinstance(name, str) and (name in _INTERNAL_TOOLS or name.startswith("internal_"))
+    )
 
 
 class SessionUpdates:
-    def __init__(self, workspace: Path, *, checked_answers: bool = False) -> None:
+    def __init__(
+        self, workspace: Path, *, checked_answers: bool = False, deferred_answers: bool = False
+    ) -> None:
         self._workspace = workspace
         # Answers are checked before they are final: messages are held (see the module docstring).
         self._checked_answers = checked_answers
+        self._deferred_answers = deferred_answers
         self._draft = ""
         self._closed: str | None = None
         self._passed = False
@@ -78,11 +120,16 @@ class SessionUpdates:
         """The ``tool_call`` sent for ``tool_call_id``, if any."""
         return self._tools.get(tool_call_id)
 
-    def updates(self, event_type: str, payload: Mapping[str, Any]) -> list[dict[str, Any]]:
+    def updates(
+        self, event_type: str, payload: Mapping[str, Any], *, skip_prelude: bool = False
+    ) -> list[dict[str, Any]]:
         if event_type == REPLY_CHECK_EVENT:
             return self._reply_check(payload) if self._checked_answers else []
-        if self._checked_answers:
-            held = self._held_update(event_type, payload)
+        if event_type == PLAN_UPDATED_EVENT:
+            plan = acp_plan_update(payload)
+            return [plan] if plan is not None else []
+        if self._checked_answers or self._deferred_answers:
+            held = self._held_update(event_type, payload, skip_prelude=skip_prelude)
             if held is not None:
                 return held
         if event_type == "message_delta":
@@ -97,6 +144,10 @@ class SessionUpdates:
         if event_type == "tool_call_completed":
             return self._tool_completed(payload)
         return []
+
+    def stopped_text(self) -> str:
+        """Snapshot only the current stream, never withdrawn or reset drafts."""
+        return self._draft or self._closed or self._sent
 
     def finish(self) -> list[dict[str, Any]]:
         """What the turn still owes when it ends without a closing message. The next prompt
@@ -118,15 +169,15 @@ class SessionUpdates:
     # Checked answers --------------------------------------------------------------------------
 
     def _held_update(
-        self, event_type: str, payload: Mapping[str, Any]
+        self, event_type: str, payload: Mapping[str, Any], *, skip_prelude: bool
     ) -> list[dict[str, Any]] | None:
-        """The updates for an event in a checked-answers session; None to handle it as usual."""
+        """Hold drafts until the check passes or the turn closes."""
         if event_type in {"message_delta", "message_end"} and payload.get("worker_id") is not None:
             return []
         if event_type == "message_delta":
             if payload.get("reset") is True:
                 # The engine took the text back (a provider restart, or a draft sent back).
-                self._draft = ""
+                self._draft, self._closed, self._passed = "", None, False
                 return []
             text = payload.get("text")
             if isinstance(text, str) and text:
@@ -147,7 +198,7 @@ class SessionUpdates:
             # The held message was the model's words before acting: shown before the tool call.
             words = self._closed if self._closed is not None else self._draft
             self._draft, self._closed = "", None
-            owed = self._close_message(words) if words else []
+            owed = self._close_message(words) if words and not skip_prelude else []
             return owed + self._tool_started(payload)
         if event_type == "reasoning_delta":
             self._closed = None
@@ -168,6 +219,7 @@ class SessionUpdates:
                     "title": REPLY_CHECK_TITLE,
                     "kind": "think",
                     "status": "in_progress",
+                    "_meta": _INTERNAL_TRACE,
                 },
             ]
         if state != "finished":
@@ -187,6 +239,7 @@ class SessionUpdates:
             "sessionUpdate": "tool_call_update",
             "toolCallId": self._check_call,
             "status": status,
+            "_meta": _INTERNAL_TRACE,
         }
         self._check_call = None
         return update
@@ -240,6 +293,8 @@ class SessionUpdates:
         final = final or (held if held is not None else echo if echo is not None else sent)
         if not final:
             return []
+        if self._deferred_answers:
+            return [_chunk("agent_message_chunk", final)]
         if not sent and _collapsed(final) in self._prompt_texts:
             # The same answer again, from a later step of this prompt: it was already sent.
             return []
@@ -288,6 +343,8 @@ class SessionUpdates:
         }
         if arguments is not None:
             update["rawInput"] = arguments
+        if internal_owl_tool(payload) or kind == "think":
+            update["_meta"] = _INTERNAL_TRACE
         location = self._location(activity.target) if kind in _PATH_KINDS else None
         if location is not None:
             update["locations"] = [{"path": location}]
@@ -304,6 +361,8 @@ class SessionUpdates:
             "toolCallId": call_id,
             "status": "completed" if payload.get("success") is True else "failed",
         }
+        if self._tools[call_id].get("_meta") == _INTERNAL_TRACE:
+            update["_meta"] = _INTERNAL_TRACE
         preview = payload.get("result_preview")
         if isinstance(preview, str) and preview.strip():
             update["content"] = [
@@ -370,6 +429,11 @@ def permission_tool_call(
         # or session-wide grant ("Always allow"), only from a person (or a grant that covers
         # everything the person chose for the whole chat).
         alysis["askEveryTime"] = True
+    if isinstance(metadata, Mapping) and metadata.get("owl_file_replace") is True:
+        call["kind"] = "delete"
+        call["title"] = str(payload.get("preview") or "Replace file")
+        call.pop("rawInput", None)
+        alysis["artifactOverwrite"] = True
     declared = declared_tool(metadata)
     if declared is not None:
         alysis["tool"] = declared

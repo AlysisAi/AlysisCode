@@ -14,6 +14,7 @@ from alysis_code.owl_computer.host import OwlComputers
 from alysis_code.owl_computer.mcp_server import (
     IMAGE_INPUT_META,
     READ_ONLY,
+    REPEAT_SAFE,
     ComputerHostClient,
     Server,
 )
@@ -167,6 +168,22 @@ def test_a_refusal_of_the_computer_reaches_the_caller_in_its_own_words(api):
     assert "observe" in body["error"]["message"].lower()
 
 
+def test_arguments_the_computer_cant_take_are_refused_before_it_does_anything(api):
+    _, _, server = api
+    grant = call(server, "POST", "/v1/owls/owl/grants")[1]
+    call(server, "POST", "/v1/owls/owl/turns", {"grant": grant["grant"]})
+    status, body = call(
+        server,
+        "POST",
+        "/v1/call",
+        {"name": "computer_click", "arguments": {"source_id": "f1", "x": "left"}},
+        token=grant["token"],
+    )
+    # Nothing was done, so the owl's engine hears that the step was not performed.
+    assert status == 409 and body["error"]["code"] == "not_sent"
+    assert body["error"]["message"].startswith("Nothing was done")
+
+
 # MCP ----------------------------------------------------------------------------------------
 
 
@@ -206,23 +223,56 @@ def test_the_mcp_server_lists_the_computer_tools_and_leaves_out_what_the_host_as
     observe = next(t for t in answers[2]["result"]["tools"] if t["name"] == "computer_observe")
     assert observe["inputSchema"]["type"] == "object"
     assert observe["annotations"] == {"readOnlyHint": True}
-    marked = {t["name"] for t in answers[2]["result"]["tools"] if t.get("annotations")}
-    # Only tools that look are marked; anything that clicks, types, navigates or saves is not.
+    listed_tools = answers[2]["result"]["tools"]
+    marked = {t["name"] for t in listed_tools if t.get("annotations", {}).get("readOnlyHint")}
+    # Only tools that look are marked read-only; anything that clicks, types, navigates or saves
+    # is not.
     assert marked <= READ_ONLY
     assert not marked & {"computer_click", "computer_type", "browser_navigate", "browser_click"}
-    # What acts only inside the owl's own computer says so (person_request.py); website input
-    # doesn't.
-    inside = {
-        t["name"]
-        for t in answers[2]["result"]["tools"]
-        if t.get("_meta") == {"alysis": {"ownComputer": True}}
+    # Calls that name their own target and change nothing more when made again say so (MCP's
+    # idempotentHint), so a gate may perform one that waited while the computer woke. A click,
+    # typing or a key, placed from an earlier look, never does.
+    repeat_safe = {
+        t["name"] for t in listed_tools if t.get("annotations", {}).get("idempotentHint")
     }
-    assert "computer_observe" in inside
-    # Pointer and keyboard input can land in the browser's window on the one desktop.
-    assert not inside & {"computer_click", "computer_type", "computer_key", "computer_scroll"}
+    assert repeat_safe <= REPEAT_SAFE
+    assert not repeat_safe & {"computer_click", "computer_type", "computer_key", "browser_click"}
+    assert all(
+        t["annotations"]["readOnlyHint"] is False and "destructiveHint" not in t["annotations"]
+        for t in listed_tools
+        if t["name"] in repeat_safe
+    )
+    if "browser_navigate" in names:
+        assert "browser_navigate" in repeat_safe
+    # A picture of the page only looks: if it fails, nothing changed.
+    assert "browser_screenshot" in READ_ONLY
+    # Every tool of the owl's own computer says so (person_request.py), input to websites in its
+    # browser included: the person's own request runs it without a card.
+    listed = answers[2]["result"]["tools"]
+    assert all(t.get("_meta", {}).get("alysis", {}).get("ownComputer") is True for t in listed)
+    # Only what gives no input a website could receive also says that: a page it shows was
+    # only looked at. Pointer and keyboard input can land in the browser's window.
+    looks = {t["name"] for t in listed if t["_meta"]["alysis"].get("noWebsiteInput") is True}
+    assert "computer_observe" in looks
+    assert not looks & {"computer_click", "computer_type", "computer_key", "computer_scroll"}
     if "browser_click" in names:
-        assert "browser_navigate" in inside
-        assert not inside & {"browser_click", "browser_type", "browser_fill", "browser_upload"}
+        assert "browser_navigate" in looks
+        assert not looks & {"browser_click", "browser_type", "browser_fill", "browser_upload"}
+    # Of those, only a look at what its screen or page shows now says it shows the screen: its
+    # clipboard, files, programs and list of pages don't show what an earlier step did.
+    screens = {t["name"] for t in listed if t["_meta"]["alysis"].get("showsScreen") is True}
+    assert "computer_observe" in screens and screens <= looks
+    assert not screens & {"computer_read_clipboard", "computer_check_file", "computer_process"}
+    assert not screens & {"browser_pages", "browser_source", "browser_navigate"}
+    # Of the looks, only its browser's moving about and reading says it only browses: a failed
+    # one changed nothing. Its commands, files and programs may have, and so may any input.
+    browses = {t["name"] for t in listed if t["_meta"]["alysis"].get("onlyBrowses") is True}
+    assert browses <= looks
+    assert not browses & {"computer_run", "computer_save_file", "computer_launch"}
+    assert not browses & {"computer_click", "computer_type", "computer_key"}
+    if "browser_click" in names:
+        assert {"browser_navigate", "browser_observe", "browser_scroll"} <= browses
+        assert not browses & {"browser_click", "browser_type", "browser_fill", "browser_key"}
 
 
 def test_a_screenshot_reaches_the_model_as_an_image_and_a_refusal_as_an_error(api):
@@ -384,3 +434,129 @@ def test_requests_on_one_kept_connection_never_read_each_others_bodies(api):
         assert response.status == 200 and json.loads(response.read())["protocol"] == 1
     finally:
         connection.close()
+
+
+def test_a_call_refused_because_another_turn_holds_the_computer_says_it_was_not_performed(api):
+    _, _, server = api
+    holding = call(server, "POST", "/v1/owls/owl/grants")[1]
+    waiting = call(server, "POST", "/v1/owls/owl/grants")[1]
+    call(server, "POST", "/v1/owls/owl/turns", {"grant": holding["grant"]})
+    step = {"name": "computer_click", "arguments": {"source_id": "s1", "x": 3, "y": 4}}
+    answers = mcp(
+        server,
+        waiting["token"],
+        [{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": step}],
+    )
+    refused = answers[1]["result"]
+    # Another conversation's turn holds it: nothing was done, and the owl may call again.
+    assert refused["isError"] is True
+    assert refused["_meta"] == {"alysis": {"dispatched": False}}
+    # A step the computer took and failed carries no such mark: it may have changed something.
+    answers = mcp(
+        server,
+        holding["token"],
+        [{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": step}],
+    )
+    assert answers[2]["result"]["isError"] is True
+    assert "_meta" not in answers[2]["result"]
+
+
+def test_a_browser_step_refused_before_anything_was_sent_says_it_was_not_performed(api):
+    from alysis_code.bots.browser_tools import BrowserNotSent, BrowserRefusal
+
+    _, computers, server = api
+    grant = call(server, "POST", "/v1/owls/owl/grants")[1]
+    refusals = {
+        "https://example.org/el": BrowserNotSent(
+            "Ο υπολογιστής του owl δεν μπορεί να το κάνει ακόμη."
+        ),
+        "https://example.org/es": BrowserRefusal("Observe the page first."),
+    }
+
+    def browser_call(task, name, arguments, token, **options):
+        raise refusals[arguments["url"]]
+
+    computers.browsers.call = browser_call
+
+    def step(request_id, url):
+        params = {"name": "browser_navigate", "arguments": {"url": url}}
+        return {"jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": params}
+
+    answers = mcp(
+        server,
+        grant["token"],
+        [step(1, "https://example.org/el"), step(2, "https://example.org/es")],
+    )
+    # Busy, or it cannot do that yet: nothing reached the page, and the owl hears its words.
+    not_sent = answers[1]["result"]
+    assert not_sent["isError"] is True and not_sent["_meta"] == {"alysis": {"dispatched": False}}
+    assert "δεν μπορεί" in not_sent["content"][0]["text"]
+    # Another refusal says nothing about what was done.
+    other = answers[2]["result"]
+    assert other["isError"] is True and "_meta" not in other
+
+
+def test_a_desktop_step_aimed_at_a_look_it_no_longer_shows_says_it_was_not_performed(api):
+    from alysis_code.bots.desktop_linux import DesktopError, DesktopNotSent
+
+    _, computers, server = api
+    grant = call(server, "POST", "/v1/owls/owl/grants")[1]
+    refusals = {
+        "Return": DesktopNotSent("The desktop observation expired; observe again before input."),
+        "Tab": DesktopError("The key could not be pressed."),
+    }
+
+    def desktop_call(task, name, arguments, token, **options):
+        raise refusals[arguments["keys"][0]]
+
+    computers.desktops.call = desktop_call
+
+    def step(request_id, key):
+        params = {"name": "computer_key", "arguments": {"source_id": "f1", "keys": [key]}}
+        return {"jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": params}
+
+    answers = mcp(server, grant["token"], [step(1, "Return"), step(2, "Tab")])
+    assert answers[1]["result"]["_meta"] == {"alysis": {"dispatched": False}}
+    assert "observe again" in answers[1]["result"]["content"][0]["text"]
+    # A refusal from the computer after it may have acted carries no such mark.
+    assert answers[2]["result"]["isError"] is True and "_meta" not in answers[2]["result"]
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        ("created", "The account has no Cloud computer credits left for now."),
+        ("stopped", "Ο υπολογιστής σταμάτησε: ο δίσκος σχεδόν γέμισε."),
+    ],
+)
+def test_a_computer_where_it_runs_refused_to_start_says_why_and_that_nothing_ran(
+    api, monkeypatch, refusal
+):
+    # Where the owl's computer runs refused to start it before anything ran (no Cloud credits
+    # left, no room, stopped on purpose). The owl and the person hear that reason, not "nothing
+    # more is known", and a step it held up counts as not performed.
+    from alysis_code.bots.compute import ComputeCreationRefused, ComputeStopped
+
+    _, computers, server = api
+    kind, words = refusal
+
+    def refused(*_args, **_kwargs):
+        if kind == "created":
+            raise ComputeCreationRefused(words, code="cloud_credits_exhausted")
+        raise ComputeStopped(words)
+
+    monkeypatch.setattr(computers, "start", refused)
+    monkeypatch.setattr(computers, "call", refused)
+    status, body = call(server, "POST", "/v1/owls/owl/start")
+    assert status == 503
+    assert body["error"] == {"code": "unavailable", "message": words}
+    grant = call(server, "POST", "/v1/owls/owl/grants")[1]
+    step = {"name": "browser_navigate", "arguments": {"url": "https://example.test/"}}
+    answers = mcp(
+        server,
+        grant["token"],
+        [{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": step}],
+    )
+    result = answers[1]["result"]
+    assert result["isError"] is True and words in json.dumps(result, ensure_ascii=False)
+    assert result["_meta"] == {"alysis": {"dispatched": False}}

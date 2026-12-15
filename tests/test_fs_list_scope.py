@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,42 @@ def _git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
 
 def _paths(result: dict[str, Any]) -> list[str]:
     return [entry["path"] for entry in result["entries"]]
+
+
+def test_git_listing_does_not_import_host_app_directory_dependency(tmp_path: Path) -> None:
+    _git(tmp_path, "init", "-q")
+    _write(tmp_path, "visible.txt")
+    _write(tmp_path, "ignored.txt")
+    (tmp_path / ".gitignore").write_text("ignored.txt\n", encoding="utf-8")
+
+    # The contained reader can import the Alysis package but may not be able to
+    # read sibling packages in a custom installation. Check the real Git-aware
+    # path in a fresh interpreter, not a process with branding already cached.
+    probe = """
+import importlib.abc
+from pathlib import Path
+import sys
+
+class RefuseHostAppDirs(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "platformdirs" or fullname.startswith("platformdirs."):
+            raise PermissionError("platformdirs is outside this reader's package")
+
+assert "platformdirs" not in sys.modules
+sys.meta_path.insert(0, RefuseHostAppDirs())
+from alysis_code.tools.fs import fs_list
+
+result = fs_list(root=Path(sys.argv[1]), root_path=".")
+assert result["scope"]["gitignore"]["git_repository_resolved"]
+assert {entry["path"] for entry in result["entries"]} == {".gitignore", "visible.txt"}
+"""
+    completed = subprocess.run(
+        [sys.executable, "-B", "-c", probe, str(tmp_path)],
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    assert completed.returncode == 0, completed.stderr
 
 
 def test_shallow_listing_reports_files_only_scope_without_implying_nested_absence(

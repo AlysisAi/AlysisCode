@@ -442,6 +442,53 @@ def test_agent_keeps_completed_write_when_following_response_hits_limit(tmp_path
     assert len(_payloads(session, "output_limit_recovery")) == 1
 
 
+@pytest.mark.parametrize(
+    ("code", "param", "message", "resend"),
+    [
+        ("unsupported_parameter", "stream", "Δεν υποστηρίζεται.", True),
+        ("unsupported_value", "stream", "此选项不可用。", True),
+        ("invalid_api_key", "stream", "LLM error 400: streaming is not supported", False),
+        ("unsupported_parameter", "tools", "streaming is not supported", False),
+        (None, None, "streaming is not supported", False),
+    ],
+)
+def test_owl_stream_fallback_requires_the_rejected_parameter(
+    tmp_path, code, param, message, resend
+):
+    session = _session(tmp_path)
+    session.owl_turn_updates = True
+    session.stream = True
+    requests = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        if len(requests) == 1:
+            return httpx.Response(
+                400, json={"error": {"message": message, "code": code, "param": param}}
+            )
+        data = {
+            "status": "completed",
+            "output_text": "Hello.",
+            "output": [],
+            "usage": {"input_tokens": 100, "output_tokens": 2, "total_tokens": 102},
+        }
+        return _wire_response(data, stream=bool(body.get("stream")))
+
+    session.client = _client(handler)
+    try:
+        if resend:
+            assert session.run_turn("Hello") == 0
+        else:
+            with pytest.raises(LLMError):
+                session.run_turn("Hello")
+    finally:
+        session.close()
+    assert [bool(request.get("stream")) for request in requests] == (
+        [True, False] if resend else [True]
+    )
+
+
 def test_agent_recovers_from_limit_on_non_streaming_fallback(tmp_path: Path) -> None:
     session = _session(tmp_path)
     session.stream = True

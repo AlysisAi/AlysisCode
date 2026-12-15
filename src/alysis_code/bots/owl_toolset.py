@@ -212,6 +212,7 @@ class Turn:
     checking_back: bool = False
     # Service features.
     web_lookup: bool = False
+    web_fetch: bool = False
     # The model the turn thinks with can call tools (its client's declared capability), which
     # research helpers need for their own searches and reads.
     tool_calling: bool = False
@@ -245,7 +246,8 @@ class Turn:
 def tool_names(turn: Turn) -> list[str]:
     """The owl tools a turn is offered, in a fixed order."""
     names = [
-        *(["web_search", "web_fetch"] if turn.web_lookup else []),
+        *(["web_search"] if turn.web_lookup else []),
+        *(["web_fetch"] if turn.web_lookup or turn.web_fetch else []),
         *([RESEARCH_TOOL] if turn.web_lookup and turn.tool_calling else []),
         "list_local_computers",
         "local_command",
@@ -267,6 +269,8 @@ def tool_names(turn: Turn) -> list[str]:
     if turn.answers_person and not turn.checking_back:
         names += sorted(ROUTINE_TOOLS)
         names += ["answer_clarification", "propose_setup"]
+        if not turn.first_hello and not turn.regenerated:
+            names.append("react_to_message")
         # A routine is offered for a need the person shows, while answering them: not in a
         # first hello, nor in another answer to a message already answered.
         if not turn.first_hello and not turn.regenerated:

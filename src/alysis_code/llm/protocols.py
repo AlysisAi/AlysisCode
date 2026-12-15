@@ -491,6 +491,22 @@ PROVIDER_PROTOCOL_CAPABILITIES: tuple[ProviderProtocolCapabilities, ...] = (
     ),
     ProviderProtocolCapabilities(
         provider_key="alysis",
+        protocol=GEMINI_GENERATE_CONTENT_PROTOCOL,
+        reasoning_trace=_REASONING_TRACE_CAPABILITIES_BY_ADAPTER["gemini_thought_summary"],
+        usage_contract=UsageContract(
+            response_usage_confidence=UsageConfidence.AUTHORITATIVE,
+            input_token_count_strategy="none",
+        ),
+        supports_streaming=True,
+        supports_tool_calling=True,
+        supports_structured_outputs=True,
+        supports_provider_hosted_web_search_adapter=False,
+        default_web_search_adapter="none",
+        cache_strategy="implicit_provider",
+        reports_cache_read_tokens=True,
+    ),
+    ProviderProtocolCapabilities(
+        provider_key="alysis",
         protocol=ANTHROPIC_MESSAGES_PROTOCOL,
         reasoning_trace=ReasoningTraceCapability(
             adapter="anthropic_messages_summary",

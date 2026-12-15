@@ -129,6 +129,7 @@ def without_memory_metadata(message):
         HISTORY_KEY,
         "_memory_evidence_context",
         "_memory_turn_id",
+        "_owl_source",
         RECEIPT_ID_KEY,
     }
     return {k: v for k, v in message.items() if k not in hidden}

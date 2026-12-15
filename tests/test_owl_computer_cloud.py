@@ -4,6 +4,7 @@ import base64
 import io
 import json
 import threading
+from types import SimpleNamespace
 from urllib.parse import parse_qs
 from uuid import uuid4
 
@@ -19,10 +20,11 @@ from alysis_code.bots.compute import (
     ComputeStopped,
     ComputeUncertain,
 )
-from alysis_code.bots.desktop_linux import DesktopError
+from alysis_code.bots.desktop_linux import DesktopError, DesktopNotSent
 from alysis_code.owl_computer.cloud import CloudComputers, CloudService, cloud_spec
 from alysis_code.owl_computer.host import OwlComputers
 from alysis_code.owl_computer.service import read_bootstrap, serve
+from alysis_code.owl_computer.work import DesktopWork
 from tests._owl_computer_fakes import Guest
 
 TOKEN = "server-token-" + "a" * 32
@@ -269,17 +271,111 @@ def run(computers, command, owl="owl"):
     return computers.call(owl, "computer_run", {"command": command, "timeout": 10})
 
 
+def test_desktop_counts_only_active_tool_calls_and_no_double_charge_for_nested_input(tmp_path):
+    now = [0]
+    spans = []
+    guest = Sleeper()
+    guest.work = DesktopWork(lambda *span: spans.append(span), clock=lambda: now[0] * 1_000_000)
+    computers = open_host(guest, tmp_path / "host")
+    try:
+        with guest.work.doing("owl"):
+            now[0] = 1000  # provisioning
+            guest.work.observed("owl", "one", True)
+            now[0] = 1500
+            with guest.work.doing("owl"):
+                now[0] = 1600
+            now[0] = 1825
+        now[0] = 5000
+        computers.status("owl")
+        computers.frame("owl")
+        now[0] = 6000
+        before = guest.run
+
+        def working(*args, **kwargs):
+            now[0] += 20
+            return before(*args, **kwargs)
+
+        guest.run = working
+        run(computers, "write notes.txt hello")
+        done = now[0]
+        assert done > 6000
+        now[0] += 60000
+        computers.status("owl")
+    finally:
+        computers.close()
+        guest.work.close()
+    assert spans == [("one", 1000, 1825), ("one", 6000, done)]
+
+
+def test_a_step_refused_before_dispatch_adds_no_desktop_time(tmp_path, monkeypatch):
+    now = [0]
+    spans = []
+    guest = Sleeper()
+    guest.work = DesktopWork(lambda *span: spans.append(span), clock=lambda: now[0] * 1_000_000)
+    computers = open_host(guest, tmp_path / "host")
+
+    def refused(*args, **kwargs):
+        now[0] += 350
+        raise DesktopNotSent("stale frame")
+
+    try:
+        guest.work.observed("owl", "one", True)
+        monkeypatch.setattr(computers.desktops, "call", refused)
+        with pytest.raises(DesktopNotSent):
+            run(computers, "echo hello")
+    finally:
+        computers.close()
+        guest.work.close()
+    assert spans == []
+
+
+def test_desktop_never_retries_an_action_when_a_receipt_is_lost():
+    now = [0]
+    attempts = []
+
+    def lost(*span):
+        attempts.append(span)
+        raise ComputeUncertain("lost")
+
+    work = DesktopWork(lost, clock=lambda: now[0] * 1_000_000)
+    work.observed("owl", "first", True)
+    with work.doing("owl"):
+        now[0] = 400
+    with work.doing("owl"):
+        now[0] = 800
+        work.observed("owl", "first", False)
+    work.close()
+    assert attempts == [("first", 0, 400)] * 2
+
+
 def test_a_stopped_computer_sleeps_and_the_same_one_wakes(tmp_path):
     guest = Sleeper()
     computers = open_host(guest, tmp_path / "host")
     run(computers, "write notes.txt Γεια σου, κόσμε")
     computers.stop("owl")
     assert guest.states() == ["stopped"]
-    assert computers.status("owl")["state"] == "off"
+    assert computers.status("owl")["state"] == "asleep"
     assert run(computers, "cat notes.txt")["stdout"] == "Γεια σου, κόσμε"
     assert guest.created == ["owl"]
     computers.close()
     assert guest.states() == ["stopped"]
+
+
+def test_its_screen_is_asleep_only_once_it_has_run_and_stays_so_when_its_host_moves(tmp_path):
+    guest = Sleeper()
+    computers = open_host(guest, tmp_path / "host")
+    assert computers.status("owl")["state"] == "off"
+    run(computers, "write notes.txt 你好")
+    computers.stop("owl")
+    assert computers.status("owl")["state"] == "asleep"
+    assert computers.status("another-owl")["state"] == "off"
+    computers.close()
+    # The server restarted or moved to a new copy: the computer still sleeps where it was.
+    reopened = open_host(guest, tmp_path / "host")
+    assert reopened.status("owl")["state"] == "asleep"
+    assert run(reopened, "cat notes.txt")["stdout"] == "你好"
+    assert reopened.status("owl")["state"] != "asleep"
+    reopened.close()
 
 
 def test_a_sleeping_computer_outlives_its_host(tmp_path):
@@ -370,3 +466,23 @@ def test_only_computers_that_sleep_can_be_kept(tmp_path):
         CloudDesktopFactory(
             "local", Sleeper(), default_spec(), tmp_path / "leases", keep_computers=True
         )
+
+
+def test_its_receipts_say_the_computer_sleeps_with_its_apps_and_pages_after_the_reply(tmp_path):
+    computers = open_host(Sleeper(), tmp_path / "host")
+    try:
+        receipt = run(computers, "write notes.txt 你好")
+        assert receipt["applications_retained_after_task"] is True
+        assert "stays on after your reply" in receipt["lifetime"]
+        assert "sleeps with its memory" in receipt["lifetime"]
+        assert "Workspace files stay on this computer while it sleeps" in receipt["lifetime"]
+        assert "Unsaved windows and running processes are not preserved" not in receipt["lifetime"]
+
+        computers.factory.browser = lambda owl, cancel: SimpleNamespace(
+            lifetime="Cloud browser closes at task completion."
+        )
+        browser = computers.browsers.factory("owl", lambda: False)
+        assert "stays open after your reply" in browser.lifetime
+        assert "kept while the computer sleeps" in browser.lifetime
+    finally:
+        computers.close()

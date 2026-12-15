@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Any
@@ -20,6 +21,11 @@ class LLMEmptyResponseError(LLMError):
 
 class LLMStreamNoProgressError(LLMError):
     """A streaming attempt produced no meaningful provider payload in time."""
+
+
+class LLMStreamInterruptedError(LLMError):
+    """The provider's stream ended before it said the response was complete. The response
+    never finished, so none of it was used: asking again repeats no work."""
 
 
 class LLMOutputLimitError(LLMError):
@@ -182,6 +188,9 @@ class LLMUsage:
     # Interactions can aggregate several model calls; their input total is not
     # a measurement of one context window.
     input_tokens_scope: str = "request"
+    # A single continued generation can bill its growing prompt on every hop.
+    # Only the initial prompt belongs in context alongside the total output.
+    initial_prompt_tokens: int | None = None
 
     def normalized(self) -> LLMUsage:
         """Return the provider-independent invariant used by accounting.
@@ -217,6 +226,22 @@ class LLMUsage:
             if self.cache_read_input_tokens is not None
             else self.cached_prompt_tokens
         )
+
+
+def assistant_source(*frames: Mapping[str, Any], previous: bool = True) -> bool:
+    """Only an assistant message with no worker owner belongs to the current speaker.
+
+    Compatible providers often send the role once, before the first text delta.
+    A fresh assistant role starts a new message. A foreign outer frame always wins.
+    """
+    for frame in frames:
+        if frame.get("worker_id") is not None:
+            return False
+        if (role := frame.get("role")) is not None:
+            if role != "assistant":
+                return False
+            previous = True
+    return previous
 
 
 @dataclass(frozen=True)

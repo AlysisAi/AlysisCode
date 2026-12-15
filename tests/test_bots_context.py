@@ -622,7 +622,28 @@ def test_memory_change_during_provider_call_discards_stale_answer_or_action(
     assert '"pending_count":0' in refreshed
 
 
-@pytest.mark.parametrize("state", ["failed", "cancelled", "interrupted"])
+def test_cancelled_turn_remains_in_chat_but_never_returns_as_a_request(store):
+    _, chat, first = setup_task(store, message="Project Δάφνη: make a draft.", memory_enabled=False)
+    store.claim("alice")
+    store.finish("alice", first["id"], "cancelled", error="Stopped before verification")
+    current = store.enqueue(
+        "alice",
+        chat["id"],
+        TaskInput(message="Start a new topic.", request_id="after-cancel"),
+    )
+    reopened = Store(store.path)
+    before = reopened.conversation("alice", chat["id"])
+    context = BotRuntime(reopened, "alice", lambda _: None)._context(current)
+    assert [m["content"] for m in context if m["role"] == "user"] == [current["message"]]
+    assert first["message"] not in encode(context)
+    assert not any(m["role"] == "assistant" for m in context)
+    assert any(m["content"] == first["message"] for m in before["messages"])
+    assert reopened.conversation("alice", chat["id"])["messages"] == before["messages"]
+    assert reopened.task("alice", first["id"])["status"] == "cancelled"
+    assert reopened.usage("alice")["calls"] == 0
+
+
+@pytest.mark.parametrize("state", ["failed", "interrupted"])
 def test_incomplete_turn_keeps_original_constraints_and_actual_status(store, state):
     bot, chat, first = setup_task(
         store, message="Project Δάφνη / 日本語: offline only. Make a draft.", memory_enabled=False

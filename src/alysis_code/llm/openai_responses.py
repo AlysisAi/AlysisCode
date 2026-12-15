@@ -42,7 +42,12 @@ from .base import (
 )
 from .cache_policy import merge_cache_policy_metadata
 from .cancellable_http import cancellation_aware_httpx_client, provider_httpx_client
-from .error_metadata import apply_provider_error_metadata, provider_error_code
+from .error_metadata import (
+    STREAM_ERROR_STATUS,
+    apply_provider_error_metadata,
+    provider_error_code,
+    stream_error_status,
+)
 from .focused_input_diagnostic import record_stream_diagnostic
 from .http_cancellation import (
     cancellable_httpx_request,
@@ -61,7 +66,7 @@ from .metadata import (
     merge_canonical_headers,
     stamp_response_for_route,
 )
-from .output_limit import DeclaredOutputLimit
+from .output_limit import DeclaredOutputLimit, fit_request_output, plan_limited_output
 from .protocols import (
     OPENAI_RESPONSES_PROTOCOL,
     get_provider_protocol_capabilities,
@@ -92,6 +97,7 @@ from .types import (
     LLMError,
     LLMOutputLimitError,
     LLMResponse,
+    LLMStreamInterruptedError,
     LLMStreamNoProgressError,
     LLMUsage,
     ReasoningOutput,
@@ -1495,35 +1501,24 @@ def _stream_error_message(data: dict[str, Any]) -> str:
     return repr(data)
 
 
-def _responses_stream_error(data: dict[str, Any], event_type: str) -> LLMError:
+def _responses_stream_error(
+    data: dict[str, Any], event_type: str, *, headers: Mapping[str, str] | None = None
+) -> LLMError:
     """Retain closed provider metadata from HTTP-200 SSE failures.
 
     Protected desktop turns discard exception text. Structured codes must survive
     that boundary, and transient errors use the existing bounded request retry
-    policy. No tool action is dispatched or replayed by this helper.
+    policy, waiting at least what the stream's own Retry-After header asks. No
+    tool action is dispatched or replayed by this helper.
     """
     response = data.get("response")
     container = response if isinstance(response, dict) else data
     detail = provider_error_detail(container)
-    status = next(
-        (
-            value
-            for value in (detail.get("status_code"), detail.get("status"), detail.get("code"))
-            if type(value) is int and 400 <= value <= 599
-        ),
-        None,
-    )
+    status = stream_error_status(detail)
     code = provider_error_code(detail, status=status)
-    if status is None:
-        status = {
-            "rate_limit_exceeded": 429,
-            "insufficient_quota": 429,
-            "usage_limit_reached": 429,
-            "billing_hard_limit_reached": 429,
-            "server_error": 500,
-            "internal_error": 500,
-            "overloaded_error": 503,
-        }.get(code)
+    if status is None and code:
+        # A funding refusal named only in the provider's words still counts as one.
+        status = STREAM_ERROR_STATUS.get(code)
     error = apply_provider_error_metadata(
         LLMError(
             sanitize_error_text_for_output(
@@ -1532,6 +1527,7 @@ def _responses_stream_error(data: dict[str, Any], event_type: str) -> LLMError:
         ),
         status=status,
         detail=detail,
+        headers=headers,
     )
     error.provider_error_origin = "responses_stream"
     if code in HARD_QUOTA_CODES:
@@ -1545,9 +1541,12 @@ class _OpenAIResponsesStreamAccumulator:
         *,
         on_text_delta: Callable[[str], None] | None,
         on_reasoning_delta: Callable[[str], None] | None,
+        headers: Mapping[str, str] | None = None,
     ) -> None:
         self.on_text_delta = on_text_delta
         self.on_reasoning_delta = on_reasoning_delta
+        # The stream's own response headers: an error inside it keeps their Retry-After.
+        self.headers = headers
         self.response: dict[str, Any] = {"object": "response", "output": []}
         self.output_items: dict[int, dict[str, Any]] = {}
         self._resolved_selectors: dict[int, dict[str, str]] = {}
@@ -1572,8 +1571,10 @@ class _OpenAIResponsesStreamAccumulator:
             return
         self.event_count += 1
 
-        if event_type == "error":
-            raise _responses_stream_error(data, event_type)
+        if event_type == "error" or str(frame.event or "").strip() == "error":
+            # An SSE frame named "error" is the provider's failure, whatever type its data
+            # names (a usage limit, a quota): never an unknown event before a cut-off stream.
+            raise _responses_stream_error(data, "error", headers=self.headers)
         if event_type == "response.incomplete":
             response = data.get("response")
             if isinstance(response, dict) and _response_hit_output_limit(response):
@@ -1581,7 +1582,7 @@ class _OpenAIResponsesStreamAccumulator:
                 return
             raise LLMError(f"OpenAI Responses stream {event_type}: {_stream_error_message(data)}")
         if event_type == "response.failed":
-            raise _responses_stream_error(data, event_type)
+            raise _responses_stream_error(data, event_type, headers=self.headers)
         if event_type in {"response.created", "response.in_progress", "response.queued"}:
             self._merge_response(data.get("response"))
             return
@@ -1648,7 +1649,9 @@ class _OpenAIResponsesStreamAccumulator:
             isinstance(item, dict) and str(item.get("type") or "") == "reasoning" for item in output
         )
         if not self.seen_final and not reasoning_only_partial:
-            raise LLMError("OpenAI Responses stream ended before response.completed")
+            raise LLMStreamInterruptedError(
+                "OpenAI Responses stream ended before response.completed"
+            )
         if "output_text" not in data:
             text = _extract_answer_text(data)
             if text:
@@ -2437,7 +2440,7 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
             while True:
                 try:
                     with provider_httpx_client(
-                        timeout=self.timeout_s, transport=self._transport
+                        timeout=self.timeout_s, transport=self._transport, url=url
                     ) as client:
                         response = client.post(
                             url,
@@ -2554,6 +2557,7 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
             max_tokens = self.declared_output_limit_for_model()
         if max_tokens is not None:
             max_tokens = _clamp_responses_max_output_tokens(max_tokens)
+        max_tokens = plan_limited_output(self, max_tokens)
         tool_mapping = _responses_tools(
             tools,
             mode=self.web_search_mode,
@@ -2714,7 +2718,7 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
             estimation_payload: dict[str, Any] = {
                 "input": payload.get("input", []),
             }
-            for key in ("tools", "text", "include", "parallel_tool_calls"):
+            for key in ("instructions", "tools", "text", "include", "parallel_tool_calls"):
                 if key in payload:
                     estimation_payload[key] = payload[key]
             return estimation_payload
@@ -2724,6 +2728,13 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
         full_input_estimate_tokens = estimate_provider_payload_tokens(
             _prompt_estimation_payload(full_estimate_payload)
         )
+        # A previous_response_id saves bytes, not context. Keep the same fitted
+        # allowance if a retry rebuilds the payload with the entire history.
+        if max_tokens is not None and "max_output_tokens" in payload:
+            max_tokens = fit_request_output(
+                self, max_tokens, full_input_estimate_tokens, minimum=_MIN_RESPONSES_OUTPUT_TOKENS
+            )
+            payload["max_output_tokens"] = max_tokens
 
         wire_diagnostics = self._wire_request_diagnostics.begin_request()
 
@@ -2818,6 +2829,25 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
                 public_output_emitted = True
             if telemetry_on_reasoning_delta is not None:
                 telemetry_on_reasoning_delta(delta)
+
+        # A surface that can erase a reply it was already showing (the delta callback's
+        # stream_restart channel, as for Chat Completions) lets an interrupted stream be asked
+        # again after output reached it: the partial reply is erased right before the retry.
+        restart_surface = getattr(on_text_delta, "stream_restart", None)
+        surface_can_reset = callable(restart_surface)
+
+        def _keeps_retry(error: BaseException) -> bool:
+            return surface_can_reset and isinstance(error, LLMStreamInterruptedError)
+
+        def _on_provider_retry(attempt: int, reason: str, wait_seconds: float) -> None:
+            nonlocal public_output_emitted
+            if public_output_emitted and surface_can_reset:
+                public_output_emitted = False
+                try:
+                    restart_surface()
+                except Exception:  # noqa: BLE001 - rendering must not change the retry
+                    _LOGGER.debug("stream_restart_hook_failed", exc_info=True)
+            telemetry.on_retry(attempt, reason, wait_seconds)
 
         def _finalize_response(response: LLMResponse) -> LLMResponse:
             raw_reasoning = payload.get("reasoning")
@@ -2939,7 +2969,7 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
                         )
                         if cancellation_token is not None and not public_stream
                         else provider_httpx_client(
-                            timeout=self.timeout_s, transport=self._transport
+                            timeout=self.timeout_s, transport=self._transport, url=url
                         )
                     )
                     with client_context as client:
@@ -3042,7 +3072,7 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
                 except Exception as e:  # noqa: BLE001
                     raise_if_cancelled(cancellation_token)
                     if isinstance(e, LLMError):
-                        if stream and public_output_emitted:
+                        if stream and public_output_emitted and not _keeps_retry(e):
                             mark_provider_call_non_retryable(e)
                         raise
                     err = LLMError(
@@ -3096,7 +3126,7 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
                     operation="responses_chat",
                     sleep_fn=self._provider_sleep_fn,
                     random_fn=self._provider_random_fn,
-                    on_retry=telemetry.on_retry,
+                    on_retry=_on_provider_retry,
                     on_retry_event=getattr(
                         self,
                         "_provider_retry_event_observer",
@@ -3131,6 +3161,7 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
         accumulator = _OpenAIResponsesStreamAccumulator(
             on_text_delta=on_text_delta,
             on_reasoning_delta=on_reasoning_delta,
+            headers=response.headers,
         )
         progress_clock = self._stream_progress_clock
         last_meaningful_progress = progress_clock()
@@ -3292,7 +3323,7 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
                 try:
                     while True:
                         with provider_httpx_client(
-                            timeout=self.timeout_s, transport=self._transport
+                            timeout=self.timeout_s, transport=self._transport, url=url
                         ) as client:
                             response = client.post(
                                 url,

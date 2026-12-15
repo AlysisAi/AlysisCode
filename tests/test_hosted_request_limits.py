@@ -11,7 +11,10 @@ from alysis_code.llm.hosted_request_limits import (
     hosted_chat_input_bound,
     validate_hosted_chat_capacity,
 )
-from alysis_code.llm.openai_compat import OpenAICompatClient
+from alysis_code.llm.openai_compat import (
+    OpenAICompatClient,
+    attach_provider_metadata_to_assistant_message,
+)
 from alysis_code.llm.types import LLMError
 
 
@@ -43,6 +46,7 @@ def test_hosted_preflight_rejects_context_before_http_without_inflating_token_us
     with pytest.raises(LLMError, match="context_length_exceeded") as exc:
         client.chat(messages=messages)
     assert is_context_window_exceeded_error(exc.value)
+    assert exc.value.provider_response_code == "context_length_exceeded"
     assert calls == []
 
 
@@ -152,6 +156,45 @@ def test_new_catalog_alias_uses_admission_bound_separately_from_context(monkeypa
     assert hosted_chat_capacity_ratio(payload) > 1
     with pytest.raises(LLMError, match="context_length_exceeded"):
         validate_hosted_chat_capacity(payload)
+
+
+@pytest.mark.parametrize("repeat,expected", [(1, 5610), (2000, 149538)])
+def test_hosted_signed_thinking_counts_replayed_bytes_instead_of_image_allowance(repeat, expected):
+    # Gateway prepareRequest bounds for the same short and long signed histories.
+    chunks = [
+        {
+            "type": "thinking",
+            "thinking": [{"type": "text", "text": "δεύτερη επιλογή 选项" * repeat}],
+            "signature": "synthetic-signed-chunk",
+            "closed": True,
+        },
+        {"type": "text", "text": "Answer"},
+    ]
+    sent = []
+
+    def respond(request):
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": chunks}}]})
+
+    client = OpenAICompatClient(
+        base_url="https://gateway.test/v1",
+        api_key="test",
+        provider_key="alysis",
+        model="mistral-large-4",
+        reasoning_trace_adapter="mistral_thinking",
+        transport=httpx.MockTransport(respond),
+    )
+    messages = [{"role": "user", "content": "start"}]
+    reply = client.chat(messages=messages, temperature=0.2)
+    messages += [
+        attach_provider_metadata_to_assistant_message(
+            {"role": "assistant", "content": reply.content}, reply
+        ),
+        {"role": "user", "content": "continue"},
+    ]
+    client.chat(messages=messages, temperature=0.2)
+    assert sent[-1]["messages"][1]["content"] == chunks
+    assert hosted_chat_input_bound(sent[-1]) == expected
 
 
 def test_body_overflow_triggers_recovery_but_generic_validation_does_not():

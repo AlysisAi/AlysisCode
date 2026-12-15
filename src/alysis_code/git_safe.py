@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from .branding import env_get_from
+from .git_listing import git_listing_may_apply as git_listing_may_apply
 
 _TRUE_VALUES = {"1", "true", "yes", "on", "enable", "enabled"}
 _NON_INTERACTIVE_GIT_ENV = {

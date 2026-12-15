@@ -23,6 +23,53 @@ release. See [desktop engine contracts](desktop-engine.md).
 Historical test counts, deployment addresses and time-limited pilot approvals in older
 records describe those runs only.
 
+## Owls conversation updates
+
+An Owls profile returns its approval and appearance choices in
+`_meta.alysis.owlProfile`. Missing choices default to `ask-if-risky` and `owl`.
+The session starts in review mode. Appearance metadata never grants access.
+
+The main Owl decides during its normal turn whether to answer directly or
+delegate independent, read-only work with `start_owl_worker`. The Engine
+never queues a task based on the wording of a request. The main Owl receives
+the host's quoted context and selects the evidence needed for a self-contained
+brief. Workers keep their own session, search configuration and cancellation
+state. Only acknowledge delegation after the tool accepts the assignment.
+
+Send another `session/prompt` with a distinct turn ID for a follow-up.
+A separate text question can run concurrently with foreground work. A bare
+`session/cancel` cancels the active foreground prompt in every language and
+leaves detached assignments running. To stop a specific turn, send
+`session/cancel` with `_meta.alysis.command` set to
+`{"type":"turn.stop","turnId":"…"}`, even after another question. The transcript
+keeps partial text with a stopped marker, while later requests omit the stopped
+turn from model history. The live answer feed preserves only published sections
+that still match the current request.
+
+For chat and sidebar status, read `params.update` on ACP `session/update`.
+
+- On `sessionUpdate: "alysis_owl_turn_event"`, use `event.turnId` and
+  `event.seq` to apply `event.type: "owl.state"` in order. Prefer
+  `event.status` (for example “Reading vite.dev…”) over the generic
+  `event.state`. Replace the previous label even when the state stays
+  `working`. An idle state without a status clears the label. Clear it also
+  on any terminal turn event.
+- On `sessionUpdate: "alysis_owl_activity"`, `kind: "presence"` mirrors the
+  live label in `presence.text` with `presence.state`. For detached research
+  use `kind: "worker.presence"` with the same fields, keyed by `worker.id`
+  and associated with the originating `turnId` when available. The worker may
+  finish before or after the foreground reply. Clear on idle or when the report ends.
+  Deliver `worker.done` once using `message_id` and `text`.
+- A model request still awaiting its first output after 60 seconds can show
+  a temporary wait label. Output, settlement or the end of the job clears it.
+  Never append status labels to message history or start a separate chat timer.
+
+One failed page leaves search and other pages available. An unchecked link adds
+a short note to the answer and supplies no evidence of a successful read.
+Confirmed schedule receipts produce a routine card and one confirmation.
+Current memory summaries are for display only. Deleting a preference leaves
+no copy of its text in the change log.
+
 ## Live desktop viewer
 
 Cloud and local Windows Owls share the Linux desktop viewer implementation. Local
@@ -647,11 +694,15 @@ which. Over HTTP each result carries an `excerpt` (`before`, `match`, `after`) c
 message's own text; the owl's history tool reads previews without excerpts.
 
 Routines (schedules) run once, every N minutes, daily, weekly, monthly (a day of the
-month; a month without that day runs on its last day) or every N minutes (at least
-15) inside a daily window on chosen weekdays. Times follow the routine's IANA time
-zone: daily, weekly and window times the clocks skip are skipped, repeated ones run
-once, and a monthly time the clocks skip runs once they have moved. A failed run
-does not pause its routine at once. A busy or unreachable model service is retried
+month, using its last day if shorter) or every N minutes (at least 15) inside a
+daily window on chosen weekdays. Times follow the routine's IANA time zone.
+A time skipped by a clock change runs at the first valid minute. Repeated times
+run on the first occurrence only. If multiple times land on the same minute,
+they run once. After sleep or a restart the scheduler can catch up one recent
+occurrence within 12 hours. It advances the schedule and records the run in
+the same write transaction.
+
+A failed run does not pause its routine at once. A busy or unreachable model service is retried
 after 5, 15 and 45 minutes while that is before the next run, unless the run had
 already taken a step; a plan or usage limit holds the routine's runs until the limit's
 own reset time (or tries again after an hour, then longer); a failure only the
@@ -679,9 +730,16 @@ routine pauses with `pause_code` `access`. A changed job or changed needs clears
 allowed. Website actions that need review still ask; activations and peer reports still get
 no computer or browser.
 
+During a routine or background run, the person reviews outgoing messages as drafts.
+The review binds the recipients and body to that draft. Publishing, purchases and
+destructive actions require a fresh decision. A lost confirmation after dispatch
+stops the run for review. Only known reads retry automatically on temporary failures,
+at most twice, and Stop interrupts the wait.
+
 A routine's run that checked and found nothing to tell the person ends quietly (capability
 `quiet_routine_runs`): only routine runs are offered `nothing_to_report` (a short private
-reason, called alone), so the choice is the owl's structured step, never read from its words.
+reason, called alone). A whole reply such as “Nothing new” or “Nothing to report” also
+goes through the same checks. A reply with additional findings stays visible.
 The run completes with no reply and no reply check, and a conversation the person had read up
 to then stays read, so the app has nothing to notify; its task has a `nothing_new` event with
 the reason, and conversations, the run in `POST /v1/bots/{id}/schedules/{id}/runs`, a

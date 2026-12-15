@@ -1334,6 +1334,107 @@ def test_web_fetch_remote_site_outcome_is_named_and_keeps_web_fetch(tmp_path: Pa
     assert "remote_site_reason" not in fetched.meta
 
 
+@pytest.mark.parametrize("raises", [True, False])
+def test_owl_fetch_failure_keeps_search_and_next_fetch(tmp_path, raises):
+    session = _session(tmp_path, cfg=AppConfig(model="test-model").for_owl(), mode="readonly")
+    session.owl_turn_updates = True
+    attempts = []
+
+    def fetch(args):
+        attempts.append(args["url"])
+        if len(attempts) == 1:
+            if raises:
+                raise WebFetchError("Cannot reach page")
+            return {"error": "Cannot reach page"}
+        return {"url": args["url"], "status_code": 200, "content": "Report"}
+
+    _replace_web_fetch_run(session, fetch)
+    client = _two_fetch_client("https://vite.dev/", "https://docs.example.com/")
+    session.client = client
+    try:
+        assert session.run_turn("Read both pages.") == 0
+        assert len(attempts) == 2
+        assert {"web_fetch", "web_search"} <= _tool_schema_names(client.call_records[1]["tools"])
+        result = _event_payloads(session.store.path, "tool_result")[0]["result"]
+        assert result["recoverable"] and result["error"]
+        assert not _event_payloads(session.store.path, "web_tool_unavailable")
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("active", [True, False])
+def test_owl_status_quotations_survive_in_saved_answer(tmp_path, active):
+    session = _session(tmp_path, cfg=AppConfig(model="test-model").for_owl(), mode="readonly")
+    session.owl_turn_updates = True
+    session.owl_background_active = lambda: active
+    text = (
+        "I'm still working on your request.\nI can’t continue yet.\n"
+        "Alysis is waiting on its model: no reply for 64 s, but its request is still open…\n"
+        "The result is 391."
+    )
+    session.client = _ScriptedClient([LLMResponse(content=text, tool_calls=[], raw={})])
+    try:
+        assert session.run_turn("Repeat this transcript.") == 0
+        assert session.messages[-1]["content"] == text
+        assert _final_contents(session.store.path) == [text]
+        assert _event_payloads(session.store.path, "assistant_message")[-1]["content"] == text
+    finally:
+        session.close()
+
+
+def test_owl_can_return_an_exact_search_url_without_claiming_to_open_it(tmp_path):
+    url = "https://docs.example.org/guide?q=notes"
+    session = _session(tmp_path, cfg=AppConfig(model="test-model").for_owl(), mode="readonly")
+    session.owl_turn_updates = True
+    _replace_web_search_run(
+        session, lambda _: {"sources": [{"title": "Notes", "url": url}], "backend": "ddgs"}
+    )
+    client = _ScriptedClient(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCall(id="s1", name="web_search", arguments={"query": "guide notes"})
+                ],
+                raw={},
+            ),
+            LLMResponse(content=url, tool_calls=[], raw={}),
+        ]
+    )
+    session.client = client
+    try:
+        assert session.run_turn("Busca la guía de notas. Devuelve solo la URL.") == 0
+        assert _final_contents(session.store.path) == [url]
+        assert client.calls == 2
+        event = _event_payloads(session.store.path, "final")[-1]
+        assert not event["verification_notice"]
+        evidence = event["task_outcome"]["connector_link_evidence"]
+        assert evidence["unchecked_links"] == [url]
+        assert not evidence["fetched_links"] and not evidence["proves_requested_outcome"]
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("already_warned", [False, True])
+def test_owl_preserves_complete_answer_when_link_was_not_opened(tmp_path, already_warned):
+    session = _session(tmp_path, cfg=AppConfig(model="test-model").for_owl(), mode="readonly")
+    session.owl_turn_updates = True
+    answer = "Use the dev server for local changes. See https://vite.dev/ for more."
+    warning = "\n\nI couldn't verify every link."
+    draft = answer + (warning if already_warned else "")
+    client = _ScriptedClient([LLMResponse(content="[long] " + draft, tool_calls=[], raw={})])
+    session.client = client
+    try:
+        assert session.run_turn("How do I preview my changes?") == 0
+        final = _event_payloads(session.store.path, "final")[-1]["content"]
+        # No note is added about a link the owl never opened; its own words stand.
+        assert final == draft
+        assert "[long]" not in final
+        assert client.calls == 1
+    finally:
+        session.close()
+
+
 def test_withdrawn_web_fetch_tool_end_is_flagged_unavailable(tmp_path: Path) -> None:
     # An environment-level failure withdraws web_fetch; the observation stays a
     # non-error "done" for the model, but the tool-end event must say the call

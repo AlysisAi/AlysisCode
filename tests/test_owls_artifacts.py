@@ -1,0 +1,655 @@
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+from contextlib import closing
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+from openpyxl import load_workbook
+from PIL import Image
+
+from alysis_code import owls_artifacts
+from alysis_code.acp.owl_files import OwlFileTools
+from alysis_code.acp.owl_turn import OwlTurnStream
+from alysis_code.cancellation import CooperativeCancellationError
+from alysis_code.owls_artifacts import OutputError, create_output
+
+FIXTURES = Path(__file__).parent / "fixtures" / "owl-artifacts"
+
+
+@pytest.fixture
+def owl_tools(tmp_path, monkeypatch):
+    monkeypatch.setenv("ALYSIS_DATA_DIR", str(tmp_path))
+    files = OwlFileTools()
+    files.begin(
+        "juniper",
+        {
+            "alysis": {
+                "owlFiles": [
+                    {"name": file.name, "text": file.read_text()} for file in FIXTURES.glob("*.csv")
+                ]
+            }
+        },
+    )
+    return files.tools()
+
+
+def excel_spec(rows=None):
+    return {
+        "name": "Κατηγορίες.xlsx",
+        "summary": "Δαπάνες ανά κατηγορία",
+        "sheets": [
+            {
+                "name": "Δαπάνες",
+                "rows": [
+                    ["Date", "Category", "Amount"],
+                    *(rows or [["2026-10-01", "Groceries", 112]]),
+                ],
+                "formats": {"Date": "yyyy-mm-dd", "Amount": '#,##0.00 "€"'},
+            }
+        ],
+    }
+
+
+def test_group_fixture_and_reopen_workbook(tmp_path, owl_tools):
+    reader = owl_tools["read_owl_csv"]
+    raw = reader.run({"name": "expenses.csv"})
+    group = owl_tools["group_owl_csv"].run(
+        {
+            "name": "expenses.csv",
+            "groupColumn": "category",
+            "monthColumn": "date",
+            "sumColumn": "amount",
+        }
+    )
+    assert (group["rowCount"], group["categoryCount"], group["monthCount"]) == (40, 6, 3)
+    assert max(group["rows"], key=lambda row: row[2]) == ["Groceries", "2026-10", 412.0]
+    spec = excel_spec([[day, cat, float(amount)] for day, cat, amount, _ in raw["rows"]])
+    spec["sheets"].append({"name": "Totals", "rows": [group["columns"], *group["rows"]]})
+    result = owl_tools["make_owl_file"].run(spec)
+    artifact = result["_owl_artifact"]
+    path = tmp_path / "owl-outputs" / artifact["path"]
+    assert path.is_file()
+    assert artifact["sizeBytes"] == path.stat().st_size
+    assert artifact["artifactId"].split(".")[1] == hashlib.sha256(path.read_bytes()).hexdigest()
+    workbook = load_workbook(path)
+    try:
+        assert workbook.sheetnames == ["Δαπάνες", "Totals"]
+        sheet = workbook.active
+        assert sheet.freeze_panes == "A2" and all(cell.font.bold for cell in sheet[1])
+        assert isinstance(sheet["A2"].value, datetime)
+        assert sheet["C2"].value == 112 and sheet["C2"].number_format == '#,##0.00 "€"'
+        assert (sheet.max_row, sheet.max_column) == (41, 3)
+        assert all(cell.data_type != "f" for row in sheet for cell in row)
+    finally:
+        workbook.close()
+    previews = json.loads(artifact["preview"]["text"])["sheets"]
+    assert previews[0]["rowCount"] == 40 and len(previews[0]["rows"]) == 20
+    assert previews[0]["rows"][0][-1] == "112.00 €"
+    assert previews[1]["rowCount"] == 18
+
+
+def test_output_name_collision_and_csv_formula_safety(tmp_path):
+    args = {"name": "report.csv", "summary": "Two rows", "rows": [["Label"], ["=2+2"], ["Other"]]}
+    first = create_output(tmp_path, "owl", args)
+    second = create_output(tmp_path, "owl", args)
+    assert first["name"] == "report.csv"
+    assert second["name"] == "report-2.csv"
+    assert "report-2.csv" in second["summary"]
+    assert "'=2+2" in (tmp_path / first["path"]).read_text(encoding="utf-8-sig")
+    assert len(list(tmp_path.glob("owl/*/*.csv"))) == 2
+
+
+def test_output_name_collision_preserves_filename_limits(tmp_path):
+    name = "α" * 88 + ".csv"
+    args = {"name": name, "summary": "One row", "rows": [["Label"], ["Other"]]}
+    first = create_output(tmp_path, "owl", args)
+    second = create_output(tmp_path, "owl", args)
+    assert first["name"] == name
+    assert second["name"].endswith("-2.csv")
+    assert owls_artifacts.safe_name(second["name"]) == second["name"]
+    assert (tmp_path / first["path"]).is_file()
+    assert (tmp_path / second["path"]).is_file()
+
+
+def test_same_named_csv_uploads_remain_separately_readable():
+    files = OwlFileTools()
+    files.begin(
+        "owl",
+        {
+            "alysis": {
+                "owlFiles": [
+                    {"name": "Δαπάνες.csv", "text": "Κατηγορία,Ποσό\nΤρόφιμα,12"},
+                    {"name": "δαπάνες.csv", "text": "Κατηγορία,Ποσό\nΜεταφορές,35"},
+                    {"name": "δαπάνες-2.csv", "text": "Κατηγορία,Ποσό\nΒιβλία,19"},
+                ]
+            }
+        },
+    )
+    read = files.tools()["read_owl_csv"]
+    assert read.run({"name": "Δαπάνες.csv"})["rows"] == [["Τρόφιμα", "12"]]
+    assert read.run({"name": "δαπάνες-3.csv"})["rows"] == [["Μεταφορές", "35"]]
+    assert read.run({"name": "δαπάνες-2.csv"})["rows"] == [["Βιβλία", "19"]]
+    assert "'Δαπάνες.csv', 'δαπάνες-3.csv', 'δαπάνες-2.csv'" in files.context()
+
+
+def test_unreadable_input_and_unwritable_output(owl_tools, monkeypatch):
+    result = owl_tools["read_owl_csv"].run({"name": "unreadable.csv"})
+    assert result["readable"] is False
+    assert "new export" in result["reason"]
+
+    def denied(*args, **kwargs):
+        raise PermissionError
+
+    monkeypatch.setattr(owls_artifacts.os, "link", denied)
+    result = owl_tools["make_owl_file"].run(excel_spec())
+    assert result["dispatched"] is False
+    assert "_owl_artifact" not in result
+    assert "couldn't be written" in result["error"]
+
+
+def test_verification_retries_once_and_fails_closed(tmp_path, monkeypatch, owl_tools):
+    calls = []
+
+    def damaged(path, **kwargs):
+        calls.append(path.stat().st_size)
+        raise ValueError("unreadable")
+
+    monkeypatch.setattr("openpyxl.load_workbook", damaged)
+    create = owl_tools["make_owl_file"].run(excel_spec())
+    assert len(calls) == 2 and all(calls)
+    assert not list(tmp_path.rglob("*.xlsx"))
+    events = []
+    turn = OwlTurnStream(("first", "owl"), lambda frame: events.append(frame["event"]))
+    turn.state("thinking")
+    turn.start_step({"call_id": "create", "name": "make_owl_file"})
+    turn.file_receipt({"failure": create["_owl_file_failure"]})
+    turn.answer_chunk("Made your spreadsheet.")
+    turn.end_answer()
+    turn.finish("completed", {"verified_success": True})
+    assert events[-1]["type"] == "turn.failed"
+    assert events[-1]["cause"] == "fileGenerationFailed"
+    assert events[-1]["reason"] == "Couldn't make the file."
+    assert events[-1]["unchanged"] == "Nothing was saved."
+    assert events[-1]["next"] == {"label": "Try again", "action": "retry"}
+    assert all(
+        event["type"] not in {"artifact.created", "message.delta", "turn.done"} for event in events
+    )
+
+
+def test_two_outputs_have_ordered_cards_and_file_proofs(tmp_path):
+    events = []
+    turn = OwlTurnStream(("job", "owl"), lambda frame: events.append(frame["event"]))
+    turn.state("thinking")
+    for number in range(2):
+        turn.start_step({"call_id": str(number), "name": "make_owl_file"})
+        artifact = create_output(
+            tmp_path,
+            "owl",
+            {
+                "name": f"report-{number}.txt",
+                "summary": f"Notes {number}",
+                "text": f"Read on day {number}",
+            },
+        )
+        turn.file_receipt({"name": artifact["name"], "artifact": artifact})
+        turn.finish_step({"call_id": str(number), "success": True})
+    turn.answer_chunk("I saved both reports.")
+    turn.reply_checked = True
+    turn.finish("completed", {})
+    files = [event for event in events if event["type"] == "artifact.created"]
+    assert [file["name"] for file in files] == ["report-0.txt", "report-1.txt"]
+    assert events[-1]["summary"] == "I saved both reports."
+    assert events[-1]["proof"] == [{"kind": "file", "ref": file["artifactId"]} for file in files]
+    assert [event["type"] for event in events].count("turn.done") == 1
+    assert not any(event["type"] == "message.delta" for event in events)
+
+
+def test_workbook_keeps_blank_cells_and_international_currency(tmp_path):
+    spec = excel_spec([["2026-10-01", "備品", 110], [None, "", None], [None, "書籍", 8.5]])
+    spec["sheets"][0]["formats"]["Amount"] = '#,##0.00 "₹"'
+    artifact = create_output(tmp_path, "owl", spec)
+    book = load_workbook(tmp_path / artifact["path"])
+    try:
+        sheet = book.active
+        assert [cell.value for cell in sheet[3]] == [None, None, None]
+        assert sheet["C4"].value == 8.5
+        assert sheet["C4"].number_format == '#,##0.00 "₹"'
+        assert json.loads(artifact["preview"]["text"])["sheets"][0]["rows"][-1] == [
+            "",
+            "書籍",
+            "8.50 ₹",
+        ]
+    finally:
+        book.close()
+
+
+@pytest.mark.parametrize(
+    ("outcome", "extra_step", "terminal"),
+    [
+        ({"outcome": "incomplete"}, None, "turn.blocked"),
+        ({"reason": "prompt_blocked"}, None, "turn.blocked"),
+        ({}, ("read_file", False), "turn.blocked"),
+        ({}, ("write_file", True), "turn.blocked"),
+        ({"verified_success": True}, ("write_file", True), "turn.done"),
+    ],
+)
+def test_file_proof_does_not_confirm_unverified_work(tmp_path, outcome, extra_step, terminal):
+    events = []
+    turn = OwlTurnStream(("job", "owl"), lambda frame: events.append(frame["event"]))
+    turn.state("thinking")
+    turn.start_step({"call_id": "file", "name": "make_owl_file"})
+    file = create_output(
+        tmp_path, "owl", {"name": "notes.txt", "summary": "Notes", "text": "Agenda"}
+    )
+    turn.file_receipt({"name": file["name"], "artifact": file})
+    turn.finish_step({"call_id": "file", "success": True})
+    if extra_step:
+        operation, ok = extra_step
+        turn.start_step({"call_id": "other", "name": operation})
+        turn.finish_step({"call_id": "other", "success": ok})
+    turn.answer_chunk("The notes are attached.")
+    turn.reply_checked = True
+    turn.finish("completed", outcome)
+    assert events[-1]["type"] == terminal
+    if extra_step == ("read_file", False):
+        # A failed lookup must not invite replay of a confirmed file write.
+        assert events[-1]["unblock"]["action"] == "review"
+        assert "retry" not in str(events[-1])
+    assert [event["artifactId"] for event in events if event["type"] == "artifact.created"] == [
+        file["artifactId"]
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Password: trustworthy-test-password",
+        "Card number: 4111 1111 1111 1111",
+        "٤١١١\u202f١١١١\u202f١١١١\u202f١١١١ ٠٩/٢٩ ٣٤٥",
+        "4111111111111111 345",
+        "4111 1111 1111 11-11",
+        "4111 1111 1111 1111 09/29 1234",
+        "0000000000000000",
+    ],
+)
+def test_blocks_sensitive_text_without_writing_a_file(tmp_path, text):
+    with pytest.raises(OutputError, match="private credentials or payment details"):
+        create_output(tmp_path, "owl", {"name": "report.txt", "summary": "Notes", "text": text})
+    assert not list(tmp_path.rglob("*"))
+
+
+def test_pdf_doc_and_image_previews(tmp_path):
+    for name in ("notes.docx", "notes.pdf"):
+        artifact = create_output(
+            tmp_path, "owl", {"name": name, "summary": "Notes", "text": "Test notes."}
+        )
+        assert (tmp_path / artifact["path"]).is_file()
+        if name.endswith(".pdf"):
+            assert artifact["preview"]["pageCount"] == 1
+            assert artifact["preview"]["text"].startswith("data:image/jpeg;base64,")
+        else:
+            assert artifact["preview"]["text"] == "Test notes."
+    source = io.BytesIO()
+    with Image.new("RGB", (40, 24), color="blue") as image:
+        image.save(source, format="PNG")
+    artifact = create_output(
+        tmp_path,
+        "owl",
+        {"name": "image.png", "summary": "Blue image"},
+        image=source.getvalue(),
+    )
+    assert artifact["preview"]["width"] == 40 and artifact["preview"]["height"] == 24
+    assert artifact["preview"]["text"].startswith("data:image/jpeg;base64,")
+    events = []
+    turn = OwlTurnStream(("job", "owl"), lambda frame: events.append(frame["event"]))
+    turn.state("thinking")
+    turn.start_step({"call_id": "image", "name": "image_generate"})
+    turn.finish_step({"call_id": "image", "success": True})
+    turn.start_step({"call_id": "file", "name": "make_owl_file"})
+    turn.file_receipt({"name": "image.png", "artifact": artifact})
+    turn.finish_step({"call_id": "file", "success": True})
+    turn.finish("completed", {})
+    assert events[-1]["type"] == "turn.done"
+    assert events[-1]["proof"] == [{"kind": "file", "ref": artifact["artifactId"]}]
+
+
+def test_pdf_delivered_when_only_the_thumbnail_fails(tmp_path, monkeypatch):
+    import pypdfium2
+
+    def render_failed(*args, **kwargs):
+        raise pypdfium2.PdfiumError("Thumbnail unavailable")
+
+    monkeypatch.setattr(pypdfium2.PdfPage, "render", render_failed)
+    artifact = create_output(
+        tmp_path, "owl", {"name": "notes.pdf", "summary": "Notes", "text": "Test notes."}
+    )
+    assert artifact["verified"] is True
+    assert artifact["preview"] == {"pageCount": 1}
+
+
+def test_explicit_replacement_uses_fresh_approval(tmp_path):
+    original = {"name": "report.txt", "summary": "Original", "text": "Original note"}
+    receipt = create_output(tmp_path, "owl", original)
+    replacement = {**original, "text": "Revised note", "replace": True}
+    path = tmp_path / receipt["path"]
+    with pytest.raises(OutputError, match="wasn't approved"):
+        create_output(tmp_path, "owl", replacement, confirm_replace=lambda name: False)
+    assert path.read_text() == "Original note"
+    asked = []
+    updated = create_output(
+        tmp_path,
+        "owl",
+        replacement,
+        confirm_replace=lambda name: asked.append(name) is None,
+    )
+    assert asked == [path.name] and updated["path"] == receipt["path"]
+    assert path.read_text() == "Revised note"
+    assert updated["artifactId"] != receipt["artifactId"]
+
+
+def test_limit_and_cancellation_stop_publication(tmp_path, monkeypatch):
+    from alysis_code.cancellation import CooperativeCancellationError
+
+    monkeypatch.setattr(owls_artifacts, "MAX_BYTES", 10)
+    spec = {"name": "report.txt", "summary": "Notes", "text": "More than ten bytes"}
+    with pytest.raises(OutputError, match="larger than"):
+        create_output(tmp_path, "owl", spec)
+    checks = []
+
+    def interrupted():
+        checks.append(True)
+        if len(checks) == 3:
+            raise CooperativeCancellationError
+
+    with pytest.raises(CooperativeCancellationError):
+        create_output(tmp_path, "owl", {**spec, "text": "Notes"}, checkpoint=interrupted)
+    assert not list(tmp_path.rglob("*.txt"))
+
+
+def test_partial_file_failure_keeps_verified_artifact(tmp_path):
+    events = []
+    turn = OwlTurnStream(("job", "owl"), lambda frame: events.append(frame["event"]))
+    turn.state("thinking")
+    turn.start_step({"call_id": "first", "name": "make_owl_file"})
+    artifact = create_output(
+        tmp_path,
+        "owl",
+        {
+            "name": "notes.txt",
+            "summary": "Meeting notes",
+            "text": "Agenda",
+        },
+    )
+    turn.file_receipt({"name": "notes.txt", "artifact": artifact})
+    turn.finish_step({"call_id": "first", "success": True})
+    turn.start_step({"call_id": "second", "name": "make_owl_file"})
+    turn.file_receipt(
+        {"failure": {"name": "budget.xlsx", "reason": "The folder couldn't be written."}}
+    )
+    turn.finish_step({"call_id": "second", "success": False})
+    turn.finish("completed", {})
+    assert [event["artifactId"] for event in events if event["type"] == "artifact.created"] == [
+        artifact["artifactId"]
+    ]
+    assert events[-1]["type"] == "turn.failed"
+    assert "budget.xlsx" in events[-1]["reason"]
+    assert events[-1]["unchanged"] == "The verified files are attached."
+    assert events[-1]["retryable"] is False
+    assert events[-1]["next"]["action"] == "editMessage"
+
+
+def test_word_tables_are_editable_and_keep_the_rest_of_the_report(tmp_path):
+    from docx import Document
+    from docx.table import Table
+
+    tail = "Na de tabel volgt de uitleg. " * 400 + "Τέλος."
+    lines = [
+        "Vergelijking — １２月",
+        "",
+        "| Leverancier | Bedrag | Σχόλιο |",
+        "|:---|---:|:---:|",
+        r"| 北京 | 12,00 € | A \| B |",
+        "| Αθήνα | 18,00 € | |",
+        tail,
+        "",
+        "الخيار | النتيجة",
+        "--- | ---",
+        "الأول | جيد",
+        "",
+        "Laatste regel.",
+    ]
+    text = "\r\n".join(lines)
+    artifact = create_output(
+        tmp_path, "owl", {"name": "verslag.docx", "summary": "Verslag", "text": text}
+    )
+    path = tmp_path / artifact["path"]
+    doc = Document(path)
+    body = list(doc.iter_inner_content())
+    assert [index for index, b in enumerate(body) if isinstance(b, Table)] == [2, 5]
+    assert [p.text for p in doc.paragraphs] == [lines[0], "", tail, "", "", lines[-1]]
+    assert [[cell.text for cell in row.cells] for row in doc.tables[0].rows] == [
+        ["Leverancier", "Bedrag", "Σχόλιο"],
+        ["北京", "12,00 €", "A | B"],
+        ["Αθήνα", "18,00 €", ""],
+    ]
+    assert doc.tables[1].cell(1, 1).text == "جيد"
+    assert doc.tables[0].cell(0, 0).paragraphs[0].runs[0].bold
+    assert artifact["artifactId"].split(".")[1] == hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_word_literal_pipes_and_code_remain_plain_text(tmp_path):
+    from docx import Document
+
+    text = "A | B\n\n```text\n| A | B |\n|---|---|\n| X | Y |\n```\n\n    A | B\n    --- | ---\n    X | Y\n\n  Καλημέρα  "
+    artifact = create_output(
+        tmp_path, "owl", {"name": "code.docx", "summary": "Code", "text": text}
+    )
+    doc = Document(tmp_path / artifact["path"])
+    assert [p.text for p in doc.paragraphs] == text.splitlines()
+    assert not doc.tables
+
+
+def test_word_table_verification_rejects_lost_content_and_moved_tables(tmp_path):
+    from docx import Document
+
+    path = tmp_path / "test.docx"
+    text = "Intro\n\nA | B\n---|---\n1 | 2\n\nTail"
+    write, verify = owls_artifacts._document({"text": text}, ".docx")
+    for damaged in ("cell", "order", "tail"):
+        write(path)
+        doc = Document(path)
+        if damaged == "cell":
+            doc.tables[0].cell(1, 1).text = "changed"
+        elif damaged == "order":
+            doc.paragraphs[0]._p.addprevious(doc.tables[0]._tbl)
+        else:
+            doc.paragraphs[-1].text = ""
+        doc.save(path)
+        with pytest.raises(OutputError):
+            verify(path)
+
+
+def test_word_headings_and_bold_totals_survive_reopening(tmp_path):
+    from docx import Document
+
+    totals = ["Totaal", "€ 10", "20%", "三", "Δ", "نعم"]
+    text = "\n".join(
+        [
+            "# Verslag",
+            "## Ημερήσια αναφορά ##",
+            "Kies **vandaag** of **morgen**.",
+            "",
+            "A | B | C | D | E | F",
+            "---|---|---|---|---|---",
+            " | ".join(f"**{v}**" for v in totals),
+            "",
+            "Na de tabel **volgt** de uitleg. `**literal**`",
+        ]
+    )
+    path = tmp_path / "report.docx"
+    write, verify = owls_artifacts._document({"text": text}, ".docx")
+    write(path)
+    verify(path)
+    doc = Document(path)
+    first, second, intro, _, _, tail = doc.paragraphs
+    assert (first.style.name, first.text) == ("Heading 1", "Verslag")
+    assert (second.style.name, second.text) == ("Heading 2", "Ημερήσια αναφορά")
+    assert intro.text == "Kies vandaag of morgen."
+    assert [r.text for r in intro.runs if r.bold] == ["vandaag", "morgen"]
+    assert tail.text == "Na de tabel volgt de uitleg. `**literal**`"
+    cells = doc.tables[0].rows[1].cells
+    assert [c.text for c in cells] == totals
+    assert all(c.paragraphs[0].runs[0].bold for c in cells)
+    first.style = "Normal"
+    doc.save(path)
+    with pytest.raises(OutputError):
+        verify(path)
+    first.style = "Heading 1"
+    cells[0].paragraphs[0].runs[0].bold = False
+    doc.save(path)
+    with pytest.raises(OutputError):
+        verify(path)
+
+
+def test_word_markdown_keeps_literal_text_and_code(tmp_path):
+    from docx import Document
+
+    text = "#123\nx ** 2\n`**literal**`\n\n~~~\n# **literal**\n~~~\n\n    **code**\n\n  你好！  "
+    write, verify = owls_artifacts._document({"text": text}, ".docx")
+    path = tmp_path / "literal.docx"
+    write(path)
+    verify(path)
+    doc = Document(path)
+    assert [p.text for p in doc.paragraphs] == text.splitlines()
+    assert all(p.style.name == "Normal" for p in doc.paragraphs)
+    assert not any(run.bold for p in doc.paragraphs for run in p.runs)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "**Password**: example",
+        "**API key** | Title\n---|---\nA | B",
+        "A | B\n---|---\nPassword\\|example | C",
+    ],
+)
+def test_word_checks_displayed_content_and_table_headers(text):
+    with pytest.raises(OutputError):
+        owls_artifacts._document({"text": text}, ".docx")
+
+
+def test_word_does_not_truncate_rows_or_content_after_a_table(tmp_path):
+    from docx import Document
+
+    tail = ["A | B | extra", "tekst", "末尾"]
+    text = "\n".join(["A | B", "---|---", "1 | 2", *tail])
+    path = tmp_path / "table.docx"
+    write, verify = owls_artifacts._document({"text": text}, ".docx")
+    write(path)
+    verify(path)
+    doc = Document(path)
+    assert len(doc.tables[0].rows) == 2
+    assert [p.text for p in doc.paragraphs] == tail
+
+
+@pytest.mark.parametrize(
+    "row, column, change", [(2, 1, "wrong"), (5, 2, 300), (4, 2, True), (3, 1, "=2+3")]
+)
+def test_workbook_verification_checks_all_rows_and_types(tmp_path, row, column, change):
+    rows = [["Item", "Quantity"], ["Bags", 2], ["=2+3", 5], ["Boxes", 1], ["Tags", 8]]
+    write, verify = owls_artifacts._workbook(
+        {"sheets": [{"name": "Packing", "rows": rows}]}, lambda: None
+    )
+    path = tmp_path / "packing.xlsx"
+    write(path)
+    verify(path)
+    with closing(load_workbook(path)) as book:
+        book.active.cell(row, column).value = change
+        book.save(path)
+    with pytest.raises(owls_artifacts.OutputError, match="cell"):
+        verify(path)
+
+
+def test_workbook_cancellation_at_reopen_skips_rewrite_and_publish(tmp_path, monkeypatch):
+    rows = [["Quantity"], [1]]
+    spec = {"name": "count.xlsx", "summary": "Count", "sheets": [{"name": "Orders", "rows": rows}]}
+    checks = []
+
+    def reopen(*args, **kwargs):
+        checks.append("open")
+        raise CooperativeCancellationError()
+
+    monkeypatch.setattr("openpyxl.load_workbook", reopen)
+    with pytest.raises(CooperativeCancellationError):
+        owls_artifacts.create_output(tmp_path, "night", spec)
+    assert checks == ["open"]
+    assert not list(tmp_path.rglob("*.xlsx"))
+
+
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity"])
+def test_nonstandard_numbers_are_not_delivered_as_valid_json(tmp_path, value):
+    spec = {"name": "list.json", "summary": "Count", "text": f"[{value}]"}
+    with pytest.raises(owls_artifacts.OutputError, match="JSON"):
+        owls_artifacts.create_output(tmp_path, "night", spec)
+    assert not list(tmp_path.rglob("*.json"))
+
+
+@pytest.mark.parametrize("empty_page", [1, 2])
+def test_page_numbers_alone_do_not_verify_a_pdf(tmp_path, empty_page):
+    from reportlab.pdfgen.canvas import Canvas
+
+    path = tmp_path / "notes.pdf"
+    pdf = Canvas(str(path))
+    for number in [1, 2]:
+        pdf.drawString(500, 30, str(number))
+        if number != empty_page:
+            pdf.drawString(100, 700, "Meeting notes")
+        pdf.showPage()
+    pdf.save()
+    _, verify = owls_artifacts._document({"text": "Meeting notes"}, ".pdf")
+    with pytest.raises(owls_artifacts.OutputError, match="readable text"):
+        verify(path)
+
+
+def test_word_preview_matches_the_editable_document(tmp_path):
+    from docx import Document
+
+    text = (
+        "# **Ημερήσια αναφορά**\n\n"
+        "| Είδος | Ποσό |\n|---|---:|\n| Δείγμα | 7 |\n| **Σύνολο** | **7** |\n\n"
+        "Το **σύνολο** είναι 7."
+    )
+    receipt = owls_artifacts.create_output(
+        tmp_path, "night", {"name": "map.docx", "text": text, "summary": "Πίνακας"}
+    )
+    doc = Document(tmp_path / receipt["path"])
+    preview = receipt["preview"]["text"].splitlines()
+    assert preview[0] == doc.paragraphs[0].text
+    assert preview[-1] == doc.paragraphs[-1].text
+    assert len(preview) == len(doc.paragraphs) + len(doc.tables[0].rows)
+    for row, line in zip(doc.tables[0].rows, preview[2:5], strict=True):
+        assert all(cell.text in line for cell in row.cells)
+    assert not any("**" in line or "---" in line for line in preview)
+
+
+def test_csv_payment_data_is_blocked_before_read_or_group():
+    files = OwlFileTools()
+    text = "分類,売上\n４１１１\u00a0１１１１\u00a0１１１１\u00a0１１１１ ３４５,50"
+    files.begin("owl", {"alysis": {"owlFiles": [{"name": "表.csv", "text": text}]}})
+    for tool in ("read_owl_csv", "group_owl_csv"):
+        result = files.tools()[tool].run(
+            {"name": "表.csv", "groupColumn": "分類", "sumColumn": "売上"}
+        )
+        assert "payment details" in result["reason"]
+        assert "４１１１" not in str(result)
+
+
+def test_payment_checks_do_not_split_or_truncate_identifiers():
+    text = "注文 4111111111111112; 41111111111111111234; 2026-12-13; " + "1" * 100_000
+    assert owls_artifacts.safe_content(text) == text
+    with pytest.raises(OutputError, match="payment details"):
+        owls_artifacts.safe_content(text + " 備考4111\u202f1111\u202f1111\u202f1111完了")

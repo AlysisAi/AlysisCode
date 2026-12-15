@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import logging
 import os
+import stat
 import subprocess
 from collections.abc import Callable, Iterable
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
-from ...git_safe import build_git_process_env
+from ...git_safe import build_git_process_env, git_listing_may_apply
 from ...runtime_artifacts import is_runtime_artifact_path
 from ...sandbox_bookkeeping import (
     capture_instruction_creations,
@@ -18,7 +21,26 @@ from ..prompt_context import _normalize_repo_relative_hint_path
 _SHELL_MUTATION_SNAPSHOT_METADATA_PREFIX = "meta"
 
 
-def _list_git_workspace_snapshot_paths(root: Path) -> set[str] | None:
+def _remaining(deadline: float | None) -> float | None:
+    if deadline is None:
+        return None
+    seconds = deadline - monotonic()
+    if seconds <= 0:
+        raise TimeoutError
+    return seconds
+
+
+def _has_git_worktree(root: Path) -> bool:
+    return (root / ".git").exists() or any(
+        (p / ".git").is_file() or (p / ".git" / "HEAD").is_file() for p in root.parents
+    )
+
+
+def _list_git_workspace_snapshot_paths(
+    root: Path, *, deadline: float | None = None
+) -> set[str] | None:
+    if not git_listing_may_apply(root):
+        return None
     try:
         proc = subprocess.run(
             [
@@ -34,10 +56,20 @@ def _list_git_workspace_snapshot_paths(root: Path) -> set[str] | None:
             check=False,
             capture_output=True,
             env=build_git_process_env(),
+            **({"timeout": _remaining(deadline)} if deadline is not None else {}),
         )
+    except TimeoutError:
+        if deadline is not None:
+            raise
+        return None
     except OSError:
+        if deadline is not None and _has_git_worktree(root):
+            raise
         return None
     if proc.returncode != 0:
+        if deadline is not None and _has_git_worktree(root):
+            raise OSError("Cannot enumerate workspace")
+
         return None
 
     paths: set[str] = set()
@@ -48,6 +80,7 @@ def _list_git_workspace_snapshot_paths(root: Path) -> set[str] | None:
     else:
         raw_items = stdout.split(b"\0")
     for raw_item in raw_items:
+        _remaining(deadline)
         if not raw_item:
             continue
         raw_path = (
@@ -65,10 +98,17 @@ def _list_git_workspace_snapshot_paths(root: Path) -> set[str] | None:
     return paths
 
 
-def _walk_workspace_snapshot_paths(root: Path) -> set[str]:
+def _walk_workspace_snapshot_paths(root: Path, *, deadline: float | None = None) -> set[str]:
     root_resolved = root.resolve()
     paths: set[str] = set()
-    for current_root, dirnames, filenames in os.walk(root_resolved):
+
+    def on_error(error: OSError) -> None:
+        raise error
+
+    for current_root, dirnames, filenames in os.walk(
+        root_resolved, onerror=on_error if deadline is not None else None
+    ):
+        _remaining(deadline)
         current_path = Path(current_root)
         resolved_current = current_path.resolve()
         rel_dir = (
@@ -78,6 +118,7 @@ def _walk_workspace_snapshot_paths(root: Path) -> set[str]:
         )
         kept_dirnames: list[str] = []
         for dirname in dirnames:
+            _remaining(deadline)
             rel_candidate = dirname if not rel_dir else f"{rel_dir}/{dirname}"
             normalized = _normalize_repo_relative_hint_path(root=root, raw=rel_candidate)
             if normalized and is_runtime_artifact_path(normalized, root=root):
@@ -85,6 +126,7 @@ def _walk_workspace_snapshot_paths(root: Path) -> set[str]:
             kept_dirnames.append(dirname)
         dirnames[:] = kept_dirnames
         for filename in filenames:
+            _remaining(deadline)
             rel_candidate = filename if not rel_dir else f"{rel_dir}/{filename}"
             normalized = _normalize_repo_relative_hint_path(root=root, raw=rel_candidate)
             if not normalized or is_runtime_artifact_path(normalized, root=root):
@@ -93,26 +135,37 @@ def _walk_workspace_snapshot_paths(root: Path) -> set[str]:
     return paths
 
 
-def _workspace_snapshot_signature(path: Path) -> str | None:
+def _workspace_snapshot_signature(path: Path, *, strict: bool = False) -> str | None:
     try:
-        stat = path.stat()
+        info = path.stat()
+    except FileNotFoundError:
+        return None
     except OSError:
+        if strict:
+            raise
         return None
-    if not path.is_file():
+    if not stat.S_ISREG(info.st_mode):
         return None
-    return command_file_signature(stat)
+    return command_file_signature(info)
 
 
-def _snapshot_workspace_for_command_mutation_detection(root: Path) -> dict[str, str]:
-    candidate_paths = _list_git_workspace_snapshot_paths(root)
+def _snapshot_workspace_for_command_mutation_detection(
+    root: Path, *, deadline: float | None = None
+) -> dict[str, str]:
+    options = {"deadline": deadline} if deadline is not None else {}
+    candidate_paths = _list_git_workspace_snapshot_paths(root, **options)
     if candidate_paths is None:
-        candidate_paths = _walk_workspace_snapshot_paths(root)
+        candidate_paths = _walk_workspace_snapshot_paths(root, **options)
     snapshot: dict[str, str] = {}
     for rel_path in sorted(candidate_paths):
-        signature = _workspace_snapshot_signature(root / rel_path)
+        _remaining(deadline)
+        signature = _workspace_snapshot_signature(
+            root / rel_path, **({"strict": True} if deadline is not None else {})
+        )
         if signature is None:
             continue
         snapshot[rel_path] = signature
+    _remaining(deadline)
     return snapshot
 
 
@@ -159,6 +212,7 @@ def _run_with_command_mutation_detection(
     enabled: bool,
     ignored_paths: Iterable[Path] = (),
     operation: Callable[[], Any],
+    post_snapshot_sink: Callable[[dict[str, str]], None] | None = None,
 ) -> tuple[Any, list[str]]:
     if not enabled:
         return operation(), []
@@ -175,11 +229,19 @@ def _run_with_command_mutation_detection(
         # retained exclusive-creation handle, before the native child runs.
         if not _path_matches_snapshot_ignore(receipt.relative_path, ignored_paths=ignored):
             before_snapshot.setdefault(receipt.relative_path, receipt.signature)
+    full_after = _snapshot_workspace_for_command_mutation_detection(root)
     after_snapshot = {
         rel_path: signature
-        for rel_path, signature in _snapshot_workspace_for_command_mutation_detection(root).items()
+        for rel_path, signature in full_after.items()
         if not _path_matches_snapshot_ignore(rel_path, ignored_paths=ignored)
     }
+    if post_snapshot_sink is not None:
+        # The sink receives the full unfiltered mapping. Nothing from this
+        # private observation is added to the tool result or model context.
+        try:
+            post_snapshot_sink(full_after)
+        except Exception:
+            logging.getLogger(__name__).warning("Post-command snapshot observer unavailable")
     for rel_path in set(before_snapshot) | set(after_snapshot):
         # An empty reservation the engine itself took back, or made, while
         # this ran is not something the command did. Only those exact files

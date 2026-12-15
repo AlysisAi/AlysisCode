@@ -258,7 +258,14 @@ def test_each_turn_reads_the_room_with_who_said_what(place):
     note, read = room_note(messages)
     assert read["room"] == "Ταξίδι στην Ιαπωνία"
     assert read["owls"] == ["Νεφέλη", "さくら", "Travel Planner"]
-    assert read["messages"] == [
+    visible_messages = store.conversation(OWNER, room["id"])["messages"]
+    assert [entry["message_id"] for entry in read["messages"]] == [
+        row["id"] for row in visible_messages[:4]
+    ]
+    assert [
+        {key: value for key, value in entry.items() if key != "message_id"}
+        for entry in read["messages"]
+    ] == [
         {"from": "person", "said": "@さくら είσαι εδώ;"},
         {"from": "you", "said": "はい、ここにいます。"},
         {"from": "person", "said": "@Νεφέλη πρώτα, μετά @さくら: πού πάμε;"},

@@ -1174,6 +1174,9 @@ provided schema exactly.
 """
 
 
+_PATCH_MARKER = re.compile(r"---\s*(begin|end)\s+untrusted\s+patch\s*---", re.I)
+
+
 def _user_prompt(diff: ReviewDiff) -> str:
     metadata_payload = diff.to_safe_metadata()
     metadata_payload["changed_file_count"] = len(diff.changed_files)
@@ -1183,13 +1186,15 @@ def _user_prompt(diff: ReviewDiff) -> str:
     metadata_payload["omitted_files"] = [item.to_dict() for item in diff.omitted_files[:20]]
     metadata_payload.pop("changed_files", None)
     metadata = json.dumps(metadata_payload, ensure_ascii=True, sort_keys=True)
+    metadata = _PATCH_MARKER.sub(r"--- \1 UNTRUSTED PATCH (literal) ---", metadata)
+    patch = _PATCH_MARKER.sub(r"--- \1 UNTRUSTED PATCH (literal) ---", diff.patch)
     return f"""Review this bounded local Git change.
 
 Collection metadata:
 {metadata}
 
 --- BEGIN UNTRUSTED PATCH ---
-{diff.patch}
+{patch}
 --- END UNTRUSTED PATCH ---
 """
 

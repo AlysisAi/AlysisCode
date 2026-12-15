@@ -116,6 +116,17 @@ def _fold(text: str) -> str:
     return _SPACES.sub(" ", text.casefold())
 
 
+def _entry_form(text: str) -> str:
+    """Text as a field's value is compared with what was entered into it, the same way in every
+    script: canonical composition, invisible format characters removed, each run of whitespace
+    (non-breaking spaces too) one space and none at its ends. Case and compatibility forms are
+    kept: a field that changed them holds other text than was entered."""
+    text = unicodedata.normalize("NFC", text)
+    if not text.isascii():
+        text = text.translate(_fold_tables()[0])
+    return _SPACES.sub(" ", text).strip()
+
+
 def _fold_marks(text: str) -> str:
     """``_fold`` without accents or other diacritics: for a phrase typed without them, or text
     whose capitals drop them."""
@@ -435,6 +446,30 @@ _PAGE_VIEW_DEPTH = 200
 # Lines kept around each match of a focused (find) page view, and of a match's own subtree.
 _PAGE_VIEW_CONTEXT = (8, 2, 0)
 _PAGE_VIEW_MATCH_LINES = 40
+# Roles of a dialog, and how much of an open modal one a focused view keeps: its first lines (its
+# title and opening words) and its controls.
+_DIALOG_ROLES = frozenset({"dialog", "alertdialog"})
+_CONTROL_ROLES = frozenset(
+    {
+        "button",
+        "checkbox",
+        "combobox",
+        "link",
+        "menuitem",
+        "menuitemcheckbox",
+        "menuitemradio",
+        "radio",
+        "searchbox",
+        "slider",
+        "spinbutton",
+        "switch",
+        "tab",
+        "textbox",
+        "togglebutton",
+    }
+)
+_MODAL_LEAD_LINES = 4
+_MODAL_CONTROLS = 12
 _PRIVATE_FIELD = "[private field]"
 
 # Chromium accessibility roles (protocol vocabulary, the same for every site and language).
@@ -567,6 +602,37 @@ class _PageDocument:
             parts.append(f":nth-child({self.position[index]})")
             index = self.parents[index]
         return " > ".join([":root", *reversed(parts)])
+
+
+# One line of a page view as accessibility_page_view writes it: "- " and its role, its name in JSON
+# quotes, its states and ref in brackets, ": " and its text or value, and " -> " and its address.
+_PAGE_VIEW_LINE = re.compile(
+    r'^\s*- [^\s":\[\]]+(?: (?P<name>"(?:[^"\\]|\\.)*"))?(?: \[[^\]]*\])*(?::(?: (?P<tail>.*?))?)?(?: -> \S+)?$'
+)
+
+
+def page_view_words(text: str) -> str | None:
+    """The words a page view shows, in reading order: each line's name and text, without the roles,
+    states, refs and addresses around them. A sentence a link splits over several lines reads as
+    one, as the page shows it. None when the text holds fewer than two page view lines."""
+    words: list[str] = []
+    lines = 0
+    for line in text.splitlines():
+        match = _PAGE_VIEW_LINE.match(line)
+        if match is None:
+            if line.strip():
+                words.append(line.strip())
+            continue
+        lines += 1
+        name, tail = match.group("name"), match.group("tail")
+        if name:
+            try:
+                words.append(json.loads(name))
+            except ValueError:
+                words.append(name)
+        if tail:
+            words.append(tail)
+    return " ".join(words) if lines >= 2 else None
 
 
 def accessibility_page_view(
@@ -822,7 +888,7 @@ def accessibility_page_view(
             state = str(props.get(key, "")).casefold()
             if state in {"true", "mixed"}:
                 states.append(key if state == "true" else f"{key}=mixed")
-        for key in ("selected", "expanded", "disabled", "required"):
+        for key in ("selected", "expanded", "disabled", "required", "modal"):
             if props.get(key) is True:
                 states.append(key)
         if str(props.get("invalid", "")).casefold() == "true":
@@ -903,6 +969,10 @@ def accessibility_page_view(
                 }
             )
     lines: list[tuple[int, str, str]] = []  # (depth, line, searchable text)
+    # The lines of open modal dialogs (a dialog the page says blocks the rest of it), and of
+    # controls.
+    modal_lines: list[int] = []
+    control_lines: set[int] = set()
 
     def emit(item, depth: int) -> None:
         if isinstance(item, tuple):
@@ -932,6 +1002,10 @@ def accessibility_page_view(
             head += ": " + tail
         if item["url"]:
             head += " -> " + item["url"]
+        if item["role"] in _DIALOG_ROLES and "modal" in item["states"]:
+            modal_lines.append(len(lines))
+        elif item["role"] in _CONTROL_ROLES:
+            control_lines.add(len(lines))
         lines.append((depth, head, " ".join(part for part in (name, tail) if part)))
         for kid in kids:
             emit(kid, depth + 1)
@@ -957,16 +1031,28 @@ def accessibility_page_view(
     matches = _match_lines([search for _, _, search in lines], find)
     result["find"] = {"find": find.strip(), "matches": len(matches)}
     result["complete"] = False
-    if not matches:
-        result["text"] = (
-            f"[Nothing on this page matches {json.dumps(find.strip(), ensure_ascii=False)}. "
-            "Observe without find to read the page from the top, or use other words from the "
-            "control's visible text or label.]"
-        )
+    nothing = (
+        f"[Nothing on this page matches {json.dumps(find.strip(), ensure_ascii=False)}. "
+        "Observe without find to read the page from the top, or use other words from the "
+        "control's visible text or label.]"
+    )
+    if not matches and not modal_lines:
+        result["text"] = nothing
         return result
+    # The neighbouring lines can fill a client's entire preview. Keep the first
+    # matching line separately, unless a modal dialog takes precedence.
+    if matches and not modal_lines:
+        result["first_match"] = _clip(rendered[matches[0]].strip(), 800)
     parents, ends = _line_tree(depths)
+    # An open modal dialog stands over whatever matched: its first lines and its controls show
+    # with them, as the page shows it to a person.
+    over: set[int] = set()
+    for dialog in modal_lines:
+        inside = range(dialog, ends[dialog])
+        over.update(inside[:_MODAL_LEAD_LINES])
+        over.update([line for line in inside if line in control_lines][:_MODAL_CONTROLS])
     for context in _PAGE_VIEW_CONTEXT:
-        keep: set[int] = set()
+        keep: set[int] = set(over)
         for match in matches:
             parent = parents[match]
             low = parent + 1 if parent >= 0 else 0
@@ -983,7 +1069,7 @@ def accessibility_page_view(
         if len("\n".join(shown)) <= max_chars:
             break
     text, complete = _cut_page_view(shown, max_chars, focused=True)
-    result["text"] = text
+    result["text"] = text if matches else nothing + "\n" + text
     return result
 
 

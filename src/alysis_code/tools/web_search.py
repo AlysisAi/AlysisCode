@@ -28,6 +28,7 @@ from .web_search_dashscope import (
     dashscope_chat_search,
 )
 from .web_search_ddgs import (
+    DDGS_RETRY_GUIDANCE,
     DdgsSearchError,
     ddgs_search,
 )
@@ -711,7 +712,8 @@ def web_search(
         if len(failures) == 1:
             raise WebSearchError(str(error)) from error
         raise WebSearchError(
-            "web_search failed across auto backends: " + "; ".join(failures)
+            "web_search failed across auto backends: " + "; ".join(failures),
+            recoverable=isinstance(last_error, DdgsSearchError),
         ) from last_error
 
     preferred_fallback = _session_fallback_preference(
@@ -767,7 +769,7 @@ def web_search(
                 cfg=cfg,
             )
         except DdgsSearchError as e:
-            raise WebSearchError(str(e)) from e
+            raise WebSearchError(DDGS_RETRY_GUIDANCE, recoverable=True) from e
 
     if runtime.provider == _DASHSCOPE_CHAT_PROVIDER:
         try:

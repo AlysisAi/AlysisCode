@@ -47,10 +47,7 @@ study = execution_study
 web = research_web
 
 OWNER = "alice"
-PLAIN_FAILURE = (
-    "The model or runtime could not finish this task. Check the model connection and try again. "
-    "Saved results remain available."
-)
+INPUT_TOO_LARGE = "This request was too large to finish. Try a shorter message or fewer files."
 HOSTED = "https://gateway.example.invalid/v1"
 # On the route whose gateway admits a request by its size: models with a 262,144 and a
 # 1,000,000 input bound, and different declared context windows.
@@ -476,7 +473,7 @@ def test_the_smaller_size_holds_for_the_rest_of_the_turn(tmp_path, pages):
     assert len(refusals(final)) == 1
 
 
-def test_three_refusals_in_a_row_fail_the_turn_as_before(tmp_path, pages):
+def test_three_refusals_in_a_row_explain_how_to_shorten_the_request(tmp_path, pages):
     # Enough earlier steps that both retries can shrink by the full margin: a request never
     # goes below its standing part (guidance and the owl's whole tool list) and newest step.
     for n in range(1, 10):
@@ -488,7 +485,7 @@ def test_three_refusals_in_a_row_fail_the_turn_as_before(tmp_path, pages):
     final = run(store, bot, model, RuntimeLimits(context_tokens=WINDOWS["larger-window"]))
 
     assert final["status"] == "failed"
-    assert final["error"] == PLAIN_FAILURE
+    assert final["error"] == INPUT_TOO_LARGE
     # The kind of failure a refusal always gave.
     assert final["failure"] == failures.classify(provider_refusal(), account=False, transient=False)
     assert len(model.requests) == 9 + 3 and model.script == ["Late."]
@@ -503,7 +500,7 @@ def test_a_request_that_cannot_be_made_smaller_is_not_sent_again(tmp_path, pages
 
     final = run(store, bot, model, RuntimeLimits(context_tokens=WINDOWS["smaller-window"]))
 
-    assert final["status"] == "failed" and final["error"] == PLAIN_FAILURE
+    assert final["status"] == "failed" and final["error"] == INPUT_TOO_LARGE
     assert final["failure"] == failures.classify(gateway_refusal(), account=False, transient=False)
     assert len(model.requests) == 1  # Nothing could go, so the refusal stands.
 

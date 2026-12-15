@@ -180,6 +180,9 @@ def browser_error_reply(error, *, fatal: bool) -> dict:
         "fatal": fatal,
         "error_class": type(error).__name__[:60],
     }
+    if getattr(error, "input_sent", False) is True:
+        # The step's input went out before this failure: whatever it says, it was sent.
+        reply["input_sent"] = True
     if isinstance(error, BrowserLaunchError | CdpCommandError | BrowserPageUnreachableError):
         reply["error_detail"] = str(error)[:200]
     if isinstance(error, BrowserDialogOpenError):
@@ -196,22 +199,27 @@ def rejected_reply(error, *, fatal: bool) -> dict:
     """The reply fields for an operation the computer refused (not a browser error): what kind
     of error it was, as ``error_type`` and ``error_class``, and for support a reason that says
     why without any data: a refusal whose every message is fixed text written in this code
-    (an archive or browser profile boundary) gives that text, an operating-system error its
+    (an archive or browser profile boundary, or the desktop's own refusal) gives that text, an operating-system error its
     errno name (e.g. ENOSPC), and anything else no detail, since a ValueError or KeyError text
     can quote what it was given."""
     import errno
 
     from ..ide.browser_profiles import BrowserProfileError
+    from .desktop_linux import DesktopNotSent
     from .workspace_archive import WorkspaceArchiveError
 
     name = type(error).__name__[:60]
     reply = {
         "error": "Computer operation rejected; inspect before retrying.",
-        "error_type": name,
+        # Every refusal made before any input reached the desktop crosses as that one kind,
+        # whichever class raised it, so the host rebuilds it as not performed.
+        "error_type": DesktopNotSent.__name__ if isinstance(error, DesktopNotSent) else name,
         "error_class": name,
         "fatal": fatal,
     }
-    if isinstance(error, WorkspaceArchiveError | BrowserProfileError):
+    if isinstance(error, WorkspaceArchiveError | BrowserProfileError) or getattr(
+        error, "fixed_reason", False
+    ):
         reply["error_detail"] = str(error)[:200]
     elif isinstance(error, OSError) and isinstance(error.errno, int):
         reply["error_detail"] = errno.errorcode.get(error.errno, str(error.errno))

@@ -105,7 +105,10 @@ def test_factory_uses_known_output_capacity_or_shared_unknown_default(
     assert cfg.model_dump(mode="json") == before
     meta = ModelRegistry(cfg=cfg).get(model, include_provider_auth=False)
     assert meta.max_output_tokens == expected
-    assert compute_input_budget(meta) + expected + 512 == meta.context_window_tokens
+    assert (
+        compute_input_budget(meta)
+        == meta.context_window_tokens - min(expected, (meta.context_window_tokens + 19) // 20) - 512
+    )
 
 
 def test_catalog_output_limit_is_used_even_when_other_metadata_is_unknown(

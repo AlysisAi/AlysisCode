@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import ipaddress
 import json
 import re
 from collections.abc import Iterable
@@ -202,6 +203,27 @@ def build_web_fetch_recovery_search_query(raw_url: Any) -> str:
     return " ".join([host, *path_terms]).strip()
 
 
+def valid_web_host(host: str) -> bool:
+    """Check address syntax without doing DNS during search or granting fetch access."""
+    try:
+        ipaddress.ip_address(host)
+        return "%" not in host
+    except ValueError:
+        pass
+    try:
+        name = host.removesuffix(".").encode("idna").decode("ascii")
+    except UnicodeError:
+        return False
+    return (
+        len(name) <= 253
+        and not name.rsplit(".", 1)[-1].isdigit()
+        and all(
+            re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+            for label in name.split(".")
+        )
+    )
+
+
 def normalize_web_url(raw_url: Any) -> str | None:
     text = str(raw_url or "").strip()
     if not text:
@@ -217,8 +239,8 @@ def normalize_web_url(raw_url: Any) -> str | None:
         return None
     if split.username is not None or split.password is not None:
         return None
-    hostname = (split.hostname or "").rstrip(".").lower()
-    if not hostname:
+    hostname = (split.hostname or "").removesuffix(".").lower()
+    if not hostname or hostname.endswith(".") or split.netloc.endswith(":"):
         return None
     try:
         port = split.port
@@ -226,6 +248,8 @@ def normalize_web_url(raw_url: Any) -> str | None:
         return None
     if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
         port = None
+    if ":" in hostname:
+        hostname = f"[{hostname}]"
     netloc = hostname if port is None else f"{hostname}:{port}"
     path = split.path or "/"
     return urlunsplit((scheme, netloc, path, split.query, ""))

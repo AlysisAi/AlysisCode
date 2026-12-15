@@ -1868,7 +1868,8 @@ def test_compute_context_left_uses_effective_input_budget() -> None:
     assert ctx.percent_left > 25.0
     assert ctx.effective_input_budget == compute_input_budget(meta, safety_margin=100)
     assert ctx.effective_percent_left is not None
-    assert ctx.effective_percent_left < 10.0
+    assert ctx.effective_input_budget == 850
+    assert ctx.effective_percent_left == pytest.approx((850 - ctx.used_input_tokens) / 850 * 100)
 
 
 def test_compute_context_left_starts_dynamic_context_at_100_percent() -> None:

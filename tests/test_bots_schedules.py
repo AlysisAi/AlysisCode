@@ -67,12 +67,12 @@ def setup(tmp_path):
         (
             {"kind": "daily", "time": "02:30", "timezone": "America/New_York"},
             "2026-03-08T00:00:00+00:00",
-            "2026-03-09T06:30:00+00:00",
+            "2026-03-08T07:00:00+00:00",
         ),
         (
             {"kind": "weekly", "time": "02:30", "timezone": "America/New_York", "weekday": 6},
             "2026-03-08T00:00:00+00:00",
-            "2026-03-15T06:30:00+00:00",
+            "2026-03-08T07:00:00+00:00",
         ),
         (
             # Every weekday: Friday 2026-11-13 10:00 Athens moves on to Monday 09:00.
@@ -104,7 +104,7 @@ def setup(tmp_path):
         (
             {"kind": "daily", "time": "03:30", "timezone": "Europe/Athens"},
             "2026-03-29T00:00:00+00:00",
-            "2026-03-30T00:30:00+00:00",
+            "2026-03-29T01:00:00+00:00",
         ),
     ],
 )
@@ -727,3 +727,35 @@ def test_latest_run_finds_the_most_recent_occurrence_inside_the_window(timing, d
 
     timing = ScheduleInput.model_validate({"name": "R", "prompt": "P", "timing": timing}).timing
     assert latest_run(timing, at(due), at(now), within=CATCH_UP_SECONDS) == at(expected)
+
+
+@pytest.mark.parametrize(
+    ("day", "expected", "following"),
+    [
+        ("2026-03-29", "2026-03-29T01:00:00Z", "2026-03-30T00:30:00Z"),
+        ("2026-10-25", "2026-10-25T00:30:00Z", "2026-10-26T01:30:00Z"),
+    ],
+)
+def test_civil_time_restart_race_and_backward_jump(setup, day, expected, following):
+    store, bot = setup
+    schedule = store.save_schedule(
+        "alice",
+        bot,
+        data(timing={"kind": "daily", "timezone": "Europe/Athens", "time": "03:30"}),
+        now=stamp(day + "T00:00:00Z"),
+    )
+    due = stamp(expected)
+    assert schedule["next_run_at"] == due
+    stores = [Store(store.path) for _ in range(3)]
+
+    def tick(instance):
+        return instance.enqueue_due_schedules("alice", max_calls=20, now=due + 3600)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        assert sum(pool.map(tick, stores)) == 1
+    task = store.claim("alice")
+    store.finish("alice", task["id"], "completed", nothing_new="No change")
+    assert Store(store.path).enqueue_due_schedules("alice", max_calls=20, now=due) == 0
+    assert tick(store) == 0
+    assert store.list_schedules("alice", bot)[0]["next_run_at"] == stamp(following)
+    assert len(store.schedule_runs("alice", bot, schedule["id"])["runs"]) == 1

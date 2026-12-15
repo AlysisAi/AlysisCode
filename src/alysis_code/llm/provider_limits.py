@@ -7,7 +7,9 @@ import socket
 import ssl
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
@@ -15,7 +17,10 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..cancellation import CooperativeCancellationError
-from ..failure_category import is_provider_throttling_error, provider_unavailable_retry_reason
+from ..failure_category import (
+    is_provider_throttling_error,
+    provider_unavailable_retry_reason,
+)
 from ..provider_url import known_provider_key_from_base_url
 from ..transport_retry import (
     RETRY_REASON_TRANSPORT_CONNECTION_DROP,
@@ -42,12 +47,25 @@ from .provider_defaults import (
     DEFAULT_PROVIDER_RETRY_WALL_CLOCK_CAP_SECONDS as DEFAULT_PROVIDER_RETRY_WALL_CLOCK_CAP_SECONDS,
 )
 from .rate_limit_metadata import HARD_QUOTA_CODES, MAX_RETRY_SECONDS, bounded_seconds
-from .types import LLMStreamNoProgressError
+from .types import LLMStreamInterruptedError, LLMStreamNoProgressError
 
 T = TypeVar("T")
 
 _LOGGER = logging.getLogger(__name__)
 _JITTER_RATIO = 0.25
+_OWL_RATE_LIMIT_DELAYS = (1.0, 4.0)
+_OWL_PROVIDER_RETRY: ContextVar[bool] = ContextVar("owl_provider_retry", default=False)
+
+
+@contextmanager
+def owl_provider_retry_scope(enabled: bool) -> Iterator[None]:
+    token = _OWL_PROVIDER_RETRY.set(enabled)
+    try:
+        yield
+    finally:
+        _OWL_PROVIDER_RETRY.reset(token)
+
+
 _QWEN_CANONICAL_KEY = "qwen"
 _QWEN_PROVIDER_ALIASES = frozenset(
     {
@@ -307,9 +325,10 @@ def run_provider_limited_call(
         except Exception as exc:
             raise_if_cancelled(cancellation_token)
             _tag_provider_attempt_counts(exc, retries_started=retries_used)
-            retry_reason = _provider_retry_reason(exc)
             if settings.disable_retries:
                 raise
+            owl = _OWL_PROVIDER_RETRY.get()
+            retry_reason = None if owl else _provider_retry_reason(exc)
             # A connection dropped mid-response gets a budget of its own. It is
             # the one failure class that costs nothing to retry -- the body
             # never arrived, so no work is repeated -- and costs the whole task
@@ -319,12 +338,42 @@ def run_provider_limited_call(
             # Every other reason keeps the configured budget untouched, and a
             # campaign that already raised max_retries keeps its larger value.
             connection_setup = _is_pre_send_connect_failure(exc)
-            connection_drop = not connection_setup and is_connection_drop_error(exc)
+            connection_drop = not connection_setup and is_connection_drop_error(
+                exc, match_text=not owl
+            )
             retries_allowed = (
                 connection_drop_retry_budget(settings.max_retries)
                 if connection_drop
                 else settings.max_retries
             )
+            owl_throttled = False
+            if owl:
+                from ..owls_recovery import permanent_rejection, throttled, transient_transport
+
+                if permanent_rejection(exc):
+                    raise
+                retries_allowed = min(retries_allowed, len(_OWL_RATE_LIMIT_DELAYS))
+                owl_throttled = throttled(exc)
+                if owl_throttled:
+                    retry_reason = "provider_throttled"
+                elif isinstance(exc, LLMStreamNoProgressError):
+                    retry_reason = "provider_no_progress"
+                elif isinstance(exc, LLMStreamInterruptedError):
+                    retry_reason = "provider_stream_interrupted"
+                elif (
+                    connection_drop
+                    or transient_transport(exc)
+                    or any(
+                        isinstance(item, OSError) and item.errno in _TRANSIENT_TRANSPORT_ERRNOS
+                        for item in _iter_exception_chain(exc)
+                    )
+                ):
+                    retry_reason = "provider_unavailable"
+            if owl_throttled:
+                from .openai_compat import alysis_plan_limit_message
+
+                if alysis_plan_limit_message(exc):
+                    raise
             if retry_reason is None or _is_provider_call_non_retryable(exc):
                 raise
             if connection_drop_budget_exhausted(retries_used, retries_allowed):
@@ -334,7 +383,9 @@ def run_provider_limited_call(
                     # model that failed the task on its merits.
                     mark_transport_connection_failure(exc)
                 raise
-            if connection_drop:
+            if owl_throttled:
+                wait_seconds = _OWL_RATE_LIMIT_DELAYS[retries_used] * (0.8 + 0.4 * jitter())
+            elif connection_drop:
                 retry_reason = RETRY_REASON_TRANSPORT_CONNECTION_DROP
                 wait_seconds = connection_drop_delay_seconds(retries_used, jitter_sample=jitter())
             else:
@@ -347,7 +398,14 @@ def run_provider_limited_call(
             minimum_wait = bounded_seconds(getattr(exc, "provider_retry_after", 0))
             # Never shorten the server's minimum delay to fit our retry cap.
             # Return the timing to the caller if the wait exceeds this turn's budget.
-            if minimum_wait >= MAX_RETRY_SECONDS or minimum_wait > settings.max_delay_seconds:
+            max_wait = settings.max_delay_seconds
+            if owl:
+                from ..owls_recovery import minimum_delay
+
+                minimum_wait = minimum_delay(exc)
+                max_wait = min(max_wait, 20.0)
+                wait_seconds = min(wait_seconds, max_wait)
+            if minimum_wait >= MAX_RETRY_SECONDS or minimum_wait > max_wait:
                 raise
             wait_seconds = max(wait_seconds, minimum_wait)
             if _retry_wall_clock_cap_blocks(
@@ -486,6 +544,8 @@ def _retry_wall_clock_cap_blocks(
 def _provider_retry_reason(exc: Exception) -> str | None:
     if isinstance(exc, LLMStreamNoProgressError):
         return "provider_no_progress"
+    if isinstance(exc, LLMStreamInterruptedError):
+        return "provider_stream_interrupted"
     if is_provider_throttling_error(exc):
         return "provider_throttled"
     if any(isinstance(item, httpx.ConnectTimeout) for item in _iter_exception_chain(exc)):

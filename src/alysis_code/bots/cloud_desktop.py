@@ -39,6 +39,7 @@ from .desktop_linux import (
     ComputerReplyTooLarge,
     DesktopCapacityBusy,
     DesktopError,
+    DesktopNotSent,
     DesktopStartupCleanupError,
     declared_features,
 )
@@ -172,6 +173,14 @@ def reads_only(operation, arguments):
     if operation == "browser_call":
         return isinstance(arguments, dict) and arguments.get("method") in READ_ONLY_BROWSER_METHODS
     return operation in READ_ONLY_OPERATIONS
+
+
+def _refusal_reason(detail: object) -> str:
+    """A computer's reason for a refusal, as one short line of plain text, or ""."""
+    if not isinstance(detail, str):
+        return ""
+    text = " ".join("".join(ch if ch.isprintable() else " " for ch in detail).split())
+    return text[:200].rstrip(". ")
 
 
 class ComputerReadUnconfirmed(DesktopError):
@@ -1723,7 +1732,23 @@ class CloudDesktop:
                         from .cloud_browser import remote_error
 
                         raise remote_error(reply)
-                    raise DesktopError("Cloud operation rejected; inspect state before retrying.")
+                    # The computer's own reason, when it gives one: fixed text written in its
+                    # code, or an operating-system error's name (cloud_desktop_worker.py).
+                    reason = _refusal_reason(reply.get("error_detail"))
+                    if reply.get("error_type") == DesktopNotSent.__name__:
+                        # The computer refused before it sent anything (a stale look, a screen
+                        # that changed where the step acts): nothing happened.
+                        raise DesktopNotSent(
+                            "The computer refused this step before doing anything"
+                            + (f" ({reason})" if reason else "")
+                            + "."
+                        )
+                    # Local and Cloud owls' computers answer through this same channel.
+                    raise DesktopError(
+                        "The owl's computer refused this step"
+                        + (f" ({reason})" if reason else "")
+                        + "."
+                    )
                 return reply["result"]
             except CooperativeCancellationError:
                 self.close()
@@ -1751,8 +1776,8 @@ class CloudDesktop:
                 if read:
                     raise ComputerReadUnconfirmed(
                         "This read got no complete answer from the computer. Reading changes "
-                        "nothing, so the computer and its pages are as they were: look again, or "
-                        "read less at once (a page's text, or a part of it)."
+                        "nothing, so the computer and its pages are as they were. A smaller read (a page's "
+                        "text, or a part of it) has a smaller answer."
                     ) from None
                 self._lifecycle(self.owner, "failed")
                 self.close()
@@ -1999,6 +2024,14 @@ class CloudDesktop:
 
     @property
     def workspace_lifetime(self):
+        if self._kept:
+            # It sleeps with its memory between uses, and its files stay on it (keep_computers).
+            return (
+                "Workspace files stay on this computer while it sleeps and wakes. A copy is kept "
+                "each time it goes to sleep: if a sleep is ever lost, the computer starts again "
+                "from that copy, without its open windows and running processes. Up to 50 MiB "
+                "per copy, regular files and directories only. Export deliverables to the library."
+            )
         return (
             "Workspace files are checkpointed after successful task completion or a verified "
             "human-control idle pause, and restored into a fresh computer. Cancelled, failed or "

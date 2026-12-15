@@ -19,6 +19,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PrivateAttr,
     ValidationError,
     field_validator,
     model_validator,
@@ -53,7 +54,7 @@ from .step_budget import (
     normalize_step_budget_policy,
 )
 from .web_research import normalize_trusted_domain_entry
-from .web_search_adapters import normalize_web_search_adapter
+from .web_search_adapters import DDGS_ADAPTER, normalize_web_search_adapter
 from .web_search_policy import normalize_web_search_policy
 from .windows_verification_command import (
     is_windows_verifier_command,
@@ -546,6 +547,9 @@ class AppConfig(BaseModel):
     # wins over the config value. Off: /permissions accepts only execution modes,
     # the switch_mode tool is not registered, and personas stay at Code.
     persona_modes_enabled: bool = True
+    # The update_plan tool and the plan shown back to the model (agent/plan_wiring.py). Off by
+    # default; env override ALYSIS_PLAN_TOOL=on|off wins over the config value.
+    plan_tool_enabled: bool = False
     max_steps: int = DEFAULT_CHAT_MAX_STEPS
     temperature: float = 0.2  # legacy global override
     coding_temperature: float = 0.2
@@ -700,6 +704,9 @@ class AppConfig(BaseModel):
     web_search_mode: str = "auto"
     web_search_policy: str = "auto"
     web_search_adapter: str = "auto"
+    # Session-only. Never persist an Alysis Owls restriction into the user's profile.
+    _owl_search: bool = PrivateAttr(default=False)
+
     web_search_base_url: str | None = None
     web_search_model: str | None = None
     web_search_timeout_s: float = 45.0
@@ -731,6 +738,14 @@ class AppConfig(BaseModel):
 
     # Internal: allow future keys without crashing older clients.
     extra_fields: dict[str, Any] = Field(default_factory=dict, exclude=True)
+
+    def for_owl(self) -> Self:
+        cfg = self.model_copy()
+        cfg._owl_search = True
+        cfg.web_search_adapter = DDGS_ADAPTER
+        if cfg.web_search_mode != "off":
+            cfg.web_search_mode = "external"
+        return cfg
 
     @model_validator(mode="after")
     def validate_delegated_runtime_settings(self) -> Self:
@@ -1942,6 +1957,7 @@ _SETTABLE_KEYS: set[str] = {
     "default_mode",
     "default_persona",
     "persona_modes_enabled",
+    "plan_tool_enabled",
     "max_steps",
     "temperature",
     "coding_temperature",
@@ -2673,6 +2689,8 @@ def resolve_web_search_enabled(cfg: AppConfig | None) -> bool:
 
 
 def resolve_web_search_adapter(cfg: AppConfig | None) -> str:
+    if getattr(cfg, "_owl_search", False):
+        return DDGS_ADAPTER
     env_adapter = str(env_get("ALYSIS_WEB_SEARCH_ADAPTER") or "").strip()
     if env_adapter:
         return _normalize_web_search_adapter(env_adapter)
@@ -3317,6 +3335,16 @@ def set_config_value(
             cfg.persona_modes_enabled = False
             return cfg
         raise ConfigError("persona_modes_enabled must be true/false")
+
+    if key == "plan_tool_enabled":
+        v = value.strip().lower()
+        if v in {"1", "true", "yes", "on"}:
+            cfg.plan_tool_enabled = True
+            return cfg
+        if v in {"0", "false", "no", "off"}:
+            cfg.plan_tool_enabled = False
+            return cfg
+        raise ConfigError("plan_tool_enabled must be true/false")
 
     if key in {"max_steps", "subagent_max_steps"}:
         setattr(cfg, key, _coerce_positive_int(value, key=key))

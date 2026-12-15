@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from alysis_code.agent_loop import AgentSession, create_session
 from alysis_code.compaction.conversation_compactor import MEMORY_MARKER, PINS_MARKER
 from alysis_code.config import AppConfig
@@ -95,7 +97,8 @@ class AlwaysFailCompactor:
 
 
 class OverflowThenSuccessClient:
-    def __init__(self, *, model: str) -> None:
+    def __init__(self, *, model: str, refusal: LLMError) -> None:
+        self.refusal = refusal
         self.model = model
         self.temperature = 1.0
         self.calls = 0
@@ -113,7 +116,7 @@ class OverflowThenSuccessClient:
         self.calls += 1
         self.request_messages.append(list(messages))
         if self.calls == 1:
-            raise LLMError("LLM error 400: maximum context length exceeded")
+            raise self.refusal
         return LLMResponse(content="recovered", tool_calls=[], raw={})
 
 
@@ -407,9 +410,19 @@ def test_compactor_fails_both_attempts_preserves_chunk_and_still_completes(
         session.close()
 
 
+@pytest.mark.parametrize(
+    ("owl", "code", "detail", "recover"),
+    [
+        (False, None, "LLM error 400: maximum context length exceeded", True),
+        (True, "context_length_exceeded", "已超出上下文。", True),
+        (True, "hosted_request_too_large", "Zu groß.", True),
+        (True, "invalid_api_key", "maximum context length exceeded", False),
+        (True, None, "maximum context length exceeded", False),
+        (True, None, "Υπέρβαση ορίου.", False),
+    ],
+)
 def test_main_provider_context_overflow_compacts_exact_request_and_retries_once(
-    tmp_path: Path,
-    monkeypatch,
+    tmp_path: Path, monkeypatch, owl, code, detail, recover
 ) -> None:
     monkeypatch.setenv("ALYSIS_MODEL_COMPACTOR", "compactor-model")
     cfg = _build_cfg()
@@ -449,7 +462,11 @@ def test_main_provider_context_overflow_compacts_exact_request_and_retries_once(
             model="compactor-model",
             responses=[LLMResponse(content=json.dumps(summary), tool_calls=[], raw={})],
         )
-        main_client = OverflowThenSuccessClient(model="test-model")
+        from alysis_code.llm.error_metadata import apply_provider_error_metadata
+
+        session.owl_turn_updates = owl
+        refusal = apply_provider_error_metadata(LLMError(detail), status=400, detail={"code": code})
+        main_client = OverflowThenSuccessClient(model="test-model", refusal=refusal)
         session.client = main_client  # type: ignore[assignment]
         old_turn = "old turn that should be compacted " + ("x" * 4000)
         session.messages.extend(
@@ -461,6 +478,12 @@ def test_main_provider_context_overflow_compacts_exact_request_and_retries_once(
             ]
         )
 
+        if not recover:
+            with pytest.raises(LLMError):
+                session.run_turn("current active instruction")
+            assert main_client.calls == 1
+            assert session.conversation_compactor.compactor_client.calls == 0
+            return
         exit_code = session.run_turn("current active instruction")
 
         assert exit_code == 0

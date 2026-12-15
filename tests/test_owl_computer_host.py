@@ -3,12 +3,13 @@
 import base64
 import json
 import threading
+import types
 from uuid import uuid4
 
 import pytest
 
 from alysis_code.bots.desktop_linux import DesktopError
-from alysis_code.owl_computer.host import Busy, NoTurn, OwlComputers
+from alysis_code.owl_computer.host import TOOL_NAMES, Busy, NoTurn, OwlComputers
 from alysis_code.owl_computer.state import HostState
 from tests._owl_computer_fakes import Clock, Guest
 
@@ -294,3 +295,243 @@ def test_the_owls_browser_is_on_its_own_computer_and_its_tools_go_there(host, tm
             without.call("owl", "browser_navigate", {"url": "https://example.org"})
     finally:
         without.close()
+
+
+def test_an_engine_that_sends_few_of_its_tools_up_front_still_offers_opening_a_page(host):
+    """An engine may send only each server's first tools with every request, sharing a small budget
+    among the servers a host mounted (agent/tool_discovery.py). The computer's first tools are the
+    ones to look at its screen, open and read a page, and act on it, however many servers share."""
+    from types import SimpleNamespace
+
+    from alysis_code.agent.tool_discovery import _fit_up_front
+
+    _, _, computers = host
+    names = [tool["function"]["name"] for tool in computers.tools()]
+    # The order leaves nothing out and adds nothing.
+    assert len(names) == len(set(names)) and set(names) <= set(TOOL_NAMES)
+    assert {"computer_observe", "browser_navigate", "computer_check_file"} <= set(names)
+
+    def mounted(server, tools):
+        return {
+            f"mcp__{server}__{name}": SimpleNamespace(
+                parameters={},
+                description="",
+                metadata={"tool_type": "mcp", "schema_up_front": True, "mcp_server_id": server},
+            )
+            for name in tools
+        }
+
+    for others in (0, 1, 3):
+        tools = mounted("computer", names)
+        for index in range(others):
+            tools |= mounted(f"server{index}", [f"tool{n}" for n in range(12)])
+        _fit_up_front(tools, limit=20, schema_chars=10**6, compact_owl_catalog=True)
+        sent = {
+            name.removeprefix("mcp__computer__")
+            for name, tool in tools.items()
+            if name.startswith("mcp__computer__") and tool.metadata["schema_up_front"]
+        }
+        assert {
+            "computer_observe",
+            "browser_navigate",
+            "browser_observe",
+            "browser_click",
+            "browser_type",
+        } <= sent, (others, sorted(sent))
+
+
+def test_its_receipts_say_the_computer_stays_on_after_the_reply_until_it_is_stopped(host):
+    # The old runtime closed every application before the reply, and its receipts said so; here
+    # a reply closes nothing, so an owl may say a page it opened is still open.
+    _, clock, computers = host
+    turn = computers.begin_turn("owl")
+    receipt = run(computers, turn, "write σημειώσεις.txt γεια")
+    computers.end_turn(turn.id)
+    assert receipt["applications_retained_after_task"] is True
+    assert "stays on after your reply" in receipt["lifetime"]
+    assert "closes its applications" in receipt["lifetime"]
+    assert "Task completion or Stop closes all applications" not in receipt["lifetime"]
+    assert computers.status("owl")["state"] == "running"
+
+    computers.factory.browser = lambda owl, cancel: types.SimpleNamespace(
+        lifetime="Cloud browser closes at task completion."
+    )
+    browser = computers.browsers.factory("owl", lambda: False)
+    assert "stays open after your reply" in browser.lifetime
+    assert "closes its tabs" in browser.lifetime
+
+
+def test_a_computer_stopped_after_its_owl_went_idle_lets_go_of_its_browser_too(host):
+    """Its browser held the session as the desktop did: kept, the owl's next session found its own
+    browser busy with the stopped one, and every browser step of the next request was refused."""
+    guest, clock, computers = host
+    order = []
+    release_browser, release_desktop = computers.browsers.release, computers.desktops.release
+
+    def browser_released(task_id, *, cancelled, waiting=False):
+        order.append(("browser", task_id, cancelled))
+        return release_browser(task_id, cancelled=cancelled, waiting=waiting)
+
+    def desktop_released(task_id, *, cancelled, waiting=False):
+        order.append(("desktop", task_id, cancelled))
+        return release_desktop(task_id, cancelled=cancelled, waiting=waiting)
+
+    computers.browsers.release, computers.desktops.release = browser_released, desktop_released
+    turn = computers.begin_turn("owl")
+    run(computers, turn, "write keep.txt yes")
+    session = turn.session
+    computers.end_turn(turn.id, cancelled=True)
+    clock.now += 10_000
+    assert computers.reap_idle() == ["owl"]
+    assert order == [("browser", session, False), ("desktop", session, False)]
+
+    # A browser that fails to let go still leaves the desktop saved and stopped.
+    order.clear()
+    turn = computers.begin_turn("owl")
+    run(computers, turn, "echo again")
+    computers.end_turn(turn.id)
+
+    def browser_fails(task_id, *, cancelled, waiting=False):
+        order.append(("browser", task_id, cancelled))
+        raise DesktopError("The browser could not be closed.")
+
+    computers.browsers.release = browser_fails
+    with pytest.raises(DesktopError):
+        computers.stop("owl")
+    assert [part for part, _, _ in order] == ["browser", "desktop"]
+    assert guest.running() == []
+
+
+def test_typing_goes_up_front_with_the_key_that_sends_it_however_many_servers_share(host):
+    """A typing step's result says to press Enter with the key tool to send what it entered: an
+    engine that sends only a few of the computer's tools up front sends the key with the typing,
+    so the owl can always send the text it entered."""
+    from types import SimpleNamespace
+
+    from alysis_code.agent.tool_discovery import _fit_up_front
+    from alysis_code.person_request import tool_up_front_with
+
+    _, _, computers = host
+    listed = computers.tools()
+    pairs = {
+        tool["function"]["name"]: tool_up_front_with({"_meta": tool.get("_meta")})
+        for tool in listed
+    }
+    assert pairs["browser_type"] == ("browser_key",)
+    assert pairs["computer_type"] == ("computer_key",)
+
+    def mounted(server, tools):
+        return {
+            f"mcp__{server}__{name}": SimpleNamespace(
+                parameters={},
+                description="",
+                metadata={
+                    "tool_type": "mcp",
+                    "schema_up_front": True,
+                    "mcp_server_id": server,
+                    "host_mcp_tool": name,
+                    "up_front_with": pairs.get(name, ()) if server == "computer" else (),
+                },
+            )
+            for name in tools
+        }
+
+    for others, computer_last in [(n, last) for n in (1, 3, 4, 6) for last in (False, True)]:
+        # The host's order decides who takes the budget's last places: the computer mounted
+        # first or after every other server.
+        servers = [
+            mounted(f"server{index}", [f"tool{n}" for n in range(12)]) for index in range(others)
+        ]
+        computer = mounted("computer", list(pairs))
+        tools = {}
+        for part in [*servers, computer] if computer_last else [computer, *servers]:
+            tools |= part
+        report = _fit_up_front(tools, limit=20, schema_chars=10**6, compact_owl_catalog=True)
+        assert sum(entry["up_front"] for entry in report) <= 20
+        sent = {
+            name.removeprefix("mcp__computer__")
+            for name, tool in tools.items()
+            if name.startswith("mcp__computer__") and tool.metadata["schema_up_front"]
+        }
+        for typing, keys in pairs.items():
+            if typing in sent:
+                assert set(keys) <= sent, (others, computer_last, sorted(sent))
+        # Its look and open tools lead whatever share it gets: the last in the host's order
+        # takes no remainder.
+        first = ["computer_observe", "browser_navigate", "browser_observe"]
+        assert set(first[: 2 if computer_last and others == 6 else 3]) <= sent
+
+
+@pytest.mark.parametrize("query", ["Öffnungszeiten Pergamonmuseum", "故宫 开放时间"])
+def test_once_a_submission_may_have_gone_through_no_other_is_sent_in_that_turn(host, query):
+    from alysis_code.bots.browser_tools import BrowserNotSent
+    from alysis_code.bots.desktop_linux import DesktopNotSent
+    from alysis_code.ide.managed_browser import BrowserError
+
+    _, _, computers = host
+    sent = []
+    submits = {"effects": [], "form": {"submits": True, "method": "get"}}
+    stays = {"effects": [], "form": None}
+
+    def browser_call(task, name, arguments, token, **options):
+        page = submits if arguments.get("node") == 12 else stays
+        options["review_action"](name, arguments, {"website_effects": page})
+        sent.append((name, arguments.get("node")))
+        if name == "browser_type" and arguments.get("submit") and len(sent) == 1:
+            raise BrowserError("The page did not finish in time.")
+        return {"action": {"name": name, "dispatched": True}}
+
+    computers.browsers.call = browser_call
+    desktop_keys = []
+    computers.desktops.call = lambda task, name, arguments, token, **options: (
+        desktop_keys.append(arguments) or {"dispatched": True}
+    )
+    turn = computers.begin_turn("owl")
+    typing = {"source_id": "s1", "node": 4, "text": query, "submit": True}
+    with pytest.raises(BrowserError):
+        computers.call_in_turn(turn.id, "browser_type", typing)
+    # The search may have gone out. The form's button (by the page's structure), Enter in the
+    # element the page put in the field's place, and the desktop's Return all send nothing.
+    for name, arguments, refusal in (
+        ("browser_click", {"source_id": "s2", "node": 12}, BrowserNotSent),
+        ("browser_key", {"source_id": "s2", "node": 7, "key": "Enter"}, BrowserNotSent),
+        ("computer_key", {"source_id": "f1", "keys": ["Return"]}, DesktopNotSent),
+    ):
+        with pytest.raises(refusal):
+            computers.call_in_turn(turn.id, name, arguments)
+    # A click that sends no form, and typing that sends nothing, still go through.
+    computers.call_in_turn(turn.id, "browser_click", {"source_id": "s2", "node": 3})
+    computers.call_in_turn(turn.id, "browser_type", {"source_id": "s2", "node": 7, "text": query})
+    assert sent == [("browser_type", 4), ("browser_click", 3), ("browser_type", 7)]
+    assert desktop_keys == []
+    computers.end_turn(turn.id)
+
+    # The next turn sends again.
+    later = computers.begin_turn("owl")
+    computers.call_in_turn(later.id, "browser_click", {"source_id": "s3", "node": 12})
+    computers.call_in_turn(later.id, "computer_key", {"source_id": "f2", "keys": ["Return"]})
+    assert sent[-1] == ("browser_click", 12) and desktop_keys == [
+        {"source_id": "f2", "keys": ["Return"]}
+    ]
+
+
+def test_a_submission_refused_before_anything_was_sent_leaves_the_next_one_free(host):
+    from alysis_code.bots.browser_tools import BrowserNotSent
+
+    _, _, computers = host
+    sent = []
+
+    def browser_call(task, name, arguments, token, **options):
+        options["review_action"](name, arguments, {"website_effects": {"form": {"submits": True}}})
+        if not sent:
+            sent.append("refused")
+            raise BrowserNotSent("The page changed during action review. No input was sent.")
+        sent.append(name)
+        return {"action": {"name": name, "dispatched": True}}
+
+    computers.browsers.call = browser_call
+    turn = computers.begin_turn("owl")
+    with pytest.raises(BrowserNotSent):
+        computers.call_in_turn(turn.id, "browser_click", {"source_id": "s1", "node": 12})
+    computers.call_in_turn(turn.id, "browser_click", {"source_id": "s2", "node": 12})
+    assert sent == ["refused", "browser_click"]

@@ -394,12 +394,17 @@ class NestedSubagentSurface(HiddenApprovalSurface):
             role=self._scoped_role(role),
         )
 
+    @property
+    def supports_activity_metadata(self) -> bool:
+        return bool(getattr(self._parent_surface, "supports_activity_metadata", False))
+
     def emit_tool_call_completed(
         self,
         call_id: str,
         success: bool,
         result_preview: str,
         *,
+        activity_metadata: dict[str, Any] | None = None,
         worker_id: str | None = None,
         role: str | None = None,
     ) -> None:
@@ -414,6 +419,11 @@ class NestedSubagentSurface(HiddenApprovalSurface):
             sanitize_subagent_report(result_preview).text,
             worker_id=self._scoped_worker_id(worker_id),
             role=self._scoped_role(role),
+            **(
+                {"activity_metadata": activity_metadata}
+                if activity_metadata and self.supports_activity_metadata
+                else {}
+            ),
         )
 
     def emit_status_update(

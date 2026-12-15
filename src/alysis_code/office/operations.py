@@ -75,8 +75,12 @@ def run_operation(
     required = {"output"} if action in {"create", "edit", "recalculate"} else set()
     if action in {"create", "edit"}:
         required.add("source" if format_name == "pdf" else "spec")
-    if any(not arguments.get(key) for key in required):
-        raise ValueError("Required fields: " + ", ".join(sorted(required)))
+    missing = {key for key in required if not arguments.get(key)}
+    if missing:
+        detail = "Required fields: " + ", ".join(sorted(missing))
+        if "spec" in missing:
+            detail += ". Set spec to the path of a JSON file; source is not the spec."
+        raise ValueError(detail)
 
     from alysis_code.documents.__main__ import _path
 
@@ -137,6 +141,66 @@ def run_operation(
             cancel_check=cancel_check,
         )
     )
+    if action == "describe":
+        # Lead with the small edit recipe so the default preview preserves it.
+        # This is an example, not authorization or evidence a particular source is editable.
+        edit_example = result["guide"]["edit"]
+        create_metadata = {}
+        if format_name == "xlsx":
+            from .sheets import workbook_create_spec_contract
+
+            edit_example = {
+                "expected_source_sha256": "Copy source_sha256 from inspect",
+                "changes": [{"sheet": "Sheet1", "cell": "B2", "value": 42}],
+            }
+            create_metadata = {
+                "create_call": {
+                    "action": "create",
+                    "format": format_name,
+                    "spec": "request.json",
+                    "output": "report.xlsx",
+                },
+                "spec_contract": workbook_create_spec_contract(),
+            }
+        return {
+            "format": format_name,
+            "edit_call": {
+                "action": "edit",
+                "source": f"original.{format_name}",
+                "spec": "edit.json",
+                "output": f"revised.{format_name}",
+            },
+            "edit_example": edit_example,
+            "edit_guidance": (
+                "Inspect the exact source first. Save the example-shaped spec as JSON, "
+                "substituting inspected targets and digests. Use a new output path. "
+                "See guide.edit for scope and additional options."
+            ),
+            **create_metadata,
+            "example": result["example"],
+            "guide": result["guide"],
+        }
+    if action == "inspect":
+        # XLSX has a source-level eligibility check. DOCX and PPTX instead
+        # report eligibility at paragraph/shape level; don't imply whole-file approval.
+        content = result["content"]
+        if format_name == "xlsx":
+            edit_feasibility = {
+                "editable": content["editable"],
+                "blocker_count": len(content["edit_blockers"]),
+                "details": "See content.edit_blockers for reasons when not editable.",
+            }
+        else:
+            targets = "paragraph" if format_name == "docx" else "shape or table cell"
+            edit_feasibility = {
+                "scope": f"per {targets}",
+                "details": "Use supported targets and exact digests from the full inspect result.",
+            }
+        return {
+            **{key: value for key, value in result.items() if key != "content"},
+            "edit_feasibility": edit_feasibility,
+            "content": content,
+        }
     if action in {"create", "edit", "recalculate"}:
         result["next"] = (
             "Call artifact_check on this output path to check and render the exact file. "

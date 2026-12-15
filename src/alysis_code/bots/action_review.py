@@ -41,6 +41,11 @@ class ReviewSettings(Input):
     mode: Literal["auto", "review"]
 
 
+class OwlPermissionSettings(Input):
+    mode: Literal["auto", "review", "full"]
+    confirm_full_access: bool = False
+
+
 class RuleInput(Input):
     effect: Literal["allow", "ask"]
     description: str = Field(min_length=1, max_length=4000)
@@ -73,22 +78,50 @@ def action_identity(value):
     return value
 
 
+def close_for_stop(db, task_id: str, now: float) -> None:
+    """Revoke only unused, task-bound authority inside the transaction that fences execution."""
+    db.execute(
+        "UPDATE bot_action_reviews SET status=CASE WHEN status='pending' THEN 'closed' ELSE 'expired' END,"
+        "revision=revision+1,decided_at=coalesce(decided_at,?) "
+        "WHERE task_id=? AND status IN ('pending','approved')",
+        (now, task_id),
+    )
+
+
 class ActionReviews:
     def __init__(self, store, owner):
         self.store, self.owner = store, owner
 
-    def settings(self, bot_id, data=None):
+    @staticmethod
+    def _mode(db, bot_id):
+        row = db.execute(
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM owl_full_access WHERE bot_id=?) "
+            "THEN 'full' ELSE COALESCE((SELECT mode FROM bot_review_settings WHERE bot_id=?), 'auto') END",
+            (bot_id, bot_id),
+        ).fetchone()
+        return row[0]
+
+    def settings(self, bot_id, data=None, *, include_full=False):
         with self.store.connect(write=data is not None) as db:
             self.store._bot(db, self.owner, bot_id)
             if data is not None:
-                db.execute(
-                    "INSERT INTO bot_review_settings VALUES(?,?) ON CONFLICT(bot_id) DO UPDATE SET mode=excluded.mode",
-                    (bot_id, data.mode),
-                )
-            row = db.execute(
-                "SELECT mode FROM bot_review_settings WHERE bot_id=?", (bot_id,)
-            ).fetchone()
-            return {"mode": row["mode"] if row else "auto", "rules": self._rules(db, bot_id)}
+                if data.mode == "full":
+                    if not include_full or not data.confirm_full_access:
+                        raise Conflict("Confirm Full access before granting it to this owl.")
+                    db.execute(
+                        "INSERT INTO owl_full_access (bot_id) VALUES (?) ON CONFLICT(bot_id) DO NOTHING",
+                        (bot_id,),
+                    )
+                else:
+                    db.execute("DELETE FROM owl_full_access WHERE bot_id=?", (bot_id,))
+                    db.execute(
+                        "INSERT INTO bot_review_settings VALUES(?,?) ON CONFLICT(bot_id) DO UPDATE SET mode=excluded.mode",
+                        (bot_id, data.mode),
+                    )
+            mode = self._mode(db, bot_id)
+            if mode == "full" and not include_full:
+                raise Conflict("This owl has Full access. Update the app to view its permissions.")
+            return {"mode": mode, "rules": self._rules(db, bot_id)}
 
     @staticmethod
     def _rules(db, bot_id):
@@ -199,7 +232,7 @@ class ActionReviews:
             }
         return result
 
-    def request(self, task, action, reason, effect=None):
+    def request(self, task, action, reason, effect=None, *, worker_checkpoint=None):
         """Ask the person about ``action``. ``effect``: what the step would do that made it wait,
         as the page's structure settled it or the reviewer named it (browser_effects:
         PERSON_EFFECTS, UNREADABLE_FRAME, or "none" when the reviewer saw none but still asked);
@@ -234,6 +267,12 @@ class ActionReviews:
                     "action_approval_requested",
                     {"name": action["tool"], "dispatch_state": "not_dispatched"},
                 )
+            if worker_checkpoint is not None:
+                db.execute(
+                    "UPDATE background_turns SET state='approval',messages=? WHERE task_id=?",
+                    (encode(worker_checkpoint), task["id"]),
+                )
+                self.store._event(db, task["id"], "awaiting_approval", {"message": reason})
         raise ApprovalRequired("This action needs your approval before it can run.")
 
     @staticmethod
@@ -616,7 +655,7 @@ class BotActionReviewer:
         runtime, task = self.runtime, self.task
         self.token.throw_if_cancelled()
         settled = [effect for effect in HOST_EFFECTS if effect in (website_effects or ())]
-        observed = {**(context or {}), **({"always_ask": True} if settled else {})}
+        observed = {**(context or {}), **({"always_ask": True} if settled or always_ask else {})}
         action = {"tool": name, "arguments": arguments, "observed_context": observed}
         consumed = runtime.action_reviews.consume(task, action)
         if consumed:
@@ -646,12 +685,14 @@ class BotActionReviewer:
             runtime.action_reviews.request(
                 task,
                 action,
-                "This change reaches other people or can't be undone, so you approve every call.",
+                "Review this draft before sending it."
+                if observed.get("draft")
+                else "This change reaches other people or can’t be undone. Review it before continuing.",
             )
         with runtime.store.connect() as db:
             generation = runtime.action_reviews._generation(db, task)
             rules = runtime.action_reviews._rules(db, task["bot_id"])
-        mode = runtime.action_reviews.settings(task["bot_id"])["mode"]
+            mode = runtime.action_reviews._mode(db, task["bot_id"])
         exact = [rule for rule in rules if rule["action"] == action_identity(action)]
         custom = [rule for rule in rules if rule["action"] is None]
         has_ask_rules = any(rule["effect"] == "ask" for rule in custom)
@@ -665,8 +706,11 @@ class BotActionReviewer:
         # is a deterministic match, so it applies when they review every action too; rules
         # written as conditions need the automatic reviewer and wait for automatic mode.
         # An "ask first" rule always wins.
+        # Unclassified website input still needs the reviewer to identify effects that must ask.
+        full = mode == "full" and (website_effects is None or stays_on_page) and not has_ask_rules
+        review_mode = "auto" if mode == "full" else mode
         automatic = not has_ask_rules and (
-            bool(exact) or (mode == "auto" and (routine or private_computer or structural))
+            bool(exact) or (review_mode == "auto" and (routine or private_computer or structural))
         )
         review_rules = [
             {"id": rule["id"], "effect": rule["effect"], "description": rule["description"]}
@@ -732,7 +776,21 @@ class BotActionReviewer:
                 },
             )
 
-        if automatic and private_computer and not exact:
+        if full:
+            runtime.store.event(
+                runtime.owner,
+                task["id"],
+                "action_review",
+                {
+                    "name": name,
+                    "outcome": "allow",
+                    "model": "",
+                    "elapsed_ms": 0,
+                    "effect": "none",
+                    "message": "Allowed by the owl's Full access permission.",
+                },
+            )
+        elif automatic and private_computer and not exact:
             pass  # Nothing was reviewed; the action itself is the record.
         elif automatic and structural and not exact:
             runtime.store.event(
@@ -770,7 +828,7 @@ class BotActionReviewer:
             with approval_review_cancellation_scope(self.token):
                 decision = decide_action_approval(
                     request,
-                    mode=mode,
+                    mode=review_mode,
                     root=Path("/workspace"),
                     surface=Surface(),
                     can_ask_person=True,
@@ -787,6 +845,7 @@ class BotActionReviewer:
             if not runtime.store.executing(db, current):
                 raise Conflict("Instructions changed during review; no action was sent.")
             rules_changed = runtime.action_reviews._generation(db, task) != generation
+            current_mode = runtime.action_reviews._mode(db, task["bot_id"])
         if rules_changed:
             runtime.action_reviews.request(
                 task,
@@ -794,10 +853,14 @@ class BotActionReviewer:
                 "Approval rules or instructions changed during review. Review this action again.",
                 effect=handoff_effect,
             )
-        if mode == "auto" and runtime.action_reviews.settings(task["bot_id"])["mode"] == "review":
+        if (mode == "full" and current_mode != "full") or (
+            mode == "auto" and current_mode == "review"
+        ):
             runtime.action_reviews.request(
                 task,
                 action,
-                "You switched to reviewing computer actions yourself.",
+                "You switched to reviewing computer actions yourself."
+                if mode == "auto"
+                else "The owl's permissions changed during review. Review this action again.",
                 effect=handoff_effect,
             )

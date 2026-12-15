@@ -267,6 +267,7 @@ def test_a_checked_answer_is_shown_only_after_the_check_passes_it() -> None:
         "sessionUpdate": "tool_call_update",
         "toolCallId": streaming[-1]["toolCallId"],
         "status": "completed",
+        "_meta": {"alysis": {"traceVisibility": "internal"}},
     }
     assert _message_text(done) == "Έφτιαξα το primes.csv."
     assert updates.finish() == []
@@ -360,8 +361,22 @@ def test_a_draft_still_being_checked_when_the_turn_stops_is_dropped() -> None:
     owed = updates.finish()
     assert _message_text(owed) == ""
     assert owed == [
-        {"sessionUpdate": "tool_call_update", "toolCallId": "reply-check-1", "status": "failed"}
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "reply-check-1",
+            "status": "failed",
+            "_meta": {"alysis": {"traceVisibility": "internal"}},
+        }
     ]
+
+
+def test_internal_owl_tools_are_marked_at_start_and_finish() -> None:
+    updates = _checked()
+    for call, name in (("plan", "update_plan"), ("memory", "read_memory"), ("file", "fs_read")):
+        start = updates.updates("tool_call_started", {"call_id": call, "name": name})[-1]
+        finish = updates.updates("tool_call_completed", {"call_id": call, "success": True})[-1]
+        expected = {"alysis": {"traceVisibility": "internal"}} if call != "file" else None
+        assert start.get("_meta") == finish.get("_meta") == expected
 
 
 def test_a_session_without_checks_streams_as_before() -> None:

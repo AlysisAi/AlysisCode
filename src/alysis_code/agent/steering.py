@@ -167,6 +167,17 @@ class SteerInbox:
                 self._dropped += 1
             self._signal_locked(reason="parent_steer")
 
+    def snapshot(self) -> list[str]:
+        """Read the pending batch without consuming any notes during a fit check."""
+        with self._lock:
+            return list(self._messages)
+
+    def drain_if_unchanged(self, batch: list[str]) -> list[str]:
+        with self._lock:
+            if list(self._messages) != batch:
+                return []
+            return self.drain()
+
     def drain(self) -> list[str]:
         """Remove and return all pending messages, oldest first."""
         with self._lock:

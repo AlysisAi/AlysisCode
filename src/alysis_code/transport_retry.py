@@ -133,7 +133,7 @@ def is_connection_drop_message(
     return any(marker in text for marker in markers)
 
 
-def is_connection_drop_error(error: BaseException | None) -> bool:
+def is_connection_drop_error(error: BaseException | None, *, match_text: bool = True) -> bool:
     """True when ``error``, or anything it was raised from, is a mid-body drop.
 
     The chain has to be walked: the transport raises
@@ -148,7 +148,7 @@ def is_connection_drop_error(error: BaseException | None) -> bool:
             return True
         if type(exc).__name__ in CONNECTION_DROP_TYPE_NAMES:
             return True
-        if is_connection_drop_message(str(exc)):
+        if match_text and is_connection_drop_message(str(exc)):
             return True
     return False
 

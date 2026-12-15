@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import calendar
+import math
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Literal
@@ -99,7 +100,7 @@ class MonthlyTiming(Input):
     day: int = Field(
         ge=1,
         le=31,
-        description="Day of the month, 1 to 31; a shorter month runs on its last day (31: on 30 April, and 28 or 29 February).",
+        description="Day of month. Use the last day in shorter months.",
     )
     time: str = Field(pattern=CLOCK_TIME)
     timezone: TimeZoneName
@@ -110,12 +111,12 @@ class WindowTiming(Input):
     every_minutes: int = Field(
         ge=WINDOW_MIN_MINUTES,
         le=720,
-        description=f"Minutes between runs inside the window, at least {WINDOW_MIN_MINUTES}: 30 for every half hour, 120 for every two hours.",
+        description=f"Minutes between runs, at least {WINDOW_MIN_MINUTES}.",
     )
     start: str = Field(pattern=CLOCK_TIME, description="The first run of each chosen day, HH:MM.")
     end: str = Field(
         pattern=CLOCK_TIME,
-        description="The latest a run may start that day, HH:MM, after start: 09:00 to 17:00 every 30 minutes runs at 09:00, 09:30 and so on through 17:00.",
+        description="Latest start, HH:MM, inclusive and later than start on the same day.",
     )
     weekdays: list[Annotated[int, Field(ge=0, le=6)]] = Field(
         min_length=1,
@@ -157,7 +158,7 @@ class ScheduleProposal(Input):
     # Left out: a new routine needs nothing beyond chat, and an edit keeps what it had.
     needs: RoutineNeeds | None = Field(
         default=None,
-        description="What each run needs beyond chat: the owl's offline computer, its online browser, or exact website origins to act on. The person allows these once for this routine; runs get only that, and a run needing more pauses the routine until they allow it. Leave out when runs only reply, read files or memory, or use web_search/web_fetch, and in an edit to keep its current needs.",
+        description="Request the offline computer, online browser or exact website origins needed. Extra access pauses runs for approval. Omit for chat, files, memory or web_search/web_fetch, or to keep existing access on edit.",
     )
 
 
@@ -210,7 +211,7 @@ class ScheduleRequest(ScheduleProposal):
         DelayTiming | OnceTiming | IntervalTiming | CalendarTiming | MonthlyTiming | WindowTiming,
         Field(discriminator="kind"),
     ] = Field(
-        description="A JSON object, not a JSON-encoded string. Once after a delay: kind=after with delay_seconds (the service counts from the message's time). Once at a stated time: kind=once, at with its UTC offset. Recurring: interval (every N minutes around the clock), daily, weekly, monthly (a day of the month) or window (every N minutes from start to end on chosen weekdays, such as every 30 minutes 09:00-17:00 Monday to Friday).",
+        description="JSON object. Use kind=after with delay_seconds from the message or kind=once with at including UTC offset. Repeat by interval around the clock, daily, weekly, monthly or by window on selected weekdays.",
         json_schema_extra={"type": "object"},
     )
 
@@ -270,30 +271,26 @@ class NothingNew(Exception):
         self.reason = reason
 
 
-def _civil(day: date, minutes: int, zone: ZoneInfo, *, shift_gap: bool = False) -> float | None:
-    """The instant a wall-clock time happens on a day in a zone.
-
-    A time the clocks skip that day is None, or with shift_gap the instant it lands on
-    once the clocks have moved (02:30 becomes 03:30). A repeated time is its first one.
-    """
-    candidate = datetime(
-        day.year, day.month, day.day, minutes // 60, minutes % 60, tzinfo=zone, fold=0
-    )
+def _civil(day: date, minutes: int, zone: ZoneInfo) -> float:
+    """Use the first fold, or the first real minute after a gap, even for half-hour shifts."""
+    requested = datetime.combine(day, datetime.min.time()) + timedelta(minutes=minutes)
+    candidate = requested.replace(tzinfo=zone, fold=0)
     stamp = candidate.timestamp()
-    if shift_gap:
+    if datetime.fromtimestamp(stamp, zone).replace(tzinfo=None) == requested:
         return stamp
-    roundtrip = datetime.fromtimestamp(stamp, UTC).astimezone(zone)
-    return stamp if roundtrip.replace(tzinfo=None) == candidate.replace(tzinfo=None) else None
+    # The two folds of a nonexistent time bracket the transition in UTC.
+    low = candidate.replace(fold=1).timestamp()
+    while stamp - low > 60:
+        middle = low + max(1, (stamp - low) // 120) * 60
+        if datetime.fromtimestamp(middle, zone).replace(tzinfo=None) < requested:
+            low = middle
+        else:
+            stamp = middle
+    return stamp
 
 
 def next_run(timing: Timing, after: float) -> float | None:
-    """First occurrence strictly after UTC timestamp.
-
-    Nonexistent civil times are skipped for daily, weekly and window routines; a monthly
-    routine runs once the clocks have moved instead, so its month is not lost. Ambiguous
-    times run on the first fold only, so a routine never executes twice during a clock
-    rollback.
-    """
+    """First occurrence strictly after the UTC timestamp. Colliding times run once."""
     if isinstance(timing, OnceTiming):
         stamp = timing.at.timestamp()
         return stamp if stamp > after else None
@@ -305,20 +302,19 @@ def next_run(timing: Timing, after: float) -> float | None:
         year, month = local.year, local.month
         for _ in range(14):
             day = date(year, month, min(timing.day, calendar.monthrange(year, month)[1]))
-            stamp = _civil(day, _minutes(timing.time), zone, shift_gap=True)
+            stamp = _civil(day, _minutes(timing.time), zone)
             if stamp > after:
                 return stamp
             year, month = (year + 1, 1) if month == 12 else (year, month + 1)
         raise ValueError("No valid occurrence found in the next year.")
     times = timing.clock_minutes() if isinstance(timing, WindowTiming) else (_minutes(timing.time),)
-    # A weekly occurrence may be skipped at the daylight-saving transition.
     for offset in range(15):
         day = local.date() + timedelta(days=offset)
         if timing.kind != "daily" and day.weekday() not in timing.days:
             continue
         for minutes in times:
             stamp = _civil(day, minutes, zone)
-            if stamp is not None and stamp > after:
+            if stamp > after:
                 return stamp
     raise ValueError("No valid occurrence found in the next two weeks.")
 
@@ -346,7 +342,9 @@ def latest_run(timing: Timing, due: float, now: float, *, within: float) -> floa
         seconds = timing.every_minutes * 60
         latest = due + int((now - due) // seconds) * seconds
         return latest if now - latest <= within else None
-    latest = due if due >= now - within else next_run(timing, now - within)
+    latest = (
+        due if due >= now - within else next_run(timing, math.nextafter(now - within, -math.inf))
+    )
     if latest is None or latest > now:
         return None
     while (following := next_run(timing, latest)) is not None and following <= now:

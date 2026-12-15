@@ -344,3 +344,172 @@ def test_chat_steer_reports_what_each_call_dropped_or_shortened(
     finally:
         session.release.set()
         bridge.close()
+
+
+def test_qualified_steer_fences_the_live_job_and_preserves_legacy(
+    configured_workspace: Path, tmp_path: Path
+) -> None:
+    output = io.StringIO()
+    session = _BlockingSession(tmp_path, read_steering=True)
+    bridge = _bridge(output, tmp_path, session, configured_workspace)
+    params = {"session_id": "steer-session", "message": "correction"}
+
+    def steer(request_id: str, **extra: Any) -> dict[str, Any]:
+        bridge.process_line(_request("chat.steer", {**params, **extra}, request_id))
+        return _response(output, request_id)
+
+    try:
+        assert steer("idle", expected_job_id="earlier")["error"]["code"] == "steer_target_changed"
+        assert steer_inbox_for(session) is None
+        bridge.process_line(
+            _request(
+                "chat.send",
+                {"session_id": "steer-session", "message": "new attempt", "idempotency_key": "one"},
+                "send",
+            )
+        )
+        assert session.started.wait(timeout=5)
+        job_id = _response(output, "send")["result"]["job_id"]
+        # A foreign/earlier operation's ID cannot enqueue on this live replacement.
+        assert steer("stale", expected_job_id="earlier")["error"]["code"] == "steer_target_changed"
+        assert steer_inbox_for(session) is None
+
+        for idx, bad in enumerate((None, 42, False, [], "", "   ", " x", "x/y?", "x" * 257)):
+            response = steer(f"bad-{idx}", expected_job_id=bad)
+            assert response["error"]["code"] == "invalid_field"
+            assert steer_inbox_for(session) is None
+
+        targeted = steer("matching", expected_job_id=job_id)["result"]
+        assert targeted == {
+            "session_id": "steer-session",
+            "job_id": job_id,
+            "accepted": True,
+            "pending": 1,
+            "dropped": 0,
+            "truncated": False,
+        }
+        assert steer("legacy", message="old client")["result"]["pending"] == 2
+        session.release.set()
+        _wait_job_completed(output, job_id)
+        assert session.read == ["correction", "old client"]
+        assert steer("settled", expected_job_id=job_id)["error"]["code"] == "steer_target_changed"
+    finally:
+        session.release.set()
+        bridge.close()
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "queued",
+        "cancellation_requested",
+        "cancel_event",
+        "transition",
+        "closing",
+        "finalizing",
+        "other",
+    ],
+)
+def test_qualified_steer_unavailable_target_does_not_create_inbox(
+    configured_workspace: Path, tmp_path: Path, condition: str
+) -> None:
+    output = io.StringIO()
+    session = _BlockingSession(tmp_path, read_steering=True)
+    bridge = _bridge(output, tmp_path, session, configured_workspace)
+    try:
+        bridge.process_line(
+            _request(
+                "chat.send",
+                {"session_id": "steer-session", "message": "first", "idempotency_key": "one"},
+                "send",
+            )
+        )
+        assert session.started.wait(timeout=5)
+        job_id = _response(output, "send")["result"]["job_id"]
+        state = bridge._sessions["steer-session"]
+        with bridge._state_lock:
+            job = state.active_job
+            assert job is not None and job.status == "running"
+            if condition in {"queued", "cancellation_requested"}:
+                job.status = condition
+            elif condition == "cancel_event":
+                job.cancellation_event.set()
+            elif condition == "transition":
+                state.cancellation_transitions = 1
+            elif condition == "closing":
+                state.close_when_idle = True
+            elif condition == "finalizing":
+                job.cancellable = False
+            elif condition == "other":
+                job.kind = "code_review"
+        try:
+            bridge.process_line(
+                _request(
+                    "chat.steer",
+                    {"session_id": "steer-session", "message": "held", "expected_job_id": job_id},
+                    "steer",
+                )
+            )
+            assert _response(output, "steer")["error"]["code"] == "steer_target_changed"
+            assert steer_inbox_for(session) is None
+        finally:
+            # Let the genuine blocked worker exit normally after the controlled state check.
+            with bridge._state_lock:
+                job.status = "running"
+                job.kind = "session_turn"
+                job.cancellable = True
+                job.cancellation_event.clear()
+                state.cancellation_transitions = 0
+                state.close_when_idle = False
+    finally:
+        session.release.set()
+        bridge.close()
+
+
+def test_qualified_steer_capability_matches_the_optional_wire_field() -> None:
+    assert capabilities_payload()["features"]["steering"]["supports_expected_job_id"] is True
+    root = Path(__file__).resolve().parents[1]
+    contract = json.loads((root / "docs/generated/ide_protocol_methods.json").read_text())
+    steer = contract["methods"]["chat.steer"]
+    assert steer["required_params"] == ["session_id", "message"]
+    assert "expected_job_id" in steer["optional_params"]
+
+
+def test_reconnected_bridge_requires_local_turn_owner(configured_workspace, tmp_path):
+    first, second = io.StringIO(), io.StringIO()
+    owner_session = _BlockingSession(tmp_path, read_steering=True)
+    replacement_session = _BlockingSession(tmp_path, read_steering=True)
+    owner = _bridge(first, tmp_path, owner_session, configured_workspace)
+    replacement = None
+    params = {"session_id": "steer-session", "message": "first", "idempotency_key": "one"}
+    try:
+        owner.process_line(_request("chat.send", params, "one"))
+        assert owner_session.started.wait(timeout=5)
+        old_id = _response(first, "one")["result"]["job_id"]
+        replacement = _bridge(second, tmp_path, replacement_session, configured_workspace)
+        replacement._resume_prompt_queue(replacement._sessions["steer-session"])
+        inherited = replacement._sessions["steer-session"].active_job
+        assert inherited.job_id == old_id and not inherited.worker_reserved
+        target = {"session_id": "steer-session", "message": "old note", "expected_job_id": old_id}
+        replacement.process_line(_request("chat.steer", target, "old"))
+        assert _response(second, "old")["error"]["code"] == "steer_target_changed"
+        owner_session.release.set()
+        _wait_job_completed(first, old_id)
+        # The completion event precedes the worker's final queue drain. Close
+        # the old bridge so only the replacement can claim the next prompt.
+        owner.close()
+        replacement.process_line(_request("chat.send", {**params, "idempotency_key": "two"}, "two"))
+        assert replacement_session.started.wait(timeout=5)
+        new_id = _response(second, "two")["result"]["job_id"]
+        target.update(message="current note", expected_job_id=new_id)
+        replacement.process_line(_request("chat.steer", target, "current"))
+        assert _response(second, "current")["result"]["accepted"]
+        replacement_session.release.set()
+        _wait_job_completed(second, new_id)
+        assert replacement_session.read == ["current note"]
+    finally:
+        owner_session.release.set()
+        replacement_session.release.set()
+        if replacement is not None:
+            replacement.close()
+        owner.close()

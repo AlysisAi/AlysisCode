@@ -88,7 +88,11 @@ class Provider:
             request["session"] = "foreign"
         result = {"exit_code": 0, "stdout": "Ω 日本語", "stderr": ""}
         reply = {k: request[k] for k in ("session", "id")}
-        reply.update({"error": "rejected"} if self.mode == "rejected" else {"result": result})
+        reply.update(
+            {"error": "rejected", **getattr(self, "refusal", {})}
+            if self.mode == "rejected"
+            else {"result": result}
+        )
         return CommandReceipt(0, json.dumps(reply), "")
 
 
@@ -241,9 +245,43 @@ def test_safe_rejection_preserves_session_for_fresh_observation(setup, tmp_path)
     provider, factory = setup
     computer = factory("bot", tmp_path, cancel=lambda: False)
     provider.mode = "rejected"
-    with pytest.raises(DesktopError, match="rejected"):
+    with pytest.raises(DesktopError, match="refused this step") as refused:
         computer.call("bot", "click", {"frame_id": "stale"})
+    # Local owls' computers answer through this channel too: nothing says "Cloud".
+    assert "Cloud" not in str(refused.value)
     assert computer.alive()
+    computer.close()
+
+
+@pytest.mark.parametrize(
+    ("refusal", "not_sent"),
+    [
+        (
+            {"error_type": "DesktopError", "error_detail": "Supply one to four X11 key names."},
+            False,
+        ),
+        (
+            {
+                "error_type": "DesktopNotSent",
+                "error_detail": "Desktop pixels changed; observe again.\nNo input was sent.",
+            },
+            True,
+        ),
+    ],
+)
+def test_a_refusal_says_the_computers_own_reason(setup, tmp_path, refusal, not_sent):
+    from alysis_code.bots.desktop_linux import DesktopNotSent
+
+    provider, factory = setup
+    computer = factory("bot", tmp_path, cancel=lambda: False)
+    provider.mode = "rejected"
+    provider.refusal = refusal
+    with pytest.raises(DesktopError) as refused:
+        computer.call("bot", "key", {"frame_id": "seen", "keys": ["Return"]})
+    assert isinstance(refused.value, DesktopNotSent) is not_sent
+    reason = " ".join(refusal["error_detail"].split()).rstrip(". ")
+    assert f"({reason})" in str(refused.value)
+    assert "Cloud" not in str(refused.value)
     computer.close()
 
 

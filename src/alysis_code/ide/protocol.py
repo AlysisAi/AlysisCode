@@ -72,27 +72,31 @@ def _env_secret_values() -> tuple[str, ...]:
     return tuple(dict.fromkeys(values))
 
 
+REDACTED_VALUE = "<redacted>"
+REDACTED_PRIVATE_KEY = "<redacted-private-key>"
+
+
 def redact_secrets(value: Any, *, extra_secrets: tuple[str, ...] = ()) -> Any:
     secrets = tuple(secret for secret in (*_env_secret_values(), *extra_secrets) if secret)
 
     def _redact_text(text: str) -> str:
         redacted = text
         for secret in secrets:
-            redacted = redacted.replace(secret, "<redacted>")
-        redacted = _AUTHORIZATION_VALUE_PATTERN.sub(r"\1<redacted>", redacted)
-        redacted = _BEARER_TOKEN_PATTERN.sub("Bearer <redacted>", redacted)
-        redacted = _SECRET_ASSIGNMENT_PATTERN.sub(r"\1<redacted>", redacted)
-        redacted = _URL_USERINFO_PATTERN.sub(r"\1<redacted>@\3", redacted)
+            redacted = redacted.replace(secret, REDACTED_VALUE)
+        redacted = _AUTHORIZATION_VALUE_PATTERN.sub(rf"\1{REDACTED_VALUE}", redacted)
+        redacted = _BEARER_TOKEN_PATTERN.sub(f"Bearer {REDACTED_VALUE}", redacted)
+        redacted = _SECRET_ASSIGNMENT_PATTERN.sub(rf"\1{REDACTED_VALUE}", redacted)
+        redacted = _URL_USERINFO_PATTERN.sub(rf"\1{REDACTED_VALUE}@\3", redacted)
         for pattern in _PRIVATE_KEY_BLOCK_PATTERNS:
-            redacted = pattern.sub("<redacted-private-key>", redacted)
+            redacted = pattern.sub(REDACTED_PRIVATE_KEY, redacted)
         for pattern in _GENERIC_SECRET_PATTERNS:
-            redacted = pattern.sub("<redacted>", redacted)
+            redacted = pattern.sub(REDACTED_VALUE, redacted)
         return redacted
 
     def _walk(item: Any, *, key_hint: str = "") -> Any:
         if isinstance(item, str):
             if _SECRET_KEY_PATTERN.search(key_hint):
-                return "<redacted>" if item else item
+                return REDACTED_VALUE if item else item
             return _redact_text(item)
         if isinstance(item, list):
             return [_walk(child, key_hint=key_hint) for child in item]
@@ -103,7 +107,7 @@ def redact_secrets(value: Any, *, extra_secrets: tuple[str, ...] = ()) -> Any:
             for key, child in item.items():
                 key_text = str(key)
                 if _SECRET_KEY_PATTERN.search(key_text) and isinstance(child, str):
-                    out[key_text] = "<redacted>" if child not in (None, "") else child
+                    out[key_text] = REDACTED_VALUE if child not in (None, "") else child
                 else:
                     out[key_text] = _walk(child, key_hint=key_text)
             return out

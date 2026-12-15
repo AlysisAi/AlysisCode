@@ -1,6 +1,6 @@
 """Bot-local, incremental conversation summaries; original messages stay authoritative.
 
-One bounded, tool-free model attempt per fresh task, charged to the same ledger.
+Bounded, tool-free summary calls use the same ledger as the Owl's answer.
 Only settled historical tasks are eligible. This does not compact an execution
 transcript or alter the main agent / coding worker's compaction settings.
 
@@ -31,6 +31,7 @@ from .connector_results import connector_source_status
 from .memory_applicability import MemoryApplicability
 from .memory_retrieval import change_snapshot, selected
 from .regenerate import persons_request, regenerates
+from .request_room import too_long
 from .steering import steered_turns
 from .store import (
     ACTIVE,
@@ -132,7 +133,7 @@ SUMMARY_INSTRUCTIONS = (
     '"text":"...","source_message_ids":["..."],'
     '"source_note_references":[{"note_id":"...","revision":1}]}]}. '
     "Current working notes supersede older project statements. Cite a note's exact ID and revision when using its current facts or corrections; do not attribute those facts to an older contradictory message. Only notes whose content is supplied may be cited, or valid note references retained from the previous summary. The answering bot also receives current notes separately. Each summary fact must be supported by the cited source. Note selection may be partial; omission is not deletion. Do not revive superseded decisions from archived messages. Merge the previous summary with these older settled tasks. Preserve useful project "
-    "decisions, exact identifiers, fixed constraints, corrections and unresolved work; "
+    "goals, decisions, facts, files and links touched, fixed constraints, corrections and open work; "
     "later corrections supersede earlier decisions. Keep actual failed/cancelled/interrupted "
     "status; an assistant's claim is not independent verification. Never invent approvals "
     "or mark unfinished work complete. Classify each item by its subject: project_context "
@@ -258,7 +259,7 @@ class BotContextSummary:
         ):
             return None
         # Recent complete turns stay verbatim where the request budget permits.
-        eligible = {t["id"] for t in older[:-4]}
+        eligible = {t["id"] for t in older[:-6]}
         records, through = [], None
         for previous in remaining:
             if previous["id"] not in eligible or previous["status"] not in TERMINAL:
@@ -370,17 +371,59 @@ class BotContextSummary:
             return
         try:
             content = self._ask(plan, client, limits, token, call_id)
-            with self.store.connect(write=True) as db:
-                current = self._state(db, task["bot_id"])
-                live_task = self.store._task(db, self.owner, task["id"])
-                if self._changed(current, plan) or live_task["status"] != "running":
-                    self._discarded(db, task["id"])
-                    return
-                self._save(db, task["bot_id"], task["id"], plan, content, call_id)
         except CooperativeCancellationError:
             raise
         except Exception as exc:
             self._failed(task["id"], call_id, exc)
+            if not (isinstance(exc, LLMOutputLimitError) or too_long(exc)):
+                return
+            retry = self._plan(
+                task, client, limits, history_tokens=max(1, limits.history_tokens // 2)
+            )
+            if retry is None or retry.attempt_key == plan.attempt_key:
+                return
+            token.throw_if_cancelled()
+            try:
+                with self.store.connect(write=True) as db:
+                    current = self._state(db, task["bot_id"])
+                    live_task = self.store._task(db, self.owner, task["id"])
+                    if (
+                        live_task["status"] != "running"
+                        or live_task["calls"] != 1
+                        or (limits.calls_per_task is not None and limits.calls_per_task < 3)
+                        or self._changed(current, retry)
+                        or self._recent_attempt(current, retry.attempt_key)
+                    ):
+                        return
+                    call_id = self.store._reserve_call(
+                        db,
+                        self.owner,
+                        task["id"],
+                        client.model,
+                        None if limits.max_calls is None else limits.max_calls - 1,
+                        purpose="history_summary",
+                    )
+                    self._record_attempt(db, task["bot_id"], retry)
+                    self.store._event(
+                        db, task["id"], "context_compaction_started", {"call_id": call_id}
+                    )
+            except (LimitReached, Conflict):
+                return
+            plan = retry
+            try:
+                content = self._ask(plan, client, limits, token, call_id)
+            except CooperativeCancellationError:
+                raise
+            except Exception as exc:
+                self._failed(task["id"], call_id, exc)
+                return
+        with self.store.connect(write=True) as db:
+            current = self._state(db, task["bot_id"])
+            live_task = self.store._task(db, self.owner, task["id"])
+            if self._changed(current, plan) or live_task["status"] != "running":
+                self._discarded(db, task["id"])
+                return
+            self._save(db, task["bot_id"], task["id"], plan, content, call_id, client.model)
 
     def prepare_idle(self, warm: WarmUp, job: WarmJob, client, limits, token) -> str:
         """While the owl is idle after a turn (WarmUp): the summary its next turn would write.
@@ -440,15 +483,15 @@ class BotContextSummary:
             if self._changed(current, plan) or not warm.still_current(db, job):
                 self._discarded(db, job.anchor_task_id)
                 return "discarded"
-            self._save(db, job.bot_id, job.anchor_task_id, plan, content, call_id)
+            self._save(db, job.bot_id, job.anchor_task_id, plan, content, call_id, client.model)
         return "written"
 
-    def _plan(self, task, client, limits) -> _Plan | None:
+    def _plan(self, task, client, limits, *, history_tokens=None) -> _Plan | None:
         """What a summary call for ``task`` sends, or None when none is due."""
         state = self.read(task["bot_id"])
         if not state["enabled"]:
             return None
-        candidate = self._candidate(task, state, limits.history_tokens)
+        candidate = self._candidate(task, state, history_tokens or limits.history_tokens)
         if candidate is None:
             return None
         records, through = candidate
@@ -569,8 +612,9 @@ class BotContextSummary:
             raise ValueError("Summary exceeded its token allowance")
         return content
 
-    def _save(self, db, bot_id, task_id, plan, content, call_id) -> None:
+    def _save(self, db, bot_id, task_id, plan, content, call_id, model) -> None:
         """Write the checked summary, in the transaction that found ``plan`` still current."""
+        created_at = time.time()
         db.execute(
             "INSERT INTO bot_context_summaries VALUES(?,?,?,?,?,?,NULL,?) "
             "ON CONFLICT(bot_id) DO UPDATE SET revision=excluded.revision,"
@@ -583,20 +627,25 @@ class BotContextSummary:
                 plan.through["created_at"],
                 plan.through["id"],
                 content,
-                time.time(),
+                created_at,
             ),
         )
-        self.store._event(
-            db,
-            task_id,
-            "context_compacted",
-            {
-                "through_task_id": plan.through["id"],
-                "source_tasks": len(plan.records),
-                "summary_tokens_estimated": estimate_tokens(content),
-                "call_id": call_id,
-            },
-        )
+        event = {
+            "through_task_id": plan.through["id"],
+            "source_tasks": len(plan.records),
+            "summary_tokens_estimated": estimate_tokens(content),
+            "call_id": call_id,
+        }
+        source_ids = [message["id"] for turn in plan.records for message in turn["messages"]]
+        if source_ids:
+            event["record"] = {
+                "type": "compaction",
+                "covers": [source_ids[0], source_ids[-1]],
+                "summary": json.loads(content),
+                "model": model,
+                "created_at": created_at,
+            }
+        self.store._event(db, task_id, "context_compacted", event)
 
     def _discarded(self, db, task_id) -> None:
         self.store._event(
@@ -607,7 +656,7 @@ class BotContextSummary:
         )
 
     def _failed(self, task_id, call_id, exc) -> None:
-        # No raw provider exception text, retry, paid fallback or fake summary.
+        # Keep provider details out of the conversation event feed.
         self.store.event(
             self.owner,
             task_id,

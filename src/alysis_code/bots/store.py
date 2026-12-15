@@ -48,6 +48,7 @@ from .models import (
     TimeZoneSettings,
 )
 from .object_storage import ObjectRef, ObjectStorageError
+from .presence import project as project_presence
 from .regenerate import persons_request, regenerates
 from .routine_access import RoutineAccessDecision, RoutineNeeds, approval_reason, parse_needs
 from .scheduling import (
@@ -70,8 +71,16 @@ from .scheduling import (
     upcoming_runs,
 )
 from .schema import SCHEMA_VERSION, STEER_COLUMNS, STEER_INDEX, schema
-from .task_events import DRAFT_SETTLED_BY, REPLY_DRAFT, REPLY_DRAFT_WITHDRAWN, TaskSignals
+from .task_events import (
+    DRAFT_SETTLED_BY,
+    REPLY_DRAFT,
+    REPLY_DRAFT_WITHDRAWN,
+    TaskSignals,
+    checked_progress,
+    public_activity,
+)
 from .text_search import excerpt, loose_contains, loose_fold
+from .worker_events import progress as project_worker_progress
 
 ACTIVE = ("queued", "running", "waiting", "cancelling")
 # What a reserved model call was for, as its model_started event says, so a turn's time and
@@ -207,6 +216,8 @@ def encode(value: Any) -> str:
 
 def public_task(task: dict) -> dict:
     """Drop the worker's DOM locator and geometry when projecting its task for chat."""
+    if "events" in task:
+        task = {**task, "events": [public_activity(row) for row in task["events"]]}
     if "interactive_target" in task.get("config", {}):
         return {
             **task,
@@ -555,10 +566,28 @@ class Store:
         if kind in DRAFT_SETTLED_BY:
             # A withdrawal, or the turn's next state, settles a draft still being checked.
             Store._settle_reply_drafts(db, task_id)
+        now = time.time()
+        terminal_presence = (
+            project_presence(db, task_id, kind, data, now) if kind in TERMINAL else None
+        )
+        if terminal_presence:
+            data = {**data, "presence": terminal_presence}
         db.execute(
             "INSERT INTO events(task_id,kind,data,created_at) VALUES(?,?,?,?)",
-            (task_id, kind, encode(data), time.time()),
+            (task_id, kind, encode(data), now),
         )
+        presence = terminal_presence or project_presence(db, task_id, kind, data, now)
+        if presence and kind not in TERMINAL:
+            db.execute(
+                "INSERT INTO events(task_id,kind,data,created_at) VALUES(?,'presence',?,?)",
+                (task_id, encode(presence), now),
+            )
+        if worker_event := project_worker_progress(db, task_id, kind, data, now, presence):
+            event, payload = worker_event
+            db.execute(
+                "INSERT INTO events(task_id,kind,data,created_at) VALUES(?,?,?,?)",
+                (task_id, event, encode(payload), now),
+            )
         # Whoever follows the task (task_events.py) wakes once this transaction commits.
         written = getattr(db, "event_tasks", None)
         if written is not None:
@@ -582,7 +611,13 @@ class Store:
                     (owner,),
                 )
             ]
+            from .move_claims import states as move_states
+
+            moves = move_states(db, owner)
             for bot in bots:
+                # A move to New Owls holds it: "moving", or "moved" for good (move_claims.py).
+                if bot["id"] in moves:
+                    bot["move"] = moves[bot["id"]]
                 bot["active_tasks"] = db.execute(
                     "SELECT count(*) FROM tasks WHERE bot_id=? AND status IN ('queued','running','waiting','cancelling')",
                     (bot["id"],),
@@ -1005,7 +1040,14 @@ class Store:
             self._bot(db, owner, bot_id)
             if check is not None:
                 check(db)
+            # An owl a move holds stays until its copy shows in New Owls (move_claims.py).
+            claim = db.execute(
+                "SELECT moved_at FROM owl_move_claims WHERE bot_id=?", (bot_id,)
+            ).fetchone()
+            if claim is not None and claim["moved_at"] is None:
+                raise Conflict("This owl is moving to New Owls. Open it there in a moment.")
             self._check_bot_deletion(db, bot_id)
+            db.execute("DELETE FROM owl_move_claims WHERE bot_id=?", (bot_id,))
             for row in db.execute(
                 "SELECT record FROM computer_allocations WHERE bot_id=?", (bot_id,)
             ).fetchall():
@@ -1230,6 +1272,11 @@ class Store:
             "UPDATE bots SET archived_at=NULL WHERE id=? AND archived_at IS NOT NULL", (bot_id,)
         ).rowcount:
             return
+        # A move to New Owls holds it (move_claims.py): it never comes back here, or it would be
+        # live in two places. Checked after the row's update, which waits for a claim being made.
+        from .move_claims import refuse_if_claimed
+
+        refuse_if_claimed(db, bot_id)
         db.execute(
             "UPDATE app_event_watches SET cursor_at=?,next_poll=?,window_end=NULL,page_token='' "
             "WHERE trigger_id IN (SELECT id FROM bot_triggers WHERE bot_id=? AND state='active')",
@@ -1706,11 +1753,14 @@ class Store:
         }
         # Progress and proposals stay with the turn that produced them.
         progress_notes: dict[str, list[str]] = {}
+        milestones: dict[str, list[dict]] = {}
+        background_workers: dict[str, dict] = {}
         owl_drafts: dict[str, dict] = {}
         screen_requests: dict[str, dict] = {}
         for row in db.execute(
-            "SELECT e.task_id,e.kind,e.data FROM events e JOIN tasks t ON t.id=e.task_id "
-            f"WHERE {scope} AND (e.kind='progress_note' "
+            "SELECT e.task_id,e.kind,e.data,e.created_at FROM events e JOIN tasks t ON t.id=e.task_id "
+            f"WHERE {scope} AND (e.kind IN ('progress_note','background_started','worker.started',"
+            "'worker.presence','worker.done','worker.failed','worker.cancelled') "
             "OR (e.kind IN ('assistant_owl_draft','assistant_screen_request') AND t.status='completed')) ORDER BY e.seq",
             values,
         ):
@@ -1719,8 +1769,30 @@ class Store:
                 owl_drafts[row["task_id"]] = data
             elif row["kind"] == "assistant_screen_request":
                 screen_requests[row["task_id"]] = data
-            elif text := data.get("text"):
+            elif row["kind"] == "background_started" or row["kind"].startswith("worker."):
+                if worker := data.get("worker"):
+                    background_workers[row["task_id"]] = {
+                        **worker,
+                        "presence": data.get("presence"),
+                        **{
+                            key: data[key]
+                            for key in ("code", "reason", "message_id")
+                            if key in data
+                        },
+                    }
+            elif checked_progress(data) and (text := data.get("text")):
                 progress_notes.setdefault(row["task_id"], []).append(text)
+                if data.get("milestone") is True and (message_id := data.get("message_id")):
+                    milestones.setdefault(row["task_id"], []).append(
+                        {
+                            "id": message_id,
+                            "task_id": row["task_id"],
+                            "role": "assistant",
+                            "content": text,
+                            "created_at": row["created_at"],
+                            "milestone": True,
+                        }
+                    )
         # A routine's run that checked and found nothing new, posting no reply: when it did.
         nothing_new = {
             row["task_id"]: row["at"]
@@ -1734,8 +1806,12 @@ class Store:
             task["coding_job_id"] = jobs.get(task["id"])
             task["file_count"] = file_counts.get(task["id"], 0)
             task["has_tool_steps"] = task["id"] in worked
+            if task["id"] in background_workers:
+                task["background_worker"] = background_workers[task["id"]]
             notes = progress_notes.get(task["id"], [])
             task["progress_notes"] = notes
+            if task["id"] in milestones:
+                task["milestones"] = milestones[task["id"]]
             # Apps released before progress_notes show one line: the latest.
             task["progress_note"] = notes[-1] if notes else None
             if task["id"] in owl_drafts:
@@ -1872,16 +1948,19 @@ class Store:
         # The person's own message: whether it still waits, so it can be changed or cancelled
         # (queued_messages.py); and the reactions to the owl's replies (reactions.py).
         from .queued_messages import task_states
-        from .reactions import task_reactions
+        from .reactions import task_reactions, task_tapbacks
 
         sent = task_states(db, bot_id, only=only)
         reactions = task_reactions(db, bot_id, only=only)
+        tapbacks = task_tapbacks(db, bot_id, only=only)
         for task in tasks:
             task["started_at"] = started.get(task["id"])
             if task["id"] in sent:
                 task["queued_message"] = sent[task["id"]]
             if task["id"] in reactions:
                 task["reactions"] = reactions[task["id"]]
+            if task["id"] in tapbacks:
+                task["tapbacks"] = tapbacks[task["id"]]
 
     # The messages of one conversation (an owl's own, or a room's), in the order it shows them.
     _PAGE_MESSAGES = (
@@ -4480,7 +4559,7 @@ class Store:
             # A message sent to a turn that stopped before reading it waits its turn, as below.
             release_ended(db, owner)
             row = db.execute(
-                f"""SELECT t.id FROM tasks t WHERE t.owner=?
+                f"""SELECT t.id,t.status FROM tasks t WHERE t.owner=?
                 AND NOT EXISTS (SELECT 1 FROM tasks active WHERE active.bot_id=t.bot_id
                     AND active.status IN ('running','cancelling'))
                 AND (t.chat_id NOT IN ({self.ROOM_CHATS}) OR NOT EXISTS (SELECT 1 FROM tasks e
@@ -4504,8 +4583,29 @@ class Store:
             db.execute(
                 "UPDATE tasks SET status='running',updated_at=? WHERE id=?", (time.time(), row[0])
             )
-            self._event(db, row[0], "running", {})
-            return self._task(db, owner, row[0])
+            task = self._task(db, owner, row[0])
+            acknowledgement = {}
+            if (
+                row["status"] == "queued"
+                and not task.get("restarts")
+                and not task["config"].get("room_route_pending")
+            ):
+                # Every owl in an addressed room reads the same user message. A routing
+                # placeholder, an automatic job, and a generated follow-up have no reaction.
+                message = db.execute(
+                    "SELECT m.id FROM messages m WHERE m.chat_id=? AND m.role='user' AND "
+                    "((m.task_id=? AND EXISTS(SELECT 1 FROM queued_messages q WHERE "
+                    "q.task_id=m.task_id AND q.withdrawn_at IS NULL)) OR "
+                    "m.id=(SELECT message_id FROM room_turns WHERE task_id=?)) LIMIT 1",
+                    (task["chat_id"], task["id"], task["id"]),
+                ).fetchone()
+                if message:
+                    acknowledgement = {
+                        "acknowledged_message_id": message[0],
+                        "acknowledged_by": task["bot_id"],
+                    }
+            self._event(db, row[0], "running", acknowledgement)
+            return task
 
     def continuation(self, owner: str, task_id: str) -> dict | None:
         with self.connect() as db:
@@ -4524,26 +4624,110 @@ class Store:
                 )
             ]
 
-    def cancel(self, owner: str, task_id: str) -> dict:
+    def cancel(
+        self, owner: str, task_id: str, *, owl: bool = False, conversation: bool = False
+    ) -> dict:
         with self.connect(write=True) as db:
-            task = self._task(db, owner, task_id)
-            if task["status"] in ("queued", "running", "waiting"):
-                local_active = db.execute(
-                    "SELECT 1 FROM bot_local_requests WHERE task_id=? AND status='claimed'",
+            anchor = self._task(db, owner, task_id)
+            if (
+                owl
+                and anchor["status"] in ("queued", "running", "waiting")
+                and not anchor["config"].get("room_route_pending")
+            ):
+                # Fence the entire snapshot before any worker can commit its next result.
+                # A repeat Stop on a settled anchor must not cancel subsequently started work.
+                for sibling in self._owl_stop_targets(db, owner, anchor["bot_id"], task_id):
+                    self._cancel_task(db, owner, sibling["id"])
+            if (
+                conversation
+                and anchor["status"] in ("queued", "running", "waiting")
+                and not anchor["config"].get("room_route_pending")
+                and not db.execute(
+                    "SELECT 1 FROM events WHERE task_id=? AND kind='conversation_stop'",
                     (task_id,),
                 ).fetchone()
-                state = "cancelling" if task["status"] == "running" or local_active else "cancelled"
-                db.execute(
-                    "UPDATE tasks SET status=?,updated_at=? WHERE id=?",
-                    (state, time.time(), task_id),
-                )
-                self._event(db, task_id, state, {})
-                db.execute(
-                    "UPDATE peer_exchanges SET status='cancelled',updated_at=? "
-                    "WHERE source_task_id=? AND reported_at IS NULL",
-                    (time.time(), task_id),
-                )
+            ):
+                self._event(db, task_id, "conversation_stop", {})
+                for sibling in self._owl_stop_targets(db, owner, anchor["bot_id"], task_id):
+                    if sibling["chat_id"] == anchor["chat_id"] and sibling["status"] in (
+                        "running",
+                        "waiting",
+                    ):
+                        self._cancel_task(db, owner, sibling["id"])
+            self._cancel_task(db, owner, task_id)
             return self._task(db, owner, task_id)
+
+    @staticmethod
+    def _owl_stop_targets(db, owner: str, bot_id: str, exclude: str) -> list:
+        rows = db.execute(
+            "SELECT id,chat_id,message,status,restarts,config FROM tasks "
+            "WHERE owner=? AND bot_id=? AND id<>? "
+            "AND (status IN ('queued','running','waiting') OR EXISTS (SELECT 1 FROM "
+            "bot_app_needs n WHERE n.source_task_id=tasks.id AND n.status IN ('pending','connecting')))",
+            (owner, bot_id, exclude),
+        ).fetchall()
+        return [row for row in rows if not json.loads(row["config"]).get("room_route_pending")]
+
+    def _cancel_task(self, db, owner: str, task_id: str) -> None:
+        from .action_review import close_for_stop
+
+        task = self._task(db, owner, task_id)
+        if task.get("wait_reason") == "stopping":
+            return
+        now = time.time()
+        pending_app = db.execute(
+            "UPDATE bot_app_needs SET status='dismissed',revision=revision+1,updated_at=? "
+            "WHERE source_task_id=? AND status IN ('pending','connecting')",
+            (now, task_id),
+        ).rowcount
+        paused_card = pending_app and (task["failure"] or {}).get("kind") == failures.APP_CONNECTION
+        if paused_card or task["status"] in ("queued", "running", "waiting"):
+            close_for_stop(db, task_id, now)
+            db.execute(
+                "UPDATE clarifications SET status='closed',revision=revision+1,updated_at=? "
+                "WHERE source_task_id=? AND status='pending'",
+                (now, task_id),
+            )
+            db.execute(
+                "UPDATE action_proposals SET status='outdated',revision=revision+1,updated_at=? "
+                "WHERE source_task_id=? AND status='pending'",
+                (now, task_id),
+            )
+            db.execute(
+                "UPDATE setup_proposals SET status='outdated',revision=revision+1,updated_at=? "
+                "WHERE source_task_id=? AND status='pending'",
+                (now, task_id),
+            )
+            db.execute(
+                "UPDATE routine_suggestions SET status='closed',revision=revision+1,updated_at=? "
+                "WHERE source_task_id=? AND status='open' AND NOT EXISTS (SELECT 1 FROM schedules s "
+                "WHERE s.id=routine_suggestions.schedule_id AND s.state IN ('active','ended'))",
+                (now, task_id),
+            )
+            local_active = db.execute(
+                "SELECT 1 FROM bot_local_requests WHERE task_id=? AND status='claimed'",
+                (task_id,),
+            ).fetchone()
+            state = "cancelling" if task["status"] == "running" or local_active else "cancelled"
+            background = task.get("wait_reason") == "running" or (
+                task["status"] == "waiting" and local_active
+            )
+            if background:
+                # Only one foreground task in a chat may own its running/cancelling slot.
+                # The background actor has its own durable slot until its worker exits.
+                db.execute(
+                    "UPDATE background_turns SET state='stopping' WHERE task_id=?", (task_id,)
+                )
+            db.execute(
+                "UPDATE tasks SET status=?,updated_at=? WHERE id=?",
+                ("waiting" if background else state, now, task_id),
+            )
+            self._event(db, task_id, "cancelling" if background else state, {})
+            db.execute(
+                "UPDATE peer_exchanges SET status='cancelled',updated_at=? "
+                "WHERE source_task_id=? AND reported_at IS NULL",
+                (now, task_id),
+            )
 
     def finish(
         self,
@@ -4560,6 +4744,7 @@ class Store:
         assignment_output_file_ids: list[str] | None = None,
         checked: bool = False,
         nothing_new: str | None = None,
+        within=None,
     ) -> None:
         """End a task. ``failure`` (failures.py) says why a failed or interrupted turn stopped, for
         the person; ``routine_failure`` says what a failed routine run means for its routine (retry,
@@ -4573,7 +4758,7 @@ class Store:
         """
         if status not in TERMINAL:
             raise ValueError("Invalid terminal task state.")
-        with self.connect(write=True) as db:
+        with nullcontext(within) if within is not None else self.connect(write=True) as db:
             task = self._task(db, owner, task_id)
             if task["status"] in TERMINAL:
                 return
@@ -4584,7 +4769,14 @@ class Store:
                 ).fetchone()
             ):
                 raise ValueError("Only a routine's run ends with nothing new.")
-            if task["status"] == "cancelling" or (
+            stopping = (
+                task["status"] == "cancelling"
+                or db.execute(
+                    "SELECT 1 FROM background_turns WHERE task_id=? AND state='stopping'",
+                    (task_id,),
+                ).fetchone()
+            )
+            if stopping or (
                 task["config"].get("assignment_return")
                 and task["config"].get("managed_assistant")
                 and not self._is_coordinator(db, owner, task["bot_id"])
@@ -4633,6 +4825,12 @@ class Store:
                 if (verdict is None or verdict.status != "met") and nothing_new is None:
                     routine_failure = RunFailure("review")
             quiet = status == "completed" and nothing_new is not None
+            partial = False
+            if status == "cancelled" and publish_reply and not assignment_id:
+                from .answer_sections import stopped_reply
+
+                content = stopped_reply(db, task)
+                partial = bool(content)
             if quiet:
                 content, publish_reply = "", False
                 read_before = not self._unread(db, task["chat_id"])
@@ -4641,7 +4839,7 @@ class Store:
                 "UPDATE tasks SET status=?,output=?,error=?,failure=?,updated_at=? WHERE id=?",
                 (status, content, error, encode(failure) if failure else None, now, task_id),
             )
-            if status == "completed" and publish_reply:
+            if (status == "completed" and publish_reply) or partial:
                 db.execute(
                     "INSERT INTO messages(id,chat_id,task_id,role,content,created_at) VALUES(?,?,?,?,?,?)",
                     (uid(), task["chat_id"], task_id, "assistant", content, now),
@@ -4673,6 +4871,7 @@ class Store:
                     **({"error": error} if error else {}),
                     **({"failure": failure} if failure else {}),
                     **({"nothing_new": True} if quiet else {}),
+                    **({"stopped": True} if partial else {}),
                 },
             )
             if quiet and read_before:
@@ -4736,6 +4935,24 @@ class Store:
         once only when nothing it did reached outside the owl's own records (_cut_by_restart).
         """
         with self.connect(write=True) as db:
+            interrupted_workers = db.execute(
+                "SELECT t.id,b.state FROM owl_worker_briefs w "
+                "JOIN tasks t ON t.id=w.task_id JOIN background_turns b ON b.task_id=t.id "
+                "WHERE t.owner=? AND t.status='waiting' AND b.state IN ('running','stopping','approval')",
+                (owner,),
+            ).fetchall()
+            for worker in interrupted_workers:
+                from .action_review import close_for_stop
+
+                close_for_stop(db, worker["id"], time.time())
+                self.finish(
+                    owner,
+                    worker["id"],
+                    "interrupted",
+                    failure={**failures.failure(failures.SERVICE), "restart": True},
+                    publish_reply=False,
+                    within=db,
+                )
             peer_rows = db.execute(
                 "SELECT p.id,p.source_task_id FROM peer_exchanges p JOIN tasks t ON t.id=p.source_task_id "
                 "WHERE t.owner=? AND p.status='running'",
@@ -4777,12 +4994,43 @@ class Store:
                 "UPDATE provider_calls SET status='unknown',updated_at=? WHERE status='started' AND task_id IN (SELECT id FROM tasks WHERE owner=?)",
                 (time.time(), owner),
             )
-            return len(rows)
+            return len(rows) + len(interrupted_workers)
 
     def event(self, owner: str, task_id: str, kind: str, data: dict) -> None:
         with self.connect(write=True) as db:
-            self._task(db, owner, task_id)
+            task = self._task(db, owner, task_id)
+            if kind in {
+                "tool_started",
+                "tool_completed",
+                "tool_failed",
+                "progress_note",
+                "provider_retry",
+                "worker.milestone",
+                "worker.presence",
+            } and (
+                task["status"] in TERMINAL
+                or task["status"] == "cancelling"
+                or (task["status"] == "waiting" and not self.executing(db, task))
+            ):
+                return
             self._event(db, task_id, kind, data)
+
+    def thinking(self, owner: str, task_id: str) -> None:
+        """A slow start gets one phrase, only while the same turn still has nothing to show."""
+        with self.connect(write=True) as db:
+            task = self._task(db, owner, task_id)
+            if (
+                task["status"] != "running"
+                or db.execute(
+                    "SELECT 1 FROM events WHERE task_id=? AND kind IN "
+                    "('presence','reply_draft','progress_note','background_started','tool_started') LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+            ):
+                return
+            presence = project_presence(db, task_id, "thinking", {}, time.time())
+            if presence:
+                self._event(db, task_id, "presence", presence)
 
     def show_reply_draft(self, owner: str, task_id: str, text: str) -> int | None:
         """Record the owl's draft reply as the reply checker starts on it, for the owner's live
@@ -5060,7 +5308,7 @@ class Store:
         return records
 
     def list_memories(self, owner: str, bot_id: str, *, for_person: bool = False) -> list[dict]:
-        """The current memories. for_person adds can_undo for the app; the owl never sees it."""
+        """The current memories, with display details only for the person."""
         with self.connect() as db:
             self._bot(db, owner, bot_id)
             records = self._memories(db, bot_id)
@@ -5074,6 +5322,10 @@ class Store:
                     )
                 }
                 for record in records:
+                    if record["status"] == "active":
+                        from ..acp.owl_text import memory_summary
+
+                        record["summary"] = memory_summary(record["content"])
                     record["can_undo"] = (
                         record["status"] == "active"
                         and bool(record["source_task_id"])
@@ -5364,6 +5616,11 @@ class Store:
         memory at once; the old one is superseded, not erased, so undo_memory can bring it
         back. Without it, an owl's memory is a pending suggestion, as before.
         """
+        from .owl_data import memory_text
+
+        data = data.model_copy(
+            update={"title": memory_text(data.title), "content": memory_text(data.content)}
+        )
         if saved_by_owl and not source_task_id:
             raise ValueError("An owl saves memory from one of its tasks.")
         with self.connect(write=True) as db:

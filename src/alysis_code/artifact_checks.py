@@ -18,6 +18,15 @@ from .execution_deadline import DeadlineExhausted, ExecutionDeadline, deadline_t
 from .office import office_capability_status
 from .office.__main__ import MAX_FILE, _adapter, _package, _read
 
+SUPPORTED_FORMATS = frozenset({"docx", "xlsx", "pptx", "pdf"})
+
+
+def matches_current_bytes(root: Path, path: str, digest: str) -> bool:
+    try:
+        return hashlib.sha256(_read(_path(root.resolve(), path), MAX_FILE)).hexdigest() == digest
+    except (ValueError, OSError):
+        return False
+
 
 def _cached_formula_values(path: Path) -> dict[tuple[str, str], tuple[str, object]]:
     from .office.calculation import NS, _worksheets
@@ -82,7 +91,7 @@ class ArtifactChecks:
                 "The artifact changed; inspect the current version before checking it."
             )
         format_name = source.suffix.lower().removeprefix(".")
-        if format_name not in {"docx", "xlsx", "pptx", "pdf"}:
+        if format_name not in SUPPORTED_FORMATS:
             raise ValueError("Artifact checks support DOCX, XLSX, PPTX and PDF files.")
         report = {
             "path": str(source.relative_to(self.root)),

@@ -1,7 +1,7 @@
 # Sandbox npm runtime rebuild
 
 This is a sandbox-only rebuild of npm `11.20.0` as
-`11.20.0-alysis.3`, used by the sandbox Dockerfile. It is not published to the
+`11.20.0-alysis.4`, used by the sandbox Dockerfile. It is not published to the
 npm registry. Image promotion requires the public workflow's scans,
 qualification and signatures.
 
@@ -37,6 +37,21 @@ to the scanner or proof that the entire image is vulnerability-free.
   or changing any further package version.
 - Every non-root lock entry has a registry URL and SHA-512 integrity. The
   checked-in lock, not a new resolution of version ranges, controls every build.
+
+## Tar 8 compatibility
+
+The rebuild uses registry-pinned `tar` 8.1.7 throughout the npm dependency graph.
+The previous major release still fails the high-severity registry audit. A
+version override alone is not sufficient: tar 8 returns Web Streams and changes
+listing and extraction to promise-based operations.
+
+After the ordinary audit, the builder applies `tar-v8-callers.patch` to the locked
+npm, pacote, libnpmdiff, and node-gyp callers. It verifies the source and result
+hash of each patched file and verifies the hashes again in the packed archive.
+No audit entry is suppressed. The node-gyp download path follows the upstream
+13.2.0 tar integration: finish reading the original stream so the checksum
+covers the entire download, not only the readable tar entries. Run the packed
+offline smoke for pack, install, executable bins, and diff before using the image.
 
 ## Build and verify
 

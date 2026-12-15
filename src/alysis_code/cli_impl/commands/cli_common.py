@@ -435,7 +435,17 @@ def build_tools(*args: Any, **kwargs: Any) -> Any:
 
 
 def create_session(*args: Any, **kwargs: Any) -> Any:
-    return _agent_loop_module().create_session(*args, **kwargs)
+    from ...plan_limits import DesktopPlanLimits
+
+    session = _agent_loop_module().create_session(*args, **kwargs)
+    try:
+        # Bind before resume checks the provider identity of saved tool results.
+        session._cli_plan_limits = DesktopPlanLimits()
+        session._cli_plan_limits.apply_cli(session)
+        return session
+    except Exception:
+        session.close()
+        raise
 
 
 def refresh_session_environment_context_message(*args: Any, **kwargs: Any) -> Any:

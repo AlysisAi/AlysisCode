@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Any
 
 from ..diff_paths import iter_patch_paths
 from ..failure_category import FailureCategory, is_infra_unavailable_error
-from ..language_policy import normalize_language_name
 from ..project_folders import allowed_roots
 from ..runtime_kind import RuntimeKind
 from ..sandbox_runner import HostShellRunner, LazyShellRunner
@@ -335,115 +334,112 @@ _COMPLETION_GATE_PROBLEM_LABELS = {
 _ONE_SHOT_COMPLETION_GATE_NUDGE_PREFIX = (
     "Completion gate: this one-shot execution run cannot finalize yet."
 )
-_RUNTIME_DEFAULT_LANGUAGE = "english"
-_RUNTIME_MESSAGE_CATALOG: dict[str, dict[str, str]] = {
-    "english": {
-        "phase_understanding_request": "Understanding your request.",
-        "phase_drafting_response": "Contacting model provider.",
-        "phase_compacted_history": "Compacted conversation history.",
-        "phase_retrying_step": "Retrying with higher temperature for this step.",
-        "phase_running_tool_steps": "Running {count} tool step(s): {names}.",
-        "phase_post_explore_bootstrap": (
-            "Detected post-explore stagnation; nudging implementation bootstrap."
-        ),
-        "phase_exploration_stagnation": (
-            "Detected exploration stagnation; nudging toward implementation."
-        ),
-        "phase_failed_edit_loop": "Detected failed edit loop; nudging strategy switch.",
-        "phase_continuing_one_shot": (
-            "Continuing one-shot execution after non-final progress update."
-        ),
-        "phase_continuing_execution": "Continuing execution after non-final progress update.",
-        "phase_completion_gate_repair": (
-            "Completion gate detected missing execution evidence; requesting action-oriented repair."
-        ),
-        "phase_optional_finalization_review": (
-            "Requirements satisfied; running an optional final review."
-        ),
-        "phase_step_budget_handoff": (
-            "Step budget exhausted; preparing a concise handoff so the chat can continue."
-        ),
-        "phase_writing_final_response": "Writing the final response.",
-        "one_shot_continuation_nudge": (
-            "Continue execution now. A text-only plan or progress update is incomplete "
-            "for this one-shot run. Use the next required tool action to implement or "
-            "create the requested deliverable, run an implementation-producing command, "
-            "verify only after material work exists or when the implementation already "
-            "exists, or explain a concrete evidence-backed blocker."
-        ),
-        "interactive_continuation_nudge": (
-            "Continue execution now. Do not stop at a planning/progress update. "
-            "Use tools to make progress, run relevant verification, or explain a concrete blocker."
-        ),
-        "one_shot_exploration_nudge": (
-            "Avoid repeated read-only exploration. Start implementing or creating the "
-            "requested deliverable now, delegate once to a suitable available subagent "
-            "if more investigation is genuinely needed, or explain a concrete "
-            "evidence-backed blocker."
-        ),
-        "one_shot_post_explore_bootstrap_nudge": (
-            "A subagent already returned useful context in this one-shot turn. You now have enough "
-            "context to start implementation. Do not call the same research subagent again "
-            "in this turn. Do not use more read-only tools unless there is a concrete blocker. "
-            "Your next step must be an implementation or deliverable-creation action "
-            "(for example fs_edit, fs_write, git_apply_patch, fs_move, fs_copy, or "
-            "shell_run only when it actually performs implementation or creates the "
-            "requested deliverable) or a concrete evidence-backed blocker report. "
-            "Verification comes after material work exists."
-        ),
-        "one_shot_post_explore_bootstrap_targets": ("Likely repo-root-relative targets: {joined}."),
-        "one_shot_edit_strategy_nudge": (
-            "Edit strategy is stuck. Switch approach now: re-read the target lines, then use "
-            "fs_edit replace_lines/insert_before_line/insert_after_line with expected_old when "
-            "possible, or exact ops replace_exact/insert_before_exact/insert_after_exact when "
-            "matching known text. If localized fs_edit is a poor fit, use git_apply_patch or "
-            "fs_write. Do not repeat the same failing edit call."
-        ),
-        "one_shot_non_final_progress_stopped": (
-            "One-shot run stopped: model returned repeated/non-final progress text "
-            "without continuing implementation."
-        ),
-        "interactive_non_final_progress_stopped": (
-            "Execution turn stopped: model returned repeated/non-final progress text "
-            "without continuing implementation."
-        ),
-        "one_shot_post_explore_retry_exhausted": (
-            "One-shot run stopped: post-explore stagnation persisted after bounded "
-            "implementation-bootstrap nudges. Start implementing or creating the requested "
-            "deliverable now or report a concrete blocker."
-        ),
-        "one_shot_exploration_retry_exhausted": (
-            "One-shot run stopped: exploration stagnation persisted after bounded nudges. "
-            "Start implementing or creating the requested deliverable, delegate once to a "
-            "suitable available subagent if more "
-            "investigation is genuinely needed, or report a concrete blocker."
-        ),
-        "one_shot_edit_retry_exhausted": (
-            "One-shot run stopped: failed edit/write loop persisted after bounded strategy "
-            "nudges. Switch to exact-match fs_edit ops, or use git_apply_patch/fs_write, "
-            "or report a concrete blocker."
-        ),
-        "one_shot_post_explore_step_budget_exhausted": (
-            "One-shot run stopped: post-explore stagnation consumed the step budget. "
-            "Start implementing or creating the requested deliverable now or report a concrete blocker."
-        ),
-        "one_shot_exploration_step_budget_exhausted": (
-            "One-shot run stopped: exploration stagnation consumed the step budget. "
-            "Start implementing or creating the requested deliverable, delegate once to a "
-            "suitable available subagent if more "
-            "investigation is genuinely needed, or report a concrete blocker."
-        ),
-        "one_shot_edit_step_budget_exhausted": (
-            "One-shot run stopped: failed edit/write loop consumed the step budget. "
-            "Switch to exact-match fs_edit ops, or use git_apply_patch/fs_write, "
-            "or report a concrete blocker."
-        ),
-        "completion_gate_nudge_prefix": _ONE_SHOT_COMPLETION_GATE_NUDGE_PREFIX,
-        "interactive_completion_gate_nudge_prefix": (
-            "Completion gate: this interactive execution turn cannot finalize yet."
-        ),
-        "max_steps_exceeded": "max_steps exceeded",
-    },
+# Engine status text. It is English for every reply language: the reply language steers what
+# the model writes, not the engine's own status lines.
+_RUNTIME_MESSAGES: dict[str, str] = {
+    "phase_understanding_request": "Understanding your request.",
+    "phase_drafting_response": "Contacting model provider.",
+    "phase_compacted_history": "Compacted conversation history.",
+    "phase_retrying_step": "Retrying with higher temperature for this step.",
+    "phase_running_tool_steps": "Running {count} tool step(s): {names}.",
+    "phase_post_explore_bootstrap": (
+        "Detected post-explore stagnation; nudging implementation bootstrap."
+    ),
+    "phase_exploration_stagnation": (
+        "Detected exploration stagnation; nudging toward implementation."
+    ),
+    "phase_failed_edit_loop": "Detected failed edit loop; nudging strategy switch.",
+    "phase_continuing_one_shot": "Continuing one-shot execution after non-final progress update.",
+    "phase_continuing_execution": "Continuing execution after non-final progress update.",
+    "phase_completion_gate_repair": (
+        "Completion gate detected missing execution evidence; requesting action-oriented repair."
+    ),
+    "phase_optional_finalization_review": (
+        "Requirements satisfied; running an optional final review."
+    ),
+    "phase_step_budget_handoff": (
+        "Step budget exhausted; preparing a concise handoff so the chat can continue."
+    ),
+    "phase_writing_final_response": "Writing the final response.",
+    "one_shot_continuation_nudge": (
+        "Continue execution now. A text-only plan or progress update is incomplete "
+        "for this one-shot run. Use the next required tool action to implement or "
+        "create the requested deliverable, run an implementation-producing command, "
+        "verify only after material work exists or when the implementation already "
+        "exists, or explain a concrete evidence-backed blocker."
+    ),
+    "interactive_continuation_nudge": (
+        "Continue execution now. Do not stop at a planning/progress update. "
+        "Use tools to make progress, run relevant verification, or explain a concrete blocker."
+    ),
+    "one_shot_exploration_nudge": (
+        "Avoid repeated read-only exploration. Start implementing or creating the "
+        "requested deliverable now, delegate once to a suitable available subagent "
+        "if more investigation is genuinely needed, or explain a concrete "
+        "evidence-backed blocker."
+    ),
+    "one_shot_post_explore_bootstrap_nudge": (
+        "A subagent already returned useful context in this one-shot turn. You now have enough "
+        "context to start implementation. Do not call the same research subagent again "
+        "in this turn. Do not use more read-only tools unless there is a concrete blocker. "
+        "Your next step must be an implementation or deliverable-creation action "
+        "(for example fs_edit, fs_write, git_apply_patch, fs_move, fs_copy, or "
+        "shell_run only when it actually performs implementation or creates the "
+        "requested deliverable) or a concrete evidence-backed blocker report. "
+        "Verification comes after material work exists."
+    ),
+    "one_shot_post_explore_bootstrap_targets": ("Likely repo-root-relative targets: {joined}."),
+    "one_shot_edit_strategy_nudge": (
+        "Edit strategy is stuck. Switch approach now: re-read the target lines, then use "
+        "fs_edit replace_lines/insert_before_line/insert_after_line with expected_old when "
+        "possible, or exact ops replace_exact/insert_before_exact/insert_after_exact when "
+        "matching known text. If localized fs_edit is a poor fit, use git_apply_patch or "
+        "fs_write. Do not repeat the same failing edit call."
+    ),
+    "one_shot_non_final_progress_stopped": (
+        "One-shot run stopped: model returned repeated/non-final progress text "
+        "without continuing implementation."
+    ),
+    "interactive_non_final_progress_stopped": (
+        "Execution turn stopped: model returned repeated/non-final progress text "
+        "without continuing implementation."
+    ),
+    "one_shot_post_explore_retry_exhausted": (
+        "One-shot run stopped: post-explore stagnation persisted after bounded "
+        "implementation-bootstrap nudges. Start implementing or creating the requested "
+        "deliverable now or report a concrete blocker."
+    ),
+    "one_shot_exploration_retry_exhausted": (
+        "One-shot run stopped: exploration stagnation persisted after bounded nudges. "
+        "Start implementing or creating the requested deliverable, delegate once to a "
+        "suitable available subagent if more "
+        "investigation is genuinely needed, or report a concrete blocker."
+    ),
+    "one_shot_edit_retry_exhausted": (
+        "One-shot run stopped: failed edit/write loop persisted after bounded strategy "
+        "nudges. Switch to exact-match fs_edit ops, or use git_apply_patch/fs_write, "
+        "or report a concrete blocker."
+    ),
+    "one_shot_post_explore_step_budget_exhausted": (
+        "One-shot run stopped: post-explore stagnation consumed the step budget. "
+        "Start implementing or creating the requested deliverable now or report a concrete blocker."
+    ),
+    "one_shot_exploration_step_budget_exhausted": (
+        "One-shot run stopped: exploration stagnation consumed the step budget. "
+        "Start implementing or creating the requested deliverable, delegate once to a "
+        "suitable available subagent if more "
+        "investigation is genuinely needed, or report a concrete blocker."
+    ),
+    "one_shot_edit_step_budget_exhausted": (
+        "One-shot run stopped: failed edit/write loop consumed the step budget. "
+        "Switch to exact-match fs_edit ops, or use git_apply_patch/fs_write, "
+        "or report a concrete blocker."
+    ),
+    "completion_gate_nudge_prefix": _ONE_SHOT_COMPLETION_GATE_NUDGE_PREFIX,
+    "interactive_completion_gate_nudge_prefix": (
+        "Completion gate: this interactive execution turn cannot finalize yet."
+    ),
+    "max_steps_exceeded": "max_steps exceeded",
 }
 
 
@@ -478,6 +474,8 @@ class TurnExecutionState:
     # restore this set: earlier edits cannot enroll this reply's attachments or
     # make inferred repository verification apply to unrelated current effects.
     turn_touched_repo_paths: set[str] = field(default_factory=set, repr=False)
+    # The paths the tool being recorded changed. The turn clears it before each tool.
+    tool_touched_repo_paths: set[str] = field(default_factory=set, repr=False)
     # Workspace paths the user wrote in this chat, as the host detected them,
     # without a role. A path the model declares leaves this set.
     turn_host_read_paths: set[str] = field(default_factory=set, repr=False)
@@ -1357,19 +1355,6 @@ def _fresh_executed_evidence_for_claim(
     return evidence
 
 
-def _runtime_message_locale(
-    *,
-    language: str = "",
-    explicit_language_override: bool = False,
-) -> str:
-    if not explicit_language_override:
-        return _RUNTIME_DEFAULT_LANGUAGE
-    normalized = normalize_language_name(language).casefold()
-    if normalized in _RUNTIME_MESSAGE_CATALOG:
-        return normalized
-    return _RUNTIME_DEFAULT_LANGUAGE
-
-
 def _runtime_message(
     key: str,
     *,
@@ -1377,13 +1362,13 @@ def _runtime_message(
     explicit_language_override: bool = False,
     **kwargs: Any,
 ) -> str:
-    locale = _runtime_message_locale(
-        language=language,
-        explicit_language_override=explicit_language_override,
-    )
-    template = _RUNTIME_MESSAGE_CATALOG.get(locale, {}).get(key)
-    if template is None:
-        template = _RUNTIME_MESSAGE_CATALOG[_RUNTIME_DEFAULT_LANGUAGE].get(key, key)
+    """The engine's status text for ``key``, in English whatever the reply language.
+
+    ``language`` and ``explicit_language_override`` are accepted and ignored, so a caller that
+    passes the reply language gets the same text as one that does not.
+    """
+    _ = language, explicit_language_override
+    template = _RUNTIME_MESSAGES.get(key, key)
     try:
         return template.format(**kwargs)
     except Exception:  # noqa: BLE001
@@ -2924,6 +2909,7 @@ def _record_tool_effect(
         state.material_edit_tools.add(normalized_tool)
         state.touched_repo_paths.update(touched_paths)
         state.turn_touched_repo_paths.update(touched_paths)
+        state.tool_touched_repo_paths.update(touched_paths)
         if (
             external_edits
             or _paths_require_verification(touched_paths)
@@ -2939,6 +2925,7 @@ def _record_tool_effect(
         state.material_edit_tools.add(normalized_tool)
         state.touched_repo_paths.update(touched_paths)
         state.turn_touched_repo_paths.update(touched_paths)
+        state.tool_touched_repo_paths.update(touched_paths)
         if (
             external_command_paths
             or _paths_require_verification(touched_paths)
