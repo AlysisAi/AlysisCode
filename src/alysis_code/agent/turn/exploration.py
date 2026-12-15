@@ -8,12 +8,15 @@ from pathlib import Path
 from typing import Any
 
 from ...llm.tool_call_markup import contains_tool_call_markup
+from ...owl_computer.sending import owl_step_sends
+from ...person_request import host_schedule_tool
 from ...text_normalization import normalize_for_matching
 from ...tools.registry import get_builtin_tool_metadata
 from ...verification_command_analysis import (
     VerificationCommandEvidentiaryCapability,
     analyze_verification_command,
 )
+from ..owl_outcome_check import UnconfirmedStep
 from ..prompt_context import (
     MAX_POST_EXPLORE_ANCHOR_PATHS,
     _extract_repo_relative_paths_from_text,
@@ -116,6 +119,224 @@ def _tool_call_retry_key(name: str, arguments: dict[str, Any]) -> str:
     except TypeError:
         payload = json.dumps(str(arguments), ensure_ascii=True)
     return f"{name}:{payload}"
+
+
+# The owl's own computer aims each step at the observation it was chosen from (a page's
+# source_id, a screen's frame_id), and every new look gives a new one. Which observation a step
+# was aimed at doesn't make it another step: the same typing or click aimed at a newer look is
+# the same action again, so an owl that repeats it is held as repeating it.
+OWN_COMPUTER_OBSERVATION_ARGUMENTS = frozenset({"source_id", "frame_id"})
+
+
+def _without_defaults(arguments: dict[str, Any], parameters: Any) -> dict[str, Any]:
+    """The arguments without those that only restate their parameter's declared default: a
+    step that spells out a default is the same step as one that leaves it out."""
+    properties = parameters.get("properties") if isinstance(parameters, dict) else None
+    if not isinstance(properties, dict):
+        return arguments
+    return {
+        key: value
+        for key, value in arguments.items()
+        if not (
+            isinstance(properties.get(key), dict)
+            and "default" in properties[key]
+            and properties[key]["default"] == value
+        )
+    }
+
+
+# A submission on the owl's own computer, whichever field, tool or key sends it.
+OWN_COMPUTER_SUBMISSION = "\x00submit\x00" + "own-computer"
+
+
+def _owl_submission_key(arguments: dict[str, Any], tool_metadata: Any) -> str | None:
+    """The submission an owl's step on its own computer makes, when it sends what a field holds
+    (owl_step_sends). Its identity is the computer, not the field: a page can put a new element
+    in a field's place after a step, and the same form can be sent from another field, by its
+    button or by a desktop key. So once a submission's outcome is unknown, no other is sent in
+    that turn, by any tool."""
+    if not (isinstance(tool_metadata, dict) and tool_metadata.get("owl_own_computer") is True):
+        return None
+    return OWN_COMPUTER_SUBMISSION if owl_step_sends(arguments) else None
+
+
+OWL_RESULT_READER = "mcp__agents__tool_result_read"
+
+
+def owl_result_reference(name: str, arguments: dict[str, Any]) -> str | None:
+    if not isinstance(arguments, dict):
+        return None
+    if name == OWL_RESULT_READER:
+        value = arguments.get("id")
+        if not owl_artifact_arguments(name, arguments) and not re.fullmatch(
+            r"r-[0-9a-f-]{36}", str(value)
+        ):
+            return "invalid-cache-reference"
+    elif name == "session_artifact_read" and not arguments.get("list_handles"):
+        value = arguments.get("handle") or arguments.get("locator")
+    else:
+        return None
+    return value if isinstance(value, str) and value else None
+
+
+def owl_artifact_arguments(name: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
+    """Translate a session handle supplied to the Owl cache reader. An r- id
+    always belongs to that cache. Never infer a filesystem path or a handle."""
+    if name != OWL_RESULT_READER or not isinstance(arguments, dict):
+        return None
+    handle = arguments.get("id")
+    if (
+        not isinstance(handle, str)
+        or not re.fullmatch(r"artifact:[0-9a-f]{20}", handle)
+        or arguments.keys() - {"id", "offset"}
+    ):
+        return None
+    return {"handle": handle, "offset": arguments.get("offset", 0)}
+
+
+def _owl_step_key(
+    name: str, arguments: dict[str, Any], tool_metadata: Any, parameters: Any = None
+) -> str:
+    """The identity of an owl's step: its tool and arguments, without the observation a tool of
+    the owl's own computer was aimed at, and without arguments that restate a default."""
+    if isinstance(arguments, dict):
+        arguments = _without_defaults(arguments, parameters)
+        if name == OWL_RESULT_READER:
+            page = owl_artifact_arguments(name, arguments)
+            if page is not None:
+                # Count the same page once across both reader spellings.
+                name = "session_artifact_read"
+                arguments = page
+        if name == "session_artifact_read" and arguments.get("offset") == 0:
+            arguments = {key: value for key, value in arguments.items() if key != "offset"}
+    # Both spellings dispatch the same write after review. Count them together
+    # before examining a batch, and again when recording its actual outcome.
+    if (
+        host_schedule_tool(name, tool_metadata)
+        and isinstance(arguments, dict)
+        and arguments.get("when") == "schedule"
+        and arguments.get("action") in ("review", "create")
+    ):
+        arguments = {**arguments, "action": "create"}
+        if isinstance(target := arguments.get("for_bot_id"), str):
+            arguments["for_bot_id"] = target.strip()
+    if (
+        isinstance(tool_metadata, dict)
+        and tool_metadata.get("owl_own_computer") is True
+        and isinstance(arguments, dict)
+    ):
+        arguments = {
+            key: value
+            for key, value in arguments.items()
+            if key not in OWN_COMPUTER_OBSERVATION_ARGUMENTS
+        }
+    return _tool_call_retry_key(name, arguments)
+
+
+OWN_COMPUTER_PLACE = "own-computer"
+
+
+def _owl_step_place(tool_metadata: Any) -> str | None:
+    """Where an owl's step acts: its own computer, or the connected server its tool belongs to.
+    None for the Engine's own tools, which share no place a look could be taken of again."""
+    if not isinstance(tool_metadata, dict):
+        return None
+    if tool_metadata.get("owl_own_computer") is True:
+        return OWN_COMPUTER_PLACE
+    server = tool_metadata.get("mcp_server_id") or tool_metadata.get("mcp_server")
+    return f"mcp:{server}" if isinstance(server, str) and server else None
+
+
+def _owl_step_reads(tool_metadata: Any) -> bool:
+    """Whether an owl's step only looks, as its tool declares it."""
+    return isinstance(tool_metadata, dict) and (
+        tool_metadata.get("owl_observed_read") is True
+        or tool_metadata.get("read_only_context") is True
+    )
+
+
+OwlLastAction = tuple[str, str | None]
+
+
+def _owl_step_in_context(key: str, reads: bool, last: OwlLastAction | None) -> str:
+    """A step as the repeat check counts it, in the context of the last action in its place.
+
+    ``last`` is that action's key and the key of the different action before it. An action is
+    counted after the last different action, so the same action again with nothing else done
+    in between repeats it, and so does a loop of two actions. A look is counted after the last
+    action and what that action followed, so the same look after a new search is a new look.
+    """
+    if last is None:
+        return key
+    last_key, before = last
+    if reads:
+        context: str | None = last_key if before is None else f"{last_key}\x00after\x00{before}"
+    else:
+        context = before if key == last_key else last_key
+    return key if context is None else f"{key}\x00after\x00{context}"
+
+
+def _owl_after_action(key: str, last: OwlLastAction | None) -> OwlLastAction:
+    """The last action in a place once ``key`` was done there."""
+    if last is None:
+        return (key, None)
+    return last if key == last[0] else (key, last[0])
+
+
+class OwlOutcomes:
+    """What an owl's actions on its own computer left undone this turn, as their results say
+    it: entries typed but not sent (``submitted: false``) and not sent since, and actions refused
+    before anything was done with nothing done after them. They stay facts for the rest of the
+    turn: an answer that says one happened is sent back (agent/owl_outcome_check.py)."""
+
+    def __init__(self) -> None:
+        self.unsent: dict[str, UnconfirmedStep] = {}
+        self.refused_steps: list[UnconfirmedStep] = []
+
+    @property
+    def unsent_entry(self) -> bool:
+        return bool(self.unsent)
+
+    @property
+    def refused(self) -> int:
+        return len(self.refused_steps)
+
+    def record(
+        self,
+        *,
+        refused: bool,
+        uncertain: bool,
+        ok: bool,
+        structured: Any,
+        call_id: str = "",
+        tool: str = "",
+        arguments: Any = None,
+        result: str = "",
+    ) -> None:
+        """One action's result (never a look): ``refused`` before anything was done,
+        ``uncertain`` when it may have gone through, ``ok`` when it succeeded."""
+        arguments = arguments if isinstance(arguments, dict) else {}
+        entry = arguments.get("text") if isinstance(arguments.get("text"), str) else ""
+        if refused:
+            self.refused_steps.append(
+                UnconfirmedStep(call_id, tool, "refused_not_done", entry, result)
+            )
+            return
+        if not (ok or uncertain):
+            return
+        # It went out: it is the latest action there, after any refused before it.
+        self.refused_steps.clear()
+        submitted = structured.get("submitted") if isinstance(structured, dict) else None
+        if submitted is True or (submitted is None and owl_step_sends(arguments)):
+            # A sending step went out (or may have): what was typed before it is sent, or its
+            # outcome is unknown with this step's; it is no longer an entry known to be unsent.
+            self.unsent.clear()
+        elif ok and submitted is False:
+            self.unsent[call_id] = UnconfirmedStep(call_id, tool, "typed_not_sent", entry, result)
+
+    def undone(self) -> list[UnconfirmedStep]:
+        """The steps whose own results say they did not happen, and that nothing redid."""
+        return [*self.unsent.values(), *self.refused_steps]
 
 
 def _exploration_similarity_key(name: str, arguments: dict[str, Any]) -> str:
@@ -348,25 +569,11 @@ def _subagent_orchestration_observations(
     return observations
 
 
-def _build_post_explore_bootstrap_nudge(
-    *,
-    anchor_paths: list[str],
-    language: str = "",
-    explicit_language_override: bool = False,
-) -> str:
-    message = _runtime_message(
-        "one_shot_post_explore_bootstrap_nudge",
-        language=language,
-        explicit_language_override=explicit_language_override,
-    )
+def _build_post_explore_bootstrap_nudge(*, anchor_paths: list[str]) -> str:
+    message = _runtime_message("one_shot_post_explore_bootstrap_nudge")
     if anchor_paths:
         joined = ", ".join(anchor_paths[:MAX_POST_EXPLORE_ANCHOR_PATHS])
-        message += " " + _runtime_message(
-            "one_shot_post_explore_bootstrap_targets",
-            language=language,
-            explicit_language_override=explicit_language_override,
-            joined=joined,
-        )
+        message += " " + _runtime_message("one_shot_post_explore_bootstrap_targets", joined=joined)
     return message
 
 

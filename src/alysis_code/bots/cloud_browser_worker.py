@@ -10,7 +10,7 @@ from uuid import uuid4
 from ..ide.browser_profiles import BrowserProfileError, BrowserProfileStore
 from ..ide.managed_browser import BrowserStaleFrameError
 from .browser_linux import LinuxBrowserComputer
-from .cloud_browser import METHODS, OPERATIONS
+from .cloud_browser import BROWSER_EXECUTABLE, METHODS, OPERATIONS
 from .cloud_desktop_worker import Transfers
 from .compute import transfer_chunks
 from .files import MAX_FILE_BYTES
@@ -59,7 +59,7 @@ class BrowserBridge:
             system_trust=True,
             shared_display=shared_display,
             language=language,
-            executable_path="/usr/bin/google-chrome-stable",
+            executable_path=BROWSER_EXECUTABLE,
             open_request=open_request,
             profile_store=self.profiles,
             account_id="private-browser" if persistent else None,

@@ -65,7 +65,7 @@ its source:
 | Choice | Runs on |
 |---|---|
 | `auto` | The plan's everyday model, chosen for each message (one that reads pictures when there is one) |
-| `maxi` | A stronger model of the plan; offered when the plan has one |
+| `maxi` | The plan’s higher effort or stronger model, when offered |
 | `<model>` | That model, on the plan |
 | `<profile>::<model>` | That model, on a subscription or API key |
 
@@ -83,6 +83,122 @@ prompt is refused as if no source were connected.
 Each `session/prompt` result names what ran in `_meta.alysis`: `aiSource` (`id`, `kind`: `plan`,
 `account` or `key`, and `name`), `model`, and on the plan `creditsMicrousd`, the credits the
 prompt's calls cost at the plan's rates, left out when a rate isn't known.
+
+## Continuous Owl conversations
+
+The Engine advertises `owlContinuity: 1` under `agentCapabilities._meta.alysis`. A host using
+Owl turn events can include `personalityVersion: 1` and a UTF-8 `personality` of up to 24,000
+bytes in `_meta.alysis.owlProfile`. Supply the current profile on load. Send authorized notes
+and retrieved passages as assistant-only context for each applicable turn.
+
+Model options can carry `contextWindow`, `maxInput`, `maxOutput`, `vision`, `effortLevels` and
+`defaultEffort` in `_meta.alysis`. Missing values are unknown. The same fields appear on worker
+model cards. A positive `maxInput` is the plan's separate input cap. For each Owl or worker,
+the Engine reserves output and a safety margin against the total `contextWindow`, then limits
+the remaining input budget to `maxInput` when present.
+
+Send a supported level as
+`_meta.alysis.reasoningEffort` on an Owl prompt to override the default for that prompt.
+The Engine validates the choice against the resolved model. The saved profile stays unchanged.
+
+On Alpha and Pro, the Owl picker and the main Owl use these defaults. The Owl can also
+delegate to its own model. Additional workers must be available on the current account
+at the expected price tier. Their order does not select a model for a particular request.
+
+| Plan | Mode | Main Owl | Default effort | Additional worker choices |
+| --- | --- | --- | --- | --- |
+| Alpha | Auto | GPT-6 Luna | Medium | Claude Haiku 5.5 |
+| Alpha | Maxi | GPT-6 Luna | High | Claude Haiku 5.5, GPT-6.1 Terra, DeepSeek V4.1 Flash |
+| Pro | Auto | GPT-6 Luna | High | Claude Haiku 5.5, GPT-6.1 Terra, DeepSeek V4.1 Flash |
+| Pro | Maxi | GPT-6.1 Terra | Medium | GPT-6 Luna, Claude Haiku 5.5, Claude Sonnet 5.5, GPT-6.2 Sol, Gemini 4 Neon |
+
+An unavailable main model or an image can require a different route on the same plan.
+A mode's effort applies only to its preferred main model when supported. If only premium
+models remain on Alpha or Pro, automatic routing is unavailable. The user can select a
+premium model explicitly.
+
+The main Owl can call `start_owl_worker` during its normal turn for independent
+work. Assignments are read-only by default. There is no separate classification call.
+Provide a complete `brief` with the necessary evidence.
+The Engine does not forward the entire host context.
+In read-only mode the Owl can delegate and read data. File creation is unavailable.
+The attachment readers are offered only on turns with CSV uploads. Workspace
+files use the ordinary file tools.
+Optional `model` and `effort` must match the advertised choices. When a plan worker omits
+`effort`, its provider chooses the default independently of the saved chat effort. A pinned
+plan model, subscription or personal key keeps its model for workers.
+The tool returns a worker ID, queue status and `report_delivery: "automatic_to_user"`
+on acceptance. When handing off the entire request, the Owl can include a short
+`handoff_reply` in a single call. After acceptance the Engine delivers that reply
+without a second model request. Failed assignments, mixed tool batches and calls
+without a reply continue normally. Every assignment gets a new ID, including a
+follow-up that reuses a session.
+
+- Pass a completed ID as `resume_task` to request the same context. The Engine keeps up to
+  four idle sessions for at most 15 minutes each. They hold no execution slots. A missing,
+  expired or incompatible session starts fresh from the brief.
+- Send another prompt for a follow-up. A bare `session/cancel` stops the foreground
+  prompt. Set `_meta.alysis.command` to `{"type":"turn.stop","turnId":"…"}` to also
+  stop assignments from the specified turn, even after a later question.
+- Use `replace_task` to supersede an active assignment or `cancel_owl_worker` to stop it.
+  The worker's final answer arrives once in `worker.done` with the assignment ID as
+  `message_id`. Each assignment uses one Engine turn, which can include several model
+  requests and tool calls. The Engine omits pre-tool text and withdrawn drafts. An empty
+  result or failed turn cannot prove completion. A verified file receipt survives a later Stop.
+  Only the private event log receives the worker's usage and cost when available.
+- Set `_meta.alysis.owlWorkers` to `false` on a restricted prompt. To discard running and
+  idle assignments while the main turn continues, send the `_alysis/owls/discardWorkers`
+  notification with `sessionId`. Expiration closes the live session. It does not erase
+  conversation records or logged results.
+
+On load, a committed summary and pins take precedence over older compactor files. The
+Engine reapplies redaction and omits a pin already present in the retained user messages.
+The durable pin remains available to the next compaction.
+
+### Loading a conversation with background work
+
+A live `session/load` for the same owned Owl can reuse its active session when the setup
+matches. A changed profile title or new MCP credentials refresh the foreground session.
+The read-only child keeps its assignment, model and outstanding permission request. It
+does not inherit the parent's MCP servers. Changing the Owl, workspace or access settings
+ends the prior assignments. A failed refresh settles orphaned jobs as failed.
+
+For background work, use the machine fields in `alysis_owl_activity` to choose client copy.
+
+- `worker.presence` carries `presence.state`, `code`, `step_count` and `started_at`.
+  The codes are `thinking`, `waiting_approval`, `waiting_model`, `idle`, `read`, `search`,
+  `web_search`, `fetch`, `edit`, `move`, `execute` and `working`. A model wait includes
+  integer `seconds`. A fetch may include a sanitized `host`. The worker's `step_codes`
+  lists observed tool activities.
+- `worker.done` carries the report as `text`. A `worker.failed` update carries
+  `code: "worker_failed"` for an unconfirmed result, including a lost slot.
+- After an Engine restart, each unfinished job yields one `worker.failed` update with
+  `code: "worker_interrupted"` and `reason: "interrupted"` before the load response.
+  Buffer these updates until load succeeds. Match the conversation and `worker.owl_id`,
+  then deduplicate by `message_id`, the original assignment ID. No extra message is
+  inserted into the next conversation turn.
+
+### Assigning one output
+
+When the Engine advertises `agentCapabilities._meta.alysis.owlWorkerFiles: 1`, the host can
+offer a direct, owned person turn `_meta.alysis.owlWorkerFiles: {sourceId}`. Use the launching
+message ID. Omit the field for restricted, automated and read-only turns. The offer allows
+the Owl to assign one output using `file: {operation: "create", name}` or
+`file: {operation: "replace", name, path}`. Replacements require the exact existing
+`owlId/YYYY-MM-DD/name`. The worker gets a fresh read-only session with one bounded
+`make_owl_file` submission for that target. It accepts document, spreadsheet and text inputs.
+
+Present the operation, filename and relative path in `session/request_permission` from
+`_meta.alysis.owlWorker.file` even after the foreground turn ends. Only a manual
+`allow_once` decision applies. The Engine checks assignment ownership and the original file
+version at publication. A collision, refusal or interruption never authorizes another try.
+
+File activity includes `worker.writes_file` and `sourceId`. `worker.done` includes a verified
+`artifact.created` frame in `artifact`. An uncertain result uses `worker.failed` with
+`reason: "uncertain"`. A `session/load` reply can include up to 16 rechecked results in
+`_meta.alysis.owlWorkerResults` without file previews. Match the original conversation, Owl
+and unwithdrawn source message, then deduplicate by `message_id` before delivery. Loading
+never runs a write.
 
 ## MCP servers from the host
 
@@ -132,11 +248,31 @@ conversations, notes of its own. ACP has no role for them, so they would read as
 person's request, and the engine's checks of the request (what it asks for, its language, the
 action reviewer's reading of what the person allowed) would take them as the person's own.
 
-`initialize` says `agentCapabilities._meta.alysis.promptContext: true`. A text or embedded-resource
+`initialize` says `agentCapabilities._meta.alysis.promptContext: true`. A text, resource link or embedded-resource
 block whose `annotations.audience` leaves out `"user"` (for example `["assistant"]`) is context: it
 reaches the model beside the message, under a line saying the app added it, and is never the
-request. Every other block is the request, as before. A prompt with context but no words of the
-person's is read whole as the request, so it still runs.
+request. An image without a caption keeps its accompanying notes separate. For compatibility,
+a plain ACP prompt containing only context and no images still runs as a request.
+
+An Owls turn treats attached resources and resource links as reference material regardless of
+audience. Files and images can arrive without a caption. A turn containing only host context
+and no attachment or request is rejected.
+
+When `agentCapabilities._meta.alysis.owlHistory` is true, the host may mark one assistant-only
+text block with `_meta.alysis.owlHistory: true` to rebuild a lost session or supply missed chat.
+An owl keeps this prior conversation as untrusted reference material across turns and restarts.
+It stays out of the current request and the transcript sent back to the host. Other context
+blocks, including updated settings and selected skills, remain specific to the current turn.
+
+When the Engine advertises `agentCapabilities._meta.alysis.owlRetention: 1`, an owned Owl
+prompt may include `_meta.alysis.owlSource` with the host message `id` and an optional
+`history` array of row IDs represented in the prior conversation block. The Engine uses
+the existing `owlTurn.turnId` for replies. These identifiers stay out of model input.
+The compacted usage update and subsequent `session/load` result carry the committed
+`_meta.alysis.owlRetention` snapshot. Its session-local `revision` identifies the fold,
+`through` is the latest request ID at that cut, and `ids` and `replies` identify the
+surviving host rows and assistant turns respectively. Later exchanges are outside that
+cut. Missing metadata leaves legacy behavior unchanged.
 
 ```json
 "prompt": [
@@ -157,9 +293,26 @@ preview server), runs no verification commands there, and starts its helpers and
 way; a mode or model switch keeps it so. Its file, search and question tools stay. Without the
 setting, or with `true`, a session runs commands as before.
 
+## Browser on a computer the host supplies
+
+A host can turn off the engine's native managed browser for a session. If `initialize` advertises
+`agentCapabilities._meta.alysis.sessionManagedBrowser: true`, pass `_meta.alysis.managedBrowser: false`
+on both `session/new` and `session/load`. The engine's browser tools are not available in that
+session. This does not disable engine web search/fetch or computer tools the host mounts through MCP.
+Omitting the setting or setting it to `true` preserves the usual browser behavior.
+
 ## Checked answers
 
-A host can ask for each answer to be checked against what its turn actually did before it is
+An Owl with an Engine-owned profile answers foreground messages and overlapping questions
+directly. Older hosts can still send `replyCheck: true` for these sessions. The Engine buffers
+drafts through the end of the turn, screens the final text, and uses operation receipts for
+completed work. A worker handoff returns `accepted: true` and a task ID. The `queued` flag says
+whether the task must wait for capacity. Workers return their own report directly without an
+automatic model review or rewrite. For an independent check, the Owl can delegate a separate
+read-only assignment with the evidence to examine.
+These rules also apply when the host reopens an Owl with `session/load`.
+
+For other sessions a host can ask for each answer to be checked against what its turn actually did before it is
 final: `initialize` says `agentCapabilities._meta.alysis.replyCheck: true`, and `session/new` takes
 `_meta.alysis.replyCheck: true`. Before an answer is final, a separate model call without tools
 compares it with the request, the context the host added and the turn's tool calls and their
@@ -182,6 +335,39 @@ engine's long-term memory off for it: `initialize` says
 `_meta.alysis.memory: false`. That session's turns get no saved-memory context and no memory tools,
 so nothing one session saves reaches another through the engine. Without the setting, or with
 `true`, the session uses the engine's memory as any session does.
+
+An Owls host sends current profile and memory notes as model-only context each turn.
+When the host names its built-in `agents` server in `personRequest.owlHostActions`,
+a successful `memory_update` returns `structuredContent.owlHostAction.kind` set to
+`memory` for saves or `memoryRemoval` for `forget` and `remove`. Removal still goes
+through normal approval. Its receipt verifies the operation without including the
+removed words in activity or completion events.
+
+## Named owls
+
+The host sets `_meta.alysis.owlProfile.generalAssistant` to `true` for the default
+owl on `session/new` and `session/load`. This owl can start with ordinary conversation
+and chooses when to use background research. A name or title alone never selects
+this behavior. The separate `chiefOfStaff` flag reflects the host's current authority
+to create an owl.
+
+On a direct request, the host names its mounted `agents` server in
+`personRequest.owlHostActions`. The engine uses only the available actions on that
+server, with ordinary approvals. Creation also requires `chiefOfStaff: true`.
+Successful results carry `structuredContent.owlHostAction` with these fields.
+
+| Action | Kind | Evidence |
+|---|---|---|
+| `list_bots` | `owlList` | `owls` contains up to 100 `id` and `name` pairs for this turn's approval cards. |
+| `create_bot` | `owlCreated` | `id` and `name` identify the new owl. |
+| `create_bot` | `owlCreationPending` | `id` identifies the request awaiting review. |
+| `coordinate_bots` | `owlAssigned` | `ids` lists confirmed recipients and `id` identifies the first one. Delivery leaves the result of the work open. |
+
+For peer turns the host sets `_meta.alysis.owlCoordination` to `assignment` or
+`report` on `session/prompt`. Supply the brief or report as assistant-only context
+alongside a short request to complete or summarize the work. Neither turn inherits
+the person's direct grant. The answer returns on the same turn so the sending owl
+can continue with the result.
 
 ## Approvals
 
@@ -256,7 +442,7 @@ session because of its age. `session/load` takes the id `session/new` gave and t
 `session/new` takes:
 
 - The setup is the load's: the instructions in `_meta.alysis.systemPrompt`, `memory`,
-  `localCommands`, `apps` and `replyCheck`, and the `mcpServers` (their addresses may have changed
+  `localCommands`, `managedBrowser`, `apps` and `replyCheck`, and the `mcpServers` (their addresses may have changed
   since). What the session started with before does not come back.
 - The conversation is the saved one: what the model saw before, including the engine's summary of
   older parts and its pinned notes, the tool results it moved to files and the provider's last
@@ -313,6 +499,19 @@ A turn that failed, including one stopped by the model's provider, ends with a J
 whose message says what happened. The result also carries the turn's `usage` (input, output,
 total and cached input tokens) and, when the engine knows it, its cost in
 `_meta.alysis.costUsd`.
+
+`initialize` advertises `agentCapabilities._meta.alysis.promptFinish: true`. When the engine
+reports a task outcome, the prompt result includes `_meta.alysis.finish`, for example
+`{"version": 1, "status": "completed", "outcome": "completed_unverified"}`. On a JSON-RPC
+error the same object is in `error.data._meta.alysis.finish`. Hosts should branch on `status`
+and use `outcome` only for logs and parity with Desktop. Keep the outcome label out of the UI.
+`completed_unverified` is the normal label for work with nothing to check.
+
+| `status` | `outcome` |
+|---|---|
+| `completed` | `verified_success`, `completed_unverified` |
+| `incomplete` | `incomplete`, `deadline_exceeded`, `provider_failure`, `cancelled` |
+| `blocked` | `blocked` |
 
 ACP cannot take back text already sent. If a provider restarts a streamed answer, the agent
 sends only what is new when the retried answer repeats the earlier one, and otherwise sends the

@@ -200,7 +200,7 @@ def save_call(call_id="save", name="notes.md"):
     return ToolCall(call_id, "save_file", {"name": name, "content": "Notes"})
 
 
-def test_first_status_line_and_suggestions_travel_beside_the_reply(tmp_path):
+def test_first_activity_stays_out_of_prose_and_suggestions_travel_beside_the_reply(tmp_path):
     store, chat, task, client = run_task(
         tmp_path,
         [
@@ -213,17 +213,15 @@ def test_first_status_line_and_suggestions_travel_beside_the_reply(tmp_path):
     )
     assert task["status"] == "completed"
     kinds = [e["kind"] for e in task["events"]]
-    # Only the first line was asked for; text beside the next step stays private.
-    assert kinds.count("progress_note") == 1
-    assert kinds.index("progress_note") < kinds.index("tool_started")
-    note = next(e["data"] for e in task["events"] if e["kind"] == "progress_note")
-    assert note == {"text": "Saving your notes now.", "kind": "ack"}
+    # Activity comes from the tool event. No unchecked narration becomes a message.
+    assert "progress_note" not in kinds
+    assert kinds.count("tool_started") == 2
     suggestions = next(e["data"] for e in task["events"] if e["kind"] == "reply_suggestions")
     assert suggestions == {"items": ["Add a summary", "Make it shorter"]}
     conversation = store.conversation("alice", chat["id"])
     assert conversation["messages"][-1]["content"] == "Saved notes.md."
-    assert conversation["tasks"][-1]["progress_note"] == "Saving your notes now."
-    assert conversation["tasks"][-1]["progress_notes"] == ["Saving your notes now."]
+    assert conversation["tasks"][-1]["progress_note"] is None
+    assert conversation["tasks"][-1]["progress_notes"] == []
     system = client.requests[0][0]["content"]
     assert "How to write the reply the user reads" in system
     assert "<follow_ups>" in system

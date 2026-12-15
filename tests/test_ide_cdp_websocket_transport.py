@@ -18,6 +18,7 @@ from alysis_code.ide.cdp_websocket_transport import (
 from alysis_code.ide.managed_browser import (
     BrowserCancelledError,
     BrowserError,
+    BrowserLimitError,
     BrowserSecurityError,
     BrowserTimeoutError,
 )
@@ -263,6 +264,55 @@ def test_malformed_or_oversized_frames_fail_closed(payload: bytes) -> None:
     connection.inbound.put(payload)
     assert connection.closed.wait(timeout=1)
     with pytest.raises(BrowserSecurityError):
+        transport.call("Runtime.evaluate", timeout=0.2)
+
+
+def test_an_answer_too_large_to_read_fails_its_command_and_the_browser_goes_on() -> None:
+    """A page can make an answer as large as it likes (a very long article's accessibility tree):
+    the command that asked for it is refused, unread, and the browser and its other commands go
+    on, as a refusal and not a lost browser."""
+    connection = FakeWebSocket()
+    transport = WebSocketCdpTransport(connection)
+    outcome: dict[str, Any] = {}
+
+    def read() -> None:
+        try:
+            transport.call("Accessibility.getFullAXTree", session_id="page", timeout=1)
+        except BrowserError as exc:
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=read)
+    thread.start()
+    command = connection.next_command("Accessibility.getFullAXTree")
+    name = '{"role":{"value":"StaticText"},"name":{"value":"Θεσσαλονίκη, Ελλάδα"}},'
+    huge = (
+        f'{{"id":{command["id"]},"result":{{"nodes":['
+        + name * (8 * 1024 * 1024 // len(name.encode()) + 1)
+        + '{}]},"sessionId":"page"}'
+    )
+    connection.inbound.put(huge.encode())
+    thread.join(timeout=1)
+    try:
+        assert isinstance(outcome.get("error"), BrowserLimitError)
+        assert transport.healthy and not connection.closed.is_set()
+        after: dict[str, Any] = {}
+        follow = threading.Thread(
+            target=lambda: after.update(transport.call("DOM.getDocument", timeout=1))
+        )
+        follow.start()
+        connection.respond(connection.next_command("DOM.getDocument"), {"root": {"nodeId": 1}})
+        follow.join(timeout=1)
+        assert after == {"root": {"nodeId": 1}}
+    finally:
+        transport.close(timeout=0.2)
+
+
+def test_an_oversized_answer_to_no_command_still_fails_closed() -> None:
+    connection = FakeWebSocket()
+    transport = WebSocketCdpTransport(connection)
+    connection.inbound.put(b'{"id":77,"result":{"x":"' + b"x" * (8 * 1024 * 1024) + b'"}}')
+    assert connection.closed.wait(timeout=1)
+    with pytest.raises(BrowserSecurityError, match="unknown or duplicated"):
         transport.call("Runtime.evaluate", timeout=0.2)
 
 
@@ -1115,6 +1165,46 @@ def test_guarded_navigation_fails_rejected_redirect_without_continuing_it() -> N
         )
     finally:
         transport.close(timeout=0.2)
+
+
+@pytest.mark.parametrize("change", ["none", "unicode", "frame", "loader", "address", "section"])
+def test_fragment_navigation_without_a_new_loader_requires_the_same_document(change):
+    connection = FakeWebSocket()
+    transport = WebSocketCdpTransport(connection)
+    original = {"id": "frame-1", "loaderId": "loader-1", "url": "https://example.com/"}
+    current = {**original, "urlFragment": "#details"}
+    fragment = "#details"
+    if change == "unicode":
+        fragment = "#Τιμές"
+        current["urlFragment"] = "#%CE%A4%CE%B9%CE%BC%CE%AD%CF%82"
+    elif change == "frame":
+        current["id"] = "frame-2"
+    elif change == "loader":
+        current["loaderId"] = "loader-2"
+    elif change == "address":
+        current["url"] += "different"
+    elif change == "section":
+        current["urlFragment"] = "#elsewhere"
+    outcome = {}
+    thread = _run_guarded_navigation(transport, lambda url: url + fragment, outcome)
+    try:
+        _enable_persistent_guard(connection)
+        connection.respond(
+            connection.next_command("Page.getFrameTree"), {"frameTree": {"frame": original}}
+        )
+        navigate = connection.next_command("Page.navigate")
+        connection.respond(navigate, {"frameId": "frame-1"})
+        connection.respond(
+            connection.next_command("Page.getFrameTree"), {"frameTree": {"frame": current}}
+        )
+        thread.join(timeout=1)
+        if change in {"none", "unicode"}:
+            assert outcome == {"result": {"frameId": "frame-1"}}
+        else:
+            assert isinstance(outcome["error"], BrowserSecurityError)
+    finally:
+        transport.close(timeout=1)
+        thread.join(timeout=1)
 
 
 def test_stale_load_events_cannot_complete_a_new_navigation() -> None:

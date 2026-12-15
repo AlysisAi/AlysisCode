@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from ...agent.llm_calls import _registered_tool_schema_list
+from ...agent.plan_wiring import plan_tool_defs_for
 from ...agent.tool_discovery import discovery_scope, install_session_tool_discovery, model_visible
 from ...surface.theme import (
     _hex_to_8bit,
@@ -718,6 +719,10 @@ def _rebuild_session_tools_for_mode(*, session: Any, mode: str) -> None:
         "snapshot", copy_tool_availability_snapshot(snapshot)
     )
     tools = build_tools(**build_kwargs)
+    tools.update(plan_tool_defs_for(session))
+    for name, tool in getattr(session, "owl_tools", {}).items():
+        if mode != "readonly" or tool.metadata.get("read_only_context") is True:
+            tools[name] = tool
     if getattr(session, "tool_discovery_installed", False):
         # Rebuild the budget and handlers from the current authorized catalog before
         # restoring a compatible loaded page.
@@ -728,6 +733,8 @@ def _rebuild_session_tools_for_mode(*, session: Any, mode: str) -> None:
             cfg=getattr(session, "cfg", None),
             model_registry=getattr(session, "model_registry", None),
             eager_schema_budget_tokens=getattr(session, "eager_tool_schema_budget_tokens", None),
+            eager_builtin_tool_names=getattr(session, "eager_builtin_tool_names", frozenset()),
+            compact_owl_catalog=getattr(session, "compact_owl_catalog", False),
             scope=discovery_scope(client, mode=mode, yes=bool(getattr(session, "yes", False))),
             previous_tools=getattr(session, "tools", None),
         )

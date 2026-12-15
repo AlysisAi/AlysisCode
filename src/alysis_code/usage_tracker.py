@@ -18,6 +18,7 @@ from .model_registry import ModelMeta, ModelRegistry
 from .provider_telemetry import base_url_host
 from .request_estimation import (
     RequestTokenBreakdown,
+    estimate_message_tokens,
     estimate_request_token_breakdown,
     request_contains_media,
     request_message_signatures,
@@ -176,6 +177,8 @@ class ContextLeft:
     max_output_tokens: int | None = None
     max_output_source: str | None = None
     safety_margin_tokens: int = 0
+    plan_max_input_tokens: int | None = None
+    effective_max_output_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -207,10 +210,15 @@ class RequestContextMeasurement:
     tool_schema_signature: str = ""
     request_has_media: bool = False
     persistent_has_media: bool = False
+    # When a continued generation is measured, its final assistant message
+    # is already represented by this count and included in the persistent anchor.
+    generated_tokens: int = 0
+    session_tool_schema_signature: str | None = None
 
     def __post_init__(self) -> None:
         for field_name, value in (
             ("input_tokens", self.input_tokens),
+            ("generated_tokens", self.generated_tokens),
             ("anchor_estimate_tokens", self.anchor_estimate_tokens),
             ("persistent_anchor_estimate_tokens", self.persistent_anchor_estimate_tokens),
         ):
@@ -233,20 +241,38 @@ class RequestContextMeasurement:
         )
         return all(not left or str(left) == str(right or "") for left, right in expected)
 
+    @staticmethod
+    def history_signatures(
+        messages: list[dict[str, Any]], reply_index: int | None
+    ) -> tuple[str, ...]:
+        # A final answer is stripped by the turn loop. Partial replies can
+        # retain their whitespace. Only normalize that one assistant message.
+        if reply_index is not None and 0 <= reply_index < len(messages):
+            reply = messages[reply_index]
+            if reply.get("role") == "assistant" and isinstance(reply.get("content"), str):
+                messages = list(messages)
+                messages[reply_index] = {**reply, "content": reply["content"].strip()}
+        return request_message_signatures(messages)
+
     def projection_kind(
         self,
         *,
         messages: list[dict[str, Any]],
         tool_list: list[dict[str, Any]] | None,
     ) -> str | None:
-        current = request_message_signatures(messages)
+        prefix = self.persistent_message_signatures
+        current = self.history_signatures(
+            messages, len(prefix) - 1 if self.generated_tokens else None
+        )
         if not self.request_message_signatures or self.anchor_estimate_tokens <= 0:
             return None
-        if tool_schema_signature(tool_list) != self.tool_schema_signature:
+        if tool_schema_signature(tool_list) not in (
+            self.tool_schema_signature,
+            self.session_tool_schema_signature,
+        ):
             return None
         if current == self.request_message_signatures:
             return "exact_request"
-        prefix = self.persistent_message_signatures
         if (
             not prefix
             or self.persistent_anchor_estimate_tokens <= 0
@@ -257,7 +283,25 @@ class RequestContextMeasurement:
             return None
         if request_contains_media(messages[len(prefix) :]):
             return None
+        if self.generated_tokens and current == prefix:
+            return "exact_request"
         return "append_only_projection"
+
+    def projected_tokens(self, kind: str, local_used: int, messages: list[dict[str, Any]]) -> int:
+        measured = self.input_tokens + self.generated_tokens
+        if kind == "exact_request":
+            return measured
+        # A continued generation already includes the turn-only tools and
+        # its own reply. Measure only messages appended after that reply.
+        delta = (
+            estimate_message_tokens(messages[len(self.persistent_message_signatures) :])
+            if self.generated_tokens
+            else max(0, local_used - self.persistent_anchor_estimate_tokens)
+        )
+        # Scale only later growth, using the prompt's measured/local ratio.
+        return measured + math.ceil(
+            delta * (self.input_tokens / max(1, self.anchor_estimate_tokens))
+        )
 
 
 @dataclass
@@ -1817,10 +1861,13 @@ def compute_context_left(
     startup_baseline_tokens: int = 0,
     prompt_estimate_multiplier: float | None = None,
     request_measurement: RequestContextMeasurement | None = None,
+    requested_output_tokens: int | None = None,
 ) -> ContextLeft:
     meta = registry.get(model_name)
     context_window = meta.context_window_tokens
-    effective_input_budget = compute_input_budget(meta, safety_margin=safety_margin_tokens)
+    effective_input_budget = compute_input_budget(
+        meta, safety_margin=safety_margin_tokens, requested_output_tokens=requested_output_tokens
+    )
     baseline = max(0, int(startup_baseline_tokens or 0))
     request_estimate = estimate_request_token_breakdown(
         messages=messages,
@@ -1852,23 +1899,11 @@ def compute_context_left(
             + request_measurement.anchor_estimate_tokens
             - 1
         ) // request_measurement.anchor_estimate_tokens
+        used = request_measurement.projected_tokens(projection_kind, local_used, messages)
         if projection_kind == "exact_request":
-            used = request_measurement.input_tokens
             token_count_source = request_measurement.source
             token_count_confidence = request_measurement.confidence
         else:
-            scale = request_measurement.input_tokens / max(
-                1,
-                request_measurement.anchor_estimate_tokens,
-            )
-            persistent_delta = max(
-                0,
-                local_used - request_measurement.persistent_anchor_estimate_tokens,
-            )
-            used = max(
-                0,
-                request_measurement.input_tokens + math.ceil(persistent_delta * scale),
-            )
             if request_measurement.source == UsageSource.LOCAL_ESTIMATE.value:
                 token_count_source = UsageSource.LOCAL_ESTIMATE.value
                 token_count_confidence = UsageConfidence.ESTIMATED.value
@@ -1916,6 +1951,8 @@ def compute_context_left(
         context_window_remaining_tokens=context_remaining,
         context_window_percent_left=context_percent,
         effective_input_budget=effective_input_budget,
+        plan_max_input_tokens=getattr(meta, "max_input_tokens", None),
+        effective_max_output_tokens=getattr(meta, "effective_max_output_tokens", None),
         effective_remaining_tokens=effective_remaining,
         effective_percent_left=effective_percent,
         startup_baseline_tokens=baseline,

@@ -63,6 +63,7 @@ def worker(monkeypatch, tmp_path):
     worker.xdo = lambda *args, **kwargs: worker.calls.append(args)
     worker.move_pointer = lambda x, y: worker.calls.append(("move", x, y))
     worker.observe = lambda: {"frame_id": "new", "png": "image"}
+    worker.focus_area = lambda: None  # no front window known: the whole screen counts
     worker.replies = []
     worker.requests = []
 
@@ -504,6 +505,10 @@ class HandsExecutor:
         self.command_polls = 0
         self.command_length = 0
         self.replies = {}
+        # As the computer does (desktop_worker.Computer.fresh), when set: input goes only with
+        # its newest observation, and only while the screen still shows exactly that.
+        self.checks_frames = False
+        self.frame = None
 
     def alive(self):
         return not self.closed
@@ -521,6 +526,7 @@ class HandsExecutor:
             "height": 2,
             "png": base64.b64encode(self.png).decode(),
         }
+        self.frame = (observation["frame_id"], self.png)
         if args.get("windows") is True:
             observation["windows"] = [dict(item) for item in self.windows]
         if args.get("image") is False:
@@ -530,6 +536,10 @@ class HandsExecutor:
     def call(self, owner, operation, args, *, cancel):
         assert owner == self.owner
         self.calls.append((operation, args))
+        if self.checks_frames and "frame_id" in args:
+            frame, self.frame = self.frame, None
+            if frame is None or frame != (args["frame_id"], self.png):
+                raise DesktopError("Cloud operation rejected; inspect state before retrying.")
         if operation in self.replies:
             return self.replies[operation]
         if operation == "observe":
@@ -1017,3 +1027,146 @@ def test_a_ref_target_is_sent_as_its_element_and_reviewed_as_observed():
         assert "element_view" in moved and moved["dispatched"] is True
     finally:
         manager.close()
+
+
+# Input aimed at an observation seen a while ago ------------------------------------------------
+
+FIELD = (40, 40)
+
+
+def screen(*marks):
+    """A desktop picture with a few pixels changed: (x, y) points drawn black."""
+    image = Image.new("RGB", (320, 200), "teal")
+    for point in marks:
+        image.putpixel(point, (0, 0, 0))
+    out = io.BytesIO()
+    image.save(out, "PNG")
+    return out.getvalue()
+
+
+def seen_a_while_ago(computers, monkeypatch):
+    """A computer that checks frames as the real one does, and an observation of it that counts
+    as old when input arrives (the turn waited for the person's decision, or thought long)."""
+    make, made = computers
+    manager = make()
+    call(manager, "computer_observe")
+    made[0].png, made[0].checks_frames = screen(), True
+    monkeypatch.setattr(desktop_module, "_RELOOK_AFTER", 0.0)
+    return manager, made[0], view(call(manager, "computer_observe"))["source_id"]
+
+
+POINTER_STEPS = [
+    ("computer_click", {"x": 40, "y": 40}, "click"),
+    ("computer_scroll", {"x": 40, "y": 40, "ticks": -3}, "scroll"),
+    ("computer_pointer", {"action": "double_click", "x": 40, "y": 40}, "pointer"),
+]
+
+
+@pytest.mark.parametrize(("step", "arguments", "operation"), POINTER_STEPS)
+def test_input_on_an_old_observation_goes_through_when_the_screen_changed_only_elsewhere(
+    computers, monkeypatch, step, arguments, operation
+):
+    manager, computer, source = seen_a_while_ago(computers, monkeypatch)
+    computer.png = screen((300, 180))  # the clock ticked while the step waited
+    call(manager, step, {"source_id": source, **arguments}, review=lambda *a, **k: None)
+    looked, sent = computer.calls[-2:]
+    assert looked == ("observe", {}) and sent[0] == operation
+    assert sent[1]["frame_id"] not in {None, source}
+
+
+@pytest.mark.parametrize(("step", "arguments", "operation"), POINTER_STEPS)
+def test_a_change_where_input_acts_since_it_was_observed_refuses_it(
+    computers, monkeypatch, step, arguments, operation
+):
+    manager, computer, source = seen_a_while_ago(computers, monkeypatch)
+    computer.png = screen((60, 50))  # the button it aimed at moved
+    with pytest.raises(DesktopError, match="changed where this step acts"):
+        call(manager, step, {"source_id": source, **arguments}, review=lambda *a, **k: None)
+    assert operation not in {name for name, _ in computer.calls}
+
+
+def test_typing_into_the_field_the_owl_clicked_checks_that_field(computers, monkeypatch):
+    manager, computer, source = seen_a_while_ago(computers, monkeypatch)
+    clicked = view(call(manager, "computer_click", {"source_id": source, "x": 40, "y": 40}))
+    computer.png = screen((300, 180))
+    call(manager, "computer_type", {"source_id": clicked["source_id"], "text": "上海 明天 天气"})
+    assert computer.calls[-1][0] == "type" and computer.calls[-2] == ("observe", {})
+    # Text without a line break keeps the focus there, and keys go there too.
+    again = view(call(manager, "computer_observe"))["source_id"]
+    computer.png = screen((300, 180), (300, 181))
+    call(manager, "computer_key", {"source_id": again, "keys": ["Return"]})
+    assert computer.calls[-1][0] == "key"
+    # A change at the field refuses text, as for a click.
+    again = view(call(manager, "computer_observe"))["source_id"]
+    clicked = view(call(manager, "computer_click", {"source_id": again, "x": 40, "y": 40}))
+    computer.png = screen((300, 180), (300, 181), (41, 41))
+    with pytest.raises(DesktopError, match="changed where this step acts"):
+        call(manager, "computer_type", {"source_id": clicked["source_id"], "text": "Καιρός"})
+    assert computer.calls[-1] == ("observe", {})
+
+
+def test_keys_after_a_step_that_may_move_the_focus_check_the_whole_screen(computers, monkeypatch):
+    manager, computer, source = seen_a_while_ago(computers, monkeypatch)
+    clicked = view(call(manager, "computer_click", {"source_id": source, "x": 40, "y": 40}))
+    call(manager, "computer_key", {"source_id": clicked["source_id"], "keys": ["Tab"]})
+    after = view(call(manager, "computer_observe"))["source_id"]
+    # Where the focus went is unknown, so a change anywhere counts.
+    computer.png = screen((300, 180))
+    with pytest.raises(DesktopError, match="changed where this step acts"):
+        call(manager, "computer_type", {"source_id": after, "text": "Wetter morgen"})
+    assert "type" not in {name for name, _ in computer.calls}
+    # An unchanged screen still takes it.
+    again = view(call(manager, "computer_observe"))["source_id"]
+    call(manager, "computer_type", {"source_id": again, "text": "Wetter morgen"})
+    assert computer.calls[-1][0] == "type"
+
+
+def test_a_blinking_caret_beside_the_target_does_not_refuse_the_step(computers, monkeypatch):
+    manager, computer, source = seen_a_while_ago(computers, monkeypatch)
+    lit, dark = screen((44, 40)), screen()
+    computer.png = lit
+    source = view(call(manager, "computer_observe"))["source_id"]
+    shown = computer.observe
+
+    def blinking(args):
+        computer.png = dark if computer.png == lit else lit
+        return shown(args)
+
+    computer.observe = blinking
+    call(manager, "computer_click", {"source_id": source, "x": 40, "y": 40})
+    assert computer.calls[-1][0] == "click"
+
+
+def test_input_on_a_recent_observation_goes_as_it_is(computers):
+    # The steps of a turn come seconds apart: no second look slows them down.
+    make, made = computers
+    manager = make()
+    source = view(call(manager, "computer_observe"))["source_id"]
+    call(manager, "computer_click", {"source_id": source, "x": 1, "y": 1})
+    looked, sent = made[0].calls[-2:]
+    assert looked[0] == "observe"  # the model's own
+    assert sent == ("click", {"x": 1, "y": 1, "button": 1, "frame_id": source})
+
+
+@pytest.mark.parametrize(
+    ("text", "sent_unknown"),
+    [("上海 明天 天气", False), ("Καιρός αύριο", False), ("Hola\nAdiós", True)],
+)
+def test_pasted_text_says_it_was_not_sent(computers, monkeypatch, text, sent_unknown):
+    from alysis_code.owl_computer.mcp_server import mcp_structured
+
+    manager, computer, source = seen_a_while_ago(computers, monkeypatch)
+    clicked = view(call(manager, "computer_click", {"source_id": source, "x": 40, "y": 40}))
+    computer.png = screen((300, 180))
+    typed = view(call(manager, "computer_type", {"source_id": clicked["source_id"], "text": text}))
+    # The receipt leads with it, ahead of the screen's text.
+    assert next(iter(typed)) in {"submitted", "message"}
+    if sent_unknown:
+        # A line break may send in some applications: nothing is claimed either way.
+        assert "submitted" not in typed and "line breaks" in typed["message"]
+        assert mcp_structured({"result": typed}) is None
+    else:
+        assert typed["submitted"] is False
+        assert typed["message"].endswith("nothing was sent.")
+        assert "computer_key" not in typed["message"]
+        assert mcp_structured({"result": typed}) == {"submitted": False}

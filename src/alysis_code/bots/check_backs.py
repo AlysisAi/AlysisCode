@@ -368,9 +368,9 @@ class CheckBacks:
 
     def _check_condition(self, db, task: dict, condition: CheckBackCondition) -> None:
         if condition.kind in PAGE_KINDS:
-            from .web_lookup import public_page_address, web_tools_available
+            from .web_lookup import public_page_address, web_fetch_available
 
-            if not web_tools_available():
+            if not web_fetch_available():
                 raise Conflict("Looking at web pages is off here, so a page can't be watched.")
             public_page_address(condition.url or "")
         elif condition.kind == "file_appears":

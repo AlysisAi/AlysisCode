@@ -72,11 +72,9 @@ class SlowWeb:
         self.lock = threading.Lock()
         self.spans: list[tuple[str, float, float]] = []
         self.release = threading.Event()
-        self.begun = threading.Event()
 
     def _wait(self, what):
         start = time.monotonic()
-        self.begun.set()
         seconds = self.seconds(what) if callable(self.seconds) else self.seconds
         self.release.wait(seconds)
         with self.lock:
@@ -324,26 +322,31 @@ def test_each_read_keeps_its_own_started_and_finished_receipts_in_order(tmp_path
 
 
 def test_stop_ends_the_turn_while_reads_run_and_starts_nothing_after(tmp_path, web):
-    web.seconds = 3 * READ_SECONDS
+    read_seconds = 3 * READ_SECONDS
     store, task = chat_task(tmp_path)
     count = tool_batch.WORKERS + 2
     calls = [fetch(f"https://en.example/page-{n}", n) for n in range(count)]
     stop = threading.Event()
     pressed = []
+    entered = []
 
-    def press_stop():
-        # The person presses Stop while the first reads are running.
-        web.begun.wait(10)
-        time.sleep(READ_SECONDS / 3)
-        pressed.append(time.monotonic())
-        stop.set()
+    def hold_read(url):
+        # Stop once the first batch is in flight, regardless of worker startup time.
+        with web.lock:
+            entered.append(url)
+            if len(entered) == tool_batch.WORKERS:
+                pressed.append(time.monotonic())
+                stop.set()
+        return read_seconds
 
-    threading.Thread(target=press_stop, daemon=True).start()
+    web.seconds = hold_read
     task, _ = run(store, task, [respond(calls=calls)], token=EventCancellationToken(stop))
+    assert len(pressed) == 1
     took = time.monotonic() - pressed[0]
     assert task["status"] == "cancelled"
     # The turn ended without waiting for the reads it had started ...
-    assert took < READ_SECONDS < web.seconds
+    assert took < READ_SECONDS < read_seconds
+    assert not web.spans
     # ... and the reads after them never started.
     started = [e for e in task["events"] if e["kind"] == "tool_started"]
     assert len(started) == tool_batch.WORKERS
@@ -352,8 +355,9 @@ def test_stop_ends_the_turn_while_reads_run_and_starts_nothing_after(tmp_path, w
     deadline = time.monotonic() + 5
     while len(web.spans) < tool_batch.WORKERS and time.monotonic() < deadline:
         time.sleep(0.02)
-    time.sleep(0.2)
     assert len(web.spans) == tool_batch.WORKERS
+    assert all(start <= pressed[0] for _, start, _ in web.spans)
+    assert sorted(entered) == sorted(call.arguments["url"] for call in calls[: tool_batch.WORKERS])
 
 
 def test_a_stopped_batch_raises_the_turns_cancellation_without_waiting():

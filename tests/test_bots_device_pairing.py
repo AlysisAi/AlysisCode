@@ -65,6 +65,29 @@ def test_revocation_between_transfer_admission_and_write_prevents_publication(ap
         assert db.execute("SELECT count(*) FROM file_uploads").fetchone()[0] == 0
 
 
+def test_stopping_a_claimed_transfer_prevents_a_late_write(api, monkeypatch):
+    app, client, _, device, _ = api
+    row = job(api, "import_local_file", path="/tmp/test", name="test.bin")
+    path = f"/v1/local-computers/{D}/requests/{row['id']}"
+    claim = {"action": "claim", "session_id": S}
+    assert client.post(path, headers=device, json=claim).status_code == 200
+    original = FileTransfers.begin
+
+    def stop_before_write(self, *args, **kwargs):
+        app.state.store.cancel("account-one", row["task_id"])
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(FileTransfers, "begin", stop_before_write)
+    response = client.post(
+        path + "/transfer",
+        headers=device,
+        json={"operation": "begin", "size": 4, "session_id": S},
+    )
+    assert response.status_code == 409
+    with app.state.store.connect() as db:
+        assert db.execute("SELECT count(*) FROM file_uploads").fetchone()[0] == 0
+
+
 def test_rotated_credential_cannot_claim_or_fabricate_an_old_receipt(api):
     _, client, account, device, body = api
     row = job(api)

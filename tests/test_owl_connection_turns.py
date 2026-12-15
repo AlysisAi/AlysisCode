@@ -1,0 +1,223 @@
+"""An Owl connection prompt belongs to the request that asked for it."""
+
+from concurrent.futures import ThreadPoolExecutor
+from queue import Queue
+from threading import Event
+from types import SimpleNamespace
+
+import pytest
+
+from alysis_code import hub_apps
+from alysis_code.acp.owl_connections import OwlConnections
+from alysis_code.bots.owl_system import OwlProfile, owl_system_prompt
+
+REQUEST = {"app": "Planner", "benefit": "Read the schedule."}
+
+
+class Directory:
+    def __init__(self):
+        self.started = Event()
+        self.ready = Event()
+        self.ready.set()
+        self.active = False
+        self.lookups = 0
+
+    def catalog(self, query):
+        self.lookups += 1
+        self.started.set()
+        assert self.ready.wait(6)
+        return {"apps": [{"name": "Planner", "catalog_id": "planner", "id": "hub.planner"}]}
+
+    def connections(self):
+        row = {"app": "planner", "id": "ca_planner", "selected": True, "status": "active"}
+        return {"connections": [row] if self.active else [], "account_selection": 1}
+
+    def connect(self, app_id):
+        pytest.fail("A suggestion must never start sign-in.")
+
+
+@pytest.fixture()
+def directory(monkeypatch):
+    client = Directory()
+    monkeypatch.setattr(hub_apps.HubAppsClient, "from_saved_account", lambda **kwargs: client)
+    return client
+
+
+@pytest.mark.parametrize("reason", ["ambiguous", "unsupported", "unselected", "unreadable"])
+def test_an_active_row_alone_cannot_confirm_owl_access(directory, reason):
+    cards = OwlConnections()
+    frames = []
+    cards.begin(frames.append)
+    row = {"app": "planner", "id": "ca_1", "selected": reason != "unselected", "status": "active"}
+    rows = [row, {**row, "id": "ca_2"}] if reason == "ambiguous" else [row]
+    directory.connections = lambda: {
+        "connections": rows,
+        "account_selection": int(reason != "unsupported"),
+    }
+    cards.refresh = lambda *_: False
+    result = cards.check({**REQUEST, "check_only": reason != "unreadable"})
+    assert result["status"] == "unavailable"
+    assert not frames
+
+
+def test_completed_sign_in_needs_tools_for_that_account(directory):
+    cards = OwlConnections()
+    frames, attempts = [], []
+
+    def publish(frame):
+        frames.append(frame)
+        if frame["stage"] == "card":
+            directory.active = True
+            assert cards.command({**frame, "type": "connect.completed"}) == {"accepted": True}
+
+    def refresh(app, account):
+        attempts.append((app, account))
+        return False
+
+    cards.refresh = refresh
+    cards.begin(publish)
+    assert cards.check(REQUEST)["status"] == "unavailable"
+    assert attempts == [("planner", "ca_planner")]
+    assert frames[-1]["status"] == "failed"
+    assert "answer" not in frames[-1]
+
+
+@pytest.mark.parametrize("state", ["offline", "switched", "disconnected", "available"])
+def test_refresh_drops_stale_bindings_without_switching_accounts(monkeypatch, state):
+    from alysis_code.acp.agent import _refresh_owl_apps
+    from alysis_code.cli_impl.commands import welcome
+
+    pinned = {"plugin_id": "alysis.notes"}
+    old = {"catalog_id": "github", "plugin_id": "hub.github", "connection_id": "ca_old"}
+    other = {**old, "connection_id": "ca_other"}
+    session = SimpleNamespace(
+        host_tool_inputs={"connector_mcp": [pinned, old]}, mode="review", tools={"old": True}
+    )
+    refreshed = {"available": [old], "switched": [other]}.get(state, [])
+    status = {"error": "offline"} if state == "offline" else {"loaded": len(refreshed)}
+    seen = []
+
+    def load(*, exclude, refresh_bindings):
+        assert refresh_bindings == {"github": "ca_old"}
+        seen.append(exclude)
+        return refreshed, status
+
+    def rebuild(*, session, mode):
+        assert mode == "review"
+        session.tools = {
+            row["plugin_id"]: True for row in session.host_tool_inputs["connector_mcp"]
+        }
+
+    monkeypatch.setattr(hub_apps, "load_hub_catalogs", load)
+    monkeypatch.setattr(welcome, "_rebuild_session_tools_for_mode", rebuild)
+    exclude = frozenset({"calendar"})
+    loaded = _refresh_owl_apps(session, exclude, "github", "ca_old")
+    assert loaded is (state == "available")
+    assert seen == [exclude]
+    assert session.host_tool_inputs["connector_mcp"] == (
+        [pinned, old] if state == "available" else [pinned]
+    )
+    assert ("hub.github" in session.tools) is loaded
+    assert "old" not in session.tools
+    assert session.owl_apps_generation == 1
+
+
+def test_new_request_can_revisit_a_dismissed_app_without_repeating_the_offer(directory):
+    cards = OwlConnections()
+    events = []
+
+    def choose(frame):
+        events.append(frame)
+        if frame["stage"] == "card":
+            assert cards.command({"type": "connect.dismiss", "requestId": frame["requestId"]}) == {
+                "accepted": True
+            }
+
+    cards.begin(choose)
+    assert cards.check(REQUEST) == {"status": "dismissed"}
+    assert cards.check({**REQUEST, "benefit": "Read meetings."}) == {"status": "dismissed"}
+    assert [event["stage"] for event in events] == ["card", "resolution"]
+    cards.begin(choose)
+    assert cards.check(REQUEST) == {"status": "dismissed"}
+    assert [event["stage"] for event in events] == ["card", "resolution"] * 2
+    assert events[0]["requestId"] != events[2]["requestId"]
+
+
+@pytest.mark.parametrize("connected", [False, True])
+def test_slow_catalog_cannot_prompt_or_refresh_on_a_new_turn(directory, connected):
+    cards = OwlConnections()
+    previous, current, refreshes = [], [], []
+    cards.refresh = lambda *_: refreshes.append(True)
+    cards.begin(previous.append)
+    directory.ready.clear()
+    directory.active = connected
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        stale = pool.submit(cards.check, REQUEST)
+        try:
+            assert directory.started.wait(4)
+            cards.cancel()
+            cards.begin(current.append)
+            directory.ready.set()
+            assert stale.result(timeout=3) == {"status": "canceled"}
+            assert previous == current == refreshes == []
+        finally:
+            directory.ready.set()
+            cards.cancel()
+
+
+def test_superseded_connection_cannot_close_a_new_prompt(directory):
+    cards = OwlConnections()
+    previous, current = Queue(), Queue()
+    cards.begin(previous.put)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        prior = pool.submit(cards.check, REQUEST)
+        try:
+            old = previous.get(timeout=3)
+            cards.begin(current.put)
+            assert prior.result(timeout=3) == {"status": "canceled"}
+            later = pool.submit(cards.check, REQUEST)
+            new = current.get(timeout=3)
+            assert new["requestId"] != old["requestId"]
+            assert not cards.command({"type": "connect.start", "requestId": old["requestId"]})[
+                "accepted"
+            ]
+            assert cards.command({"type": "connect.dismiss", "requestId": new["requestId"]})[
+                "accepted"
+            ]
+            assert later.result(timeout=3) == {"status": "dismissed"}
+            assert current.get(timeout=3)["status"] == "dismissed"
+            assert current.empty()
+        finally:
+            cards.cancel()
+
+
+def test_planning_a_routine_does_not_authorize_setup_or_account_access():
+    prompt = owl_system_prompt(OwlProfile("night", "Night"))
+    assert "For a proposal or example" in prompt
+    assert "without accessing accounts or saving anything" in prompt
+    assert "Lead with the local time and days" in prompt
+    assert "Skip time conversions and setup details unless asked" in prompt
+    assert "wait for their choice before saving" in prompt
+    assert "no review was requested" in prompt
+    assert "only if the person asks again" in prompt
+    assert "a connection option" in OwlConnections().tool().description
+
+
+@pytest.mark.parametrize("connected", [True, False])
+def test_an_explicit_status_check_never_offers_sign_in_or_refreshes_tools(directory, connected):
+    cards = OwlConnections()
+    directory.active = connected
+    frames, refreshes = [], []
+    cards.refresh = lambda *_: refreshes.append(True)
+
+    def publish(frame):
+        frames.append(frame)
+        if frame["stage"] == "card":
+            cards.command({"type": "connect.dismiss", "requestId": frame["requestId"]})
+
+    cards.begin(publish)
+    result = cards.check({**REQUEST, "check_only": True})
+    assert result == {"status": "connected" if connected else "notConnected"}
+    assert not frames and not refreshes and directory.lookups == 1
+    assert "error" in cards.check({**REQUEST, "check_only": "yes"})
+    assert directory.lookups == 1

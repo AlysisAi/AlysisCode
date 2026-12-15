@@ -135,7 +135,13 @@ from ..mcp.untrusted_content import build_host_owned_mcp_tool_description
 from ..mcp.visual_delivery import McpVisualDelivery
 from ..model_registry import ModelRegistry
 from ..open_panels import PANEL_READ_TOOL_NAMES
-from ..person_request import permitted_by_request
+from ..person_request import (
+    ambiguous_owl_binding,
+    asked_by_host,
+    mounted_owl_server,
+    owl_host_action_by_request,
+    permitted_by_request,
+)
 from ..personas import is_persona_name, persona_modes_enabled
 from ..pipeline_facts import resolve_pipeline_stage_status
 from ..policy import evaluate_shell_command
@@ -701,15 +707,14 @@ _BUILTIN_MODEL_DESCRIPTIONS: dict[str, str] = {
     "document_operation": "Create, inspect, edit and recalculate local documents in the installed engine runtime, independent of shell containers. Start with describe; finish with artifact_check.",
     "capability_status": "Inspect web/visual readiness and available local PDF/Office creation, editing and review routes.",
     "web_search": (
-        "Search current sources for unstable/requested facts; includes UTC retrieved_at. "
-        "Fetch URLs with web_fetch."
+        "Search changing or requested facts. Returns UTC retrieved_at. Fetch URLs with web_fetch."
     ),
     "symbol_search": "Find symbols/snippets.",
     "test_discover": "Suggest tests.",
     "repo_map": "Map code and tests.",
     "search_rg": "Search workspace text.",
     "history_search": "Search prior events.",
-    "session_artifact_read": "Read or list current-session artifact handles.",
+    "session_artifact_read": "Use exact artifact: handle or session_artifacts/ path. Page only at next_offset.",
     "verify_run": (
         "Run verification. Choose at most one field: commands for tests/lint/build, "
         "or consumer_profile for a separate public-interface check. Never combine them. "
@@ -1180,6 +1185,7 @@ def build_tools(
     parent_steer_inbox: SteerInbox | None = None,
     read_ledger_sink: Callable[[SessionReadLedger], None] | None = None,
     artifact_output_access_sink: Callable[[Callable[[str, bool], bool]], None] | None = None,
+    post_command_snapshot_sink: Callable[[Path, dict[str, str]], None] | None = None,
     readonly_child_web_tool_names: Collection[str] | None = None,
     child_managed_browser_tool_names: Collection[str] | None = None,
     approval_reviewer: ApprovalReviewer | None = None,
@@ -1356,6 +1362,15 @@ def build_tools(
             # advisory status from this synthesized selection's source label.
             return selection, None
         return None, ()
+
+    def _post_command_snapshot_for(
+        snapshot_root: Path,
+    ) -> Callable[[dict[str, str]], None] | None:
+        # The workspace as a command left it, for the turn's finish evidence. It never
+        # reaches the tool result or the model.
+        if post_command_snapshot_sink is None:
+            return None
+        return lambda snapshot: post_command_snapshot_sink(snapshot_root, snapshot)
 
     command_mutation_tracking_enabled = bool(
         resolved_runtime_kind == RuntimeKind.SUBAGENT
@@ -2123,6 +2138,24 @@ def build_tools(
         metadata: dict[str, object] | None = None,
     ) -> None:
         _admit_routine_action(kind, preview, files=files)
+        if kind == "fs_delete" and getattr(surface, "owl_decision_policy", False):
+            decision = _request_action_approval(
+                ApprovalRequest(
+                    kind=kind,
+                    reason="Deleting files needs your approval.",
+                    preview=preview,
+                    files=files or [],
+                    metadata={
+                        **(metadata or {}),
+                        "destructive": True,
+                        "always_ask_person": True,
+                        "mandatory_explicit_approval": True,
+                    },
+                )
+            )
+            if not decision.allow:
+                raise ApprovalDeclinedError(kind)
+            return
         if is_full_access_mode:
             return
         if mode == "readonly":
@@ -2623,6 +2656,26 @@ def build_tools(
                 or (f"sensitive command: {decision.reason}" if decision.needs_confirm else None),
                 session_grant_allowed=critical is None and each_time is None,
             )
+            return remote_write
+        if (
+            getattr(surface, "owl_decision_policy", False)
+            and not getattr(surface, "owl_local_command_seen", False)
+            and not remote_write
+            and critical is None
+            and each_time is None
+        ):
+            choice = _request_action_approval(
+                ApprovalRequest(
+                    kind=tool_name,
+                    reason="This is the first command on your computer in this chat.",
+                    preview=cmd,
+                    command=cmd,
+                    metadata={"always_ask_person": True, "mandatory_explicit_approval": True},
+                )
+            )
+            if not choice.allow:
+                raise ApprovalDeclinedError(tool_name)
+            surface.owl_local_command_seen = True
             return remote_write
         if remote_write and critical is None and each_time is None:
             return remote_write
@@ -4843,6 +4896,11 @@ def build_tools(
             recovered_via_search = True
             if recovered_url:
                 requested_url = recovered_url
+        # Provenance describes the document. Its fragment selects text within that
+        # document and must never change the address authorized above.
+        fragment = raw_requested_url.partition("#")[2]
+        if fragment and normalize_web_url(raw_requested_url) == requested_url:
+            requested_url += "#" + fragment
         result = _patchable("web_fetch", _execution_dependency("web_fetch"))(
             url=requested_url,
             max_chars=(args["max_chars"] if "max_chars" in args else 20000),
@@ -4976,6 +5034,10 @@ def build_tools(
 
         def _session_artifact_read(args: dict[str, Any]) -> dict[str, Any]:
             locator = str(args.get("locator", ""))
+            page_bytes = args.get("max_bytes")
+            if getattr(surface, "owl_decision_policy", False):
+                # Artifact pages are delivered inline. Leave further bytes at next_offset.
+                page_bytes = min(16_384, page_bytes) if type(page_bytes) is int else 8192
             try:
                 return session_artifact_read(
                     artifact_layout=store.session_artifact_layout,
@@ -4983,7 +5045,7 @@ def build_tools(
                     handle=str(args.get("handle") or ""),
                     list_handles=args.get("list_handles") is True,
                     after_handle=str(args.get("after_handle") or ""),
-                    max_bytes=args.get("max_bytes"),
+                    max_bytes=page_bytes,
                     offset=args.get("offset"),
                 )
             except SessionArtifactReadError as exc:
@@ -5130,6 +5192,7 @@ def build_tools(
                     root=root,
                     enabled=command_mutation_tracking_enabled,
                     ignored_paths=command_mutation_ignored_paths,
+                    post_snapshot_sink=_post_command_snapshot_for(root),
                     operation=lambda: _with_write_directory_checks(
                         write_directories,
                         lambda: _execution_dependency("run_consumer_profile")(
@@ -5329,6 +5392,7 @@ def build_tools(
             root=root,
             enabled=command_mutation_tracking_enabled,
             ignored_paths=command_mutation_ignored_paths,
+            post_snapshot_sink=_post_command_snapshot_for(root),
             operation=lambda: _with_write_directory_checks(
                 write_directories,
                 lambda: _call_with_optional_kwargs(
@@ -5614,6 +5678,7 @@ def build_tools(
                 root=root,
                 enabled=command_mutation_tracking_enabled,
                 ignored_paths=command_mutation_ignored_paths,
+                post_snapshot_sink=_post_command_snapshot_for(root),
                 operation=_run_shell_command,
             )
         finally:
@@ -7452,10 +7517,14 @@ def build_tools(
             if hub_tool["effect"] != "read" and (mode == "readonly" or persona_write_scope_active):
                 continue
 
+            # A fresh scope for each tool on each mount, including after an account switch.
+            read_scope = os.urandom(16).hex() if hub_tool["effect"] == "own_change" else ""
+
             def _run_hub(
-                args: dict[str, Any], *, _tool=hub_tool, _catalog=catalog
+                args: dict[str, Any], *, _tool=hub_tool, _catalog=catalog, _scope=read_scope
             ) -> dict[str, Any]:
                 from .. import hub_apps
+                from ..acp.owl_decisions import unverified_connector_review
 
                 arguments = {
                     "plugin_id": _catalog["plugin_id"],
@@ -7469,7 +7538,14 @@ def build_tools(
                         exc.message, result_payload=exc.to_result_payload()
                     ) from exc
                 effect = _tool["effect"]
-                if effect != "read":
+                owl_policy = getattr(surface, "owl_decision_policy", False)
+                destructive = _tool.get("hints", {}).get("destructive") is True
+                # Hub catalogs only carry hints. They cannot establish a reviewed
+                # operation or authorize a send, even for an app marked tested.
+                owl_risk = None
+                if owl_policy:
+                    owl_risk, args = unverified_connector_review(args, destructive)
+                if effect != "read" or owl_risk:
                     if mode == "readonly" or persona_write_scope_active:
                         raise AgentRuntimeError(
                             "App changes are unavailable in this mode.",
@@ -7478,7 +7554,7 @@ def build_tools(
                                 "dispatch_state": "not_dispatched",
                             },
                         )
-                    asks = effect == "asks"
+                    asks = effect == "asks" or bool(owl_risk)
                     preview_args = json.dumps(redact_secrets(args), ensure_ascii=False)
                     decision = _request_action_approval(
                         ApprovalRequest(
@@ -7506,6 +7582,12 @@ def build_tools(
                                 "mcp_tool": _tool["name"],
                                 "mcp_server_id": _catalog["server_id"],
                                 "mcp_tool_id": _tool["name"],
+                                "destructive": destructive or owl_risk == "destructive",
+                                **(
+                                    {"connector_risk": owl_risk, "unverified_connector": True}
+                                    if owl_policy
+                                    else {}
+                                ),
                                 # The app's and the action's own words, for a host's prompt.
                                 **{
                                     key: value
@@ -7559,18 +7641,42 @@ def build_tools(
                         connection_id=_catalog.get("connection_id"),
                     )
                 except hub_apps.HubAppsError as exc:
+                    uncertain = exc.reason in {"provider_unavailable", "offline", "unavailable"}
                     raise AgentRuntimeError(
                         str(exc),
                         result_payload={
                             "error_code": f"hub_{exc.reason}",
                             # A refusal before the call (plan, sign-in, connection) sent nothing;
                             # a provider that didn't answer may have acted.
-                            "dispatch_state": "unknown"
-                            if exc.reason in {"provider_unavailable", "offline"}
-                            else "not_dispatched",
+                            "dispatch_state": "unknown" if uncertain else "not_dispatched",
                             "recoverable": True,
                         },
                     ) from exc
+                if owl_policy:
+                    from ..bots.connector_results import owl_hub_result
+
+                    evidence = owl_hub_result(
+                        _catalog, _tool["name"], result, read_only=effect in {"read", "own_change"}
+                    )
+                    # The broker's pure read hint on an untested app still requires
+                    # authorization above. Keep clipped observations scoped to the
+                    # same mount so a later complete read can replace them.
+                    bound = _catalog.get("connection_id")
+                    if (
+                        effect == "own_change"
+                        and hub_apps.is_hub_connection_id(bound)
+                        and (
+                            not bound.startswith("added-")
+                            or bound == f"added-{_catalog['catalog_id']}"
+                        )
+                        and result.sent is True
+                        and result.outcome_reported
+                        and result.is_error is False
+                        and evidence.get("completeness") in (None, "partial")
+                        and "omitted" not in evidence
+                    ):
+                        return hub_apps.ApprovedHubRead(evidence, scope=_scope)
+                    return evidence
                 return wrap_connector_result(
                     _catalog,
                     _tool["name"],
@@ -7592,6 +7698,9 @@ def build_tools(
                     run=_run_hub,
                     metadata={
                         "tool_type": "mcp",
+                        # A successful tested read is evidence. A failed
+                        # broker call still needs the normal uncertainty guard.
+                        "owl_hub_read": hub_tool["effect"] == "read",
                         "plugin_id": catalog["plugin_id"],
                         "compact_parameters_for_model": True,
                         "model_description_max_chars": 1000,
@@ -7632,12 +7741,120 @@ def build_tools(
             if channel is not None:
                 bound_binding = replace(bound_binding, visual_delivery=channel)
 
-            def run_bound_mcp(args: dict[str, Any], *, binding=bound_binding) -> dict[str, Any]:
+            binding_server_id = getattr(bound_binding, "server_id", None)
+            schema_up_front = any(
+                server.id == binding_server_id and getattr(server, "schemas_up_front", False)
+                for server in getattr(mcp_manager, "active_servers", ())
+            )
+
+            def run_bound_mcp(
+                args: dict[str, Any], *, binding=bound_binding, host_tool=schema_up_front
+            ) -> dict[str, Any]:
+                from ..acp.owl_decisions import unverified_connector_review
+
                 read_only = getattr(binding, "read_only_hint", False) is True
                 server_id = getattr(binding, "server_id", None)
                 # The effect the server declares for this tool (_meta.alysis.effect) can only
                 # make a call stricter: "asks" needs a fresh decision on every call.
                 declared = getattr(binding, "declared_effect", None)
+                owl_policy = getattr(surface, "owl_decision_policy", False)
+                if owl_policy and isinstance(binding, McpToolBinding):
+                    binding = replace(binding, owl_result=True)
+                if owl_policy and ambiguous_owl_binding(
+                    server_id, binding.tool_name, host=host_tool
+                ):
+                    raise AgentRuntimeError(
+                        "I couldn't verify which connection owns this action. Nothing was sent.",
+                        result_payload={
+                            "dispatch_state": "not_dispatched",
+                            "error_code": "approval_denied_by_policy",
+                        },
+                    )
+                destructive = getattr(binding, "destructive_hint", False) is True
+                operation = getattr(binding, "owl_operation", None) if owl_policy else None
+                drafts = getattr(surface, "owl_drafts", None)
+                local_grant = permitted_by_request(
+                    server_id,
+                    binding.tool_name,
+                    getattr(binding, "own_computer_hint", False) is True,
+                )
+                host_review = asked_by_host(server_id)
+                owl_risk = None
+                unverified = False
+                if owl_policy:
+                    if operation is not None:
+                        owl_risk = "destructive" if destructive else operation.risk
+                    elif (
+                        local_grant or host_review or (host_tool and mounted_owl_server(server_id))
+                    ):
+                        # Built-in grants and host review are scoped to this request.
+                        owl_risk = "destructive" if destructive else None
+                    else:
+                        # Neither an annotation nor a saved read mark identifies the
+                        # effect of an unverified external operation.
+                        unverified = True
+                        owl_risk, args = unverified_connector_review(args, destructive)
+                if operation is not None and operation.delivery is not None:
+                    if drafts is None:
+                        raise ApprovalDeclinedError("draft")
+                    request = ApprovalRequest(
+                        kind="mcp",
+                        reason="Send the reviewed message.",
+                        preview=binding.tool_name,
+                        command=binding.tool_alias,
+                        metadata={"access": "write"},
+                    )
+                    standing = surface.standing_approval(request)
+                    reviewed = (
+                        drafts.wait(
+                            binding.tool_name,
+                            getattr(binding, "server_title", None) or "Connected app",
+                            args,
+                            separate_approval=owl_risk not in {None, "public"},
+                            delivery=operation.delivery,
+                        )
+                        if mode != "readonly"
+                        and not persona_write_scope_active
+                        and (standing is None or standing.outcome != "deny")
+                        else None
+                    )
+                    if reviewed is None:
+                        raise AgentRuntimeError(
+                            "The message wasn't sent.",
+                            result_payload={
+                                "error_code": "approval_denied",
+                                "dispatch_state": "not_dispatched",
+                            },
+                        )
+                    draft_id, edited = reviewed
+                    if not drafts.begin_dispatch(draft_id):
+                        raise ApprovalDeclinedError("draft")
+                    try:
+                        result = (
+                            binding.run(edited)
+                            if declared is None
+                            else binding.run(edited, approval="person")
+                        )
+                    except Exception:
+                        drafts.report(draft_id, "uncertain")
+                        raise
+                    # The MCP binding normalizes isError to is_error. A failed
+                    # call may have reached the service before its reply was lost.
+                    if (
+                        result.get("dispatched") is False
+                        or result.get("dispatch_state") == "not_dispatched"
+                    ):
+                        delivery = "failed"
+                    elif (
+                        result.get("is_error", result.get("isError")) is False
+                        and not result.get("isError")
+                        and not result.get("error")
+                    ):
+                        delivery = "sent"
+                    else:
+                        delivery = "uncertain"
+                    drafts.report(draft_id, delivery)
+                    return result
                 # The desktop user's rule: every call to their own tool server asks a person,
                 # whatever the server claims, except tools the person marked "only reads".
                 # Resource reads and the app's own Computer Use server keep the mode rules.
@@ -7657,17 +7874,105 @@ def build_tools(
                     if server_id is not None
                     else "permission_mode"
                 )
+                # A declared write conflicts with a read annotation or an earlier read
+                # mark. Require fresh review even in Full access. Never promote a
+                # server's declaration to a read or a grant.
+                if (
+                    owl_policy
+                    and declared in ("asks", "own_change")
+                    and (read_only or rule == "marked_read")
+                ):
+                    owl_risk = owl_risk or "warning"
+                # A chat turn is permission to prepare a schedule. It does not show
+                # that the person approved this recurring action. Only use the host
+                # preview contract on a mounted, decision-capable Owl connection.
+                review_schedule = (
+                    host_tool
+                    and server_id == "agents"
+                    and binding.tool_name == "trigger"
+                    and owl_policy
+                    and args.get("action") in ("create", "review")
+                    and args.get("when") == "schedule"
+                    and mounted_owl_server(server_id)
+                )
+                if review_schedule:
+                    # The review command proposes the exact same operation. The permission
+                    # scope and the eventual dispatch must both name the actual write.
+                    args = {**args, "action": "create"}
+                    owl_risk = owl_risk or "warning"
                 # The person's own request in the owl's chat is the permission for what stays
                 # inside the owl's own computer (person_request.py): no review and no card, in
                 # any mode. A tool that asks every time still asks; read-only mode and deny
                 # rules still hold.
-                by_request = declared != "asks" and permitted_by_request(
-                    server_id,
-                    binding.tool_name,
-                    getattr(binding, "own_computer_hint", False) is True,
+                by_request = not owl_risk and declared != "asks" and local_grant
+                host_action = (
+                    not owl_risk
+                    and declared != "asks"
+                    and rule == "permission_mode"
+                    and owl_host_action_by_request(server_id, binding.tool_name, args)
                 )
-                every_call = not by_request and (rule == "every_call" or declared == "asks")
-                arguments = json.dumps(redact_secrets(args), ensure_ascii=True, sort_keys=True)
+                # A server the host runs for the person's request that puts every call to them
+                # itself, where no owl can answer (person_request.py): asking here too would ask
+                # the person twice. Read-only mode and deny rules still hold.
+                host_asks = not review_schedule and host_review
+                every_call = not (by_request or host_action or host_asks) and (
+                    rule == "every_call" or declared == "asks" or bool(owl_risk)
+                )
+                reviewed_args = redact_secrets(args)
+                if (
+                    host_tool
+                    and server_id == "agents"
+                    and (review_schedule or binding.tool_name in {"create_bot", "coordinate_bots"})
+                    and reviewed_args != args
+                ):
+                    # A redacted instruction could hide credentials in another owl's
+                    # permanent configuration or inbox, even after a person reviews it.
+                    raise AgentRuntimeError(
+                        "I can't save credentials in a routine."
+                        if review_schedule
+                        else "I can't share credentials with an owl.",
+                        result_payload={
+                            "error_code": "approval_denied_by_policy",
+                            "dispatch_state": "not_dispatched",
+                        },
+                    )
+                preview = None
+                if review_schedule and mode != "readonly":
+                    from ..acp.owl_decisions import schedule_review, schedule_review_action
+
+                    # A preview never creates a card, run, or schedule. Reject invalid
+                    # inputs before asking and preserve the original call for dispatch.
+                    check = schedule_review_action(binding.parameters)
+                    if check is None:
+                        raise AgentRuntimeError(
+                            "This app can't preview the routine for approval. Nothing was saved.",
+                            result_payload={"dispatch_state": "not_dispatched"},
+                        )
+                    checked = binding.run({**args, "action": check})
+                    if checked.get("is_error") is True:
+                        return {**checked, "dispatched": False, "dispatch_state": "not_dispatched"}
+                    structured = checked.get("structured_content")
+                    preview = (
+                        structured.get("schedulePreview") if isinstance(structured, dict) else None
+                    )
+                    instructions = (
+                        preview.get("instructions") if isinstance(preview, dict) else None
+                    )
+                    if (
+                        isinstance(instructions, dict)
+                        and instructions.get("reason") == "string_too_large"
+                    ):
+                        raise AgentRuntimeError(
+                            "The routine instructions are too long to review in full. "
+                            "Please shorten them. Nothing was saved.",
+                            result_payload={"dispatch_state": "not_dispatched"},
+                        )
+                    if schedule_review(preview, arguments=args) is None:
+                        raise AgentRuntimeError(
+                            "I couldn't preview this schedule. Nothing was saved.",
+                            result_payload={"dispatch_state": "not_dispatched"},
+                        )
+                arguments = json.dumps(reviewed_args, ensure_ascii=True, sort_keys=True)
                 decision = _request_action_approval(
                     ApprovalRequest(
                         kind="mcp",
@@ -7688,13 +7993,18 @@ def build_tools(
                         command=binding.tool_alias,
                         metadata={
                             "access": "read"
-                            if (read_only if rule == "permission_mode" else rule == "marked_read")
+                            if not owl_risk
+                            and (read_only if rule == "permission_mode" else rule == "marked_read")
                             else "write",
                             "mcp_server": getattr(binding, "server_id", binding.tool_alias),
                             "mcp_tool": binding.tool_name,
                             "mcp_server_id": getattr(binding, "server_id", binding.tool_alias),
                             "mcp_tool_id": binding.tool_name,
-                            "destructive": getattr(binding, "destructive_hint", False),
+                            **({"host_mcp_tool": binding.tool_name} if host_tool else {}),
+                            "destructive": destructive or owl_risk == "destructive",
+                            **({"connector_risk": owl_risk or "warning"} if owl_policy else {}),
+                            **({"unverified_connector": True} if unverified else {}),
+                            **({"owl_schedule_preview": preview} if preview else {}),
                             # What the server declares for people, so a host's prompt can say
                             # what the call does in plain words instead of the tool's id.
                             **{
@@ -7727,15 +8037,17 @@ def build_tools(
                                 else {}
                             ),
                             **({"own_computer_by_request": True} if by_request else {}),
+                            **({"host_asks_person": True} if host_asks else {}),
                         },
                     ),
                     requires_authorization=(
                         False
-                        if by_request
+                        if by_request or host_asks
                         else every_call or not read_only
                         if rule == "permission_mode"
                         else every_call
                     ),
+                    operation_approved=host_action,
                 )
                 if not decision.allow:
                     raise AgentRuntimeError(
@@ -7746,10 +8058,28 @@ def build_tools(
                             "recoverable": True,
                         },
                     )
-                if declared is None:
-                    return binding.run(args)
-                # A server that declares effects can check how the call was approved.
-                return binding.run(args, approval=mcp_call_approval(decision))
+
+                def dispatch():
+                    if declared is None:
+                        return binding.run(args)
+                    return binding.run(args, approval=mcp_call_approval(decision))
+
+                # A server's read-only hint cannot authorize repetition. The person's
+                # mark is bound to this exact operation and server identity.
+                if (
+                    getattr(surface, "owl_decision_policy", False)
+                    and rule == "marked_read"
+                    and read_only
+                    and declared in {None, "read"}
+                    and not getattr(binding, "destructive_hint", False)
+                    and not every_call
+                    and not host_asks
+                ):
+                    from ..mcp.cancellation import current_mcp_cancellation_token
+                    from ..owls_recovery import run_read
+
+                    return run_read(dispatch, current_mcp_cancellation_token())
+                return dispatch()
 
             # The app's own Windows CU helper gets a wider, still finite budget so its
             # full calling contract (and the host note ahead of it) stays visible.
@@ -7758,11 +8088,6 @@ def build_tools(
                     getattr(bound_binding, "server_id", None), bound_binding.tool_name
                 )
                 or 1000
-            )
-            binding_server_id = getattr(bound_binding, "server_id", None)
-            schema_up_front = any(
-                server.id == binding_server_id and getattr(server, "schemas_up_front", False)
-                for server in getattr(mcp_manager, "active_servers", ())
             )
             tools.append(
                 ToolDef(
@@ -7774,7 +8099,39 @@ def build_tools(
                     metadata={
                         "tool_type": "mcp",
                         "schema_up_front": schema_up_front,
+                        **({"host_mcp_tool": bound_binding.tool_name} if schema_up_front else {}),
                         "mcp_server_id": binding_server_id,
+                        # The server says the tool acts only inside the owl's own computer; it
+                        # counts only where the turn's grant names that server (person_request.py).
+                        "owl_own_computer": getattr(bound_binding, "own_computer_hint", False)
+                        is True,
+                        # Of those, it gives no input a website could receive (its browser's
+                        # reading and moving about): a page it shows was only looked at.
+                        "owl_no_website_input": getattr(
+                            bound_binding, "no_website_input_hint", False
+                        )
+                        is True,
+                        # Of those, a look at what its screen or page shows now.
+                        "owl_shows_screen": getattr(bound_binding, "shows_screen_hint", False)
+                        is True,
+                        # Of those, its browser's moving about and reading: a failed one changed
+                        # nothing, as a failed web read didn't.
+                        "owl_only_browses": getattr(bound_binding, "only_browses_hint", False)
+                        is True,
+                        # Its server's tools that go up front with it (tool_discovery.py).
+                        "up_front_with": tuple(getattr(bound_binding, "up_front_with", ()) or ()),
+                        "owl_observed_read": (
+                            (
+                                getattr(bound_binding, "read_only_hint", False) is True
+                                or (
+                                    schema_up_front
+                                    and binding_server_id == "agents"
+                                    and bound_binding.tool_name == "tool_result_read"
+                                )
+                            )
+                            and getattr(bound_binding, "destructive_hint", False) is not True
+                            and getattr(bound_binding, "declared_effect", None) in {None, "read"}
+                        ),
                         COMPUTER_USE_OBSERVATION_METADATA_KEY: legacy_windows_observation_tool(
                             getattr(bound_binding, "server_id", None), bound_binding.tool_name
                         ),

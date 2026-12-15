@@ -222,6 +222,39 @@ def test_a_prompt_of_context_alone_is_read_whole_so_it_still_runs() -> None:
     assert prompt.context == ()
 
 
+def test_owl_files_alone_do_not_turn_host_notes_into_a_request() -> None:
+    note = _context("A saved preference")
+    file = {"type": "resource", "resource": {"uri": "file:///memo", "text": "Other words"}}
+    prompt = read_prompt([note, file], owl=True)
+    assert (
+        prompt.text and "A saved preference" not in prompt.text and "Other words" not in prompt.text
+    )
+    assert prompt.context == ("A saved preference", "file:///memo\n```\nOther words\n```")
+    _rejects(read_prompt, [note], owl=True)
+
+
+def test_annotated_resource_link_follows_its_audience() -> None:
+    link = {
+        "type": "resource_link",
+        "uri": "file:///brief",
+        "annotations": {"audience": ["assistant"]},
+    }
+    prompt = read_prompt([link, {"type": "text", "text": "Go"}])
+    assert prompt.text == "Go"
+    assert prompt.context == ("file:///brief",)
+
+
+def test_image_size_limit_counts_the_final_base64_group(monkeypatch) -> None:
+    import base64
+
+    monkeypatch.setattr("alysis_code.acp.prompt.MAX_PROMPT_IMAGE_BYTES", 8)
+    raw = b"\x89PNG\r\n\x1a\n"
+    block = {"type": "image", "mimeType": "image/png", "data": base64.b64encode(raw).decode()}
+    assert read_prompt([block]).images[0].data == raw
+    _rejects(read_prompt, [{**block, "data": base64.b64encode(raw + b"x").decode()}])
+    _rejects(read_prompt, [{**block, "mimeType": []}])
+
+
 def test_a_malformed_block_is_named_by_its_place_in_the_whole_prompt() -> None:
     with pytest.raises(AcpError) as caught:
         read_prompt([_context("note"), {"type": "text", "text": "q"}, {"type": "text"}])

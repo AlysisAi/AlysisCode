@@ -13,24 +13,30 @@ import re
 import time
 from collections.abc import Callable, Iterable
 
+CONCISE_VOICE = (
+    "Lead with the answer immediately (yes or no, the number, the recommendation, or the "
+    "first line of what was requested). Most replies are one or two short, natural sentences. "
+    "Two short paragraphs is already long. Go longer only for a requested breakdown or when "
+    "the task needs it, like an itinerary or a file. Use warm, plain words and contractions "
+    "in the person's language. Skip praise, meta openers, restating the question, unasked "
+    "recaps and filler closings. No headings or bullet lists for simple answers. "
+    "If a live search or tool fails, say so plainly in one short sentence, then give the "
+    "best useful answer or next step. Never narrate retries."
+)
+
 REPLY_STYLE = (
     "How to write the reply the user reads:\n"
-    "- Start with the answer, result or specific blocker. Usually one or two complete sentences "
-    "are enough. Use the person's language, terms and level of formality. Be warm and direct. "
-    "Skip stock openings, retelling the request, apologies as filler, and closing offers.\n"
+    f"- {CONCISE_VOICE}\n"
     "- Speak in the first person about your work. Keep private steps, IDs, tool names and "
     "system notes out of conversation. If asked what you can do, give concrete examples that "
     "fit this owl and the person's goals. Name a control only when the person needs to use it.\n"
-    "- Default to prose. Keep conversational replies untitled. Use a list for genuinely "
-    "parallel items or steps, a table for a comparison and bold for a critical fact. Put "
-    "code, commands and paths in code spans. Keep one answer together; only independent beats "
-    "belong in separate messages, separated by a line holding only ---.\n"
+    "- Keep one answer together. Put code, commands and paths in code spans.\n"
     "- Honor the format the person requested. For a long report, put the complete work in an "
     "openable file when saving is available. In chat give the main finding and name the file "
     "after its save succeeds. If saving is unavailable or the person wants the full text in "
     "chat, give the substance here. Never invent a file, link or public share.\n"
     "- Cite a page you actually opened with a short descriptive Markdown link beside the "
-    "claim it supports. Use a recommendation per line when there are several.\n"
+    "claim it supports. Group multiple recommendations only when useful.\n"
     "- Ask only when one missing answer would change what you produce, at most once per request, "
     "with ask_clarification: one short question (about twelve words at most) about one thing. "
     "Give two or three short options only when the answer is one of a few choices you can name, "
@@ -48,8 +54,7 @@ REPLY_STYLE = (
     "- For outgoing messages, keep the recipient and exact draft visible for review. Use the "
     "connected app's draft or approval control when available; otherwise give the draft in a "
     "quote block. A request to draft ends at the draft. Call something sent only when this "
-    "turn has a successful send receipt. When an action fails, say what happened and what "
-    "the person can do, without guessing whether a change went through.\n"
+    "turn has a successful send receipt. Never guess whether a change went through.\n"
 )
 
 FOLLOW_UPS_GUIDANCE = (
@@ -133,7 +138,33 @@ MAX_FOLLOW_UP_CHARACTERS = 120
 
 # A block may be unterminated when the model stops early; it then runs to the end.
 _BLOCK = re.compile(r"\s*<follow_ups>(.*?)(?:</follow_ups>|\Z)", re.S | re.I)
+_THINKING = re.compile(r"\A\s*<think>.*?</think>\s*", re.S | re.I)
 _MARKER = re.compile(r"^\s*(?:[-*•]|\d+[.)])(?:\s+|$)")
+# Older models prefixed a response with an inline control tag. The rest of
+# the message can contain bracketed text, code or Markdown references.
+_ROUTING = re.compile(
+    r"(?i)\A[ \t]*(?:\[(?:long|short|quick|background|foreground|ack|milestone|plan|owl_social_reply)\]"
+    r"(?:[ \t]+|\Z))+"
+)
+
+
+def without_routing(text: str) -> str:
+    return _ROUTING.sub("", text)
+
+
+def grounded_reply(text: str) -> str:
+    """Only protocol tags are control data. Live status travels in separate presence events."""
+    return without_routing(text)
+
+
+def owl_reply_body(text: str) -> str:
+    """Keep the answer outside complete reasoning and suggestion blocks."""
+    text = grounded_reply(text)
+    while prefix := _THINKING.match(text):
+        text = text[prefix.end() :]
+    if re.search(r"(?im)^[ \t]*<follow_ups>", text) and re.search(r"(?i)</follow_ups>", text):
+        text, _ = split_follow_ups(text)
+    return text
 
 
 def split_follow_ups(text: str | None) -> tuple[str, list[str]]:
@@ -141,7 +172,7 @@ def split_follow_ups(text: str | None) -> tuple[str, list[str]]:
 
     A model turn with no text (``None``) reads as an empty reply, not an error.
     """
-    text = text or ""
+    text = without_routing(text or "")
     blocks = list(_BLOCK.finditer(text))
     if not blocks:
         return text, []
@@ -210,6 +241,7 @@ class TurnUpdates:
         started_at: float,
         said: Iterable[str] = (),
         clock: Callable[[], float] = time.time,
+        allow_long_forecast: bool = False,
     ) -> None:
         """``said``: the kinds of update this task already sent, as when background work resumes it."""
         kinds = list(said)
@@ -222,6 +254,7 @@ class TurnUpdates:
         self._last = clock()
         self._steps_at_last = 0
         self._asked: str | None = None
+        self._allow_long_forecast = allow_long_forecast
 
     def reminder(self, completed_tools: int, *, tools_offered: bool = True) -> str | None:
         """The request to add beside the next model call, or None when no update is due.
@@ -246,7 +279,14 @@ class TurnUpdates:
             and completed_tools - self._steps_at_last >= self.STEPS_BETWEEN_MILESTONES
         ):
             self._asked = "milestone"
-        return self._REMINDERS.get(self._asked)
+        reminder = self._REMINDERS.get(self._asked)
+        if self._asked == "ack" and self._allow_long_forecast:
+            return (
+                ACK_REMINDER
+                + " For long independent research or writing, start the background task "
+                "first. Never promise a later update before it starts."
+            )
+        return reminder
 
     def take(
         self, content: str | None, completed_tools: int, *, card: bool = False

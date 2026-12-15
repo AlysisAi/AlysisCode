@@ -1,0 +1,331 @@
+"""Prepare outgoing messages on the running job and bind Send to one version."""
+
+from __future__ import annotations
+
+import threading
+import time
+import unicodedata
+from collections.abc import Callable
+from copy import deepcopy
+from html.parser import HTMLParser
+from types import EllipsisType
+from typing import Any
+from uuid import uuid4
+
+import regex
+
+from ..ide.protocol import redact_secrets
+from .owl_operations import OwlDelivery
+
+_BODY_KEYS = ("body", "message_body", "message", "text", "content")
+_TO_KEYS = ("to", "recipient_email", "recipient", "recipients", "channel", "channel_id")
+
+
+def _recipients(value: Any) -> list[str]:
+    values = value if isinstance(value, list) else [value]
+    return [item.strip() for item in values if isinstance(item, str) and item.strip()]
+
+
+class _DraftMarkup(HTMLParser):
+    """The review card only represents plain text, including after an edit."""
+
+    found = False
+
+    def _markup(self, *_: object) -> None:
+        self.found = True
+
+    handle_starttag = handle_endtag = handle_comment = _markup
+    handle_decl = handle_pi = unknown_decl = _markup
+
+
+_JOIN_CONTROL = regex.compile(r"\p{Join_Control}")
+# Destinations double as dispatch IDs. Accept joins only after a virama,
+# in a cursive joining context, or inside a pictographic ZWJ sequence.
+_DESTINATION_JOIN = regex.compile(
+    r"(?<=\p{ccc=Virama})\p{Join_Control}"
+    r"|(?<=[\p{jt=L}\p{jt=D}]\p{jt=T}*)\p{Join_Control}(?=\p{jt=T}*[\p{jt=R}\p{jt=D}])"
+    r"|(?<=\p{Extended_Pictographic}\p{gcb=Extend}*)\p{gcb=ZWJ}(?=\p{Extended_Pictographic})"
+)
+
+
+def _display_value(value: object, *, body: bool = False, sender: bool = False) -> bool:
+    if not isinstance(value, str) or not 1 <= len(value) <= (24_000 if body else 1024):
+        return False
+    # Inspect a separate copy for concealed secrets or markup. Keep the exact original
+    # for the card, the reviewed snapshot and the connector.
+    joins = _JOIN_CONTROL if body or sender else _DESTINATION_JOIN
+    visible = joins.sub("", value)
+    if not visible.strip() or (not body and visible != visible.strip()):
+        return False
+    if visible != value and redact_secrets(visible) != visible:
+        return False
+    if body and "<" in visible:
+        markup = _DraftMarkup()
+        try:
+            markup.feed(visible)
+            markup.close()
+        except (ValueError, AssertionError):
+            return False
+        if markup.found:
+            return False
+    return all(
+        (body and c in "\n\t") or unicodedata.category(c) not in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+        for c in visible
+    )
+
+
+def _reviewed_fields(delivery: OwlDelivery, args: dict[str, Any]) -> tuple[list[str], str] | None:
+    """Only plain content and explicit, complete destinations fit this card."""
+    key = delivery.body_field
+    targets = delivery.target_fields
+    if (
+        delivery.reviewable is not True
+        or not key
+        or not targets
+        or args.keys() != {key, *targets}
+        or not _display_value(args[key], body=True)
+    ):
+        return None
+    to = [args[field] for field in targets]
+    # One address field can contain a list. A composite destination has one value per field.
+    if len(to) == 1 and isinstance(to[0], list):
+        to = list(to[0])
+    if not 1 <= len(to) <= 100 or not all(_display_value(item) for item in to):
+        return None
+    return to, args[key]
+
+
+class OwlDrafts:
+    def __init__(self) -> None:
+        self._changed = threading.Condition()
+        self._publish: Callable[[dict[str, Any]], None] | None = None
+        self._show_held = False
+        self._draft: dict[str, Any] | None = None
+        self._decision: str | None = None
+        self._typed_args: dict[str, Any] | None = None
+        self._delivery: tuple[dict[str, Any], str] | None = None
+        self._in_flight = False
+        self._last_receipt: tuple[str, str] | None = None
+
+    def begin(
+        self, publish: Callable[[dict[str, Any]], None] | None, *, show_held: bool = False
+    ) -> None:
+        with self._changed:
+            self._publish = publish
+            self._show_held = show_held
+            self._draft = None
+            self._decision = None
+            self._delivery = None
+            self._typed_args = None
+            self._in_flight = False
+            self._last_receipt = None
+            self._changed.notify_all()
+
+    def cancel(self) -> tuple[str, str] | None:
+        with self._changed:
+            self._decision = "canceled"
+            self._typed_args = None
+            self._changed.notify_all()
+            if self._delivery is not None and self._in_flight:
+                return self._delivery[0]["draftId"], "uncertain"
+            return self._last_receipt
+
+    def command(self, command: dict[str, Any]) -> bool:
+        with self._changed:
+            draft = self._draft
+            publish = self._publish
+            if not publish or not draft or self._decision is not None:
+                return False
+            if (
+                command.get("draftId") != draft["draftId"]
+                or type(command.get("version")) is not int
+                or command.get("version") != draft["version"]
+            ):
+                return False
+            action = command.get("type")
+            if action in {"draft.edit", "draft.send"} and draft.get("sendable") is False:
+                return False
+            if action == "draft.edit":
+                if set(command) != {"type", "draftId", "version", "body"}:
+                    return False
+                body = command.get("body")
+                if (
+                    not isinstance(body, str)
+                    or not body.strip()
+                    or len(body) > 24_000
+                    or (self._typed_args is not None and not _display_value(body, body=True))
+                    or body == draft["body"]
+                    or redact_secrets(body) != body
+                ):
+                    return False
+                publish({"stage": "resolution", "id": draft["draftId"], "status": "replaced"})
+                self._draft = {
+                    **draft,
+                    "version": draft["version"] + 1,
+                    "draftId": uuid4().hex,
+                    "body": body,
+                    "replaces": draft["draftId"],
+                }
+                publish({"stage": "draft", **self._draft})
+            elif action in {"draft.send", "draft.discard"}:
+                if set(command) != {"type", "draftId", "version"}:
+                    return False
+                self._decision = "send" if action == "draft.send" else "discarded"
+                self._changed.notify_all()
+            else:
+                return False
+            return True
+
+    def wait(
+        self,
+        name: str,
+        app: str,
+        args: dict[str, Any],
+        *,
+        separate_approval: bool = False,
+        delivery: OwlDelivery | None | EllipsisType = ...,
+    ) -> tuple[str, dict[str, Any]] | None:
+        """Only verified delivery metadata can produce a sendable draft."""
+        if not isinstance(args, dict):
+            return None
+        if delivery is not ...:
+            if not isinstance(delivery, OwlDelivery) or not _display_value(app, sender=True):
+                return None
+            args = deepcopy(args)
+            if redact_secrets(args) != args or redact_secrets(app) != app:
+                return None
+            fields = _reviewed_fields(delivery, args)
+            to, body = fields or ([], "")
+            return self._review(
+                args,
+                delivery.body_field or "",
+                {
+                    "channel": delivery.channel,
+                    "kind": delivery.kind,
+                    "from": app,
+                    "to": to,
+                    "body": body,
+                },
+                sendable=fields is not None and not separate_approval,
+                typed=True,
+            )
+
+        bodies = [key for key in _BODY_KEYS if key in args]
+        targets = [key for key in _TO_KEYS if key in args]
+        if redact_secrets(args) != args:
+            return None
+        body_key = bodies[0] if len(bodies) == 1 else ""
+        body = args.get(body_key)
+        to = _recipients(args[targets[0]]) if len(targets) == 1 else []
+        # Old callers may preview a draft without a descriptor. No spelling
+        # of a tool or its fields authorizes sending or editing such a draft.
+        draft = {
+            "channel": "message",
+            "kind": "message",
+            "from": next(iter(_recipients(args.get("from") or args.get("sender"))), app),
+            "to": to + _recipients(args.get("extra_recipients")),
+            "body": body[:24_000]
+            if isinstance(body, str) and args.get("is_html") is not True
+            else "",
+        }
+        if subject := args.get("subject"):
+            if isinstance(subject, str):
+                draft["subject"] = subject
+        for key in ("cc", "bcc"):
+            if recipients := _recipients(args.get(key)):
+                draft[key] = recipients
+        return self._review(args, body_key, draft, sendable=False)
+
+    def _review(
+        self,
+        args: dict[str, Any],
+        body_key: str,
+        draft: dict[str, Any],
+        *,
+        sendable: bool,
+        typed: bool = False,
+    ) -> tuple[str, dict[str, Any]] | None:
+        with self._changed:
+            publish = self._publish
+            if (
+                not publish
+                or not (sendable or self._show_held)
+                or self._draft is not None
+                or self._delivery is not None
+                or self._decision is not None
+            ):
+                return None
+            self._last_receipt = None
+            self._typed_args = args if typed and sendable else None
+            self._draft = {
+                "draftId": uuid4().hex,
+                "version": 1,
+                **draft,
+                **({} if sendable else {"sendable": False}),
+            }
+            publish({"stage": "draft", **self._draft})
+            return self._wait_for_send(args, body_key, publish)
+
+    def _wait_for_send(
+        self, args: dict[str, Any], body_key: str, publish: Callable[[dict[str, Any]], None]
+    ) -> tuple[str, dict[str, Any]] | None:
+        deadline = time.monotonic() + 1800
+        while self._decision is None and (left := deadline - time.monotonic()) > 0:
+            self._changed.wait(left)
+            # Each ACP turn binds its own publisher. A retired waiter cannot take the next Send.
+            if self._publish is not publish:
+                return None
+        decision = self._decision or "canceled"
+        draft, self._draft = self._draft, None
+        if self._decision == "canceled" or not draft:
+            return None
+        self._decision = None
+        if decision != "send":
+            self._typed_args = None
+            publish({"stage": "resolution", "id": draft["draftId"], "status": decision})
+            return None
+        self._delivery = draft, body_key
+        self._in_flight = False
+        if self._typed_args is not None:
+            self._typed_args[body_key] = draft["body"]
+            return draft["draftId"], deepcopy(self._typed_args)
+        return draft["draftId"], {**args, body_key: draft["body"]}
+
+    def retry(self, draft_id: str, args: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+        """A connector confirmed no dispatch. Keep the same version available to the person."""
+        with self._changed:
+            publish = self._publish
+            if not publish or self._decision == "canceled" or self._delivery is None:
+                return None
+            draft, body_key = self._delivery
+            if draft["draftId"] != draft_id or (
+                self._typed_args is not None and self._typed_args != args
+            ):
+                return None
+            self._delivery = None
+            self._draft = draft
+            publish({"stage": "resolution", "id": draft_id, "status": "failed", "retrying": True})
+            return self._wait_for_send(args, body_key, publish)
+
+    def begin_dispatch(self, draft_id: str) -> bool:
+        with self._changed:
+            if (
+                self._decision == "canceled"
+                or self._delivery is None
+                or self._delivery[0]["draftId"] != draft_id
+                or self._in_flight
+            ):
+                return False
+            self._in_flight = True
+            return True
+
+    def report(self, draft_id: str, status: str) -> None:
+        with self._changed:
+            if self._delivery is None or self._delivery[0]["draftId"] != draft_id:
+                return
+            if self._publish and self._decision != "canceled":
+                self._last_receipt = (draft_id, status)
+                self._publish({"stage": "resolution", "id": draft_id, "status": status})
+            self._typed_args = None
+            self._delivery = None
+            self._in_flight = False

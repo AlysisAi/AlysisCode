@@ -10,6 +10,7 @@ from pydantic import Field
 
 from .models import Input
 from .store import Conflict, NotFound, Store, encode
+from .worker_events import describe
 
 
 class BackgroundRequest(Input):
@@ -31,7 +32,8 @@ class BackgroundStore:
                 raise Conflict("This turn already moved to the background.")
             if (
                 db.execute(
-                    "SELECT 1 FROM background_turns j JOIN tasks t ON t.id=j.task_id WHERE t.bot_id=? AND t.status='waiting'",
+                    "SELECT 1 FROM background_turns j JOIN tasks t ON t.id=j.task_id WHERE t.bot_id=? AND t.status='waiting' "
+                    "AND NOT EXISTS (SELECT 1 FROM owl_worker_briefs w WHERE w.task_id=j.task_id)",
                     (source["bot_id"],),
                 ).fetchone()
                 or db.execute(
@@ -51,7 +53,10 @@ class BackgroundStore:
                 "UPDATE tasks SET status='waiting',updated_at=? WHERE id=?",
                 (time.time(), task["id"]),
             )
-            self.store._event(db, task["id"], "background_started", {"message": summary})
+            worker = describe(db, task["id"], "queued")
+            self.store._event(
+                db, task["id"], "background_started", {"message": summary, "worker": worker}
+            )
 
     def resume(self, task: dict, summary: str, messages: list[dict]) -> None:
         """Restart this task's running background turn from a new checkpoint.
@@ -71,23 +76,49 @@ class BackgroundStore:
                 "UPDATE background_turns SET state='queued',summary=?,messages=? WHERE task_id=?",
                 (summary, encode(messages), task["id"]),
             )
-            self.store._event(db, task["id"], "background_started", {"message": summary})
+            worker = describe(db, task["id"], "queued")
+            self.store._event(
+                db, task["id"], "background_started", {"message": summary, "worker": worker}
+            )
 
-    def claim(self, *, admit: Callable[[], bool] | None = None) -> dict | None:
+    def claim(
+        self, *, admit: Callable[[], bool] | None = None, independent: bool = False
+    ) -> dict | None:
         """The next work off the reply loop to run. ``admit`` is asked once one is found, inside
         the claim's transaction: False leaves it queued (Store.claim)."""
         from .hosted_maintenance import MaintenanceLease
+        from .independent_workers import WORKERS_PER_OWL
 
         with self.store.connect(write=True) as db:
             if MaintenanceLease.pending(db):
                 return None
             row = db.execute(
-                "SELECT j.task_id FROM background_turns j JOIN tasks t ON t.id=j.task_id WHERE t.owner=? AND t.status='waiting' AND j.state='queued' ORDER BY t.created_at LIMIT 1",
-                (self.owner,),
+                "SELECT j.task_id FROM background_turns j JOIN tasks t ON t.id=j.task_id "
+                "LEFT JOIN owl_worker_briefs w ON w.task_id=j.task_id "
+                "WHERE t.owner=? AND t.status='waiting' AND j.state='queued' "
+                # 0 or 1 on both stores: PostgreSQL compares no boolean with the integer a flag is sent as.
+                "AND CASE WHEN w.task_id IS NULL THEN 0 ELSE 1 END=? "
+                "AND (SELECT count(*) FROM background_turns active JOIN tasks a ON a.id=active.task_id "
+                "WHERE a.bot_id=t.bot_id AND a.status='waiting' AND active.state<>'queued') < ? "
+                "ORDER BY t.created_at,t.id LIMIT 1",
+                (self.owner, independent, WORKERS_PER_OWL),
             ).fetchone()
             if row is None or (admit is not None and not admit()):
                 return None
             db.execute("UPDATE background_turns SET state='running' WHERE task_id=?", (row[0],))
+            previous = (
+                db.execute(
+                    "SELECT data FROM events WHERE task_id=? AND kind='worker.started' ORDER BY seq LIMIT 1",
+                    (row[0],),
+                ).fetchone()
+                if independent
+                else None
+            )
+            started_at = (
+                json.loads(previous[0])["worker"]["started_at"] if previous else time.time()
+            )
+            worker = describe(db, row[0], "running", started_at=started_at)
+            self.store._event(db, row[0], "worker.started", {"worker": worker})
             return self.store._task(db, self.owner, row[0])
 
     def checkpoint(self, task_id: str) -> list[dict]:
@@ -107,7 +138,9 @@ class BackgroundStore:
             return [
                 dict(r)
                 for r in db.execute(
-                    "SELECT t.id AS task_id,t.message AS request,j.summary,j.state FROM background_turns j JOIN tasks t ON t.id=j.task_id WHERE t.bot_id=? AND t.status='waiting'",
+                    "SELECT t.id AS task_id,t.message AS request,j.summary,j.state FROM background_turns j "
+                    "JOIN tasks t ON t.id=j.task_id WHERE t.bot_id=? AND t.status='waiting' "
+                    "AND NOT EXISTS (SELECT 1 FROM owl_worker_briefs w WHERE w.task_id=j.task_id)",
                     (bot_id,),
                 )
             ]

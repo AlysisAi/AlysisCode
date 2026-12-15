@@ -245,6 +245,7 @@ def capabilities_payload() -> dict[str, Any]:
                 "computer_start_resolved_request",
                 "host_action_requested",
                 "host_action_cancelled",
+                "provider_request_phase",
             }
         ),
         "modes": list(SUPPORTED_MODES),
@@ -263,6 +264,11 @@ def capabilities_payload() -> dict[str, Any]:
                 "terminates_background_processes": True,
             },
             "semantic_activity": activity_capabilities(),
+            "provider_request_phase": {
+                "version": 1,
+                "opt_in": "session.create.provider_request_phase_version",
+                "replayed": False,
+            },
             "reasoning_trace": {
                 "version": 1,
                 "opt_in": "session.create.reasoning_trace",
@@ -281,6 +287,8 @@ def capabilities_payload() -> dict[str, Any]:
                 "sensitive_sessions": False,
             },
             "next_steps": {"version": 1, "opt_in": "session.create.next_steps"},
+            # plan_updated events, when the engine's plan tool setting is on.
+            "plan": {"version": 1, "opt_in": "session.create.plan", "sensitive_sessions": False},
             "desktop_session_controls": {
                 "version": 1,
                 "persistent_compaction": True,
@@ -386,6 +394,7 @@ def capabilities_payload() -> dict[str, Any]:
             },
             "steering": {
                 "supported": True,
+                "supports_expected_job_id": True,
                 "requires_running_turn": True,
                 "delivered_at_step_boundary": True,
                 "unread_held_between_turns": True,

@@ -59,7 +59,16 @@ def client_for(body):
 
 
 @pytest.mark.parametrize("kind", ["error", "response.failed"])
-@pytest.mark.parametrize("code", ["rate_limit_exceeded", "server_error", "overloaded_error"])
+@pytest.mark.parametrize(
+    "code",
+    [
+        "rate_limit_exceeded",
+        "server_error",
+        "overloaded_error",
+        "hosted_capacity_exceeded",
+        "hosted_routing_unavailable",
+    ],
+)
 def test_transient_sse_failure_retries_and_discards_partial_response(kind, code):
     detail = {"code": code, "message": "temporary failure"}
     payload = detail if kind == "error" else {"response": {"error": detail}}

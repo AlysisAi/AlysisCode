@@ -26,7 +26,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Protocol, TypeAlias
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from .managed_browser import (
     BrowserCancelledError,
@@ -45,6 +45,7 @@ from .managed_browser import (
     CancelCheck,
     CdpTransport,
     CdpTransportFactory,
+    cdp_frame_url,
 )
 
 __all__ = [
@@ -67,6 +68,20 @@ _MAX_METHOD_CHARS = 256
 _MAX_SESSION_ID_CHARS = 256
 _MAX_RESPONSE_ID = (1 << 53) - 1
 _MAX_PENDING_CALLS = 256
+# The head of a command's answer as Chromium writes it: its id, then its result. An answer larger
+# than a frame may be is refused for its command alone by this head, never parsed.
+_RESPONSE_HEAD_RE = re.compile(rb'\{"id":([1-9][0-9]{0,15}),"result":')
+
+
+class _OversizedResponse(Exception):
+    """A command's answer larger than the control limit: refused for that command alone (a page
+    can make an answer as large as it likes, as a very long page's accessibility tree)."""
+
+    def __init__(self, request_id: int) -> None:
+        super().__init__(request_id)
+        self.request_id = request_id
+
+
 # A dialog's message and default prompt text kept for its page (characters).
 _DIALOG_TEXT_MAX_CHARS = 4_096
 _DIALOG_URL_MAX_CHARS = 8_192
@@ -584,6 +599,23 @@ class WebSocketCdpTransport(CdpTransport):
                     cancel=cancel,
                 )
 
+            def main_frame() -> Mapping[str, Any]:
+                tree = self.call(
+                    "Page.getFrameTree",
+                    {},
+                    session_id=normalized_session,
+                    timeout=_remaining(deadline),
+                    cancel=cancel,
+                ).get("frameTree")
+                frame = tree.get("frame") if isinstance(tree, Mapping) else None
+                if not isinstance(frame, Mapping):
+                    raise BrowserSecurityError("Browser did not report its main frame.")
+                return frame
+
+            # A move to a section of the current document has no new loader or load event.
+            # Save the browser's own frame and loader before asking it to move.
+            previous = main_frame() if "#" in initial_url else None
+
             def navigate() -> None:
                 try:
                     navigation_outcome["result"] = self.call(
@@ -670,6 +702,22 @@ class WebSocketCdpTransport(CdpTransport):
                         # guard installed above, so nothing about interception is ambiguous.
                         raise BrowserPageUnreachableError(str(error_text))
                     loader_id = result.get("loaderId")
+                    if "loaderId" not in result and previous is not None:
+                        current = main_frame()
+                        # Chrome serializes Unicode as UTF-8 escapes. Leave reserved
+                        # delimiters and existing escapes intact for the exact check.
+                        encoded_url = quote(initial_url, safe=":/?#[]@!$&'()*+,;=%")
+                        if (
+                            isinstance(result.get("frameId"), str)
+                            and result["frameId"]
+                            and previous.get("id") == result["frameId"] == current.get("id")
+                            and isinstance(previous.get("loaderId"), str)
+                            and previous["loaderId"]
+                            and previous["loaderId"] == current.get("loaderId")
+                            and previous.get("url") == current.get("url")
+                            and cdp_frame_url(current) in (initial_url, encoded_url)
+                        ):
+                            return dict(result)
                     if not isinstance(loader_id, str) or not loader_id:
                         error = BrowserSecurityError(
                             "Browser navigation did not provide a trusted document loader id."
@@ -841,7 +889,11 @@ class WebSocketCdpTransport(CdpTransport):
             try:
                 with self._lock:
                     allowances = dict(self._upload_allowances)
-                payload, size_bytes = _decode_message(raw, upload_allowances=allowances)
+                try:
+                    payload, size_bytes = _decode_message(raw, upload_allowances=allowances)
+                except _OversizedResponse as oversized:
+                    self._refuse_answer(oversized.request_id)
+                    continue
                 self._route_message(payload, size_bytes=size_bytes)
             except BrowserError as exc:
                 self._fail_transport(exc)
@@ -1146,6 +1198,22 @@ class WebSocketCdpTransport(CdpTransport):
                 self._interception_policies.pop(child_session_id, None)
             self._guarded_children.pop(child_session_id, None)
             self._child_pages.discard(child_session_id)
+
+    def _refuse_answer(self, request_id: int) -> None:
+        """Fail one command whose answer was larger than the control limit, unread: the browser
+        and every other command go on. An answer to no command still fails closed."""
+        with self._lock:
+            pending = self._pending.pop(request_id, None)
+            if pending is None:
+                if request_id in self._detached_response_ids:
+                    self._detached_response_ids.remove(request_id)
+                    return
+                raise BrowserSecurityError("Browser CDP response id was unknown or duplicated.")
+            pending.error = BrowserLimitError(
+                f"The browser's answer to {pending.method} was larger than the "
+                f"{_MAX_MESSAGE_BYTES // (1024 * 1024)} MiB control limit, so it was not read."
+            )
+            pending.event.set()
 
     def _route_message(self, payload: Mapping[str, Any], *, size_bytes: int) -> None:
         if "id" in payload:
@@ -1483,6 +1551,14 @@ def _encode_message(payload: Mapping[str, Any]) -> str:
     return encoded.decode("utf-8")
 
 
+def _refuse_oversized_response(encoded: bytes) -> None:
+    """Raise ``_OversizedResponse`` when an oversized frame is a command's answer, read from its
+    head alone; any other oversized frame is left to fail closed."""
+    head = _RESPONSE_HEAD_RE.match(encoded, 0, 64)
+    if head is not None:
+        raise _OversizedResponse(int(head.group(1)))
+
+
 def _decode_message(raw: str | bytes, *, upload_allowances=None) -> tuple[Mapping[str, Any], int]:
     if isinstance(raw, str):
         try:
@@ -1496,6 +1572,7 @@ def _decode_message(raw: str | bytes, *, upload_allowances=None) -> tuple[Mappin
     if not encoded or len(encoded) > (
         _MAX_UPLOAD_ENVELOPE if upload_allowances else _MAX_MESSAGE_BYTES
     ):
+        _refuse_oversized_response(encoded)
         raise BrowserSecurityError("Browser CDP frame exceeded its bounded allowance.")
 
     def reject_constant(value: str) -> None:
@@ -1527,6 +1604,7 @@ def _decode_message(raw: str | bytes, *, upload_allowances=None) -> tuple[Mappin
         "Network.requestWillBeSent",
     } and isinstance(request, dict)
     if len(encoded) > _MAX_MESSAGE_BYTES and not (allowance and upload_event):
+        _refuse_oversized_response(encoded)
         raise BrowserSecurityError("Browser CDP frame exceeded the 8 MiB limit.")
     if upload_event:
         # Neither URL authorization nor diagnostics needs file body copies.

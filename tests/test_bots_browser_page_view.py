@@ -10,8 +10,9 @@ import copy
 import json
 
 import pytest
-from test_bots_browser import PREVIEW, BrowserFixture, Harness
+from test_bots_browser import PREVIEW, BrowserFixture, Harness, large_page
 
+from alysis_code.agent.connector_result_evidence import observed_page
 from alysis_code.bots.browser_tools import BrowserObservationExpired
 from alysis_code.cancellation import CooperativeCancellationError
 from alysis_code.ide.browser_observation import (
@@ -23,6 +24,8 @@ from alysis_code.ide.browser_observation import (
     redact_form_secrets,
 )
 from alysis_code.ide.managed_browser import BrowserCancelledError, BrowserTimeoutError
+from alysis_code.mcp.manager import _wrap_tool_result_text
+from alysis_code.owl_computer.mcp_server import mcp_content, mcp_structured
 
 
 class Page:
@@ -325,6 +328,23 @@ def article_page(paragraphs: int, *, words: int = 40) -> Page:
     footer = page.add(page.body, "FOOTER", "contentinfo", name="")
     page.add(footer, "BUTTON", "button", name="Back to top", props={"focusable": True})
     return page
+
+
+def test_focused_observation_keeps_the_match_in_a_short_preview(lab):
+    page = Page(title="Article")
+    article = page.add(page.body, "ARTICLE", "article", name="")
+    for _ in range(8):
+        page.text(page.add(article, "P", "paragraph", name=""), "文字 " * 300)
+    page.add(article, "BUTTON", "button", name="Διαδρομές", props={"focusable": True})
+    show(lab, page)
+    result = lab.call("browser_observe", {"find": "διαδρομες"})
+    assert len(result["page_view"]) > 6000
+    actual = next(line for line in result["page_view"].splitlines() if "Διαδρομές" in line)
+    preview = json.dumps(result, ensure_ascii=False)[:1500]
+    assert "Διαδρομές" in preview
+    assert result["first_match"] == actual.strip()
+    assert "[ref=e" in result["first_match"]
+    assert result["find"]["matches"] == 1
 
 
 def test_long_article_is_cut_with_a_clear_line_and_browser_source_reads_on(lab):
@@ -805,3 +825,147 @@ def test_an_observation_with_a_departed_frame_keeps_its_page_view_and_says_so(
     departed = [entry for entry in entries if entry["event"] == "browser_frame_unavailable"]
     assert departed and departed[0]["frames"] == 1
     assert (departed[0]["error_type"], departed[0]["code"]) == ("CdpCommandError", -32602)
+
+
+@pytest.mark.parametrize(
+    ("before", "link", "after"),
+    [
+        ("The Acropolis of Athens is a rocky", "hill", "157 m above sea level."),
+        ("Η Ακρόπολη Αθηνών είναι βραχώδης", "λόφος", "ύψους 157 μ. από τη θάλασσα."),
+        ("雅典卫城是一座", "石灰岩山丘", "，海拔157米。"),
+    ],
+)
+def test_a_sentence_a_link_splits_reads_as_one_in_the_words_the_page_view_shows(
+    before, link, after
+):
+    from alysis_code.ide.browser_observation import page_view_words
+
+    page = Page(title="Acropolis")
+    paragraph = page.add(page.body, "P", "paragraph", name="")
+    page.text(paragraph, before)
+    address = "https://example.org/wiki/hill"
+    anchor = page.add(
+        paragraph, "A", "link", name=link, attrs={"href": address},
+        props={"url": address, "focusable": True},
+    )  # fmt: skip
+    page.text(anchor, link)
+    page.text(paragraph, after)
+    page.add(page.body, "BUTTON", "button", name="Search", props={"focusable": True})
+    data, tree = page.build()
+    view = accessibility_page_view(tree, data)["text"]
+    sentence = f"{before} {link} {after}"
+    # The page view gives the link a line of its own, with its ref and address.
+    assert sentence not in view and f'link "{link}"' in view
+    words = page_view_words(view)
+    assert words is not None and sentence in words
+    # Only what the page shows: no roles, refs or addresses.
+    assert "[ref=" not in words and address not in words and "paragraph" not in words
+    assert page_view_words("Plain text\nwithout a page view") is None
+
+
+def _titled(browser, title: str) -> None:
+    """The browser reports its active tab's title with its pages, as Chrome does."""
+    reported = browser.pages
+
+    def pages(*args, **kwargs):
+        listing = reported(*args, **kwargs)
+        return {
+            **listing,
+            "pages": [
+                {**page, "title": title} if page.get("active") else page
+                for page in listing["pages"]
+            ],
+        }
+
+    browser.pages = pages
+
+
+@pytest.mark.parametrize("shape", ["page_view", "element_view", "text_only"])
+def test_every_page_observation_names_its_page_ahead_of_the_page(lab, shape):
+    # A page an owl opened counts as looking only when the observation says which page the
+    # browser shows (connector_result_evidence.shown_page). A long page is cut on its way to the
+    # engine, so the observation names it ahead of the page, and its MCP answer carries that
+    # name as structured content: for a page in any script, read in any of its shapes.
+    # A tab's title is its document's: the results page's own, and a Greek one for the large page.
+    title = "Αθήνα - Βικιπαίδεια" if shape == "text_only" else "Results"
+    if shape == "text_only":
+
+        def hook(executor, cancel):
+            large_page(executor, cancel)
+            _titled(executor.browser, title)
+
+        lab.factory_hook = hook
+    else:
+        page, _ = results_page(3)
+        browser = show(lab, page)
+        _titled(browser, title)
+        if shape == "element_view":
+            browser.tree_truncated = True
+            browser.tree = {"preview": '{"nodes":[{"nodeId":"1"'}
+    observation = lab.call()
+    content = {"page_view": "page_view", "element_view": "dom", "text_only": "content"}[shape]
+    assert content in observation
+    active = next(page for page in observation["pages"] if page["active"])
+    assert observation["url"] == active["url"]
+    assert observation["title"] == title
+    keys = list(observation)
+    assert keys.index("url") < keys.index(content) and keys.index("title") < keys.index(content)
+
+    answer = {"result": observation}
+    text = mcp_content(answer)[-1]["text"]
+    structured = mcp_structured(answer)
+    assert structured is not None and structured["url"] == active["url"]
+    for shown in (text, text[:200]):  # whole, and cut where no JSON can be read from it
+        result = {
+            "server_id": "computer",
+            "tool_name": "browser_navigate",
+            "is_error": False,
+            "content": [
+                {
+                    "type": "text",
+                    "text": _wrap_tool_result_text(
+                        server_id="computer", tool_name="browser_navigate", text=shown
+                    ),
+                }
+            ],
+            "structured_content": structured,
+        }
+        assert observed_page(result, stays_inside=True)
+
+
+@pytest.mark.parametrize("modal", [True, False])
+def test_a_focused_look_shows_an_open_modal_dialog_over_what_it_found(lab, modal):
+    # A consent window opened over the page after it loaded. A look for words on the page found
+    # them, and showed nothing of the window covering them, so the owl clicked a hidden control.
+    # A focused look now shows an open modal dialog's first lines and its controls with the match.
+    page = Page(title="Καιρός")
+    main = page.add(page.body, "MAIN", "main", name="")
+    for number in range(40):
+        page.text(page.add(main, "P", "paragraph", name=""), f"Σταθμός {number}: 12°C")
+    tab = page.add(main, "BUTTON", "button", name="ΠΡΟΓΝΩΣΗ", props={"focusable": True})
+    page.text(tab, "ΠΡΟΓΝΩΣΗ")
+    window = page.add(
+        page.body, "DIV", "dialog", name="Privacy", props={"modal": True} if modal else None
+    )
+    for number in range(30):
+        page.text(page.add(window, "P", "paragraph", name=""), f"Partner {number} uses data.")
+    for label in ("ΠΕΡΙΣΣΟΤΕΡΕΣ ΕΠΙΛΟΓΕΣ", "ΔΙΑΦΩΝΩ", "ΣΥΜΦΩΝΩ"):
+        page.text(
+            page.add(window, "BUTTON", "button", name=label, props={"focusable": True}), label
+        )
+    show(lab, page)
+    found = lab.call("browser_observe", {"find": "προγνωση"})
+    view = found["page_view"]
+    assert found["find"] == {"find": "προγνωση", "matches": 1}
+    assert '- button "ΠΡΟΓΝΩΣΗ" [ref=' in view
+    if modal:
+        assert '- dialog "Privacy" [modal]' in view
+        for label in ("ΠΕΡΙΣΣΟΤΕΡΕΣ ΕΠΙΛΟΓΕΣ", "ΔΙΑΦΩΝΩ", "ΣΥΜΦΩΝΩ"):
+            assert f'- button "{label}" [ref=' in view
+        assert "Partner 20 uses data." not in view  # its controls, not all its words
+    else:
+        assert "Privacy" not in view
+    # A look for words the page doesn't have still shows the window that stands over it.
+    missing = lab.call("browser_observe", {"find": "χιόνι"})["page_view"]
+    assert missing.startswith('[Nothing on this page matches "χιόνι".')
+    assert ('- dialog "Privacy" [modal]' in missing) is modal

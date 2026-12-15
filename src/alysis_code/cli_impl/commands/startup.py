@@ -425,9 +425,13 @@ def _chat_context_percent_value(session: Any) -> float | None:
     if ctx is None:
         return None
     reading = session_provider_usage(session)
-    if reading is None or reading["input_scope"] != "request":
+    if reading is None:
         return None
     used = reading["input_tokens"]
+    if reading["input_scope"] != "request":
+        if "initial_prompt_tokens" not in reading:
+            return None
+        used = reading["initial_prompt_tokens"] + reading["output_tokens"]
     capacity = getattr(ctx, "context_window_tokens", None)
     if used is None or not isinstance(capacity, int) or capacity <= 0:
         return None

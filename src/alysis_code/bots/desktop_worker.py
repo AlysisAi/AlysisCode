@@ -130,6 +130,21 @@ class Rejected(Exception):
     pass
 
 
+class NotSent(Rejected):
+    """Refused before any input reached the desktop (the look it aimed at expired, or the screen
+    changed where it acts). Its reply says so, and the host reads it as not performed."""
+
+
+class Quoting(Rejected):
+    """A refusal whose words may quote what the computer read (a file check's error). Every
+    other refusal is fixed text written here, which the host may pass on as the reason."""
+
+
+# How far around the point where a step acts the screen must still show what was observed: the
+# same reach the host checks with (desktop.py _AIM_REACH).
+AIM_REACH = 48
+
+
 def accessibility_module():
     """desktop_accessibility.py, loaded from beside this file (the jail mounts both in /opt)."""
     module = sys.modules.get("_alysis_desktop_accessibility")
@@ -929,6 +944,33 @@ def package_installs(env, *, root=PACKAGES, home=PACKAGE_HOME, installers=None, 
     return tuple(names), link
 
 
+def _box_around(x, y):
+    return (
+        max(0, x - AIM_REACH),
+        max(0, y - AIM_REACH),
+        min(WIDTH, x + AIM_REACH + 1),
+        min(HEIGHT, y + AIM_REACH + 1),
+    )
+
+
+def _boxes(area):
+    return [area] if area else None
+
+
+def _same_in(observed, current, boxes):
+    """Whether two screen images show the same pixels in every box; False on any doubt."""
+    from PIL import Image
+
+    try:
+        with Image.open(io.BytesIO(observed)) as first, Image.open(io.BytesIO(current)) as second:
+            a, b = first.convert("RGB"), second.convert("RGB")
+    except Exception:
+        return False
+    if a.size != b.size:
+        return False
+    return all(a.crop(box).tobytes() == b.crop(box).tobytes() for box in boxes)
+
+
 class Computer:
     # Package ecosystems whose installers reach their index through the guard (none offline).
     package_indexes = ()
@@ -1316,20 +1358,48 @@ class Computer:
             "untrusted_computer_data": True,
         }
 
-    def fresh(self, frame_id):
+    def fresh(self, frame_id, points=None):
+        """Refuses unless the screen still shows what the step's observation did where the step
+        acts: within AIM_REACH of each of its ``points``, or for keys and text (no points) in the
+        front window, where they go. A change elsewhere (the dock's clock, another window's
+        animation) changes nothing the step does. Without a front window to tell, the whole
+        screen must match."""
         frame, self.frame = self.frame, None
         if not frame or frame[0] != frame_id or time.monotonic() - frame[1] > 60:
-            raise Rejected("Desktop frame expired or was used; observe again. No input was sent.")
+            raise NotSent("Desktop frame expired or was used; observe again. No input was sent.")
+        boxes = [_box_around(x, y) for x, y in points] if points else _boxes(self.focus_area())
         # A blinking caret can return to the exact observed image. Wait briefly
         # for that exact state, never ignore changed pixels or extend frame age.
         deadline = min(frame[1] + 60, time.monotonic() + 1.2)
         while True:
             current = self.capture()
             if time.monotonic() > deadline:
-                raise Rejected("Desktop pixels changed; observe again. No input was sent.")
-            if current == frame[2]:
+                raise NotSent("Desktop pixels changed; observe again. No input was sent.")
+            if current == frame[2] or (boxes and _same_in(frame[2], current, boxes)):
                 return
             time.sleep(0.05)
+
+    def focus_area(self):
+        """The front window's place on the screen as (left, top, right, bottom), or None."""
+        try:
+            done = subprocess.run(
+                ["/usr/bin/xdotool", "getactivewindow", "getwindowgeometry", "--shell"],
+                env=self.env,
+                capture_output=True,
+                timeout=2,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if done.returncode != 0:
+            return None
+        # xdotool --shell emits ASCII field names and decimal coordinates.
+        values = dict(line.split(b"=", 1) for line in done.stdout.splitlines() if b"=" in line)
+        try:
+            x, y, width, height = (int(values[key]) for key in (b"X", b"Y", b"WIDTH", b"HEIGHT"))
+        except (KeyError, ValueError):
+            return None
+        box = (max(0, x), max(0, y), min(WIDTH, x + width), min(HEIGHT, y + height))
+        return box if box[0] < box[2] and box[1] < box[3] else None
 
     def xdo(self, *args, input=None):
         subprocess.run(
@@ -1602,7 +1672,10 @@ class Computer:
             except Rejected:
                 return {"dispatched": False, "refused": "no_position"}
         if any(kind == "pixel" for kind, _ in targets):
-            self.fresh(args.get("frame_id"))
+            self.fresh(
+                args.get("frame_id"),
+                [value for kind, value in targets if kind == "pixel"],
+            )
         self.frame = None
         x, y = points[0]
         if action == "drag":
@@ -1751,7 +1824,7 @@ class Computer:
             try:
                 return {"running": False, "report": future.result()}
             except (ValueError, OSError, ImportError, RuntimeError) as exc:
-                raise Rejected(str(exc)) from None
+                raise Quoting(str(exc)) from None
         if operation in {"run", "launch", "command_start", "command_wait"}:
             if operation == "command_start":
                 result = self.command_start(args)
@@ -1827,7 +1900,7 @@ class Computer:
         else:
             delta = integer(args.get("ticks"), -20, 20)
             x, y = integer(args.get("x"), 0, WIDTH - 1), integer(args.get("y"), 0, HEIGHT - 1)
-        self.fresh(args.get("frame_id"))
+        self.fresh(args.get("frame_id"), [(x, y)] if operation in ("click", "scroll") else None)
         if operation == "click":
             self.move_pointer(x, y)
             try:
@@ -1886,6 +1959,10 @@ def serve(computer):
             reply = {"id": request["id"], "result": result}
         except Rejected as exc:
             reply = {"id": request["id"], "error": str(exc)}
+            if isinstance(exc, NotSent):
+                reply["error_type"] = "DesktopNotSent"
+            if not isinstance(exc, Quoting):
+                reply["fixed"] = True
         except Exception:
             reply = {
                 "id": request["id"],

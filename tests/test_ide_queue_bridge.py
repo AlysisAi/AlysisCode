@@ -825,8 +825,9 @@ def test_started_prompt_is_not_reexecuted_by_new_bridge_and_new_session(
     bridge.close()
 
 
+@pytest.mark.parametrize("receipt_case", ["absent", "verified"])
 def test_new_bridge_observes_live_old_session_lease_before_draining_follow_up(
-    configured_workspace: Path, tmp_path: Path
+    configured_workspace: Path, tmp_path: Path, receipt_case: str
 ) -> None:
     queue_path = tmp_path / "queue.sqlite3"
     sessions_dir = tmp_path / "sessions"
@@ -857,6 +858,15 @@ def test_new_bridge_observes_live_old_session_lease_before_draining_follow_up(
             old_turns.append(message)
             first_started.set()
             assert release_first.wait(timeout=5)
+            if receipt_case == "verified":
+                self.last_turn_outcome = {
+                    "schema_version": 1,
+                    "terminal": True,
+                    "outcome": "verified_success",
+                    "verified_success": True,
+                    "observed_passing_checks": 2,
+                    "artifact_checks": [{"path": "private/session/fixture-notes.md"}],
+                }
             return 0
 
         def close(self) -> None:
@@ -911,6 +921,7 @@ def test_new_bridge_observes_live_old_session_lease_before_draining_follow_up(
         if request_id == "first":
             assert first_started.wait(timeout=5)
 
+    first_id = _response(old_output, "first")["result"]["prompt_id"]
     follow_up_id = _response(old_output, "follow-up")["result"]["prompt_id"]
     new_output = io.StringIO()
     restarted_queue = DurablePromptQueue(queue_path)
@@ -966,8 +977,80 @@ def test_new_bridge_observes_live_old_session_lease_before_draining_follow_up(
         "completed",
         "completed",
     ]
-    old_bridge.close()
-    new_bridge.close()
+    old_bridge.process_line(_request("job.status", {"job_id": first_id}, "old-status"))
+    new_bridge.process_line(_request("job.status", {"job_id": first_id}, "new-status"))
+    old_status = _response(old_output, "old-status")["result"]
+    new_status = _response(new_output, "new-status")["result"]
+    try:
+        # The receipt is for this exact observed incumbent only. Neither its
+        # successor nor asynchronous events may represent it as current proof.
+        new_bridge.process_line(
+            _request("job.status", {"job_id": follow_up_id}, "follow-up-status")
+        )
+        follow_up = _response(new_output, "follow-up-status")["result"]
+        assert "historical_verification" not in follow_up
+        for line in new_output.getvalue().splitlines():
+            wire_message = json.loads(line)
+            if wire_message.get("type") == "info_emitted":
+                assert "historical_verification" not in line
+
+        late_output = io.StringIO()
+        late_bridge = StdioBridge(
+            stdout=late_output,
+            create_session_fn=lambda **_kwargs: NewSession(),
+            prompt_queue=DurablePromptQueue(queue_path),
+            prompt_queue_owner_id="late-bridge",
+        )
+        try:
+            late_bridge.process_line(
+                _request(
+                    "session.create",
+                    {
+                        "workspace": os.fspath(configured_workspace),
+                        "mode": "review",
+                        "model": "test-model",
+                        "session_id": "late-session",
+                    },
+                    "late-create",
+                )
+            )
+            late_bridge.process_line(
+                _request(
+                    "session.resume",
+                    {"session_id": "late-session", "target_session_id": "new-session"},
+                    "late-resume",
+                )
+            )
+            late_resume = _response(late_output, "late-resume")
+            assert late_resume["ok"] is True
+            assert late_resume["result"]["active_prompts_observed"] == 0
+            late_bridge.process_line(_request("job.status", {"job_id": first_id}, "late-status"))
+            late_status = _response(late_output, "late-status")
+            assert late_status["ok"] is False
+            assert late_status["error"]["code"] == "job_not_found"
+            assert new_turns == ["follow-up work"]
+        finally:
+            late_bridge.close()
+    finally:
+        old_bridge.close()
+        new_bridge.close()
+    assert new_status["status"] == "completed"
+    if receipt_case == "absent":
+        assert "historical_verification" not in new_status
+    if receipt_case == "verified":
+        assert old_status["result"]["verified_success"] is True
+        assert old_status["result"]["task_outcome"]["observed_passing_checks"] == 2
+
+        # A recovered historical receipt is not a live result or proof that
+        # the replacement session's current task completed. Do not copy paths,
+        # artifact authority, certificate, objective, or free text.
+        assert new_status["result"] is None
+        assert new_status.get("historical_verification") == {
+            "schema_version": 1,
+            "outcome": "verified_success",
+            "observed_passing_checks": 2,
+            "artifact_check_count": 1,
+        }
 
 
 def test_explicit_skill_is_per_turn_and_part_of_queue_identity(configured_workspace, tmp_path):

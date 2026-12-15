@@ -11768,3 +11768,112 @@ def test_one_shot_successful_write_resets_failed_edit_stagnation_counters(tmp_pa
     assert len(nudge_events) == 1
     assert [int((event.get("payload") or {}).get("attempt") or 0) for event in nudge_events] == [1]
     assert all(event.get("type") != "one_shot_edit_incomplete_after_retries" for event in events)
+
+
+@pytest.mark.parametrize(
+    "scenario", ["same", "changing", "steered", "pair", "reordered", "changed_result", "mixed"]
+)
+@pytest.mark.parametrize("one_shot_execution", [False, True])
+def test_root_shell_observation_recovery_uses_outcomes_not_timing(
+    tmp_path: Path, scenario: str, one_shot_execution: bool
+) -> None:
+    from alysis_code.agent.steering import steer_inbox_for
+
+    source = tmp_path / "input.txt"
+    source.write_text("unchanged", encoding="utf-8")
+    second = tmp_path / "second.txt"
+    second.write_text("second", encoding="utf-8")
+    paired = scenario in {"pair", "reordered", "changed_result", "mixed"}
+
+    def observation_calls(step: int) -> list[ToolCall]:
+        paths = ["input.txt"]
+        if paired:
+            paths.append("missing.txt" if scenario == "mixed" else "second.txt")
+        if scenario in {"reordered", "mixed"} and step % 2:
+            paths.reverse()
+        return [
+            ToolCall(
+                id=f"obs-{step}-{index}",
+                name="shell_run",
+                arguments={"cmd": f"cat {path}", "description": f"Observe state {step}"},
+            )
+            for index, path in enumerate(paths)
+        ]
+
+    sessions_dir = tmp_path / "sessions"
+    session = create_session(
+        cfg=AppConfig(model="test-model", routing_mode="code_only"),
+        root=tmp_path,
+        mode="auto",
+        yes=True,
+        max_steps=14,
+        no_log=False,
+        api_key_override="override-key",
+        one_shot_execution=one_shot_execution,
+        session_log_dir_override=sessions_dir,
+        session_id_override="shell-recovery",
+    )
+
+    class PollingClient(_ScriptedClient):
+        def chat(self, **kwargs: Any) -> LLMResponse:
+            if scenario == "changing":
+                source.write_text(f"state {self.calls}", encoding="utf-8")
+            if scenario == "changed_result":
+                second.write_text(f"state {self.calls}", encoding="utf-8")
+            if scenario == "steered" and self.calls == 4:
+                inbox = steer_inbox_for(session, create=True)
+                assert inbox is not None
+                inbox.send("Keep checking the current input before making changes.")
+            kwargs.pop("on_reasoning_delta", None)
+            return super().chat(**kwargs)
+
+    client = PollingClient(
+        [_failed_edit_response()]
+        + [
+            LLMResponse(
+                content="",
+                tool_calls=observation_calls(i),
+                raw={},
+            )
+            for i in range(8)
+        ]
+        + [LLMResponse(content="No changes made.", tool_calls=[], raw={})]
+    )
+    session.client = client  # type: ignore[assignment]
+    try:
+        session.run_turn("Implement a change after checking the source.")
+    finally:
+        session.close()
+
+    events = list(read_session_events(sessions_dir / "shell-recovery.jsonl"))
+    observations = [
+        event["payload"]["result"]
+        for event in events
+        if event["type"] == "tool_result" and event["payload"]["name"] == "shell_run"
+    ]
+    assert len(observations) == (16 if paired else 8)
+    assert sum(result["exit_code"] != 0 for result in observations) == (
+        8 if scenario == "mixed" else 0
+    )
+    expected_outputs = {"changing": 8, "changed_result": 9}
+    assert len({result["stdout"] for result in observations}) == expected_outputs.get(
+        scenario, 2 if paired else 1
+    )
+    advisory_events = [
+        event["payload"]
+        for event in events
+        if event["type"] == "controller_intervention"
+        and event["payload"].get("detail") == "root_shell_unchanged_observation_recovery"
+    ]
+    assert len(advisory_events) == (1 if scenario in {"same", "pair"} else 0)
+    if scenario == "steered":
+        assert any(event["type"] == "steer_message_delivered" for event in events)
+    if scenario in {"same", "pair"}:
+        assert advisory_events[0]["step"] == 7
+        assert advisory_events[0]["metadata"]["consecutive_observations"] == 6
+        assert any(
+            "same complete observation" in str(message.get("content") or "")
+            for record in client.call_records
+            for message in record["messages"]
+            if message.get("role") == "system"
+        )

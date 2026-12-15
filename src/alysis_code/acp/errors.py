@@ -38,7 +38,7 @@ def invalid_params(message: str) -> AcpError:
 def source_unavailable(reason: str, message: str, source: str | None) -> AcpError:
     """A session that can't run on the AI source its model names.
 
-    ``data`` says why, for a host that offers a way on: ``notConnected`` or ``modelNotOffered``,
+    ``data`` says why for the host (``notConnected``, ``modelNotOffered``, ``modelDiscoveryIncomplete``),
     and the source's name (null when no source is connected at all).
     """
     return AcpError(

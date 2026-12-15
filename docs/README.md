@@ -13,7 +13,8 @@ configuration, operation, extension points, and security in more detail.
 
 ## Core guides
 
-- [Architecture](architecture.md): session loop, providers, tools, and verification.
+- [CLI architecture](cli-architecture.md) covers the session loop, providers, tools and verification.
+- [Owls architecture](ARCHITECTURE.md) covers the desktop transport and versioned turn events.
 - [Agent system prompts](agent_prompts.md): shared prompt, model guidance, and child prompts.
 - [Security model](security_model.md): trust boundaries and host-enforced controls.
 - [Shell sandbox](shell_sandbox.md): command isolation and backend configuration.

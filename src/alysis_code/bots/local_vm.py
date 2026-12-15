@@ -35,6 +35,10 @@ from .computer import ComputerLocks
 from .local_resources import DiskGuarded, disk_required, storage_refusal, sweep_leftover_computers
 from .vm_guest import MAX_WIRE, PORT, read_exact
 
+# How long a starting computer has to answer that it is ready. The image's own waits during boot
+# (its network, build_macos_image.py) stay well inside it.
+READY_WAIT_SECONDS = 60
+
 
 class LocalVmComputers(DiskGuarded):
     # A computer is its folder here: no folder means nothing exists (cloud_desktop relies on it).
@@ -191,7 +195,7 @@ class LocalVmComputers(DiskGuarded):
         with self._lock:
             self._processes[ref.resource_id] = child
         child.stdin.write(json.dumps({"argv": argv}).encode() + b"\n")
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + READY_WAIT_SECONDS
         while time.monotonic() < deadline and child.poll() is None:
             try:
                 if self._rpc(ref, {"operation": "ping"}, timeout=2).get("ready") is True:

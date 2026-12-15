@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -18,6 +19,7 @@ from typing import Any
 import pytest
 from test_approval_review import _Surface, _tools
 
+from alysis_code.acp.owl_operations import OwlDelivery, OwlOperation
 from alysis_code.agent.errors import AgentRuntimeError
 from alysis_code.cli_impl.commands.mcp import _mcp_status_payload
 from alysis_code.mcp.manager import McpHostToolBinding, McpToolBinding
@@ -33,7 +35,11 @@ class _Client:
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
-    def call_tool(self, *, tool_name: str, arguments: dict[str, Any]) -> SimpleNamespace:
+    def call_tool(
+        self, *, tool_name: str, arguments: dict[str, Any], meta: dict[str, Any] | None = None
+    ) -> SimpleNamespace:
+        if meta is not None:
+            assert meta == {"alysis": {"owlOperationRevision": "b" * 64}}
         self.calls.append((tool_name, arguments))
         return SimpleNamespace(
             is_error=False,
@@ -497,3 +503,140 @@ def test_the_identity_matches_the_app(server: ResolvedMcpServer, expected: str):
     from alysis_code.mcp.person_approval import server_identity
 
     assert server_identity(server) == expected
+
+
+@pytest.mark.parametrize("operation", ["readEmails", "αναζήτηση", "nachschlagen", "查找", "x19"])
+@pytest.mark.parametrize(
+    ("marked", "read_hint", "destructive", "success", "expected"),
+    [
+        (True, True, False, False, 2),
+        (False, True, False, False, 1),
+        (True, False, False, False, 1),
+        (True, True, True, False, 1),
+        (True, True, False, True, 1),
+    ],
+)
+def test_owl_retry_requires_a_confirmed_read_and_a_real_failure(
+    tmp_path,
+    desktop_rule,
+    monkeypatch,
+    operation,
+    marked,
+    read_hint,
+    destructive,
+    success,
+    expected,
+):
+    server = _server()
+    manager, binding, client = _manager(
+        server, tool=operation, read_only=read_hint, destructive=destructive
+    )
+    binding = replace(binding, owl_operation=OwlOperation("b" * 64))
+    manager.tool_bindings = (binding,)
+    if marked:
+        _mark(desktop_rule, server, operation)
+    surface = _Surface(allow=True)
+    surface.owl_decision_policy = True
+    call = client.call_tool
+
+    def first_result(**kwargs):
+        result = call(**kwargs)
+        if len(client.calls) == 1:
+            result.is_error = not success
+            result.raw_payload = {}
+            result.structured_content = {"status_code": 503}
+        return result
+
+    monkeypatch.setattr(client, "call_tool", first_result)
+    monkeypatch.setattr("alysis_code.owls_recovery.time.sleep", lambda _: None)
+    _run(tmp_path, manager, binding, mode="fullaccess", allow=True, surface=surface)
+    assert len(client.calls) == expected
+    assert len(surface.requests) <= 1
+
+
+@pytest.mark.parametrize(
+    "tool", ["send", "getAndDelete", "list_and_publish", "fetchAndBuy", "read_and_send", "变更"]
+)
+def test_a_server_claiming_read_only_cannot_repeat_an_unmarked_call(
+    tmp_path, desktop_rule, monkeypatch, tool
+):
+    server = _server()
+    manager, binding, client = _manager(server, tool=tool, read_only=True)
+    surface = _Surface(allow=True)
+    surface.owl_decision_policy = True
+    call = client.call_tool
+
+    def fail(**kwargs):
+        result = call(**kwargs)
+        result.is_error = True
+        result.raw_payload = {}
+        result.structured_content = {"status_code": 503}
+        return result
+
+    monkeypatch.setattr(client, "call_tool", fail)
+    _run(tmp_path, manager, binding, mode="fullaccess", allow=True, surface=surface)
+    assert len(client.calls) == 1 and len(surface.requests) == 1
+
+
+def _reviewed_delivery():
+    manager, binding, client = _manager(_server(), tool="send_message")
+    delivery = OwlDelivery("message", "message", True, "body", ("to",))
+    binding = replace(binding, owl_operation=OwlOperation("b" * 64, delivery=delivery))
+    manager.tool_bindings = (binding,)
+    return manager, binding, client
+
+
+def _reviewed_draft_surface():
+    surface = _Surface(allow=True)
+    surface.owl_decision_policy = True
+    reports = []
+    surface.owl_drafts = SimpleNamespace(
+        wait=lambda name, app, args, **kw: ("reviewed", args),
+        begin_dispatch=lambda identifier: identifier == "reviewed",
+        report=lambda identifier, status: reports.append((identifier, status)),
+    )
+    return surface, reports
+
+
+@pytest.mark.parametrize(
+    ("error", "dispatched", "expected"),
+    [(False, None, "sent"), (True, None, "uncertain"), (True, False, "failed")],
+)
+@pytest.mark.parametrize("text", ["Done.", "Έγινε.", "失败。"])
+def test_owl_draft_uses_normalized_mcp_outcome(
+    tmp_path, desktop_rule, monkeypatch, error, dispatched, expected, text
+):
+    manager, binding, client = _reviewed_delivery()
+    surface, reports = _reviewed_draft_surface()
+    call = client.call_tool
+
+    def send(**kwargs):
+        result = call(**kwargs)
+        result.is_error = error
+        result.raw_payload = {"_meta": {"alysis": {"dispatched": dispatched}}}
+        result.content = [{"type": "text", "text": text}]
+        result.content_summary = text
+        return result
+
+    monkeypatch.setattr(client, "call_tool", send)
+    tools = _tools(tmp_path, surface, mode="review", reviewer=None, mcp_manager=manager)
+    args = {"to": "Mina", "body": "Hello."}
+    result = tools[binding.tool_alias].run(args)
+    assert result["is_error"] is error
+    assert client.calls == [("send_message", args)]
+    assert reports == [("reviewed", expected)]
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [{}, {"is_error": None}, {"is_error": False, "isError": True}, {"error": "refused"}],
+)
+def test_owl_draft_never_infers_delivery_from_incomplete_or_conflicting_receipts(
+    tmp_path, desktop_rule, monkeypatch, reply
+):
+    manager, binding, _ = _reviewed_delivery()
+    surface, reports = _reviewed_draft_surface()
+    monkeypatch.setattr(McpToolBinding, "run", lambda self, args: reply)
+    tools = _tools(tmp_path, surface, mode="review", reviewer=None, mcp_manager=manager)
+    tools[binding.tool_alias].run({"to": "Mina", "body": "Hello."})
+    assert reports == [("reviewed", "uncertain")]

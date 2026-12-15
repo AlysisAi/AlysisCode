@@ -48,6 +48,7 @@ from . import diagnostics
 from .browser_drafts import form_draft
 from .browser_effects import (
     UNREADABLE_FRAME,
+    approval_basis,
     frame_document,
     origin,
     stays_on_page,
@@ -68,6 +69,7 @@ from .browser_tools import (
     VISUAL_TOOLS,
     BrowserInputNotSent,
     BrowserInteractionStalled,
+    BrowserNotSent,
     BrowserObservationExpired,
     BrowserRefusal,
     declared_operations,
@@ -138,47 +140,6 @@ class BrowserStartupCleanupError(RuntimeError):
     def __init__(self, executor):
         super().__init__("Computer startup failed and cleanup needs a retry.")
         self.executor = executor
-
-
-def review_dom_state(snapshot):
-    """Keep content, identities and rendered membership, excluding only geometry.
-
-    CSS animation/scrolling can move unrelated boxes while a review runs. The
-    executor measures and hit-tests the intended DOM control immediately before
-    input. Text, attributes (including inline styles), form values and document
-    identity must still match; never compare the clipped model observation.
-    """
-    return {
-        **snapshot,
-        "documents": [
-            {
-                **{
-                    key: value
-                    for key, value in document.items()
-                    if key
-                    not in {
-                        "layout",
-                        "textBoxes",
-                        "scrollOffsetX",
-                        "scrollOffsetY",
-                        "contentWidth",
-                        "contentHeight",
-                    }
-                },
-                "layout": {
-                    key: value
-                    for key, value in document.get("layout", {}).items()
-                    if key not in {"bounds", "offsetRects", "scrollRects", "clientRects"}
-                },
-                "textBoxes": {
-                    key: value
-                    for key, value in document.get("textBoxes", {}).items()
-                    if key != "bounds"
-                },
-            }
-            for document in snapshot["documents"]
-        ],
-    }
 
 
 @dataclass
@@ -418,16 +379,16 @@ def _option_backend(view: dict, raw: dict, target: dict, select_node: int, optio
             or not identity
             or option["identity"]["frame"] != identity["frame"]
         ):
-            raise BrowserRefusal("Option does not belong to the observed select.")
+            raise BrowserNotSent("Option does not belong to the observed select.")
         return option["identity"]["backend"]
     if target["name"] != "SELECT" or option is None or option["name"] != "OPTION":
-        raise BrowserRefusal("Select and option must both be observed native controls.")
+        raise BrowserNotSent("Select and option must both be observed native controls.")
     parents = raw["documents"][0]["nodes"]["parentIndex"]
     parent = parents[option_node]
     while parent >= 0 and parent != select_node:
         parent = parents[parent]
     if parent != select_node:
-        raise BrowserRefusal("Option does not belong to the observed select.")
+        raise BrowserNotSent("Option does not belong to the observed select.")
     return raw["documents"][0]["nodes"]["backendNodeId"][option_node]
 
 
@@ -519,23 +480,30 @@ def _assessed_effects(
     return assessment
 
 
-def _frames_unchanged(before: list[dict], after: list[dict] | None, used: set[str]) -> bool:
-    """Whether each out-of-process frame snapshot a review read (by frame id) is still the same
-    document with the same content after the review, as the page's own snapshot must be."""
-    found = {
-        frame.get("id"): frame["data"]
-        for frame in after or ()
-        if isinstance(frame, dict)
-        and isinstance(frame.get("data"), dict)
-        and frame["data"].get("documents")
-    }
-    for frame in before:
-        if frame.get("id") not in used:
-            continue
-        again = found.get(frame.get("id"))
-        if again is None or review_dom_state(again) != review_dom_state(frame["data"]):
-            return False
-    return True
+def _approval_basis(
+    data: dict,
+    elements: list[tuple[dict, int]],
+    name: str,
+    args,
+    frames: list[dict] | None = None,
+) -> tuple | None:
+    """What a reviewed step rests on (browser_effects.approval_basis), for each of its elements
+    (the target and a drop target, with their backend nodes), each read in the document that holds
+    it, with the page's own address. None when any element or its document is gone, so a check
+    never takes two missing elements for the same one."""
+    basis = []
+    for element, backend in elements:
+        held = (
+            _frame_held(data, frames, element["identity"]["frame"])
+            if _in_frame(element)
+            else (data, 0)
+        )
+        found = held and approval_basis(held[0], backend, name, args, document=held[1])
+        if not found:
+            return None
+        basis.append(found)
+    page = data["documents"][0]
+    return (data["strings"][page["documentURL"]], *basis)
 
 
 def _dialog_address(frame_url: str | None, page_url: str) -> str:
@@ -580,10 +548,112 @@ _KEEPS_FILE_CHOOSER = frozenset(
     }
 )
 
-INPUT_SENT = (
-    "Input was sent once. Check the observed page for the requested result. If it is still "
-    "pending, observe again; do not reload or repeat a submission without evidence that it failed."
+INPUT_SENT = "Input was sent once."
+# A fill asked to send whose field then showed other text than it entered (the page refused or
+# changed some of it): its Enter was not pressed.
+TEXT_NOT_MATCHED = (
+    "The text was entered, but the field now shows something different (the page refused or "
+    "changed part of it), so Enter was not pressed and nothing was sent."
 )
+# A step that only puts text in a field.
+TEXT_ENTERED = "The text was entered once; nothing was sent."
+# A step that entered text and was to press Enter, whose field the page replaced, hid or removed
+# before the Enter: the Enter was refused before any key went out.
+ENTER_NOT_PRESSED = (
+    "The text was entered, but the page replaced or hid the field before Enter, so Enter was "
+    "not pressed and nothing was sent."
+)
+# An opened address whose page committed but had not loaded in the browser's time (busy pages keep
+# loading, a computer that just woke renders slowly): what the page view shows may be incomplete.
+PAGE_STILL_LOADING = "The page had not finished loading when it was read."
+
+
+def _load_pending(navigated) -> bool:
+    """Whether a browser_navigate result says its page committed but had not finished loading:
+    the browser hands back such a page (``loadEventPending`` in its guarded result, as every owl
+    computer reports it) instead of failing it."""
+    result = navigated.get("result") if isinstance(navigated, dict) else None
+    data = result.get("data") if isinstance(result, dict) else None
+    return isinstance(data, dict) and data.get("loadEventPending") is True
+
+
+# What a key press refuses with before any key goes out: it finds the element afresh and waits for
+# it to show before it presses (managed_browser press_key), so a field the page replaced or
+# removed, a frame that changed, or a field not shown or not steady gets no key at all.
+_KEY_REFUSED_BEFORE_PRESS = (
+    BrowserNotFoundError,
+    BrowserStaleFrameError,
+    BrowserTargetNotReadyError,
+)
+
+
+def _enter_after_entry(browser, owner, sid, selector, options: dict, entered) -> dict | None:
+    """Press Enter in the field a step just entered text into, and return what that press
+    reported, or None when the press was refused before any key went out (the page replaced, hid
+    or removed the field after the text went in): then only the text was entered, as by a step
+    that does not send. The step's yes to a question its page asks answers one question: once the
+    entry used it, its Enter answers no to any other. Any other failure of the Enter came after
+    the text went in and may have pressed it, so it never says that nothing was sent
+    (``input_sent``, read by ``_sent_first``)."""
+    enter_options = (
+        {key: value for key, value in options.items() if key not in {"dialog", "dialog_text"}}
+        if _accepted_a_dialog(entered)
+        else options
+    )
+    try:
+        return browser.press_key(owner, sid, selector, "Enter", **enter_options)
+    except _KEY_REFUSED_BEFORE_PRESS as exc:
+        if getattr(exc, "input_sent", False):
+            raise
+        return None
+    except BrowserError as exc:
+        exc.input_sent = True
+        raise
+
+
+def _one_report(first, then) -> dict:
+    """One step's report from two browser operations it ran in turn (typing, then its Enter):
+    the later one's, with the dialogs both answered."""
+    first = first if isinstance(first, dict) else {}
+    then = then if isinstance(then, dict) else {}
+    dialogs = [
+        *(first.get("dialogs") if isinstance(first.get("dialogs"), list) else []),
+        *(then.get("dialogs") if isinstance(then.get("dialogs"), list) else []),
+    ]
+    return {**first, **then, **({"dialogs": dialogs} if dialogs else {})}
+
+
+def _accepted_a_dialog(result) -> bool:
+    """Whether a browser operation answered yes to a question its page asked."""
+    dialogs = result.get("dialogs") if isinstance(result, dict) else None
+    return isinstance(dialogs, list) and any(
+        isinstance(dialog, dict) and dialog.get("accepted") is True for dialog in dialogs
+    )
+
+
+# What a step's receipt holds from the page itself (dialog text, what the website reported): any
+# length, so it comes after the step's own fields.
+_PAGE_TEXT_FIELDS = ("dialogs_answered", "page_reported")
+
+
+def _acting(observation: dict, action: dict) -> dict:
+    """The page observed after a step, with what the step did (its receipt and message) ahead of
+    the page: a client that shortens a long answer, or shows only its start, still tells the
+    model what the step sent. In the receipt the step's name and message come first and text
+    from the page last, so a long dialog never pushes the message out of view."""
+    ordered = {key: action[key] for key in ("name", "message") if key in action}
+    ordered.update(
+        (key, value)
+        for key, value in action.items()
+        if key not in ordered and key not in _PAGE_TEXT_FIELDS
+    )
+    ordered.update((key, action[key]) for key in _PAGE_TEXT_FIELDS if key in action)
+    return {
+        "action": ordered,
+        **{key: value for key, value in observation.items() if key != "action"},
+    }
+
+
 # Added to a step's message when the website reported problems during it (page_reported).
 PAGE_REPORTED_NOTE = (
     "The website reported problems during this step (page_reported: its own requests that "
@@ -728,7 +798,7 @@ class BrowserComputers:
     def _operation(self, bot_id):
         with self._operations.hold(bot_id, blocking=False) as admitted:
             if not admitted:
-                raise BrowserRefusal("This bot's computer is busy with another operation.")
+                raise BrowserNotSent("This bot's computer is busy with another operation.")
             try:
                 yield
             finally:
@@ -883,7 +953,7 @@ class BrowserComputers:
                     if computer.task_id != task_id or computer.generation != session:
                         continue
                 elif computer.task_id not in (None, task_id):
-                    raise BrowserRefusal("Another task owns this computer.")
+                    raise BrowserNotSent("Another task owns this computer.")
                 self._discard(candidate, pause_session=session)
 
     def release(self, task_id: str, *, cancelled: bool, waiting: bool = False) -> None:
@@ -1023,11 +1093,22 @@ class BrowserComputers:
     ) -> dict:
         try:
             return observe(computer, cancel, changed_from=changed_from, focus=focus)
-        except BrowserDialogOpenError as exc:
-            # Whether input was sent before the page showed it: an observation after input
-            # (changed_from) follows input that was sent, unless ``sent`` says otherwise.
+        except BrowserError as exc:
+            # Whether input was sent before this look failed: an observation after input
+            # (changed_from) follows input that was sent, unless ``sent`` says otherwise. A
+            # failure after input never says that nothing was sent (_sent_first).
             exc.input_sent = changed_from is not None if sent is None else sent
             raise
+
+    @staticmethod
+    def _sent_first(exc: BaseException) -> None:
+        """Raise the uncertain outcome when a step's input was already sent before ``exc``: a
+        refusal that would say nothing was sent is true only before the input went out."""
+        if getattr(exc, "input_sent", False):
+            raise BrowserObservationExpired(
+                "Input was sent once, but the page could not be checked afterwards, so whether it "
+                "took effect is unknown."
+            ) from None
 
     def _acted(
         self,
@@ -1039,24 +1120,29 @@ class BrowserComputers:
         before: dict | None,
         receipt: dict | None = None,
         dispatched: bool = True,
+        message: str = INPUT_SENT,
     ) -> dict:
         """The result of a newer browser action (TOOL_OPERATIONS) after the browser ran it: the
         updated page and a receipt, as the original actions return them, with what that
-        operation reports and the dialogs it answered (page text)."""
+        operation reports and the dialogs it answered (page text). ``message`` tells the model
+        what the step sent."""
         observation = self._observe(computer, cancel, changed_from=before, sent=dispatched)
         computer.stale_actions = 0
         dialogs = result.get("dialogs") if isinstance(result, dict) else None
-        observation["action"] = {
-            "name": name,
-            "dispatched": dispatched,
-            "verification_required": dispatched,
-            **(receipt or {}),
-            **({"dialogs_answered": dialogs} if isinstance(dialogs, list) and dialogs else {}),
-            **self._held_chooser(computer, result),
-            "message": INPUT_SENT
-            if dispatched
-            else "Nothing was sent: the page already showed the requested state.",
-        }
+        observation = _acting(
+            observation,
+            {
+                "name": name,
+                "dispatched": dispatched,
+                "verification_required": dispatched,
+                **(receipt or {}),
+                **({"dialogs_answered": dialogs} if isinstance(dialogs, list) and dialogs else {}),
+                **self._held_chooser(computer, result),
+                "message": message
+                if dispatched
+                else "Nothing was sent: the page already showed the requested state.",
+            },
+        )
         if dispatched:
             self._report_page(computer, cancel, observation["action"])
         return observation
@@ -1160,13 +1246,13 @@ class BrowserComputers:
         computer.dialog = (source_id, generation, details, frame_id)
         if "handle_dialog" not in declared_operations(executor):
             step = (
-                "This computer's browser cannot answer page dialogs: open the owl's computer "
-                "to answer it, then observe again."
+                "This computer's browser cannot answer page dialogs; a person can answer it in the "
+                "owl's computer."
             )
         elif answerable:
             step = (
                 "Answer it with browser_handle_dialog and this source_id (dismiss unless the "
-                "person's request means yes), then observe the page."
+                "person's request means yes)."
             )
         else:
             step = (
@@ -1201,26 +1287,24 @@ class BrowserComputers:
         executor = computer.executor
         browser, owner, sid = executor.browser, executor.owner, executor.session_id
         if args.source_id not in computer.sources:
-            raise BrowserRefusal("Observation expired; observe the page again.")
+            raise BrowserNotSent("This observation has expired. Nothing was sent.")
         source = computer.sources[args.source_id]
         if source[0].get("kind") == "text":
-            raise BrowserRefusal(
+            raise BrowserNotSent(
                 "That observation is read-only text because the page was too large to address "
-                "its elements. Read it with browser_source, or observe again with find to reach "
-                "the element you need."
+                "its elements. browser_source reads it; an observation with find addresses the "
+                "elements that match."
             )
         page_view = page_view_state(source)
         if args.source_id != computer.action_source_id and (
             page_view is None or computer.action_source_id is None
         ):
-            raise BrowserObservationExpired(
-                "That observation is no longer current; observe the page again."
-            )
+            raise BrowserInputNotSent("That observation is no longer current. No input was sent.")
         original, view, _ = source
         if page_view is not None:
             current = browser.snapshot(owner, sid, kind="dom", cancel=cancel)
             if current.get("truncated") or "documents" not in current["data"]:
-                raise BrowserRefusal(
+                raise BrowserNotSent(
                     "This page is too large to find that element again. Observe again with find "
                     "to reach it."
                 )
@@ -1230,7 +1314,7 @@ class BrowserComputers:
         node = args.node
         target = _observed_element(view, node)
         if target is None:
-            raise BrowserRefusal(
+            raise BrowserNotSent(
                 "That node is not an element of this observation (for example text, or a node "
                 "seen only in browser_source). Use an element's ref from the page view."
             )
@@ -1255,9 +1339,9 @@ class BrowserComputers:
             executor.owner, executor.session_id, kind="accessibility", cancel=computer.cancelled
         )
         if tree.get("command_generation") != current["command_generation"]:
-            raise BrowserObservationExpired(STALE_PAGE)
+            raise BrowserInputNotSent(STALE_PAGE)
         if tree.get("truncated"):
-            raise BrowserRefusal(
+            raise BrowserNotSent(
                 "This page is too large to find that element of a frame again, so nothing was "
                 "sent. Open the frame's own address with browser_navigate, or act in the main page."
             )
@@ -1276,13 +1360,48 @@ class BrowserComputers:
             original = computer.sources[observation["source_id"]][0]
             raw = original["data"]
             documents = raw.get("documents", [])
-            if (
+            observed_url = (
                 original.get("url")
                 if original.get("kind") == "text"
                 else raw["strings"][documents[0]["documentURL"]]
                 if documents
                 else None
-            ) != frame.url or original["command_generation"] != frame.command_generation:
+            )
+            if original["command_generation"] != frame.command_generation:
+                raise BrowserStaleFrameError("Ownership changed between observations.")
+            if observed_url != frame.url:
+                # Older computers report only the URL before # on a screenshot. Confirm the
+                # active tab and full address on both sides of the capture. The old driver
+                # cannot check the section again at click time, so this is a read-only image.
+                if (
+                    isinstance(observed_url, str)
+                    and isinstance(frame.url, str)
+                    and frame.url
+                    and observed_url.startswith(f"{frame.url}#")
+                ):
+                    pages = executor.browser.pages(
+                        executor.owner, executor.session_id, cancel=cancelled
+                    )
+                    before = next((p for p in observation["pages"] if p.get("active")), {})
+                    after = next((p for p in pages["pages"] if p.get("active")), {})
+                    if (
+                        pages["command_generation"] == frame.command_generation
+                        and before.get("page_id")
+                        and before["page_id"] == after.get("page_id")
+                        and before.get("url") == observed_url == after.get("url")
+                    ):
+                        computer.visual_frame = None
+                        observation["image"] = {
+                            "kind": "viewport",
+                            "width": frame.width,
+                            "height": frame.height,
+                            "read_only": True,
+                        }
+                        return BrowserImageResult(
+                            observation,
+                            "data:image/png;base64," + base64.b64encode(frame.png).decode("ascii"),
+                            "Read-only browser viewport. The frame lacks the page fragment.",
+                        )
                 raise BrowserStaleFrameError("Page or ownership changed between observations.")
         except BrowserStaleFrameError:
             if observation.get("action", {}).get("dispatched"):
@@ -1323,9 +1442,9 @@ class BrowserComputers:
         there every step passes ``review_action`` with its effects (browser_effects.py), so the
         request permits nothing without a reviewer."""
         if name not in DEFINITIONS:
-            raise BrowserRefusal("Browser tool is not enabled.")
+            raise BrowserNotSent("Browser tool is not enabled.")
         if name in VISUAL_TOOLS and image_input is not True:
-            raise BrowserRefusal("Visual browser tools require a verified image-capable model.")
+            raise BrowserNotSent("Visual browser tools require a verified image-capable model.")
         by_request = bool(input_by_request) and review_action is not None
         acting = name not in NO_WEBSITE_APPROVAL_TOOLS
         # Input sent to the current page: every acting tool, and scrolling. Each uses up or
@@ -1343,13 +1462,13 @@ class BrowserComputers:
                 or not task.get("config", {}).get("files_enabled")
                 or not self.store.bot(self.owner, task["bot_id"])["files_enabled"]
             ):
-                raise BrowserRefusal("File access is unavailable for this bot.")
+                raise BrowserNotSent("File access is unavailable for this bot.")
             if name in {"browser_upload", "browser_choose_file"}:
                 source = self.store.file(self.owner, task["bot_id"], args.file_id)
             if name == "browser_download" and self.store.file_name_exists(
                 self.owner, task["bot_id"], args.name
             ):
-                raise BrowserRefusal(
+                raise BrowserNotSent(
                     "A library file already has this name. Choose a new name before downloading."
                 )
 
@@ -1362,14 +1481,14 @@ class BrowserComputers:
         with self._operation(task["bot_id"]):
             token.throw_if_cancelled()
             if self._closed:
-                raise BrowserRefusal("The computer executor is stopped.")
+                raise BrowserNotSent("The computer executor is stopped.")
             bot_id = task["bot_id"]
             self._reap(bot_id)
             computer = self._computers.get(bot_id)
             if computer and computer.retired:
-                raise BrowserRefusal("This computer is waiting for cleanup; it cannot be reused.")
+                raise BrowserNotSent("This computer is waiting for cleanup; it cannot be reused.")
             if computer and computer.task_id not in (None, task["id"]):
-                raise BrowserRefusal("This bot's computer is busy with another task.")
+                raise BrowserNotSent("This bot's computer is busy with another task.")
             if (
                 computer
                 and computer.task_id is None
@@ -1384,10 +1503,18 @@ class BrowserComputers:
             approval = None
             # What the browser reported of a step it ran (the dialogs that step answered).
             sent_result = None
+            # Whether the page's own structure says this step submits a form (reviewed steps).
+            submits_form = False
+            # Whether the field showed what a typing step entered (True when it doesn't say).
+            typed_matches = True
+            # Whether a typing step's Enter was refused before any key went out.
+            enter_refused = False
+            # Whether the page an opened address went to had committed but not finished loading.
+            load_pending = False
             try:
                 if computer is None:
                     if name not in {"browser_navigate", "browser_observe", "browser_screenshot"}:
-                        raise BrowserRefusal(
+                        raise BrowserNotSent(
                             "The browser is not running. Observe or navigate first."
                         )
                     with self._lock:
@@ -1399,12 +1526,12 @@ class BrowserComputers:
                         self._reap(retired_only=True)
                     with self._lock:
                         if self._closed:
-                            raise BrowserRefusal("The computer executor is stopped.")
+                            raise BrowserNotSent("The computer executor is stopped.")
                         if (
                             self.max_computers is not None
                             and len(self._computers) + len(self._starting) >= self.max_computers
                         ):
-                            raise BrowserRefusal(
+                            raise BrowserNotSent(
                                 "All computer slots are busy. Try after idle computers close."
                             )
                         self._starting.add(bot_id)
@@ -1427,7 +1554,7 @@ class BrowserComputers:
                                 exc.executor, None, task["id"], self.clock(), retired=True
                             )
                             self._starting.discard(bot_id)
-                        raise BrowserRefusal(
+                        raise BrowserNotSent(
                             "Computer startup failed; cleanup is pending."
                         ) from None
                     # Track ownership before publication, including failed bind
@@ -1467,10 +1594,10 @@ class BrowserComputers:
                 browser, owner, sid = executor.browser, executor.owner, executor.session_id
                 declared = declared_operations(executor)
                 if name in TOOL_OPERATIONS and TOOL_OPERATIONS[name] not in declared:
-                    raise BrowserRefusal(
+                    raise BrowserNotSent(
                         "This owl computer's browser cannot do that yet (it needs a newer owl "
-                        "computer). Nothing was sent. Use browser_click, browser_type or "
-                        "browser_key instead."
+                        "computer). Nothing was sent. browser_click, browser_type and browser_key work "
+                        "on this computer."
                     )
                 # The step's answer to a dialog it opens itself, reviewed with the step.
                 step_dialog = (
@@ -1486,7 +1613,7 @@ class BrowserComputers:
                     else {}
                 )
                 if step_dialog and STEP_DIALOG not in declared:
-                    raise BrowserRefusal(
+                    raise BrowserNotSent(
                         "This owl computer's browser can't accept a page's question as part of "
                         "a step (it needs a newer owl computer). Nothing was sent. Without "
                         "dialog, a question the step opens is answered no; the person can "
@@ -1500,7 +1627,7 @@ class BrowserComputers:
                     if getattr(args, key) != model.model_fields[key].default
                 )
                 if used:
-                    raise BrowserRefusal(
+                    raise BrowserNotSent(
                         "This owl computer's browser can't do that yet (it needs a newer owl "
                         f"computer). Nothing was sent. Use {name} without {', '.join(used)}."
                     )
@@ -1530,9 +1657,9 @@ class BrowserComputers:
                 if name in {"browser_switch_page", "browser_close_page"}:
                     inventory = computer.page_inventory
                     if not inventory or args.source_id != inventory[0]:
-                        raise BrowserObservationExpired("Page inventory expired; list pages again.")
+                        raise BrowserInputNotSent("Page inventory expired; list pages again.")
                     if args.page_id not in {p["page_id"] for p in inventory[1]["pages"]}:
-                        raise BrowserRefusal("Page was not in the observed inventory.")
+                        raise BrowserNotSent("Page was not in the observed inventory.")
                     if name == "browser_close_page" and review_action:
                         approval = review_action(
                             name, args.model_dump(), {"pages": inventory[1]["pages"]}
@@ -1574,7 +1701,7 @@ class BrowserComputers:
                     return self._observe(computer, cancelled)
                 if name == "browser_source":
                     if args.source_id not in computer.sources:
-                        raise BrowserRefusal("Observation expired; observe the page again.")
+                        raise BrowserNotSent("This observation has expired. Nothing was sent.")
                     raw = computer.sources[args.source_id][2]
                     offset = args.offset
                     if args.find is not None:
@@ -1604,7 +1731,7 @@ class BrowserComputers:
                 if name == "browser_handle_dialog":
                     reported = computer.dialog
                     if reported is None or reported[0] != args.source_id:
-                        raise BrowserObservationExpired(
+                        raise BrowserInputNotSent(
                             "That dialog report is no longer current. Observe the page: a dialog "
                             "that is still open is reported again with a new source_id."
                         )
@@ -1623,7 +1750,7 @@ class BrowserComputers:
                     if by_request_only and not (
                         by_request and urlsplit(answered_at).scheme in {"http", "https"}
                     ):
-                        raise BrowserRefusal(
+                        raise BrowserNotSent(
                             "This website is outside the task's approval. Request approval for "
                             "this origin before answering its dialog. Nothing was answered."
                             + (
@@ -1673,7 +1800,7 @@ class BrowserComputers:
                 if name == "browser_choose_file":
                     held = computer.file_chooser
                     if held is None or held[0] != args.source_id:
-                        raise BrowserObservationExpired(
+                        raise BrowserInputNotSent(
                             "That file chooser is no longer open, so no file was shared. Open "
                             "it again with the page's control, then answer the new one."
                         )
@@ -1690,7 +1817,7 @@ class BrowserComputers:
                     if by_request_only and not (
                         by_request and urlsplit(shared_with).scheme in {"http", "https"}
                     ):
-                        raise BrowserRefusal(
+                        raise BrowserNotSent(
                             "This website is outside the task's approval. Request approval for "
                             "this origin before sharing a file with it. No file was shared."
                         )
@@ -1870,21 +1997,23 @@ class BrowserComputers:
                 if name == "browser_navigate":
                     computer.action_source_id = None
                     computer.page_inventory = None
-                    browser.navigate(
-                        owner,
-                        sid,
-                        args.url,
-                        cancel=cancelled,
-                        expected_generation=browser.status(owner, sid).command_generation,
+                    load_pending = _load_pending(
+                        browser.navigate(
+                            owner,
+                            sid,
+                            args.url,
+                            cancel=cancelled,
+                            expected_generation=browser.status(owner, sid).command_generation,
+                        )
                     )
                 elif page_input:
                     if args.source_id not in computer.sources:
-                        raise BrowserRefusal("Observation expired; observe the page again.")
+                        raise BrowserNotSent("This observation has expired. Nothing was sent.")
                     if computer.sources[args.source_id][0].get("kind") == "text":
-                        raise BrowserRefusal(
+                        raise BrowserNotSent(
                             "That observation is read-only text because the page was too large to act on. "
-                            "No input was sent. Read it with browser_source, open a more specific page with "
-                            "browser_navigate, or observe again with find to reach the control you need."
+                            "No input was sent. browser_source reads it; a more specific page, or an observation "
+                            "with find, addresses the controls that match."
                         )
                     # A page view's refs name elements, not one observation: each is checked
                     # against the page as it is now (resolve_refs), so a retained page view
@@ -1893,13 +2022,13 @@ class BrowserComputers:
                     if args.source_id != computer.action_source_id and (
                         page_view is None or computer.action_source_id is None
                     ):
-                        raise BrowserObservationExpired(
+                        raise BrowserInputNotSent(
                             "Action observation is stale or already used; request a new observation or screenshot."
                         )
                     original, view, _ = computer.sources[args.source_id]
                     raw = original["data"]
                     if not view["documents"]:
-                        raise BrowserRefusal("No actionable document in this observation.")
+                        raise BrowserNotSent("No actionable document in this observation.")
                     # Authority is passed separately by the runtime after checking the
                     # accepted proposal, the routine and whether this is the person's own
                     # request. Model arguments and page contents cannot expand it or the
@@ -1911,7 +2040,7 @@ class BrowserComputers:
                     for observed in (original, current):
                         data = observed["data"]
                         if observed.get("truncated") or "documents" not in data:
-                            raise BrowserRefusal(
+                            raise BrowserNotSent(
                                 "This page is too large to act on safely. No input was sent. "
                                 "Open a more specific page with browser_navigate, or read it with browser_source."
                             )
@@ -1919,7 +2048,7 @@ class BrowserComputers:
                             data,
                             frames=ELEMENT_IDENTITY not in declared or name in _UNVERIFIED_INPUT,
                         ):
-                            raise BrowserRefusal(
+                            raise BrowserNotSent(
                                 "This page embeds content from another site or a plugin (for example an ad, "
                                 "video or payment frame), so input is not sent to it. No input was sent."
                             )
@@ -1929,7 +2058,7 @@ class BrowserComputers:
                             and _origin(url) not in allowed
                             and not (by_request and urlsplit(url).scheme in {"http", "https"})
                         ):
-                            raise BrowserRefusal(
+                            raise BrowserNotSent(
                                 "This website is outside the task's approval. Request approval for this origin before interacting."
                             )
                     # Input that only the person's request permits passes the review with its
@@ -1941,13 +2070,13 @@ class BrowserComputers:
                     )
                     if name == "browser_visual_click":
                         if computer.prefer_dom:
-                            raise BrowserObservationExpired(
+                            raise BrowserInputNotSent(
                                 "Coordinate clicks are unavailable after this page changed. "
                                 "Use browser_observe and browser_click with an observed DOM node."
                             )
                         saved = computer.visual_frame
                         if saved is None or saved[0] != args.source_id:
-                            raise BrowserObservationExpired(
+                            raise BrowserInputNotSent(
                                 "Request a current browser_screenshot before a visual action."
                             )
                         if review_action and acting:
@@ -1971,13 +2100,16 @@ class BrowserComputers:
                         observation = self._observe(
                             computer, cancelled, changed_from=current["data"]
                         )
-                        observation["action"] = {
-                            "name": name,
-                            "dispatched": True,
-                            "verification_required": True,
-                            **_click_receipt(clicked),
-                            **self._held_chooser(computer, clicked),
-                        }
+                        observation = _acting(
+                            observation,
+                            {
+                                "name": name,
+                                "dispatched": True,
+                                "verification_required": True,
+                                **_click_receipt(clicked),
+                                **self._held_chooser(computer, clicked),
+                            },
+                        )
                         self._report_page(computer, cancelled, observation["action"])
                         return self._image(computer, observation, cancelled)
                     if page_view is not None:
@@ -1990,7 +2122,7 @@ class BrowserComputers:
                         raw = original["data"]
                     target = _observed_element(view, args.node)
                     if target is None:
-                        raise BrowserRefusal(
+                        raise BrowserNotSent(
                             "That node is not a control in this observation (for example text, a hidden "
                             "element, or a node seen only in browser_source). No input was sent. Use a node "
                             "that has a selector in browser_observe, or observe with find to reach the control."
@@ -1999,7 +2131,7 @@ class BrowserComputers:
                     if name == "browser_drag":
                         drop = _observed_element(view, args.to_node)
                         if drop is None:
-                            raise BrowserRefusal(
+                            raise BrowserNotSent(
                                 "to_node is not an element of this observation. No input was "
                                 "sent. Use the ref of the element to drop onto."
                             )
@@ -2015,16 +2147,16 @@ class BrowserComputers:
                         if by_request and urlsplit(frame_origin).scheme in {"http", "https"}:
                             effects_review = {"website_effects": ()}
                             continue
-                        raise BrowserRefusal(
+                        raise BrowserNotSent(
                             "That element is inside a frame from another website, which is "
                             "outside the task's approval. No input was sent. Request approval "
                             "for the frame's website (its address is on its frame line in "
                             "the page view) before interacting."
                         )
                     if name in {"browser_type", "browser_fill"} and not _editable(target):
-                        raise BrowserRefusal("Target is not an observed editable field.")
+                        raise BrowserNotSent("Target is not an observed editable field.")
                     if name == "browser_check" and not args.checked and _radio(target):
-                        raise BrowserRefusal(
+                        raise BrowserNotSent(
                             "A radio button is cleared by choosing another option of its group. "
                             "Nothing was clicked."
                         )
@@ -2045,7 +2177,7 @@ class BrowserComputers:
                         )
                     if name == "browser_select_many":
                         if not identity and target["name"] != "SELECT":
-                            raise BrowserRefusal(
+                            raise BrowserNotSent(
                                 "node must be an observed list where several options can be "
                                 "chosen (a native SELECT). Nothing was chosen."
                             )
@@ -2123,7 +2255,7 @@ class BrowserComputers:
                                     framed_snapshot["command_generation"]
                                     != current["command_generation"]
                                 ):
-                                    raise BrowserObservationExpired(STALE_PAGE)
+                                    raise BrowserInputNotSent(STALE_PAGE)
                                 frame_snapshots = [
                                     frame
                                     for frame in framed_snapshot.get("frames") or ()
@@ -2152,6 +2284,7 @@ class BrowserComputers:
                             )
                             context["website_effects"] = assessment
                             effects_review = {"website_effects": tuple(assessment["effects"])}
+                            submits_form = (assessment.get("form") or {}).get("submits") is True
                             # A search, a GET form to the page's own site or a plain link, as
                             # the page's HTML proves it: the step needs no reviewer (the
                             # person's rules and review mode still decide; check()). Only an
@@ -2195,20 +2328,46 @@ class BrowserComputers:
                             )
                         except BrowserRefusal:
                             frames_kept = False
+                        # What the approval rests on must hold: the same document, the same
+                        # element with the same words, the same effects, and the same values in
+                        # the page's fields, which a step can send even outside a form.
+                        # A person takes a while to decide, and a live page changes elsewhere
+                        # meanwhile (a clock, an advert, a feed); that alone changes nothing the
+                        # step does. The executor hit-tests the element just before input.
+                        elements = [(target, options["expected_backend_node_id"])]
+                        if drop is not None:
+                            elements.append((drop, options["target_backend_node_id"]))
+                        reviewed = _approval_basis(
+                            current["data"], elements, name, args, frames=frame_snapshots
+                        )
                         if (
                             checked.get("truncated")
                             or checked["command_generation"] != current["command_generation"]
-                            or review_dom_state(checked["data"])
-                            != review_dom_state(current["data"])
-                            or not frames_kept
-                            or not _frames_unchanged(
-                                frame_snapshots, checked.get("frames"), read_frames
+                            or reviewed is None
+                            or form_draft(checked).get("fields")
+                            != form_draft(current).get("fields")
+                            or reviewed
+                            != _approval_basis(
+                                checked["data"],
+                                elements,
+                                name,
+                                args,
+                                frames=[
+                                    frame
+                                    for frame in checked.get("frames") or ()
+                                    if isinstance(frame, dict)
+                                    and isinstance(frame.get("data"), dict)
+                                    and frame["data"].get("documents")
+                                ]
+                                if read_frames
+                                else None,
                             )
+                            or not frames_kept
                         ):
                             if approval is not None:
                                 approval.release()
                             raise BrowserInputNotSent(
-                                "The page changed during action review. No input was sent; observe again."
+                                "The page changed during action review. No input was sent."
                             )
                     # Consume before dispatch, including uncertain failures. Kept
                     # sources remain readable as evidence, never replay tokens.
@@ -2217,9 +2376,20 @@ class BrowserComputers:
                     # None: the element is reached by its identity (options) in its frame.
                     selector = target.get("selector")
                     if name == "browser_fill":
-                        result = browser.fill(
-                            owner, sid, selector, args.text, submit=args.submit, **options
-                        )
+                        # The field is filled first and its Enter pressed only once it shows the
+                        # text: a field that refused or changed it sends nothing.
+                        result = browser.fill(owner, sid, selector, args.text, **options)
+                        matches = result.get("value_matches") is True
+                        submitted = args.submit and matches
+                        enter_refused = False
+                        if submitted:
+                            pressed = _enter_after_entry(
+                                browser, owner, sid, selector, options, result
+                            )
+                            enter_refused = pressed is None
+                            submitted = not enter_refused
+                            if pressed is not None:
+                                result = _one_report(result, pressed)
                         return self._acted(
                             computer,
                             cancelled,
@@ -2228,8 +2398,15 @@ class BrowserComputers:
                             before=current["data"],
                             receipt={
                                 "value_matches": result.get("value_matches"),
-                                "submitted": args.submit,
+                                "submitted": submitted,
                             },
+                            message=INPUT_SENT
+                            if submitted
+                            else ENTER_NOT_PRESSED
+                            if enter_refused
+                            else TEXT_NOT_MATCHED
+                            if args.submit
+                            else TEXT_ENTERED,
                         )
                     if name == "browser_key_chord":
                         result = browser.press_key(
@@ -2295,7 +2472,7 @@ class BrowserComputers:
                             "sha256": saved["sha256"],
                             "saved": True,
                             "untrusted_file_data": True,
-                            "message": "Completed download saved. Observe again before further page input.",
+                            "message": "Completed download saved. This observation is used up.",
                         }
                     elif name == "browser_upload":
                         if (
@@ -2303,7 +2480,7 @@ class BrowserComputers:
                             or target.get("attributes", {}).get("type", "").lower() != "file"
                             or _in_frame(target)
                         ):
-                            raise BrowserRefusal("Target must be an observed file input.")
+                            raise BrowserNotSent("Target must be an observed file input.")
                         with closing(
                             self.store.file_chunks(self.owner, bot_id, source["id"])
                         ) as chunks:
@@ -2319,6 +2496,19 @@ class BrowserComputers:
                             )
                     elif name == "browser_type":
                         sent_result = browser.type_text(owner, sid, selector, args.text, **options)
+                        # A field that ignored or changed the typing is never sent (an older owl
+                        # computer doesn't say, and its Enter goes as before).
+                        typed_matches = not (
+                            isinstance(sent_result, dict)
+                            and sent_result.get("value_matches") is False
+                        )
+                        if args.submit and typed_matches:
+                            pressed = _enter_after_entry(
+                                browser, owner, sid, selector, options, sent_result
+                            )
+                            enter_refused = pressed is None
+                            if pressed is not None:
+                                sent_result = _one_report(sent_result, pressed)
                     elif name == "browser_select":
                         sent_result = browser.select_option(
                             owner, sid, selector, option.get("selector"), **options
@@ -2356,23 +2546,50 @@ class BrowserComputers:
                     changed_from=current["data"] if page_input else None,
                     focus=args.find if name == "browser_observe" else None,
                 )
+                if load_pending:
+                    observation["load_pending"] = True
+                    observation["message"] = " ".join(
+                        filter(None, (PAGE_STILL_LOADING, observation.get("message")))
+                    )
                 if page_input:
                     computer.stale_actions = 0
                     answered = sent_result.get("dialogs") if isinstance(sent_result, dict) else None
-                    observation["action"] = {
-                        "name": name,
-                        "dispatched": True,
-                        "verification_required": True,
-                        # The dialogs the step opened and how each was answered (page text).
-                        **(
-                            {"dialogs_answered": answered}
-                            if isinstance(answered, list) and answered
-                            else {}
-                        ),
-                        **_click_receipt(sent_result),
-                        **self._held_chooser(computer, sent_result),
-                        "message": "Input was sent once. Check the observed page for the requested result. If it is still pending, observe again; do not reload or repeat a submission without evidence that it failed.",
-                    }
+                    observation = _acting(
+                        observation,
+                        {
+                            "name": name,
+                            "dispatched": True,
+                            "verification_required": True,
+                            # The dialogs the step opened and how each was answered (page text).
+                            **(
+                                {"dialogs_answered": answered}
+                                if isinstance(answered, list) and answered
+                                else {}
+                            ),
+                            **_click_receipt(sent_result),
+                            **self._held_chooser(computer, sent_result),
+                            **(
+                                {
+                                    "submitted": args.submit
+                                    and typed_matches
+                                    and not enter_refused,
+                                    **({"value_matches": False} if not typed_matches else {}),
+                                }
+                                if name == "browser_type"
+                                # A click or key that the page's structure says submits its form.
+                                else {"submitted": True}
+                                if submits_form
+                                else {}
+                            ),
+                            "message": TEXT_NOT_MATCHED
+                            if name == "browser_type" and args.submit and not typed_matches
+                            else ENTER_NOT_PRESSED
+                            if name == "browser_type" and enter_refused
+                            else TEXT_ENTERED
+                            if name == "browser_type" and not args.submit
+                            else INPUT_SENT,
+                        },
+                    )
                     if name not in _READING_INPUT:
                         self._report_page(computer, cancelled, observation["action"])
                 return (
@@ -2404,16 +2621,17 @@ class BrowserComputers:
                 if not available:
                     self._discard(bot_id)
                 raise BrowserObservationExpired(
-                    "The page became unavailable; the last action may have been sent. Do not repeat it. "
+                    "The page became unavailable; the last action may have been sent. "
                     + (
-                        "List pages and switch to an available page to inspect the outcome."
+                        "Other pages are still open."
                         if available
                         else "No usable pages remain; the computer was closed."
                     )
                 ) from None
-            except BrowserTargetObscuredError:
+            except BrowserTargetObscuredError as exc:
                 computer.action_source_id = None
                 computer.visual_frame = None
+                self._sent_first(exc)
                 if approval is not None:
                     approval.release()
                 raise BrowserInputNotSent(
@@ -2421,12 +2639,13 @@ class BrowserComputers:
                     "or cookie dialog, a banner, or an open menu. No click was sent. Observe the page, "
                     "close or answer what covers it (or scroll the control into clear view), then retry."
                 ) from None
-            except BrowserNotFoundError:
+            except BrowserNotFoundError as exc:
                 # The observed control is gone or replaced: the page re-rendered after it was
                 # observed (search results and filters often do). Nothing was sent.
                 computer.action_source_id = None
                 computer.visual_frame = None
                 computer.page_inventory = None
+                self._sent_first(exc)
                 if approval is not None:
                     approval.release()
                 computer.stale_actions += 1
@@ -2439,9 +2658,10 @@ class BrowserComputers:
                     "The page changed after it was observed, so that control is no longer where it "
                     "was. No input was sent. Observe the page again and use the new node."
                 ) from None
-            except BrowserStaleFrameError:
+            except BrowserStaleFrameError as exc:
                 computer.action_source_id = None
                 computer.visual_frame = None
+                self._sent_first(exc)
                 if approval is not None:
                     approval.release()
                 computer.prefer_dom = True
@@ -2489,8 +2709,9 @@ class BrowserComputers:
                     name,
                     answerable=bool(self.interactive_previews or approved_origins or by_request),
                 )
-            except BrowserNoDialogError:
+            except BrowserNoDialogError as exc:
                 computer.dialog = None
+                self._sent_first(exc)
                 if approval is not None:
                     approval.release()
                 raise BrowserInputNotSent(
@@ -2507,6 +2728,7 @@ class BrowserComputers:
             except BrowserTargetNotReadyError as exc:
                 computer.action_source_id = None
                 computer.visual_frame = None
+                self._sent_first(exc)
                 if approval is not None:
                     approval.release()
                 if isinstance(exc, BrowserTargetHiddenError):
@@ -2542,7 +2764,9 @@ class BrowserComputers:
                 computer.page_inventory = None
                 if isinstance(exc, BrowserValidationError | BrowserSecurityError):
                     # Refused before anything loaded: the browser is fine and nothing was sent.
-                    # These messages are fixed sentences from the browser's own checks.
+                    # These messages are fixed sentences from the browser's own checks. Once
+                    # the step's input went out (a check after a click), nothing is known.
+                    self._sent_first(exc)
                     if approval is not None:
                         approval.release()
                     raise BrowserInputNotSent(
@@ -2568,14 +2792,14 @@ class BrowserComputers:
                 if pages and not any(page["active"] for page in pages):
                     # A self-closing popup can disappear before the post-input DOM arrives.
                     raise BrowserObservationExpired(
-                        "The active page closed; the last action may have been sent. Do not repeat it. List pages and switch to an available page to inspect the outcome."
+                        "The active page closed; the last action may have been sent. Other pages may still be open."
                     ) from None
                 if isinstance(exc, BrowserTimeoutError):
                     raise BrowserObservationExpired(
-                        "The page did not finish in time; it may still be loading or may have failed. "
-                        "Observe the page before acting again, and do not repeat a submission without evidence that it failed."
+                        "The page did not finish in time; it may still be loading or may have failed, and the "
+                        "step may have been sent."
                     ) from None
                 raise BrowserObservationExpired(
-                    "That browser step did not complete; the page may have changed. The browser is still open. "
-                    "Observe the page before acting again, and do not repeat an uncertain action without checking its outcome."
+                    "That browser step did not complete; the page may have changed and the step may have been "
+                    "sent. The browser is still open."
                 ) from None

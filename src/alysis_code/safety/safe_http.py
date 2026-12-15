@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import ipaddress
+import os
 import socket
+import ssl
+import urllib.request
 from collections.abc import Callable
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
+import certifi
 import httpx
 
 
@@ -22,6 +27,10 @@ class SafeHttpError(Exception):
 
 
 _ALLOWED_SCHEMES = {"http", "https"}
+# Set by the host that started this process when its HTTP(S) proxy resolves names itself and
+# connects only to public addresses: the gate of a network-isolated sandbox.
+ADDRESS_CHECKING_PROXY_ENV = "ALYSIS_PROXY_CHECKS_ADDRESSES"
+_TRUE_WORDS = frozenset({"1", "true", "yes", "on"})
 _REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
 _DEFAULT_ACCEPT_ENCODING = "identity"
 Resolver = Callable[[str, int], list[str]]
@@ -49,6 +58,86 @@ class _SafeTarget:
     request_url: str
     connect_url: str
     host_header: str
+    # The address-checking proxy that carries this request and resolves its name, if any.
+    proxy: str | None = None
+
+
+def public_web_tls() -> ssl.SSLContext:
+    """Certificate checks for public web pages: the public roots, and the roots this computer's
+    operating system trusts, as browsers, curl and git on it do. A network that inspects TLS
+    (a company proxy, a cloud platform's egress gate) re-signs every site with a root installed
+    in that store, so the public roots alone refuse every page there. ``SSL_CERT_FILE`` and
+    ``SSL_CERT_DIR`` still add theirs. Verification of the site's name and chain stays required."""
+    key = (os.environ.get("SSL_CERT_FILE"), os.environ.get("SSL_CERT_DIR"))
+    context = _PUBLIC_WEB_TLS.get(key)
+    if context is None:
+        context = ssl.create_default_context(cafile=certifi.where())
+        context.load_default_certs(ssl.Purpose.SERVER_AUTH)
+        for bundle in _system_ca_bundles():
+            try:
+                context.load_verify_locations(cafile=bundle)
+            except OSError:  # unreadable, or no certificate in it (ssl.SSLError): try the next
+                continue
+            break
+        _PUBLIC_WEB_TLS[key] = context
+    return context
+
+
+_PUBLIC_WEB_TLS: dict[tuple[str | None, str | None], ssl.SSLContext] = {}
+
+# Where operating systems keep their certificate bundle, as Go's crypto/x509 looks for it.
+_SYSTEM_CA_BUNDLES = (
+    "/etc/ssl/certs/ca-certificates.crt",  # Debian, Ubuntu, Arch, Gentoo
+    "/etc/pki/tls/certs/ca-bundle.crt",  # Fedora, RHEL
+    "/etc/ssl/ca-bundle.pem",  # openSUSE
+    "/etc/pki/tls/cacert.pem",  # OpenELEC
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",  # CentOS, RHEL 7
+    "/etc/ssl/cert.pem",  # Alpine, macOS
+)
+
+
+def _system_ca_bundles() -> list[str]:
+    """The operating system's certificate bundle files, in the order to try them, when OpenSSL's
+    own default file is missing.
+
+    A Python built apart from the operating system (a standalone or relocatable build) carries an
+    OpenSSL whose default file isn't where this system keeps its bundle, and the store directory
+    beside it may hold a root added as a plain file that OpenSSL's directory lookup can't find.
+    Its default certificates then lack the roots this computer trusts. Empty when
+    ``SSL_CERT_FILE`` or ``SSL_CERT_DIR`` says what to trust, or OpenSSL already reads a file."""
+    if os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"):
+        return []
+    if ssl.get_default_verify_paths().cafile is not None:
+        return []
+    return [path for path in _SYSTEM_CA_BUNDLES if os.path.isfile(path)]
+
+
+def address_checking_proxy(url: str) -> str | None:
+    """The proxy that carries ``url`` when this process's host declares
+    (``ALYSIS_PROXY_CHECKS_ADDRESSES``) that its HTTP(S) proxy resolves names itself and
+    connects only to public addresses. That is a network-isolated sandbox's gate: this process
+    cannot resolve names there, and the gate is where the address is checked. None when nothing
+    is declared, no proxy carries ``url``'s scheme, or NO_PROXY exempts its host; the name is
+    then resolved and its addresses checked here."""
+    if os.environ.get(ADDRESS_CHECKING_PROXY_ENV, "").strip().casefold() not in _TRUE_WORDS:
+        return None
+    try:
+        split = urlsplit(str(url or "").strip())
+        host = split.hostname
+    except ValueError:
+        return None
+    scheme = split.scheme.lower()
+    if not host or scheme not in _ALLOWED_SCHEMES:
+        return None
+    proxies = urllib.request.getproxies_environment()
+    if urllib.request.proxy_bypass_environment(host, proxies):
+        return None
+    proxy = str(proxies.get(scheme) or proxies.get("all") or "").strip()
+    try:
+        proxy_scheme = urlsplit(proxy).scheme.lower()
+    except ValueError:
+        return None
+    return proxy if proxy_scheme in _ALLOWED_SCHEMES else None
 
 
 async def safe_http_request(
@@ -82,20 +171,39 @@ async def safe_http_request(
     request_json = json
     request_content = content
 
-    async with httpx.AsyncClient(
-        follow_redirects=False,
-        timeout=httpx.Timeout(timeout),
-        transport=_transport,
-    ) as client:
+    async with AsyncExitStack() as clients:
+        # One client per route, opened when a request first takes it: the environment's own
+        # route (key None), or a declared address-checking proxy, used explicitly so that a name
+        # left to it is never resolved and connected to directly.
+        opened: dict[str | None, httpx.AsyncClient] = {}
+
+        async def client_for(proxy: str | None) -> httpx.AsyncClient:
+            client = opened.get(proxy)
+            if client is None:
+                route: dict[str, Any] = (
+                    {"proxy": proxy} if proxy is not None else {"transport": _transport}
+                )
+                if _transport is None:
+                    route["verify"] = public_web_tls()
+                client = await clients.enter_async_context(
+                    httpx.AsyncClient(
+                        follow_redirects=False, timeout=httpx.Timeout(timeout), **route
+                    )
+                )
+                opened[proxy] = client
+            return client
+
         while True:
             target = _validate_and_resolve_target(
                 current_url,
                 resolver=_resolver or _resolve_host_addresses,
                 use_resolved_connect_url=_transport is None,
+                # A caller's own transport decides the route itself, so names stay checked here.
+                proxy_may_resolve=_transport is None,
             )
             try:
                 response = await _single_request(
-                    client=client,
+                    client=await client_for(target.proxy),
                     method=current_method,
                     target=target,
                     headers=request_headers,
@@ -106,9 +214,8 @@ async def safe_http_request(
                 )
             except httpx.DecodingError as exc:
                 raise SafeHttpError(
-                    "Response decompression failed: server or proxy returned invalid "
-                    "Content-Encoding bytes. safe_http_request sends "
-                    "Accept-Encoding: identity by default; check upstream compression handling.",
+                    "Response decompression failed: the compressed body the server or a proxy "
+                    "sent could not be decoded.",
                     recoverable=True,
                 ) from exc
             if not allow_redirects or response.status_code not in _REDIRECT_STATUS_CODES:
@@ -166,6 +273,12 @@ async def _single_request(
     ) as response:
         status_code = int(response.status_code)
         response_headers = httpx.Headers(response.headers)
+        if "content-encoding" in response_headers:
+            # aiter_bytes hands over the body already decoded, so the response built from it
+            # below holds plain bytes: kept, the header would have them decoded a second time.
+            # A server may compress although it was asked not to (Accept-Encoding: identity).
+            del response_headers["content-encoding"]
+            response_headers.pop("content-length", None)
         extensions = dict(response.extensions)
         async for chunk in response.aiter_bytes():
             if not chunk:
@@ -193,6 +306,7 @@ def _validate_and_resolve_target(
     *,
     resolver: Resolver,
     use_resolved_connect_url: bool,
+    proxy_may_resolve: bool = False,
 ) -> _SafeTarget:
     split = urlsplit(str(url or "").strip())
     scheme = split.scheme.lower()
@@ -212,6 +326,13 @@ def _validate_and_resolve_target(
         port = 443 if scheme == "https" else 80
 
     host = split.hostname
+    if not host.isascii():
+        # Use the same IDNA spelling for DNS checks and the Host header as
+        # the HTTP client uses for its connection and certificate check.
+        try:
+            host = httpx.URL(url).raw_host.decode("ascii")
+        except httpx.InvalidURL as exc:
+            raise SafeHttpError("Invalid international host name.", recoverable=True) from exc
     try:
         literal_address = ipaddress.ip_address(host)
     except ValueError:
@@ -224,6 +345,23 @@ def _validate_and_resolve_target(
                 f"{literal_address.compressed} ({reason}).",
                 recoverable=True,
             )
+
+    host_header = _host_header(host=host, port=split.port, scheme=scheme)
+    request_url = urlunsplit((split.scheme, split.netloc, split.path, split.query, ""))
+    proxy = address_checking_proxy(request_url) if proxy_may_resolve else None
+    if proxy is not None:
+        # The proxy resolves the name and refuses local, private and reserved addresses, so it
+        # gets the name as it is (a literal address was already checked above).
+        if _names_this_computer(host):
+            raise SafeHttpError(
+                f"Blocked URL host '{host}': this computer is not allowed.", recoverable=True
+            )
+        return _SafeTarget(
+            request_url=request_url,
+            connect_url=request_url,
+            host_header=host_header,
+            proxy=proxy,
+        )
 
     addresses = resolver(host, port)
     parsed_addresses = [_parse_ip_address(address, host=host) for address in addresses]
@@ -238,8 +376,6 @@ def _validate_and_resolve_target(
             recoverable=True,
         )
 
-    host_header = _host_header(host=host, port=split.port, scheme=scheme)
-    request_url = urlunsplit((split.scheme, split.netloc, split.path, split.query, ""))
     if use_resolved_connect_url and scheme != "https":
         connect_ip = parsed_addresses[0].compressed
         connect_host = f"[{connect_ip}]" if ":" in connect_ip else connect_ip
@@ -273,6 +409,11 @@ def _resolve_host_addresses(host: str, port: int) -> list[str]:
     if not addresses:
         raise SafeHttpError(f"Host '{host}' did not resolve to any address.", recoverable=True)
     return addresses
+
+
+def _names_this_computer(host: str) -> bool:
+    name = host.rstrip(".").casefold()
+    return name == "localhost" or name.endswith(".localhost")
 
 
 def _parse_ip_address(value: str, *, host: str) -> ipaddress._BaseAddress:

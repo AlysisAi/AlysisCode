@@ -243,3 +243,109 @@ def test_the_turn_reserve_covers_every_tool_a_turn_can_add() -> None:
     names = {name for pair in memory_tools for name in pair if name}
     # The memory tools plus the one that binds a turn's deliverables.
     assert names and len(names) + 1 <= TURN_ADDED_MAX_TOOLS
+
+
+def test_eager_builtins_use_slots_without_adding_unregistered_tools() -> None:
+    tools = {**_builtin(3), **_mcp("guest", 150)}
+    report = install_tool_discovery(
+        tools,
+        defer_builtin_schemas=True,
+        declared_tool_limit=128,
+        eager_builtin_tool_names=frozenset({"builtin_0", "builtin_1", "unregistered"}),
+    )
+    assert report == [{"server": "guest", "tools": 150, "up_front": 100}]
+    assert model_visible(tools["builtin_0"])
+    assert model_visible(tools["builtin_1"])
+    assert not model_visible(tools["builtin_2"])
+    assert "unregistered" not in tools
+
+
+def _owl_tools():
+    tools = {**_mcp("agents", 40), **_mcp("data", 5), **_mcp("own", 1, up_front=False)}
+    for name in (
+        "list_bots",
+        "create_bot",
+        "coordinate_bots",
+        "memory_update",
+        "session_search",
+        "trigger",
+        "trigger_info",
+    ):
+        full = f"mcp__agents__{name}"
+        tools[full] = ToolDef(
+            full,
+            name,
+            {"type": "object"},
+            lambda _: {},
+            {"tool_type": "mcp", "schema_up_front": True, "mcp_server_id": "agents"},
+        )
+    for name, tool in tools.items():
+        if tool.metadata["schema_up_front"]:
+            tool.metadata["host_mcp_tool"] = name.split("__")[-1]
+    for name in ("web_search", "web_fetch", "asset_view", "git_diff", "make_owl_file"):
+        tools[name] = ToolDef(
+            name,
+            name,
+            {"type": "object"},
+            lambda _: {},
+            {"tool_type": "builtin", "eager_schema": name == "make_owl_file"},
+        )
+    return tools
+
+
+def test_default_owl_discovers_optional_tools_and_keeps_team_actions_up_front():
+    tools = _owl_tools()
+    before = dict(tools)
+    report = install_tool_discovery(tools, compact_owl_catalog=True)
+    assert report == [
+        {"server": "agents", "tools": 47, "up_front": 15},
+        {"server": "data", "tools": 5, "up_front": 5},
+    ]
+    assert all(tools[name] is tool for name, tool in before.items())
+    assert all(
+        model_visible(tools[name])
+        for name in (
+            "mcp__agents__list_bots",
+            "mcp__agents__create_bot",
+            "mcp__agents__coordinate_bots",
+            "mcp__agents__memory_update",
+            "mcp__agents__session_search",
+            "mcp__agents__trigger",
+            "web_search",
+            "web_fetch",
+            "asset_view",
+            "make_owl_file",
+        )
+    )
+    search = tools["tool_search"]
+    assert "mcp__own__tool_0" not in search.description
+    assert not model_visible(tools["mcp__own__tool_0"])
+    names = ["mcp__agents__tool_39", "git_diff"]
+    assert all(name in search.description and not model_visible(tools[name]) for name in names)
+    result = search.run({"names": names})
+    assert [tool["name"] for tool in result["tools"]] == names
+    assert all(model_visible(tools[name]) for name in names)
+    assert tools[names[0]].metadata["host_mcp_tool"] == "tool_39"
+    search.run({"names": ["mcp__agents__tool_38"]})
+    assert all(not model_visible(tools[name]) for name in names)
+    # Every name from the original catalog is either immediately callable or
+    # discoverable with the same handler, even after cycling through pages.
+    for name in before:
+        found = search.run({"names": [name]})
+        entries = found["tools"] + found.get("already_available", [])
+        assert [row["name"] for row in entries] == [name]
+        assert model_visible(tools[name]) and tools[name] is before[name]
+
+
+def test_default_owl_catalog_respects_declared_limits_and_team_scope():
+    tools = _owl_tools()
+    # Provider room for one tool per server. Never authorize a deferred team
+    # tool by putting its name in the session-wide list of suggestions.
+    report = install_tool_discovery(tools, compact_owl_catalog=True, declared_tool_limit=32)
+    assert [server["up_front"] for server in report] == [1, 1]
+    assert model_visible(tools["mcp__agents__list_bots"])
+    assert not model_visible(tools["mcp__agents__create_bot"])
+    assert "create_bot" not in tools["tool_search"].description
+    assert "coordinate_bots" not in tools["tool_search"].description
+    tools["tool_search"].run({"query": "agents", "limit": 20})
+    assert sum(model_visible(t) for t in tools.values()) + 5 <= 32

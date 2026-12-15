@@ -62,6 +62,11 @@ the client. These values belong in the local environment, outside the repository
 The legacy `ALYSIS_SUPABASE_URL` override remains supported when
 `ALYSIS_CLOUD_API_URL` is unset. Blank overrides use the hosted default.
 
+Browser sign-in (`/connect`), device approval (`/activate`) and the account
+page open on `https://alysisai.com`. Set `ALYSIS_ACCOUNT_SITE_URL` to open them
+on another https site, or `ALYSIS_SITE_URL` to move both the product site and
+these pages for a staging deployment.
+
 Auth state for a supervising application (one JSON object on stdout; exit code 0
 means the command ran, and the payload carries `authenticated`):
 
@@ -1056,7 +1061,7 @@ running it.
 
 ## Detailed Guides
 
-- [Architecture](architecture.md): high-level system structure.
+- [Architecture](cli-architecture.md): high-level system structure.
 - [Quickstart](quickstart.md): first setup and first run.
 - [Credentials](credentials.md): API key precedence and storage.
 - [Security model](security_model.md): trust boundaries and sandboxing.

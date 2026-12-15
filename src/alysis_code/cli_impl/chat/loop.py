@@ -916,6 +916,9 @@ _RELOAD_CLIENT_FIELDS = (
     "api_key",
     "model",
     "default_max_tokens",
+    "_request_context",
+    "_declared_output_limit",
+    "_output_token_ceiling",
     "timeout_s",
     "stream_no_progress_timeout_s",
     "temperature",
@@ -1056,7 +1059,11 @@ def _apply_config_menu_changes_to_session_mutating(*, session: Any, cfg: AppConf
         build_provider_route_identity,
         credential_scope_fingerprint,
     )
-    from ...llm.output_limit import catalogued_output_ceiling, declared_output_limit
+    from ...llm.output_limit import (
+        bind_request_context,
+        catalogued_output_ceiling,
+        declared_output_limit,
+    )
     from ...llm.protocols import (
         ANTHROPIC_MESSAGES_PROTOCOL,
         GEMINI_INTERACTIONS_PROTOCOL,
@@ -1321,6 +1328,7 @@ def _apply_config_menu_changes_to_session_mutating(*, session: Any, cfg: AppConf
         if hasattr(client, "reasoning_trace_adapter"):
             client.reasoning_trace_adapter = active_profile.reasoning_trace_adapter
         model_meta = model_registry.get(model, include_provider_auth=False)
+        bind_request_context(client, model_meta)
         if protocol == ANTHROPIC_MESSAGES_PROTOCOL:
             client.default_max_tokens = model_meta.max_output_tokens
         set_output_token_ceiling = getattr(client, "set_output_token_ceiling", None)
@@ -1379,6 +1387,10 @@ def _apply_config_menu_changes_to_session_mutating(*, session: Any, cfg: AppConf
             session.conversation_compactor = copy.copy(compactor)
             session.conversation_compactor.compactor_client = refreshed_compactor_client
 
+    # IDE and ACP sessions supply their own account snapshot.
+    cli_plan = getattr(session, "_cli_plan_limits", None)
+    if cli_plan is not None:
+        cli_plan.apply_cli(session)
     _rebuild_session_tools_for_mode(
         session=session,
         mode=str(getattr(session, "mode", "review") or "review"),

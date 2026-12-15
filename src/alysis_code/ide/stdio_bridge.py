@@ -59,6 +59,12 @@ from ..agent.computer_use_uploads import (
     COMPUTER_USE_UPLOAD_TOOL_NAMES,
     upload_result_projection,
 )
+from ..agent.plan_wiring import (
+    HOST_RENDERS_PLAN,
+    PLAN_HOST_OPT_IN,
+    plan_after_compaction,
+    plan_resume,
+)
 from ..agent.prompt_context import (
     MAX_IMAGE_BYTES,
     resolve_session_active_workdir_path,
@@ -138,6 +144,7 @@ from ..host_images import (
 from ..llm.base import RequiredToolCallingUnsupportedError
 from ..llm.metadata import credential_scope_fingerprint
 from ..llm.protocols import OPENAI_COMPAT_PROTOCOL
+from ..llm.provider_limits import owl_provider_retry_scope
 from ..llm.resolved_entry import canonical as resolved_canonical
 from ..mcp import github_repository_policy as github_policy
 from ..mcp.connector_host import (
@@ -172,6 +179,7 @@ from ..mcp.google_host import (
     normalize_google_catalogs,
 )
 from ..mcp.manager import McpManager
+from ..owls_failures import exception_facts
 from ..permission_policy import (
     PermissionEvaluation,
     PermissionPolicyError,
@@ -205,7 +213,7 @@ from ..request_estimation import estimate_request_token_breakdown, estimate_requ
 from ..run_outcome import task_outcome_fields
 from ..runtime_kind import RuntimeKind
 from ..sandbox_settings import apply_sandbox_mode_to_config, resolve_shell_sandbox_settings
-from ..session_store import make_session_id, resolve_sessions_dir
+from ..session_store import make_session_id, read_session_events, resolve_sessions_dir
 from ..skills.computer_use import (
     computer_use_route_availability,
     computer_use_workflow_instructions,
@@ -271,6 +279,7 @@ from .parent_watchdog import start_parent_watchdog
 from .prompt_queue import (
     DEFAULT_LEASE_SECONDS,
     DurablePromptQueue,
+    HistoricalVerification,
     PromptLease,
     PromptLeaseLost,
     PromptQueueError,
@@ -671,6 +680,8 @@ class BridgeJob:
     prompt_lease_token: str | None = field(default=None, repr=False)
     prompt_lease_expires_at: float | None = field(default=None, repr=False)
     prompt_reconciliation_started: bool = field(default=False, repr=False)
+    observed_inherited_execution: bool = field(default=False, repr=False)
+    historical_verification: HistoricalVerification | None = field(default=None, repr=False)
     cancellation_event: threading.Event = field(default_factory=threading.Event)
     # This descriptor is carried only by this worker. It is never copied to a
     # process environment, session state, event, or subsequent job.
@@ -697,6 +708,7 @@ class BridgeSession:
     checkpoint_failure: str | None = None
     structured_state: DurableStructuredState | None = None
     managed_browser: ManagedBrowserService | None = None
+    managed_browser_enabled: bool = True
     requested_workspace: Path | None = None
     active_job: BridgeJob | None = None
     last_job: BridgeJob | None = None
@@ -918,6 +930,7 @@ class StdioBridge(JsonLineBridge):
         stdin: TextIO | None = None,
         stdout: TextIO | None = None,
         create_session_fn: Callable[..., Any] = create_session,
+        manage_plan_limits: bool = True,
         code_review_runner: Callable[[Path, Any, ReviewRequest], dict[str, Any]] | None = None,
         approval_timeout_seconds: float = DEFAULT_APPROVAL_TIMEOUT_SECONDS,
         host_action_timeout_seconds: float = DEFAULT_HOST_ACTION_TIMEOUT_SECONDS,
@@ -951,6 +964,9 @@ class StdioBridge(JsonLineBridge):
             self._write_lock = threading.Lock()
             self._closed = False
             return
+        from ..plan_limits import DesktopPlanLimits
+
+        self._plan_limits = DesktopPlanLimits() if manage_plan_limits else None
         self._create_session = create_session_fn
         self._code_review_runner = code_review_runner
         self._sessions: dict[str, BridgeSession] = {}
@@ -1775,6 +1791,11 @@ class StdioBridge(JsonLineBridge):
                 request_id=request.id,
             )
 
+    def _apply_plan_limits(self, agent_session: Any) -> None:
+        # ACP supplies its own source catalog. Desktop sessions use the account lookup.
+        if self._plan_limits is not None:
+            self._plan_limits.apply(agent_session)
+
     def _session_create(self, request: ProtocolRequest) -> dict[str, Any]:
         params = request.params
         if "computer_start_resolved_host" in params and not mac_w7_computer_use_available():
@@ -1814,6 +1835,9 @@ class StdioBridge(JsonLineBridge):
             default=False,
             request_id=request.id,
         )
+        managed_browser_enabled = _optional_bool(
+            params, "managed_browser_enabled", default=True, request_id=request.id
+        )
         computer_use_evidence_version = params.get("computer_use_evidence_version")
         if "computer_use_evidence_version" in params and (
             type(computer_use_evidence_version) is not int or computer_use_evidence_version != 1
@@ -1821,6 +1845,14 @@ class StdioBridge(JsonLineBridge):
             raise ProtocolError(
                 "invalid_params", "computer_use_evidence_version must be 1.", request_id=request.id
             )
+        provider_request_phase_version = params.get("provider_request_phase_version")
+        if "provider_request_phase_version" in params and (
+            type(provider_request_phase_version) is not int or provider_request_phase_version != 1
+        ):
+            raise ProtocolError(
+                "invalid_params", "provider_request_phase_version must be 1.", request_id=request.id
+            )
+        provider_phases = provider_request_phase_version == 1 and not sensitive_media
         reasoning_trace_events = _session_reasoning_trace_events(
             params,
             sensitive_media=sensitive_media,
@@ -2126,12 +2158,14 @@ class StdioBridge(JsonLineBridge):
         # explicit browser.* protocol calls share one owner-scoped lifecycle.
         # The constructor is side-effect free; Chromium is launched only after
         # the corresponding approval-gated browser_start operation.
-        try:
-            managed_browser = self._managed_browser_factory(workspace_root=root)
-        except BrowserError as exc:
-            raise ProtocolError(
-                "managed_browser_unavailable", str(exc), request_id=request.id
-            ) from exc
+        managed_browser = None
+        if managed_browser_enabled:
+            try:
+                managed_browser = self._managed_browser_factory(workspace_root=root)
+            except BrowserError as exc:
+                raise ProtocolError(
+                    "managed_browser_unavailable", str(exc), request_id=request.id
+                ) from exc
 
         def _managed_browser_cancelled() -> bool:
             bridge_session = session_ref.get("session")
@@ -2168,6 +2202,22 @@ class StdioBridge(JsonLineBridge):
                 return
             self._write_transient_computer_use_request(envelope)
 
+        def _emit_provider_request_phase(envelope: dict[str, Any]) -> None:
+            with self._state_lock:
+                session = session_ref.get("session")
+                if (
+                    session is None
+                    or session.closed
+                    or envelope["session_id"] != session.session_id
+                ):
+                    return
+                job = session.active_job
+                if not _job_is_active(job) or envelope["job_id"] != job.job_id:
+                    return
+                if job.cancellation_event.is_set() and envelope["payload"]["phase"] != "settled":
+                    return
+                self._publish_event(envelope, self._write)
+
         surface = ProtocolEventSurface(
             context=EventContext(session_id=session_id),
             emit=self._record_and_write_event,
@@ -2190,6 +2240,7 @@ class StdioBridge(JsonLineBridge):
             if computer_use_evidence_version == 1
             else None,
             computer_use_evidence_version=computer_use_evidence_version,
+            emit_provider_request_phase=_emit_provider_request_phase if provider_phases else None,
         )
         surface.host_action_approval_protocol = int(
             params.get("host_capabilities", {}).get("approval_protocol", 0)
@@ -2209,6 +2260,9 @@ class StdioBridge(JsonLineBridge):
         if _optional_bool(params, "next_steps", default=False, request_id=request.id):
             # The desktop shows suggested next steps as one-click replies under the final answer.
             surface.host_renders_next_steps = True
+        if _optional_bool(params, PLAN_HOST_OPT_IN, default=False, request_id=request.id):
+            # The desktop shows the plan as a checklist: requirements noted, then the steps.
+            setattr(surface, HOST_RENDERS_PLAN, True)
         agent_session: Any | None = None
         try:
             with task_budget_setup(
@@ -2227,6 +2281,13 @@ class StdioBridge(JsonLineBridge):
                     surface=surface,
                     non_interactive=True,
                     eager_tool_schema_budget_tokens=DEFAULT_TOOL_SCHEMA_BUDGET_TOKENS,
+                    # An Owl host uses public web tools before waking its own computer.
+                    # This only prioritizes schemas that normal tool registration admits.
+                    **(
+                        {"eager_builtin_tool_names": frozenset({"web_search", "web_fetch"})}
+                        if not managed_browser_enabled and not sensitive_media
+                        else {}
+                    ),
                     enable_chat_turn_step_budget=True,
                     chat_turn_fixed_override=(
                         max_steps if _param_is_present(params, "max_steps") else None
@@ -2373,12 +2434,14 @@ class StdioBridge(JsonLineBridge):
                     "The live CLI client does not match the approved Computer Use destination.",
                     request_id=request.id,
                 )
+            self._apply_plan_limits(agent_session)
         except Exception as exc:
             if agent_session is not None:
                 with suppress(Exception):
                     agent_session.close()
-            with suppress(Exception):
-                managed_browser.close_all()
+            if managed_browser is not None:
+                with suppress(Exception):
+                    managed_browser.close_all()
             with self._state_lock:
                 self._remove_session_locked(session_id)
             if isinstance(exc, ProtocolUnavailable):
@@ -2406,8 +2469,9 @@ class StdioBridge(JsonLineBridge):
                 _assert_task_budget_client_supported(agent_session)
             except TaskBudgetRefused:
                 agent_session.close()
-                with suppress(Exception):
-                    managed_browser.close_all()
+                if managed_browser is not None:
+                    with suppress(Exception):
+                        managed_browser.close_all()
                 raise ProtocolError(
                     "task_budget_unavailable",
                     "This protected provider configuration does not support the exact task budget contract.",
@@ -2436,6 +2500,7 @@ class StdioBridge(JsonLineBridge):
             artifact_store=ArtifactStore(roots),
             checkpoint_guard=checkpoint_guard,
             managed_browser=managed_browser,
+            managed_browser_enabled=managed_browser_enabled,
             requested_workspace=binding.requested_path,
             workspace_trusted=workspace_trusted,
             host_actions=host_actions,
@@ -2465,6 +2530,7 @@ class StdioBridge(JsonLineBridge):
             "sandbox_mode": resolve_shell_sandbox_settings(cfg).mode,
             "session_dir": os.fspath(session_log_dir) if session_log_dir is not None else None,
             "reasoning_trace": reasoning_trace_events,
+            **({"provider_request_phase_version": 1} if provider_phases else {}),
             **({"computer_use_evidence_version": 1} if computer_use_evidence_version == 1 else {}),
             **(
                 {"browser_start_host": dict(browser_start_host)}
@@ -3231,14 +3297,48 @@ class StdioBridge(JsonLineBridge):
         ``steer_message_delivered``. Without a running turn there is nothing to
         steer, so the host sends the message with ``chat.send`` instead.
         """
+        qualified = "expected_job_id" in request.params
+        expected_job_id = request.params.get("expected_job_id")
+        if qualified and (
+            not isinstance(expected_job_id, str)
+            or len(expected_job_id) > 256
+            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:@/-]*", expected_job_id) is None
+        ):
+            raise ProtocolError(
+                "invalid_field",
+                "expected_job_id must be a valid identifier.",
+                request_id=request.id,
+            )
         session = self._require_session(
             _required_str(request.params, "session_id", request_id=request.id),
             request_id=request.id,
+            allow_closing=qualified,
         )
         message = _message_param(request.params, request_id=request.id)
         with self._state_lock:
             _reconcile_session_job_state(session)
             job = session.active_job
+            # Bind qualified admission to the exact live turn under the same lock
+            # that protects cancellation, replacement and the final checkpoint.
+            if qualified and (
+                self._closed
+                or self._sessions.get(session.session_id) is not session
+                or session.closed
+                or session.close_when_idle
+                or _session_transition_pending(session)
+                or job is None
+                or not job.worker_reserved
+                or job.job_id != expected_job_id
+                or job.kind != "session_turn"
+                or job.status != "running"
+                or not job.cancellable
+                or job.cancellation_event.is_set()
+            ):
+                raise ProtocolError(
+                    "steer_target_changed",
+                    "The intended turn is no longer available for steering.",
+                    request_id=request.id,
+                )
             if not _job_is_active(job) or job is None:
                 raise ProtocolError(
                     "session_idle",
@@ -3804,6 +3904,12 @@ class StdioBridge(JsonLineBridge):
     def _managed_browser_for_session(
         self, session: BridgeSession, *, request_id: RequestId
     ) -> ManagedBrowserService:
+        if not session.managed_browser_enabled:
+            raise ProtocolError(
+                "managed_browser_disabled",
+                "The host disabled the engine's browser for this session.",
+                request_id=request_id,
+            )
         if session.managed_browser is None:
             try:
                 session.managed_browser = self._managed_browser_factory(workspace_root=session.root)
@@ -3961,7 +4067,23 @@ class StdioBridge(JsonLineBridge):
                 PromptState.CANCELLED,
                 PromptState.FAILED,
             }:
+                receipt = None
+                if (
+                    item.state is PromptState.COMPLETED
+                    and job.observed_inherited_execution
+                    and job.session_id == session.session_id
+                    and job.prompt_id == item.prompt_id
+                    and job.prompt_sequence == item.sequence
+                    and not session.sensitive_media
+                ):
+                    with suppress(PromptQueueError):
+                        receipt = self._prompt_queue.completed_historical_verification(
+                            session_id=session.session_id,
+                            prompt_id=item.prompt_id,
+                            sequence=item.sequence,
+                        )
                 with self._state_lock:
+                    job.historical_verification = receipt
                     status = item.state.value
                     _mark_job_completed(
                         job,
@@ -4038,6 +4160,11 @@ class StdioBridge(JsonLineBridge):
             job.prompt_id = item.prompt_id
             job.prompt_sequence = item.sequence
             job.prompt_lease_expires_at = item.lease_expires_at
+            job.observed_inherited_execution = (
+                not session.sensitive_media
+                and job.session_id == session.session_id
+                and item.execution_started_at is not None
+            )
             session.active_job = job
         self._schedule_prompt_reconciliation(session, job)
 
@@ -4330,6 +4457,7 @@ class StdioBridge(JsonLineBridge):
                     _assert_live_computer_use_destination(session, request_id=None)
                 with self._state_lock:
                     _mark_job_running(job)
+                self._apply_plan_limits(session.agent_session)
                 started_recorded = _append_prompt_store_event(
                     session, "ide_prompt_started", job.prompt_id
                 )
@@ -4468,10 +4596,20 @@ class StdioBridge(JsonLineBridge):
             if heartbeat is not None:
                 heartbeat.join(timeout=1.0)
             if prompt_lease is not None:
+                receipt = None
+                if (
+                    exit_code == 0
+                    and not session.sensitive_media
+                    and getattr(session.agent_session, "last_turn_outcome", None)
+                    is not previous_outcome
+                    and completed_recorded
+                ):
+                    receipt = _historical_verification_receipt(outcome_fields["task_outcome"])
                 self._prompt_queue.complete(
                     session_id=session.session_id,
                     prompt_id=prompt_lease.item.prompt_id,
                     lease_token=prompt_lease.lease_token,
+                    **({"historical_verification": receipt} if receipt is not None else {}),
                 )
             with self._state_lock:
                 _mark_job_completed(
@@ -4640,6 +4778,12 @@ class StdioBridge(JsonLineBridge):
                     error=safe_error,
                     result={
                         **turn_outcome_fields(p2_exit, p2_reason),
+                        **(
+                            {"owl_failure": exception_facts(e, structured=True)}
+                            if getattr(session.agent_session, "owl_turn_updates", False)
+                            and not cancelled
+                            else {}
+                        ),
                         **(
                             {
                                 "error_code": "plugin_skill_unavailable",
@@ -5069,6 +5213,12 @@ class StdioBridge(JsonLineBridge):
                 "pinned_prefix_len": pinned_prefix_len,
                 "token_breakdown": breakdown,
                 "effective_input_budget": effective_input_budget,
+                **{
+                    name: value
+                    for name in ("plan_max_input_tokens", "effective_max_output_tokens")
+                    if (value := _non_negative_int_or_none(getattr(context_left, name, None)))
+                    is not None
+                },
                 "effective_remaining_tokens": effective_remaining_tokens,
                 "effective_percent_left": effective_percent_left,
                 "context_window_tokens": _non_negative_int_or_none(
@@ -5134,6 +5284,7 @@ class StdioBridge(JsonLineBridge):
                 request_id=request.id,
             )
         focus = _optional_str(request.params, "focus", request_id=request.id)
+        self._apply_plan_limits(session.agent_session)
         messages = _session_messages(session.agent_session)
         tool_list = _session_tool_list(session.agent_session)
         compactor = getattr(session.agent_session, "conversation_compactor", None)
@@ -5178,6 +5329,8 @@ class StdioBridge(JsonLineBridge):
             ) from exc
         if isinstance(new_messages, list):
             session.agent_session.messages = new_messages
+        if changed:
+            plan_after_compaction(session.agent_session)
         messages_after = _session_messages(session.agent_session)
         tokens_after = estimate_request_tokens(messages_after, tool_list)
         changed_bool = bool(changed) and _messages_fingerprint(messages_after) != before_fingerprint
@@ -5402,6 +5555,7 @@ class StdioBridge(JsonLineBridge):
         target = _required_str(params, "target_session_id", request_id=request.id)
         from ..cli_impl.commands.chat_resume_helpers import (
             _build_chat_resume_context_message,
+            _chat_resume_model_window,
             _insert_chat_resume_context_message,
             _is_chat_resume_context_message,
             _load_chat_resume_messages,
@@ -5467,7 +5621,8 @@ class StdioBridge(JsonLineBridge):
             raise ProtocolError(
                 "checkpoint_recovery_failed", str(exc), request_id=request.id
             ) from exc
-        messages = _load_chat_resume_messages(target_path)
+        memory_head: list[int] = []
+        messages = _load_chat_resume_messages(target_path, memory_head=memory_head)
         total_history_messages = len(messages)
         full_history = _optional_bool(params, "full_history", default=False, request_id=request.id)
         replay_messages = (
@@ -5476,6 +5631,19 @@ class StdioBridge(JsonLineBridge):
             else messages
         )
         replay_messages = [_redact_resume_message(message) for message in replay_messages]
+        # The bound is what the host shows. The model keeps the conversation's memory (pins,
+        # summary, receipts) in front of the newest whole turns, within the same bound; those
+        # turns are among the messages shown, already redacted.
+        model_messages = replay_messages
+        if len(replay_messages) < total_history_messages:
+            head, start = _chat_resume_model_window(
+                messages, head_length=memory_head[0], max_messages=max_messages
+            )
+            shown_from = total_history_messages - len(replay_messages)
+            model_messages = [
+                *(_redact_resume_message(message) for message in messages[:head]),
+                *replay_messages[start - shown_from :],
+            ]
         target_messages = getattr(session.agent_session, "messages", None)
         if not isinstance(target_messages, list):
             raise ProtocolError(
@@ -5495,7 +5663,16 @@ class StdioBridge(JsonLineBridge):
                 session.agent_session,
                 str(redact_secrets(context_message)),
             )
-        target_messages.extend(replay_messages)
+        target_messages.extend(model_messages)
+        compactor = getattr(session.agent_session, "conversation_compactor", None)
+        adopt_memory = getattr(compactor, "adopt_context_messages", None)
+        if callable(adopt_memory):
+            adopt_memory(model_messages[: memory_head[0]])
+        plan_resume(
+            session.agent_session,
+            read_session_events(target_path),
+            other_log=normalized_target != session.session_id,
+        )
         from ..provider_usage import restore_provider_usage
 
         restore_provider_usage(session.agent_session, target_path)
@@ -5537,6 +5714,7 @@ class StdioBridge(JsonLineBridge):
                     getattr(session.agent_session, "mode", session.mode) or session.mode
                 )
                 session.persona_source = "resume"
+                self._apply_plan_limits(session.agent_session)
                 session.surface.emit_status_update(
                     mode=session.mode,
                     model=str(
@@ -5689,13 +5867,17 @@ class StdioBridge(JsonLineBridge):
         model = _required_str(request.params, "model", request_id=request.id)
         profile = _optional_str(request.params, "profile", request_id=request.id)
         extra = getattr(cfg, "extra_fields", None) or {}
-        if profile and profile != str(extra.get("active_profile") or ""):
+        if profile and (
+            request.params.get("reload_profile") is True
+            or profile != str(extra.get("active_profile") or "")
+        ):
             return self._session_use_profile(session, profile, model, request_id=request.id)
         cfg.model = model
         base_url = _optional_str(request.params, "base_url", request_id=request.id)
         if base_url:
             _apply_config_overrides(cfg, {"base_url": base_url}, request_id=request.id)
         _refresh_agent_session_config(session.agent_session, cfg)
+        self._apply_plan_limits(session.agent_session)
         session.surface.emit_status_update(mode=session.mode, model=model)
         return _session_status_payload(session)
 
@@ -5723,6 +5905,7 @@ class StdioBridge(JsonLineBridge):
                 refresh=_refresh_agent_session_config,
                 persist=lambda: None,
             )
+        self._apply_plan_limits(session.agent_session)
         session.surface.emit_status_update(mode=session.mode, model=cfg.model)
         return _session_status_payload(session)
 
@@ -5765,6 +5948,7 @@ class StdioBridge(JsonLineBridge):
                 refresh=_refresh_agent_session_config,
                 persist=lambda: save_config(saved_cfg),
             )
+        self._apply_plan_limits(session.agent_session)
         session.surface.emit_status_update(mode=session.mode, model=cfg.model)
         return _session_status_payload(session)
 
@@ -5780,6 +5964,7 @@ class StdioBridge(JsonLineBridge):
             )
         cfg.stream = _required_bool(request.params, "stream", request_id=request.id)
         _refresh_agent_session_config(session.agent_session, cfg)
+        self._apply_plan_limits(session.agent_session)
         session.surface.emit_status_update(
             mode=session.mode, model=str(getattr(cfg, "model", "") or "")
         )
@@ -5998,6 +6183,7 @@ class StdioBridge(JsonLineBridge):
             ) from exc
         session.mode = str(getattr(session.agent_session, "mode", effective_mode) or effective_mode)
         session.persona_source = "user"
+        self._apply_plan_limits(session.agent_session)
         session.surface.emit_status_update(
             mode=session.mode,
             model=str(getattr(getattr(session.agent_session, "cfg", None), "model", "") or ""),
@@ -7025,7 +7211,10 @@ class StdioBridge(JsonLineBridge):
             job = self._jobs.get(job_id)
         if job is None:
             raise ProtocolError("job_not_found", "Job was not found.", request_id=request.id)
-        return _job_summary(job)
+        summary = _job_summary(job)
+        if job.historical_verification is not None and job.result is None:
+            summary["historical_verification"] = job.historical_verification.as_payload()
+        return summary
 
     def _request_computer_use(
         self, session: BridgeSession, tool_name: str, arguments: dict[str, Any]
@@ -12827,6 +13016,23 @@ def _job_is_active(job: BridgeJob | None) -> bool:
     return job is not None and job.status in ACTIVE_JOB_STATUSES
 
 
+def _historical_verification_receipt(outcome: dict[str, Any]) -> HistoricalVerification | None:
+    if type(outcome.get("schema_version")) is not int or outcome["schema_version"] != 1:
+        return None
+    if outcome.get("terminal") is not True:
+        return None
+    status = outcome.get("outcome")
+    artifacts = outcome.get("artifact_checks")
+    if (
+        status not in ("verified_success", "completed_unverified")
+        or outcome.get("verified_success") is not (status == "verified_success")
+        or not isinstance(artifacts, list)
+    ):
+        return None
+    receipt = HistoricalVerification(status, outcome.get("observed_passing_checks"), len(artifacts))
+    return receipt if receipt.valid() else None
+
+
 def _mark_job_running(job: BridgeJob) -> None:
     if job.status in FINAL_JOB_STATUSES:
         return
@@ -12988,7 +13194,8 @@ def _run_agent_turn_with_optional_cancellation(
         kwargs["ephemeral_user_messages"] = ephemeral_user_messages
     if _call_accepts_keyword(run_turn, "cancellation_token"):
         kwargs["cancellation_token"] = cancellation_token
-    return run_turn(message, **kwargs)
+    with owl_provider_retry_scope(getattr(agent_session, "owl_turn_updates", False)):
+        return run_turn(message, **kwargs)
 
 
 def _list_of_strings(value: Any) -> list[str]:

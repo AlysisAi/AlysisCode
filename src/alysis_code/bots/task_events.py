@@ -127,6 +127,30 @@ class TaskSignals:
             wake()
 
 
+def checked_progress(data: dict) -> bool:
+    return type(data.get("receipt_seq")) is int and data["receipt_seq"] > 0
+
+
+def public_activity(event: dict) -> dict:
+    """Keep operator diagnostics out of both the live feed and the reopened task."""
+    kind = event["kind"]
+    if kind == "runtime_failure":
+        return {**event, "data": {}}
+    data = event["data"]
+    if kind == "provider_retry":
+        data = {
+            key: data[key] for key in ("wait_seconds", "provider_asked", "message") if key in data
+        }
+    elif kind == "tool_failed" and "error" in data:
+        data = {
+            **data,
+            "error": "I couldn’t finish this step. Check the details before trying again.",
+        }
+    elif kind == "tool_batch_rejected":
+        data = {"message": "I couldn’t start these steps together. Try a smaller request."}
+    return {**event, "data": data}
+
+
 def public_event(row) -> dict:
     """An event as the feed gives it: as ``GET /v1/tasks/{id}`` lists it, without the data that
     quotes, judges or travels with the reply. A draft (REPLY_DRAFT) comes as the task holds it:
@@ -141,7 +165,7 @@ def public_event(row) -> dict:
     if event["kind"] in REPLY_EVENTS:
         event["data"] = {}
         event["withheld"] = True
-    return event
+    return public_activity(event)
 
 
 def read(store, owner: str, task_id: str, after: int, limit: int) -> dict:

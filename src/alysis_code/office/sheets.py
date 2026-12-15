@@ -28,6 +28,7 @@ MAX_ZIP_BYTES = 32 * 1024 * 1024
 MAX_PREVIEW_CELLS = 1_000
 MAX_PREVIEW_TEXT = 64 * 1024
 MAX_CHANGE_EXAMPLES = 12
+_WORKBOOK_CREATE_KEYS = frozenset({"sheets"})
 _CELL = re.compile(r"([A-Z]{1,3})([1-9][0-9]{0,4})\Z")
 _COLOR = re.compile(r"#[0-9a-fA-F]{6}\Z")
 _BAD_TEXT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]|[\ud800-\udfff]")
@@ -97,6 +98,7 @@ _ROOT_CHILDREN = {
 }
 
 GUIDE = {
+    "preserve_package_cells": "Explicit edit spec: {profile: 'preserve_package_cells', expected_source_sha256: inspect.source_sha256, changes: [{sheet, cell, value OR formula}]}. Existing cells only. Preflight admits bounded local expression conditional formatting and empty workbookProtection, not active locks, macros, unsupported features or layout edits. Ordinary editable=false does not promise this narrower profile will pass. Unavailable calculation means cached results are cleared, not verified.",
     "create": "sheets: list of {name, rows, cells?, header_row?, column_widths?, row_heights?, merge_ranges?, freeze_panes?, tables?, charts?, page_setup?}",
     "cell": "JSON scalar is literal; {value: scalar, format?: {...}} or {formula: '=SUM(B2:B3)', format?: {...}}",
     "format": "bold/italic/wrap booleans; font_size 6..72 points; font_color/fill #RRGGBB; number_format text; align left/center/right. On creation, a header with a custom fill gets contrasting text unless font_color is set. Long bold headings and table headers wrap within their available columns unless wrap is explicitly false.",
@@ -129,7 +131,7 @@ GUIDE = {
             ],
         },
     },
-    "edit": "{expected_source_sha256: inspect.source_sha256, changes: [{sheet, cell: 'B2', value OR formula, format?}]}. To change only formatting, supply format without value or formula. To lay out a note, include a separate change such as {sheet, merge_ranges: ['A5:D5'], row_heights: {'5': 34}} after setting the note's anchor. Its optional extend_print_area: 'A1:D5' expands an existing print area to encompass the note. Set the height needed for a wrapped merged note. When print_coverage identifies omitted rows that belong in the report, use {sheet, extend_printed_table: 'TableName'} as a change to include them in the table, filter and print area.",
+    "edit": "{expected_source_sha256: inspect.source_sha256, changes: [{sheet, cell: 'B2', value OR formula, format?}]}. To change only formatting, supply format without value or formula. To lay out a note, include a separate change such as {sheet, merge_ranges: ['A5:D5'], row_heights: {'5': 34}} after setting the note's anchor. Its optional extend_print_area: 'A1:D5' expands an existing print area to encompass the note. Set the height needed for a wrapped merged note. For print settings on an existing sheet, add {sheet, page_setup: {orientation: 'landscape', fit_to_pages: [1, 1]}} with either or both fields. The print area is unchanged unless you also include extend_print_area in the same change to expand it. Inspect the render for legibility. When print_coverage identifies omitted rows that belong in the report, use {sheet, extend_printed_table: 'TableName'} as a change to include them in the table, filter and print area.",
     "revision": "When the reader asks what changed, put the source identifier and previous and new values beside the affected result on the first relevant sheet. Include the previous and new result and the difference in its own unit where meaningful. Use the edit receipt's revision_evidence to check saved values and recalculated effects. Never infer a previous value from a missing cache. Keep identifiers, units, formulas and unrelated rows intact.",
     "limits": {
         "sheets": MAX_SHEETS,
@@ -155,7 +157,7 @@ GUIDE = {
     "limitations": [
         "Create and edit recalculate formulas in the delivered workbook when LibreOffice is configured. See calculation.state. Inspecting formulas alone does not verify cached results. No macros or external workbook references.",
         "Formula references use local A1 ranges and English functions; named/structured/array formulas are unsupported.",
-        "Edit only simple XLSX workbooks. Unsupported parts, charts, rich text, protected sheets, validation and conditional formatting are rejected; create a workbook with charts again to change its data.",
+        "Ordinary edit only supports simple XLSX workbooks. Unsupported parts, charts, rich text, protected sheets, validation and conditional formatting are rejected by ordinary edit. The explicit preserved-cells profile can retain a narrower validated kind of conditional formatting; it still refuses active protections and charts.",
         "Edits change existing sheet cells; no row/column insertion, renaming or formula-reference rewriting.",
         "Inspection returns bounded cell text previews, complete counts and an editability report; caches are not returned.",
     ],
@@ -188,7 +190,7 @@ def example_spec() -> dict:
     }
 
 
-def _object(value, allowed: set[str], where: str) -> dict:
+def _object(value, allowed: set[str] | frozenset[str], where: str) -> dict:
     if not isinstance(value, dict) or any(not isinstance(k, str) for k in value):
         raise ValueError(f"{where} must be an object")
     extra = set(value) - allowed
@@ -224,6 +226,26 @@ def _range(value: str) -> tuple[int, int, int, int]:
     if r2 <= r1 or c2 < c1 or (r2 - r1 + 1) * (c2 - c1 + 1) > MAX_CELLS:
         raise ValueError("Table requires a header, data rows and bounded increasing range")
     return r1, c1, r2, c2
+
+
+def _page_setup(value, *, allow_print_area: bool) -> dict:
+    keys = {"orientation", "fit_to_pages"}
+    if allow_print_area:
+        keys.add("print_area")
+    page_setup = _object(value, keys, "page_setup")
+    if "orientation" in page_setup and (
+        not isinstance(page_setup["orientation"], str)
+        or page_setup["orientation"] not in {"portrait", "landscape"}
+    ):
+        raise ValueError("page_setup.orientation must be portrait or landscape")
+    fit = page_setup.get("fit_to_pages")
+    if "fit_to_pages" in page_setup and (
+        not isinstance(fit, list)
+        or len(fit) != 2
+        or any(type(value) is not int or not 0 <= value <= 10 for value in fit)
+    ):
+        raise ValueError("page_setup.fit_to_pages must be [width, height] with integers 0..10")
+    return page_setup
 
 
 def _print_range(value: str) -> tuple[int, int, int, int]:
@@ -390,8 +412,20 @@ def _row_heights(heights, max_row) -> dict:
     return {int(row): height for row, height in heights.items()}
 
 
+def workbook_create_spec_contract() -> dict:
+    return {
+        "required_keys": sorted(_WORKBOOK_CREATE_KEYS),
+        "optional_keys": ["input_check"],
+        "additional_keys": False,
+        "guidance": (
+            "Save example-shaped JSON to the create_call.spec path. "
+            "Put any title in a worksheet cell, not a top-level title property."
+        ),
+    }
+
+
 def _create_spec(spec: dict) -> list[dict]:
-    _object(spec, {"sheets"}, "workbook")
+    _object(spec, _WORKBOOK_CREATE_KEYS, "workbook")
     sheets = spec.get("sheets")
     if not isinstance(sheets, list) or not 1 <= len(sheets) <= MAX_SHEETS:
         raise ValueError(f"sheets must contain between 1 and {MAX_SHEETS} worksheets")
@@ -514,21 +548,7 @@ def _create_spec(spec: dict) -> list[dict]:
         if not isinstance(header, bool):
             raise ValueError("header_row must be boolean")
         freeze = _position(sheet["freeze_panes"]) if "freeze_panes" in sheet else None
-        page_setup = _object(
-            sheet.get("page_setup", {}), {"orientation", "fit_to_pages", "print_area"}, "page_setup"
-        )
-        if "orientation" in page_setup and (
-            not isinstance(page_setup["orientation"], str)
-            or page_setup["orientation"] not in {"portrait", "landscape"}
-        ):
-            raise ValueError("page_setup.orientation must be portrait or landscape")
-        fit = page_setup.get("fit_to_pages")
-        if "fit_to_pages" in page_setup and (
-            not isinstance(fit, list)
-            or len(fit) != 2
-            or any(type(value) is not int or not 0 <= value <= 10 for value in fit)
-        ):
-            raise ValueError("page_setup.fit_to_pages must be [width, height] with integers 0..10")
+        page_setup = _page_setup(sheet.get("page_setup", {}), allow_print_area=True)
         print_bounds = (
             _print_range(page_setup["print_area"]) if "print_area" in page_setup else None
         )
@@ -1072,7 +1092,7 @@ def _snapshot(source: Path) -> bytes:
     return source.read_bytes()
 
 
-def _package(data: bytes) -> list[str]:
+def _package(data: bytes, *, preservation_profile: bool = False) -> list[str]:
     """Check bounds before openpyxl parses the package; report edit-fidelity blockers."""
     blockers = set()
     try:
@@ -1082,6 +1102,24 @@ def _package(data: bytes) -> list[str]:
                 raise ValueError("Workbook exceeds package expansion limit")
             if len({i.filename for i in infos}) != len(infos):
                 raise ValueError("Workbook contains duplicate package parts")
+            if preservation_profile:
+                from .preserved_cells import admitted_root_children
+
+                if "xl/styles.xml" not in archive.namelist():
+                    raise ValueError("The preserved-cells profile requires a styles part")
+                raw_styles = archive.read("xl/styles.xml")
+                if (
+                    b"<!DOCTYPE" in raw_styles.upper()
+                    or b"<!ENTITY" in raw_styles.upper()
+                    or b"\x00" in raw_styles
+                ):
+                    raise ValueError(
+                        "Workbook XML must not contain DTDs, entities or alternate encodings"
+                    )
+                dxfs = ET.fromstring(raw_styles).find(
+                    "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}dxfs"
+                )
+                dxf_count = len(dxfs) if dxfs is not None else 0
             sheet_count = cell_count = total_area = total_text = 0
             merged_area = element_count = 0
             for info in infos:
@@ -1115,11 +1153,14 @@ def _package(data: bytes) -> list[str]:
                         for e in root.iter()
                     ):
                         blockers.add("Unsupported spreadsheet XML namespace")
+                admitted = (
+                    admitted_root_children(name, root, dxf_count) if preservation_profile else set()
+                )
                 root_tag = root.tag.rsplit("}", 1)[-1]
                 if root_tag in _ROOT_CHILDREN:
                     for child in root:
                         child_tag = child.tag.rsplit("}", 1)[-1]
-                        if child_tag not in _ROOT_CHILDREN[root_tag]:
+                        if child_tag not in _ROOT_CHILDREN[root_tag] and child not in admitted:
                             blockers.add(f"Unsupported {root_tag} feature: {child_tag}")
                 if name == "[Content_Types].xml":
                     if any(
@@ -1137,7 +1178,7 @@ def _package(data: bytes) -> list[str]:
                     if element_count > 500_000:
                         raise ValueError("Workbook exceeds XML element limit")
                     tag = element.tag.rsplit("}", 1)[-1]
-                    if tag in _UNSUPPORTED_ELEMENTS:
+                    if tag in _UNSUPPORTED_ELEMENTS and element not in admitted:
                         blockers.add(f"Unsupported workbook feature: {tag}")
                     if (
                         tag == "Relationship"
@@ -1597,11 +1638,17 @@ def formula_changes(source: Path, output: Path, calculation: dict) -> dict:
 def _edit_layout(ws, change: dict) -> None:
     from openpyxl.worksheet.cell_range import CellRange
     from openpyxl.worksheet.print_settings import PrintArea
+    from openpyxl.worksheet.properties import PageSetupProperties
 
     merges = _heading_ranges(change.get("merge_ranges", []))
     heights = _row_heights(change.get("row_heights", {}), ws.max_row)
-    if not merges and not heights and "extend_print_area" not in change:
-        raise ValueError("A layout change requires a merge, row height or print area extension")
+    setup = _page_setup(change.get("page_setup", {}), allow_print_area=False)
+    if "page_setup" in change and not setup:
+        raise ValueError("page_setup must have at least one field")
+    if not merges and not heights and not setup and "extend_print_area" not in change:
+        raise ValueError(
+            "A layout change requires a merge, row height, print setup or print area extension"
+        )
     tables = [CellRange(table.ref) for table in ws.tables.values()]
     for (row, first), last in merges.items():
         if row * last > MAX_CELLS or ws.cell(row, first).value is None:
@@ -1630,13 +1677,22 @@ def _edit_layout(ws, change: dict) -> None:
         if len(old) != 1 or not next(iter(old)).issubset(CellRange(ref)):
             raise ValueError("The extended print area must include the whole original area")
         ws.print_area = ref
+    if "orientation" in setup:
+        ws.page_setup.orientation = setup["orientation"]
+    if "fit_to_pages" in setup:
+        if ws.sheet_properties.pageSetUpPr is None:
+            ws.sheet_properties.pageSetUpPr = PageSetupProperties()
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+        ws.page_setup.fitToWidth, ws.page_setup.fitToHeight = setup["fit_to_pages"]
 
 
 def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
     from openpyxl.cell.cell import MergedCell
     from openpyxl.workbook.properties import CalcProperties
 
-    _object(spec, {"expected_source_sha256", "changes"}, "edit")
+    _object(spec, {"expected_source_sha256", "changes", "profile"}, "edit")
+    if "profile" in spec and spec["profile"] != "preserve_package_cells":
+        raise ValueError("Unknown XLSX edit profile")
     expected = spec.get("expected_source_sha256")
     if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
         raise ValueError("expected_source_sha256 from inspect is required")
@@ -1645,6 +1701,10 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
     data = _snapshot(source)
     if hashlib.sha256(data).hexdigest() != expected:
         raise ValueError("Source is stale: expected_source_sha256 does not match")
+    if spec.get("profile") == "preserve_package_cells":
+        from . import preserved_cells
+
+        return preserved_cells.edit(source, data, expected, spec.get("changes"), output)
     blockers = _package(data)
     if blockers:
         raise ValueError("Workbook cannot be safely edited: " + "; ".join(blockers[:8]))
@@ -1664,10 +1724,17 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
                 "merge_ranges",
                 "row_heights",
                 "extend_print_area",
+                "page_setup",
             }.intersection(change):
                 _object(
                     change,
-                    {"sheet", "merge_ranges", "row_heights", "extend_print_area"},
+                    {
+                        "sheet",
+                        "merge_ranges",
+                        "row_heights",
+                        "extend_print_area",
+                        "page_setup",
+                    },
                     "sheet layout change",
                 )
                 name = change.get("sheet")

@@ -186,6 +186,19 @@ def _opener(routes: dict[str, Any], seen: list[Any]):
     return open_
 
 
+@pytest.mark.parametrize("reason", ["client_too_old", "signed_out", "unavailable"])
+def test_alysis_owls_catalog_only_requests_an_update_on_explicit_version_gate(reason):
+    client = hub_apps.HubAppsClient(
+        "slk_fixture",
+        url="https://example.test/apps",
+        opener=_opener({"/catalog": (400, {"error": reason})}, []),
+    )
+    with pytest.raises(hub_apps.HubAppsError) as error:
+        client.catalog()
+    assert error.value.reason == reason
+    assert ("Update Alysis" in str(error.value)) is (reason == "client_too_old")
+
+
 def test_scoped_client_keeps_identity_and_revision_on_discovery_and_dispatch():
     owl = "a" * 32
     prefix = f"/owls/{owl}/connections/ca_work"
@@ -215,6 +228,19 @@ def test_scoped_client_keeps_identity_and_revision_on_discovery_and_dispatch():
     routes[f"{prefix}/tools"][1]["connection_id"] = "ca_home"
     with pytest.raises(hub_apps.HubAppsError, match="connected"):
         client.tools("notes", connection_id="ca_work")
+
+
+@pytest.mark.parametrize("receipt", [{}, {"sent": None}, {"sent": "false"}])
+def test_missing_dispatch_confirmation_does_not_read_as_unsent(receipt):
+    seen = []
+    routes = {"/call": (200, {"schema_version": 1, "text": "Result", **receipt})}
+    client = hub_apps.HubAppsClient(
+        "slk_fixture", url="https://example.test/apps", opener=_opener(routes, seen)
+    )
+    with pytest.raises(hub_apps.HubAppsError) as refused:
+        client.call("notes", "NOTES_SEND_MESSAGE", {})
+    assert refused.value.reason == "unavailable"
+    assert len(seen) == 1
 
 
 def test_the_client_sends_the_accounts_key_and_reads_refusal_reasons():
@@ -407,7 +433,7 @@ def _tools(root: Path, catalog: dict[str, Any], *, mode: str, surface: _Surface)
         mode=mode,
         yes=False,
         cfg=AppConfig(model="test-model"),
-        connector_mcp=[bind_hub_catalog(catalog)],
+        connector_mcp=[catalog if "plugin" in catalog else bind_hub_catalog(catalog)],
     )
 
 
@@ -428,6 +454,43 @@ def test_a_tested_apps_read_runs_without_asking(tmp_path: Path, client):
     assert client.calls == [("mail", "MAIL_FETCH_MESSAGES", {"query": "Αθήνα"})]
     assert surface.requests == []
     assert "MCP_UNTRUSTED_TEXT" in result["text"] and "Γεια" in result["text"]
+
+
+def test_owl_readme_requires_a_selected_account_and_respects_exclusions(
+    tmp_path: Path, client, monkeypatch
+):
+    hub_apps._tools_cache.clear()
+    app = "github"
+    listing = _listing(app, tested=True)
+    listing["tools"][0]["input_schema"]["properties"] = {
+        "repo": {"type": "string"},
+        "path": {"type": "string"},
+    }
+    client._listings[app] = listing
+    entry = {"app": app, "id": "ca_readme", "status": "active", "selected": False}
+    for connections in ([], [entry]):
+        client._connections = connections
+        assert hub_apps.load_hub_catalogs(client)[0] == []
+    entry["selected"] = True
+    assert hub_apps.load_hub_catalogs(client, exclude=frozenset({app}))[0] == []
+    assert not client.tool_reads and not client.calls
+
+    args = {"repo": "octocat/Hello-World", "path": "README"}
+    for name in ("existing", "fresh"):
+        root = tmp_path / name
+        root.mkdir()
+        [catalog], _ = hub_apps.load_hub_catalogs(client)
+        surface = _Surface(allow=False)
+        tools = _tools(root, catalog, mode="review", surface=surface)
+        result = tools[connector_tool_name("hub.github", "GITHUB_READ")].run(args)
+        assert "MCP_UNTRUSTED_TEXT" in result["text"]
+        assert not surface.requests and client.last_connection == entry["id"]
+    assert client.calls == [(app, "GITHUB_READ", args)] * 2
+    with monkeypatch.context() as legacy:
+        legacy.setattr(client, "connections", lambda: {"connections": [entry]})
+        assert hub_apps.load_hub_catalogs(client)[0] == []
+    entry["selected"] = False
+    assert hub_apps.load_hub_catalogs(client)[0] == []
 
 
 def test_work_executes_using_the_account_bound_during_discovery(tmp_path: Path, client):

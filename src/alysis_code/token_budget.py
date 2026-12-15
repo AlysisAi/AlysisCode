@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import math
 import re
+import threading
+from collections import OrderedDict
+from collections.abc import Hashable
 from functools import lru_cache
 
 from .computer_use_attribution import encoder_acquisition
@@ -27,6 +31,31 @@ def _token_encoder() -> object | None:
             return None
 
 
+_warming = threading.Event()
+
+# Context reporting, budgeting and compaction count the same serialized tool
+# definitions and messages many times. Keep only a digest and its exact count.
+# The offline estimate during warmup must never replace a real encoder count.
+_COUNT_CACHE_SIZE = 512
+_counts: OrderedDict[tuple[object, bytes], int] = OrderedDict()
+_counts_lock = threading.Lock()
+
+
+def warm_token_encoder() -> None:
+    """Let ACP use the offline estimate while the first vocabulary loads."""
+    if _warming.is_set() or _token_encoder.cache_info().currsize:
+        return
+
+    def load() -> None:
+        try:
+            _token_encoder()
+        finally:
+            _warming.clear()
+
+    _warming.set()
+    threading.Thread(target=load, name="alysis-token-encoder", daemon=True).start()
+
+
 def _fallback_estimate_tokens(text: str) -> int:
     pieces = _TOKEN_LIKE_RE.findall(text)
     if not pieces:
@@ -45,12 +74,27 @@ def estimate_tokens(text: str) -> int:
     if not text:
         return 0
 
-    encoder = _token_encoder()
+    encoder = None if _warming.is_set() else _token_encoder()
     if encoder is not None:
+        key = None
+        if len(text) >= 256 and isinstance(encoder, Hashable):
+            digest = hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).digest()
+            key = encoder, digest
+            with _counts_lock:
+                cached = _counts.get(key)
+                if cached is not None:
+                    _counts.move_to_end(key)
+                    return cached
         try:
-            return len(encoder.encode(text))  # type: ignore[attr-defined]
+            count = len(encoder.encode(text))  # type: ignore[attr-defined]
         except Exception:
-            pass
+            return _fallback_estimate_tokens(text)
+        if key is not None:
+            with _counts_lock:
+                _counts[key] = count
+                if len(_counts) > _COUNT_CACHE_SIZE:
+                    _counts.popitem(last=False)
+        return count
 
     return _fallback_estimate_tokens(text)
 
@@ -90,16 +134,33 @@ def trim_text_to_budget(text: str, max_tokens: int) -> tuple[str, bool]:
     return candidate, True
 
 
-def compute_input_budget(cap: object, safety_margin: int = 512) -> int:
+def input_window(cap: object, *, headroom: int = 0, safety_margin: int = 0) -> int:
+    """Apply input-only limits separately from the space shared with generation."""
+    window = int(getattr(cap, "context_window_tokens", 8192)) - headroom
+    provider = getattr(cap, "provider_max_input_tokens", None)
+    if type(provider) is int and provider > 0:
+        window = min(window, provider)
+    # An input-only plan already has its own counting margin.
+    window -= max(0, int(safety_margin))
+    plan = getattr(cap, "max_input_tokens", None)
+    if type(plan) is int and plan > 0:
+        window = min(window, plan - getattr(cap, "input_counting_margin", 0))
+    return max(1, window)
+
+
+def compute_input_budget(
+    cap: object, safety_margin: int = 512, *, requested_output_tokens: int | None = None
+) -> int:
+    """Budget history without promising the maximum possible response on every turn.
+
+    Leave up to 5% of the shared window for generation. A smaller request or grant
+    needs less room. The transport must fit actual generation to the remaining window.
+    """
     context = int(getattr(cap, "context_window_tokens", 8192))
-    output = int(getattr(cap, "max_output_tokens", 2048))
-    if output >= context > 0:
-        # Shared-window metadata (e.g. the Kimi Code ids, where max_tokens may
-        # be raised up to the full context): there is no fixed output
-        # reservation, so subtracting the whole window would leave the 512-token
-        # floor as the input budget on a 1M-context model — the fresh-session
-        # "context: 0% left" footer bug. Reserve a conservative response
-        # allowance instead of the entire window.
-        output = min(output, max(4096, context // 8))
-    budget = context - output - max(0, int(safety_margin))
-    return max(512, budget)
+    output = int(
+        getattr(cap, "effective_max_output_tokens", getattr(cap, "max_output_tokens", 2048))
+    )
+    if type(requested_output_tokens) is int and requested_output_tokens > 0:
+        output = min(output, requested_output_tokens)
+    headroom = min(max(0, output), (context + 19) // 20)
+    return input_window(cap, headroom=headroom, safety_margin=safety_margin)

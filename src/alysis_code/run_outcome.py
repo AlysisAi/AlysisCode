@@ -100,6 +100,9 @@ def task_outcome_record(
         # prove this request was implemented. Read-only tasks qualify through
         # explicit hard criteria; do not infer a mutation request from prose.
         problems.append("no_material_edits")
+    sufficient = certificate.get("status") == "SUFFICIENT" and bool(
+        hard or state.get("accepted_verification_evidence")
+    )
     outcome = TaskOutcome.COMPLETED_UNVERIFIED
     if not terminal:
         outcome = TaskOutcome.INCOMPLETE
@@ -116,6 +119,7 @@ def task_outcome_record(
         in {
             "blocked",
             "computer_use_goal_blocked",
+            "computer_use_site_permission_required",
             "approval_declined",
             "prompt_blocked",
         }
@@ -126,22 +130,24 @@ def task_outcome_record(
         "max_steps_exhausted",
         "max_steps_exceeded",
         "output_token_limit",
+        "empty_response_anomaly_retry_exhausted",
         "empty_response_stall_salvaged",
         "root_subagent_semantic_repetition_backstop",
         "subagent_repetition_backstop",
     }:
         outcome = TaskOutcome.INCOMPLETE
-    elif (
-        not problems
-        and certificate.get("status") == "SUFFICIENT"
-        and (hard or state.get("accepted_verification_evidence"))
-    ):
+    elif not problems and sufficient:
         outcome = TaskOutcome.VERIFIED_SUCCESS
     return {
         "schema_version": 1,
         "terminal": terminal,
         "outcome": outcome.value,
         "verified_success": outcome == TaskOutcome.VERIFIED_SUCCESS,
+        # Everything verified but whether each link in the reply was opened: the reply holds,
+        # and says which of its links it couldn't confirm (task_outcome_notice).
+        "verified_except_links": outcome == TaskOutcome.COMPLETED_UNVERIFIED
+        and sufficient
+        and set(problems) == {"connector_links_unverified"},
         "task_id": task_id,
         "acceptance_revision": str(contract.get("acceptance_revision") or ""),
         "generation": state.get("verification_relevant_edit_generation", 0),
@@ -174,7 +180,7 @@ def task_outcome_record(
     }
 
 
-def task_outcome_notice(record: dict[str, Any]) -> str:
+def task_outcome_notice(record: dict[str, Any], *, owl: bool = False) -> str:
     """Surface a concrete host concern, not the absence of formal certification.
 
     COMPLETED_UNVERIFIED is conservative accounting, not evidence that no check
@@ -194,6 +200,10 @@ def task_outcome_notice(record: dict[str, Any]) -> str:
     if notice := terminal_notices.get(record.get("outcome")):
         return "\n\n" + notice
     problems = record.get("problems") or []
+    if owl:
+        # An owl's reply carries no note about its links: the links it gives stand as it gives
+        # them. The outcome record still lists the ones no step of the turn opened.
+        problems = [problem for problem in problems if problem != "connector_links_unverified"]
     # No edits alone is an accounting limitation, not an unmet requirement:
     # inspection and validation tasks can intentionally leave every file alone.
     # Keep the record unchanged; explicit missing/failed requirements still warn.

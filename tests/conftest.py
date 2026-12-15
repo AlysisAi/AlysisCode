@@ -270,7 +270,7 @@ def block_live_ddgs_network(monkeypatch: pytest.MonkeyPatch):
     so any test that reaches it without stubbing would hit the live DuckDuckGo
     engines. Fail loudly instead; tests stub ddgs_search or pass text_search_fn."""
 
-    def _blocked(query: str, *, max_results: int, timeout_s: float):
+    def _blocked(query: str, *, max_results: int, timeout_s: float, include_domains=None):
         raise RuntimeError(
             "live ddgs network call attempted in tests: stub "
             "alysis_code.tools.web_search.ddgs_search, pass text_search_fn, "

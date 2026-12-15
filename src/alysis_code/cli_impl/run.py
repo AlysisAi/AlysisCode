@@ -576,6 +576,7 @@ def run(
                 surface=_patchable("_make_rich_surface", _make_rich_surface)(console=console),
                 non_interactive=non_interactive,
                 usage_role="run",
+                manage_cli_plan_limits=True,
                 subagents_enabled=effective.subagents_enabled,
                 # Desktop Chat owns a persistent conversation and may contain
                 # ordinary questions. Keep strict one-shot apply/verify gates

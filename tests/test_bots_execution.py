@@ -673,3 +673,26 @@ def test_research_guidance_reaches_chat_turns_and_computer_work():
 
     assert RESEARCH_GUIDANCE in PROMPT
     assert "keep searching until that many are supported" in RESEARCH_GUIDANCE
+
+
+def test_execution_exit_publishes_worker_failure_code(study, monkeypatch):
+    from alysis_code.bots import execution
+
+    store, task, manager, _ = study
+    runtime = BotRuntime(store, "owner", lambda _: ClientFixture([]), desktop_computers=manager)
+    runtime.run(task, runtime.task_token(task["id"]))
+    create = execution.create_session
+
+    def failing_session(**kwargs):
+        session = create(**kwargs)
+        monkeypatch.setattr(session, "run_turn", lambda *a, **kw: 1)
+        return session
+
+    monkeypatch.setattr(execution, "create_session", failing_session)
+    runtime.run(runtime.background.claim(), runtime.task_token(task["id"]), background=True)
+    failed = store.task("owner", task["id"])
+    assert failed["status"] == "failed" and not failed["error"]
+    assert failed["failure"]["kind"] == "unknown"
+    event = failed["events"][-1]
+    assert event["kind"] == "worker.failed" and event["data"]["code"] == "worker_failed"
+    assert event["data"]["message_id"] == task["id"] and "text" not in event["data"]

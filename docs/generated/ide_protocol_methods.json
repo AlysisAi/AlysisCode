@@ -136,6 +136,7 @@
         "workspace_trusted",
         "host_capabilities",
         "reasoning_trace",
+        "provider_request_phase_version",
         "task_output_directory"
       ]
     },
@@ -204,7 +205,8 @@
         "message"
       ],
       "optional_params": [
-        "instruction"
+        "instruction",
+        "expected_job_id"
       ]
     },
     "chat.steer.take": {

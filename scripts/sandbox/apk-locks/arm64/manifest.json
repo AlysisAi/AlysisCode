@@ -776,23 +776,23 @@
     },
     {
       "name": "openssl-4.0-libcrypto",
-      "version": "4.0.3-r0",
+      "version": "4.0.4-r0",
       "architecture": "aarch64",
-      "installed_checksum": "Q1VDU2p/xzkoqMaDjORo0QSfnWsSM=",
-      "filename": "openssl-4.0-libcrypto-4.0.3-r0.apk",
-      "url": "https://apk.cgr.dev/chainguard/aarch64/openssl-4.0-libcrypto-4.0.3-r0.apk",
-      "size": 2153804,
-      "sha256": "3ba4bfe7211bd50be6e98f39e31047269d792bfe5cece7e7dd3fb7fee97bd961"
+      "installed_checksum": "Q1k5kUlKIz/MKmYnCp8H5Z+XHkXto=",
+      "filename": "openssl-4.0-libcrypto-4.0.4-r0.apk",
+      "url": "https://apk.cgr.dev/chainguard/aarch64/openssl-4.0-libcrypto-4.0.4-r0.apk",
+      "size": 2177552,
+      "sha256": "b88db2d6781d7910c06e5f326607b23add34ba26078a79c63f4241a0410b3642"
     },
     {
       "name": "openssl-4.0-libssl",
-      "version": "4.0.3-r0",
+      "version": "4.0.4-r0",
       "architecture": "aarch64",
-      "installed_checksum": "Q1yIJ6aXTdGY3eQOr+VkZLd9CXAck=",
-      "filename": "openssl-4.0-libssl-4.0.3-r0.apk",
-      "url": "https://apk.cgr.dev/chainguard/aarch64/openssl-4.0-libssl-4.0.3-r0.apk",
-      "size": 529509,
-      "sha256": "a7e6496d599bd97789811d6efa577b3a437e049d55d69bde8c8c36766c23a209"
+      "installed_checksum": "Q1QImuH1Dsf+DtuKCEDvEXmfQDROQ=",
+      "filename": "openssl-4.0-libssl-4.0.4-r0.apk",
+      "url": "https://apk.cgr.dev/chainguard/aarch64/openssl-4.0-libssl-4.0.4-r0.apk",
+      "size": 555383,
+      "sha256": "bb183cc600fcade1f6a9fb4d8b18e7634774c076cd46eb9553a0028aba5db39c"
     },
     {
       "name": "openssl-provider-legacy-allowed",
@@ -994,5 +994,12 @@
       "size": 61800,
       "sha256": "1277ef82875509ef84b1fade06ef7b2e76486a4613605c5570d9d28588ed0a6f"
     }
-  ]
+  ],
+  "signed_index_refresh": {
+    "sha256": "ff14ab6e6e398279f8e6c1126c0cfc54974aa44d4667ab01136697ca41dcef3e",
+    "packages": [
+      "openssl-4.0-libcrypto",
+      "openssl-4.0-libssl"
+    ]
+  }
 }

@@ -55,6 +55,8 @@ from ..bots.compute import (
     validate_command,
     validate_transfer,
 )
+from ..llm.managed_gateway_tls import managed_computers_trust
+from .work import DesktopWork
 
 NAME = "alysis-cloud"
 STATES = frozenset({"running", "stopped", "paused", "transitioning", "missing", "unknown"})
@@ -151,11 +153,29 @@ class CloudComputers:
     def __init__(self, service: CloudService, *, transport: httpx.BaseTransport | None = None):
         self._service = service
         self._base = service.url.rstrip("/")
+        self.work = DesktopWork(self._report_work)
         self.scope = self._base + "/v1/computers"
-        self._client = httpx.Client(transport=transport, follow_redirects=False, trust_env=False)
+        # On Azure the Cloud server's traffic crosses the platform's TLS-inspecting egress proxy:
+        # the first-party service is verified against the public roots plus the proxy's attested
+        # root, never with verification off (llm/managed_gateway_tls.py).
+        trust = managed_computers_trust(self.scope) if transport is None else None
+        self._tls = trust.context if trust is not None else None
+        tls = {"verify": self._tls} if self._tls is not None else {}
+        self._client = httpx.Client(
+            transport=transport, follow_redirects=False, trust_env=False, **tls
+        )
 
     def close(self):
+        self.work.close()
         self._client.close()
+
+    def _report_work(self, allocation, start, end):
+        self._asked(
+            "POST",
+            "/v1/work",
+            body={"allocation": allocation, "start_ms": start, "end_ms": end},
+            timeout=2,
+        )
 
     @property
     def _headers(self):
@@ -226,6 +246,7 @@ class CloudComputers:
         if not isinstance(resource, str) or not _ID.fullmatch(resource) or state not in STATES:
             raise ComputeError("The Cloud service returned an invalid computer.")
         raw = raw if isinstance(raw, str) and len(raw) <= 64 else state
+        self.work.observed(identity.bot_id, identity.allocation_id, state == "running")
         return resource, ComputerStatus(state, raw, "memory")
 
     # The provider ----------------------------------------------------------------------------
@@ -266,6 +287,7 @@ class CloudComputers:
         identity = self._owned(ref)
         value = self._asked("GET", self._path(identity))
         if value is None:
+            self.work.observed(identity.bot_id, identity.allocation_id, False)
             return ComputerStatus("missing", "missing")
         resource, status = self._status(value, identity)
         if resource != ref.resource_id:
@@ -276,6 +298,7 @@ class CloudComputers:
         identity = self._owned(ref)
         value = self._asked(method, self._path(identity, *rest), timeout=CHANGE_SECONDS)
         if value is None:
+            self.work.observed(identity.bot_id, identity.allocation_id, False)
             return ComputerStatus("missing", "missing")
         try:
             return self._status(value, identity)[1]
@@ -388,12 +411,15 @@ class CloudComputers:
         scheme = "wss" if self._base.startswith("https:") else "ws"
         url = scheme + self._base[self._base.index(":") :] + self._path(identity, "exec")
 
+        tls = {"ssl": self._tls} if self._tls is not None and scheme == "wss" else {}
+
         def open_channel():
             if not valid():
                 raise ComputeUncertain("Computer stream ownership ended.")
             websocket = connect(
                 url,
                 additional_headers=self._headers,
+                **tls,
                 proxy=None,
                 open_timeout=10,
                 close_timeout=2,

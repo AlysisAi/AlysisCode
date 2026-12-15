@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from ..agent.plan_state import PLAN_UPDATED_EVENT
 from ..surface.events import (
     ApprovalReviewed,
     ConfigFormRequest,
@@ -138,6 +139,7 @@ class ProtocolPayloadEvent:
 class ProtocolEventSurface(NoopSurface):
     host_managed_approvals = True
     canonical_message_tool_events = True
+    supports_activity_metadata = True
 
     def __init__(
         self,
@@ -152,10 +154,12 @@ class ProtocolEventSurface(NoopSurface):
         reasoning_trace_events: bool = False,
         emit_transient: Callable[[dict[str, Any]], None] | None = None,
         computer_use_evidence_version: int | None = None,
+        emit_provider_request_phase: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self._base_context = context
         self._emit_message = emit
         self._emit_transient = emit_transient
+        self._emit_provider_request_phase = emit_provider_request_phase
         self.computer_use_evidence_version = (
             1
             if type(computer_use_evidence_version) is int and computer_use_evidence_version == 1
@@ -283,6 +287,39 @@ class ProtocolEventSurface(NoopSurface):
             context=context if context is not None else self.context,
             redact_payload=False,
         )
+
+    def bind_main_provider_request_phases(self) -> Callable[[str], None] | None:
+        sink = self._emit_provider_request_phase
+        context = self.context
+        if sink is None or not context.job_id:
+            return None
+        # The provider may execute a streaming callback in another thread.
+        # Bind once on the owning thread, and serialize a request's transitions.
+        request_id = uuid.uuid4().hex
+        lock = threading.Lock()
+        last_phase = ""
+
+        def publish(phase: str) -> None:
+            nonlocal last_phase
+            with lock:
+                if phase not in {
+                    "": ("started",),
+                    "started": ("output_started", "settled"),
+                    "output_started": ("settled",),
+                }.get(last_phase, ()):
+                    return
+                last_phase = phase
+                sink(
+                    self.transient_envelope(
+                        ProtocolPayloadEvent(
+                            "provider_request_phase",
+                            {"version": 1, "request_id": request_id, "phase": phase},
+                        ),
+                        context=context,
+                    )
+                )
+
+        return publish
 
     def bind_computer_use_evidence_emitter(self) -> Callable[[dict[str, object]], None]:
         # Capture on the owning thread. Provider transport runs in a joined worker;
@@ -470,6 +507,7 @@ class ProtocolEventSurface(NoopSurface):
                 # Keep the exact declared action and safe target from the start.
                 # Completion has no arguments and must not turn a create into a
                 # generic operation. Raw tool arguments are never retained here.
+                # A command's exit code and outcome travel as typed metadata; hosts word them.
                 self.emit_activity(
                     replace(
                         activity,
@@ -582,6 +620,40 @@ class ProtocolEventSurface(NoopSurface):
         if outcome:
             payload["outcome"] = outcome
         self._emit_event(ProtocolPayloadEvent(REPLY_CHECK_EVENT_TYPE, payload))
+
+    def emit_owl_progress_note(self, kind: str, text: str) -> None:
+        self._emit_event(ProtocolPayloadEvent("owl_progress_note", {"kind": kind, "text": text}))
+
+    def emit_owl_model_retry(self) -> None:
+        self._emit_event(ProtocolPayloadEvent("owl_model_retry", {}))
+
+    def emit_owl_file_receipt(self, name: str, receipt: dict[str, Any]) -> None:
+        self._emit_event(ProtocolPayloadEvent("owl_file_receipt", {"name": name, **receipt}))
+
+    def emit_owl_tool_receipt(
+        self,
+        call_id: str,
+        operation: str,
+        cause: str | None,
+        uncertain: bool,
+        host_receipt: dict[str, Any] | None = None,
+    ) -> None:
+        self._emit_event(
+            ProtocolPayloadEvent(
+                "owl_tool_receipt",
+                {
+                    "call_id": call_id,
+                    "operation": operation,
+                    "cause": cause,
+                    "uncertain": uncertain,
+                    **({"host_receipt": host_receipt} if host_receipt is not None else {}),
+                },
+            )
+        )
+
+    def emit_plan_updated(self, payload: Mapping[str, Any]) -> None:
+        """The session's plan changed, was restored or was cleared (``agent.plan_state``)."""
+        self._emit_event(ProtocolPayloadEvent(PLAN_UPDATED_EVENT, dict(payload)))
 
     def emit_approval_reviewed(
         self,

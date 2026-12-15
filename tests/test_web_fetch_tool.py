@@ -10,6 +10,41 @@ import pytest
 import alysis_code.tools.web as web_mod
 
 
+@pytest.mark.parametrize("prefix", ["64:ff9b::", "::ffff:"])
+@pytest.mark.parametrize(
+    "destination",
+    [
+        "8.8.8.8",
+        "10.0.0.1",
+        "127.0.0.1",
+        "169.254.169.254",
+        "192.168.1.1",
+        "100.64.0.1",
+        "224.1.1.1",
+        "240.0.0.1",
+    ],
+)
+def test_owl_translated_fetch_checks_ipv4_on_literals_and_dns(prefix, destination):
+    address = prefix + destination
+    for url in (f"https://[{address}]/", "https://vite.dev/"):
+
+        def validate(url=url):
+            web_mod._validate_fetch_target(url, resolver=lambda *_: ["1.1.1.1", address])
+
+        if destination == "8.8.8.8":
+            validate()
+        else:
+            with pytest.raises(web_mod.WebFetchError):
+                validate()
+
+
+def test_owl_local_use_translation_stays_blocked():
+    with pytest.raises(web_mod.WebFetchError):
+        web_mod._validate_fetch_target(
+            "https://vite.dev/", resolver=lambda *_: ["64:ff9b:1::808:808"]
+        )
+
+
 def test_web_fetch_html_extracts_title_and_readable_text(monkeypatch: pytest.MonkeyPatch) -> None:
     def fake_resolver(_host: str, _port: int) -> list[str]:
         return ["93.184.216.34"]
@@ -42,6 +77,49 @@ def test_web_fetch_html_extracts_title_and_readable_text(monkeypatch: pytest.Mon
     assert "ignored()" not in out["content"]
     assert out["truncated"] is False
     assert out["backend"] == "httpx"
+
+
+@pytest.mark.parametrize(
+    ("target", "fragment"),
+    [
+        ('<h2 id="東京">', "%E6%9D%B1%E4%BA%AC"),
+        ("<a name='τιμές'></a>", "τιμές"),
+        ('<div title="x > y" id="a&amp;b">', "a%26b"),
+    ],
+)
+def test_fetch_starts_at_a_linked_section_before_clipping(monkeypatch, target, fragment):
+    monkeypatch.setattr(web_mod, "_resolve_host_addresses", lambda *_: ["93.184.216.34"])
+    url = "https://docs.example.com/guide?q=1"
+
+    def handler(request):
+        assert str(request.url) == url
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/html; charset=utf-8"},
+            text=f"<head><title>Guide</title></head><script>{target}wrong</script>\n"
+            f"<p>{'intro ' * 60}</p>\n<section>{target}Διαδρομές</section>",
+        )
+
+    transport = httpx.MockTransport(handler)
+    result = web_mod.web_fetch(url=url + "#" + fragment, max_chars=32, transport=transport)
+    assert result["title"] == "Guide"
+    assert result["content"] == "Διαδρομές"
+    assert result["fragment_found"] and result["truncated"]
+    missing = web_mod.web_fetch(url=url + "#absent", max_chars=32, transport=transport)
+    assert missing["content"].startswith("intro")
+    assert not missing["fragment_found"]
+
+
+def test_link_to_first_section_does_not_report_truncation(monkeypatch):
+    monkeypatch.setattr(web_mod, "_resolve_host_addresses", lambda *_: ["93.184.216.34"])
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200, headers={"content-type": "text/html"}, text='<h2 id="start">Intro</h2>'
+        )
+    )
+    result = web_mod.web_fetch(url="https://docs.example.com/#start", transport=transport)
+    assert result["content"] == "Intro"
+    assert result["fragment_found"] and not result["truncated"]
 
 
 def test_web_fetch_preserves_valid_parenthesized_path(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -589,24 +667,65 @@ def test_web_fetch_resolver_outage_stays_unrecoverable(monkeypatch: pytest.Monke
     assert excinfo.value.recoverable is False
 
 
-def test_web_fetch_oversized_body_is_recoverable(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "opening",
+    [
+        "Η Αθήνα είναι η πρωτεύουσα της Ελλάδας.",
+        "Lyon est une commune française située au confluent du Rhône.",
+        "東京は日本の首都です。",
+    ],
+)
+def test_a_page_longer_than_the_reading_limit_is_read_from_its_start(
+    monkeypatch: pytest.MonkeyPatch, opening: str
+) -> None:
+    # A long article (a big encyclopedia page) was refused outright for being over the byte
+    # limit, so nothing of it could be read. Its start is read now, marked truncated.
+    def fake_resolver(_host: str, _port: int) -> list[str]:
+        return ["93.184.216.34"]
+
+    filler = "".join(f"<p>{opening} {number}</p>" for number in range(40_000))
+    page = (
+        f"<html><head><title>{opening[:12]}</title></head><body><main><p>{opening}</p>"
+        f"{filler}</main></body></html>"
+    ).encode()
+    assert len(page) > 1_000_000
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, headers={"content-type": "text/html; charset=utf-8"}, content=page
+        )
+
+    monkeypatch.setattr(web_mod, "_resolve_host_addresses", fake_resolver)
+    result = web_mod.web_fetch(
+        url="https://docs.example.com/huge",
+        max_chars=2000,
+        transport=httpx.MockTransport(handler),
+    )
+    assert result["status_code"] == 200
+    assert result["content"].startswith(opening)
+    assert result["truncated"] is True
+
+
+def test_a_pdf_longer_than_the_reading_limit_says_its_text_could_not_be_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A cut PDF can't be read from its start: that stays a plain, recoverable refusal.
     def fake_resolver(_host: str, _port: int) -> list[str]:
         return ["93.184.216.34"]
 
     def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(
-            200,
-            headers={"content-type": "text/html"},
-            content=b"x" * 1_100_000,
+            200, headers={"content-type": "application/pdf"}, content=b"%PDF-1.7" + b"x" * 1_100_000
         )
 
     monkeypatch.setattr(web_mod, "_resolve_host_addresses", fake_resolver)
-    with pytest.raises(web_mod.WebFetchError, match="exceeded max_bytes") as excinfo:
+    with pytest.raises(web_mod.WebFetchError, match="larger than the reading limit") as excinfo:
         web_mod.web_fetch(
-            url="https://docs.example.com/huge",
+            url="https://docs.example.com/huge.pdf",
             transport=httpx.MockTransport(handler),
+            read_pdf=True,
         )
-    # The site responded; an oversized page is URL-specific and must not
+    # The site responded; an oversized file is URL-specific and must not
     # disable web tools for the rest of the turn.
     assert excinfo.value.recoverable is True
 
@@ -885,3 +1004,36 @@ def test_web_fetch_rejects_invalid_port_values(url: str) -> None:
 def test_web_fetch_rejects_max_chars_above_cap() -> None:
     with pytest.raises(web_mod.WebFetchError, match="between 1 and 50000"):
         web_mod.web_fetch(url="https://docs.example.com/spec", max_chars=50_001)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "/go/v1/abc",
+        "//example.org/path",
+        "https://[oops",
+        "https://bad host.example",
+        "https://bad..example",
+    ],
+)
+def test_bad_addresses_are_recoverable_before_network(url, monkeypatch):
+    monkeypatch.setattr(
+        web_mod, "_resolve_host_addresses", lambda *_: pytest.fail("unexpected DNS")
+    )
+    with pytest.raises(web_mod.WebFetchError) as caught:
+        web_mod.web_fetch(url=url)
+    assert caught.value.recoverable
+    assert "(missing)" not in str(caught.value)
+    if url.startswith("/"):
+        assert "https://" in str(caught.value)
+
+
+def test_fetch_an_international_search_result(monkeypatch):
+    monkeypatch.setattr(web_mod, "_resolve_host_addresses", lambda *_: ["93.184.216.34"])
+
+    def read(request):
+        assert request.headers["host"].encode() == request.url.raw_host
+        return httpx.Response(200, text="記事")
+
+    result = web_mod.web_fetch(url="https://例子.测试/新闻", transport=httpx.MockTransport(read))
+    assert result["content"] == "記事"

@@ -27,7 +27,7 @@ from alysis_code.provider_auth.base import ProviderAuthError
 from alysis_code.reasoning_contracts import ALWAYS_ON, UNKNOWN_CONTRACT, reasoning_contract_for
 
 EFFORTS = ("low", "high", "max")
-ROUTES = (("alysis", "glm-5.3", 16_384), ("together", "zai-org/GLM-5.3", 131_072))
+ROUTES = (("alysis", "glm-5.3", 131_072), ("together", "zai-org/GLM-5.3", 131_072))
 
 
 @pytest.fixture(autouse=True)

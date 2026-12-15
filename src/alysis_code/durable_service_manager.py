@@ -547,6 +547,11 @@ class DurableServiceManager:
                 urls.extend(url for url in registered if isinstance(url, str))
         return tuple(urls)
 
+    def is_running(self, service_id: str) -> bool:
+        """Read process identity and liveness without refreshing readiness or metadata."""
+        metadata = self._read_metadata(service_id)
+        return bool(metadata and all(self._metadata_process_alive(metadata)))
+
     def list_active(self) -> list[dict[str, Any]]:
         if not self.state_dir.exists():
             return []

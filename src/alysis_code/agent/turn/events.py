@@ -105,6 +105,7 @@ def _emit_tool_call_completed_event(
     call_id: str,
     success: bool,
     result: Any,
+    activity_metadata: dict[str, Any] | None = None,
     worker_id: str | None = None,
     role: str | None = None,
 ) -> None:
@@ -116,4 +117,9 @@ def _emit_tool_call_completed_event(
             _event_preview(result),
             worker_id=worker_id,
             role=role,
+            **(
+                {"activity_metadata": activity_metadata}
+                if activity_metadata and getattr(surface, "supports_activity_metadata", False)
+                else {}
+            ),
         )

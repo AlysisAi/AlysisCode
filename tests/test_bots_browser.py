@@ -673,6 +673,37 @@ def test_large_page_navigation_race_does_not_misattribute_text(lab):
         lab.call()
 
 
+def test_a_page_observation_names_the_browser_its_computer_runs(lab):
+    # A computer that declares its browser application has every page it shows say which, so an
+    # answer about where a page was opened has a receipt behind it.
+    lab.factory_hook = lambda executor, cancel: setattr(executor, "application", "Google Chrome")
+    observed = lab.call("browser_navigate", {"url": "https://example.org/el"})
+    assert observed["source_kind"] == "page_observation"
+    assert observed["browser"] == "Google Chrome"
+    # Ahead of the page itself, so a preview of a large page still names it.
+    keys = list(observed)
+    assert keys.index("browser") < keys.index("pages")
+    assert lab.call(request=task("bot-a", "task-a"))["browser"] == "Google Chrome"
+    # One that declares none is not given a name.
+    other = Harness()
+    try:
+        assert "browser" not in other.call()
+    finally:
+        other.adapter.close()
+
+
+def test_the_cloud_computers_browser_is_named_as_the_one_its_worker_runs():
+    from alysis_code.bots import cloud_browser_worker
+    from alysis_code.bots.cloud_browser import (
+        BROWSER_APPLICATION,
+        BROWSER_EXECUTABLE,
+        CloudBrowser,
+    )
+
+    assert CloudBrowser.application == BROWSER_APPLICATION
+    assert cloud_browser_worker.BROWSER_EXECUTABLE == BROWSER_EXECUTABLE
+
+
 def test_idle_reaping_only_closes_unclaimed_and_viewing_does_not_extend_lifetime(lab):
     lab.call()
     other = task("bot-b", "task-b")
@@ -1312,6 +1343,44 @@ def test_visual_action_rechecks_website_authority(lab):
     assert not any(c[0] == "visual-click" for c in lab.executors[0].browser.calls)
 
 
+def test_an_older_browser_omitting_the_section_can_show_but_not_target_the_image(lab):
+    from alysis_code.bots.browser import BrowserInputNotSent
+
+    browser = install_visual_fixture(lab)
+    browser.data["strings"][0] = PREVIEW + "#details"
+    image = lab.adapter.call(task(), "browser_screenshot", {}, token(), image_input=True)
+    assert image.image_url.startswith("data:image/png;base64,")
+    assert "frame" not in image.observation
+    assert image.observation["image"]["kind"] == "viewport"
+    assert image.observation["image"]["read_only"]
+    assert lab.adapter._computers["bot-a"].visual_frame is None
+    with pytest.raises(BrowserInputNotSent):
+        lab.adapter.call(
+            task(),
+            "browser_visual_click",
+            {"source_id": image.observation["source_id"], "x": 1, "y": 1},
+            token(),
+            image_input=True,
+        )
+    assert not any(c[0] == "visual-click" for c in browser.calls)
+
+
+def test_older_browser_changing_sections_during_capture_is_stale(lab):
+    browser = install_visual_fixture(lab)
+    browser.data["strings"][0] = PREVIEW + "#before"
+    capture = browser.capture_visual_frame
+
+    def move(*args, **kwargs):
+        frame = capture(*args, **kwargs)
+        browser.data["strings"][0] = PREVIEW + "#after"
+        return frame
+
+    browser.capture_visual_frame = move
+    with pytest.raises(ValueError, match="frame changed"):
+        lab.adapter.call(task(), "browser_screenshot", {}, token(), image_input=True)
+    assert lab.adapter._computers["bot-a"].visual_frame is None
+
+
 @pytest.mark.parametrize("changed", ["url", "command_generation"])
 def test_screenshot_must_match_observed_document_and_ownership(lab, changed):
     browser = install_visual_fixture(lab)
@@ -1465,7 +1534,7 @@ def test_detached_page_invalidates_references_without_replaying_input(lab, sibli
         raise BrowserPageUnavailableError("Target detached during input")
 
     browser.click = detached_click
-    with pytest.raises(ValueError, match="Do not repeat"):
+    with pytest.raises(ValueError, match="may have been sent"):
         lab.call("browser_click", dict(source_id=original["source_id"], node=6))
     assert sum(c[0] == "click" for c in browser.calls) == 1
     assert executor.closed is (not siblings)
@@ -1552,7 +1621,7 @@ def test_failed_step_keeps_a_responsive_browser_and_its_pages(lab, monkeypatch):
     with pytest.raises(BrowserObservationExpired, match="browser is still open") as failure:
         lab.call("browser_navigate", {"url": "https://example.com/attachment"})
     assert "private upstream detail" not in str(failure.value)
-    assert "do not repeat" in str(failure.value)
+    assert "may have been sent" in str(failure.value)
     assert not executor.closed
     assert recorded == [("browser_step_failed", "BrowserError", {"tool": "browser_navigate"})]
     monkeypatch.undo()
@@ -1790,6 +1859,86 @@ def test_dom_review_still_rejects_content_or_target_changes(lab, change):
     assert not any(c[0] == "click" for c in browser.calls)
 
 
+def _live_change(data, change):
+    """A live page changing far from the control while a person decides on an approval."""
+    nodes = data["documents"][0]["nodes"]
+    strings = data["strings"]
+
+    def add(parent, kind, name, value=-1):
+        for key, item in (("parentIndex", parent), ("nodeType", kind), ("nodeName", name),
+                          ("nodeValue", value), ("attributes", [])):  # fmt: skip
+            nodes[key].append(item)
+        nodes["backendNodeId"].append(max(nodes["backendNodeId"]) + 1)
+        data["documents"][0]["layout"]["nodeIndex"].append(len(nodes["parentIndex"]) - 1)
+        return len(nodes["parentIndex"]) - 1
+
+    def string(text):
+        strings.append(text)
+        return len(strings) - 1
+
+    if change == "clock":
+        add(3, 3, 8, string("02:41 · Τρίτη 星期二"))
+    elif change == "advert":
+        nodes["attributes"][3] = [string("style"), string("transform: translateX(37px)")]
+    elif change == "feed":
+        item = add(3, 1, string("DIV"))
+        add(item, 3, 8, string("Νέο άρθρο · 新文章 · Yeni haber"))
+    else:
+        strings[1] = "(3) Synthetic page"
+
+
+@pytest.mark.parametrize("change", ["clock", "advert", "feed", "title"])
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [("browser_click", {"node": 6}), ("browser_type", {"node": 5, "text": "上海 明天 天气"})],
+)
+def test_an_approved_step_goes_through_while_a_live_page_changes_elsewhere(lab, change, tool, args):
+    # A person takes a while to decide. A live page changes meanwhile far from the control: its
+    # clock ticks, an advert animates, a feed adds an item, the tab's title counts. The step
+    # still does exactly what was approved, so it is sent.
+    source = lab.call()["source_id"]
+    browser = lab.executors[0].browser
+    released = []
+
+    def review(*arguments):
+        _live_change(browser.data, change)
+        return SimpleNamespace(release=lambda: released.append(True))
+
+    result = lab.adapter.call(
+        task(), tool, {"source_id": source, **args}, token(), review_action=review
+    )
+    assert result["action"]["dispatched"] is True
+    sent = next(c for c in browser.calls if c[0] in {"click", "type"})
+    assert sent[-1]["expected_backend_node_id"] == (107 if tool == "browser_click" else 106)
+    assert not released
+
+
+@pytest.mark.parametrize("change", ["where it leads", "a field elsewhere", "an added field"])
+def test_a_change_to_what_the_step_does_or_sends_still_refuses_it(lab, change):
+    # What a click can send is the page's fields, in a form or not; where it leads is its own.
+    source = lab.call()["source_id"]
+    browser = lab.executors[0].browser
+
+    def review(*arguments):
+        data = browser.data
+        nodes = data["documents"][0]["nodes"]
+        if change == "where it leads":
+            data["strings"] += ["formaction", "https://other.example.net/pay"]
+            nodes["attributes"][6] = [len(data["strings"]) - 2, len(data["strings"]) - 1]
+        elif change == "a field elsewhere":
+            data["strings"][12] = "4242 4242 4242 4242"
+        else:
+            nodes["inputValue"]["index"].append(4)
+            nodes["inputValue"]["value"].append(12)
+            data["documents"][0]["layout"]["nodeIndex"].append(4)
+
+    with pytest.raises(ValueError, match="changed during action review"):
+        lab.adapter.call(
+            task(), "browser_click", {"source_id": source, "node": 6}, token(), review_action=review
+        )
+    assert not any(c[0] == "click" for c in browser.calls)
+
+
 def test_changing_visual_page_switches_to_dom_and_bounds_failed_input(lab):
     from alysis_code.bots.browser import BrowserInteractionStalled, BrowserObservationExpired
     from alysis_code.ide.managed_browser import BrowserStaleFrameError
@@ -1886,3 +2035,35 @@ def test_stalled_review_returns_unused_approval_before_handoff(lab):
             )
         assert released == list(range(attempt + 1))
     assert not any(c[0] == "click" for c in lab.executors[0].browser.calls)
+
+
+@pytest.mark.parametrize("pending", [True, False], ids=["still loading", "loaded"])
+def test_an_opened_page_that_had_not_finished_loading_says_so(lab, monkeypatch, pending):
+    lab.call()
+    executor = lab.executors[0]
+    opened = executor.browser.navigate
+
+    def navigate(owner, session_id, url, **kwargs):
+        opened(owner, session_id, url, **kwargs)
+        # What the owl computer's browser hands back: the committed page, and whether its load
+        # event was still pending when the browser's time ran out.
+        committed = {"frameId": "root", "loaderId": "loader-1"}
+        return {
+            "session_id": session_id,
+            "url": url,
+            "result": {
+                "data": {**committed, "loadEventPending": True} if pending else committed,
+                "truncated": False,
+            },
+        }
+
+    monkeypatch.setattr(executor.browser, "navigate", navigate)
+    observation = lab.call("browser_navigate", {"url": PUBLIC + "αρχική"})
+    assert observation["url"] == PUBLIC + "αρχική"
+    if pending:
+        assert observation["load_pending"] is True
+        assert observation["message"] == "The page had not finished loading when it was read."
+    else:
+        assert "load_pending" not in observation and "message" not in observation
+    # A later look reads the page as it is then, without the earlier step's state.
+    assert "load_pending" not in lab.call()

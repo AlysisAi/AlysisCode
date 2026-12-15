@@ -427,11 +427,11 @@ def test_whoami_json_reports_the_alysis_account(monkeypatch: pytest.MonkeyPatch)
     assert payload["transport"] == "https://proxy.example.test/v1"
     assert payload["profile_active"] is True
     # Local state is authoritative; plan/credits live on the account page.
-    # Derived from alysis_cloud rather than hardcoded, so moving the product
+    # Derived from alysis_cloud rather than hardcoded, so moving the account
     # site is one constant and does not require editing this assertion.
-    from alysis_code.alysis_cloud import site_host
+    from alysis_code.alysis_cloud import account_site_host
 
-    assert f"{site_host()}/account" in str(payload["detail"])
+    assert f"{account_site_host()}/account" in str(payload["detail"])
 
 
 def test_whoami_json_reports_a_disconnected_account_with_exit_zero(

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from .branding import env_get
@@ -14,7 +14,11 @@ from .litellm_static_provider import (
     BUNDLED_MODEL_CATALOG_SOURCE,
     resolve_litellm_static_metadata,
 )
-from .llm.protocols import ANTHROPIC_MESSAGES_PROTOCOL, OPENAI_RESPONSES_PROTOCOL
+from .llm.protocols import (
+    ANTHROPIC_MESSAGES_PROTOCOL,
+    GEMINI_GENERATE_CONTENT_PROTOCOL,
+    OPENAI_RESPONSES_PROTOCOL,
+)
 from .model_metadata_utils import (
     model_name_variants,
     normalize_base_url,
@@ -23,6 +27,9 @@ from .model_metadata_utils import (
     parse_positive_int,
 )
 from .provider_url import known_provider_key_from_base_url
+
+if TYPE_CHECKING:
+    from .profiles import ProfileSpec
 
 _INT_FIELDS = ("context_window_tokens", "max_output_tokens", "max_tool_count")
 _FLOAT_FIELDS = (
@@ -167,9 +174,8 @@ _CANONICAL_MODEL_METADATA: dict[str, dict[str, Any]] = {
         }
         for model in ("claude-sonnet-5-5", "claude-fable-5-2")
     },
-    # Gemini 4: one 1,048,576-token window shared by input and output. The
-    # model pages give 65,536 output tokens per request (streaming; one
-    # non-streaming request returns up to 32,768). Long decode is opt-in.
+    # Portable single-hop limits. Long decode needs a qualified native route
+    # (https://aistudio.google.com/docs/long-decode?generate-content=true).
     **{
         model: {
             "context_window_tokens": 1_048_576,
@@ -1098,12 +1104,14 @@ _OFFICIAL_PROVIDER_MODEL_METADATA: dict[str, dict[str, dict[str, Any]]] = {
         # recorded. Thinking tokens bill at the output rate. Capacity comes
         # from the canonical layer.
         "gemini-4-neon": {
+            "supports_long_decode": True,
             "input_cost_per_token": 0.000003,
             "output_cost_per_token": 0.000015,
             "cache_read_input_cost_per_token": 0.00000015,
             "reasoning_output_cost_per_token": 0.000015,
         },
         "gemini-4-hydrogen": {
+            "supports_long_decode": True,
             "input_cost_per_token": 0.0000015,
             "output_cost_per_token": 0.0000075,
             "cache_read_input_cost_per_token": 0.000000075,
@@ -2031,12 +2039,12 @@ _OFFICIAL_PROVIDER_MODEL_METADATA: dict[str, dict[str, dict[str, Any]]] = {
         # that mirror is refresh-policy pinned to an upstream commit — so their
         # capacity lives here rather than as a hand-edit that would falsify the
         # snapshot's provenance. Drop these once a catalog refresh carries them.
-        # Anthropic documents "1M context + 128K output"; the window below is
-        # the input+output sum so the local reserve does not eat the 1M input.
+        # Anthropic publishes separate input and output capacities. Preserve both.
         # Sonnet 5.5 (2026-09-28): $2/$10, cache reads $0.10 (5% of input),
         # cache writes $2.50 (5 minutes) / $4 (1 hour).
         "claude-sonnet-5-5": {
             "context_window_tokens": 1_128_000,
+            "max_input_tokens": 1_000_000,
             "max_output_tokens": 128_000,
             "supports_vision": True,
             "supports_reasoning": True,
@@ -2051,6 +2059,7 @@ _OFFICIAL_PROVIDER_MODEL_METADATA: dict[str, dict[str, dict[str, Any]]] = {
         # cache writes $10 (5 minutes) / $16 (1 hour).
         "claude-fable-5-2": {
             "context_window_tokens": 1_128_000,
+            "max_input_tokens": 1_000_000,
             "max_output_tokens": 128_000,
             "supports_vision": True,
             "supports_reasoning": True,
@@ -2064,6 +2073,7 @@ _OFFICIAL_PROVIDER_MODEL_METADATA: dict[str, dict[str, dict[str, Any]]] = {
         # Opus 5.5 (2026-09-22): $4/$20 per MTok, cache reads $0.20.
         "claude-opus-5-5": {
             "context_window_tokens": 1_128_000,
+            "max_input_tokens": 1_000_000,
             "max_output_tokens": 128_000,
             "supports_vision": True,
             "supports_reasoning": True,
@@ -2076,6 +2086,7 @@ _OFFICIAL_PROVIDER_MODEL_METADATA: dict[str, dict[str, dict[str, Any]]] = {
         },
         "claude-opus-5": {
             "context_window_tokens": 1_128_000,
+            "max_input_tokens": 1_000_000,
             "max_output_tokens": 128_000,
             "supports_vision": True,
             "supports_reasoning": True,
@@ -2090,6 +2101,7 @@ _OFFICIAL_PROVIDER_MODEL_METADATA: dict[str, dict[str, dict[str, Any]]] = {
         # 0.025x ($0.25/MTok) instead of 0.1x.
         "claude-fable-5-1": {
             "context_window_tokens": 1_128_000,
+            "max_input_tokens": 1_000_000,
             "max_output_tokens": 128_000,
             "supports_vision": True,
             "supports_reasoning": True,
@@ -2151,7 +2163,8 @@ for _hosted_id, _sources, _meta in (
         ("https://www.together.ai/models/minimax-m3-1-flash",),
         {
             "context_window_tokens": 1000000,
-            "max_output_tokens": 16384,
+            "max_output_tokens": 524_288,
+            "openai_compat_legacy_max_output_tokens": 16_384,
             "openai_compat_hosted_input_bound_limit": 1_000_000,
             "input_cost_per_token": 1.5e-7,
             "cache_read_input_cost_per_token": 1.5e-8,
@@ -2187,7 +2200,8 @@ for _hosted_id, _sources, _meta in (
         ("https://www.together.ai/models/reflection-beam",),
         {
             "context_window_tokens": 1000000,
-            "max_output_tokens": 16384,
+            "max_output_tokens": 131_072,
+            "openai_compat_legacy_max_output_tokens": 16_384,
             "openai_compat_hosted_input_bound_limit": 1_000_000,
             "openai_compat_requires_initial_instructions": True,
             "openai_compat_requires_assistant_reasoning": True,
@@ -2201,7 +2215,8 @@ for _hosted_id, _sources, _meta in (
         ("https://www.together.ai/models/nemotron-3-5-super-vl",),
         {
             "context_window_tokens": 262144,
-            "max_output_tokens": 16384,
+            "max_output_tokens": 131_072,
+            "openai_compat_legacy_max_output_tokens": 16_384,
             "openai_compat_hosted_input_bound_limit": 262_144,
             "openai_compat_prefers_deferred_tool_schemas": True,
             "input_cost_per_token": 1.5e-7,
@@ -2226,7 +2241,8 @@ for _hosted_id, _sources, _meta in (
         ("https://docs.together.ai/docs/serverless/models",),
         {
             "context_window_tokens": 1000000,
-            "max_output_tokens": 16384,
+            "max_output_tokens": 131_072,
+            "openai_compat_legacy_max_output_tokens": 16_384,
             "openai_compat_hosted_input_bound_limit": 1_000_000,
             "input_cost_per_token": 0.0000014,
             "cache_read_input_cost_per_token": 2.6e-7,
@@ -2251,7 +2267,8 @@ for _hosted_id, _sources, _meta in (
         ("https://docs.together.ai/docs/serverless/models",),
         {
             "context_window_tokens": 1000000,
-            "max_output_tokens": 16384,
+            "max_output_tokens": 131_072,
+            "openai_compat_legacy_max_output_tokens": 16_384,
             "openai_compat_hosted_input_bound_limit": 1_000_000,
             "input_cost_per_token": 0.000003,
             "cache_read_input_cost_per_token": 3e-7,
@@ -2263,24 +2280,36 @@ for _hosted_id, _sources, _meta in (
         ("https://docs.together.ai/docs/serverless/models",),
         {
             "context_window_tokens": 1000000,
-            "max_output_tokens": 16384,
+            "max_output_tokens": 131_072,
+            "openai_compat_legacy_max_output_tokens": 16_384,
             "openai_compat_hosted_input_bound_limit": 1_000_000,
             "input_cost_per_token": 0.000002,
             "cache_read_input_cost_per_token": 0.0000002,
             "output_cost_per_token": 0.00001,
         },
     ),
-    (
-        "gemini-4-carbon",
-        ("https://aistudio.google.com/docs/models/gemini-4-carbon",),
-        {
-            # Keep Gemini's function-call thought signatures on the hosted route.
-            "openai_compat_transport": "gemini",
-            "context_window_tokens": 1000000,
-            "max_output_tokens": 16384,
-            "openai_compat_hosted_input_bound_limit": 1_000_000,
-            # Time-dependent provider rates come from the hosted billing policy.
-        },
+    *(
+        (
+            model,
+            _OFFICIAL_PROVIDER_MODEL_SOURCES["gemini"][model],
+            {
+                # Keep Google's thought signatures. The plan can further limit output.
+                "openai_compat_transport": "gemini",
+                "context_window_tokens": 1_000_000,
+                "max_output_tokens": _CANONICAL_MODEL_METADATA[model]["max_output_tokens"],
+                "supports_long_decode": _OFFICIAL_PROVIDER_MODEL_METADATA["gemini"][model].get(
+                    "supports_long_decode", False
+                ),
+                "openai_compat_nonstream_max_output_tokens": nonstream,
+                "openai_compat_legacy_max_output_tokens": legacy,
+                "openai_compat_hosted_input_bound_limit": 1_000_000,
+            },
+        )
+        for model, legacy, nonstream in (
+            ("gemini-4-carbon", 16_384, 32_768),
+            ("gemini-4-hydrogen", None, 65_536),
+            ("gemini-4-neon", None, 65_536),
+        )
     ),
     (
         "muse-spark-open",
@@ -2300,7 +2329,7 @@ for _hosted_id, _sources, _meta in (
         {
             "openai_compat_transport": "deepseek",
             "context_window_tokens": 1_000_000,
-            "max_output_tokens": 384_000,
+            "max_output_tokens": 393_216,
             "openai_compat_hosted_input_bound_limit": 1_000_000,
             "input_cost_per_token": 0.0000003,
             "cache_read_input_cost_per_token": 0.000000006,
@@ -2389,15 +2418,16 @@ _OFFICIAL_PROVIDER_MODEL_METADATA["alysis"]["gpt-6.1-terra"] = {
     "output_cost_per_token": 0.000005,
 }
 
-# Paid hosted Sol shares API pricing and native image input.
-_PROVIDER_CANONICAL_MODEL_IDS["alysis"]["gpt-6.1-sol"] = "gpt-6.1-sol"
-_OFFICIAL_PROVIDER_MODEL_SOURCES["alysis"]["gpt-6.1-sol"] = _OFFICIAL_PROVIDER_MODEL_SOURCES[
-    "openai"
-]["gpt-6.1-sol"]
-_OFFICIAL_PROVIDER_MODEL_METADATA["alysis"]["gpt-6.1-sol"] = {
-    **_OFFICIAL_PROVIDER_MODEL_METADATA["openai"]["gpt-6.1-sol"],
-    "supports_vision": True,
-}
+# Keep each Sol version distinct. Account catalogs control which versions can run.
+_HOSTED_SOL_MODELS = ("gpt-6.1-sol", "gpt-6.2-sol")
+for _sol in _HOSTED_SOL_MODELS:
+    _PROVIDER_CANONICAL_MODEL_IDS["alysis"][_sol] = _sol
+    _OFFICIAL_PROVIDER_MODEL_SOURCES["alysis"][_sol] = _OFFICIAL_PROVIDER_MODEL_SOURCES["openai"][
+        _sol
+    ]
+    _OFFICIAL_PROVIDER_MODEL_METADATA["alysis"][_sol] = dict(
+        _OFFICIAL_PROVIDER_MODEL_METADATA["openai"][_sol]
+    )
 
 # Anthropic's launch specifications and standard five-minute cache pricing.
 _PROVIDER_CANONICAL_MODEL_IDS["alysis"]["claude-sonnet-5-5"] = "claude-sonnet-5-5"
@@ -2438,7 +2468,7 @@ for _haiku_provider in ("anthropic", "alysis"):
 _HOSTED_NATIVE_IMAGE_MODELS = frozenset(
     {
         "gpt-6-luna",
-        "gpt-6.1-sol",
+        *_HOSTED_SOL_MODELS,
         "gpt-6.1-terra",
         "claude-haiku-5-5",
         "claude-sonnet-5-5",
@@ -2641,6 +2671,27 @@ class ModelMeta:
     provider_key: str | None = None
     # How many tools the provider takes in one request; None when no source declares it.
     max_tool_count: int | None = None
+    # An input-only limit on the current session, independent of the model's total window.
+    max_input_tokens: int | None = None
+    plan_output_ceiling: int | None = None
+    # Separate provider input allowance when the catalog represents a sum.
+    provider_max_input_tokens: int | None = None
+    long_decode: bool = False
+
+    @property
+    def effective_max_output_tokens(self) -> int:
+        limit = self.plan_output_ceiling
+        return (
+            min(self.max_output_tokens, limit)
+            if type(limit) is int and limit > 0
+            else self.max_output_tokens
+        )
+
+    @property
+    def input_counting_margin(self) -> int:
+        # The hosted gateway adds headroom to counted Messages and Responses inputs.
+        protocol = declared_model_protocol("alysis", self.model_name)
+        return 256 if protocol in (ANTHROPIC_MESSAGES_PROTOCOL, OPENAI_RESPONSES_PROTOCOL) else 0
 
 
 @dataclass
@@ -2717,6 +2768,22 @@ def catalog_model_for_provider(model: str, provider_key: str) -> str | None:
     return None
 
 
+def paid_output_ceiling(model: str, plan: int | None, route: int | None) -> int | None:
+    """The live account is authoritative. Older snapshots predate per-route limits.
+
+    The legacy gateway rejected oversized requests *before* checking the plan.
+    Use its declared route metadata only until a grant arrives for this model.
+    Never apply paid transport restrictions to an independent provider.
+    """
+    if type(plan) is not int or plan <= 0:
+        # Keep explicit route grants, but don't infer legacy restrictions without a plan.
+        return route if type(route) is int and route > 0 else None
+    if route is None:
+        previous = catalog_openai_compat_option(model, "alysis", "legacy_max_output_tokens")
+        route = previous if type(previous) is int else None
+    return min(plan, route) if type(route) is int and route > 0 else plan
+
+
 def catalog_openai_compat_option(
     model: str | None, provider_key: str | None, option: str, *, allow_aliases: bool = True
 ) -> str | bool | int | None:
@@ -2747,7 +2814,9 @@ _MODEL_ROUTE_PROTOCOLS: dict[str, dict[str, str]] = {
         OPENAI_RESPONSES_PROTOCOL,
     ),
     "alysis": {
-        **dict.fromkeys(("gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra"), OPENAI_RESPONSES_PROTOCOL),
+        **dict.fromkeys(
+            ("gpt-6-luna", *_HOSTED_SOL_MODELS, "gpt-6.1-terra"), OPENAI_RESPONSES_PROTOCOL
+        ),
         **dict.fromkeys(("claude-sonnet-5-5", "claude-haiku-5-5"), ANTHROPIC_MESSAGES_PROTOCOL),
     },
 }
@@ -2768,7 +2837,13 @@ def declared_model_protocol(provider_key: str | None, model: str | None) -> str 
     )
 
 
-def catalog_model_capabilities(model: str, provider_key: str | None) -> dict[str, Any]:
+def catalog_model_capabilities(
+    model: str,
+    provider_key: str | None,
+    *,
+    protocol: str | None = None,
+    route_max_output_tokens: int | None = None,
+) -> dict[str, Any]:
     """Offline catalog capacities, with route caps ahead of portable model facts.
 
     Catalog exports must not pick up a user's environment overrides or contact
@@ -2781,13 +2856,28 @@ def catalog_model_capabilities(model: str, provider_key: str | None) -> dict[str
     model_id = catalog_model_for_provider(model, provider)
     if model_id is not None:
         metadata.update(_OFFICIAL_PROVIDER_MODEL_METADATA[provider][model_id])
+    # The Google provider key also covers the compatibility preset. A paid
+    # gateway must affirm this particular route, even on a larger account.
+    long_decode = metadata.get("supports_long_decode") is True and (
+        (provider == "gemini" and protocol in (None, GEMINI_GENERATE_CONTENT_PROTOCOL))
+        or (
+            provider == "alysis"
+            and type(route_max_output_tokens) is int
+            and route_max_output_tokens > metadata["max_output_tokens"]
+        )
+    )
+    if long_decode:
+        metadata["max_output_tokens"] = metadata["context_window_tokens"]
     vision = parse_bool(metadata.get("supports_vision"))
+    provider_input = parse_positive_int(metadata.get("max_input_tokens"))
     return {
         "context_window_tokens": parse_positive_int(metadata.get("context_window_tokens")),
+        **({"provider_max_input_tokens": provider_input} if provider_input else {}),
         "max_output_tokens": parse_positive_int(metadata.get("max_output_tokens")),
         "supports_vision": vision,
         "supports_reasoning": parse_bool(metadata.get("supports_reasoning")),
         "input_modalities": ["text", "image"] if vision else ["text"],
+        **({"long_decode": True} if long_decode else {}),
         **(_hosted_image_input(model_id) if provider == "alysis" else {}),
     }
 
@@ -2874,24 +2964,34 @@ def _lookup_endpoint_override(
 
 
 class ModelRegistry:
-    def __init__(self, *, cfg: AppConfig, api_key: str | None = None) -> None:
+    def __init__(
+        self, *, cfg: AppConfig, api_key: str | None = None, profile: ProfileSpec | None = None
+    ) -> None:
         _ = api_key
         self._cfg = cfg
+        self._profile = profile
         from .task_budget import provider_auth_network_allowed
 
         self._provider_auth_metadata_allowed = provider_auth_network_allowed()
+        self.plan_input_limits: dict[str, int] = {}
+        self.plan_max_output_tokens: int | None = None
+        self.plan_output_limits: dict[str, int] = {}
         self.last_error: str | None = None
         self.last_warnings: list[str] = []
         self.last_source: str | None = None
+
+    def _route_profile(self) -> ProfileSpec:
+        from .profiles import get_active_profile
+
+        return self._profile or get_active_profile(self._cfg)
 
     def _provider_route_identity(self) -> tuple[str | None, str]:
         """Resolve explicit preset route identity without trusting model aliases."""
 
         try:
             from .profile_presets import find_preset_for_profile
-            from .profiles import get_active_profile
 
-            profile = get_active_profile(self._cfg)
+            profile = self._route_profile()
             preset = find_preset_for_profile(profile)
         except Exception:  # noqa: BLE001 - metadata fallback must remain offline-safe
             return None, str(self._cfg.base_url or "").strip()
@@ -2951,7 +3051,7 @@ class ModelRegistry:
         scoped_payloads: list[tuple[str, dict[str, Any]]] = []
         endpoint_match = _lookup_endpoint_override(
             endpoints=raw_overrides.get("endpoints"),
-            base_url=self._cfg.base_url,
+            base_url=(self._profile and self._profile.base_url) or self._cfg.base_url,
             warnings=layer.warnings,
         )
         if endpoint_match is not None:
@@ -3060,9 +3160,7 @@ class ModelRegistry:
 
         layer = _LayerData(name="provider_auth")
         try:
-            from .profiles import get_active_profile
-
-            profile = get_active_profile(self._cfg)
+            profile = self._route_profile()
         except Exception:  # noqa: BLE001 - malformed profiles fall through to static metadata
             return layer
         provider_id = str(profile.auth_provider or "").strip()
@@ -3213,6 +3311,18 @@ class ModelRegistry:
 
         model_key, payload = model_match
         payload = dict(payload)
+        if payload.get("supports_long_decode"):
+            capacity = catalog_model_capabilities(
+                model_key,
+                normalized_provider,
+                protocol=self._route_profile().protocol,
+                route_max_output_tokens=self.plan_output_limits.get(
+                    requested_model, self.plan_output_limits.get(model_key)
+                ),
+            )
+            if capacity.get("long_decode"):
+                payload["long_decode"] = True
+                payload["max_output_tokens"] = capacity["max_output_tokens"]
         if normalized_provider == "moonshot":
             try:
                 route_host = (urlsplit(route_base_url).hostname or "").rstrip(".").lower()
@@ -3414,18 +3524,22 @@ class ModelRegistry:
             else None
         )
 
+        # Keep the actual output ceiling. Input planning is a separate decision.
         if max_output_tokens >= context_window_tokens:
-            # Shared-window metadata (e.g. the Kimi Code ids publish max_tokens
-            # up to the full context). Clamping to window-1 — the old behaviour —
-            # left a 1-token input budget, which surfaced as "context: 0% left"
-            # on a fresh 1M-context session. Reserve a conservative response
-            # allowance instead so the input budget keeps most of the window.
-            clamped = max(1, min(max_output_tokens, max(4096, context_window_tokens // 8)))
-            warnings.append(
-                "max_output_tokens >= context_window_tokens (shared window); "
-                f"reserving {clamped} tokens for output."
-            )
-            max_output_tokens = clamped
+            warnings.append("Input and output use a shared window.")
+            max_output_tokens = context_window_tokens
+
+        # Read an independent input cap only from the source that supplied the
+        # window. Merged metadata can include lower-priority or unrelated routes.
+        window_layer = next(
+            (layer for layer in layers if layer.values.get("context_window_tokens") is not None),
+            None,
+        )
+        provider_input = (
+            parse_positive_int(window_layer.raw_metadata.get("max_input_tokens"))
+            if window_layer is not None
+            else None
+        )
 
         key_fallback = (
             field_sources.get("context_window_tokens") == "fallback"
@@ -3455,10 +3569,31 @@ class ModelRegistry:
         raw_metadata.update(canonical_model_layer.raw_metadata)
         raw_metadata.update(official_provider_layer.raw_metadata)
         raw_metadata.update(provider_auth_layer.raw_metadata)
+        # A saved alias shares the grant of its registered hosted route.
+        route_id = (
+            catalog_model_for_provider(requested, "alysis") or requested
+            if self.plan_input_limits or self.plan_output_limits
+            else requested
+        )
+        plan_input = self.plan_input_limits.get(requested, self.plan_input_limits.get(route_id))
+        plan_output = paid_output_ceiling(
+            route_id,
+            self.plan_max_output_tokens,
+            self.plan_output_limits.get(requested, self.plan_output_limits.get(route_id)),
+        )
+        # A local override can narrow a paid route but cannot expand its published ceiling.
+        if plan_output and (
+            route_output := official_provider_layer.values.get("max_output_tokens")
+        ):
+            plan_output = min(plan_output, route_output)
         return ModelMeta(
             model_name=resolved_model_name,
             context_window_tokens=context_window_tokens,
             max_output_tokens=max_output_tokens,
+            max_input_tokens=plan_input,
+            provider_max_input_tokens=provider_input,
+            plan_output_ceiling=plan_output,
+            long_decode=official_provider_layer.raw_metadata.get("long_decode") is True,
             input_cost_per_token=input_cost_per_token,
             output_cost_per_token=output_cost_per_token,
             cache_read_input_cost_per_token=cache_read_input_cost_per_token,

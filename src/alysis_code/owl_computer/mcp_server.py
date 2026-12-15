@@ -41,8 +41,20 @@ READ_ONLY = frozenset(
         "browser_observe",
         "browser_pages",
         "browser_source",
+        "browser_screenshot",
     }
 )
+
+
+# The host's refusals that come before the computer does anything: another turn or conversation
+# holds it, this turn has ended, the person has the controls, its browser refused the step
+# before sending anything, or where it runs refused to start it (no room, no Cloud credits).
+# The owl hears that the step was not performed (``_meta.alysis.dispatched``), so it may try
+# again and nothing counts as changed.
+NOT_PERFORMED = frozenset(
+    {"busy", "no_turn", "person_in_control", "not_in_control", "not_sent", "unavailable"}
+)
+NOT_PERFORMED_META = {"alysis": {"dispatched": False}}
 
 
 class HostError(Exception):
@@ -80,6 +92,13 @@ class ComputerHostClient:
             raise HostError("The owl's computer cannot be reached right now.") from None
 
 
+# Calls that name their target themselves (an address, a page by its id, what to wait for) and
+# have no further effect when made again with the same arguments: MCP's idempotentHint. A gate in
+# front of the computer may perform one that had to wait while the computer woke, as it does a
+# look; a click or keystroke placed from an earlier look is never one of them.
+REPEAT_SAFE = frozenset({"browser_navigate", "browser_switch_page", "browser_wait"})
+
+
 def mcp_tool(schema: dict) -> dict:
     function = schema["function"]
     tool = {
@@ -89,12 +108,37 @@ def mcp_tool(schema: dict) -> dict:
     }
     if function["name"] in READ_ONLY:
         tool["annotations"] = {"readOnlyHint": True}
+    elif function["name"] in REPEAT_SAFE:
+        tool["annotations"] = {"readOnlyHint": False, "idempotentHint": True}
     meta = schema.get("_meta")
     if isinstance(meta, dict) and meta:
         # What the computer host says about the tool (host.OWN_COMPUTER_META): an owl host that
         # vouches for the person's own request runs these without a card (person_request.py).
         tool["_meta"] = meta
     return tool
+
+
+# What a page observation says about itself apart from the page: few and short, so a client that
+# shortens a long text block still knows which page the owl's browser shows.
+_PAGE_IDENTITY = ("source_kind", "source_id", "url", "title")
+
+
+def mcp_structured(answer: dict) -> dict | None:
+    """The answer's structured content (MCP ``structuredContent``): a page observation's identity,
+    and, after a step that entered text, whether it sent it (``submitted``), which the Engine
+    reads before the owl's answer stands (agent/turn/exploration.py OwlOutcomes)."""
+    result = answer.get("result")
+    if not isinstance(result, dict):
+        return None
+    if result.get("source_kind") != "page_observation":
+        # A desktop step that pasted text says the same at the top of its receipt.
+        submitted = result.get("submitted")
+        return {"submitted": submitted} if isinstance(submitted, bool) else None
+    structured = {key: result[key] for key in _PAGE_IDENTITY if isinstance(result.get(key), str)}
+    action = result.get("action")
+    if isinstance(action, dict) and isinstance(action.get("submitted"), bool):
+        structured["submitted"] = action["submitted"]
+    return structured
 
 
 def mcp_content(answer: dict) -> list[dict]:
@@ -211,11 +255,16 @@ class Server:
                 timeout=CALL_TIMEOUT_SECONDS,
             )
         except HostError as error:
-            self.answer(
-                request_id, {"content": [{"type": "text", "text": str(error)}], "isError": True}
-            )
+            refused: dict = {"content": [{"type": "text", "text": str(error)}], "isError": True}
+            if error.code in NOT_PERFORMED:
+                refused["_meta"] = NOT_PERFORMED_META
+            self.answer(request_id, refused)
             return
-        self.answer(request_id, {"content": mcp_content(answer)})
+        reply: dict = {"content": mcp_content(answer)}
+        structured = mcp_structured(answer)
+        if structured is not None:
+            reply["structuredContent"] = structured
+        self.answer(request_id, reply)
 
     def run(self, lines: Iterable[str], *, finish_calls: bool = False) -> None:
         """Answer each message until the client closes its end; with ``finish_calls``, then wait

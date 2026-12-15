@@ -12,7 +12,6 @@ from alysis_code import sandbox_runner
 from alysis_code.agent import prompt_context
 from alysis_code.agent_loop import create_session
 from alysis_code.cli_impl.chat import loop as chat_loop
-from alysis_code.cli_impl.commands import welcome
 from alysis_code.config import AppConfig
 from alysis_code.ide import stdio_bridge
 from alysis_code.sandbox_settings import (
@@ -264,11 +263,17 @@ def test_bridge_permission_switch_refreshes_shell_from_current_resolved_settings
     )
     assert prompt_context.refresh_session_environment_context_message(session)
     assert "backend=windows-mxc; shell=Windows PowerShell" in session.messages[0]["content"]
-    # Use the real bridge/CLI mutation path and refresh hook; only tool creation
-    # is stubbed so this contract never probes or executes an installed helper.
-    for name in ("_rebuild_session_tools_for_mode", "refresh_session_environment_context_message"):
-        monkeypatch.delitem(chat_loop.__dict__, name, raising=False)
-    monkeypatch.setattr(welcome, "_rebuild_session_tools_for_mode", lambda **_kwargs: None)
+    # Patch the lookup site so pytest restores even an initially absent hook.
+    # Otherwise the bridge can cache the stub and later skip read-only tool rebuilds.
+    monkeypatch.setattr(
+        chat_loop, "_rebuild_session_tools_for_mode", lambda **_kwargs: None, raising=False
+    )
+    monkeypatch.setattr(
+        chat_loop,
+        "refresh_session_environment_context_message",
+        prompt_context.refresh_session_environment_context_message,
+        raising=False,
+    )
 
     stdio_bridge._apply_agent_session_mode(session, "auto")
     assert "mode: auto" in session.messages[0]["content"]

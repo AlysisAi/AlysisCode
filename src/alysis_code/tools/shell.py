@@ -17,6 +17,8 @@ from ..process_reaping import CommandCancelledError, CommandCleanupError, runner
 from ..sandbox_runner import execution_scope_fingerprint
 from ..sandbox_workspace import contains_workspace_path, runner_workspace_roots
 from .errors import ShellError
+from .process_outcome import PROCESS_OUTCOME_TOOLS as PROCESS_OUTCOME_TOOLS
+from .process_outcome import command_outcome as command_outcome
 
 CANCELLED_COMMAND_MESSAGE = "Command stopped because the run was cancelled."
 _OUTPUT_LIMIT = 20000

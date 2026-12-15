@@ -123,6 +123,98 @@ def _said(request: list[dict[str, Any]], role: str) -> list[str]:
     return [str(m.get("content") or "") for m in request if m.get("role") == role]
 
 
+@pytest.mark.parametrize("legacy_request", [True, False])
+def test_owned_owl_uses_one_model_call_on_new_and_resumed_chats(
+    workspace, monkeypatch, legacy_request
+):
+    from contextlib import closing
+
+    sid = None
+    for text, answer in [("Διάλεξα την Τρίτη.", "Εντάξει."), ("Ποια μέρα διάλεξα;", "Τρίτη.")]:
+        model = _Model(answer)
+        with closing(_Engine(workspace, monkeypatch, model)) as engine:
+            setup = engine.setup("Ignored for owned Owls.")
+            settings = setup["_meta"]["alysis"]
+            settings.update(
+                owlProfile={"owlId": "iris", "name": "Iris"}, owlTurnEvents=True, replay=False
+            )
+            if legacy_request:
+                settings["replyCheck"] = True
+            if sid is None:
+                sid = engine.call("session/new", setup)["sessionId"]
+            else:
+                engine.call("session/load", {**setup, "sessionId": sid})
+            turn = {"owlId": "iris", "turnId": "question", "v": 1}
+            engine.call(
+                "session/prompt",
+                {
+                    "sessionId": sid,
+                    "prompt": [{"type": "text", "text": text}],
+                    "_meta": {"alysis": {"owlTurn": turn}},
+                },
+            )
+            assert len(model.requests) == 1
+            updates = engine.updates(sid)
+            answers = [
+                u["content"]["text"] for u in updates if u["sessionUpdate"] == "agent_message_chunk"
+            ]
+            assert answers == [answer]
+            assert not any(str(u.get("toolCallId", "")).startswith("reply-check-") for u in updates)
+
+
+def test_owl_rebuilt_chat_is_kept_apart_from_the_request_across_a_restart(workspace, monkeypatch):
+    from contextlib import closing
+
+    from tests.test_acp_agent import _owl_prompt
+
+    model = _Model("Bien reçu.")
+    history = "User: Résumé de mardi.\nAssistant: ```\nOther words."
+    current = "Continue le résumé."
+    note = "A preference for this turn."
+    with closing(_Engine(workspace, monkeypatch, model)) as first:
+        setup = first.setup("")
+        setup["_meta"]["alysis"].update(
+            owlTurnEvents=True, owlProfile={"owlId": "juniper", "name": "Juin"}
+        )
+        sid = first.call("session/new", setup)["sessionId"]
+        params = _owl_prompt(sid, "review", current)
+        params["prompt"][:0] = [
+            {
+                "type": "text",
+                "text": history,
+                "annotations": {"audience": ["assistant"]},
+                "_meta": {"alysis": {"owlHistory": True}},
+            },
+            {"type": "text", "text": note, "annotations": {"audience": ["assistant"]}},
+        ]
+        first.call("session/prompt", params)
+        sent = _said(model.requests[0], "user")
+        assert current in sent and sum("Résumé de mardi" in text for text in sent) == 1
+        assert any(note in text for text in sent)
+        assert first.agent._sessions[sid].has_conversation
+        assert len(model.requests) == 1
+        first.call("session/prompt", _owl_prompt(sid, "again", "Et mercredi ?"))
+        assert len(model.requests) == 2
+        sent = _said(model.requests[-1], "user")
+        assert current in sent and "Et mercredi ?" in sent
+        assert sum("Résumé de mardi" in text for text in sent) == 1
+        assert not any(note in text for text in sent)
+    with closing(_Engine(workspace, monkeypatch, model)) as second:
+        setup["_meta"]["alysis"]["replay"] = False
+        second.call("session/load", {**setup, "sessionId": sid})
+        assert not second.updates(sid)
+        assert second.agent._sessions[sid].has_conversation
+        second.call("session/prompt", _owl_prompt(sid, "next", "Et après ?"))
+        sent = _said(model.requests[-1], "user")
+        assert current in sent and "Et après ?" in sent
+        assert not any(note in text for text in sent)
+        (earlier,) = [text for text in sent if "Résumé de mardi" in text]
+        assert earlier.startswith("```owl-source Earlier conversation\n")
+        assert earlier.count("```") == 2
+        assert "Et mercredi ?" in sent
+        assert len(model.requests) == 3
+
+
 def test_an_owl_keeps_a_detail_across_an_engine_restart(workspace, monkeypatch) -> None:
     long_note = ("Σημειώσεις της εβδομάδας. " * 1600).strip()  # past what a 24 KB replay keeps
     first = _Engine(workspace, monkeypatch, _Model("Θα το θυμάμαι."))

@@ -91,7 +91,7 @@ def install_local_device_routes(app, runtime, transfers):
                     or row["session_id"] != data.session_id
                     or not admission
                     or admission[0] != credential
-                    or task["status"] != "waiting"
+                    or task.get("wait_reason") != "local_result"
                     or row["generation"] != local._generation(db, task)
                 ):
                     raise Conflict("This transfer stopped or its permission changed.")

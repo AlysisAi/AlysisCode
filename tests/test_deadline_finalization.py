@@ -161,9 +161,12 @@ def test_noop_compaction_preserves_eligible_finalization_request(
         enable_compaction=True,
         verification_enabled=False,
     )
-    client = _CapturingClient()
+    # Compaction counts with the active client. Keep its real local counter
+    # and intercept only the final model call.
+    client = session.client
     client.timeout_s = 60.0
-    session.client = client
+    capture = _CapturingClient()
+    monkeypatch.setattr(client, "chat", capture.chat)
     compactor = session.conversation_compactor
     assert compactor is not None
     if measure_local_input:
@@ -180,7 +183,7 @@ def test_noop_compaction_preserves_eligible_finalization_request(
     ).allowed
     try:
         assert session.run_turn("Summarize this repository state.") == 0
-        assert len(client.calls) == 1
+        assert len(capture.calls) == 1
         assert _event_payloads(session.store.path, "compaction_check")
         if measure_local_input:
             assert (

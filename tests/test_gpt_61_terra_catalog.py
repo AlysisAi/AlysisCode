@@ -26,9 +26,9 @@ MODEL = "gpt-6.1-terra"
 EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
 CAPACITIES = (
     (MODEL, 1_050_000, 128_000),
-    ("minimax-m3.1-flash", 1_000_000, 16_384),
-    ("reflection-beam", 1_000_000, 16_384),
-    ("nemotron-3.5-super-vl", 262_144, 16_384),
+    ("minimax-m3.1-flash", 1_000_000, 524_288),
+    ("reflection-beam", 1_000_000, 131_072),
+    ("nemotron-3.5-super-vl", 262_144, 131_072),
     ("mistral-large-4", 1_000_000, 131_072),
 )
 
@@ -179,7 +179,7 @@ def test_preset_json_carries_metadata_and_does_not_read_user_overrides_or_keys(m
         assert terra["context_window_tokens"] == 1_050_000
         assert terra["max_output_tokens"] == 128_000
         assert [row["id"] for row in terra["reasoning_efforts"]] == list(EFFORTS)
-    for model, context, output in CAPACITIES[1:4]:
+    for model, context, _ in CAPACITIES[1:4]:
         upstream = {
             "minimax-m3.1-flash": "MiniMaxAI/MiniMax-M3.1-Flash",
             "reflection-beam": "reflection/Beam-1.0-501B-A23B",
@@ -187,7 +187,7 @@ def test_preset_json_carries_metadata_and_does_not_read_user_overrides_or_keys(m
         }[model]
         row = catalog["together"][upstream]
         assert row["context_window_tokens"] == context
-        assert row["max_output_tokens"] == output
+        assert row["max_output_tokens"] == 16_384
         assert row["reasoning_efforts"]
     mistral = catalog["mistral"]["mistral-large-4"]
     assert mistral["context_window_tokens"] == 1_000_000

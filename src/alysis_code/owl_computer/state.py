@@ -142,6 +142,14 @@ class HostState:
             self.phases.pop(session_id, None)
             self._save()
 
+    def asleep(self, owl: str) -> bool:
+        """Whether the owl's computer sleeps with its memory, to go on where it was."""
+        with self._lock:
+            return any(
+                session["owl"] == owl and session["status"] == ASLEEP
+                for session in self._sessions.values()
+            )
+
     def session(self, session_id: str) -> dict | None:
         with self._lock:
             session = self._sessions.get(session_id)

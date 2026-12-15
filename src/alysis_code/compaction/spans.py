@@ -20,6 +20,7 @@ from alysis_code.token_budget import estimate_tokens
 class UserMessage:
     index: int
     text: str
+    owl_source_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -39,7 +40,7 @@ HOST_CONTEXT_KEYS = ("alysis_tool_context", "_memory_evidence_context")
 TURN_SETUP_KEY = "alysis_turn_setup"
 # The marks above that no provider is ever sent
 # (agent.llm_calls.HOST_MESSAGE_KEYS).
-HOST_MESSAGE_KEYS = ("alysis_tool_context", TURN_SETUP_KEY)
+HOST_MESSAGE_KEYS = ("alysis_tool_context", TURN_SETUP_KEY, "_owl_source")
 # How the desktop app heads a file it attaches to a message.
 _ATTACHED_ITEM_HEADING = "[Attached item]"
 
@@ -75,6 +76,12 @@ def user_side_text(msg: dict[str, Any]) -> str:
         )
     if not isinstance(content, str) or not content.strip():
         return ""
+    # ACP already separates the Owl's current request from host references.
+    # An example of a desktop wrapper inside that request is literal text.
+    source = msg.get("_owl_source")
+    if isinstance(source, dict):
+        return "" if "history" in source else content
+
     from alysis_code.agent.prompt_context import (
         DESKTOP_CONTEXT_PREFIXES,
         extract_user_visible_instruction,
