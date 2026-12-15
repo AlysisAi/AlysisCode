@@ -226,7 +226,7 @@ def test_one_fresh_tool_catalog_supplies_both_the_chat_guidance_and_its_bound_to
         made = runtime(client)
         made.run(store.claim("owner"), made.task_token(task["id"]))
         assert FETCH in offered(client.requests[0])
-        assert "Connected plugins" in client.requests[0]["messages"][0]["content"]
+        assert "Connected apps" in client.requests[0]["messages"][0]["content"]
     assert counts == [1, 2]
 
 

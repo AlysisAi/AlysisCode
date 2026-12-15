@@ -24,6 +24,7 @@ tools = agent_loop.build_tools(root=root, console=None, store=store, mode='reado
                               non_interactive=True)
 assert 'symbol_search' in tools and 'repo_map' in tools and 'search_rg' in tools
 assert 'shell_run' not in tools and 'git_apply_patch' not in tools
+assert 'alysis_code.tools.shell' not in sys.modules, 'cold registration loaded shell'
 assert 'alysis_code.ide.managed_browser' not in sys.modules
 assert 'alysis_code.ide.browser_egress_proxy' not in sys.modules
 # Cold annotation introspection resolves the actual type through its namespace.
@@ -50,6 +51,14 @@ assert tools['symbol_search'].run({'query': 'synthetic_example'}) == {'temporary
 agent_loop.symbol_search = canonical
 assert 'alysis_code.tools.symbols' in sys.modules
 assert 'alysis_code.tools.web' not in sys.modules
+# First use through the public facade loads the real implementation.
+from subprocess import CompletedProcess
+from types import SimpleNamespace
+runner = SimpleNamespace(run=lambda **kw: CompletedProcess(kw['cmd'], 7, 'output', ''))
+assert 'alysis_code.tools.shell' not in sys.modules
+result = agent_loop.shell_run(root=root, cmd='synthetic', runner=runner)
+assert 'alysis_code.tools.shell' in sys.modules
+assert result['exit_code'] == 7 and result['stdout'] == 'output', result
 # Compatibility exports return real callables, with their actual signatures.
 namespace = {}
 exec('from alysis_code.agent.tools_assembly import *', namespace)

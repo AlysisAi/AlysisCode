@@ -224,6 +224,16 @@ _MISTRAL_LARGE_4_REASONING = _C(
     emits_flat_reasoning_effort=True,
     notes="Large 4 supports low/medium/high and always reasons; 'none' is rejected.",
 )
+# Only the original hosted K3 route declares a server default.
+_HOSTED_KIMI_REASONING = _C(
+    mode=ALWAYS_ON,
+    wire=WIRE_REASONING_EFFORT,
+    values=("low",),
+    off=OFF_IMPOSSIBLE,
+    replay_reasoning_content=True,
+    emits_flat_reasoning_effort=True,
+    notes="Together hosted: tested text/tool contract; higher effort settings remain unverified",
+)
 _CONTRACTS: dict[str, tuple[tuple[str, ReasoningContract], ...]] = {
     "openai": (
         # GPT-6.2 (2026-11-17). Both list low|medium|high|xhigh|max on the
@@ -575,16 +585,24 @@ _CONTRACTS: dict[str, tuple[tuple[str, ReasoningContract], ...]] = {
     ),
     # Hosted models retain their upstream reasoning and replay contracts.
     "alysis": (
-        (
-            "gemini-4-carbon",
-            _C(
-                mode=ALWAYS_ON,
-                wire=WIRE_REASONING_EFFORT,
-                values=("low", "medium", "high"),
-                default="high",
-                off=OFF_IMPOSSIBLE,
-                emits_flat_reasoning_effort=True,
-            ),
+        *tuple(
+            (
+                model,
+                _C(
+                    mode=ALWAYS_ON,
+                    wire=WIRE_REASONING_EFFORT,
+                    values=levels,
+                    default="high",
+                    off=OFF_IMPOSSIBLE,
+                    emits_flat_reasoning_effort=True,
+                ),
+            )
+            # Google OpenAI compatibility accepts xhigh on Hydrogen and Neon.
+            for model, levels in (
+                ("gemini-4-carbon", ("low", "medium", "high")),
+                ("gemini-4-hydrogen", ("low", "medium", "high", "xhigh")),
+                ("gemini-4-neon", ("low", "medium", "high", "xhigh")),
+            )
         ),
         ("mistral-large-4", _MISTRAL_LARGE_4_REASONING),
         ("minimax-m3.1-flash", _HOSTED_MINIMAX_M31_FLASH_REASONING),
@@ -617,18 +635,14 @@ _CONTRACTS: dict[str, tuple[tuple[str, ReasoningContract], ...]] = {
             ),
         ),
         (
-            "kimi-k3",
-            _C(
-                mode=ALWAYS_ON,
-                wire=WIRE_REASONING_EFFORT,
-                values=("low",),
-                default="low",
-                off=OFF_IMPOSSIBLE,
-                replay_reasoning_content=True,
-                emits_flat_reasoning_effort=True,
-                notes="Together hosted: tested text/tool contract; higher effort settings remain unverified",
+            "kimi-k3.1-pro",
+            replace(
+                _HOSTED_KIMI_REASONING,
+                values=("low", "high", "max"),
+                notes="Kimi K3.1 Pro supports low, high and max. Leave omitted effort to the serving provider.",
             ),
         ),
+        ("kimi-k3", replace(_HOSTED_KIMI_REASONING, default="low")),
         (
             "muse-spark-open",
             _C(
@@ -664,16 +678,19 @@ _CONTRACTS: dict[str, tuple[tuple[str, ReasoningContract], ...]] = {
                 notes="hosted Terra Responses; text/function tools with stateless reasoning replay",
             ),
         ),
-        (
-            "gpt-6.1-sol",
-            _C(
-                mode=ALWAYS_ON,
-                wire=WIRE_REASONING_OBJECT,
-                values=("low", "medium", "high", "xhigh", "max"),
-                default="medium",
-                off=OFF_IMPOSSIBLE,
-                notes="paid hosted Responses with stateless reasoning and function-tool replay",
-            ),
+        *tuple(
+            (
+                model,
+                _C(
+                    mode=ALWAYS_ON,
+                    wire=WIRE_REASONING_OBJECT,
+                    values=("low", "medium", "high", "xhigh", "max"),
+                    default="medium",
+                    off=OFF_IMPOSSIBLE,
+                    notes="paid hosted Responses with stateless reasoning and function-tool replay",
+                ),
+            )
+            for model in ("gpt-6.1-sol", "gpt-6.2-sol")
         ),
         (
             "claude-sonnet-5-5",
@@ -1509,11 +1526,20 @@ def reasoning_contract_for(
         from .model_registry import catalog_model_for_provider
 
         name = catalog_model_for_provider(name, provider_key) or name
-    folded = name.casefold()
     for key in (preset_key, provider_key):
-        rules = _CONTRACTS.get(str(key or "").strip())
+        route = str(key or "").strip()
+        rules = _CONTRACTS.get(route)
         if not rules:
             continue
+        folded = name.casefold()
+        if route == "alysis":
+            # Family rules describe the wire format only for registered hosted routes.
+            from .model_registry import catalog_model_for_provider
+
+            hosted = catalog_model_for_provider(name, route)
+            if hosted is None:
+                return UNKNOWN_CONTRACT
+            folded = hosted.casefold()
         for prefix, contract in rules:
             if folded.startswith(prefix.casefold()):
                 return contract

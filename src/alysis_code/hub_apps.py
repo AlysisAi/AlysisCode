@@ -23,9 +23,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from itertools import islice
 from typing import Any
 
 from . import alysis_cloud as cloud
@@ -35,6 +36,8 @@ from .mcp.plugin_hub import (
     bind_hub_catalog,
     check_hub_catalog,
     check_hub_tool,
+    hub_server_id,
+    hub_tool_name,
     is_hub_connection_id,
     is_hub_plugin,
 )
@@ -46,6 +49,7 @@ _LOAD_TIMEOUT_S = 8.0
 MESSAGES = {
     "conflict": "This owl's app grant changed. Review its current setting.",
     "grant_changed": "This owl's app grant changed. Review the account and action again.",
+    "client_too_old": "Update Alysis to use more apps.",
     "signed_out": "No Alysis Code account is connected. Sign in to use more apps.",
     "invalid_key": "Your Alysis Code sign-in has expired. Sign in again to use more apps.",
     "rate_limited": "Too many app requests in a short time. Wait a minute and try again.",
@@ -89,6 +93,27 @@ class HubCallResult:
     sent: bool
     partial: bool = False
     omitted_media: bool = False
+    # Older brokers leave out is_error. Their text remains usable, but cannot
+    # establish a successful operation on an untested app.
+    outcome_reported: bool = True
+
+
+class ApprovedHubRead(dict[str, Any]):
+    """An authorized read result. A clipped reply is not proof of a complete read."""
+
+    def __init__(self, evidence: dict[str, Any], *, scope: str):
+        super().__init__(evidence)
+        # Host-only, like the type itself. Neither the app nor model supplies this value.
+        self.scope = scope
+
+    def matches(self, plugin_id: Any, name: str) -> bool:
+        tool = self.get("tool_name")
+        return (
+            is_hub_plugin(plugin_id)
+            and self.get("server_id") == hub_server_id(plugin_id)
+            and isinstance(tool, str)
+            and hub_tool_name(plugin_id, tool) == name
+        )
 
 
 class HubAppsClient:
@@ -257,7 +282,11 @@ class HubAppsClient:
             timeout_s=timeout_s,
         )
         text = payload.get("text")
-        if not isinstance(text, str):
+        if (
+            not isinstance(text, str)
+            or type(payload.get("sent")) is not bool
+            or (connection_id and payload.get("connection_id", connection_id) != connection_id)
+        ):
             raise HubAppsError("unavailable")
         return HubCallResult(
             is_error=payload.get("is_error") is True,
@@ -265,6 +294,9 @@ class HubAppsClient:
             sent=payload.get("sent") is True,
             partial=payload.get("partial") is True,
             omitted_media=payload.get("omitted_media") is True,
+            outcome_reported=type(payload.get("is_error")) is bool
+            and type(payload.get("partial", False)) is bool
+            and type(payload.get("omitted_media", False)) is bool,
         )
 
 
@@ -335,17 +367,32 @@ def excluded_hub_apps(value: Any) -> frozenset[str]:
     return frozenset(apps)
 
 
+def selected_hub_account(app: str, rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Only the broker can choose the identity. An added public app has no identity."""
+    chosen = [
+        row
+        for row in rows
+        if row.get("status") == "active"
+        and is_hub_connection_id(row.get("id"))
+        and (row.get("selected") is True or row["id"] == f"added-{app}")
+    ]
+    return chosen[0] if len(chosen) == 1 else None
+
+
 def load_hub_catalogs(
     client: HubAppsClient | None = None,
     *,
     now: Callable[[], float] = time.monotonic,
     exclude: frozenset[str] = frozenset(),
+    refresh_bindings: Mapping[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """The signed-in account's connected apps, bound with each tool's effect, and a status the
     session reports (``hub_apps``). Failing to load never fails the session: it has no apps.
 
     ``exclude`` names apps the host leaves out of this session (``excluded_hub_apps``): their
-    tools are never listed or loaded for it, and the status counts them under ``excluded``."""
+    tools are never listed or loaded for it, and the status counts them under ``excluded``.
+    On explicit refresh, ``refresh_bindings`` restricts discovery to those exact accounts in
+    preference order. The broker still has to select each account on this read."""
     try:
         client = client or HubAppsClient.from_saved_account(timeout_s=_LOAD_TIMEOUT_S)
         listed = client.connections()
@@ -357,21 +404,19 @@ def load_hub_catalogs(
                     left_out.add(hub_app_id(row["app"]))
                     continue
                 grouped.setdefault(row["app"], []).append(row)
-        # Only the broker can say which provider identity is selected. Old brokers
-        # cannot pin calls. A public app added without a sign-in has no identity.
         chosen = {}
         for app, rows in grouped.items():
-            active = [
-                row
-                for row in rows
-                if row.get("status") == "active"
-                and isinstance(row.get("id"), str)
-                and is_hub_connection_id(row["id"])
-                and (row.get("selected") is True or row["id"] == f"added-{app}")
+            selected = selected_hub_account(app, rows)
+            if selected:
+                chosen[app] = selected
+        if refresh_bindings is None:
+            apps = sorted(chosen)[:MAX_HUB_APPS]
+        else:
+            apps = [
+                app
+                for app, expected in refresh_bindings.items()
+                if app in chosen and chosen[app]["id"] == expected
             ]
-            if len(active) == 1:
-                chosen[app] = active[0]
-        apps = sorted(chosen)[:MAX_HUB_APPS]
         excluded = {"excluded": len(left_out)} if left_out else {}
         if not apps:
             return [], {"loaded": 0, **excluded, "allowance": listed.get("allowance")}
@@ -384,15 +429,16 @@ def load_hub_catalogs(
             scope = client.owl_id
             if scope and (type(revision) is not int or revision < 0):
                 raise HubAppsError("grant_changed")
+            # Validate binding even on a cache hit. Older brokers cannot pin a provider.
+            bound_id = id_ if listed.get("account_selection") == 1 else None
+            if not bound_id and id_ != f"added-{app}":
+                raise HubAppsError("not_connected")
             cache_key = (key, app, id_, scope, revision)
             with _cache_lock:
                 hit = _tools_cache.get(cache_key)
             if hit and now() - hit[0] < _TOOLS_TTL_S:
                 catalog = hit[1]
             else:
-                bound_id = id_ if listed.get("account_selection") == 1 else None
-                if not bound_id and id_ != f"added-{app}":
-                    raise HubAppsError("not_connected")
                 listing = client.tools(app, connection_id=bound_id, timeout_s=_LOAD_TIMEOUT_S)
                 if scope and listing.get("grant_revision") != revision:
                     raise HubAppsError("grant_changed")
@@ -412,11 +458,15 @@ def load_hub_catalogs(
 
         catalogs, failed = [], []
         with ThreadPoolExecutor(max_workers=min(4, len(apps))) as pool:
-            for app, future in [(app, pool.submit(tools, app)) for app in apps]:
-                try:
-                    catalogs.append(bind_hub_catalog(future.result()))
-                except (HubAppsError, HubCatalogError):
-                    failed.append(app)
+            # A full session may have one extra candidate during refresh. Keep
+            # its last valid binding if the requested app's tools fail to load.
+            remaining = iter(apps)
+            while batch := list(islice(remaining, MAX_HUB_APPS - len(catalogs))):
+                for app, future in [(app, pool.submit(tools, app)) for app in batch]:
+                    try:
+                        catalogs.append(bind_hub_catalog(future.result()))
+                    except (HubAppsError, HubCatalogError):
+                        failed.append(app)
         return catalogs, {
             "loaded": len(catalogs),
             **({"failed": failed} if failed else {}),

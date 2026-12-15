@@ -564,7 +564,9 @@ def profile_presets(
                                     model=model_id,
                                     protocol=preset.protocol,
                                 ),
-                                **catalog_model_capabilities(model_id, preset.provider_key),
+                                **catalog_model_capabilities(
+                                    model_id, preset.provider_key, protocol=preset.protocol
+                                ),
                                 **contract_reasoning_capabilities(
                                     reasoning_contract_for(
                                         preset.provider_key, model_id, preset_key=preset.key

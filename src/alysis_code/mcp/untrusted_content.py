@@ -51,17 +51,11 @@ _STRIPPED_SCHEMA_KEYS = frozenset(
 )
 _BASE64ISH_RE = re.compile(r"^[A-Za-z0-9+/=]+$")
 _HEXISH_RE = re.compile(r"^[0-9A-Fa-f]+$")
-_UNTRUSTED_TEXT_BODY_REPLACEMENTS = (
-    ("[MCP_UNTRUSTED_TEXT]", "[MCP_UNTRUSTED_TEXT (server literal)]"),
-    ("[/MCP_UNTRUSTED_TEXT]", "[/MCP_UNTRUSTED_TEXT (server literal)]"),
-    (
-        "--- BEGIN UNTRUSTED MCP TEXT ---",
-        "--- BEGIN UNTRUSTED MCP TEXT (server literal) ---",
-    ),
-    (
-        "--- END UNTRUSTED MCP TEXT ---",
-        "--- END UNTRUSTED MCP TEXT (server literal) ---",
-    ),
+_SERVER_MARKER = re.compile(
+    r"\[\s*(/?)\s*mcp_untrusted_text\s*\]"
+    r"|---\s*(begin|end)\s+untrusted\s+mcp\s+text\s*---"
+    r"|<\s*/?\s*mcp_server_instructions\s*>",
+    re.I,
 )
 
 
@@ -111,11 +105,14 @@ def _looks_like_binary_blob(text: str) -> bool:
 
 
 def _neutralize_untrusted_text_body(text: str) -> str:
-    body = str(text)
-    # Prevent server-authored text from visually forging the host-owned wrapper fences.
-    for raw_marker, escaped_marker in _UNTRUSTED_TEXT_BODY_REPLACEMENTS:
-        body = body.replace(raw_marker, escaped_marker)
-    return body
+    def literal(match: re.Match[str]) -> str:
+        if match[2]:
+            return f"--- {match[2].upper()} UNTRUSTED MCP TEXT (server literal) ---"
+        if match[1] is not None:
+            return f"[{match[1]}MCP_UNTRUSTED_TEXT (server literal)]"
+        return match[0].replace("<", "&lt;")
+
+    return _SERVER_MARKER.sub(literal, str(text))
 
 
 def build_untrusted_mcp_text_block(
@@ -133,10 +130,10 @@ def build_untrusted_mcp_text_block(
     return "\n".join(
         [
             "[MCP_UNTRUSTED_TEXT]",
-            f"source_type: {source_type}",
-            f"server_id: {server_id}",
-            f"source_name: {source_name}",
-            f"mime_type: {mime_type or 'unknown'}",
+            f"source_type: {_neutralize_untrusted_text_body(source_type)}",
+            f"server_id: {_neutralize_untrusted_text_body(server_id)}",
+            f"source_name: {_neutralize_untrusted_text_body(source_name)}",
+            f"mime_type: {_neutralize_untrusted_text_body(mime_type or 'unknown')}",
             f"char_count: {char_count}",
             f"truncated: {'true' if truncated else 'false'}",
             "--- BEGIN UNTRUSTED MCP TEXT ---",

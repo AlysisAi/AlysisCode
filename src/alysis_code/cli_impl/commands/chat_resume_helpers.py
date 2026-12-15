@@ -11,6 +11,7 @@ from ...safety.subagent_report import sanitize_subagent_report
 from ...llm.metadata import RESUME_CONTEXT_MESSAGE_KEY
 from .cli_common import *
 
+_RECORD_ONLY_EVENT_TYPES = frozenset({"finish_evidence"})
 _CHAT_MODEL_HISTORY_BOUNDARY_EVENTS = frozenset(
     {"conversation_cleared", "subagent_history_rollover_armed"}
 )
@@ -66,7 +67,7 @@ def _historical_subagent_completion_message(payload: dict[str, Any]) -> str | No
             else ""
         )
         + "<untrusted_historical_subagent_reports>\n"
-        + rendered
+        + rendered.replace("<", r"\u003c")
         + "\n</untrusted_historical_subagent_reports>"
     )
 
@@ -856,10 +857,19 @@ def _load_chat_resume_messages(
     *,
     synthesized_tool_results: list[str] | None = None,
     event_records: Any = None,
+    memory_head: list[int] | None = None,
+    owl_retention: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
+    """The model's view of a saved conversation, rebuilt from its log.
+
+    ``memory_head``, when given, receives how many messages at the start are the conversation's
+    memory rather than its turns: the memory receipts, then the pins and the summary the latest
+    compaction snapshot starts with. A replay that keeps only the newest turns keeps these too.
+    """
     from ...memory_evidence import EVENT, bounded, history_marker
 
     out: list[dict[str, Any]] = []
+    snapshot_head = 0
     memory_receipts = []
     pending_tool_calls: list[dict[str, Any]] = []
     pending_tool_index = 0
@@ -966,6 +976,9 @@ def _load_chat_resume_messages(
             # actionable capsule because the subagent coordinator itself is not
             # rehydrated across sessions.
             out = []
+            snapshot_head = 0
+            if owl_retention is not None:
+                owl_retention.clear()
             memory_receipts = []
             pending_tool_calls = []
             pending_tool_index = 0
@@ -991,12 +1004,20 @@ def _load_chat_resume_messages(
                     # state must be rebuilt from it rather than blanked or the
                     # turn's remaining tool_result events would be dropped.
                     out = restored
+                    snapshot_head = _compaction_memory_head_length(restored)
+                    if owl_retention is not None:
+                        owl_retention.clear()
+                        if isinstance(payload.get("owl_retention"), dict):
+                            owl_retention.update(payload["owl_retention"])
                     (
                         pending_tool_calls,
                         pending_tool_index,
                     ) = _restored_snapshot_pending_tool_state(restored)
         elif event_type == "user_message":
+            previous_count = len(out)
             _append_message("user", _user_message_display_content(payload))
+            if len(out) > previous_count and isinstance(payload.get("_owl_source"), dict):
+                out[-1]["_owl_source"] = payload["_owl_source"]
             if out and out[-1].get("role") == "user":
                 out[-1]["_memory_turn_id"] = event.get("event_id")
         elif event_type == "steer_message_delivered":
@@ -1058,7 +1079,55 @@ def _load_chat_resume_messages(
     for message in out:
         if message.get("_memory_turn_id") not in memory_turns:
             message.pop("_memory_turn_id", None)
+    if memory_head is not None:
+        memory_head.append(snapshot_head + (1 if memory_receipts else 0))
     return out
+
+
+def _compaction_memory_head_length(snapshot: list[dict[str, Any]]) -> int:
+    """How many messages a snapshot starts with that are memory: its pins and summary, and the
+    memory receipts record a resume saved in front of them (host-only, never sent)."""
+    from ...compaction.conversation_compactor import MEMORY_MARKER, PINS_MARKER
+    from ...compaction.owl_history import pin_sources
+    from ...memory_evidence import HISTORY_KEY
+
+    count = 0
+    for message in snapshot:
+        content = message.get("content")
+        is_memory = (
+            message.get("role") == "user"
+            and isinstance(content, str)
+            and ("_owl_source" not in message or bool(pin_sources(message)))
+            and content.startswith((MEMORY_MARKER, PINS_MARKER))
+        )
+        if not is_memory and HISTORY_KEY not in message:
+            break
+        count += 1
+    return count
+
+
+def _chat_resume_model_window(
+    messages: list[dict[str, Any]], *, head_length: int, max_messages: int
+) -> tuple[int, int]:
+    """What a bounded replay gives the model: the memory head, then the newest whole turns.
+
+    Returns ``(head, start)``: the model gets ``messages[:head] + messages[start:]``. The head
+    (memory receipts, pins, summary) holds what the cut-off turns said, so it is kept and counted
+    within ``max_messages``; a bound smaller than the head keeps the head's start. The turns
+    after it start where a user message starts, so no tool result arrives without the call it
+    answers. A single turn longer than the room left starts at its first message that is not a
+    tool result instead.
+    """
+    head_length = max(0, min(head_length, len(messages)))
+    head = min(head_length, max(0, max_messages))
+    room = max(0, max_messages - head)
+    tail = range(max(head_length, len(messages) - room), len(messages))
+    start = next((index for index in tail if messages[index].get("role") == "user"), None)
+    if start is None:
+        start = next(
+            (index for index in tail if messages[index].get("role") != "tool"), len(messages)
+        )
+    return head, start
 
 
 _CHAT_RESUME_SYNTHETIC_TOOL_RESULT_CONTENT = "[tool result unavailable after session resume]"
@@ -1303,6 +1372,8 @@ def _build_chat_resume_context_message(path: Path) -> str | None:
         event_type = str(event.get("type") or "").strip()
         if not event_type:
             skipped_payload_events += 1
+            continue
+        if event_type in _RECORD_ONLY_EVENT_TYPES:
             continue
         if event_type in event_counts or len(event_counts) < _CHAT_RESUME_CONTEXT_MAX_EVENT_TYPES:
             event_counts[event_type] = event_counts.get(event_type, 0) + 1

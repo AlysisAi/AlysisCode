@@ -71,6 +71,18 @@ def test_canonically_equivalent_user_url_is_fetchable(tmp_path: Path) -> None:
         store.close()
 
 
+def test_an_owl_keeps_the_requested_section_after_checking_the_document_url(tmp_path, monkeypatch):
+    store = _store(tmp_path)
+    store.append("user_message", {"content": "https://docs.example.com/guide"})
+    monkeypatch.setattr(agent_loop, "web_fetch", lambda **args: args)
+    try:
+        tools = _build_tools(tmp_path, store, cfg=AppConfig(model="test-model").for_owl())
+        result = tools["web_fetch"].run({"url": "https://docs.example.com/guide#départ"})
+        assert result["url"] == "https://docs.example.com/guide#départ"
+    finally:
+        store.close()
+
+
 def test_trailing_slash_equivalent_search_result_is_fetchable(tmp_path: Path) -> None:
     store = _store(tmp_path)
     try:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -98,6 +99,61 @@ def _model_option(reply: dict[str, Any]) -> dict[str, Any]:
     return next(option for option in reply["configOptions"] if option["id"] == "model")
 
 
+@pytest.mark.parametrize("pending", [True, False])
+def test_only_running_plan_reads_signal_pending_discovery(world: _World, pending: bool):
+    from dataclasses import replace
+
+    from alysis_code.acp.agent import _incomplete_plan
+
+    plan = replace(_PLAN, models=(), discovery_incomplete=True, discovery_pending=pending)
+    world.connected["alysis"] = plan
+    option = _model_option(_open(world.host()))
+    meta = option["_meta"]["alysis"]
+    assert meta["modelDiscoveryIncomplete"]
+    assert meta.get("modelDiscoveryPending", False) is pending
+    data = _incomplete_plan(plan).data
+    assert data and data["alysis"]["aiSource"].get("modelDiscoveryPending", False) is pending
+
+
+@pytest.mark.parametrize("limit", ["rateLimited", "usageLimit"])
+def test_model_limit_keeps_other_sources_and_is_not_pending(world: _World, limit: str):
+    from dataclasses import replace
+
+    world.connected["alysis"] = replace(
+        _PLAN, models=(), discovery_incomplete=True, discovery_limit=limit
+    )
+    calls = []
+    host = world.host(lambda session, message, token: calls.append(session.cfg.model) or 0)
+    opened = _open(host)
+    sid = opened["sessionId"]
+    option = _model_option(opened)
+    assert option["_meta"]["alysis"] == {
+        "modelDiscoveryIncomplete": True,
+        "modelDiscoveryLimit": limit,
+    }
+    assert _refused(_prompt(host, sid))[0] == "modelDiscoveryIncomplete"
+    assert not calls
+    assert "result" in _pick(host, sid, "mine::vendor/m")
+    assert "result" in _prompt(host, sid)
+    assert calls == ["vendor/m"]
+    world.connected["alysis"] = _PLAN
+    assert "result" in _pick(host, sid, "seeing")
+    assert "result" in _prompt(host, sid)
+    assert calls == ["vendor/m", "seeing"]
+
+
+def test_explicit_prompt_rechecks_a_previously_limited_account(world: _World):
+    from dataclasses import replace
+
+    world.connected["alysis"] = replace(
+        _PLAN, models=(), discovery_incomplete=True, discovery_limit="rateLimited"
+    )
+    host = world.host()
+    opened = _open(host)
+    world.connected["alysis"] = _PLAN
+    assert "result" in _prompt(host, opened["sessionId"])
+
+
 def _pick(host: _Host, session_id: str, value: str) -> dict[str, Any]:
     request_id = host.request(
         "session/set_config_option", {"sessionId": session_id, "configId": "model", "value": value}
@@ -115,6 +171,34 @@ def _prompt(host: _Host, session_id: str, *blocks: dict[str, Any]) -> dict[str, 
 
 def _runs_on(session: _FakeSession) -> tuple[str, str]:
     return session.cfg.extra_fields["active_profile"], session.cfg.model
+
+
+def test_bridge_import_overlaps_only_the_first_session_source_read(world: _World) -> None:
+    host = world.host()
+    started = threading.Event()
+    queried = threading.Event()
+    imports = []
+
+    def prepare():
+        imports.append(True)
+        started.set()
+        assert queried.wait(timeout=5)
+
+    def read():
+        queried.set()
+        assert started.wait(timeout=5)
+        assert not host.sessions and host.agent._live_bridge is None
+        return AiSources(tuple(world.connected.values()), active=world.active)
+
+    host.agent._prepare_bridge = prepare
+    world.monkeypatch.setattr(host.agent._source_catalog, "_read", read)
+    host.call("initialize", {"protocolVersion": 1, "clientCapabilities": TAKES})
+    assert not started.is_set() and not queried.is_set()
+    params = {"cwd": os.fspath(host.workspace), "mcpServers": []}
+    host.call("session/new", params)
+    host.call("session/new", params)
+    assert imports == [True]
+    assert [_runs_on(session) for session in host.sessions] == [("alysis", "small")] * 2
 
 
 def test_every_connected_source_is_offered_the_plan_first(world: _World) -> None:
@@ -164,6 +248,25 @@ def test_a_session_runs_on_the_source_it_is_given_and_nothing_else_changes(world
     assert _runs_on(host.sessions[1]) == ("alysis", "small")
     assert second["sessionId"] != first["sessionId"]
     assert not config_path().exists()
+
+
+def test_pinned_plan_refresh_keeps_the_model_and_updates_its_limits(world: _World) -> None:
+    from dataclasses import replace
+
+    from alysis_code.acp import owl_routes
+
+    host = world.host()
+    sid = _open(host)["sessionId"]
+    assert "result" in _pick(host, sid, "seeing")
+    world.monkeypatch.setattr(host.agent._source_catalog, "_keep_seconds", 0)
+    for cap in (2500, 2100):
+        world.connected["alysis"] = replace(
+            _PLAN, models=tuple(replace(item, max_input=cap) for item in _PLAN.models)
+        )
+        assert "result" in _prompt(host, sid)
+        choice = host.agent._session(sid).choice
+        assert choice.model == "seeing"
+        assert owl_routes.current(choice).max_input == cap
 
 
 def test_auto_chooses_for_each_message(world: _World) -> None:
@@ -312,6 +415,8 @@ def test_with_nothing_connected_a_session_says_so(world: _World) -> None:
     request_id = host.request("session/new", {"cwd": os.fspath(host.workspace), "mcpServers": []})
     reply = host.out.wait_for(lambda m: m.get("id") == request_id and "method" not in m)
     assert _refused(reply) == ("notConnected", None)
+    assert not host.sessions
+    assert not host.agent._session_servers
 
 
 def test_a_model_the_plan_no_longer_has_is_refused_in_plain_words(world: _World) -> None:
@@ -365,3 +470,390 @@ def test_one_session_runs_on_a_subscriptions_model_and_nothing_else_changes(
     assert (session.model, get_active_profile(session).name) == (model, "chatgpt-codex")
     assert get_active_profile(session).reasoning_effort == expected_effort
     assert saved.model_dump() == before
+
+
+@pytest.mark.parametrize(
+    ("worker_model", "worker_effort"), [("small", "high"), ("seeing", "high"), ("seeing", None)]
+)
+def test_owl_main_and_worker_client_settings_are_independent(
+    world: _World, worker_model: str, worker_effort: str | None
+) -> None:
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from alysis_code.model_registry import ModelRegistry
+    from alysis_code.token_budget import compute_input_budget
+    from tests.test_acp_agent import _owl_prompt
+    from tests.test_compactor_prefix_reuse import _compactor
+
+    original = _FakeSession.__init__
+
+    def create(session, *args, **kwargs):
+        original(session, *args, **kwargs)
+        # A supported saved setting distinct from both per-turn overrides.
+        session.client = SimpleNamespace(reasoning_effort="medium", enable_thinking=True)
+        session.store.append = lambda kind, payload: receipts.append((kind, payload))
+        session.model_registry = ModelRegistry(cfg=session.cfg)
+        # A provider change can replace the session registry after the compactor was built.
+        session.conversation_compactor = _compactor(
+            world.tmp_path / f"engine-{len(calls)}",
+            main_client=session.client,
+            compactor_client=session.client,
+        )
+
+    world.monkeypatch.setattr(_FakeSession, "__init__", create)
+    world.connected["alysis"] = replace(
+        _PLAN,
+        models=tuple(
+            replace(item, efforts=("low", "medium", "high"), window=8192, max_input=limit)
+            for item, limit in zip(_PLAN.models, (4000, 2000, None), strict=True)
+        ),
+    )
+    calls, receipts = [], []
+
+    def turn(session, message, token):
+        model = session.cfg.model
+        budget = session.conversation_compactor._input_budget(model)
+        calls.append((_runs_on(session), session.client.reasoning_effort, budget))
+        assert compute_input_budget(session.model_registry.get(model)) == budget
+        assert not session.conversation_compactor.request_fits_input_budget(
+            messages=[{"role": "user", "content": "word " * 9000}],
+            tool_list=None,
+            main_model=model,
+        )
+        session.usage_summary.prompt += 100
+        if "start_owl_worker" in session.tools:
+            if len(calls) == 1:
+                assert "Speak concisely" in session.kwargs["trusted_system_prompt_override"]
+                assert sum(entry.count("Violet") for entry in session.context_messages) == 1
+                tool = session.tools["start_owl_worker"]
+                assert '"maxInput":2000' in tool.description
+                assert "error" in tool.run({"brief": "Invalid", "model": "strong"})
+                options = {"brief": "Find two options", "model": worker_model}
+                if worker_effort:
+                    options["effort"] = worker_effort
+                reply = tool.run(options)
+                assert "worker_id" in reply
+            answer = "Checking the options."
+        else:
+            assert not session.context_messages
+            assert session.kwargs["subagents_enabled"] is False
+            assert session.kwargs["helper_subagents_enabled"] is False
+            assert session.kwargs["local_commands"] is False
+            answer = "Two options."
+        session.surface.emit_message_end(answer)
+        return 0
+
+    host = world.host(turn)
+    init = host.call("initialize", {"protocolVersion": 1, "clientCapabilities": TAKES})
+    assert init["agentCapabilities"]["_meta"]["alysis"]["owlContinuity"] == 1
+    opened = host.call(
+        "session/new",
+        {
+            "cwd": os.fspath(host.workspace),
+            "_meta": {
+                "alysis": {
+                    "owlId": "juniper",
+                    "owlTurnEvents": True,
+                    "managedBrowser": False,
+                    "memory": False,
+                    "owlProfile": {
+                        "name": "Juniper",
+                        "owlId": "juniper",
+                        "personalityVersion": 1,
+                        "personality": "Speak concisely",
+                    },
+                }
+            },
+        },
+    )
+    assert host.sessions[0].conversation_compactor._input_budget("small") == 4000
+    auto = _model_option(opened)["options"][0]["options"][0]
+    assert auto["_meta"]["alysis"]["effortLevels"] == ["low", "medium", "high"]
+    assert auto["_meta"]["alysis"]["contextWindow"] == 8192
+    assert auto["_meta"]["alysis"]["maxInput"] == 4000
+    params = _owl_prompt(opened["sessionId"], "first", "Look up two options")
+    params["_meta"]["alysis"]["reasoningEffort"] = "low"
+    params["prompt"].insert(
+        0, {"type": "text", "text": "Violet", "annotations": {"audience": ["assistant"]}}
+    )
+    host.call("session/prompt", params)
+    host.out.wait_for(
+        lambda msg: msg.get("params", {}).get("update", {}).get("kind") == "worker.done"
+    )
+    host.call("session/prompt", _owl_prompt(opened["sessionId"], "second", "Thanks"))
+    assert calls == [
+        (("alysis", "small"), "low", 4000),
+        (("alysis", worker_model), worker_effort, 4000 if worker_model == "small" else 2000),
+        (("alysis", "small"), "medium", 4000),
+    ]
+    done = next(
+        data
+        for kind, data in receipts
+        if kind == "owl_worker_event" and data["kind"] == "worker.done"
+    )
+    assert done["accounting"]["usage"]["inputTokens"] == 100
+    assert done["accounting"]["model"] == worker_model
+    assert done["accounting"].get("effort") == worker_effort
+    assert done["accounting"]["sourceKind"] == "plan"
+
+
+@pytest.mark.parametrize(
+    "plan_id,auto_effort,maxi_model,maxi_effort",
+    [("plan_5", "medium", "gpt-6-luna", "high"), ("plan_15", "high", "gpt-6.1-terra", "medium")],
+)
+def test_owl_mode_defaults_match_picker_and_survive_one_turn_overrides(
+    world, plan_id, auto_effort, maxi_model, maxi_effort
+):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from alysis_code.model_reasoning import hosted_model_capabilities
+    from alysis_code.profiles import update_profile
+    from tests.test_acp_agent import _owl_prompt
+
+    saved = world.config()
+    update_profile(saved, "alysis", default_model="gpt-6-luna", reasoning_effort="low")
+    world.monkeypatch.setattr(world, "config", lambda: clone_cfg(saved))
+
+    original = _FakeSession.__init__
+
+    def create(session, *args, **kwargs):
+        original(session, *args, **kwargs)
+        session.client = SimpleNamespace(reasoning_effort="low", enable_thinking=True)
+
+    world.monkeypatch.setattr(_FakeSession, "__init__", create)
+    world.connected["alysis"] = replace(
+        _PLAN,
+        models=tuple(
+            PlanModel(
+                name,
+                name,
+                tier=tier,
+                rates={**_RATES, "output": 10},
+                plan_id=plan_id,
+                efforts=tuple(
+                    e["id"] for e in hosted_model_capabilities(name)["reasoning_efforts"]
+                ),
+                default_effort=hosted_model_capabilities(name)["default_reasoning_effort"],
+            )
+            for name, tier in [
+                ("gpt-6-luna", "economy"),
+                ("gpt-6.1-terra", "standard"),
+                ("deepseek-v4.1-flash", "economy"),
+            ]
+        ),
+    )
+    calls = []
+
+    def turn(session, message, token):
+        calls.append((session.cfg.model, session.client.reasoning_effort))
+        if len(calls) == 1 and plan_id == "plan_15":
+            tool = session.tools["start_owl_worker"]
+            reply = tool.run(
+                {"brief": "Check the steps", "model": "deepseek-v4.1-flash", "effort": "max"}
+            )
+            assert "worker_id" in reply
+        session.surface.emit_message_end("Two steps.")
+        return 0
+
+    host = world.host(turn)
+    host.call("initialize", {"protocolVersion": 1, "clientCapabilities": TAKES})
+    opened = host.call(
+        "session/new",
+        {
+            "cwd": os.fspath(host.workspace),
+            "_meta": {
+                "alysis": {
+                    "owlId": "juniper",
+                    "owlTurnEvents": True,
+                    "managedBrowser": False,
+                    "memory": False,
+                    "owlProfile": {"name": "Juniper", "owlId": "juniper"},
+                }
+            },
+        },
+    )
+    sid = opened["sessionId"]
+    auto, maxi, luna = _model_option(opened)["options"][0]["options"][:3]
+    assert auto["_meta"]["alysis"]["defaultEffort"] == auto_effort
+    assert maxi["_meta"]["alysis"]["defaultEffort"] == maxi_effort
+    assert luna["_meta"]["alysis"]["defaultEffort"] == "medium"
+    host.call("session/prompt", _owl_prompt(sid, "first", "Check the steps"))
+    expected = [("gpt-6-luna", auto_effort)]
+    if plan_id == "plan_15":
+        host.out.wait_for(
+            lambda msg: msg.get("params", {}).get("update", {}).get("kind") == "worker.done"
+        )
+        expected.append(("deepseek-v4.1-flash", "max"))
+    assert "result" in _pick(host, sid, "maxi")
+    params = _owl_prompt(sid, "second", "Continue")
+    params["_meta"]["alysis"]["reasoningEffort"] = "low"
+    host.call("session/prompt", params)
+    host.call("session/prompt", _owl_prompt(sid, "third", "Continue"))
+    assert "result" in _pick(host, sid, "gpt-6-luna")
+    host.call("session/prompt", _owl_prompt(sid, "fourth", "Continue"))
+    assert calls == [
+        *expected,
+        (maxi_model, "low"),
+        (maxi_model, maxi_effort),
+        ("gpt-6-luna", "low"),
+    ]
+
+
+def test_incomplete_plan_has_distinct_acp_signal_then_revalidates_saved_choice(world: _World):
+    from dataclasses import replace
+
+    calls = []
+    host = world.host(lambda session, message, token: calls.append(session.cfg.model) or 0)
+    world.connected["alysis"] = replace(_PLAN, models=(), discovery_incomplete=True)
+    opened = _open(host)
+    sid = opened["sessionId"]
+    assert _model_option(opened)["_meta"]["alysis"]["modelDiscoveryIncomplete"] is True
+    assert _refused(_pick(host, sid, "seeing")) == ("modelDiscoveryIncomplete", "Alysis")
+    assert _refused(_prompt(host, sid)) == ("modelDiscoveryIncomplete", "Alysis")
+    assert not calls
+    world.connected["alysis"] = _PLAN
+    chosen = _pick(host, sid, "seeing")["result"]
+    assert "_meta" not in _model_option(chosen)
+    assert "result" in _prompt(host, sid) and calls == ["seeing"]
+
+
+def test_plan_usage_keeps_nominal_size_and_updates_distinct_effective_budget(world: _World):
+    host = world.host()
+    sid = _open(host)["sessionId"]
+    session = host.agent._session(sid)
+    ctx = {
+        "used_input_tokens": 13344,
+        "context_window_tokens": 1050000,
+        "effective_input_budget": 271744,
+    }
+    world.monkeypatch.setattr(
+        host.agent,
+        "_call",
+        lambda method, params: ctx if method == "session.context" else {"call_count": 1},
+    )
+    updates = []
+    world.monkeypatch.setattr(host.agent, "_notify", lambda session, update: updates.append(update))
+    for _ in range(2):
+        host.agent._report_context(session, turn_ended=True)
+    ctx["effective_input_budget"] = 99744
+    host.agent._report_context(session, turn_ended=True)
+    ctx["compactions_applied"] = 1
+    host.agent._report_context(session, turn_ended=True)
+    assert [item["_meta"]["alysis"] for item in updates] == [
+        {"effectiveInputBudget": 271744},
+        {"effectiveInputBudget": 99744},
+        {"effectiveInputBudget": 99744, "compacted": True},
+    ]
+    assert all(item["size"] == 1050000 and item["used"] == 13344 for item in updates)
+
+
+def test_verified_options_are_for_display_only_on_temporary_failure(world: _World):
+    import json
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from alysis_code.acp import owl_routes
+    from tests.test_acp_agent import _owl_prompt
+
+    original = _FakeSession.__init__
+
+    def create(session, *args, **kwargs):
+        original(session, *args, **kwargs)
+        session.client = SimpleNamespace(reasoning_effort="default", enable_thinking=None)
+
+    world.monkeypatch.setattr(_FakeSession, "__init__", create)
+    plan = replace(
+        _PLAN, models=tuple(replace(item, efforts=("low", "high")) for item in _PLAN.models)
+    )
+    world.connected["alysis"] = plan
+    calls = []
+
+    def turn(session, message, token):
+        calls.append((session.cfg.model, session.client.reasoning_effort))
+        session.surface.emit_message_end("OK")
+        return 0
+
+    host = world.host(turn)
+    host.call("initialize", {"protocolVersion": 1, "clientCapabilities": TAKES})
+    args = {
+        "cwd": os.fspath(host.workspace),
+        "_meta": {
+            "alysis": {
+                "owlId": "juniper",
+                "owlTurnEvents": True,
+                "memory": False,
+                "managedBrowser": False,
+                "owlProfile": {
+                    "name": "Juniper",
+                    "owlId": "juniper",
+                    "personalityVersion": 1,
+                    "personality": "Be concise.",
+                },
+            }
+        },
+    }
+    sid = host.call("session/new", args)["sessionId"]
+    assert "result" in _pick(host, sid, "seeing")
+    world.monkeypatch.setattr(host.agent._source_catalog, "_keep_seconds", 0)
+    world.connected["alysis"] = replace(plan, models=(), discovery_incomplete=True)
+    incomplete = host.call("session/new", args)
+    assert _model_option(incomplete)["_meta"]["alysis"]["modelDiscoveryIncomplete"]
+    assert "seeing" in json.dumps(_model_option(incomplete))
+    choice = host.agent._session(sid).choice
+    with pytest.raises(ValueError):
+        owl_routes.resolve(choice, "seeing", "high", host.agent._source_catalog.sources())
+    assert _refused(_pick(host, sid, "seeing"))[0] == "modelDiscoveryIncomplete"
+    request_id = host.request("session/prompt", _owl_prompt(sid, "checking", "Question"))
+    blocked = host.out.wait_for(lambda item: item.get("id") == request_id and "method" not in item)
+    assert _refused(blocked)[0] == "modelDiscoveryIncomplete"
+    assert "providerOutage" in json.dumps(host.updates(sid))
+    assert not calls
+    world.connected["alysis"] = plan
+    prompt = _owl_prompt(sid, "first", "Question")
+    prompt["_meta"]["alysis"]["reasoningEffort"] = "high"
+    host.call("session/prompt", prompt)
+    assert calls == [("seeing", "high")]
+    world.connected["alysis"] = replace(plan, models=plan.models[:1])
+    assert _refused(_pick(host, sid, "seeing"))[0] == "modelNotOffered"
+    assert calls == [("seeing", "high")]
+
+
+def test_same_profile_after_account_change_requires_rebinding(world: _World):
+    import json
+    from dataclasses import replace
+
+    from alysis_code import ai_sources
+
+    host = world.host()
+    catalog = host.agent._source_catalog
+    scope = ["first-private-id"]
+
+    def identity():
+        return frozenset(world.connected), scope[0]
+
+    world.monkeypatch.setattr(catalog, "_identity", identity)
+    world.connected["alysis"] = replace(_PLAN, account_scope=scope[0])
+    opened = _open(host)
+    assert scope[0] not in json.dumps(opened)
+    sid = opened["sessionId"]
+    first = host.agent._session(sid).choice
+    scope[0] = "second-private-id"
+    world.connected["alysis"] = replace(_PLAN, account_scope=scope[0])
+    assert _refused(_prompt(host, sid))[0] == "notConnected"
+    with pytest.raises(ai_sources.SourceNotConnected):
+        catalog.require(first.source)
+    requests = []
+    original = host.agent._call
+
+    def capture(method, params):
+        if method == "session.setModel":
+            requests.append(params)
+        return original(method, params)
+
+    world.monkeypatch.setattr(host.agent, "_call", capture)
+    result = _pick(host, sid, "auto")
+    assert "result" in result and scope[0] not in json.dumps(result)
+    assert requests[0]["reload_profile"] is True
+    assert host.agent._session(sid).choice.source.account_scope == scope[0]

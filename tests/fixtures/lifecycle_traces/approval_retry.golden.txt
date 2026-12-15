@@ -1,0 +1,81 @@
+event config_snapshot
+event session_start
+run_turn
+event turn_outcome
+event user_message
+surface on_user_message
+event progress
+surface on_progress_update
+event session_task_evidence
+event language_decision
+event turn_intent_resolved
+event acceptance_contract
+event controller_intervention
+event subagent_turn_policy
+model turn
+event llm_usage
+event progress
+surface on_progress_update
+event assistant_message
+event tool_call shell_run
+surface emit_tool_call_started
+surface on_tool_start
+surface request_approval
+surface emit_tool_call_progress
+surface on_tool_output
+event session_task_evidence
+surface emit_tool_call_completed success=False
+surface on_tool_end
+event tool_result shell_run
+event approval_declined
+event controller_intervention
+event assistant_message
+surface emit_message_delta
+surface emit_message_end
+surface on_assistant_message_done
+event final
+event turn_outcome
+event finish_evidence
+end_turn
+run_turn
+event turn_outcome
+event user_message
+surface on_user_message
+event progress
+surface on_progress_update
+event language_decision
+event turn_intent_resolved
+event acceptance_contract
+event controller_intervention
+event subagent_turn_policy
+model turn
+event llm_usage
+event progress
+surface on_progress_update
+event assistant_message
+event tool_call shell_run
+surface emit_tool_call_started
+surface on_tool_start
+surface request_approval
+event cmd
+surface emit_tool_call_progress
+surface on_tool_output
+event session_task_evidence
+event blast_radius_scope_selected
+surface emit_tool_call_completed success=True
+surface on_tool_end
+event tool_result shell_run
+model turn
+event llm_usage
+event progress
+surface on_progress_update
+event turn_intent_finalized
+event turn_outcome
+event assistant_message
+surface emit_message_delta
+surface emit_message_end
+surface on_assistant_message_done
+event final
+event finish_evidence
+end_turn
+event subagent_workspace_cleanup_summary

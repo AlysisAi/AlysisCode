@@ -4,9 +4,12 @@ import copy
 import dataclasses
 import hashlib
 import json
+import logging
 import os
 import subprocess
+import sys
 import threading
+import time
 import traceback
 import warnings
 from _thread import LockType
@@ -46,7 +49,12 @@ from ..compaction.conversation_compactor import ConversationCompactor
 from ..compaction.settings import resolve_compaction_settings
 from ..compaction.tool_output_offload import ToolOutputOffloader
 from ..computer_use_attribution import measured
-from ..computer_use_diagnostics import DIAGNOSTIC_ATTRIBUTE, computer_use_provider_diagnostic
+from ..computer_use_diagnostics import (
+    DIAGNOSTIC_ATTRIBUTE,
+    DIAGNOSTIC_CLASSES,
+    DIAGNOSTIC_CODES,
+    computer_use_provider_diagnostic,
+)
 from ..computer_use_platform_policy import (
     UNAVAILABLE_MESSAGE,
     computer_use_blocked,
@@ -127,9 +135,10 @@ from ..llm.metadata import (
     endpoint_descriptor,
 )
 from ..llm.openai_compat import OpenAICompatClient as _OpenAICompatClient
+from ..llm.output_limit import planned_output_limit
 from ..llm.protocols import OPENAI_COMPAT_PROTOCOL, get_provider_protocol_capabilities
 from ..llm.provider_limits import provider_retry_snapshot_values
-from ..llm.types import LLMUsage, UsageConfidence, UsageSource
+from ..llm.types import InputTokenCount, LLMUsage, UsageConfidence, UsageSource
 from ..mcp import github_repository_policy as github_policy
 from ..mcp.config import load_resolved_mcp_config, with_host_servers
 from ..mcp.manager import McpManager, create_mcp_manager
@@ -171,7 +180,7 @@ from ..request_estimation import (
     request_message_signatures,
     tool_schema_signature,
 )
-from ..run_outcome import task_outcome_notice, task_outcome_record
+from ..run_outcome import TaskOutcome, task_outcome_notice, task_outcome_record
 from ..run_provenance import (
     CONFIG_SNAPSHOT_EVENT,
     config_snapshot_payload,
@@ -188,7 +197,7 @@ from ..sandbox_runner import (
     with_closed_stdin,
 )
 from ..sandbox_settings import resolve_shell_sandbox_settings
-from ..service_persistence import PersistentServiceRegistry
+from ..service_persistence import PersistentServiceRegistry, pid_alive
 from ..session_store import (
     SessionStore,
     SessionStoreUnavailableError,
@@ -256,6 +265,7 @@ from .computer_use_upload_objectives import UploadObjectiveBinding, capture_uplo
 from .computer_use_uploads import COMPUTER_USE_UPLOAD_TOOL_NAMES
 from .empty_response_stall import EmptyResponseStallTracker
 from .errors import AgentRuntimeError, SessionWorkdirError
+from .finish_evidence import FinishEvidence
 from .llm_calls import (
     TOOL_CONTEXT_MESSAGE_KEY,
     _main_agent_chat,
@@ -306,6 +316,8 @@ from .turn.events import (
 if TYPE_CHECKING:
     from ..ide.managed_browser import ManagedBrowserService
     from ..mcp.models import ResolvedMcpServer
+    from .reply_check import OwlWorkerReview
+from .plan_wiring import new_plan_wiring, plan_bind, plan_outcome_fields
 from .steering import SteerInbox
 from .subagent_execution import ChildScheduler, SubagentCoordinator
 
@@ -1068,6 +1080,8 @@ class AgentSession:
     # cannot rewrite the authority of an in-flight turn.
     tool_availability_snapshot: ToolAvailabilitySnapshot = field(default_factory=dict)
     eager_tool_schema_budget_tokens: int | None = None
+    eager_builtin_tool_names: frozenset[str] = frozenset()
+    compact_owl_catalog: bool = False
     has_exclusive_tool_surface: bool = False
     tool_dispatch_guard: ToolDispatchGuard | None = field(default=None, repr=False)
     _cache_efficiency_summary_recorded: bool = field(
@@ -1079,8 +1093,12 @@ class AgentSession:
     # terminates the turn. Read by close() so the run_finished crash event
     # carries it, which is how a harness tells a budget stop from a crash.
     stop_reason: str | None = field(default=None, init=False, repr=False)
+    _finish_evidence: FinishEvidence | None = field(default=None, init=False, repr=False)
     last_turn_outcome: dict[str, Any] = field(default_factory=dict, init=False)
     _turn_execution_state: Any = field(default=None, init=False, repr=False)
+    # The latest workspace snapshot a shell or verify command left, as (root, snapshot).
+    # The turn takes it right after the tool, for the finish evidence.
+    post_command_snapshots: dict[str, Any] = field(default_factory=dict, repr=False)
     _anytime_checkpoints: Any = field(default=None, init=False, repr=False)
     _task_evidence_state: Any = field(default=None, init=False, repr=False)
     _acknowledged_checkpoint: dict[str, Any] | None = field(default=None, init=False, repr=False)
@@ -1100,6 +1118,11 @@ class AgentSession:
     # The host asks for each answer to be checked against what its turn did before it is final
     # (agent/reply_check.py); `alysis acp` sets it from session/new.
     reply_check_enabled: bool = field(default=False, init=False, repr=False)
+    owl_turn_updates: bool = field(default=False, init=False, repr=False)
+    owl_chat_messages: bool = field(default=False, init=False, repr=False)
+    owl_link_notice: threading.Event | None = field(default=None, init=False, repr=False)
+    owl_request_source: dict[str, str] | None = field(default=None, init=False, repr=False)
+    owl_worker_review: OwlWorkerReview | None = field(default=None, init=False, repr=False)
     # False when the host runs the session's commands elsewhere (on a computer it supplies): the
     # session offers no tools that run programs on this computer, and its children neither.
     local_commands: bool = True
@@ -1369,6 +1392,10 @@ class AgentSession:
             if payload.get("failure_phase") in {"connection_setup", "provider_request"}:
                 safe_payload["failure_phase"] = str(payload["failure_phase"])
             self.store.append("llm_call_retry", safe_payload)
+            owl_retry = getattr(self.surface, "emit_owl_model_retry", None)
+            if getattr(self, "owl_turn_updates", False) and callable(owl_retry):
+                if safe_payload["reason"] == "provider_throttled":
+                    owl_retry()
             set_activity = getattr(self.surface, "set_model_retry_activity", None)
             if callable(set_activity):
                 set_activity(safe_payload["attempt"])
@@ -1747,6 +1774,9 @@ class AgentSession:
             tool_list=effective_tool_list,
             pinned_prefix_len=self.pinned_prefix_len,
             safety_margin_tokens=compaction_settings.safety_margin_tokens,
+            requested_output_tokens=planned_output_limit(
+                self.client, self.client.model, stream=getattr(self, "stream", True)
+            ),
             startup_baseline_tokens=startup_baseline_tokens,
             prompt_estimate_multiplier=(
                 float(estimate_multiplier) if isinstance(estimate_multiplier, int | float) else None
@@ -1756,9 +1786,11 @@ class AgentSession:
 
     def refresh_compactor_calibration_filters(self) -> None:
         compactor = self.conversation_compactor
+        if isinstance(compactor, ConversationCompactor):
+            compactor.request_measurement = self.request_context_measurement
         client_updater = getattr(compactor, "update_main_client", None)
         if callable(client_updater):
-            client_updater(self.client)
+            client_updater(self.client, stream=self.stream)
         updater = getattr(compactor, "update_calibration_filters", None)
         if not callable(updater):
             return
@@ -1919,6 +1951,7 @@ class AgentSession:
                     ),
                     total_includes_reasoning=bool(getattr(usage, "total_includes_reasoning", True)),
                     input_tokens_scope=getattr(usage, "input_tokens_scope", "request"),
+                    initial_prompt_tokens=_non_negative_usage_int("initial_prompt_tokens"),
                 )
             provider_reading = None
             if operation in {"main_llm", "context_overflow_retry", "forced_final_summary_llm"}:
@@ -2004,9 +2037,9 @@ class AgentSession:
             self.usage_summary.add_record(usage_record)
             if operation in {"main_llm", "context_overflow_retry"}:
                 self.request_context_measurement = None
-            if (
-                operation in {"main_llm", "context_overflow_retry"}
-                and usage_record.input_tokens_scope == "request"
+            initial = (provider_reading or {}).get("initial_prompt_tokens")
+            if operation in {"main_llm", "context_overflow_retry"} and (
+                usage_record.input_tokens_scope == "request" or initial is not None
             ):
                 if prompt_tokens is None or usage_record.prompt_tokens != prompt_tokens:
                     prompt_token_source = UsageSource.LOCAL_ESTIMATE.value
@@ -2019,14 +2052,28 @@ class AgentSession:
                     planned_tool_count = -1
                 if planned_tool_count == 0:
                     measurement_tools = None
+                persistent = self.messages
+                generated = 0
+                session_tools = None
+                if initial is not None:
+                    # The turn appends this response after recording usage. Anchor
+                    # growth after it, so its visible text isn't counted again.
+                    generated = provider_reading["output_tokens"]
+                    persistent = [*persistent, assistant_message_from_response(response)]
+                    session_tools = tool_schema_signature(
+                        effective_tools_for_client(client, self.tool_list)
+                    )
                 self.request_context_measurement = RequestContextMeasurement(
-                    input_tokens=max(0, usage_record.prompt_tokens),
+                    input_tokens=initial
+                    if initial is not None
+                    else max(0, usage_record.prompt_tokens),
+                    generated_tokens=generated,
                     anchor_estimate_tokens=estimate_request_tokens(
                         list(messages or []),
                         measurement_tools,
                     ),
                     persistent_anchor_estimate_tokens=estimate_request_tokens(
-                        self.messages,
+                        persistent,
                         measurement_tools,
                     ),
                     source=prompt_token_source,
@@ -2039,10 +2086,13 @@ class AgentSession:
                     request_mode=usage_record.request_mode,
                     cache_strategy=usage_record.cache_strategy,
                     request_message_signatures=request_message_signatures(list(messages or [])),
-                    persistent_message_signatures=request_message_signatures(self.messages),
+                    persistent_message_signatures=RequestContextMeasurement.history_signatures(
+                        persistent, len(persistent) - 1 if generated else None
+                    ),
                     tool_schema_signature=tool_schema_signature(measurement_tools),
+                    session_tool_schema_signature=session_tools,
                     request_has_media=usage_record.request_has_media,
-                    persistent_has_media=request_contains_media(self.messages),
+                    persistent_has_media=request_contains_media(persistent),
                 )
             payload = usage_record.to_payload()
             if provider_reading is not None:
@@ -2183,7 +2233,9 @@ class AgentSession:
     ) -> str:
         emitted_text = str(final_text or "").strip()
         rewrite_payload = None
-        if allow_language_rewrite and not self.sensitive_media:
+        # Owls receive their language preference before composing the answer.
+        # A rewrite here would change the reviewed draft after the check.
+        if allow_language_rewrite and not self.sensitive_media and not self.owl_turn_updates:
             emitted_text, rewrite_payload = _rewrite_final_summary_for_language(
                 client=self.client,
                 final_text=emitted_text,
@@ -2200,9 +2252,21 @@ class AgentSession:
         # Host verdicts and artifact identity are appended after any model
         # translation, so a rewrite cannot alter them or trigger an extra call.
         if (final_event_payload or {}).get("verification_notice") is True:
-            notice = task_outcome_notice(final_event_payload["task_outcome"])
+            outcome = final_event_payload["task_outcome"]
+            notice = task_outcome_notice(outcome, owl=self.owl_turn_updates is True)
             final_event_payload = {**final_event_payload, "verification_notice": bool(notice)}
-            emitted_text += notice
+            if (
+                notice
+                and self.owl_turn_updates is True
+                and self.owl_link_notice is not None
+                and outcome.get("outcome") == TaskOutcome.COMPLETED_UNVERIFIED
+                and outcome.get("problems") == ["connector_links_unverified"]
+            ):
+                self.owl_link_notice.set()
+            elif notice and not (
+                self.owl_turn_updates and emitted_text.rstrip().endswith(notice.strip())
+            ):
+                emitted_text += notice
         # Keep the verdict in the main reply, before secondary host footers.
         # These notes are host-owned and must not pass through model rewriting.
         emitted_text += "".join(finalization_notes)
@@ -2714,6 +2778,7 @@ class AgentSession:
             and checkpoint.get("acceptance_revision", "") == record["acceptance_revision"]
         ):
             record["best_verified_checkpoint"] = dict(checkpoint)
+        record.update(plan_outcome_fields(self) if terminal else {})
         if record == self.last_turn_outcome:
             return record
         self.last_turn_outcome = record
@@ -2732,6 +2797,77 @@ class AgentSession:
         if host_output and self.subagent_depth == 0 and self.one_shot_execution:
             atomic_write_json(Path(host_output).expanduser().resolve(), record)
         return record
+
+    def _append_finish_evidence(self, recorder, started, failure, cleanup_failures):
+        terminal = self.last_turn_outcome
+        finish = (
+            {
+                "status": "completed"
+                if terminal["reason"] in {"completed", "chat_only_completed"}
+                else terminal["outcome"],
+                "reason": terminal["reason"],
+            }
+            if terminal.get("terminal")
+            else {"status": "unknown"}
+        )
+        if failure is not None or cleanup_failures:
+            error = failure if failure is not None else cleanup_failures[-1]
+            if not terminal.get("terminal"):
+                finish["status"] = "exception"
+            diagnostic = getattr(error, DIAGNOSTIC_ATTRIBUTE, None)
+            error_class = getattr(diagnostic, "error_class", None) or type(error).__name__
+            finish["exception_type"] = (
+                error_class
+                if type(error_class) is str and error_class in DIAGNOSTIC_CLASSES
+                else "UnknownError"
+            )
+            if not self.sensitive_media:
+                finish["exception_type"] = type(error).__name__
+            code = getattr(diagnostic, "code", None) or getattr(
+                error, "computer_use_error_code", None
+            )
+            if isinstance(code, str) and code in DIAGNOSTIC_CODES:
+                finish["error_code"] = code
+        state = self._turn_execution_state
+        running_unknown = False
+        try:
+            processes = (
+                [p for p in self.terminal_manager.list() if p.status == "running"]
+                if self.terminal_manager
+                else []
+            )
+            services = []
+            if self.persistent_service_registry:
+                for service in self.persistent_service_registry.records():
+                    if self.durable_service_manager:
+                        if self.durable_service_manager.is_running(service.service_id):
+                            services.append(service.service_id)
+                    elif pid_alive(service.pid):
+                        services.append(service.service_id)
+            registry = getattr(self.child_scheduler, "registry", None)
+            children = registry.snapshot() if registry is not None else {}
+        except Exception:
+            logging.getLogger(__name__).warning("Finish evidence process observations unavailable")
+            processes, services, children = [], [], {}
+            running_unknown = True
+        touched = getattr(state, "turn_touched_repo_paths", set())
+        record = recorder.close(
+            finish=finish,
+            touched_paths=touched,
+            created_paths=getattr(state, "agent_created_paths", set()) & touched,
+            artifact_checks=getattr(state, "artifact_check_observations", ()),
+            processes=[p.process_id for p in processes],
+            persistent_services=services,
+            process_started_alive=running_unknown
+            or any(p.started_at_wall >= started for p in processes)
+            or bool(set(services) & getattr(state, "turn_started_service_ids", set())),
+            child_runs=[
+                k
+                for k, v in children.items()
+                if v.state in {"running", "spawned", "queued", "waiting"}
+            ],
+        )
+        self.store.append("finish_evidence", record)
 
     @serialized_chat_turn
     def run_turn(
@@ -2767,6 +2903,8 @@ class AgentSession:
 
         self._turn_execution_state = None
         self.stop_reason = None
+        finish_started = time.time()
+        self._finish_evidence = FinishEvidence(self.root) if self.subagent_depth == 0 else None
         self.last_turn_outcome = {}
         self._record_task_outcome(exit_code=None, reason="turn_started", terminal=False)
         turn_thread_id = threading.get_ident()
@@ -3096,6 +3234,19 @@ class AgentSession:
                 except BaseException as cleanup_exc:
                     cleanup_failures.append(cleanup_exc)
 
+            recorder = self._finish_evidence
+            self._finish_evidence = None
+            if recorder is not None:
+                try:
+                    self._append_finish_evidence(
+                        recorder,
+                        finish_started,
+                        (protected_failure or sys.exception()) if result is None else None,
+                        cleanup_failures,
+                    )
+                except Exception:
+                    logging.getLogger(__name__).warning("Could not record finish evidence")
+
             if self.sensitive_media and (protected_failure is not None or cleanup_failures):
                 _force_revoke_sensitive_session_state(self, redactor=cleanup_redactor)
 
@@ -3353,6 +3504,8 @@ def create_session(
     shell_runner_override: Any | None = None,
     tools_override: dict[str, ToolDef] | None = None,
     eager_tool_schema_budget_tokens: int | None = None,
+    eager_builtin_tool_names: frozenset[str] = frozenset(),
+    compact_owl_catalog: bool = False,
     hooks_enabled: bool = True,
     console: Any | None = None,
     deny_write_prefixes: list[str] | None = None,
@@ -4432,6 +4585,11 @@ def create_session(
         def _capture_artifact_output_access(access: Callable[[str, bool], bool]) -> None:
             artifact_output_access_holder["access"] = access
 
+        post_command_snapshot_holder: dict[str, Any] = {}
+
+        def _capture_post_command_snapshot(root: Path, snapshot: dict[str, str]) -> None:
+            post_command_snapshot_holder["latest"] = (root, snapshot)
+
         # The session's tools, once every one is in place (see offered_skills below).
         session_tool_names_holder: dict[str, frozenset[str]] = {}
 
@@ -4542,6 +4700,7 @@ def create_session(
                 parent_steer_inbox=parent_steer_inbox,
                 read_ledger_sink=_capture_read_ledger,
                 artifact_output_access_sink=_capture_artifact_output_access,
+                post_command_snapshot_sink=_capture_post_command_snapshot,
                 readonly_child_web_tool_names=readonly_child_web_tool_names,
                 child_managed_browser_tool_names=child_managed_browser_tool_names,
                 approval_reviewer=session_approval_reviewer,
@@ -4561,6 +4720,15 @@ def create_session(
                 )
         if resolved_entry is not None:
             tools["computer_start_resolved_v1"] = resolved_entry.tool()
+        plan_wiring = new_plan_wiring(
+            cfg=session_cfg,
+            record=store.append,
+            subagent_depth=subagent_depth,
+            runtime_kind=resolved_runtime_kind,
+            sensitive_media=sensitive_media,
+            host_supplies_tools=tools_override is not None,
+        )
+        tools.update(plan_wiring.tool_defs() if plan_wiring is not None else {})
         if mcp_manager is not None and mcp_manager.resolved_config.has_any_config:
             store.append("mcp_catalog_snapshot", mcp_manager.catalog_snapshot_metadata())
         from .tool_discovery import discovery_scope, install_session_tool_discovery, model_visible
@@ -4574,6 +4742,8 @@ def create_session(
                 cfg=session_cfg,
                 model_registry=registry,
                 eager_schema_budget_tokens=eager_tool_schema_budget_tokens,
+                eager_builtin_tool_names=eager_builtin_tool_names,
+                compact_owl_catalog=compact_owl_catalog,
                 scope=discovery_scope(client, mode=mode, yes=yes),
             )
             if mcp_up_front:
@@ -4633,13 +4803,17 @@ def create_session(
                 messages[index] = {**message, "content": binding_context}
                 break
         pinned_prefix_len = prompt_context.pinned_prefix_len
-        if offered_skills is not discovered_skills:
+        if offered_skills is not discovered_skills or (
+            compact_owl_catalog and resolved_skills_enabled and offered_skills.ordered
+        ):
             # The skill list names only the skills this session offers.
             listed = build_skill_advertise_block(
                 skills=discovered_skills.ordered, skills_auto_invoke=skills_auto_invoke
             )
             offered_list = build_skill_advertise_block(
-                skills=offered_skills.ordered, skills_auto_invoke=skills_auto_invoke
+                skills=offered_skills.ordered,
+                skills_auto_invoke=skills_auto_invoke,
+                compact_shared_source=compact_owl_catalog,
             )
             for index, message in enumerate(messages):
                 if message.get("role") != "user" or message.get("content") != listed:
@@ -4871,6 +5045,19 @@ def create_session(
                 reasoning_effort=llm_reasoning_effort,
                 session_id=provider_session_id,
             )
+
+            def count_compaction_input(
+                messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None
+            ) -> InputTokenCount | None:
+                # A profile switch or a plan refresh can replace the original client.
+                active = session.client
+                return count_input_tokens_if_supported(
+                    client=active,
+                    messages=messages,
+                    tools=effective_tools_for_client(active, tools),
+                    request_context=lambda: compaction_provider_call(active),
+                )
+
             conversation_compactor = ConversationCompactor(
                 root=root,
                 artifact_layout=store.session_artifact_layout,
@@ -4883,14 +5070,7 @@ def create_session(
                 usage_role=usage_role,
                 pinned_prefix_len=pinned_prefix_len,
                 profile=("execution" if compaction_profile == "execution" else "chat"),
-                input_token_counter=(
-                    lambda count_messages, count_tools: count_input_tokens_if_supported(
-                        client=client,
-                        messages=count_messages,
-                        tools=effective_tools_for_client(client, count_tools),
-                        request_context=lambda: compaction_provider_call(client),
-                    )
-                ),
+                input_token_counter=count_compaction_input,
                 calibration_filters=usage_context_from_client_response(
                     client=client,
                     response=None,
@@ -5005,6 +5185,8 @@ def create_session(
                 if not sensitive_media and tools_override is None
                 else None
             ),
+            eager_builtin_tool_names=eager_builtin_tool_names,
+            compact_owl_catalog=compact_owl_catalog,
             has_exclusive_tool_surface=tools_override is not None,
             tool_dispatch_guard=tool_dispatch_guard,
             startup_messages=startup_messages,
@@ -5026,6 +5208,7 @@ def create_session(
             steer_inbox=parent_steer_inbox,
             read_ledger=read_ledger_holder.get("ledger"),
             artifact_output_access=artifact_output_access_holder.get("access"),
+            post_command_snapshots=post_command_snapshot_holder,
             shell_runner=runner,
             shell_environment=prompt_context.shell_environment,
             step_budget_runtime=step_budget_runtime,
@@ -5062,6 +5245,7 @@ def create_session(
         )
         # Which host-mounted servers went with every request and which wait behind tool_search.
         session.mcp_up_front = mcp_up_front
+        plan_bind(session, plan_wiring)
         # A rebuild of the session's tools (a mode or model switch) installs discovery again.
         session.tool_discovery_installed = tool_discovery_installed
         # A subagent's reviewer is already bound to the parent conversation; bind() keeps it.

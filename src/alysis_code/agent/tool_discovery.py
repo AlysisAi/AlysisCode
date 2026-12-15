@@ -118,6 +118,50 @@ def _rank(query: str, connected: dict[str, Any]) -> list[str]:
     ]
 
 
+def _own_name(name: str) -> str:
+    """A tool's own name, without the ``mcp__<server>__`` its server's tools share."""
+    return name.rsplit("__", 1)[-1]
+
+
+def _offered(tools: dict[str, Any], connected: dict[str, Any]) -> dict[str, Any]:
+    """The tools the model has without a search: offered from the start, or always."""
+    return {
+        name: tool
+        for name, tool in tools.items()
+        if name not in connected and name != "tool_search" and model_visible(tool)
+    }
+
+
+def _named_by(query: str, tools: dict[str, Any]) -> list[str]:
+    """Of these tools, the ones a word of the query names (its own name has that word, or that
+    word with another ending), best match first."""
+    terms = list(dict.fromkeys(_words(query)))
+    named = {
+        name for name in tools if any(_best(term, _words(_own_name(name))) >= 0.8 for term in terms)
+    }
+    return [name for name in _rank(query, tools) if name in named]
+
+
+_OWL_OVERVIEW_READS = frozenset({"list_bots", "trigger_info", "list_unread_notifications"})
+
+
+def _owl_host_name(tools: dict[str, Any], short: str) -> str:
+    """Only the current owl's unambiguous host action can satisfy the short name."""
+    if short != "memory_update" and short not in _OWL_OVERVIEW_READS:
+        return short
+    name = f"mcp__agents__{short}"
+    metadata = getattr(tools.get(name), "metadata", None) or {}
+    if (
+        metadata.get("tool_type") == "mcp"
+        and metadata.get("mcp_server_id") == "agents"
+        and metadata.get("host_mcp_tool") == short
+        and (short == "memory_update" or metadata.get("owl_observed_read") is True)
+        and not any(other != name and _own_name(other) == short for other in tools)
+    ):
+        return name
+    return short
+
+
 def _summary(tool: Any) -> dict[str, Any]:
     """What a found tool does and what it needs, without its full schema."""
     schema = tool.as_openai_tool()["function"]
@@ -162,6 +206,25 @@ def _sources(connected: dict[str, Any]) -> str:
 # schema budget keeps those tools' definitions to a bounded share of the context.
 FALLBACK_UP_FRONT_MCP_TOOLS = 64
 FALLBACK_UP_FRONT_SCHEMA_CHARS = 120_000
+# The general assistant receives a broad catalog before it knows the person's
+# task. Reserve the full schemas of common operations, including team actions.
+# Other registered operations are discoverable by name on the first request.
+_OWL_UP_FRONT_MCP_TOOLS = 20
+_OWL_AGENT_PRIORITY = (
+    "list_bots",
+    "create_bot",
+    "coordinate_bots",
+    "memory_update",
+    "session_search",
+    "tool_result_read",
+    "trigger_info",
+    "trigger",
+    "assignment_status",
+    "attach_file",
+    "generate_image",
+    "edit_image",
+    "generate_video",
+)
 # The most tools one tool_search result loads.
 SEARCH_RESULT_MAX_TOOLS = 20
 # The most tools a turn adds to the session's own: the four memory tools and the tool that binds
@@ -194,20 +257,39 @@ def _server_of(name: str, tool: Any) -> str:
     return match.group(1) if match else name
 
 
+def _with_companions(server_tools: list[Any], start: int) -> list[Any]:
+    """The server's next tool and the later ones of its own it names to go up front with it."""
+    tool = server_tools[start]
+    wanted = (getattr(tool, "metadata", {}) or {}).get("up_front_with") or ()
+    later = {
+        (getattr(other, "metadata", {}) or {}).get("host_mcp_tool"): other
+        for other in server_tools[start + 1 :]
+    }
+    return [tool, *(later[name] for name in dict.fromkeys(wanted) if name in later)]
+
+
 def _fit_up_front(
-    tools: dict[str, Any], *, limit: int | None, schema_chars: int
+    tools: dict[str, Any], *, limit: int | None, schema_chars: int, compact_owl_catalog: bool
 ) -> list[dict[str, Any]]:
     """Share the budget for every request among the servers a host mounted. Each server sends its
     first tools in its own order (where a server puts its main tools), one per server in turn in
     the host's order, until the budget is spent: a server with fewer tools than its share sends
     them all, the others split what is left evenly, and the earlier ones in the host's order take
-    the remainder. A server stops when its next tool's schema would pass the schema budget. Every
-    tool left out waits behind tool_search. Returns one entry per server."""
+    the remainder. A server stops when its next tool's schema would pass the schema budget. A
+    tool goes with the tools of its server it names (``up_front_with``: the step its result tells
+    the model to take next), taken in the same turn, or left out with them when the budget has
+    no room for them all. Every tool left out waits behind tool_search. Returns one entry per
+    server."""
     servers: dict[str, list[Any]] = {}
     for name, tool in tools.items():
         metadata = getattr(tool, "metadata", {}) or {}
         if metadata.get("tool_type") == "mcp" and metadata.get("schema_up_front"):
             servers.setdefault(_server_of(name, tool), []).append(tool)
+    if compact_owl_catalog and "agents" in servers:
+        # Only reorder this session's host mount. Do not promote configured
+        # servers, change the dispatch order or bypass the provider's limit.
+        rank = {name: index for index, name in enumerate(_OWL_AGENT_PRIORITY)}
+        servers["agents"].sort(key=lambda t: rank.get(t.metadata.get("host_mcp_tool"), len(rank)))
     room_tools = limit
     room_chars = schema_chars
     kept = dict.fromkeys(servers, 0)
@@ -217,13 +299,19 @@ def _fit_up_front(
             if room_tools is not None and room_tools <= 0:
                 break
             server_tools = servers[server]
-            size = _schema_chars(server_tools[kept[server]])
-            if size > room_chars:
+            group = _with_companions(server_tools, kept[server])
+            sizes = [_schema_chars(tool) for tool in group]
+            if room_tools is not None and len(group) > room_tools or sum(sizes) > room_chars:
+                # No room for the tool with its companions: it waits behind tool_search with
+                # them, as do the server's later tools, and the room goes to other servers.
                 sharing.remove(server)
                 continue
-            kept[server] += 1
-            room_tools = None if room_tools is None else room_tools - 1
-            room_chars -= size
+            # Its companions move up to follow it.
+            rest = [tool for tool in server_tools[kept[server] :] if tool not in group]
+            server_tools[kept[server] :] = [*group, *rest]
+            kept[server] += len(group)
+            room_tools = None if room_tools is None else room_tools - len(group)
+            room_chars -= sum(sizes)
             if kept[server] == len(server_tools):
                 sharing.remove(server)
     report: list[dict[str, Any]] = []
@@ -250,6 +338,31 @@ def _deferred_note(up_front: list[dict[str, Any]]) -> str:
     )
 
 
+def _owl_catalog_note(connected: dict[str, Any]) -> str:
+    """Keep optional names visible without repeating descriptions and schemas."""
+    from .owl_team import TEAM_ACTIONS
+
+    team_tools = {name.removeprefix("mcp__agents__") for name in TEAM_ACTIONS}
+    names = []
+    remaining = 2400
+    for name, tool in connected.items():
+        # Team availability is narrower per turn, and conveyed separately by
+        # team_guidance. Configured servers are advertised by source as usual.
+        metadata = tool.metadata
+        if metadata.get("tool_type") == "mcp":
+            if not metadata.get("host_mcp_tool") or metadata["host_mcp_tool"] in team_tools:
+                continue
+        elif metadata.get("tool_type") != "builtin":
+            continue
+        if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,128}", name):
+            continue
+        remaining -= len(name) + 2
+        if remaining < 0:
+            break
+        names.append(name)
+    return " Optional names include " + ", ".join(names) + "." if names else ""
+
+
 def install_session_tool_discovery(
     tools: dict[str, Any],
     *,
@@ -257,6 +370,8 @@ def install_session_tool_discovery(
     cfg: Any,
     model_registry: Any,
     eager_schema_budget_tokens: int | None = None,
+    eager_builtin_tool_names: frozenset[str] = frozenset(),
+    compact_owl_catalog: bool = False,
     scope: tuple[str, str, bool] | None = None,
     previous_tools: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
@@ -276,9 +391,30 @@ def install_session_tool_discovery(
         defer_builtin_schemas=getattr(client, "prefers_deferred_tool_schemas", False) is True,
         declared_tool_limit=declared,
         eager_schema_budget_tokens=eager_schema_budget_tokens,
+        eager_builtin_tool_names=eager_builtin_tool_names,
+        compact_owl_catalog=compact_owl_catalog,
         scope=scope,
         previous_tools=previous_tools,
     )
+
+
+def search_arguments(arguments: dict[str, Any]) -> tuple[str, list[str], int, int]:
+    """Validate a discovery request without loading any schemas."""
+    query = arguments.get("query", "")
+    names = arguments.get("names", [])
+    offset = arguments.get("offset", 0)
+    limit = arguments.get("limit", 5)
+    if not isinstance(query, str):
+        raise ValueError("query must be a string")
+    if not isinstance(names, list) or any(not isinstance(n, str) for n in names):
+        raise ValueError("names must be an array of exact tool names")
+    if type(offset) is not int or offset < 0:
+        raise ValueError("offset must be a nonnegative integer")
+    if type(limit) is not int or not 1 <= limit <= SEARCH_RESULT_MAX_TOOLS:
+        raise ValueError(f"limit must be an integer from 1 to {SEARCH_RESULT_MAX_TOOLS}")
+    if len(names) > SEARCH_RESULT_MAX_TOOLS:
+        raise ValueError(f"Load at most {SEARCH_RESULT_MAX_TOOLS} exact tool names at a time")
+    return query, names, offset, limit
 
 
 def install_tool_discovery(
@@ -288,6 +424,8 @@ def install_tool_discovery(
     declared_tool_limit: int | None = None,
     up_front_schema_chars: int = FALLBACK_UP_FRONT_SCHEMA_CHARS,
     eager_schema_budget_tokens: int | None = None,
+    eager_builtin_tool_names: frozenset[str] = frozenset(),
+    compact_owl_catalog: bool = False,
     scope: tuple[str, str, bool] | None = None,
     previous_tools: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
@@ -296,6 +434,14 @@ def install_tool_discovery(
     for name, tool in list(tools.items()):
         if computer_use_tool_blocked(name, getattr(tool, "metadata", {}) or {}):
             del tools[name]
+    if compact_owl_catalog:
+        defer_builtin_schemas = True
+        eager_builtin_tool_names |= {
+            "web_search",
+            "web_fetch",
+            "asset_view",
+            "session_artifact_read",
+        }
     if eager_schema_budget_tokens is not None and not defer_builtin_schemas:
         eager_schemas = [
             tool.as_openai_tool()
@@ -307,6 +453,9 @@ def install_tool_discovery(
             )
         ]
         defer_builtin_schemas = tool_schema_token_total(eager_schemas) > eager_schema_budget_tokens
+    # Host priorities apply only to already registered built-ins. Count them before fitting
+    # connected tools so adding a priority cannot spend another slot in the provider's limit.
+    eager_builtins = _EAGER_BUILTIN_TOOLS | eager_builtin_tool_names
     # The session's own tools that go with every request, and tool_search itself.
     other_tools = 1 + sum(
         1
@@ -314,15 +463,17 @@ def install_tool_discovery(
         if (getattr(tool, "metadata", {}) or {}).get("tool_type") != "mcp"
         and (
             not defer_builtin_schemas
-            or name in _EAGER_BUILTIN_TOOLS
+            or name in eager_builtins
             or tool.metadata.get("eager_schema")
             or tool.metadata.get("tool_discovery_entrypoint")
         )
     )
+    limit = up_front_tool_limit(declared_tool_limit, other_tools)
     up_front = _fit_up_front(
         tools,
-        limit=up_front_tool_limit(declared_tool_limit, other_tools),
+        limit=min(limit, _OWL_UP_FRONT_MCP_TOOLS) if compact_owl_catalog else limit,
         schema_chars=up_front_schema_chars,
+        compact_owl_catalog=compact_owl_catalog,
     )
     # Registration has already applied workspace, runtime and permission filters.
     # Discovery cannot add a tool that was not admitted to this session.
@@ -331,7 +482,7 @@ def install_tool_discovery(
         for name, tool in tools.items()
         if (
             (getattr(tool, "metadata", {}) or {}).get("tool_type") == "mcp"
-            or (defer_builtin_schemas and name not in _EAGER_BUILTIN_TOOLS)
+            or (defer_builtin_schemas and name not in eager_builtins)
         )
         and not tool.metadata.get("tool_discovery_entrypoint")
         and not tool.metadata.get("schema_up_front")
@@ -344,7 +495,13 @@ def install_tool_discovery(
     previous_tools = previous_tools or {}
     previous_search = previous_tools.get("tool_search")
     previous_state = (getattr(previous_search, "metadata", None) or {}).get("discovery_state", {})
-    policy = (scope, defer_builtin_schemas, declared_tool_limit, up_front_schema_chars)
+    policy = (
+        scope,
+        defer_builtin_schemas,
+        declared_tool_limit,
+        up_front_schema_chars,
+        compact_owl_catalog,
+    )
     same_policy = scope is not None and previous_state.get("policy") == policy
     state = {"generation": 0, "policy": policy}
     # Under a declared tool limit only the latest result's schemas stay loaded, so a request
@@ -361,20 +518,9 @@ def install_tool_discovery(
         )
 
     def search(arguments: dict[str, Any]) -> dict[str, Any]:
-        query = arguments.get("query", "")
-        names = arguments.get("names", [])
-        offset = arguments.get("offset", 0)
-        limit = arguments.get("limit", 5)
-        if not isinstance(query, str):
-            raise ValueError("query must be a string")
-        if not isinstance(names, list) or any(not isinstance(n, str) for n in names):
-            raise ValueError("names must be an array of exact tool names")
-        if type(offset) is not int or offset < 0:
-            raise ValueError("offset must be a nonnegative integer")
-        if type(limit) is not int or not 1 <= limit <= SEARCH_RESULT_MAX_TOOLS:
-            raise ValueError(f"limit must be an integer from 1 to {SEARCH_RESULT_MAX_TOOLS}")
-        if len(names) > SEARCH_RESULT_MAX_TOOLS:
-            raise ValueError(f"Load at most {SEARCH_RESULT_MAX_TOOLS} exact tool names at a time")
+        query, names, offset, limit = search_arguments(arguments)
+        if compact_owl_catalog:
+            names = [_owl_host_name(tools, name) for name in names]
         # A tool the model already has (it went up front, or is always offered) is no unknown
         # name: told it is missing, a model concludes the action can't be done at all.
         available = [
@@ -389,6 +535,9 @@ def install_tool_discovery(
             matches = [name for name in dict.fromkeys(names) if name in connected]
         else:
             matches = _rank(query, connected)
+            # The tools it already has whose own names the query's words name, as for exact
+            # names above: told only of others, a model concludes what it asked for can't be done.
+            available = _named_by(query, _offered(tools, connected))[:limit]
         selected = matches[offset : offset + limit]
         changed = False
         # An empty result, or asking only for tools already offered, changes nothing loaded before.
@@ -447,6 +596,7 @@ def install_tool_discovery(
                 else ""
             )
             + _deferred_note(up_front)
+            + (_owl_catalog_note(connected) if compact_owl_catalog else "")
         ),
         parameters={
             "type": "object",

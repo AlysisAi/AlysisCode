@@ -305,6 +305,19 @@ def test_a_plain_click_is_reviewed_and_remembered_as_it_always_was(lab):
     assert set(reviewed) == {"source_id", "node"}
 
 
+def test_a_click_the_pages_structure_says_sends_its_form_reports_that_it_was_submitted(lab):
+    observation = lab.call()
+    send = view_ref(observation, '- button "Αποστολή"')
+    sent = lab.call("browser_click", {"source_id": observation["source_id"], "node": send})
+    # The form's own button (a button with no type sends its form, in HTML): what was typed in
+    # the form went with it.
+    assert sent["action"]["submitted"] is True
+    observation = lab.call()
+    consent = view_ref(observation, '- checkbox "Συμφωνώ με τους όρους"')
+    ticked = lab.call("browser_click", {"source_id": observation["source_id"], "node": consent})
+    assert "submitted" not in ticked["action"]
+
+
 def multiple_page():
     """A form with a list where several cities can be chosen."""
     page = Page(title="Προτιμήσεις")
@@ -632,3 +645,20 @@ def test_the_further_acting_steps_say_what_the_website_reported_and_reading_ones
         assert len(lab.sent("page_report")) == asked
     finally:
         lab.close()
+
+
+def test_a_screenshot_names_an_element_with_both_parts_and_otherwise_shows_the_page():
+    from pydantic import ValidationError
+
+    from alysis_code.bots.browser_tools import Screenshot
+
+    # source_id alone names an observation but no element: the page as it is now.
+    assert Screenshot(source_id="s1").source_id is None
+    assert Screenshot(source_id="s1", full_page=True).source_id is None
+    element = Screenshot(source_id="s1", node=4)
+    assert (element.source_id, element.node) == ("s1", 4)
+    # A node alone can't say which observation it belongs to.
+    with pytest.raises(ValidationError, match="needs source_id and node"):
+        Screenshot(node=4)
+    with pytest.raises(ValidationError, match="not both"):
+        Screenshot(source_id="s1", node=4, full_page=True)

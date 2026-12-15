@@ -149,7 +149,11 @@ class LocalComputers:
                 "SELECT 1 FROM background_turns WHERE task_id=? AND state='local_computer'",
                 (task["id"],),
             ).fetchone()
-            item["cancel_requested"] = not current or task["status"] not in ("running", "waiting")
+            item["cancel_requested"] = (
+                not current
+                or task["status"] not in ("running", "waiting")
+                or task.get("wait_reason") == "stopping"
+            )
             item["ready"] = bool(ready and task["status"] == "waiting")
             # A session approval covers chats the user is in, never runs nobody is watching.
             routine = (
@@ -334,6 +338,10 @@ class LocalComputers:
                 if MaintenanceLease.pending(db):
                     return {"claimed": False, "request_id": request_id}
                 if row["status"] == "claimed" and row["session_id"] == data.session_id:
+                    if task.get("wait_reason") != "local_result" or row[
+                        "generation"
+                    ] != self._generation(db, task):
+                        raise Conflict("This local request changed. Refresh it before approving.")
                     if grant:
                         admission = db.execute(
                             "SELECT token_hash FROM bot_local_admissions WHERE request_id=?",
@@ -403,7 +411,9 @@ class LocalComputers:
                 "SELECT messages FROM background_turns WHERE task_id=? AND state='local_computer'",
                 (task["id"],),
             ).fetchone()
-            if task["status"] == "cancelling":
+            # A parked request keeps its background slot while the device stops.
+            # Even a successful receipt racing with Stop must settle that slot.
+            if task["status"] == "cancelling" or task.get("wait_reason") == "stopping":
                 db.execute(
                     "UPDATE tasks SET status='cancelled',updated_at=? WHERE id=?",
                     (self.clock(), task["id"]),

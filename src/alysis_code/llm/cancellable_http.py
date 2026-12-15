@@ -35,6 +35,8 @@ from ..computer_use_call_diagnostics import (
 )
 from ..task_budget import current_task_budget
 from ..task_budget import need as budget_need
+from .httpx_proxy_compat import ProviderAsyncClient, ProviderSyncClient
+from .managed_gateway_tls import managed_gateway_trust
 
 _CANCELLATION_POLL_SECONDS = 0.025
 _CANCELLED = object()
@@ -226,7 +228,11 @@ async def _perform_request(
 ) -> object:
     captured_requests: list[httpx.Request] = []
     budget = current_task_budget()
-    selected_transport = transport or (httpx.AsyncHTTPTransport(retries=0) if budget else None)
+    trust = managed_gateway_trust(url) if transport is None else None
+    tls = {"verify": trust.context} if trust is not None else {}
+    selected_transport = transport or (
+        httpx.AsyncHTTPTransport(retries=0, **tls) if budget else None
+    )
     if selected_transport is not None and _provider_evidence_active():
         selected_transport = _EvidenceAsyncTransport(selected_transport)
 
@@ -234,11 +240,12 @@ async def _perform_request(
         captured_requests.append(request)
 
     try:
-        async with httpx.AsyncClient(
+        async with ProviderAsyncClient(
             timeout=timeout_s,
             transport=selected_transport,
             follow_redirects=False,
             **({"trust_env": False} if budget else {}),
+            **tls,
             event_hooks={"request": [_capture_request]},
         ) as client:
 
@@ -463,7 +470,7 @@ def cancellation_aware_httpx_client(
     )
 
 
-def provider_httpx_client(*, timeout: Any, transport: Any = None) -> Any:
+def provider_httpx_client(*, timeout: Any, transport: Any = None, url: str = "") -> Any:
     """All builtin provider HTTP paths, including count/cache/inner fallbacks.
 
     Legacy calls retain HTTPX behavior. Protected envelope calls have the same
@@ -473,7 +480,12 @@ def provider_httpx_client(*, timeout: Any, transport: Any = None) -> Any:
     if budget is None:
         if isinstance(transport, httpx.BaseTransport) and _provider_evidence_active():
             transport = _EvidenceSyncTransport(transport)
-        return httpx.Client(timeout=timeout, transport=transport)
+        trust = managed_gateway_trust(url) if transport is None else None
+        return ProviderSyncClient(
+            timeout=timeout,
+            transport=transport,
+            **({"verify": trust.context} if trust is not None else {}),
+        )
     return cancellation_aware_httpx_client(
         timeout_s=timeout, transport=transport, cancellation_token=budget
     )

@@ -24,7 +24,7 @@ from .desktop_accessibility import (
     TOGGLE_ROLES,
     element_identity,
 )
-from .desktop_linux import DesktopError
+from .desktop_linux import DesktopNotSent
 
 ELEMENT_VIEW_CHARS = 16_000
 MAX_REFS = 4000
@@ -68,8 +68,9 @@ UNAVAILABLE = {
 }
 
 
-class ElementRefusal(DesktopError):
-    """An authored, value-free refusal: nothing was sent to the application."""
+class ElementRefusal(DesktopNotSent):
+    """An authored, value-free refusal: nothing was sent to the application, so the step changed
+    nothing and may be tried again after a new look."""
 
 
 REFUSALS = {
@@ -415,8 +416,7 @@ def render(
         notes.append(
             f"[Stopped at {len(reading['nodes'])} elements: "
             f"{_STOPPED.get(stopped, 'the reading ended early')}; the rest of the window is left "
-            "out. Act on what is shown, or close what is in front or scroll to the part you "
-            "need, then observe again.]"
+            "out.]"
         )
     if reading.get("unresponsive") is True:
         notes.append("[An application did not answer in time: its elements may be missing.]")
@@ -454,7 +454,6 @@ def _cut(lines: list[str], max_chars: int) -> tuple[str, bool]:
     return (
         shown
         + f"\n[Stopped at line {len(lines) - left}: {left} more lines of this window are left "
-        "out. Act on what is shown, or close what is in front or scroll to the part you need, "
-        "then observe again.]",
+        "out.]",
         False,
     )

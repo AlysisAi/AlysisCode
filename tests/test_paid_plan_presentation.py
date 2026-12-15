@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from alysis_code import account_login
+from alysis_code import account_login, model_registry
 from alysis_code.config import load_config
 from alysis_code.model_reasoning import hosted_model_capabilities
 
@@ -33,9 +33,15 @@ def test_paid_plan_json_and_terminal_show_all_models_with_verified_efforts(index
             model["context_window_tokens"]
             == hosted_model_capabilities(model["model"])["context_window_tokens"]
         )
-        assert (
-            model["max_output_tokens"]
-            == hosted_model_capabilities(model["model"])["max_output_tokens"]
+        # Launch snapshots predate explicit grants and retain legacy route ceilings.
+        assert source.get("max_output_tokens") is None
+        legacy = model_registry.catalog_openai_compat_option(
+            model["model"], "alysis", "legacy_max_output_tokens"
+        )
+        assert model["max_output_tokens"] == min(
+            paid["max_output_tokens"],
+            legacy or paid["max_output_tokens"],
+            hosted_model_capabilities(model["model"])["max_output_tokens"],
         )
         assert model.get("max_input_tokens") == source.get("max_input_tokens")
     assert [
@@ -61,6 +67,31 @@ def test_paid_plan_json_and_terminal_show_all_models_with_verified_efforts(index
         assert f"  {model['model']}: " in output
         if model["context_window_tokens"]:
             assert f"Context: {model['context_window_tokens']:,} tokens" in output
+
+
+@pytest.mark.parametrize(
+    "model", ["kimi-k3-extra-future-route", "gpt-6-luna-unknown", "deepseek-other"]
+)
+def test_unlisted_hosted_routes_cannot_borrow_efforts_from_a_prefix(model):
+    assert model_registry.catalog_model_for_provider(model, "alysis") is None
+    caps = hosted_model_capabilities(model)
+    assert caps["reasoning_efforts"] == []
+    assert caps["default_reasoning_effort"] == ""
+
+
+@pytest.mark.parametrize(
+    "model", sorted(model_registry._OFFICIAL_PROVIDER_MODEL_METADATA["alysis"])
+)
+def test_registered_hosted_routes_and_aliases_share_reasoning_capabilities(model, monkeypatch):
+    route = model_registry.catalog_model_for_provider(model, "alysis")
+    assert route is not None
+    alias = "catalog-route-alias"
+    monkeypatch.setitem(model_registry._PROVIDER_CANONICAL_MODEL_IDS["alysis"], alias, route)
+    expected = hosted_model_capabilities(route)
+    for name in (model, alias):
+        caps = hosted_model_capabilities(name)
+        assert caps["reasoning_efforts"] == expected["reasoning_efforts"]
+        assert caps["default_reasoning_effort"] == expected["default_reasoning_effort"]
 
 
 def test_legacy_rates_do_not_invent_conversion_and_unknown_efforts_are_not_guessed():
@@ -152,7 +183,7 @@ def test_current_managed_catalog_preserves_base_units_and_claude_access(
     assert "claude-haiku-5-5" in output
     details = "\n".join(account_login.format_paid_plan_details(status, detailed=True))
     assert "Context: 1,000,000 tokens" in details
-    assert "Max output: 128,000 tokens" in details
+    assert f"Max output: {raw['max_output_tokens']:,} tokens" in details
 
 
 def test_unavailable_members_keep_their_public_hold_status_in_json_and_terminal():
@@ -256,6 +287,44 @@ def test_json_safe_whole_numbers_stay_valid(value):
     result = account_login._account_int(value)
     assert type(result) is int
     assert result == value
+
+
+@pytest.mark.parametrize("fields", [{}, {"max_output_tokens": None}, {"max_output_tokens": 0}])
+def test_paid_output_requires_a_positive_aggregate_without_hiding_balance(fields):
+    raw = json.loads((FIXTURES / "account-status-paid.json").read_text(encoding="utf-8"))["billing"]
+    raw["paid"].pop("max_output_tokens")
+    raw["paid"].update(fields)
+    raw["paid"]["models"][0].update(model="reflection-beam", max_output_tokens=4096)
+    parsed = account_login._account_billing(raw)
+    assert parsed["balance_microusd"] == raw["balance_microusd"]
+    assert "paid" not in parsed
+
+
+@pytest.mark.parametrize("plan", [None, 0])
+def test_explicit_route_output_is_independent_of_an_aggregate(plan):
+    limited = hosted_model_capabilities(
+        "reflection-beam", plan_max_output_tokens=plan, route_max_output_tokens=4096
+    )
+    assert limited["max_output_tokens"] == 4096
+    assert hosted_model_capabilities("reflection-beam")["max_output_tokens"] == 131072
+
+
+def test_paid_output_grants_stay_local_to_each_snapshot():
+    raw = json.loads((FIXTURES / "account-status-paid.json").read_text(encoding="utf-8"))["billing"]
+    raw["paid"]["models"][0]["model"] = "reflection-beam"
+    current = copy.deepcopy(raw)
+    current["paid"]["max_output_tokens"] = 524288
+    current["paid"]["models"][0]["max_output_tokens"] = 65536
+    limited = copy.deepcopy(current)
+    limited["paid"]["max_output_tokens"] = 32000
+
+    def output(snapshot):
+        return account_login._account_billing(snapshot)["paid"]["models"][0]["max_output_tokens"]
+
+    assert output(current) == 65536
+    assert output(limited) == 32000
+    assert output(raw) == 16384  # Older snapshots lack the route grant.
+    assert output(current) == 65536
 
 
 @pytest.mark.parametrize("cap", [-1, -(10**400), True, 1.5])

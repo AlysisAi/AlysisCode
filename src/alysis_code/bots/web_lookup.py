@@ -16,29 +16,42 @@ from .store import Conflict
 _SNIPPET = 400
 
 
-def web_tools_available() -> bool:
-    """Off when the installation's web-tools policy is off (ALYSIS_WEB_TOOLS=off)."""
+def web_fetch_available() -> bool:
     from ..config import resolve_web_tools_enabled
-    from ..tools.web_search_ddgs import ddgs_package_available
 
-    try:
-        return bool(resolve_web_tools_enabled(None)) and ddgs_package_available()
-    except Exception:  # noqa: BLE001 - a broken policy read must not take tools away silently
-        return False
+    return resolve_web_tools_enabled(None)
+
+
+def web_tools_available() -> bool:
+    """Full research needs search. Reading a known page only needs web access."""
+    from ..config import resolve_web_search_policy
+    from ..tools.web_search_ddgs import ddgs_package_available, keyless_web_search_enabled
+
+    return (
+        web_fetch_available()
+        and resolve_web_search_policy(None) != "off"
+        and keyless_web_search_enabled()
+        and ddgs_package_available()
+    )
+
+
+def web_tool_names() -> list[str]:
+    if web_tools_available():
+        return ["web_search", "web_fetch"]
+    return ["web_fetch"] if web_fetch_available() else []
 
 
 def web_search(query: str, max_results: int) -> dict[str, Any]:
-    from ..tools.web_search_ddgs import DdgsSearchError, ddgs_search
+    from ..config import AppConfig
+    from ..tools.web_search import WebSearchError
+    from ..tools.web_search import web_search as search
 
     try:
-        found = ddgs_search(query=query, max_results=max_results, timeout_s=30.0)
-    except DdgsSearchError as exc:
-        raise Conflict(
-            "The web search did not answer this time. Try again with other wording, "
-            "or read a known source with web_fetch."
-        ) from exc
+        found = search(query=query, max_sources=max_results, cfg=AppConfig().for_owl())
+    except WebSearchError as exc:
+        raise Conflict(str(exc)) from exc
     results = []
-    for item in found.get("sources") or found.get("citations") or []:
+    for item in found["sources"]:
         if not isinstance(item, dict) or not item.get("url"):
             continue
         result = {"title": str(item.get("title") or "")[:300], "url": str(item["url"])}
@@ -49,7 +62,9 @@ def web_search(query: str, max_results: int) -> dict[str, Any]:
     return {
         "query": query,
         "results": results,
-        "note": "Snippets are leads; read pages before relying on them.",
+        "note": "Snippets are leads. Read pages before relying on them."
+        if results
+        else found["answer"],
     }
 
 
@@ -58,12 +73,9 @@ def web_fetch(url: str, max_chars: int) -> dict[str, Any]:
     from ..tools.web import web_fetch as fetch
 
     try:
-        # A long page (a big article, a busy news site) is read up to the size limit
-        # rather than refused.
         page = fetch(
             url=url,
             max_chars=max_chars,
-            truncate_oversized=True,
             main_content=True,
             include_links=True,
             # Room for a long page or an official PDF (opening hours, price lists, forms).
@@ -121,7 +133,6 @@ def page_text(url: str, max_chars: int) -> tuple[str, bool]:
         page = fetch(
             url=url,
             max_chars=max_chars,
-            truncate_oversized=True,
             max_bytes=6_000_000,
             read_pdf=True,
         )

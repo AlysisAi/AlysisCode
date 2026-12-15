@@ -773,12 +773,14 @@ def test_multimodal_compat_estimate_reserves_target_ratio(tmp_path: Path) -> Non
             ],
         }
         session.messages.append(media_message)
-        budget = compactor_mod.compute_input_budget(
-            session.model_registry.get(session.client.model),
-            safety_margin=compactor._settings.safety_margin_tokens,
+        # These ratios apply to the model window. The separate input budget
+        # caps the trigger only if the generation reserve would be exceeded.
+        meta = session.model_registry.get(session.client.model)
+        target_tokens = int(meta.context_window_tokens * compactor._settings.target_ratio)
+        trigger_tokens = int(meta.context_window_tokens * compactor._settings.trigger_ratio)
+        assert trigger_tokens <= compactor_mod.compute_input_budget(
+            meta, safety_margin=compactor._settings.safety_margin_tokens
         )
-        target_tokens = int(budget * compactor._settings.target_ratio)
-        trigger_tokens = int(budget * compactor._settings.trigger_ratio)
         turn = 0
         while compactor_mod.estimate_request_tokens(session.messages, None) <= (
             target_tokens + 100
@@ -817,8 +819,10 @@ def test_multimodal_compat_estimate_reserves_target_ratio(tmp_path: Path) -> Non
         if event.get("type") == "compaction_check"
     ]
     uncertain = next(payload for payload in checks if payload["media_input_uncertain"] is True)
-    assert uncertain["comparison_tokens"] < uncertain["trigger_tokens"]
-    assert uncertain["effective_trigger_tokens"] == uncertain["target_tokens"]
+    assert uncertain["target_tokens"] == target_tokens
+    assert uncertain["trigger_tokens"] == trigger_tokens
+    assert target_tokens < uncertain["comparison_tokens"] < trigger_tokens
+    assert uncertain["effective_trigger_tokens"] == target_tokens
 
 
 def test_overflow_compaction_relaxes_recent_window_but_preserves_latest_turn(

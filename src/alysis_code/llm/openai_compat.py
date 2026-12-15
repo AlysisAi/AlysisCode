@@ -5,7 +5,6 @@ import json
 import logging
 import re
 import threading
-import weakref
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -60,7 +59,7 @@ from .cache_control_blocks import (
 )
 from .cache_policy import merge_cache_policy_metadata
 from .cancellable_http import cancellation_aware_httpx_client, provider_httpx_client
-from .error_metadata import apply_provider_error_metadata
+from .error_metadata import apply_provider_error_metadata, stream_error_status
 from .hosted_request_limits import hosted_chat_capacity_ratio, validate_hosted_chat_capacity
 from .http_cancellation import (
     cancellable_httpx_request,
@@ -68,6 +67,7 @@ from .http_cancellation import (
     raise_if_cancelled,
 )
 from .http_pool import ProviderHTTPPool
+from .managed_gateway_tls import managed_gateway_trust
 from .metadata import (
     DEEPSEEK_REASONING_CONTENT_KEY as _DEEPSEEK_REASONING_CONTENT_KEY,
 )
@@ -106,7 +106,12 @@ from .metadata import (
 from .metadata import (
     merge_provider_metadata as _merge_provider_metadata,
 )
-from .output_limit import DeclaredOutputLimit, chat_completion_hit_output_limit
+from .output_limit import (
+    DeclaredOutputLimit,
+    chat_completion_hit_output_limit,
+    fit_request_output,
+    plan_limited_output,
+)
 from .protocols import (
     OPENAI_COMPAT_PROTOCOL,
     ReasoningTraceCapability,
@@ -150,6 +155,7 @@ from .types import (
     UsageConfidence,
     UsageContract,
     UsageSource,
+    assistant_source,
 )
 from .usage_normalization import parse_compatible_usage
 
@@ -1247,6 +1253,23 @@ def _messages_for_transport(
     return result
 
 
+def _assistant_parts(message: dict[str, Any]) -> dict[str, Any]:
+    """Keep foreign parts out of text, reasoning replay and tool dispatch alike."""
+    for key in ("content", "tool_calls"):
+        parts = message.get(key)
+        if isinstance(parts, list):
+            own = [
+                part
+                for part in parts
+                if isinstance(part, str) or (isinstance(part, dict) and assistant_source(part))
+            ]
+            if len(own) != len(parts):
+                message = {**message, key: own}
+        elif isinstance(parts, dict) and not assistant_source(parts):
+            message = {**message, key: None}
+    return message
+
+
 def _normalize_assistant_content_to_text(raw: Any) -> str:
     if raw is None:
         return ""
@@ -1648,7 +1671,8 @@ def alysis_trial_error_message(err: LLMError) -> str | None:
         # message, so substitute only where the placeholder actually appears.
         return template
     # Resolved at render time, not import time: the account URL follows
-    # ALYSIS_SITE_URL, which a staging deployment overrides per-process.
+    # ALYSIS_ACCOUNT_SITE_URL / ALYSIS_SITE_URL, which a staging deployment
+    # overrides per-process.
     from ..alysis_cloud import account_url
 
     return template.replace("{account_url}", account_url())
@@ -2040,58 +2064,31 @@ def _error_from_status_body(
     return apply_provider_error_metadata(err, status=status_code, detail=detail, headers=headers)
 
 
-# Error codes and types that providers send in the ``error`` object of an SSE
-# event, mapped to the HTTP status whose retry class they share. Numeric codes
-# are used as they are; any other value leaves the error to be classified from
-# its text, like every other provider error.
-_STREAM_ERROR_STATUS_BY_CODE = {
-    "insufficient_quota": 429,
-    "usage_limit_reached": 429,
-    "billing_hard_limit_reached": 429,
-    "rate_limit_exceeded": 429,
-    "rate_limit_error": 429,
-    "server_error": 500,
-    "internal_server_error": 500,
-    "api_error": 500,
-    "overloaded_error": 503,
-    "service_unavailable": 503,
-}
-
-
-def _stream_error_event_status(error: Any) -> int | None:
-    if not isinstance(error, Mapping):
-        return None
-    for key in ("code", "status", "status_code"):
-        value = error.get(key)
-        if isinstance(value, str) and value.strip().isdigit():
-            value = int(value.strip())
-        if isinstance(value, int) and not isinstance(value, bool) and 400 <= value <= 599:
-            return value
-    for key in ("code", "type"):
-        value = error.get(key)
-        if isinstance(value, str):
-            status = _STREAM_ERROR_STATUS_BY_CODE.get(value.strip().casefold())
-            if status is not None:
-                return status
-    return None
-
-
-def _error_from_stream_error_event(error: Any, *, provider: str | None = None) -> LLMError:
+def _error_from_stream_error_event(
+    error: Any,
+    *,
+    provider: str | None = None,
+    headers: Mapping[str, str] | None = None,
+) -> LLMError:
     """An error a provider sent inside a stream that began with HTTP 200.
 
     Classified like the HTTP error with the provider's code, so a throttle or
     server error takes the same retry path as its HTTP twin and a permanent
-    error stays permanent. Raising discards whatever the stream had delivered.
+    error stays permanent. The stream's own response headers (its Retry-After)
+    count as the twin's would. Raising discards whatever the stream had delivered.
     """
     body = json.dumps({"error": error}, ensure_ascii=False, default=str)
-    status_code = _stream_error_event_status(error)
+    status_code = stream_error_status(error)
     if status_code is not None:
-        return _error_from_status_body(status_code=status_code, body=body, provider=provider)
+        return _error_from_status_body(
+            status_code=status_code, body=body, headers=headers, provider=provider
+        )
     safe_body = sanitize_error_text_for_output(body)
     return apply_provider_error_metadata(
         LLMError(f"LLM stream returned an error event: {_display_error_body(safe_body)}"),
         status=None,
         detail=_compat_error_detail(error, provider, status=None),
+        headers=headers,
     )
 
 
@@ -2182,7 +2179,6 @@ class OpenAICompatClient(DeclaredOutputLimit):
         self.reasoning_effort = str(reasoning_effort or "").strip().lower() or None
         self._transport = transport
         self._http_pool = ProviderHTTPPool()
-        weakref.finalize(self, self._http_pool.close)
         self._wire_request_diagnostics = WireRequestDiagnostics()
         self.extra_headers = canonicalize_extra_headers(extra_headers)
         self.provider_key = str(provider_key or "").strip() or None
@@ -2260,8 +2256,14 @@ class OpenAICompatClient(DeclaredOutputLimit):
         timeout = _httpx_request_timeout(self.timeout_s)
         if self._transport is not None or current_task_budget() is not None:
             return provider_httpx_client(timeout=timeout, transport=self._transport)
-        scope = credential_scope_fingerprint(json.dumps([url, headers], sort_keys=True))
-        return self._http_pool.lease(scope=scope, timeout=timeout)
+        trust = managed_gateway_trust(url)
+        if trust is None:
+            scope = credential_scope_fingerprint(json.dumps([url, headers], sort_keys=True))
+            return self._http_pool.lease(scope=scope, timeout=timeout)
+        scope = credential_scope_fingerprint(
+            json.dumps([url, headers, trust.digest], sort_keys=True)
+        )
+        return self._http_pool.lease(scope=scope, timeout=timeout, verify=trust.context)
 
     def close_http_connections(self) -> None:
         """Release session transport state, including any returning active lease."""
@@ -2456,6 +2458,29 @@ class OpenAICompatClient(DeclaredOutputLimit):
             prompt_payload["tools"] = effective_tools
         prompt_payload = _sanitize_transport_value(prompt_payload)
         return prompt_payload, transport_provider_key
+
+    def request_output_limit(self, max_tokens: int | None = None, *, stream: bool) -> int | None:
+        """Resolve the same allowance for payload construction and preflight budgeting."""
+        if max_tokens is None:
+            # The model's declared limit, or the larger allowance chosen after a reply was cut
+            # off (_raise_output_allowance): never the provider's unstated default.
+            named = [
+                limit
+                for limit in (
+                    self._raised_output_allowance(),
+                    self.declared_output_limit_for_model(),
+                )
+                if limit
+            ]
+            max_tokens = max(named) if named else None
+        max_tokens = plan_limited_output(self, max_tokens)
+        if not stream:
+            ceiling = catalog_openai_compat_option(
+                self.model, self._serving_provider(), "nonstream_max_output_tokens"
+            )
+            if type(ceiling) is int and ceiling > 0:
+                return min(ceiling, max_tokens) if max_tokens is not None else ceiling
+        return max_tokens
 
     def request_capacity_ratio(
         self,
@@ -2844,18 +2869,7 @@ class OpenAICompatClient(DeclaredOutputLimit):
         if response_format:
             payload["response_format"] = response_format
         requested_max_tokens = max_tokens
-        if max_tokens is None:
-            # The model's declared limit, or the larger allowance chosen after a reply was cut
-            # off (_raise_output_allowance): never the provider's unstated default.
-            named = [
-                limit
-                for limit in (
-                    self._raised_output_allowance(),
-                    self.declared_output_limit_for_model(),
-                )
-                if limit
-            ]
-            max_tokens = max(named) if named else None
+        max_tokens = self.request_output_limit(max_tokens, stream=stream)
         if max_tokens is not None:
             output_limit_field = (
                 "max_completion_tokens"
@@ -2929,6 +2943,9 @@ class OpenAICompatClient(DeclaredOutputLimit):
             provider_payload=prompt_estimation_payload,
         )
         input_estimate_tokens = estimate_provider_payload_tokens(prompt_estimation_payload)
+        if max_tokens is not None:
+            max_tokens = fit_request_output(self, int(max_tokens), input_estimate_tokens)
+            payload[output_limit_field] = max_tokens
         layout_plan = LLMRequestPlan.from_chat_args(
             messages=messages,
             tools=tools,
@@ -3580,6 +3597,7 @@ class OpenAICompatClient(DeclaredOutputLimit):
         if not isinstance(choice0, dict) or not isinstance(choice0.get("message"), dict):
             raise LLMError("Unexpected LLM response shape: missing choices[0].message")
         msg = choice0["message"]
+        msg = _assistant_parts(msg) if assistant_source(data, choice0, msg) else {}
 
         content = _normalize_assistant_content_to_text(msg.get("content"))
         tool_calls_raw = msg.get("tool_calls") or []
@@ -3681,6 +3699,7 @@ class OpenAICompatClient(DeclaredOutputLimit):
         saw_reasoning_content = False
         reasoning_details: list[Any] = []
         mistral_content_chunks: list[dict[str, Any]] = []
+        from_assistant = True
         finish_reason: str | None = None
         saw_done = False
         progress_clock = self._stream_progress_clock
@@ -3752,7 +3771,7 @@ class OpenAICompatClient(DeclaredOutputLimit):
                 if event.get("error") is not None:
                     attempt.values["terminal_reason"] = "provider_error"
                     raise _error_from_stream_error_event(
-                        event.get("error"), provider=self._error_provider()
+                        event.get("error"), provider=self._error_provider(), headers=resp.headers
                     )
 
                 event_progress = False
@@ -3780,11 +3799,22 @@ class OpenAICompatClient(DeclaredOutputLimit):
 
                 choices = event.get("choices") or []
                 choice0 = choices[0] if isinstance(choices, list) and choices else None
+                delta = choice0.get("delta") if isinstance(choice0, dict) else None
+                # The callback only carries text. Apply provenance before assembling
+                # any channel, including role-only frames and their continuations.
+                from_assistant = assistant_source(
+                    event,
+                    choice0 if isinstance(choice0, dict) else {},
+                    delta if isinstance(delta, dict) else {},
+                    previous=from_assistant,
+                )
+                if not from_assistant:
+                    continue
                 if isinstance(choice0, dict) and choice0.get("finish_reason") is not None:
                     attempt.values["finish_reason_observed"] = True
                     finish_reason = str(choice0.get("finish_reason"))
-                delta = choice0.get("delta") if isinstance(choice0, dict) else None
                 if isinstance(delta, dict):
+                    delta = _assistant_parts(delta)
                     reasoning_delta = delta.get(_DEEPSEEK_REASONING_CONTENT_KEY)
                     if isinstance(reasoning_delta, str):
                         saw_reasoning_content = True

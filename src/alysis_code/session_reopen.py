@@ -6,10 +6,10 @@ brings back what the model saw before:
 
 - the conversation as the log rebuilds it: the snapshot taken at the latest summary and what came
   after it (``_load_chat_resume_messages``, as ``alysis chat --resume`` reads it);
-- the summary and pins the compactor kept, which it reads from the artifact folder when it starts
-  and which become part of the conversation again here;
+- the committed summary and pins, with the compactor's files as a fallback for older sessions;
 - the tool results it moved to files, which stay in the artifact folder;
-- the last context reading the provider reported, and the workspace evidence of earlier turns.
+- the last context reading the provider reported, and the workspace evidence of earlier turns;
+- the plan the log ends with, shown once at the end of the conversation (``agent.plan_wiring``).
 
 What a host sets up for the process that reopens it (instructions, servers, the model) belongs to
 the new session: only the conversation and what the engine kept of it come back. Provider-specific
@@ -43,11 +43,41 @@ class ReopenedSession:
     # replay to the person. Older parts the model now sees only as a summary are in it too.
     # Empty when it was not asked for.
     transcript: list[dict[str, Any]]
+    # The plan the log ended with (``plan_updated`` payload), for a host to show; None without one.
+    plan: Mapping[str, Any] | None = None
+    # Reconciliation only. Never put assignment identifiers in the model's messages.
+    worker_report_ids: frozenset[str] = frozenset()
 
 
 def saved_session_log(sessions_dir: Path, session_id: str) -> Path | None:
     """The log of a saved session in ``sessions_dir``, or None when there is none by that id."""
     return _resolve_chat_resume_session_path(sessions_dir=sessions_dir, session_id=session_id)
+
+
+def matches_acp_scope(path: Path, session_id: str, expected: dict[str, str]) -> bool:
+    """Check the original binding before session.create appends another session_start.
+
+    Startup warnings can precede the first start. Later starts, compactions and
+    conversation clears never establish ownership. Treat old unbound ACP cursors
+    as missing even if the caller omits its Owl profile to request plain replay.
+    """
+    from .session_store import local_session_owner
+
+    start = next((e for e in read_session_events(path) if e.get("type") == "session_start"), None)
+    if start is None or start.get("session_id") != session_id:
+        return False
+    payload = start.get("payload")
+    metadata = payload.get("session_source_metadata") if isinstance(payload, dict) else None
+    if isinstance(metadata, dict) and "acp_scope" in metadata:
+        if metadata["acp_scope"] != expected:
+            return False
+    elif session_id.startswith("acp-") or "owl_id" in expected:
+        return False
+    if "owl_id" not in expected:
+        return True
+    owner = start.get("owner")
+    current = local_session_owner()
+    return bool(current and isinstance(owner, str) and owner.casefold() == current.casefold())
 
 
 def reopen_session(session: Any, *, transcript: bool = True) -> ReopenedSession:
@@ -56,7 +86,9 @@ def reopen_session(session: Any, *, transcript: bool = True) -> ReopenedSession:
     ``transcript`` False skips rebuilding the conversation as it was shown, which a host that
     keeps its own copy has no use for.
     """
+    from .agent.plan_wiring import plan_resume
     from .agent.task_evidence import restore_conversation_evidence
+    from .ide.stdio_bridge import _redact_resume_message
     from .llm.metadata import strip_provider_metadata_from_messages
     from .provider_usage import restore_provider_usage
 
@@ -64,20 +96,65 @@ def reopen_session(session: Any, *, transcript: bool = True) -> ReopenedSession:
     path = Path(store.path)
     events = list(read_session_events(path))
     synthesized: list[str] = []
+    profile = getattr(session, "owl_profile", None)
+    worker_report_ids: set[str] = set()
+    live, display = _owl_history(
+        events,
+        session_id=store.session_id,
+        # Do not recreate a second, persistent copy of host-managed worker notes.
+        owl_id=None
+        if getattr(profile, "host_worker_reports", False)
+        else getattr(profile, "owl_id", None),
+        worker_report_ids=worker_report_ids,
+    )
+    head: list[int] = []
+    retention: dict[str, Any] = {}
     history = _load_chat_resume_messages(
-        None, synthesized_tool_results=synthesized, event_records=events
+        None,
+        synthesized_tool_results=synthesized,
+        event_records=live,
+        memory_head=head,
+        owl_retention=retention,
     )
     shown = (
-        _load_chat_resume_messages(None, event_records=list(_shown(events))) if transcript else []
+        _load_chat_resume_messages(None, event_records=list(_shown(display))) if transcript else []
     )
+    if profile is not None:
+        # A summary committed by an older version could contain raw image blocks.
+        from .agent.prompt_context import archived_owl_messages
+
+        history = archived_owl_messages(history)
     history = strip_provider_metadata_from_messages(history, preserve_internal_artifacts=True)
+    # Apply the same load-time redaction as the desktop bridge. The policy may have
+    # changed since the conversation was recorded.
+    history = _redact_resume_message(history)
+    shown = _redact_resume_message(shown)
     session.messages.extend(history)
     restore_provider_usage(session, path)
-    restore_conversation_evidence(session, events, source_session_id=store.session_id)
+    restore_conversation_evidence(session, live, source_session_id=store.session_id)
     compactor = getattr(session, "conversation_compactor", None)
     if compactor is not None:
-        # The summary and pins the compactor restored become part of the conversation again.
-        session.messages[:] = compactor.reinject_context_messages(session.messages)
+        compactor.owl_retention = retention or None
+        if (
+            profile is not None
+            and not retention
+            and compactor.state.history_chunk_index > 0
+            and not any(e.get("type") == _SUMMARY_SNAPSHOT_EVENT for e in live)
+            and any(e.get("type") == "owl_turn_started" for e in live)
+        ):
+            # A modern Owl wrote a chunk but never committed a first fold
+            # in the admitted log. An interrupted or stopped turn can leave
+            # its working files ahead of the conversation. Preserve the chunk
+            # number and the full log replay. Legacy file-only resumes and
+            # sessions with any committed snapshot use the normal path below.
+            compactor.state.summary = {}
+            compactor.state.pins = []
+        # Only the committed snapshot can supply the memory head. A marker typed
+        # later by the person must never replace it.
+        session.messages[:] = compactor.reinject_context_messages(
+            session.messages, committed_head=history[: head[0]], redact=_redact_resume_message
+        )
+    plan = plan_resume(session, live)
     store.append(
         "system_note",
         {
@@ -87,7 +164,124 @@ def reopen_session(session: Any, *, transcript: bool = True) -> ReopenedSession:
             "synthesized_tool_result_ids": list(synthesized),
         },
     )
-    return ReopenedSession(model_messages=len(history), transcript=shown)
+    return ReopenedSession(
+        model_messages=len(history),
+        transcript=shown,
+        plan=plan,
+        worker_report_ids=frozenset(worker_report_ids),
+    )
+
+
+def _owl_history(events, *, session_id=None, owl_id=None, worker_report_ids=None):
+    """Keep stopped requests as reference only, with partial replies confined to display."""
+    live, shown = [], []
+    reports = []
+    seen = worker_report_ids if worker_report_ids is not None else set()
+    start = None
+    for event in events:
+        kind = event.get("type")
+        payload = event.get("payload") or {}
+        if kind == "owl_worker_event" and session_id and owl_id and isinstance(payload, dict):
+            from .agent.owl_source_content import worker_report_text
+
+            if report := worker_report_text(payload, session_id, owl_id):
+                worker_id = payload["message_id"]
+                if worker_id not in seen:
+                    seen.add(worker_id)
+                    reports.append(
+                        {
+                            "type": "user_message",
+                            "payload": {"content": report, "_owl_source": {"history": []}},
+                        }
+                    )
+        elif kind in {"conversation_cleared", "subagent_history_rollover_armed"}:
+            # Keep the IDs so an old notification cannot reintroduce a cleared report.
+            reports.clear()
+        if kind == "owl_history":
+            # A host-rebuilt prefix is already fenced reference data. Only the model sees
+            # it. The host still has the original rows in the conversation.
+            reference = dict(payload)
+            reference.setdefault("_owl_source", {"history": []})
+            live.append({**event, "type": "user_message", "payload": reference})
+            continue
+        if kind == "owl_turn_started":
+            # Match the live parent: reports join before the next request, never
+            # inside a pending tool exchange or the rollback of a stopped turn.
+            live.extend(reports)
+            reports.clear()
+            start = payload.get("turn"), len(live), len(shown)
+        elif kind == "owl_turn_looped" and start and start[0] == payload.get("turn"):
+            # Its steps leave the model's history, as live (acp/agent.py); the person still
+            # sees what happened.
+            from .agent.owl_source_content import owl_loop_note
+
+            del live[start[1] :]
+            note = owl_loop_note()
+            live.append(
+                {"type": "user_message", "payload": {k: v for k, v in note.items() if k != "role"}}
+            )
+            start = None
+            continue
+        elif kind == "owl_turn_failed" and start and start[0] == payload.get("turn"):
+            # A note follows a failed turn in the model's history, as live (acp/agent.py).
+            from .agent.owl_source_content import owl_failed_note
+
+            note = owl_failed_note()
+            live.append(
+                {"type": "user_message", "payload": {k: v for k, v in note.items() if k != "role"}}
+            )
+            start = None
+            continue
+        elif kind == "owl_turn_stopped" and start and start[0] == payload.get("turn"):
+            del live[start[1] :]
+            request = [item for item in shown[start[2] :] if item.get("type") == "user_message"]
+            reference = payload.get("reference")
+            source_id = payload.get("source_id")
+            if isinstance(reference, str) and reference:
+                ids = [source_id] if isinstance(source_id, str) and source_id else []
+                live.append(
+                    {
+                        "type": "user_message",
+                        "payload": {"content": reference, "_owl_source": {"history": ids}},
+                    }
+                )
+            elif "reference" not in payload and request:
+                # Older logs identify the original request by its owned turn.
+                from .agent.owl_source_content import stopped_request
+
+                original = request[0].get("payload") or {}
+                source = original.get("_owl_source")
+                text = original.get("content")
+                if (
+                    isinstance(source, dict)
+                    and source.get("turn") == start[0]
+                    and isinstance(text, str)
+                    and text
+                ):
+                    note = stopped_request(text, source.get("id"))
+                    live.append(
+                        {
+                            "type": "user_message",
+                            "payload": {k: v for k, v in note.items() if k != "role"},
+                        }
+                    )
+            del shown[start[2] :]
+            shown.extend(request)
+            text = payload.get("text") or ""
+            shown.append(
+                {
+                    "type": "assistant_message",
+                    "payload": {
+                        "content": (text + "\n\nStopped").strip(),
+                        "stopped": True,
+                    },
+                }
+            )
+            start = None
+            continue
+        live.append(event)
+        shown.append(event)
+    return [*live, *reports], shown
 
 
 def _shown(events: Iterable[Any]) -> Iterable[Any]:

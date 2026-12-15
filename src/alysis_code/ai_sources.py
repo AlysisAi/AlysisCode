@@ -5,9 +5,8 @@ runs share them, and the sign-ins and keys stay where they are. A host that runs
 (``alysis acp``) picks a source for each. A pick always names its source, and nothing here falls
 through from one source to another: a source that isn't connected is refused.
 
-Two picks on the Alysis plan aren't one model. ``auto`` is the plan's everyday model and ``maxi``
-a stronger one; which model that is comes from the plan's own catalog (its price tiers, its rates
-and what each model reads), never from a model's name.
+On the Alysis plan, Auto and Maxi resolve against the account's current catalog. The host
+keeps the mode as the pick even when two modes use the same model with different effort.
 """
 
 from __future__ import annotations
@@ -15,7 +14,8 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from concurrent.futures import Future
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 from .config import (
@@ -36,21 +36,30 @@ MAXI = "maxi"
 SEPARATOR = "::"
 # The price tier of a plan's everyday models. Every other tier it declares is above it.
 _EVERYDAY_TIER = "economy"
-# A model list is read over the network when a session opens; past this the session opens with
-# what is known offline. The gateway's listing regularly takes 3-11 seconds, so a shorter deadline
-# opened sessions with no models to pick from.
+# A running host can rejoin an unfinished read. A one-shot probe gets the full window.
+_SESSION_READ_SECONDS = 5.0
 _READ_SECONDS = 12.0
+_LIMIT_RECHECK_SECONDS = 30.0
 
 
 @dataclass(frozen=True)
 class SourceModel:
     id: str
     name: str
+    window: int | None = field(default=None, kw_only=True)
+    provider_max_input: int | None = field(default=None, kw_only=True)
+    output: int | None = field(default=None, kw_only=True)
+    efforts: tuple[str, ...] = field(default=(), kw_only=True)
+    default_effort: str | None = field(default=None, kw_only=True)
+    vision: bool | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
 class PlanModel(SourceModel):
     tier: str | None = None
+    max_input: int | None = field(default=None, kw_only=True)
+    plan_id: str | None = field(default=None, kw_only=True)
+    plan_max_output: int | None = field(default=None, kw_only=True)
     reads_images: bool = False
     # The plan's credits for a million tokens of each kind, in its ledger's millionths.
     rates: Mapping[str, int] | None = None
@@ -69,6 +78,10 @@ class AiSource:
     name: str
     models: tuple[SourceModel, ...] = ()
     default_model: str = ""
+    discovery_incomplete: bool = field(default=False, kw_only=True)
+    discovery_pending: bool = field(default=False, kw_only=True)
+    discovery_limit: Literal["rateLimited", "usageLimit"] | None = field(default=None, kw_only=True)
+    account_scope: str = field(default="", kw_only=True, repr=False)
 
     def has(self, model: str) -> bool:
         return any(one.id == model for one in self.models)
@@ -105,6 +118,8 @@ class AiSources:
 
     sources: tuple[AiSource, ...] = ()
     active: str = ""
+    # Only for displaying choices while the same account's lookup is incomplete.
+    previous_plan: AiSource | None = field(default=None, kw_only=True, repr=False)
 
     @property
     def plan(self) -> AiSource | None:
@@ -138,8 +153,7 @@ class AiSources:
                 if routed is None:
                     raise ModelNotOffered(value)
                 return Choice(value, plan, routed)
-            # The plan's list may not have been readable just now; the gateway then decides.
-            if plan.models and not plan.has(value):
+            if not plan.has(value):
                 raise ModelNotOffered(value)
             return Choice(value, plan, value)
         source = self.get(profile)
@@ -159,18 +173,77 @@ def value_of(source: AiSource, model: str) -> str:
     return model if source.kind == "plan" else f"{source.profile}{SEPARATOR}{model}"
 
 
-def route_plan(plan: AiSource, pick: str, *, images: bool = False) -> str | None:
-    """The plan's model for ``auto`` or ``maxi``; None when it has none to offer.
+@dataclass(frozen=True)
+class OwlRoute:
+    model: str
+    tier: str
 
-    Auto is the cheapest everyday model, Maxi the cheapest one above those, and with a picture in
-    the message the cheapest of them that reads pictures. A plan that declares no tiers is split
-    at the middle of its prices. Where even the prices aren't known, Auto is the plan's default
-    model and there is no Maxi.
+
+@dataclass(frozen=True)
+class OwlMode:
+    main: OwlRoute
+    effort: str
+    alternates: tuple[OwlRoute, ...]
+    worker_only: tuple[OwlRoute, ...] = ()
+
+    def available(
+        self, plan_id: str | None, models: Sequence[SourceModel], *, for_workers: bool = False
+    ) -> list[PlanModel]:
+        """Product preferences never grant access or follow a model into a higher tier."""
+        offered = {
+            (m.id, m.tier): m
+            for m in models
+            if isinstance(m, PlanModel) and m.plan_id == plan_id and m.cost is not None
+        }
+        routes = (self.main, *self.alternates)
+        if for_workers:
+            routes += self.worker_only
+        return [
+            model
+            for route in routes
+            if (model := offered.get((route.model, route.tier))) is not None
+        ]
+
+
+_LUNA = OwlRoute("gpt-6-luna", "economy")
+_HAIKU = OwlRoute("claude-haiku-5-5", "economy")
+_TERRA = OwlRoute("gpt-6.1-terra", "standard")
+_FLASH = OwlRoute("deepseek-v4.1-flash", "economy")
+_SONNET = OwlRoute("claude-sonnet-5-5", "premium")
+_SOL = OwlRoute("gpt-6.2-sol", "premium")
+_NEON = OwlRoute("gemini-4-neon", "premium")
+
+OWL_MODES = {
+    ("plan_5", AUTO): OwlMode(_LUNA, "medium", (_HAIKU,)),
+    ("plan_5", MAXI): OwlMode(_LUNA, "high", (_HAIKU, _TERRA), worker_only=(_FLASH,)),
+    ("plan_15", AUTO): OwlMode(_LUNA, "high", (_HAIKU, _TERRA, _FLASH)),
+    ("plan_15", MAXI): OwlMode(_TERRA, "medium", (_LUNA, _HAIKU, _SONNET, _SOL, _NEON)),
+}
+
+
+def route_plan(plan: AiSource, pick: str, *, images: bool = False) -> str | None:
+    """Prefer the mode's main model, then an available everyday alternative.
+
+    Keep catalog-based routing for older plans and catalogs without a compatible choice.
     """
     priced = sorted(
         (one for one in plan.models if isinstance(one, PlanModel) and one.cost is not None),
         key=lambda one: (one.cost, one.id),
     )
+    plan_id = priced[0].plan_id if priced else None
+    mode = OWL_MODES.get((plan_id, pick))
+    if mode:
+        # Premium specialists need a deliberate selection. Losing the normal
+        # routes must not promote one to the main Owl through the price fallback.
+        priced = [m for m in priced if m.plan_id == plan_id and m.tier != "premium"]
+        if not priced:
+            return None
+        need_vision = images and any(m.reads_images for m in priced)
+        for model in mode.available(plan_id, priced):
+            if need_vision and not model.reads_images:
+                continue
+            if model.id == mode.main.model or model.tier == _EVERYDAY_TIER:
+                return model.id
     everyday = [one for one in priced if one.tier == _EVERYDAY_TIER]
     if everyday:
         above = [one for one in priced if one.tier not in (None, _EVERYDAY_TIER)]
@@ -245,6 +318,12 @@ class Connection:
     name: str
     secret: str = field(default="", repr=False)
 
+    @property
+    def account_scope(self) -> str:
+        from .llm.metadata import credential_scope_fingerprint
+
+        return credential_scope_fingerprint(self.secret) if self.kind == "plan" else ""
+
 
 def connections(cfg: AppConfig | None = None) -> tuple[Connection, ...]:
     """The connected sources, the plan first. Reads this computer only, never the network."""
@@ -279,76 +358,129 @@ def connected_profiles() -> frozenset[str]:
     return frozenset(one.profile.name for one in connections())
 
 
-def read_sources(seconds: float = _READ_SECONDS) -> AiSources:
-    """The connected sources with their models, read side by side within ``seconds``."""
+def read_sources(
+    seconds: float | None = None,
+    *,
+    pending: dict[str, Future[AiSource]] | None = None,
+) -> AiSources:
+    """Read independent sources within one deadline. A running plan query can finish later."""
     cfg = load_config()
     found = connections(cfg)
-    results: dict[str, AiSource] = {}
+    readers: dict[str, Future[AiSource]] = {}
 
-    def read(one: Connection) -> None:
-        source = _read_models(one)
-        results[one.profile.name] = source
+    def read(one: Connection, result: Future[AiSource]) -> None:
+        result.set_result(_read_models(one))
 
-    readers = [
-        threading.Thread(target=read, args=(one,), name="alysis-ai-source", daemon=True)
-        for one in found
-    ]
-    for reader in readers:
-        reader.start()
+    if seconds is None:
+        seconds = _SESSION_READ_SECONDS if pending is not None else _READ_SECONDS
     deadline = time.monotonic() + seconds
-    for reader in readers:
-        reader.join(max(0.0, deadline - time.monotonic()))
+    for one in found:
+        scope = one.account_scope
+        reader = pending.get(scope) if pending is not None and scope else None
+        if reader is None:
+            reader = Future()
+            if scope and pending is not None:
+                pending[scope] = reader
+            threading.Thread(
+                target=read, args=(one, reader), name="alysis-ai-source", daemon=True
+            ).start()
+        readers[one.profile.name] = reader
+    sources = []
+    for one in found:
+        try:
+            source = readers[one.profile.name].result(timeout=max(0.0, deadline - time.monotonic()))
+        except TimeoutError:
+            source = _offline(one)
+            if source.discovery_incomplete and pending is not None and one.account_scope:
+                # The next read in this process joins the same account's future.
+                source = replace(source, discovery_pending=True)
+        else:
+            if pending is not None:
+                pending.pop(one.account_scope, None)
+        sources.append(source)
     return AiSources(
-        tuple(results.get(one.profile.name) or _offline(one) for one in found),
-        active=str((cfg.extra_fields or {}).get("active_profile") or "").strip(),
+        tuple(sources), active=str((cfg.extra_fields or {}).get("active_profile") or "").strip()
     )
 
 
-def _lost_models(before: AiSources, after: AiSources) -> bool:
-    """Whether ``after`` knows fewer models than ``before`` for a source that is still connected.
-
-    A listing that timed out comes back with an empty list; a source that really lost its models
-    is rare and the next read settles it. Either way the fresh read is the one to use.
-    """
-    for source in after.sources:
-        was = before.get(source.profile)
-        if was is not None and was.models and not source.models:
-            return True
-    return False
-
-
 class SourceCatalog:
-    """The sources as a running host sees them: read again when one is connected or removed, and
-    from time to time for their models."""
+    """Cache complete catalogs and briefly remember throttling. Refusals grant no routes."""
 
     def __init__(
         self,
         *,
-        read: Callable[[], AiSources] = read_sources,
-        connected: Callable[[], frozenset[str]] = connected_profiles,
+        read: Callable[[], AiSources] | None = None,
+        connected: Callable[[], frozenset[str]] | None = None,
         keep_seconds: float = 300.0,
+        read_seconds: float | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._read = read
+        self._pending: dict[str, Future[AiSource]] = {}
+        self._read = read or (lambda: read_sources(read_seconds, pending=self._pending))
         self._connected = connected
         self._keep_seconds = keep_seconds
         self._clock = clock
         self._lock = threading.Lock()
         self._known: tuple[frozenset[str], float, AiSources] | None = None
+        self._scope = ""
 
-    def sources(self) -> AiSources:
+    def _identity(self) -> tuple[frozenset[str], str]:
+        if self._connected is not None:
+            return self._connected(), ""
+        found = connections()
+        return frozenset(one.profile.name for one in found), next(
+            (one.account_scope for one in found if one.kind == "plan"), ""
+        )
+
+    def sources(self, *, retry_limit: bool = False) -> AiSources:
         with self._lock:
-            connected = self._connected()
+            connected, scope = self._identity()
+            if self._scope != scope:
+                self._pending.clear()
+                self._known = None
+                self._scope = scope
             now = self._clock()
+            previous = None
             if self._known is not None:
-                names, read_at, sources = self._known
-                if names == connected and now - read_at < self._keep_seconds:
-                    return sources
+                names, read_at, cached = self._known
+                if cached.plan and cached.plan.discovery_incomplete:
+                    if (
+                        cached.plan.discovery_limit
+                        and not retry_limit
+                        and names == connected
+                        and now - read_at < min(self._keep_seconds, _LIMIT_RECHECK_SECONDS)
+                    ):
+                        return cached
+                    previous = cached.previous_plan
+                elif names == connected and now - read_at < self._keep_seconds:
+                    return cached
+                else:
+                    previous = cached.plan
             sources = self._read()
-            # A read that came back with no models for a source that had them is a listing that
-            # timed out, not a source that lost its models. Keeping it would hide every model from
-            # the host for the whole keep window, so the next call reads again.
-            if self._known is not None and _lost_models(self._known[2], sources):
+            if (
+                sources.plan
+                and sources.plan.account_scope
+                and sources.plan.account_scope != self._identity()[1]
+            ):
+                # Credentials changed during discovery. Do not expose the old account's choices.
+                self._pending.clear()
+                self._known = None
+                return AiSources(
+                    tuple(_offline(one) for one in connections()), active=sources.active
+                )
+            if sources.plan and sources.plan.discovery_limit:
+                # Keep only the refusal for this account, never the previous plan's routes.
+                now = self._clock()
+            elif sources.plan and sources.plan.discovery_incomplete:
+                if previous and previous.account_scope == sources.plan.account_scope:
+                    sources = replace(sources, previous_plan=previous)
+            elif self._known is not None and any(
+                not source.models and (prior := cached.get(source.profile)) and prior.models
+                for source in sources.sources
+            ):
+                # An empty listing after a populated one can be transient. Drop the old
+                # routes immediately and check once more before caching an empty result.
+                self._known = None
                 return sources
             self._known = (connected, now, sources)
             return sources
@@ -357,11 +489,14 @@ class SourceCatalog:
         """Whether the Alysis plan is connected right now."""
         from .alysis_cloud import PROFILE_KEY
 
-        return PROFILE_KEY in self._connected()
+        return PROFILE_KEY in self._identity()[0]
 
     def require(self, source: AiSource) -> None:
-        """Refuse a source that has been disconnected since it was picked."""
-        if source.profile not in self._connected():
+        """An existing session must not use a disconnected or replaced account."""
+        connected, scope = self._identity()
+        if source.profile not in connected or (
+            source.account_scope and source.account_scope != scope
+        ):
             raise SourceNotConnected(source.name)
 
 
@@ -400,6 +535,37 @@ def _key_name(profile: ProfileSpec) -> str:
     return preset.label if preset is not None else profile.name
 
 
+def _key_model(model: SourceModel, profile: ProfileSpec, preset: Any) -> SourceModel:
+    """Only trusted, offline facts for this route. Unknown endpoints inherit defaults."""
+    from .llm.factory import resolve_model_protocol
+    from .model_reasoning import contract_reasoning_capabilities, route_reasoning_contract
+    from .model_registry import catalog_model_capabilities
+
+    provider = preset.provider_key
+    capacity = catalog_model_capabilities(model.id, provider, protocol=profile.protocol)
+    protocol = resolve_model_protocol(
+        provider_key=provider, model=model.id, protocol=profile.protocol
+    )
+    levels = ()
+    default = None
+    # Gateways can override the native API and adapters can change the protocol.
+    if provider != "openrouter" and profile.reasoning_trace_adapter == "auto":
+        contract = route_reasoning_contract(provider, model.id, protocol, preset.key)
+        choices = contract_reasoning_capabilities(contract)
+        levels = tuple(item["id"] for item in choices["reasoning_efforts"])
+        default = choices.get("default_reasoning_effort") or None
+    return SourceModel(
+        model.id,
+        model.name,
+        efforts=levels,
+        default_effort=default,
+        window=capacity.get("context_window_tokens"),
+        provider_max_input=capacity.get("provider_max_input_tokens"),
+        output=capacity.get("max_output_tokens"),
+        vision=capacity.get("supports_vision"),
+    )
+
+
 def _offline(one: Connection) -> AiSource:
     """The source with the models known without asking anyone."""
     from .profile_presets import (
@@ -414,30 +580,46 @@ def _offline(one: Connection) -> AiSource:
         preset = find_preset_for_profile(one.profile)
         if preset is not None:
             models += [SourceModel(i, n) for i, n, _ in model_options_for_preset(preset)]
+            models = [_key_model(model, one.profile, preset) for model in models]
     elif one.kind == "plan":
         models = []
     seen: set[str] = set()
     unique = [m for m in models if not (m.id in seen or seen.add(m.id))]
-    return AiSource(one.profile.name, one.kind, one.name, tuple(unique), default)
+    return AiSource(
+        one.profile.name,
+        one.kind,
+        one.name,
+        tuple(unique),
+        default,
+        discovery_incomplete=one.kind == "plan",
+        account_scope=one.account_scope,
+    )
 
 
 def _read_models(one: Connection) -> AiSource:
     offline = _offline(one)
     try:
         if one.kind == "plan":
-            models: tuple[SourceModel, ...] | None = _plan_models(one.secret)
+            from .account_login import ModelListRateLimited
+
+            try:
+                models: tuple[SourceModel, ...] | None = _plan_models(one.secret)
+            except ModelListRateLimited as limit:
+                return replace(
+                    offline, discovery_limit="usageLimit" if limit.plan_limit else "rateLimited"
+                )
         elif one.kind == "account":
             models = _account_models(one.profile.auth_provider or "")
         else:
             return offline
     except Exception:  # noqa: BLE001 - a list that can't be read never stops a session
         return offline
-    if not models:
+    if models is None or (not models and one.kind != "plan"):
         return offline
     default = offline.default_model
     if not any(model.id == default for model in models):
         default = models[0].id if one.kind == "account" else ""
-    return AiSource(one.profile.name, one.kind, one.name, models, default)
+    return replace(offline, models=models, default_model=default, discovery_incomplete=False)
 
 
 def _account_models(provider_id: str) -> tuple[SourceModel, ...]:
@@ -445,39 +627,60 @@ def _account_models(provider_id: str) -> tuple[SourceModel, ...]:
 
     models = create_provider_auth(provider_id).list_models()
     ordered = sorted(models, key=lambda model: not model.is_default)
-    return tuple(SourceModel(model.id, model.label or model.id) for model in ordered)
+    return tuple(
+        SourceModel(
+            model.id,
+            model.label or model.id,
+            window=model.context_window_tokens,
+            output=model.max_output_tokens,
+            efforts=tuple(item.id for item in model.reasoning_efforts),
+            default_effort=model.default_reasoning_effort,
+            vision="image" in model.input_modalities,
+        )
+        for model in ordered
+    )
 
 
 def _plan_models(key: str) -> tuple[SourceModel, ...] | None:
-    from .account_images import picture_models
     from .account_login import account_model_rows
+    from .model_reasoning import hosted_model_capabilities
 
     rows = account_model_rows(key)
     if rows is None:
         return None
-    pictures = picture_models(key) if any(row["plan"] is None for row in rows) else frozenset()
     models: list[SourceModel] = []
     for row in rows:
-        # The models the account makes pictures with are not models to think with.
-        if row["model"] in pictures:
-            continue
-        # "pending" is the plan saying this account can't use the model yet. "unchecked" is only
-        # the availability check failing just now, which is not the same thing: dropping it hid
-        # every model from the host whenever the gateway's listing couldn't be read, and a session
-        # opened with nothing but Auto to pick. The gateway is the judge of a model it is asked for.
-        if row["unavailable"] == "pending":
+        if row["unavailable"] is not None:
             continue
         plan = row["plan"] or {}
         rates = plan.get("microusd_per_million")
+        cap = plan.get("max_input_tokens")
+        output = plan.get("plan_max_output_tokens")
+        if type(output) is not int or output <= 0:
+            output = None
+        capabilities = hosted_model_capabilities(
+            row["model"],
+            plan_max_output_tokens=output,
+            route_max_output_tokens=plan.get("max_output_tokens"),
+        )
         models.append(
             PlanModel(
                 row["model"],
                 row["label"],
                 tier=plan.get("price_tier"),
+                plan_id=plan.get("plan_id"),
+                max_input=cap if type(cap) is int and cap > 0 else None,
+                plan_max_output=output,
+                window=capabilities.get("context_window_tokens"),
+                output=capabilities.get("max_output_tokens"),
+                efforts=tuple(item["id"] for item in capabilities["reasoning_efforts"]),
+                default_effort=capabilities.get("default_reasoning_effort"),
                 reads_images=_reads_images(plan),
                 rates=rates if isinstance(rates, dict) else None,
             )
         )
+    if not models and any(row["unavailable"] == "unchecked" for row in rows):
+        return None
     return tuple(models)
 
 

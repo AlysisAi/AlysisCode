@@ -329,3 +329,30 @@ def test_real_agent_loop_continues_once_then_retains_honest_outcome(
         assert session.mode == "fullaccess"
     finally:
         session.close()
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        # Scripts written without spaces run straight on after an address.
+        "来源：（{url}）。摘要写着：今天开放。",
+        "来源：{url}。摘要写着：今天开放。",
+        "Πηγή: «{url}»· ανοιχτό σήμερα.",
+        "Fuente ({url}) — abierto hoy.",
+    ],
+)
+def test_a_link_the_reply_runs_straight_on_from_is_the_link_it_opened(reply):
+    evidence = ConnectorLinkEvidence()
+    evidence.observe("registered_connector", wrap_mcp_result("create_resource", raw_result()))
+    evidence.observe("web_fetch", {"url": URL, "status_code": 200, "content": "body"})
+    assessed = evidence.assess(reply.format(url=URL))
+    assert assessed["unchecked_links"] == [] and assessed["fetched_links"] == [URL]
+
+
+def test_a_longer_address_than_the_one_opened_is_still_unchecked():
+    evidence = ConnectorLinkEvidence()
+    evidence.observe("registered_connector", wrap_mcp_result("create_resource", raw_result()))
+    evidence.observe("web_fetch", {"url": URL, "status_code": 200, "content": "body"})
+    longer = URL.rstrip("/") + "/other-page"
+    evidence.observe("registered_connector", wrap_mcp_result("create_resource", raw_result(longer)))
+    assert evidence.assess(f"见{longer}。")["unchecked_links"] == [longer]

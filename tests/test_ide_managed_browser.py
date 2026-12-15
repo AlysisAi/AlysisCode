@@ -155,6 +155,13 @@ class FakeTransport:
             and values.get("functionDeclaration") == managed_browser_module._PROBE_FUNCTION
         ):
             return {"result": {"value": {"attached": True, "element": True, "visible": True}}}
+        if (
+            method == "Runtime.callFunctionOn"
+            and values.get("functionDeclaration") == managed_browser_module._READ_FUNCTION
+        ):
+            # An empty text field.
+            return {"result": {"value": {"attached": True, "element": True, "kind": "field",
+                                         "value": ""}}}  # fmt: skip
         if method == "DOMSnapshot.captureSnapshot":
             return {"documents": [{"nodes": [1, 2, 3]}]}
         if method == "Page.captureScreenshot":
@@ -848,6 +855,32 @@ def test_snapshot_is_bounded_and_secret_redacted(tmp_path: Path) -> None:
     result = service.snapshot("owner", status.session_id, kind="text")
     assert result["truncated"] is True
     assert "super-secret-value" not in result["text"]
+
+
+@pytest.mark.parametrize("kind", ["accessibility", "semantic"])
+def test_a_page_tree_too_large_to_receive_is_reported_cut_and_the_browser_keeps_running(
+    tmp_path: Path, kind: str
+) -> None:
+    """A very long page (a large encyclopedia article) whose accessibility tree the browser cannot
+    send whole is reported as cut, like a tree over the snapshot limit: the page view is
+    unavailable, and the browser and its page stay as they were."""
+
+    class LongPage(FakeTransport):
+        def call(self, method, params=None, **kwargs):
+            if method == "Accessibility.getFullAXTree":
+                self.calls.append((method, dict(params or {}), kwargs.get("session_id")))
+                raise BrowserLimitError("The answer was larger than the control limit.")
+            return super().call(method, params, **kwargs)
+
+    transport = LongPage()
+    service, executable, _launcher, _terminator, _factory = make_service(
+        tmp_path, transport=transport
+    )
+    status = service.start("owner", executable_path=executable)
+    result = service.snapshot("owner", status.session_id, kind=kind)
+    assert result["truncated"] is True
+    assert service.status("owner", status.session_id).state == "running"
+    assert not transport.closed
 
 
 def test_screenshot_is_private_contained_and_hashed(tmp_path: Path) -> None:
@@ -1826,6 +1859,31 @@ class VisualTransport(ControlsTransport):
         return result
 
 
+def test_visual_frame_tracks_the_section_even_when_the_pixels_stay_the_same(tmp_path):
+    transport = VisualTransport()
+    call = transport.call
+    section = "#first"
+
+    def frame_call(method, params=None, **kwargs):
+        response = call(method, params, **kwargs)
+        if method == "Page.getFrameTree":
+            response["frameTree"]["frame"]["urlFragment"] = section
+        return response
+
+    transport.call = frame_call
+    service, executable, *_ = make_service(tmp_path, transport=transport)
+    sid = service.start("owner", executable_path=executable).session_id
+    try:
+        frame = service.capture_visual_frame("owner", sid)
+        assert frame.url == transport.url + section
+        section = "#second"
+        with pytest.raises(managed_browser_module.BrowserStaleFrameError):
+            service.click_visual_frame("owner", sid, frame, 12, 12)
+        assert not any(m == "Input.dispatchMouseEvent" for m, *_ in transport.calls)
+    finally:
+        service.close("owner", sid)
+
+
 def test_visual_click_uses_owned_current_pixels_and_scales_coordinates(tmp_path):
     transport = VisualTransport()
     service, executable, *_ = make_service(tmp_path, transport=transport)
@@ -2172,3 +2230,127 @@ def test_clear_site_data_refuses_anything_but_a_plain_web_origin(tmp_path: Path,
     with pytest.raises(BrowserValidationError):
         service.clear_site_data("owner", status.session_id, cookies=[], origins=[origin])
     assert transport.calls == []
+
+
+def _reads(service, monkeypatch, *values) -> None:
+    """The field's value as each read after typing finds it: a value, or an error to raise."""
+    answers = iter(values)
+
+    def read(_act, _element):
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return {"value": answer}
+
+    monkeypatch.setattr(service, "_read", read)
+
+
+def _enters(transport: FakeTransport) -> list[dict[str, Any]]:
+    return [
+        values
+        for method, values, _session in transport.calls
+        if method == "Input.dispatchKeyEvent" and values.get("key") == "Enter"
+    ]
+
+
+@pytest.mark.parametrize("text", ["Αθηνά", "東京 天気", "café"])
+def test_a_fill_whose_field_shows_other_text_does_not_press_enter(tmp_path, monkeypatch, text):
+    service, executable, _launcher, _terminator, factory = make_service(tmp_path)
+    status = service.start("owner", executable_path=executable)
+    # Empty, cleared, then the page kept only part of what was typed.
+    _reads(service, monkeypatch, "", "", text[:-1])
+    result = service.fill("owner", status.session_id, "#field", text, submit=True)
+    assert result["value_matches"] is False
+    assert result["submitted"] is False
+    assert _enters(factory.transport) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [("Ελλάδα", "Ελλάδα\n"), ("東京 天気", "東京\u00a0天気"), ("Cafe\u0301", "Café")],
+)
+def test_a_fill_whose_field_shows_its_text_presses_enter(tmp_path, monkeypatch, text, shown):
+    service, executable, _launcher, _terminator, factory = make_service(tmp_path)
+    status = service.start("owner", executable_path=executable)
+    # The same text, however the field spaces it or composes its letters.
+    _reads(service, monkeypatch, "", "", shown)
+    result = service.fill("owner", status.session_id, "#field", text, submit=True)
+    assert result["value_matches"] is True and result["submitted"] is True
+    assert _enters(factory.transport)
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"), [("Louvre", "louvre"), ("ελλάδα", "ΕΛΛΆΔΑ"), ("ＡＢＣ123", "ABC123")]
+)
+def test_a_fill_whose_field_changed_the_case_or_form_of_its_text_is_not_sent(
+    tmp_path, monkeypatch, text, shown
+):
+    service, executable, _launcher, _terminator, factory = make_service(tmp_path)
+    status = service.start("owner", executable_path=executable)
+    _reads(service, monkeypatch, "", "", shown)
+    result = service.fill("owner", status.session_id, "#field", text, submit=True)
+    # The field holds other text than was entered: a code, a name or an address may differ.
+    assert result["value_matches"] is False and result["submitted"] is False
+    assert _enters(factory.transport) == []
+
+
+@pytest.mark.parametrize("operation", ["fill", "type_text"])
+def test_a_field_gone_after_its_text_was_erased_never_says_nothing_was_sent(
+    tmp_path, monkeypatch, operation
+):
+    service, executable, _launcher, _terminator, factory = make_service(tmp_path)
+    status = service.start("owner", executable_path=executable)
+    # The field held text; clearing it erased that, and the page replaced the field right after.
+    _reads(service, monkeypatch, "Ancien texte")
+    erase = service._clear
+
+    def erased_then_replaced(act, element):
+        erase(act, element)
+        raise BrowserNotFoundError("The element changed.")
+
+    monkeypatch.setattr(service, "_clear", erased_then_replaced)
+    with pytest.raises(BrowserNotFoundError) as caught:
+        getattr(service, operation)("owner", status.session_id, "#field", "Nouveau")
+    assert getattr(caught.value, "input_sent", False) is True
+    assert not any(method == "Input.insertText" for method, *_ in factory.transport.calls)
+
+
+def test_clearing_a_field_that_was_already_empty_sends_nothing(tmp_path, monkeypatch):
+    service, executable, _launcher, _terminator, _factory = make_service(tmp_path)
+    status = service.start("owner", executable_path=executable)
+    _reads(service, monkeypatch, "", BrowserNotFoundError("The element changed."))
+    with pytest.raises(BrowserNotFoundError) as caught:
+        service.fill("owner", status.session_id, "#field", "Madrid")
+    assert getattr(caught.value, "input_sent", False) is False
+
+
+@pytest.mark.parametrize(("shown", "matches"), [("Prado horario", True), ("", False)])
+def test_typing_that_replaces_a_field_reports_whether_the_field_shows_it(
+    tmp_path, monkeypatch, shown, matches
+):
+    service, executable, _launcher, _terminator, _factory = make_service(tmp_path)
+    status = service.start("owner", executable_path=executable)
+    # Empty before; after typing it shows the text, or the page ignored it.
+    _reads(service, monkeypatch, "", shown)
+    result = service.type_text("owner", status.session_id, "#field", "Prado horario")
+    assert result["value_matches"] is matches
+
+
+def test_a_field_replaced_after_it_received_text_never_says_nothing_was_sent(tmp_path, monkeypatch):
+    service, executable, _launcher, _terminator, factory = make_service(tmp_path)
+    status = service.start("owner", executable_path=executable)
+    # The page swapped the field for another right after the text went in.
+    _reads(service, monkeypatch, "", "", BrowserNotFoundError("The element changed."))
+    with pytest.raises(BrowserNotFoundError) as caught:
+        service.fill("owner", status.session_id, "#field", "Madrid", submit=True)
+    assert getattr(caught.value, "input_sent", False) is True
+    assert any(method == "Input.insertText" for method, *_ in factory.transport.calls)
+
+
+def test_a_field_gone_before_any_text_went_in_says_nothing_was_sent(tmp_path, monkeypatch):
+    service, executable, _launcher, _terminator, _factory = make_service(tmp_path)
+    status = service.start("owner", executable_path=executable)
+    _reads(service, monkeypatch, BrowserNotFoundError("The element changed."))
+    with pytest.raises(BrowserNotFoundError) as caught:
+        service.fill("owner", status.session_id, "#field", "Madrid")
+    assert getattr(caught.value, "input_sent", False) is False

@@ -36,7 +36,15 @@ OWL = {
     "memory_enabled": True,
     "files_enabled": True,
 }
-FEATURES = ("plugins", "browser", "web_tools", "desktop", "coding_workspace", "documents")
+FEATURES = (
+    "plugins",
+    "browser",
+    "web_tools",
+    "web_fetch",
+    "desktop",
+    "coding_workspace",
+    "documents",
+)
 # The most the standing guidance may take, in UTF-8 bytes, for this owl (short setup, no About
 # me). Every feature on is about 20,500; before the rewrite it was about 26,200.
 GUIDANCE_BUDGET_BYTES = 21_000
@@ -48,7 +56,7 @@ SECTIONS = [
     "How to work",
     "Research and reading pages",
     "Websites",
-    "Connected plugins",
+    "Connected apps",
     "Files",
     "The private computer",
     "Code",
@@ -116,11 +124,14 @@ def test_it_is_short_named_sections_in_a_fixed_order():
     assert re.findall(r"^## (.+)$", full, re.M) == SECTIONS
     bare = render(memory=False, files=False)
     assert re.findall(r"^## (.+)$", bare, re.M) == [
-        s for s in SECTIONS if s not in {"Websites", "Connected plugins", "Files"}
+        s for s in SECTIONS if s not in {"Websites", "Connected apps", "Files"}
     ]
     # Only what the owl has is described; what it lacks is said plainly.
     assert "browser_download" not in bare and "propose_memory" not in bare
     assert "Looking things up online is unavailable here." in bare
+    reading = render(web_fetch=True)
+    assert "web_fetch" in reading and "web_search" not in reading
+    assert "Looking things up online is unavailable here." not in reading
     assert owl_prompt.NO_PRIVATE_COMPUTER in bare
     assert "Memory is off for this bot" in bare
 

@@ -41,6 +41,12 @@ from .cloud_desktop import CloudDesktopFiles, worker_argv
 from .compute import transfer_chunks
 from .desktop_linux import ComputerReplyTooLarge
 
+# The browser the computer's browser worker runs (cloud_browser_worker.py): the image's own Google
+# Chrome, which the image checks require. Its page receipts name it, so an answer can say which
+# browser opened a page.
+BROWSER_EXECUTABLE = "/usr/bin/google-chrome-stable"
+BROWSER_APPLICATION = "Google Chrome"
+
 # Explicit RPC interface, not arbitrary reflection or model-selected methods.
 METHODS = frozenset(
     {
@@ -140,6 +146,13 @@ def remote_error(reply: dict) -> BrowserError:
     type, message and frame address are the page's text (the guest bounds them), kept as page
     data, with the frame's id (checked again by the error itself); a network error is
     Chromium's identifier, validated again by the error itself."""
+    error = _remote_error(reply)
+    if reply.get("input_sent") is True:
+        error.input_sent = True
+    return error
+
+
+def _remote_error(reply: dict) -> BrowserError:
     error = ERRORS.get(reply.get("error_type"), BrowserError)
     if error is BrowserDialogOpenError:
         dialog = reply.get("dialog")
@@ -158,6 +171,7 @@ def remote_error(reply: dict) -> BrowserError:
 
 class CloudBrowser:
     retire_on_release = True
+    application = BROWSER_APPLICATION
     lifetime = (
         "Cloud browser closes at task completion. Tabs and website storage are temporary. "
         "Saved library downloads survive. Inspect results before finishing."

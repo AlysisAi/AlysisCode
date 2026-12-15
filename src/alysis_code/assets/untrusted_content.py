@@ -1,18 +1,12 @@
 from __future__ import annotations
 
-_ASSET_UNTRUSTED_REPLACEMENTS = (
-    ("[ASSET_UNTRUSTED_CONTENT]", "[ASSET_UNTRUSTED_CONTENT (asset literal)]"),
-    ("[/ASSET_UNTRUSTED_CONTENT]", "[/ASSET_UNTRUSTED_CONTENT (asset literal)]"),
-    (
-        "--- BEGIN UNTRUSTED ASSET CONTENT ---",
-        "--- BEGIN UNTRUSTED ASSET CONTENT (asset literal) ---",
-    ),
-    (
-        "--- END UNTRUSTED ASSET CONTENT ---",
-        "--- END UNTRUSTED ASSET CONTENT (asset literal) ---",
-    ),
-    ("</asset_content>", "</asset_content (asset literal)>"),
-    ("</asset_summary>", "</asset_summary (asset literal)>"),
+import re
+
+_ASSET_MARKER = re.compile(
+    r"\[\s*(/?)\s*asset_untrusted_content\s*\]"
+    r"|---\s*(begin|end)\s+untrusted\s+asset\s+content\s*---"
+    r"|<\s*/?\s*asset_(?:summary|content)\b",
+    re.I,
 )
 
 
@@ -29,8 +23,8 @@ def build_untrusted_asset_text_block(
     return "\n".join(
         [
             "[ASSET_UNTRUSTED_CONTENT]",
-            f"asset_id: {asset_id}",
-            f"mime_type: {mime_type or 'unknown'}",
+            f"asset_id: {_neutralize_asset_text_body(asset_id)}",
+            f"mime_type: {_neutralize_asset_text_body(mime_type or 'unknown')}",
             f"char_count: {char_count}",
             f"truncated: {'true' if truncated else 'false'}",
             "--- BEGIN UNTRUSTED ASSET CONTENT ---",
@@ -42,7 +36,11 @@ def build_untrusted_asset_text_block(
 
 
 def _neutralize_asset_text_body(text: str) -> str:
-    body = str(text)
-    for raw_marker, escaped_marker in _ASSET_UNTRUSTED_REPLACEMENTS:
-        body = body.replace(raw_marker, escaped_marker)
-    return body
+    def literal(match: re.Match[str]) -> str:
+        if match[2]:
+            return f"--- {match[2].upper()} UNTRUSTED ASSET CONTENT (asset literal) ---"
+        if match[1] is not None:
+            return f"[{match[1]}ASSET_UNTRUSTED_CONTENT (asset literal)]"
+        return match[0].replace("<", "&lt;")
+
+    return _ASSET_MARKER.sub(literal, str(text))

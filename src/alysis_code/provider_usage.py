@@ -27,6 +27,19 @@ def _count(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
+def _continued_prompt(scope: str, initial: Any, counts: dict) -> dict[str, int]:
+    prompt = _count(initial)
+    if (
+        scope == "interaction"
+        and prompt is not None
+        and counts["input_tokens"] is not None
+        and prompt <= counts["input_tokens"]
+        and counts["output_tokens"] is not None
+    ):
+        return {"initial_prompt_tokens": prompt}
+    return {}
+
+
 def _validated_input_breakdown(value: Any, total: int | None) -> dict[str, int] | None:
     if not isinstance(value, Mapping) or total is None:
         return None
@@ -112,6 +125,7 @@ def capture_provider_usage(usage: LLMUsage | None, *, client: Any) -> dict[str, 
         **counts,
         "uncached_derived": usage.input_tokens_uncached_derived,
         "input_scope": usage.input_tokens_scope,
+        **_continued_prompt(usage.input_tokens_scope, usage.initial_prompt_tokens, counts),
         "model": str(getattr(client, "model", "")),
         "measured_at": datetime.now(timezone.utc).isoformat(),
         "route_id": usage_route(client),
@@ -138,6 +152,7 @@ def validate_provider_usage(value: Any) -> dict[str, Any] | None:
     return {
         **counts,
         **{key: value[key] for key in ("model", "measured_at", "route_id", "input_scope")},
+        **_continued_prompt(value["input_scope"], value.get("initial_prompt_tokens"), counts),
         "uncached_derived": value.get("uncached_derived") is True,
         **(
             {"input_breakdown": breakdown}

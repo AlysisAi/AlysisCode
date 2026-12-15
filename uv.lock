@@ -17,7 +17,7 @@ wheels = [
 
 [[package]]
 name = "alysis-code"
-version = "0.18.6"
+version = "0.18.7"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
@@ -41,6 +41,7 @@ dependencies = [
     { name = "pydantic" },
     { name = "pygments" },
     { name = "pyyaml" },
+    { name = "regex" },
     { name = "rich" },
     { name = "tiktoken" },
     { name = "typer" },
@@ -130,6 +131,7 @@ requires-dist = [
     { name = "python-pptx", marker = "extra == 'documents'", specifier = "==1.0.2" },
     { name = "pyyaml", specifier = ">=6.0.0" },
     { name = "pyyaml", marker = "extra == 'dev'", specifier = ">=6.0.0" },
+    { name = "regex" },
     { name = "reportlab", marker = "extra == 'documents'", specifier = "==4.4.9" },
     { name = "rich", specifier = ">=13.7.1" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6.0" },

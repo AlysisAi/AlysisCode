@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import copy
+import gc
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -158,3 +160,34 @@ def test_failed_attempt_is_not_returned_to_the_idle_pool():
         assert second.is_closed
     finally:
         pool.close()
+
+
+def test_shared_pool_lasts_through_effort_copies_and_releases_last_idle_connection():
+    client = OpenAICompatClient(
+        base_url="https://provider.invalid", api_key="fixture", model="test-model", timeout_s=5
+    )
+    selected = copy.copy(client)
+    selected.reasoning_effort = "medium"
+    with client._http_pool.lease(scope="one", timeout=httpx.Timeout(1)) as initial:
+        pass
+    del client
+    gc.collect()
+    assert not initial.is_closed
+    with selected._http_pool.lease(scope="two", timeout=httpx.Timeout(1)) as next_account:
+        assert initial.is_closed
+    del selected
+    gc.collect()
+    assert next_account.is_closed
+
+
+def test_explicit_shutdown_retires_active_leases_for_all_copies():
+    client = OpenAICompatClient(
+        base_url="https://provider.invalid", api_key="fixture", model="test-model", timeout_s=5
+    )
+    other = copy.copy(client)
+    with client._http_pool.lease(scope="account", timeout=httpx.Timeout(1)) as active:
+        other.close()
+    assert active.is_closed
+    with pytest.raises(RuntimeError, match="pool is closed"):
+        with client._http_pool.lease(scope="account", timeout=httpx.Timeout(1)):
+            pytest.fail("A closed pool admitted another request")

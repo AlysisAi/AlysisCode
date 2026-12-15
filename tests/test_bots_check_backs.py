@@ -77,7 +77,7 @@ def inline(work):
 @pytest.fixture(autouse=True)
 def web_lookup_on(monkeypatch):
     # The test machine's search package doesn't decide whether pages can be watched here.
-    monkeypatch.setattr(web_lookup, "web_tools_available", lambda: True)
+    monkeypatch.setattr(web_lookup, "web_fetch_available", lambda: True)
 
 
 def owl(store, **setup):
@@ -595,7 +595,7 @@ def test_files_off_or_web_lookup_off_refuse_what_they_would_watch(tmp_path, monk
         keep.set(
             source, request(after_seconds=600, condition={"kind": "file_appears", "name": "*"})
         )
-    monkeypatch.setattr(web_lookup, "web_tools_available", lambda: False)
+    monkeypatch.setattr(web_lookup, "web_fetch_available", lambda: False)
     with pytest.raises(Conflict, match="web pages is off"):
         keep.set(
             source,

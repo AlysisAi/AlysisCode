@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import ssl
 import threading
+import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
 
 import httpx
 
 from .http_cancellation import _arm_client_network_backends
+from .httpx_proxy_compat import ProviderSyncClient
+
+
+def _close_clients(clients: list[httpx.Client]) -> None:
+    for client in clients:
+        client.close()
 
 
 class ProviderHTTPPool:
@@ -22,28 +30,38 @@ class ProviderHTTPPool:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._idle: list[httpx.Client] = []
+        # Plan, effort and compaction copies share this pool. A lease also holds
+        # the pool alive. Finalize only its idle list, without retaining the pool.
+        weakref.finalize(self, _close_clients, self._idle)
         self._scope: str | None = None
         self._generation = 0
         self._closed = False
 
+    def _retire_locked(self) -> list[httpx.Client]:
+        self._generation += 1
+        idle = self._idle.copy()
+        self._idle.clear()
+        return idle
+
     @contextmanager
-    def lease(self, *, scope: str, timeout: httpx.Timeout) -> Iterator[httpx.Client]:
+    def lease(
+        self, *, scope: str, timeout: httpx.Timeout, verify: ssl.SSLContext | None = None
+    ) -> Iterator[httpx.Client]:
         stale: list[httpx.Client] = []
         with self._lock:
             if self._closed:
                 raise RuntimeError("Provider HTTP pool is closed")
             if self._scope != scope:
-                stale, self._idle = self._idle, []
+                stale = self._retire_locked()
                 self._scope = scope
-                self._generation += 1
             generation = self._generation
             client = self._idle.pop() if self._idle else None
-        for old in stale:
-            old.close()
+        _close_clients(stale)
         if client is None:
-            client = httpx.Client(
+            client = ProviderSyncClient(
                 http2=True,
                 timeout=timeout,
+                **({"verify": verify} if verify is not None else {}),
                 limits=httpx.Limits(
                     max_connections=1, max_keepalive_connections=1, keepalive_expiry=60
                 ),
@@ -77,10 +95,8 @@ class ProviderHTTPPool:
     def clear(self) -> None:
         """Retire idle clients now and active leases when they return."""
         with self._lock:
-            idle, self._idle = self._idle, []
-            self._generation += 1
-        for client in idle:
-            client.close()
+            idle = self._retire_locked()
+        _close_clients(idle)
 
     def close(self) -> None:
         with self._lock:

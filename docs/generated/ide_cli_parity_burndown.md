@@ -12,7 +12,7 @@ This report is generated from `docs/generated/ide_cli_parity_matrix.json` and th
 | `experimental_with_gate` | 0 |
 | `implemented_in_bridge_only` | 48 |
 | `implemented_in_extension` | 309 |
-| `intentionally_cli_only` | 51 |
+| `intentionally_cli_only` | 52 |
 | `not_applicable_to_ide` | 28 |
 | `planned_for_protocol` | 0 |
 
@@ -20,7 +20,7 @@ This report is generated from `docs/generated/ide_cli_parity_matrix.json` and th
 
 - Backend action metadata entries: 104
 - CLI chat slash commands: 34
-- CLI commands and groups: 137
+- CLI commands and groups: 138
 - IDE bridge methods: 182
 - VS Code package/chat commands: 45
 - VS Code slash commands and aliases: 38
@@ -338,6 +338,12 @@ _No entries._
 - Surface: `cli_command`
 - Features: `capabilities`
 - Rationale: Machine-readable commands consumed by the Alysis Code desktop host or release validation. VS Code uses its existing typed IDE protocol and does not launch the desktop Host v2 lifecycle.
+
+### cli.commands.cloud_plan_profile
+
+- Surface: `cli_command`
+- Features: `prepare-cloud-plan-profile`
+- Rationale: A managed Cloud host registers its plan profile before saving its own key. This hidden command preserves the active model and does not sign in. VS Code does not provision managed hosts.
 
 ### cli.commands.acp_agent
 

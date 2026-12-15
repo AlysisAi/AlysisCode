@@ -52,6 +52,7 @@ from .config import (
     AppConfig,
     clear_persisted_profile_key,
     config_transaction,
+    load_config,
     load_persisted_profile_keys,
     resolve_profile_api_key,
     save_config,
@@ -59,6 +60,7 @@ from .config import (
 )
 from .device_identity import get_installation_id
 from .host_browser import is_wsl, open_url
+from .llm.managed_gateway_tls import account_opener
 from .profile_presets import canonical_model_alias_for_preset, get_preset, make_profile_from_preset
 from .profiles import (
     DEFAULT_OPENAI_BASE_URL,
@@ -176,36 +178,37 @@ def login(
         cloud.desktop_sign_in_url()
         cloud.gateway_base_url()
         cloud.site_url()
+        cloud.account_site_url()
     except cloud.AlysisCloudConfigError as exc:
         raise AlysisLoginError(str(exc)) from exc
 
+    def save_session(key: str) -> LoginResult:
+        try:
+            # A stored key must always point at a configured profile.
+            if choose_source:
+                result = _activate_alysis_profile(cfg, email=None)
+            else:
+                result = _connect_alysis_profile()
+            save_persisted_profile_key(cloud.PROFILE_KEY, key)
+        except OSError as exc:
+            raise AlysisLoginError("Alysis couldn't save your session locally.") from exc
+        return result
+
     opener = browser_opener or _open_browser
-    key = None
     if not use_code and _browser_sign_in_possible():
-        key = _browser_sign_in(opener=opener, writer=writer, timeout_s=timeout_s)
-    if key is None:
-        grant = _request_device_code()
+        result = _browser_sign_in(
+            opener=opener, writer=writer, timeout_s=timeout_s, save_session=save_session
+        )
+        if result is not None:
+            return result
 
-        writer(f"Your one-time code: [bold]{grant.user_code}[/bold]")
-        writer(f"Approve it in your browser:\n  {grant.verification_url}")
-        if not _safe_open(opener, grant.verification_url):
-            writer("Could not open a browser automatically. Open the URL above manually.")
-        writer("Waiting for approval…")
-
-        key = _poll_for_key(grant, timeout_s=timeout_s)
-
-    try:
-        # Save the profile first; only then persist the key, so a save failure never
-        # leaves a stored key pointing at an unconfigured profile. resolve_api_key then
-        # returns the gateway key as the Bearer for the `alysis` profile (no other wiring).
-        if choose_source:
-            result = _activate_alysis_profile(cfg, email=None)
-        else:
-            result = _connect_alysis_profile()
-        save_persisted_profile_key(cloud.PROFILE_KEY, key)
-    except OSError as exc:
-        raise AlysisLoginError(f"Logged in, but couldn't save your session locally: {exc}") from exc
-    return result
+    grant = _request_device_code()
+    writer(f"Your one-time code: [bold]{grant.user_code}[/bold]")
+    writer(f"Approve it in your browser:\n  {grant.verification_url}")
+    if not _safe_open(opener, grant.verification_url):
+        writer("Could not open a browser automatically. Open the URL above manually.")
+    writer("Waiting for approval…")
+    return save_session(_poll_for_key(grant, timeout_s=timeout_s))
 
 
 def logout(cfg: AppConfig) -> bool:
@@ -349,12 +352,12 @@ def _account_paid(value: object) -> dict[str, Any] | None:
     maximum = _account_int(value.get("max_usage_value_microusd"), allow_none=True)
     if maximum is not False and maximum is not None and maximum >= 0:
         result["max_usage_value_microusd"] = maximum
-    for field in (
-        "monthly_credits_microusd",
-        "cap_5h_microusd",
-        "burn_5h_microusd",
-        "max_output_tokens",
-    ):
+    # Plans without a shared ceiling report the largest enabled route grant.
+    output = _account_int(value.get("max_output_tokens"))
+    if type(output) is not int or output <= 0:
+        return None
+    result["max_output_tokens"] = output
+    for field in ("monthly_credits_microusd", "cap_5h_microusd", "burn_5h_microusd"):
         number = _account_int(value.get(field))
         if number is False or number is None or number < 0:
             return None
@@ -413,6 +416,9 @@ def _account_paid(value: object) -> dict[str, Any] | None:
         cap = _account_int(row.get("max_input_tokens"), allow_none=True)
         if cap is False or (cap is not None and cap < 0):
             return None
+        route_output = _account_int(row.get("max_output_tokens"), allow_none=True)
+        if route_output is False or (route_output is not None and route_output <= 0):
+            return None
         result["models"].append(
             {
                 "model": _account_text(row["model"]),
@@ -420,7 +426,11 @@ def _account_paid(value: object) -> dict[str, Any] | None:
                 "price_tier": _account_text(row.get("price_tier")),
                 "max_input_tokens": cap,
                 "microusd_per_million": parsed,
-                **hosted_model_capabilities(str(row["model"])),
+                **hosted_model_capabilities(
+                    str(row["model"]),
+                    plan_max_output_tokens=result["max_output_tokens"],
+                    route_max_output_tokens=route_output,
+                ),
             }
         )
         # Older servers omit conversion metadata. Preserve that distinction:
@@ -545,7 +555,9 @@ def fetch_trial_status(cfg: AppConfig, *, key: str | None = None) -> TrialStatus
             method="GET",
             headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
         )
-        with urllib.request.build_opener(_AccountNoRedirect()).open(request, timeout=8) as response:
+        with account_opener(request.full_url, _AccountNoRedirect()).open(
+            request, timeout=8
+        ) as response:
             raw = response.read(65_537)
         if len(raw) > 65_536:
             return None
@@ -1040,9 +1052,32 @@ def billing_with_model_availability(
     return {**billing, "paid": {**paid, "models": models}}
 
 
-def gateway_models(key: str | None = None) -> list[str] | None:
+class ModelListRateLimited(Exception):
+    """The listing was throttled. Only an explicit gateway code identifies a plan limit."""
+
+    def __init__(self, *, plan_limit: bool) -> None:
+        super().__init__("Model listing rate limited")
+        self.plan_limit = plan_limit
+
+
+def _plan_limit(error: urllib.error.HTTPError) -> bool:
+    from http.client import HTTPException
+
+    try:
+        raw = error.read(4097)
+        if len(raw) > 4096:
+            return False
+        body = json.loads(raw)
+    except (OSError, ValueError, RecursionError, HTTPException):
+        return False
+    detail = body.get("error") if isinstance(body, dict) else None
+    return isinstance(detail, dict) and detail.get("code") == "plan_limit_reached"
+
+
+def gateway_models(key: str | None = None, *, report_limits: bool = False) -> list[str] | None:
     """The model ids the account gateway serves ``key``, in its order, from its authenticated
-    listing; None when they couldn't be read. ``key``: the saved account key by default."""
+    listing; None when they couldn't be read. Owl discovery opts into a typed refusal on 429.
+    ``key``: the saved account key by default."""
     key = key or load_persisted_profile_keys().get(cloud.PROFILE_KEY)
     if not key:
         return None
@@ -1052,13 +1087,19 @@ def gateway_models(key: str | None = None) -> list[str] | None:
             method="GET",
             headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
         )
-        with urllib.request.build_opener(_AccountNoRedirect()).open(
+        with account_opener(request.full_url, _AccountNoRedirect()).open(
             request, timeout=_MODELS_TIMEOUT_S
         ) as response:
             raw = response.read(65_537)
         if len(raw) > 65_536:
             return None
         body = json.loads(raw)
+    except urllib.error.HTTPError as error:
+        # A rejected credential grants no routes. A service failure is inconclusive.
+        with error:
+            if report_limits and error.code == 429:
+                raise ModelListRateLimited(plan_limit=_plan_limit(error)) from None
+            return [] if error.code in {401, 403} else None
     except (
         cloud.AlysisCloudConfigError,
         urllib.error.URLError,
@@ -1088,26 +1129,42 @@ def account_model_catalog(key: str) -> list[dict[str, Any]] | None:
     (the rule of billing_with_model_availability). Without one (Free, or the plan couldn't be
     read) the gateway's own listing for this key is the catalog. None when neither was read.
     """
-    rows = account_model_rows(key)
+    rows = account_model_rows(key, allow_gateway_only=True)
     if rows is None:
         return None
     return [{name: value for name, value in row.items() if name != "plan"} for row in rows]
 
 
-def account_model_rows(key: str) -> list[dict[str, Any]] | None:
-    """``account_model_catalog`` with what the plan says of each model (its tier, its rates, what
-    it reads) under ``plan``: None where no plan catalog names the model."""
+def account_model_rows(
+    key: str, *, allow_gateway_only: bool = False
+) -> list[dict[str, Any]] | None:
+    """Read model access and plan capabilities together. An Owl needs both to pick a route."""
+    from concurrent.futures import ThreadPoolExecutor
+
     from .account_images import picture_models
     from .profile_presets import model_display_name
 
-    served = gateway_models(key)
-    status = fetch_trial_status(AppConfig(), key=key)
+    # A refused listing is conclusive on its own. Don't let unrelated reads turn it into
+    # a discovery timeout. Each of the two independent lookups has its own network deadline.
+    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="alysis-plan")
+    try:
+        billing = pool.submit(fetch_trial_status, AppConfig(), key=key)
+        images = pool.submit(picture_models, key)
+        served = (
+            gateway_models(key) if allow_gateway_only else gateway_models(key, report_limits=True)
+        )
+        if not allow_gateway_only and served == []:
+            return []
+        status, pictures = billing.result(), images.result()
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    if not allow_gateway_only and status is None:
+        return None
     paid = (status.billing or {}).get("paid") if status is not None else None
-    if isinstance(paid, dict) and paid.get("models"):
+    if isinstance(paid, dict) and isinstance(paid.get("models"), list):
         # Older plan catalogs predate the gateway check: their models are open unless they say.
         checked = paid.get("credit_unit_version") == "paid-base-display-v1"
         # The plan also lists the models its pictures are made with; nobody thinks with those.
-        pictures = picture_models(key)
         rows = []
         for row in paid["models"]:
             if row["model"] in pictures:
@@ -1125,7 +1182,11 @@ def account_model_rows(key: str) -> list[dict[str, Any]] | None:
                     "model": row["model"],
                     "label": row.get("label") or model_display_name(row["model"]),
                     "unavailable": unavailable,
-                    "plan": row,
+                    "plan": {
+                        **row,
+                        "plan_id": paid.get("plan"),
+                        "plan_max_output_tokens": paid.get("max_output_tokens"),
+                    },
                 }
             )
         return rows
@@ -1134,6 +1195,7 @@ def account_model_rows(key: str) -> list[dict[str, Any]] | None:
     return [
         {"model": model, "label": model_display_name(model), "unavailable": None, "plan": None}
         for model in served
+        if model not in pictures
     ]
 
 
@@ -1196,7 +1258,11 @@ def format_paid_plan_details(status: TrialStatus, *, detailed: bool = False) -> 
                     f"    Credits per 1M tokens (input / cached / output): "
                     f"{rates['input'] / credit_unit:g} / {rates['cached_input'] / credit_unit:g} / {rates['output'] / credit_unit:g}"
                 )
-                capabilities = hosted_model_capabilities(row["model"])
+                capabilities = hosted_model_capabilities(
+                    row["model"],
+                    plan_max_output_tokens=paid.get("max_output_tokens"),
+                    route_max_output_tokens=row.get("max_output_tokens"),
+                )
                 if capabilities.get("context_window_tokens"):
                     lines.append(f"    Context: {capabilities['context_window_tokens']:,} tokens")
                 if capabilities.get("max_output_tokens"):
@@ -1261,7 +1327,11 @@ def format_paid_plan_details(status: TrialStatus, *, detailed: bool = False) -> 
                 else ""
             )
         )
-        capabilities = hosted_model_capabilities(row["model"])
+        capabilities = hosted_model_capabilities(
+            row["model"],
+            plan_max_output_tokens=paid.get("max_output_tokens"),
+            route_max_output_tokens=row.get("max_output_tokens"),
+        )
         efforts = capabilities["reasoning_efforts"]
         choices = ", ".join(item["label"] for item in efforts)
         lines.append(f"    Effort: Auto{', ' + choices if choices else ' (provider default)'}")
@@ -1453,9 +1523,13 @@ class _LoopbackCallback:
 
 
 def _browser_sign_in(
-    *, opener: Callable[[str], bool], writer: Callable[[str], None], timeout_s: float
-) -> str | None:
-    """Sign in through /connect and return the gateway key.
+    *,
+    opener: Callable[[str], bool],
+    writer: Callable[[str], None],
+    timeout_s: float,
+    save_session: Callable[[str], LoginResult],
+) -> LoginResult | None:
+    """Sign in through /connect and report success only after saving the session.
 
     Returns None when this computer or the backend cannot offer it (no loopback port, an
     older backend without the desktop-sign-in function), so the caller uses the code page.
@@ -1465,7 +1539,9 @@ def _browser_sign_in(
     verifier = secrets.token_urlsafe(48)  # 64 unreserved characters (RFC 7636 section 4.1)
     state = secrets.token_urlsafe(24)
     try:
-        callback = _LoopbackCallback(state=state, done_url=f"{cloud.site_url()}/connect/done")
+        callback = _LoopbackCallback(
+            state=state, done_url=f"{cloud.account_site_url()}/connect/done"
+        )
     except OSError:
         return None
     try:
@@ -1487,7 +1563,7 @@ def _browser_sign_in(
         if not _SESSION_ID.fullmatch(session_id):
             return None
         # The page is always on the site this client trusts, whatever the response says.
-        url = f"{cloud.site_url()}/connect?{urlencode({'session': session_id})}"
+        url = f"{cloud.account_site_url()}/connect?{urlencode({'session': session_id})}"
 
         writer(f"Continue in your browser:\n  {url}")
         if not _safe_open(opener, url):
@@ -1502,22 +1578,20 @@ def _browser_sign_in(
             raise AlysisLoginError(
                 f"Timed out after {int(wait_s)}s waiting for the browser. Run `alysis login` again."
             )
-        try:
-            body = _post_json(
-                cloud.desktop_sign_in_url(),
-                {"action": "token", "code": code, "code_verifier": verifier},
-            )
-        except AlysisLoginError:
-            callback.finish(False)
-            raise
+        body = _post_json(
+            cloud.desktop_sign_in_url(),
+            {"action": "token", "code": code, "code_verifier": verifier},
+        )
         status = str(body.get("status") or "").strip().lower()
         key = str(body.get("key") or "").strip() if status == "approved" else ""
-        callback.finish(bool(key))
         if status == "approved" and not key:
             raise AlysisLoginError("Login service did not return a key.")
         if not key:
             raise AlysisLoginError("This sign-in expired. Run `alysis login` again.")
-        return key
+        # close() releases the browser with a failure if exchange or storage raises.
+        result = save_session(key)
+        callback.finish(True)
+        return result
     finally:
         callback.close()
 
@@ -1591,11 +1665,11 @@ def _approval_url(server_url: str, *, user_code: str) -> str:
     launching the retired site long after the client had been rebranded, and
     which would equally let a compromised or misconfigured backend point
     sign-in anywhere. Only the path and query are taken from the response; the
-    origin always comes from ``alysis_cloud.site_url()`` (env-overridable via
-    ALYSIS_SITE_URL for staging/local stubs), so the host the user lands on is
-    the one this client trusts.
+    origin always comes from ``alysis_cloud.account_site_url()`` (env-overridable
+    via ALYSIS_ACCOUNT_SITE_URL or ALYSIS_SITE_URL for staging/local stubs), so
+    the host the user lands on is the one this client trusts.
     """
-    base = cloud.site_url()
+    base = cloud.account_site_url()
     path = "/activate"
     query = f"code={user_code}" if user_code else ""
 
@@ -1751,6 +1825,19 @@ def _activate_alysis_profile(cfg: AppConfig, *, email: str | None) -> LoginResul
         base_url=profile.base_url,
         model=profile.default_model,
     )
+
+
+def prepare_cloud_plan_profile() -> None:
+    """Register the supported plan for a managed Cloud host before it saves its own key.
+
+    This is not sign-in: there is no key input, network access or active-model change.
+    A restored host can already have a plan or another primary model; leave both intact.
+    """
+    if get_profile(load_config(), cloud.PROFILE_KEY) is not None:
+        return
+    with config_transaction() as saved:
+        if get_profile(saved, cloud.PROFILE_KEY) is None:
+            add_profile(saved, _alysis_profile(saved))
 
 
 def _connect_alysis_profile() -> LoginResult:

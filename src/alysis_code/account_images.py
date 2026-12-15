@@ -35,6 +35,7 @@ from typing import Any
 
 from . import alysis_cloud as cloud
 from .config import IMAGE_QUALITIES, ImageGenerationConfig
+from .llm.managed_gateway_tls import account_opener
 from .llm.protocols import OPENAI_COMPAT_PROTOCOL
 from .provider_url import is_alysis_gateway_url
 
@@ -64,7 +65,7 @@ def _fetch(key: str) -> dict[str, Any] | None:
             method="GET",
             headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
         )
-        with urllib.request.build_opener(_NoRedirect()).open(
+        with account_opener(request.full_url, _NoRedirect()).open(
             request, timeout=_TIMEOUT_S
         ) as response:
             raw = response.read(_MAX_BYTES + 1)

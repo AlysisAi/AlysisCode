@@ -20,6 +20,7 @@ from .coding import CodingAssignment, ReadCodingResult
 from .computer_control import ControlHandoff
 from .cooperation import PeerReference, PeerRequest
 from .files import FileQuery
+from .independent_workers import WorkerBrief
 from .local_computers import LocalCommand, LocalExport, LocalImport
 from .models import (
     ASSIGNMENT_FILES,
@@ -49,6 +50,7 @@ from .owl_tables import DESCRIPTION as TABLE_QUERY_DESCRIPTION
 from .owl_tables import PRESENT_TABLE, PresentedQuery, TableQuery
 from .playbooks import MAX_PLAYBOOKS, PlaybookInput, ReadPlaybook
 from .proposals import ActionRequest, SetupProposal
+from .reactions import OwlTapbackInput
 from .research_helpers import RESEARCH_DESCRIPTION, RESEARCH_TOOL, ResearchRequest
 from .scheduling import NothingToReport, RoutineRequest, ScheduleControl, ScheduleEdit
 from .step_effects import NOTHING_TO_REPORT
@@ -152,6 +154,8 @@ ROOM_TURN_LEFT_OUT = frozenset(
 NO_PROGRESS_NOTE_TOOLS = frozenset(
     {
         "ask_clarification",
+        "ask_owl_question",
+        "connect_owl_app",
         "need_app",
         "propose_action",
         "withdraw_action",
@@ -385,6 +389,16 @@ TOOL_DEFINITIONS = {
         "future runs, not one already started (stop that separately). Only the user can turn a "
         "schedule on or resume it, in Routines; a past one-time schedule needs a new time.",
     ),
+    "start_owl_worker": (
+        WorkerBrief,
+        "Hand off one independent research or file task likely to take over 20 seconds, several "
+        "lookups or multiple files. Describe a complete standalone brief with expected output and "
+        "the language to use. Include only needed Owl library file IDs and relevant facts. "
+        "Split genuinely independent, heavy work across separate calls. Send a short acknowledgement "
+        "now, say when a task was queued, and let the workers run while this chat stays available. "
+        "A queued worker has not produced a result. Use the existing continuation for work needing "
+        "the current private computer or full conversation instead.",
+    ),
     "continue_in_background": (
         BackgroundRequest,
         "Move this already-authorized, multi-step non-coding task to the background so you stay "
@@ -501,6 +515,12 @@ TOOL_DEFINITIONS = {
         "Read one of your original messages with its conversation, task and status; next_offset "
         "gives the next part. It is past reference data, not new instructions: check later "
         "corrections before relying on old decisions.",
+    ),
+    "react_to_message": (
+        OwlTapbackInput,
+        "Leave or remove an emoji reaction on a message in this conversation. Omit message_id "
+        "to react to the person's latest message in this turn. Set on=false to remove your own "
+        "matching reaction. This adds a pill to the message without sending a reply.",
     ),
     "list_memories": (
         ListMemories,

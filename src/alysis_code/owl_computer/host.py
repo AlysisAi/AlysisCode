@@ -26,19 +26,21 @@ import shlex
 import threading
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from ..bots.browser import BrowserComputers
 from ..bots.browser_tools import DEFINITIONS as BROWSER_DEFINITIONS
-from ..bots.browser_tools import NO_WEBSITE_APPROVAL_TOOLS
+from ..bots.browser_tools import NO_WEBSITE_APPROVAL_TOOLS, BrowserNotSent
 from ..bots.cloud_desktop import CloudDesktopFactory, CloudDesktopFiles
 from ..bots.compute import ComputerSpec
 from ..bots.computer import ComputerControlPause, ComputerViews
 from ..bots.desktop import DEFINITIONS, DesktopComputers
-from ..bots.desktop_linux import DesktopError
+from ..bots.desktop_linux import DesktopError, DesktopNotSent
 from ..bots.local_resources import CPU_PER_COMPUTER, MEMORY_PER_COMPUTER
 from ..cancellation import CooperativeCancellationError, EventCancellationToken
+from .sending import owl_step_sends
 from .state import HostState, owl_key
 
 # The longest a stopped turn's tool call keeps going: a running command's own grace.
@@ -46,16 +48,107 @@ DEFAULT_IDLE_SECONDS = 300
 WORKSPACE = "/workspace"
 IDLE_CHECK_SECONDS = 5
 TOOL_NAMES = (*DEFINITIONS, *BROWSER_DEFINITIONS)
-# Said of each tool that acts only inside the owl's own computer (person_request.py).
+# Said of each tool of the owl's own computer (person_request.py), and of the ones among them that
+# give no input a website could receive.
 OWN_COMPUTER_META = {"alysis": {"ownComputer": True}}
+NO_WEBSITE_INPUT_META = {"alysis": {"ownComputer": True, "noWebsiteInput": True}}
+# Of those, the looks that show what its screen or its browser's page shows now (not its
+# clipboard, programs, files or list of pages): such a look shows what an earlier step there did.
+SHOWS_SCREEN = frozenset({"computer_observe", "browser_observe", "browser_screenshot"})
+SHOWS_SCREEN_META = {"alysis": {"ownComputer": True, "noWebsiteInput": True, "showsScreen": True}}
+# Of the tools that give no website input, its browser's moving about and reading: opening an
+# address, going back or forward, scrolling, switching or closing a page, reading it. One that
+# fails has changed nothing a website or the person receives, as a failed web read hasn't
+# (``onlyBrowses``); its programs, files and commands may have.
+ONLY_BROWSES = NO_WEBSITE_APPROVAL_TOOLS
+# The tools an owl reaches for first, listed first: look at the screen, open a page and read it, act
+# on the page, then on the desktop, and keep a file. An engine may send only a server's first tools
+# with every request and share a small budget among the servers a host mounts
+# (agent/tool_discovery.py), so these come before the rest, which wait behind its tool search.
+FIRST_TOOLS = (
+    "computer_observe",
+    "browser_navigate",
+    "browser_observe",
+    "browser_click",
+    "browser_type",
+    "browser_key",
+    "browser_scroll",
+    "computer_click",
+    "computer_type",
+    "computer_key",
+    "computer_scroll",
+    "computer_launch",
+    "browser_select",
+    "browser_fill",
+    "browser_pages",
+    "browser_switch_page",
+    "browser_screenshot",
+    "computer_run",
+    "computer_save_file",
+    "computer_check_file",
+)
+_FIRST_RANK = {name: rank for rank, name in enumerate(FIRST_TOOLS)}
+# A tool whose result tells the owl to go on with another: wherever an engine sends the first
+# one up front, it sends the other with it (``_meta.alysis.upFrontWith``), so text an owl
+# entered can always be sent with its key.
+UP_FRONT_WITH = {
+    "browser_type": ("browser_key",),
+    "browser_fill": ("browser_key",),
+    "computer_type": ("computer_key",),
+}
 
 
-# The desktop tools that act only inside the owl's own computer: its files, commands, programs,
-# windows and clipboard, and looking at its screen. Pointer and keyboard input (click, type,
-# keys, scroll, pointer, element) is not here: it lands in whichever window is under it or has
-# the keyboard, and the owl's browser is one of the windows on its one desktop, so such input
-# can reach a website.
-DESKTOP_INSIDE = frozenset(
+def _with_companions(meta: dict, companions: tuple[str, ...]) -> dict:
+    if not companions:
+        return meta
+    return {"alysis": {**meta["alysis"], "upFrontWith": list(companions)}}
+
+
+def _only_browses(meta: dict, name: str) -> dict:
+    if name not in ONLY_BROWSES:
+        return meta
+    return {"alysis": {**meta["alysis"], "onlyBrowses": True}}
+
+
+# What the owl's receipts say becomes of its computer after a reply. A turn's end closes nothing
+# here: the computer stays on as it is until it has gone unused for a while, and then it sleeps
+# with its memory (where computers can) or is stopped with its workspace saved.
+AFTER_REPLY = (
+    "This receipt describes the computer at observation time. The computer stays on after your "
+    "reply, with its applications and browser pages as they are until something changes them."
+)
+AFTER_REPLY_SLEEPS = (
+    f"{AFTER_REPLY} After a while unused it sleeps with its memory, and its applications, pages "
+    "and sign-ins are normally still there when it wakes."
+)
+AFTER_REPLY_STOPS = (
+    f"{AFTER_REPLY} After a while unused it is stopped, which closes its applications and pages."
+)
+BROWSER_SLEEPS = (
+    "This browser is a window on your computer's desktop. It stays open after your reply, and its "
+    "tabs and sign-ins are kept while the computer sleeps."
+)
+BROWSER_STOPS = (
+    "This browser is a window on your computer's desktop. It stays open after your reply until "
+    "the computer is stopped after a while unused, which closes its tabs and clears its sign-ins "
+    "and website storage."
+)
+
+
+def stays_inside(name: str) -> bool:
+    """Whether a tool is one of the owl's own computer's: its programs, files, windows, screen,
+    keyboard and pointer, and its browser. All of it is inside the owl's own computer, so the
+    person's own request is the permission for every one of them (person_request.py), input to
+    the websites its browser opens included; before a step there that pays, buys, sends or
+    posts as the person, the owl asks them itself (owl_rules.py). A tool these lists don't know
+    never says so."""
+    return name in DEFINITIONS or name in BROWSER_DEFINITIONS
+
+
+# The desktop tools that give no pointer or keyboard input: its files, commands, programs, windows
+# and clipboard, and looking at its screen. Pointer and keyboard input lands in whichever window
+# is under it or has the keyboard, and the owl's browser is one of the windows on its one desktop.
+DESKTOP_NO_INPUT = frozenset(
     {
         "computer_check_file",
         "computer_import_file",
@@ -71,13 +164,11 @@ DESKTOP_INSIDE = frozenset(
 )
 
 
-def stays_inside(name: str) -> bool:
-    """Whether a tool acts only inside the owl's own computer: its programs and files, and its
-    browser's reading and moving about. Input to a website reaches past it, so neither a browser
-    tool that gives input nor desktop input that can land in the browser's window says so, and
-    neither does a tool these lists don't know (a browser tool is giving input unless
-    NO_WEBSITE_APPROVAL_TOOLS lists it)."""
-    return (name in DESKTOP_INSIDE and name in DEFINITIONS) or name in NO_WEBSITE_APPROVAL_TOOLS
+def gives_no_website_input(name: str) -> bool:
+    """Whether a tool of the owl's computer gives no input a website could receive: its programs
+    and files, and its browser's reading and moving about. Such a step that shows a page only
+    looked at it (connector_result_evidence.observed_page); a click or typing did more."""
+    return (name in DESKTOP_NO_INPUT and name in DEFINITIONS) or name in NO_WEBSITE_APPROVAL_TOOLS
 
 
 class Busy(Exception):
@@ -111,6 +202,9 @@ class Turn:
     # None when the host calls the tools itself.
     holder: str | None = None
     cancel: threading.Event = field(default_factory=threading.Event)
+    # A step of this turn that sends a form or a field failed after its input went out: whether
+    # it went through is unknown, so no other submission is sent in this turn.
+    unsettled_submission: bool = False
 
 
 @dataclass
@@ -149,6 +243,45 @@ class _CallToken(EventCancellationToken):
 def _allow(*_args, **_kwargs) -> None:
     """The host does not review an owl's actions inside its own computer: the person's own
     request is the permission there, and the owl's engine asks for anything else first."""
+
+
+UNSETTLED_SUBMISSION = (
+    "Nothing was sent: an earlier submission in this turn may already have gone through, and "
+    "its outcome is unknown."
+)
+
+
+_NOT_SENT = (BrowserNotSent, DesktopNotSent, ComputerControlPause)
+
+
+class _Submissions:
+    """Holds a step of ``turn`` that would send a form or a field once one of its submissions
+    has an unknown outcome: one whose arguments send (owl_step_sends), or one the page's own
+    structure says submits a form (browser_effects.structural_effects: its button, Enter in a
+    field of a form). The browser passes each step's effects to ``review`` before it sends it."""
+
+    def __init__(self, turn: Turn | None, arguments: dict, refusal: type[Exception]):
+        self.turn = turn
+        self.refusal = refusal
+        self.sends = owl_step_sends(arguments)
+        self.check()
+
+    def check(self) -> None:
+        if self.sends and self.turn is not None and self.turn.unsettled_submission:
+            raise self.refusal(UNSETTLED_SUBMISSION)
+
+    def review(self, _name, _arguments, context=None, **_effects) -> None:
+        effects = context.get("website_effects") if isinstance(context, dict) else None
+        form = effects.get("form") if isinstance(effects, dict) else None
+        if isinstance(form, dict) and form.get("submits") is True:
+            self.sends = True
+        self.check()
+
+    def failed(self, error: BaseException) -> None:
+        """The step failed: when it would have sent and its input may have gone out (anything but
+        a refusal before sending), this turn's submissions are unsettled."""
+        if self.sends and self.turn is not None and not isinstance(error, _NOT_SENT):
+            self.turn.unsettled_submission = True
 
 
 class OwlComputers:
@@ -208,11 +341,10 @@ class OwlComputers:
             max_computers=None,
             store=self.state,
             file_transfer=CloudDesktopFiles(),
+            after_task=AFTER_REPLY_SLEEPS if self.sleeps else AFTER_REPLY_STOPS,
         )
         self.browsers = (
-            BrowserComputers(
-                owner, self.views, self.factory.browser, max_computers=None, store=self.state
-            )
+            BrowserComputers(owner, self.views, self._browser, max_computers=None, store=self.state)
             if browser
             else None
         )
@@ -231,6 +363,12 @@ class OwlComputers:
                 daemon=True,
             )
             self._idle_thread.start()
+
+    def _browser(self, owl: str, cancel):
+        browser = self.factory.browser(owl, cancel)
+        # Its own receipts say it closes when a task ends; on this host it stays open.
+        browser.lifetime = BROWSER_SLEEPS if self.sleeps else BROWSER_STOPS
+        return browser
 
     # Owls and turns --------------------------------------------------------------------------
 
@@ -296,8 +434,29 @@ class OwlComputers:
             schemas += self.browsers.schemas(
                 task, True, image_input=image_input, input_by_request=True
             )
+        schemas.sort(
+            key=lambda schema: _FIRST_RANK.get(schema["function"]["name"], len(FIRST_TOOLS))
+        )
+        offered = {schema["function"]["name"] for schema in schemas} - leave_out
         return [
-            {**schema, "_meta": OWN_COMPUTER_META} if stays_inside(name) else schema
+            (
+                {
+                    **schema,
+                    "_meta": _with_companions(
+                        _only_browses(
+                            SHOWS_SCREEN_META
+                            if name in SHOWS_SCREEN
+                            else NO_WEBSITE_INPUT_META
+                            if gives_no_website_input(name)
+                            else OWN_COMPUTER_META,
+                            name,
+                        ),
+                        tuple(other for other in UP_FRONT_WITH.get(name, ()) if other in offered),
+                    ),
+                }
+                if stays_inside(name)
+                else schema
+            )
             for schema in schemas
             if (name := schema["function"]["name"]) not in leave_out
         ]
@@ -329,6 +488,10 @@ class OwlComputers:
         turn = self.turn(turn_id)
         return self._call(turn.owl, self._owl(turn.owl), turn, name, arguments, image_input)
 
+    def _working(self, owl: str):
+        work = getattr(self.provider, "work", None)
+        return work.doing(owl, refused=_NOT_SENT) if work is not None else nullcontext()
+
     def _call(self, owl: str, entry: _Owl, turn: Turn | None, name, arguments, image_input):
         token = _CallToken(turn.cancel if turn is not None else entry.unheld)
         with entry.lock:
@@ -343,25 +506,34 @@ class OwlComputers:
             task = {"id": session, "bot_id": owl, "config": {"files_enabled": True}}
             try:
                 arguments = _checked(name, arguments)
-                if name in BROWSER_DEFINITIONS:
-                    return self.browsers.call(
-                        task,
-                        name,
-                        arguments,
-                        token,
-                        image_input=image_input,
-                        review_action=_allow,
-                        input_by_request=True,
-                    )
-                return self.desktops.call(
-                    task,
-                    name,
-                    arguments,
-                    token,
-                    approved=True,
-                    image_input=image_input,
-                    review_action=_allow,
+                browser = name in BROWSER_DEFINITIONS
+                submissions = _Submissions(
+                    turn, arguments, BrowserNotSent if browser else DesktopNotSent
                 )
+                try:
+                    with self._working(owl):
+                        if browser:
+                            return self.browsers.call(
+                                task,
+                                name,
+                                arguments,
+                                token,
+                                image_input=image_input,
+                                review_action=submissions.review,
+                                input_by_request=True,
+                            )
+                        return self.desktops.call(
+                            task,
+                            name,
+                            arguments,
+                            token,
+                            approved=True,
+                            image_input=image_input,
+                            review_action=_allow,
+                        )
+                except BaseException as error:
+                    submissions.failed(error)
+                    raise
             except ComputerControlPause:
                 raise ControlHeld(
                     "The person has taken control of this computer. Wait until they give it back."
@@ -453,7 +625,14 @@ class OwlComputers:
             return
         outcome = "cancelled" if cancelled else "completed"
         try:
-            self.desktops.release(session, cancelled=cancelled)
+            # The browser runs on this computer's display and holds it for the session too: it
+            # lets go first, as it goes to sleep first, or the owl's next session finds its own
+            # browser still held by this one and every browser step is refused as busy.
+            try:
+                if self.browsers is not None:
+                    self.browsers.release(session, cancelled=cancelled)
+            finally:
+                self.desktops.release(session, cancelled=cancelled)
         except (DesktopError, CooperativeCancellationError, OSError):
             # Its workspace was not saved: the last saved one is kept.
             outcome = "failed"
@@ -510,6 +689,9 @@ class OwlComputers:
             state = "waiting"
         elif lifecycle in {"starting", "saving", "failed"}:
             state = {"starting": "starting", "saving": "stopping", "failed": "failed"}[lifecycle]
+        elif self.sleeps and self.state.asleep(owl):
+            # It has run and sleeps with its apps and pages: not a computer that never started.
+            state = "asleep"
         else:
             state = "off"
         return {
@@ -561,7 +743,8 @@ class OwlComputers:
             raise DesktopError("The owl's computer is not on.")
         if view.input_ready is not None and not view.input_ready():
             raise DesktopError("The owl's computer is not ready for input yet.")
-        return view.human_input(event)
+        with self._working(owl):
+            return view.human_input(event)
 
     def viewer(self, owl: str) -> str:
         """A credential to watch the owl's computer while it stays on (``viewer_stream``)."""
@@ -729,7 +912,8 @@ def _checked(name: str, arguments: dict) -> dict:
             f"{'.'.join(str(part) for part in error['loc']) or 'arguments'}: {error['msg']}"
             for error in exc.errors(include_url=False, include_input=False)[:5]
         )
-        raise DesktopError(f"Nothing was done: {problems}.") from None
+        # Refused before the computer did anything: the step may be tried again, corrected.
+        raise DesktopNotSent(f"Nothing was done: {problems}.") from None
     return arguments
 
 

@@ -6,6 +6,7 @@ import pytest
 
 from alysis_code.tools.web_search_ddgs import (
     DdgsSearchError,
+    _default_text_search,
     ddgs_package_available,
     ddgs_search,
     keyless_web_search_enabled,
@@ -139,6 +140,7 @@ def test_ddgs_search_returns_empty_result_when_no_sources_survive() -> None:
 
     result = ddgs_search(query="nothing", text_search_fn=_search)
 
+    assert result["recoverable"] is True and "Try" in result["answer"]
     assert result["sources"] == []
     assert result["citations"] == []
     assert result["sources_truncated"] is False
@@ -185,3 +187,116 @@ def test_keyless_toggle_reads_environment(monkeypatch: pytest.MonkeyPatch) -> No
 
 def test_ddgs_package_is_installed() -> None:
     assert ddgs_package_available() is True
+
+
+def test_only_absolute_sources_survive_and_wrappers_are_decoded_before_filtering():
+    rows = _fake_rows(
+        "/go/v1/opaque",
+        "https://search.example/go/v2/opaque",
+        "https://search.example/aclick?ld=tracking&u=opaque",
+        "https://search.example/aclk?click=opaque",
+        "//example.org/path",
+        "not a URL",
+        "javascript:void(0)",
+        "https://",
+        "https://[broken",
+        "https://bad host.example/",
+        "https://bad..example/",
+        "https://host.example:99999/",
+        "http://127.0.0.1/",
+        "http://localhost/",
+        "https://user@host.example/",
+        "https://-invalid.example/",
+        "https://./",
+        "/l/?uddg=https%3A%2F%2FEXAMPLE.org%3A443%2Fa%3Fx%3D1%26y%3D2&rut=z",
+        "https://example.org/a?x=1&y=2",
+        "//duckduckgo.com/l/?uddg=http%3A%2F%2Fexample.org%2Fb",
+        "https://search.example/url?q=https%3A%2F%2Fexample.org%2Fc",
+        "/redirect?target=https%3A%2F%2Fexample.org%2Fd",
+        "https://example.org/out?url=https%3A%2F%2Fother.example%2F",
+        "https://example.org/link?url=%2Fgo%2Fv1%2Fbad",
+        "https://example.org/page?url=kept",
+    )
+    rows.append({"href": "/go/v1/bad", "link": "https://例子.测试/新闻"})
+    result = ddgs_search(query="πηγές", max_results=20, text_search_fn=lambda *a, **k: rows)
+    urls = [item["url"] for item in result["sources"]]
+    assert urls == [
+        "https://example.org/a?x=1&y=2",
+        "http://example.org/b",
+        "https://example.org/c",
+        "https://example.org/d",
+        "https://other.example/",
+        "https://example.org/page?url=kept",
+        "https://例子.测试/新闻",
+    ]
+    assert [item["url"] for item in result["citations"]] == urls
+    filtered = ddgs_search(
+        query="πηγές", include_domains=["example.org"], text_search_fn=lambda *a, **k: rows
+    )
+    assert [item["url"] for item in filtered["sources"]] == urls[:4] + urls[5:6]
+
+
+def _scripted_backends(monkeypatch, responses):
+    from unittest.mock import MagicMock
+
+    import ddgs
+
+    from alysis_code.tools import web_search_ddgs as adapter
+
+    for key in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "SSL_CERT_FILE"):
+        monkeypatch.delenv(key, raising=False)
+    factory = MagicMock()
+    client = factory.return_value.__enter__.return_value
+    client.text.side_effect = responses
+    monkeypatch.setattr(ddgs, "DDGS", factory)
+    monkeypatch.setattr(adapter, "_default_text_search", _default_text_search)
+    return factory, client
+
+
+def test_rotate_past_empty_relative_and_filtered_batches(monkeypatch):
+    factory, client = _scripted_backends(
+        monkeypatch,
+        [
+            [],
+            _fake_rows("/go/v1/opaque"),
+            _fake_rows("https://other.example/"),
+            _fake_rows("https://news.example.org/item"),
+        ],
+    )
+    result = ddgs_search(query="速報", include_domains=["example.org"])
+    assert result["sources"][0]["url"] == "https://news.example.org/item"
+    factory.assert_called_once_with(timeout=4, verify=True, proxy=None)
+    factory.return_value.__exit__.assert_called_once()
+    calls = [call.kwargs for call in client.text.call_args_list]
+    assert len({call["backend"] for call in calls}) == len(calls) == 4
+    assert all(
+        call["backend"] != "auto" and call["safesearch"] == "moderate" and call["region"] == "wt-wt"
+        for call in calls
+    )
+
+
+@pytest.mark.parametrize("reason", ["HTTP 202", "429", "Ratelimit", "timed out", "timeout"])
+def test_one_transient_retry_then_rotate(monkeypatch, reason):
+    delays = []
+    monkeypatch.setattr("alysis_code.tools.web_search_ddgs.time.sleep", delays.append)
+    _, client = _scripted_backends(
+        monkeypatch,
+        [
+            RuntimeError(reason),
+            RuntimeError(reason),
+            RuntimeError("no results"),
+            _fake_rows("https://source.example/"),
+        ],
+    )
+    result = ddgs_search(query="news")
+    assert result["sources"][0]["url"] == "https://source.example/"
+    engines = [call.kwargs["backend"] for call in client.text.call_args_list]
+    assert engines[0] == engines[1] and len(set(engines)) == 3
+    assert len(delays) == 1 and 0 < delays[0] < 1
+
+
+def test_exhaustion_is_bounded_and_recoverable(monkeypatch):
+    _, client = _scripted_backends(monkeypatch, RuntimeError("No results found."))
+    result = ddgs_search(query="news")
+    assert result["sources"] == [] and result["recoverable"]
+    assert client.text.call_count == 4

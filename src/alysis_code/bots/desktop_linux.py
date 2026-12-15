@@ -83,11 +83,19 @@ def declared_features(features) -> frozenset[str]:
 
 
 class DesktopError(RuntimeError):
-    pass
+    # True when its words are the computer's own fixed text (desktop_worker.py), which a host
+    # may show as the reason; never for text that could quote what the computer read.
+    fixed_reason = False
 
 
 class DesktopCapacityBusy(DesktopError):
     """Definite capacity refusal before any provider creation was dispatched."""
+
+
+class DesktopNotSent(DesktopError):
+    """Refused before any input reached the computer: the step aimed at an observation the
+    computer no longer shows, or the screen changed where it acts. Nothing changed, so it may be
+    tried again after a new look."""
 
 
 class ComputerActionUncertain(DesktopError):
@@ -397,7 +405,14 @@ class OfflineLinuxDesktop:
                 # strings containing filesystem contents or credentials.
                 if reply.get("fatal"):
                     self.close()
-                raise DesktopError(str(reply["error"]))
+                refused = (
+                    # The worker refused before any input reached the desktop.
+                    DesktopNotSent(str(reply["error"]))
+                    if reply.get("error_type") == "DesktopNotSent"
+                    else DesktopError(str(reply["error"]))
+                )
+                refused.fixed_reason = reply.get("fixed") is True
+                raise refused
             return reply["result"]
 
     def call(self, owner: str, operation: str, arguments: dict, *, cancel=lambda: False):

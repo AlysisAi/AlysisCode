@@ -961,6 +961,7 @@ def test_pre_tool_hook_runtime_kinds_filter_skips_mismatched_hook(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    hook_command = "pre-tool-hook"
     cfg_dir = tmp_path / "cfg"
     monkeypatch.setenv("ALYSIS_CONFIG_DIR", os.fspath(cfg_dir))
     _write_json(
@@ -973,7 +974,7 @@ def test_pre_tool_hook_runtime_kinds_filter_skips_mismatched_hook(
                         "hooks": [
                             {
                                 "type": "command",
-                                "command": "pre-tool-hook",
+                                "command": hook_command,
                                 "runtimeKinds": ["subagent"],
                             }
                         ],
@@ -1022,7 +1023,8 @@ def test_pre_tool_hook_runtime_kinds_filter_skips_mismatched_hook(
         session.close()
 
     assert exit_code == 0
-    assert invoked_commands == []
+    # The turn may run its own commands (its workspace snapshots); the hook must not run.
+    assert hook_command not in invoked_commands
     assert observed_tool_inputs == [{"msg": "original"}]
 
 

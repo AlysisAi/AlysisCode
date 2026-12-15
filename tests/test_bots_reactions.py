@@ -18,8 +18,10 @@ from alysis_code.bots.reactions import (
     MAX_NOTE_CHARACTERS,
     RECENT_REACTIONS,
     TOKEN_BUDGET,
+    OwlTapbackInput,
     ReactionInput,
     ReplyReactions,
+    TapbackInput,
 )
 from alysis_code.bots.runtime import BotRuntime
 from alysis_code.bots.store import Conflict, NotFound, Store, encode
@@ -234,9 +236,51 @@ def test_deleting_the_owl_erases_its_reactions(owl):
     store, bot, chat = owl
     reply = turn(store, chat, "Πτήσεις;", GREEK_REPLY)
     react(store, bot, reply, "down", JAPANESE_NOTE)
+    ReplyReactions(store, "alice").tapback(
+        bot["id"], reply["id"], TapbackInput(emoji="🎉", on=True)
+    )
     store.delete_bot("alice", bot["id"])
     with store.connect() as db:
         assert db.execute("SELECT count(*) FROM reply_reactions").fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM owl_tapbacks").fetchone()[0] == 0
+
+
+def test_tapbacks_keep_actor_and_emoji_independent_across_a_restart(owl):
+    store, bot, chat = owl
+    reply = turn(store, chat, "Πτήσεις;", GREEK_REPLY)
+    initial = store.conversation("alice", chat["id"])["messages"]
+    service = ReplyReactions(store, "alice")
+    react(store, bot, reply, "down", JAPANESE_NOTE)
+    service.tapback(bot["id"], reply["id"], TapbackInput(emoji="👎", on=True))
+    for emoji in ("❤️", "👍", "👍"):
+        service.tapback(bot["id"], reply["id"], TapbackInput(emoji=emoji, on=True))
+    task = store.task("alice", reply["task_id"])
+    service.owl_tapback(task, OwlTapbackInput(message_id=reply["id"], emoji="👍"))
+    service.owl_tapback(task, OwlTapbackInput(emoji="🎉"))
+    reopened = Store(store.path)
+    assert reopened.conversation("alice", chat["id"])["messages"] == initial
+    saved = task_of(reopened, chat, reply)
+    assert saved["reactions"][0]["note"] == JAPANESE_NOTE
+    assert {
+        (item["message_id"], item["actor_id"], item["emoji"]) for item in saved["tapbacks"]
+    } == {
+        (reply["id"], "user", "❤️"),
+        (reply["id"], "user", "👍"),
+        (reply["id"], bot["id"], "👍"),
+        (initial[0]["id"], bot["id"], "🎉"),
+    }
+    service.tapback(bot["id"], reply["id"], TapbackInput(emoji="👍", on=False))
+    service.tapback(bot["id"], reply["id"], TapbackInput(emoji="👎", on=False))
+    saved = task_of(reopened, chat, reply)
+    assert "reactions" not in saved
+    assert not any(
+        item["actor_id"] == "user" and item["emoji"] == "👍" for item in saved["tapbacks"]
+    )
+    other = store.save_bot("alice", BotInput(name="Another Owl", purpose=""))
+    other_chat = store.create_chat("alice", other["id"], "Another chat")
+    other_reply = turn(store, other_chat, "Hello", "Hi")
+    with pytest.raises(NotFound):
+        service.owl_tapback(task, OwlTapbackInput(message_id=other_reply["id"], emoji="👀"))
 
 
 def test_reactions_over_http(tmp_path):
@@ -262,6 +306,7 @@ def test_reactions_over_http(tmp_path):
     with TestClient(app) as client:
         client.headers["Authorization"] = "Bearer " + settings.token
         assert "reply_reactions" in client.get("/v1/status").json()["capabilities"]
+        assert "owl_tapbacks_v1" in client.get("/v1/status").json()["capabilities"]
         put = client.put(path, json={"reaction": "down", "note": JAPANESE_NOTE})
         assert put.status_code == 200 and put.json()["note"] == JAPANESE_NOTE
         assert client.put(path, json={"reaction": "sideways"}).status_code == 422
@@ -279,3 +324,13 @@ def test_reactions_over_http(tmp_path):
             f"/v1/bots/{bot['id']}/messages/{uuid4().hex}/reaction", json={"reaction": "up"}
         )
         assert missing.status_code == 404
+        tapbacks = f"/v1/bots/{bot['id']}/messages/{mine['id']}/tapbacks"
+        assert (
+            client.put(tapbacks, json={"emoji": "🎉", "on": True, "actor_id": "forged"}).status_code
+            == 422
+        )
+        assert client.put(tapbacks, json={"emoji": "🎉", "on": True}).status_code == 200
+        page = client.post(f"/v1/chats/{chat['id']}/page", json={}).json()
+        assert [(tap["actor_id"], tap["emoji"]) for tap in page["tasks"][-1]["tapbacks"]] == [
+            ("user", "🎉")
+        ]

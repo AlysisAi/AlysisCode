@@ -34,6 +34,136 @@ def tool(name, description="Inventory lookup", **metadata):
     )
 
 
+def owl_memory_tools():
+    name = "mcp__agents__memory_update"
+    return {
+        name: tool(
+            name,
+            "Save one fact for this owl.",
+            schema_up_front=True,
+            mcp_server_id="agents",
+            host_mcp_tool="memory_update",
+        ),
+        "mcp__files__write": tool("mcp__files__write", "Save a note file."),
+    }
+
+
+@pytest.mark.parametrize(
+    "lookup",
+    [
+        {"query": "save memory"},
+        {"names": ["memory_update"]},
+        {"names": ["mcp__agents__memory_update"]},
+    ],
+)
+def test_owl_can_find_the_memory_action_by_its_host_name(lookup):
+    name = "mcp__agents__memory_update"
+    tools = owl_memory_tools()
+    install_tool_discovery(tools, compact_owl_catalog=True)
+    result = tools["tool_search"].run(lookup)
+    assert [entry["name"] for entry in result["already_available"]] == [name]
+    assert "memory_update" not in tools
+
+
+def test_owl_memory_lookup_loads_only_the_existing_action_and_stays_with_its_owl():
+    name = "mcp__agents__memory_update"
+    first = owl_memory_tools()
+    original = first[name].run
+    install_tool_discovery(first, compact_owl_catalog=True, up_front_schema_chars=0)
+    result = first["tool_search"].run({"names": ["memory_update", name]})
+    assert [entry["name"] for entry in result["tools"]] == [name]
+    assert first[name].run is original
+    second = owl_memory_tools()
+    del second[name]
+    install_tool_discovery(second, compact_owl_catalog=True, previous_tools=first)
+    for action in ["memory_update", name]:
+        with pytest.raises(ValueError, match="unavailable"):
+            second["tool_search"].run({"names": [action]})
+
+
+@pytest.mark.parametrize("case", ["collision", "configured", "different_host", "outside_owls"])
+def test_memory_lookup_requires_a_unique_host_action_for_this_owl(case):
+    name = "mcp__agents__memory_update"
+    tools = owl_memory_tools()
+    if case == "collision":
+        tools["mcp__notes__memory_update"] = tool("mcp__notes__memory_update")
+    elif case == "configured":
+        del tools[name].metadata["host_mcp_tool"]
+    elif case == "different_host":
+        tools[name].metadata["mcp_server_id"] = "agents-2"
+    install_tool_discovery(tools, compact_owl_catalog=case != "outside_owls")
+    with pytest.raises(ValueError, match="unavailable"):
+        tools["tool_search"].run({"names": ["memory_update"]})
+
+
+def overview_tools():
+    tools = {}
+    for action in ("list_bots", "trigger_info", "list_unread_notifications"):
+        name = f"mcp__agents__{action}"
+        tools[name] = tool(
+            name,
+            schema_up_front=action != "list_unread_notifications",
+            mcp_server_id="agents",
+            host_mcp_tool=action,
+            owl_observed_read=True,
+        )
+    return tools
+
+
+def test_owl_overview_finds_both_offered_and_deferred_reads():
+    tools = overview_tools()
+    original = tools.copy()
+    alert = "mcp__agents__list_unread_notifications"
+    install_tool_discovery(tools, compact_owl_catalog=True)
+    found = tools["tool_search"].run(
+        {"names": ["list_bots", "trigger_info", "list_unread_notifications", alert]}
+    )
+    assert [entry["name"] for entry in found["tools"]] == [alert]
+    assert [entry["name"] for entry in found["already_available"]] == [
+        "mcp__agents__list_bots",
+        "mcp__agents__trigger_info",
+    ]
+    assert tools[alert].metadata["schema_loaded"]
+    assert all(tools[name] is action for name, action in original.items())
+    assert set(tools) == {*original, "tool_search"}
+
+
+@pytest.mark.parametrize(
+    "case", ["missing", "collision", "configured", "renamed", "untrusted", "off"]
+)
+def test_overview_short_name_cannot_borrow_a_registration_or_cross_sessions(case):
+    previous = overview_tools()
+    install_tool_discovery(previous, compact_owl_catalog=True)
+    name = "mcp__agents__list_unread_notifications"
+    previous["tool_search"].run({"names": [name]})
+    tools = overview_tools()
+    if case == "missing":
+        del tools[name]
+    elif case == "collision":
+        other = "mcp__other__list_unread_notifications"
+        tools[other] = tool(other)
+    elif case == "configured":
+        del tools[name].metadata["host_mcp_tool"]
+    elif case == "renamed":
+        tools[name].metadata["mcp_server_id"] = "agents-2"
+    elif case == "untrusted":
+        tools[name].metadata["owl_observed_read"] = False
+    install_tool_discovery(
+        tools, compact_owl_catalog=case != "off", up_front_schema_chars=0, previous_tools=previous
+    )
+    with pytest.raises(ValueError, match="unavailable"):
+        tools["tool_search"].run({"names": ["list_unread_notifications"]})
+
+
+@pytest.mark.parametrize("action", ["mark_notifications_read", "trigger", "list_threads"])
+def test_overview_discovery_does_not_expand_other_short_names(action):
+    name = f"mcp__agents__{action}"
+    tools = {name: tool(name, mcp_server_id="agents", host_mcp_tool=action, owl_observed_read=True)}
+    install_tool_discovery(tools, compact_owl_catalog=True)
+    with pytest.raises(ValueError, match="unavailable"):
+        tools["tool_search"].run({"names": [action]})
+
+
 def test_session_installs_bounded_discovery_for_client_capacity_preference(tmp_path, monkeypatch):
     client = _Client([])
     client.prefers_deferred_tool_schemas = True
@@ -499,3 +629,45 @@ def test_discovery_says_which_apps_are_connected_before_any_search():
     assert "hub gmail (1)" in description
     assert "custom acme (1)" in description
     assert "rather than its website" in description
+
+
+@pytest.mark.parametrize(
+    ("query", "named"),
+    [
+        (
+            "computer browser navigate observe type click",
+            {"mcp__computer__browser_navigate", "mcp__computer__browser_click"},
+        ),
+        ("browser_navigate", {"mcp__computer__browser_navigate"}),
+        ("navegar navigate", {"mcp__computer__browser_navigate"}),
+    ],
+)
+def test_a_search_says_which_tools_it_names_were_offered_from_the_start(query, named):
+    # The owl already had its browser's open and click tools; it searched for them by name and
+    # heard only of five others, so it concluded it couldn't open a page. A search now also says
+    # which of the tools its words name it already has.
+    mention = "Opens, observes, types and clicks in the page of your browser on your computer."
+    tools = {
+        "mcp__computer__browser_navigate": tool(
+            "mcp__computer__browser_navigate", "Open an address.", schema_up_front=True
+        ),
+        "mcp__computer__browser_click": tool(
+            "mcp__computer__browser_click", "Press an element.", schema_up_front=True
+        ),
+        "mcp__computer__computer_scroll": tool(
+            "mcp__computer__computer_scroll", "Scroll the screen.", schema_up_front=True
+        ),
+        **{
+            f"mcp__computer__browser_{word}": tool(f"mcp__computer__browser_{word}", mention)
+            for word in ("visual_click", "history", "check", "download", "hover", "wait")
+        },
+    }
+    install_tool_discovery(tools)
+    result = tools["tool_search"].run({"query": query})
+    listed = [entry["name"] for entry in result.get("already_available", [])]
+    offered = set(listed)
+    # Best named first; a word the query shares with a tool's name ("computer") names it too.
+    assert named <= offered and set(listed[: len(named)]) == named
+    # The search itself still returns only tools it had to load.
+    assert not {entry["name"] for entry in result["tools"]} & offered
+    assert "already_available" not in tools["tool_search"].run({"query": "download"})

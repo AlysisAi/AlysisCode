@@ -8,13 +8,15 @@ import re
 import socket
 import ssl
 from collections.abc import Callable, Iterator
+from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 import httpx
 
 from ..safety import SafeHttpError, safe_http_request
-from ..web_research import canonicalize_web_url_input, normalize_web_url
+from ..safety.safe_http import address_checking_proxy
+from ..web_research import canonicalize_web_url_input, normalize_web_url, valid_web_host
 from .http_timeout import build_http_timeout_budget, format_http_timeout_error
 
 
@@ -205,6 +207,34 @@ def _looks_like_html(text: str) -> bool:
     return _HTML_HINT_RE.search(text) is not None
 
 
+class _FragmentTarget(HTMLParser):
+    """Locate a section by its exact HTML id, falling back to a named anchor."""
+
+    def __init__(self, fragment: str):
+        super().__init__()
+        self.target = unquote(fragment)
+        self.by_id: tuple[int, int] | None = None
+        self.by_name: tuple[int, int] | None = None
+
+    def handle_starttag(self, tag, attrs):
+        if self.by_id is None and ("id", self.target) in attrs:
+            self.by_id = self.getpos()
+        if tag == "a" and self.by_name is None and ("name", self.target) in attrs:
+            self.by_name = self.getpos()
+
+
+def _section_html(document: str, fragment: str) -> str | None:
+    source = _HEAD_BLOCK_RE.sub(" ", _TAG_BLOCK_RE.sub(" ", document))
+    parser = _FragmentTarget(fragment)
+    parser.feed(source)
+    parser.close()
+    position = parser.by_id or parser.by_name
+    if position is None:
+        return None
+    line, column = position
+    return source.split("\n", line - 1)[-1][column:]
+
+
 def _extract_html_title_and_text(html_text: str, *, main_content: bool = False) -> tuple[str, str]:
     title = ""
     title_match = _TITLE_RE.search(html_text)
@@ -362,25 +392,51 @@ def _split_url(raw_url: str) -> tuple[str, Any]:
     url = str(raw_url or "").strip()
     if not url:
         raise WebFetchError("url must be a non-empty string.", recoverable=True)
-    split = urlsplit(url)
+    try:
+        split = urlsplit(url)
+    except ValueError as exc:
+        raise WebFetchError(
+            "Use an absolute http:// or https:// URL with a valid host.", recoverable=True
+        ) from exc
+    if not split.scheme:
+        raise WebFetchError(
+            "A relative link cannot be read. Use the full http:// or https:// URL from a source.",
+            recoverable=True,
+        )
     scheme = split.scheme.lower()
     if scheme not in {"http", "https"}:
         raise WebFetchError(
-            f"Unsupported URL scheme: {split.scheme or '(missing)'}",
+            "Unsupported URL scheme. Use an absolute http:// or https:// URL.",
             recoverable=True,
         )
-    if split.hostname is None:
+    if (
+        not split.hostname
+        or not valid_web_host(split.hostname)
+        or "\\" in url
+        or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url)
+    ):
         raise WebFetchError("URL must include a valid host.", recoverable=True)
     if split.username is not None or split.password is not None:
         raise WebFetchError("Embedded URL credentials are not allowed.", recoverable=True)
     try:
-        _ = split.port
+        if split.port == 0 or split.netloc.endswith(":"):
+            raise ValueError("Invalid port")
     except ValueError as e:
         raise WebFetchError("URL has an invalid port value.", recoverable=True) from e
     return url, split
 
 
+_NAT64 = ipaddress.IPv6Network("64:ff9b::/96")
+
+
 def _blocked_ip_reason(ip: ipaddress._BaseAddress) -> str | None:
+    # Apply the same restrictions to the destination after translation. Keep
+    # the original IPv6 address for DNS pinning and the actual connection.
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip in _NAT64:
+            ip = ipaddress.IPv4Address(ip.packed[-4:])
     if ip.is_loopback:
         return "loopback"
     if ip.is_private:
@@ -428,7 +484,11 @@ def _resolve_host_addresses(host: str, port: int) -> list[str]:
     return addresses
 
 
-def _validate_fetch_target(url: str, *, resolver: ResolverFn) -> None:
+def _validate_fetch_target(
+    url: str, *, resolver: ResolverFn, proxy_may_resolve: bool = False
+) -> None:
+    """``proxy_may_resolve``: the request goes out by the environment's own route, so a declared
+    address-checking proxy (``address_checking_proxy``) resolves and checks the name instead."""
     _url, split = _split_url(url)
     host = str(split.hostname or "")
     host_normalized = host.rstrip(".").casefold()
@@ -444,6 +504,9 @@ def _validate_fetch_target(url: str, *, resolver: ResolverFn) -> None:
         reason = _blocked_ip_reason(literal_ip)
         if reason is not None:
             raise WebFetchError(f"Blocked URL host '{host}': {reason} address is not allowed.")
+        return
+
+    if proxy_may_resolve and address_checking_proxy(_url) is not None:
         return
 
     port = split.port
@@ -580,14 +643,13 @@ def web_fetch(
     url: str,
     max_chars: int = _DEFAULT_MAX_CHARS,
     transport: httpx.BaseTransport | None = None,
-    truncate_oversized: bool = False,
     main_content: bool = False,
     include_links: bool = False,
     max_bytes: int | None = None,
     read_pdf: bool = False,
 ) -> dict[str, Any]:
-    """``truncate_oversized`` reads a page longer than the byte limit up to that limit
-    (marked truncated) instead of refusing it."""
+    """A page longer than the byte limit is read up to that limit and marked truncated: a
+    long article's opening is still worth reading, where refusing the page gives nothing."""
     # Defense-in-depth runtime guard: even if a web_fetch call reaches this layer
     # through a path that bypassed tool registration (resume/replay, patched tool
     # tables), the master web-tools switch still hard-blocks execution.
@@ -621,7 +683,7 @@ def web_fetch(
     response_encoding: str | None = None
     response_headers: dict[str, str] = {}
 
-    _validate_fetch_target(current_url, resolver=resolver)
+    _validate_fetch_target(current_url, resolver=resolver, proxy_may_resolve=transport is None)
     try:
         response = asyncio.run(
             safe_http_request(
@@ -634,9 +696,13 @@ def web_fetch(
                 headers=_TEXT_HEADERS,
                 _transport=transport,  # type: ignore[arg-type]
                 _resolver=resolver,
-                truncate=truncate_oversized,
+                truncate=True,
             )
         )
+    except (httpx.InvalidURL, ValueError) as e:
+        raise WebFetchError(
+            "Invalid page or redirect address. Try a different full URL.", recoverable=True
+        ) from e
     except SafeHttpError as e:
         # safe_http classifies URL-/host-specific failures (oversized body,
         # redirect problems, blocked or invalid hosts) as recoverable; propagate
@@ -717,6 +783,8 @@ def web_fetch(
 
     title = ""
     links: list[dict[str, str]] = []
+    fragment_found = None
+    section_clipped = False
     if read_pdf and is_pdf:
         readable_content = _pdf_text(body, truncated=body_truncated)
         body_truncated = False  # the text is whole; clipping below marks a long one
@@ -725,6 +793,15 @@ def web_fetch(
             content_type = "text/html"
         title, extracted = _extract_html_title_and_text(decoded, main_content=main_content)
         readable_content = extracted
+        # Fragments stay local: the HTTP request and all address checks use the
+        # document URL. Apply the character budget at the linked section.
+        fragment = raw_input_url.partition("#")[2]
+        if fragment:
+            section = _section_html(decoded, fragment)
+            fragment_found = section is not None
+            if section is not None:
+                _, readable_content = _extract_html_title_and_text(section)
+                section_clipped = readable_content != extracted
         if include_links:
             links = _extract_links(decoded, final_url or requested_url)
     elif _is_json_content_type(content_type):
@@ -741,7 +818,7 @@ def web_fetch(
 
     readable_content = readable_content.replace("\r\n", "\n").replace("\r", "\n")
     clipped_content, clipped = _clip_text(readable_content, max_chars=clipped_max_chars)
-    truncated = bool(body_truncated or clipped)
+    truncated = bool(body_truncated or clipped or section_clipped)
 
     return {
         "url": requested_url,
@@ -751,6 +828,7 @@ def web_fetch(
         "title": title,
         "content": clipped_content,
         "truncated": truncated,
+        **({"fragment_found": fragment_found} if fragment_found is not None else {}),
         **({"links": links} if include_links else {}),
         "backend": "httpx",
         **(

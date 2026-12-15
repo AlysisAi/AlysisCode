@@ -65,7 +65,7 @@ from .memory_capture import reset_moved
 from .models import BotLookName, FileInput, Input
 from .owl_models import PlaceModels
 from .playbooks import MAX_EARLIER_VERSIONS, MAX_PLAYBOOKS, MAX_TOOLS, PlaybookInput, same_name
-from .reactions import MAX_NOTE_CHARACTERS
+from .reactions import MAX_NOTE_CHARACTERS, TapbackEmoji
 from .routine_access import parse_needs
 from .routine_suggestions import fingerprints
 from .scheduling import ScheduleProposal
@@ -301,16 +301,28 @@ class ReactionPart(_Record):
     updated_at: Time
 
 
+class TapbackPart(_Record):
+    actor: Literal["user", "owl"]
+    emoji: TapbackEmoji
+    note: str = Field(max_length=MAX_NOTE_CHARACTERS)
+    updated_at: Time
+
+
 class MessagePart(_Record):
     role: Literal["user", "assistant"]
     content: Text
     created_at: Time
     reaction: ReactionPart | None = None
+    tapbacks: list[TapbackPart] | None = Field(default=None, max_length=12)
 
     @model_validator(mode="after")
     def _reaction_on_a_reply(self):
         if self.reaction is not None and self.role != "assistant":
             raise ValueError("Only an owl's reply carries a reaction.")
+        if self.tapbacks and len({(tap.actor, tap.emoji) for tap in self.tapbacks}) != len(
+            self.tapbacks
+        ):
+            raise ValueError("A reaction repeats on the same message.")
         return self
 
 
@@ -711,6 +723,8 @@ def fingerprint(db, bot_id: str) -> str:
         "WHERE bot_id=? AND deleted=0",
         "SELECT mode FROM bot_review_settings WHERE bot_id=?",
         "SELECT count(*),max(updated_at) FROM reply_reactions WHERE bot_id=?",
+        "SELECT count(*),max(r.updated_at) FROM owl_tapbacks r JOIN messages m "
+        "ON m.id=r.message_id JOIN tasks t ON t.id=m.task_id WHERE t.bot_id=?",
         "SELECT count(*),max(q.updated_at),sum(q.revision) FROM queued_messages q "
         "JOIN tasks t ON t.id=q.task_id WHERE t.bot_id=?",
         "SELECT count(*),max(updated_at),sum(revision) FROM routine_suggestions WHERE bot_id=?",
@@ -741,9 +755,12 @@ def require_unchanged(db, bot_id: str, expected: str) -> None:
 
 def summary(store: Store, owner: str, bot_id: str) -> dict:
     """What moving this owl would carry, and whether it can move now."""
+    from .move_claims import current
+
     with store.connect() as db:
         store._bot(db, owner, bot_id)
-        return _summary(db, bot_id)
+        # The move claim holding it, if any (move_claims.py).
+        return {**_summary(db, bot_id), "claim": current(db, bot_id)}
 
 
 def _summary(db, bot_id: str) -> dict:
@@ -960,6 +977,17 @@ def _message_parts(db, task_id: str) -> list[dict]:
         }
         for row in db.execute("SELECT * FROM reply_reactions WHERE task_id=?", (task_id,))
     }
+    tapbacks: dict[str, list[dict]] = {}
+    for row in db.execute(
+        "SELECT r.message_id,r.emoji,r.note,r.updated_at,"
+        "CASE r.actor_id WHEN 'user' THEN 'user' ELSE 'owl' END AS actor "
+        "FROM owl_tapbacks r JOIN messages m ON m.id=r.message_id "
+        "JOIN tasks t ON t.id=m.task_id WHERE t.id=? AND r.actor_id IN ('user',t.bot_id) "
+        "ORDER BY r.updated_at,r.actor_id,r.emoji",
+        (task_id,),
+    ):
+        part = dict(row)
+        tapbacks.setdefault(part.pop("message_id"), []).append(part)
     parts = []
     for message in db.execute(
         "SELECT id,role,content,created_at FROM messages WHERE task_id=? "
@@ -969,6 +997,8 @@ def _message_parts(db, task_id: str) -> list[dict]:
         part = {key: message[key] for key in ("role", "content", "created_at")}
         if message["role"] == "assistant" and message["id"] in reactions:
             part["reaction"] = reactions[message["id"]]
+        if message["id"] in tapbacks:
+            part["tapbacks"] = tapbacks[message["id"]]
         parts.append(part)
     return parts
 
@@ -2029,6 +2059,20 @@ class _Import:
                         reaction.note,
                         reaction.created_at,
                         reaction.updated_at,
+                    ),
+                )
+            for tapback in message.tapbacks or ():
+                by_owl = tapback.actor == "owl"
+                self.db.execute(
+                    "INSERT INTO owl_tapbacks(message_id,actor_id,actor_name,emoji,note,updated_at) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (
+                        message_id,
+                        self.bot_id if by_owl else "user",
+                        None,
+                        tapback.emoji,
+                        tapback.note,
+                        tapback.updated_at,
                     ),
                 )
         if record.queued is not None:

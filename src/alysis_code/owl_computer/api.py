@@ -27,7 +27,9 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from ..bots import diagnostics
 from ..bots.browser import BrowserImageResult
-from ..bots.desktop_linux import DesktopError
+from ..bots.browser_tools import BrowserNotSent
+from ..bots.compute import ComputeCreationRefused, ComputeStopped
+from ..bots.desktop_linux import DesktopError, DesktopNotSent
 from ..bots.files import FILE_CHUNK_BYTES, MAX_FILE_BYTES
 from ..cancellation import CooperativeCancellationError
 from .host import Busy, ControlHeld, NotInControl, NoTurn, OwlComputers
@@ -244,9 +246,17 @@ class _Handler(BaseHTTPRequestHandler):
             self._refuse(HTTPStatus.NOT_FOUND, "no_file", exc)
         except CooperativeCancellationError:
             self._refuse(HTTPStatus.CONFLICT, "stopped", "The turn was stopped.")
+        except (DesktopNotSent, BrowserNotSent) as exc:
+            # Refused before the computer did anything: it is busy, cannot do that yet, or the
+            # step aimed at a look it no longer shows. Written for the owl's model.
+            self._refuse(HTTPStatus.CONFLICT, "not_sent", exc)
         except DesktopError as exc:
             # The computer's own refusals are written for the owl's model.
             self._refuse(HTTPStatus.UNPROCESSABLE_ENTITY, "refused", exc)
+        except (ComputeCreationRefused, ComputeStopped) as exc:
+            # Where the computer runs refused it before anything ran (no room or no Cloud
+            # credits left, or it was stopped on purpose): its words say why, for the person.
+            self._refuse(HTTPStatus.SERVICE_UNAVAILABLE, "unavailable", _said(exc))
         except ValueError as exc:
             self._refuse(HTTPStatus.BAD_REQUEST, "invalid", exc)
         except Exception as exc:
@@ -535,12 +545,27 @@ class _Handler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.OK, {"removed": True})
 
 
+def _said(error: Exception) -> str:
+    """A provider's refusal in its own words, which it writes for people; bounded."""
+    text = " ".join(str(error).split())
+    if not text or len(text) > 300:
+        return "The owl's computer can't be started right now."
+    return text
+
+
 def _plain(error: Exception, code: str) -> str:
     """A refusal's words for errors whose own text is written for people (bad input)."""
     text = str(error)
-    if code == "invalid" and text and len(text) <= 300 and "\\" not in text and "/" not in text:
+    if (
+        code in {"invalid", "not_sent"}
+        and text
+        and len(text) <= 300
+        and "\\" not in text
+        and "/" not in text
+    ):
         return text
     return {
         "invalid": "The request is not valid.",
+        "not_sent": "The owl's computer did not do that; nothing was sent.",
         "no_file": "There is no such file on this owl's shelf.",
     }.get(code, "The owl's computer could not do that.")

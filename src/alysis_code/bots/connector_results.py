@@ -7,11 +7,14 @@ import binascii
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import ConfigDict, Field, JsonValue, StrictBool, field_validator
 
 from .models import Input
+
+if TYPE_CHECKING:
+    from ..hub_apps import HubCallResult
 
 CONNECTOR_RESULT_CAPABILITY = "owl_connector_results_v1"
 CONNECTOR_REPLY_BYTES = 4 * 1024 * 1024
@@ -257,6 +260,64 @@ def _hub_receipt_text(text, partial):
                 return text, False
     clean, removed, _ = _hub_source_text(text)
     return clean, removed
+
+
+def owl_hub_result(catalog: dict, tool: str, reply: HubCallResult, *, read_only: bool) -> dict:
+    """Deliver broker text in an Owl turn without re-encoding it as a GitHub MCP reply.
+
+    The broker bounds JSON in UTF-16 units. Its entire text can exceed the desktop
+    MCP byte limit even before wrapping. Use the same evidence checks as Cloud
+    receipts, including legacy cuts, then let the session archive page the result.
+    """
+    from ..agent.errors import AgentRuntimeError
+    from ..mcp.untrusted_content import build_untrusted_mcp_text_block
+
+    if not reply.sent:
+        raise AgentRuntimeError(
+            "The connector did not confirm the entire operation.",
+            result_payload={
+                "error_code": "hub_incomplete",
+                "dispatch_state": "unknown" if reply.partial else "not_dispatched",
+            },
+        )
+    receipt = connector_result(
+        catalog["plugin_id"],
+        catalog["name"],
+        tool,
+        {
+            "text": reply.text,
+            "is_error": reply.is_error,
+            "partial": reply.partial,
+            "omitted_media": reply.omitted_media,
+        },
+    )
+    assert isinstance(receipt, dict)
+    partial = receipt.get("completeness") == "partial"
+    evidence = {
+        "server_id": catalog["server_id"],
+        "tool_name": tool,
+        "is_error": reply.is_error,
+        **{key: receipt[key] for key in ("completeness", "message", "omitted") if key in receipt},
+        "text": build_untrusted_mcp_text_block(
+            source_type="tool_result",
+            server_id=catalog["server_id"],
+            source_name=tool,
+            text=receipt["result"],
+            truncated=partial,
+        ),
+    }
+    if partial and not read_only:
+        # Preserve evidence without confirming or repeating a possible change.
+        raise AgentRuntimeError(
+            "The connector returned only part of its reply. Check the outcome without repeating the action.",
+            result_payload={
+                "error_code": "hub_incomplete",
+                "dispatch_state": "unknown",
+                **evidence,
+                "is_error": True,
+            },
+        )
+    return evidence
 
 
 def connector_result(

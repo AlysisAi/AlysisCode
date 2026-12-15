@@ -9,6 +9,7 @@ import runpy
 import sys
 from pathlib import Path
 
+import platformdirs
 import pytest
 
 from alysis_code import branding
@@ -38,7 +39,7 @@ def test_canonical_user_directories_do_not_modify_existing_credentials(tmp_path,
         calls.append((app, author))
         return os.fspath(current)
 
-    monkeypatch.setattr(branding, "user_config_dir", config_dir)
+    monkeypatch.setattr(platformdirs, "user_config_dir", config_dir)
     assert branding.canonical_user_config_dir() == current
     assert calls == [("alysis", "alysis")]
     assert credentials.read_bytes() == original

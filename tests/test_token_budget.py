@@ -19,6 +19,23 @@ def test_trim_text_to_budget_keeps_head_and_tail_with_marker() -> None:
     assert "[TRUNCATED FOR TOKEN BUDGET]" in trimmed
 
 
+def test_output_capacity_does_not_consume_history_at_the_window_boundary():
+    for maximum in (50_000, 524_288, 999_999, 1_000_000, 1_048_576):
+        meta = ModelMeta("shared", 1_000_000, maximum)
+        assert compute_input_budget(meta) == 949_488
+        assert compute_input_budget(meta, requested_output_tokens=2048) == 997_440
+        assert meta.max_output_tokens == maximum
+
+
+def test_output_headroom_respects_smaller_plan_grants_and_separate_input_limits():
+    meta = ModelMeta("shared", 1_000_000, 524_288, plan_output_ceiling=16_000)
+    assert compute_input_budget(meta) == 983_488
+    meta = ModelMeta("shared", 1_000_000, 524_288, max_input_tokens=200_000)
+    assert compute_input_budget(meta) == 200_000
+    assert compute_input_budget(meta, requested_output_tokens=1) == 200_000
+    assert compute_input_budget(ModelMeta("small", 511, 480)) < 511
+
+
 def test_compute_input_budget_with_clamp() -> None:
     cap = ModelMeta(
         model_name="tiny",
@@ -26,7 +43,7 @@ def test_compute_input_budget_with_clamp() -> None:
         max_output_tokens=1800,
     )
     budget = compute_input_budget(cap, safety_margin=512)
-    assert budget == 512
+    assert budget == 1433
 
 
 def test_compute_input_budget_shared_window_keeps_input_room() -> None:
@@ -39,17 +56,103 @@ def test_compute_input_budget_shared_window_keeps_input_room() -> None:
         max_output_tokens=1_048_576,
     )
     budget = compute_input_budget(cap, safety_margin=512)
-    assert budget == 1_048_576 - (1_048_576 // 8) - 512
+    assert budget == 995_635
     cap_small = ModelMeta(
         model_name="kimi-for-coding",
         context_window_tokens=262_144,
         max_output_tokens=262_144,
     )
-    assert compute_input_budget(cap_small, safety_margin=512) == 262_144 - 32_768 - 512
+    assert compute_input_budget(cap_small, safety_margin=512) == 248_524
+
+
+def test_acp_can_estimate_while_the_vocabulary_loads(monkeypatch):
+    from functools import lru_cache
+
+    from alysis_code import token_budget
+
+    pending = []
+
+    class Encoder:
+        def encode(self, text):
+            return [1]
+
+    @lru_cache(maxsize=1)
+    def load():
+        return Encoder()
+
+    monkeypatch.setattr(token_budget, "_token_encoder", load)
+    monkeypatch.setattr(token_budget, "_warming", token_budget.threading.Event())
+    monkeypatch.setattr(
+        token_budget.threading.Thread, "start", lambda thread: pending.append(thread)
+    )
+    token_budget.warm_token_encoder()
+    token_budget.warm_token_encoder()
+    assert len(pending) == 1
+    assert estimate_tokens("hello world") == _fallback_estimate_tokens("hello world")
+    assert not load.cache_info().currsize
+    pending.pop().run()
+    assert estimate_tokens("hello world") == 1
 
 
 def test_estimate_tokens_returns_positive_for_non_empty() -> None:
     assert estimate_tokens("hello world") > 0
+
+
+def test_large_counts_reuse_only_identical_text_for_the_same_encoder(monkeypatch):
+    from collections import OrderedDict
+
+    from alysis_code import token_budget
+
+    class Encoder:
+        calls = 0
+
+        def encode(self, text):
+            self.calls += 1
+            return text
+
+    encoder = Encoder()
+    monkeypatch.setattr(token_budget, "_token_encoder", lambda: encoder)
+    monkeypatch.setattr(token_budget, "_counts", OrderedDict())
+    monkeypatch.setattr(token_budget, "_COUNT_CACHE_SIZE", 2)
+    text = "Έλεγχος. " * 120
+    assert estimate_tokens(text) == estimate_tokens(text) == len(text)
+    assert encoder.calls == 1
+    assert estimate_tokens(text + "!") == len(text) + 1
+    assert estimate_tokens(text + "?") == len(text) + 1
+    assert encoder.calls == 3
+    assert len(token_budget._counts) == 2
+    assert all(
+        isinstance(digest, bytes) and len(digest) == 32 for _, digest in token_budget._counts
+    )
+    assert estimate_tokens(text) == len(text)
+    assert encoder.calls == 4  # evicted
+    encoder = Encoder()
+    assert estimate_tokens(text) == len(text)
+    assert encoder.calls == 1
+
+
+def test_offline_estimates_do_not_replace_encoder_counts(monkeypatch):
+    from alysis_code import token_budget
+
+    class Encoder:
+        ready = False
+
+        def encode(self, text):
+            if not self.ready:
+                raise ValueError
+            return [1]
+
+    encoder = Encoder()
+    monkeypatch.setattr(token_budget, "_token_encoder", lambda: encoder)
+    monkeypatch.setattr(token_budget, "_warming", token_budget.threading.Event())
+    text = "Ελληνικά και 日本語 " * 120
+    assert estimate_tokens(text) == _fallback_estimate_tokens(text)
+    encoder.ready = True
+    assert estimate_tokens(text) == 1
+    token_budget._warming.set()
+    assert estimate_tokens(text) == _fallback_estimate_tokens(text)
+    token_budget._warming.clear()
+    assert estimate_tokens(text) == 1
 
 
 def test_estimate_tokens_uses_tiktoken_encoder() -> None:

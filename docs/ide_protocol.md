@@ -347,6 +347,21 @@ echoes the effective value as `reasoning_trace`, and `session.trace.status` repo
 `reasoning_events`. `session.trace.setLevel` with `off` stops the events for later provider calls;
 `compact` or `full` resumes them.
 
+Optional `plan` (boolean, default `false`) asks for `plan_updated` events, so a host can show the
+agent's plan as a checklist. Health advertises it as `features.plan`
+(`{"version": 1, "opt_in": "session.create.plan", "sensitive_sessions": false}`). Events come
+only while the engine's plan tool is on (`plan_tool_enabled`, or `ALYSIS_PLAN_TOOL=on`; off by
+default), and never for a sensitive session or a subagent; otherwise the flag is accepted and
+nothing is sent. One event is sent each time the model changes the plan (`"source": "model"`)
+and once after a `session.resume` that brings a plan back (`"source": "resumed"`). The events are
+in the `session.getEvents` replay like any other. Each payload is the whole current plan, so a
+host replaces what it shows: `version` (1), `revision` (one higher on each change), `items`
+(`{id, text, status}` with `status` `pending`, `in_progress`, `completed` or `cancelled`),
+`constraints` (`{id, text}`: requirements the model noted from the user's messages, in its own
+words, not the user's), `note`, and `unfinished` (the count of pending and in-progress steps,
+so a host can notice a reply that calls the work done while steps are still open). Step and
+requirement ids are never reused within a session.
+
 ### chat.send
 
 Optional `task_relation: "new_task"` binds this queued prompt's current canonical user
@@ -397,6 +412,13 @@ waiting), `dropped` (older waiting messages this call pushed out; at most 16 wai
 (messages longer than 4000 characters are shortened). Without a running turn the call fails with
 `session_idle`; send the message with `chat.send` instead. While a job that is not a chat turn runs
 (such as code review) it fails with `session_busy`.
+
+When `features.steering.supports_expected_job_id` is true, hosts can supply `expected_job_id`
+to admit a correction only to that exact, still-running turn. Invalid IDs are rejected with
+`invalid_field`; a stale or no-longer-steerable target is rejected with `steer_target_changed`
+without changing the inbox. The result's `job_id` identifies the turn that admitted the
+correction; admission does not mean delivery. Omit the field for legacy behavior, not as a
+fallback for an ambiguous qualified request.
 
 A turn can end before it reads a message. The bridge then holds the message for the session, so
 the next turn (for example a queued `chat.send`) never reads it. `chat.steer.take` (`session_id`)
@@ -563,6 +585,12 @@ fields when reported. Missing usage stays unavailable rather than becoming zero.
 usage is labeled separately and is not presented as the size of one context window. Cached input
 remains part of input, not an additional charge against context. Output reserve is capacity held
 for generation, not tokens already used.
+
+`context_window_tokens` is the nominal model window. When known, `effective_max_output_tokens`
+includes any lower output ceiling from the active plan. The optional `plan_max_input_tokens` is
+the raw input-only limit. Use `effective_input_budget` for the usable request capacity. It accounts
+for the output reserve and safety margin within the model window and for gateway counting
+headroom within a separate input limit.
 
 The detailed context inspection categories are tokenizer estimates of the current locally assembled
 request, separate from the last measured provider request. `provider_usage.input_breakdown` is optional:

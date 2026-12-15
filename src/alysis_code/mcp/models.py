@@ -617,6 +617,8 @@ class ResolvedMcpServer:
     # tools are that session's working tools, so their schemas go with every request instead of
     # waiting behind tool_search like the person's many connected apps.
     schemas_up_front: bool = False
+    # The ACP host bound this exact server to its private verified plugin mount.
+    owl_plugin_id: str | None = None
 
     def enabled_for(self, runtime_kind: RuntimeKind) -> bool:
         if not self.enabled:

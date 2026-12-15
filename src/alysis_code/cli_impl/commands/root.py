@@ -1150,6 +1150,19 @@ def login(
     console.print("[dim]Run `alysis chat` to start. Use `alysis logout` to disconnect.[/dim]")
 
 
+@app.command("prepare-cloud-plan-profile", hidden=True)
+def prepare_cloud_plan_profile() -> None:
+    """Prepare a managed Cloud account's model profile without signing in."""
+    from ... import account_login
+
+    try:
+        account_login.prepare_cloud_plan_profile()
+    except (ConfigError, OSError):
+        # The owner volume's private paths and config never enter the bootstrap log.
+        typer.echo("The Cloud plan profile could not be prepared.", err=True)
+        raise typer.Exit(1) from None
+
+
 @app.command()
 def logout() -> None:
     """Disconnect your Alysis Code account (forgets the stored access key)."""
@@ -1169,14 +1182,17 @@ def _whoami_payload(cfg: AppConfig) -> dict[str, Any]:
     from ...ai_sources import connections
 
     status = account_login.login_status(cfg)
+    if os.environ.get("ALYSIS_OWLS_CONNECTIONS_ONLY") == "1":
+        # The host's local startup probe makes no claim about model access or billing.
+        return {"authenticated": status.logged_in, "ai_connected": bool(connections(cfg))}
     trial = account_login.fetch_trial_status(cfg) if status.logged_in else None
     detail: str | None = None
     if not status.logged_in:
         detail = "No Alysis Code account is connected."
     elif trial is None:
-        from ...alysis_cloud import site_host
+        from ...alysis_cloud import account_site_host
 
-        detail = f"Connected. Manage your plan and credits at {site_host()}/account."
+        detail = f"Connected. Manage your plan and credits at {account_site_host()}/account."
     else:
         detail = account_login.format_trial_status_line(trial) or None
     payload = _auth_status_payload(
@@ -1312,6 +1328,9 @@ def project_avatar(
         help="Which owl to design for: project (default) or color, an owl in Owls in its colour.",
     ),
     json_output: bool = typer.Option(False, "--json", help=_JSON_OPTION_HELP),
+    connected: bool = typer.Option(
+        False, "--connected", help="Use the active model connection for an owl avatar."
+    ),
 ) -> None:
     """Design the owl of a desktop app project, or of an owl, with your Alysis Code account."""
     from ... import account_login
@@ -1326,7 +1345,16 @@ def project_avatar(
         raise typer.Exit(code=1)
 
     try:
-        item = account_login.generate_project_avatar(name=name, about=about, owl=owl)
+        if connected is True:
+            from ...bots.owl_avatar import design_owl_avatar
+
+            if owl != "color" or about:
+                raise account_login.ProjectAvatarError(
+                    "invalid", "Use --connected with --owl=color and an owl name."
+                )
+            item = design_owl_avatar(name)
+        else:
+            item = account_login.generate_project_avatar(name=name, about=about, owl=owl)
     except account_login.ProjectAvatarError as exc:
         fail(exc.reason, str(exc))
         return

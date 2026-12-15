@@ -13,7 +13,8 @@ from typing import Any
 
 NEXT_STEPS_MIN = 2
 # Calls that only show something to the person and give the model nothing new to act on.
-DISPLAY_ONLY_TOOL_NAMES = frozenset({"suggest_next_steps"})
+# update_plan: a reply written beside the last plan update is the answer.
+DISPLAY_ONLY_TOOL_NAMES = frozenset({"suggest_next_steps", "update_plan"})
 NEXT_STEPS_MAX = 3
 NEXT_STEP_MAX_CHARS = 120
 

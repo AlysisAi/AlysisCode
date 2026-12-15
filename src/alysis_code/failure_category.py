@@ -259,7 +259,8 @@ def exit_code_for_failure(error: Any) -> int:
     return AGENT_FAILURE_EXIT_CODE
 
 
-def _extract_status_code(error: Any) -> int | None:
+def declared_status_code(error: Any) -> int | None:
+    """Read HTTP status fields on this exception without interpreting its display text."""
     for attr_name in ("status_code", "code"):
         status_code = _coerce_status_code(getattr(error, attr_name, None))
         if status_code is not None:
@@ -270,7 +271,13 @@ def _extract_status_code(error: Any) -> int | None:
         status_code = _coerce_status_code(getattr(response, "status_code", None))
         if status_code is not None:
             return status_code
+    return None
 
+
+def _extract_status_code(error: Any) -> int | None:
+    status = declared_status_code(error)
+    if status is not None:
+        return status
     match = re.search(r"\b(?:LLM|Responses)?\s*error\s+(\d{3})\b", str(error or ""), re.IGNORECASE)
     if match is None:
         return None

@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from .metadata import ANTHROPIC_MESSAGES_PROVIDER_METADATA_KEY
-from .types import LLMResponse
+from .types import LLMError, LLMResponse
 
 
 def anthropic_reply_hit_output_limit(raw: Any) -> bool:
@@ -118,6 +118,83 @@ def declared_model_limit(model_meta: Any, field: str) -> int | None:
 def declared_output_limit(model_meta: Any) -> int | None:
     """The output limit the serving route declares for this model, or None when none does."""
     return declared_model_limit(model_meta, "max_output_tokens")
+
+
+def bind_request_context(client: Any, model_meta: Any) -> None:
+    """Keep the resolved shared window with its route, including local overrides."""
+    window = getattr(model_meta, "context_window_tokens", None)
+    sources = getattr(model_meta, "field_sources", {})
+    source = sources.get("context_window_tokens") or getattr(model_meta, "source", None)
+    client._request_context = None
+    if (
+        type(window) is int
+        and window > 0
+        and isinstance(source, str)
+        and source
+        and source != "fallback"
+        and not source.endswith(_GUESSED_SOURCE_SUFFIX)
+    ):
+        client._request_context = (client.model, getattr(client, "provider_key", None), window)
+
+
+def inline_media_estimate(payload: dict[str, Any]) -> dict[str, Any]:
+    """Treat inline media like data URLs in the prompt estimator, preserving the wire body."""
+    history, parts = ("messages", "content") if "messages" in payload else ("contents", "parts")
+    messages = payload[history]
+    copy_of_messages = None
+    for i, message in enumerate(messages):
+        blocks = message.get(parts)
+        if not isinstance(blocks, list):
+            continue
+        edited = None
+        for j, block in enumerate(blocks):
+            if not isinstance(block, dict):
+                continue
+            key = "source" if block.get("type") == "image" else "inlineData"
+            source = block.get(key)
+            if not isinstance(source, dict) or not isinstance(source.get("data"), str):
+                continue
+            if edited is None:
+                edited = list(blocks)
+            edited[j] = {**block, key: {**source, "data": "<omitted>"}}
+        if edited is not None:
+            if copy_of_messages is None:
+                copy_of_messages = list(messages)
+            copy_of_messages[i] = {**message, parts: edited}
+    return payload if copy_of_messages is None else {**payload, history: copy_of_messages}
+
+
+def fit_request_output(client: Any, requested: int, input_tokens: int, *, minimum: int = 1) -> int:
+    """Fit one reply to the full prompt, including any cached or continued prefix.
+
+    Reuse the transport's estimate. Input-only plan caps do not reduce the shared
+    window, and the hosted gateway still applies its own counted input bound.
+    """
+    context = getattr(client, "_request_context", None)
+    if not context or context[:2] != (client.model, getattr(client, "provider_key", None)):
+        return requested
+    remaining = context[2] - input_tokens
+    if remaining < minimum:
+        error = LLMError("Context length exceeded. The request leaves no room for a valid reply.")
+        error.provider_response_code = "context_length_exceeded"
+        raise error
+    return min(requested, remaining)
+
+
+def plan_limited_output(client: Any, requested: int | None) -> int | None:
+    """Enforce a paid ceiling even on explicit limits and retries with a larger allowance."""
+    entry = getattr(client, "_plan_output_limit", None)
+    if entry is None or client.provider_key != "alysis" or entry[0] != client.model:
+        return requested
+    return min(requested, entry[1]) if requested is not None else entry[1]
+
+
+def planned_output_limit(client: Any, model: str, *, stream: bool = True) -> int | None:
+    """A smaller allowance known before a hosted request, scoped to this client's model."""
+    if getattr(client, "provider_key", None) != "alysis" or client.model != model:
+        return None
+    resolve = getattr(client, "request_output_limit", None)
+    return resolve(stream=stream) if callable(resolve) else None
 
 
 class DeclaredOutputLimit:

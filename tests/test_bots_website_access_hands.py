@@ -416,7 +416,8 @@ def test_filling_a_search_box_and_pressing_enter_needs_no_card(owl, language):
         adapter.close()
     done = store.task("owner", task["id"])
     assert done["status"] == "completed", done.get("error")
-    assert sent(browser, *INPUT) == ["fill", "press_key"]
+    # The fill's own Enter is pressed once the field shows the text, then the key chord.
+    assert sent(browser, *INPUT) == ["fill", "press_key", "press_key"]
     assert runtime.proposals.list(bot["id"]) == []
     assert runtime.action_reviews.list(bot["id"]) == []
     # Filling the search and pressing Enter sends a GET search to the shop's own site: no

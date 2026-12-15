@@ -1,22 +1,32 @@
 from __future__ import annotations
 
 import importlib.util
+import ipaddress
+import os
+import random
+import re
 import threading
+import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
+from urllib.request import getproxies_environment, proxy_bypass_environment
 
 from ..branding import env_get
+from ..web_research import normalize_web_url, valid_web_host
 
 
 class DdgsSearchError(RuntimeError):
     pass
 
 
-# Keyless metasearch (DuckDuckGo and sibling engines via the `ddgs` package).
-# This backend needs no API key, so it is the guaranteed last-resort external
-# adapter: it keeps web_search available for chat providers with no hosted
-# search (DeepSeek, Together, Fireworks, local models) and no external key.
+# Alysis Owls use only explicitly selected ddgs text engines. Automatic
+# selection can fill the result limit with opaque redirect paths.
+_BACKENDS = ("yahoo", "duckduckgo", "yandex", "mojeek")
+_ATTEMPT_SECONDS = 4
+_TOTAL_SECONDS = 16.0
+DDGS_RETRY_GUIDANCE = "No results right now. Try other wording or read a known public page."
 KEYLESS_WEB_SEARCH_ENV = "ALYSIS_WEB_SEARCH_KEYLESS"
 _KEYLESS_DISABLED_VALUES = frozenset({"0", "false", "off", "no", "disabled"})
 _MAX_SNIPPET_CHARS = 500
@@ -44,10 +54,55 @@ def _truncate_snippet(raw_value: Any) -> str | None:
     return text[: _MAX_SNIPPET_CHARS - 3].rstrip() + "..."
 
 
+def _result_url(url: str) -> str:
+    # Only decode unambiguous redirect forms. A normal page can have a
+    # query parameter named "url" without being a redirect.
+    for _ in range(3):
+        try:
+            parts = urlsplit(url)
+            path = parts.path.rstrip("/").lower()
+            # Some engines unwrap their own redirect only after checking
+            # for ads, exposing an opaque click tracker as the destination.
+            if (path in {"/aclick", "/aclk"} and parts.query) or re.match(r"^/go/v\d+/", path):
+                return ""
+            if path not in {"/l", "/url", "/redirect", "/out", "/link"}:
+                break
+            params = parse_qs(parts.query, max_num_fields=64)
+        except ValueError:
+            return ""
+        keys = {
+            "/l": ("uddg",),
+            "/url": ("url", "q"),
+        }.get(path, ("url", "target", "dest", "destination", "u"))
+        targets = [target for key in keys for target in params.get(key, ())]
+        if not targets:
+            break
+        if len(targets) != 1:
+            return ""
+        url = targets[0]
+    else:
+        return ""
+    normalized = normalize_web_url(url)
+    if not normalized or any(ord(c) < 32 or ord(c) == 127 for c in url):
+        return ""
+    parts = urlsplit(normalized)
+    host = parts.hostname or ""
+    if not valid_web_host(host) or parts.port == 0:
+        return ""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        if "." not in host or host.endswith(".localhost"):
+            return ""
+    else:
+        if not ip.is_global or ip.is_multicast:
+            return ""
+    return normalized
+
+
 def _source_url(row: dict[str, Any]) -> str:
     for key in ("href", "url", "link"):
-        url = str(row.get(key) or "").strip()
-        if url:
+        if url := _result_url(str(row.get(key) or "").strip()):
             return url
     return ""
 
@@ -84,24 +139,82 @@ def _dedupe_sources(raw_sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return deduped
 
 
+def _transient(error: Exception) -> bool:
+    return isinstance(error, TimeoutError) or bool(
+        re.search(
+            r"\b(?:202|429)\b|rate[\s_-]*limit|timed?\s*out",
+            f"{type(error).__name__} {error}",
+            re.IGNORECASE,
+        )
+    )
+
+
 def _default_text_search(
     query: str,
     *,
     max_results: int,
     timeout_s: float,
+    include_domains: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    try:
-        from ddgs import DDGS
-    except Exception as e:  # noqa: BLE001
-        raise DdgsSearchError(
-            "keyless web search requires the 'ddgs' package (pip install ddgs)"
-        ) from e
-    try:
-        client = DDGS(timeout=max(1, int(timeout_s)))
-        rows = client.text(query, max_results=max_results)
-    except Exception as e:  # noqa: BLE001
-        raise DdgsSearchError(f"keyless (ddgs) search failed: {e}") from e
-    return [row for row in rows or [] if isinstance(row, dict)]
+    from ddgs import DDGS
+    from ddgs.engines import ENGINES
+
+    from ..llm.managed_gateway_tls import managed_search_verify
+
+    deadline = time.monotonic() + timeout_s
+    attempt = max(1, min(_ATTEMPT_SECONDS, int(timeout_s)))
+    # Engine instances cache mutable request state. Reuse them only within
+    # one search, never between concurrent requests or different accounts.
+    proxies = getproxies_environment()
+    verify = managed_search_verify()
+    if verify is True and (bundle := os.environ.get("SSL_CERT_FILE")):
+        verify = bundle
+    with ExitStack() as stack:
+        clients = {}
+        retry_left = True
+        for backend in _BACKENDS:
+            # ddgs silently switches unknown engines to automatic selection.
+            engine = ENGINES["text"].get(backend)
+            if engine is None:
+                continue
+            # The isolated Alysis Owls server has no local DNS. Pass its HTTPS
+            # proxy explicitly to ddgs, including engines with native HTTP clients.
+            host = urlsplit(engine.search_url).hostname
+            proxy = None
+            if host and not proxy_bypass_environment(host, proxies):
+                proxy = proxies.get("https") or proxies.get("all")
+            if proxy not in clients:
+                clients[proxy] = stack.enter_context(
+                    DDGS(timeout=attempt, verify=verify, proxy=proxy)
+                )
+            client = clients[proxy]
+            while time.monotonic() < deadline:
+                try:
+                    rows = client.text(
+                        query,
+                        backend=backend,
+                        region="wt-wt",
+                        safesearch="moderate",
+                        max_results=min(max(10, max_results + 3), _MAX_OVERFETCH_RESULTS),
+                    )
+                except Exception as exc:
+                    # ddgs also raises for a no-hit response. Rotate immediately
+                    # unless a transient failure merits the one shared retry.
+                    if retry_left and _transient(exc):
+                        retry_left = False
+                        delay = random.uniform(0.25, 0.6)
+                        if time.monotonic() + delay + attempt < deadline:
+                            time.sleep(delay)
+                            continue
+                    break
+                batch = [row for row in rows or () if isinstance(row, dict)]
+                if any(
+                    (url := _source_url(row)) and _url_matches_domains(url, include_domains or [])
+                    for row in batch
+                ):
+                    return batch
+                break
+    return []
 
 
 def _run_with_deadline(
@@ -121,7 +234,7 @@ def _run_with_deadline(
 
     worker = threading.Thread(target=_target, daemon=True, name="alysis-ddgs-search")
     worker.start()
-    worker.join(timeout=max(1.0, float(timeout_s)))
+    worker.join(timeout=max(0.0, float(timeout_s)))
     if worker.is_alive():
         raise DdgsSearchError(f"keyless (ddgs) search timed out after {timeout_s:.0f}s")
     if "error" in outcome:
@@ -161,15 +274,19 @@ def ddgs_search(
     if validated_domains:
         requested_results = min(max(validated_max_results * 5, 20), _MAX_OVERFETCH_RESULTS)
 
-    search_fn = text_search_fn or _default_text_search
-    rows = _run_with_deadline(
-        lambda: search_fn(
+    budget = min(timeout_s, _TOTAL_SECONDS) if text_search_fn is None else timeout_s
+
+    def search() -> list[dict[str, Any]]:
+        if text_search_fn is not None:
+            return text_search_fn(validated_query, max_results=requested_results, timeout_s=budget)
+        return _default_text_search(
             validated_query,
             max_results=requested_results,
-            timeout_s=timeout_s,
-        ),
-        timeout_s=timeout_s,
-    )
+            timeout_s=budget,
+            include_domains=validated_domains,
+        )
+
+    rows = _run_with_deadline(search, timeout_s=budget)
 
     raw_sources: list[dict[str, Any]] = []
     for row in rows:
@@ -191,10 +308,6 @@ def ddgs_search(
     sources_truncated = len(deduped_sources) > validated_max_results
     final_sources = deduped_sources[:validated_max_results]
 
-    # Zero surviving sources is a valid outcome the model can act on (broaden the
-    # query, drop the domain filter) — mirror the Tavily contract and return an
-    # empty result instead of raising, so a no-hit query never reads as a backend
-    # failure that disables web tools for the turn.
     citations = [
         {
             "title": str(source.get("title") or "").strip(),
@@ -208,7 +321,8 @@ def ddgs_search(
 
     return {
         "query": validated_query,
-        "answer": "",
+        "answer": "" if final_sources else DDGS_RETRY_GUIDANCE,
+        **({} if final_sources else {"recoverable": True}),
         "citations": citations,
         "sources": final_sources,
         "queries": [validated_query],

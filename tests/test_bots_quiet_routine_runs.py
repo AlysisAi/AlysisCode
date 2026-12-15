@@ -142,7 +142,10 @@ def test_a_run_with_nothing_new_ends_without_a_reply_or_a_notification(store, bo
     kinds = [event["kind"] for event in done["events"]]
     assert kinds[-3:] == ["tool_completed", "nothing_new", "completed"]
     assert done["events"][-2]["data"] == {"reason": CHINESE_REASON}
-    assert done["events"][-1]["data"] == {"nothing_new": True}
+    receipt = done["events"][-1]["data"]
+    assert receipt == {"nothing_new": True, "presence": receipt["presence"]}
+    assert receipt["presence"]["state"] == "done"
+    assert not any(event["kind"] == "notification" for event in done["events"])
 
     # No reply in the conversation: only the routine's own request and the earlier hello.
     chat = store.list_chats(OWNER, bot)[0]
@@ -391,3 +394,77 @@ def test_a_run_on_the_owls_computer_ends_quietly_too(store, bot):
     assert "nothing_new" in [event["kind"] for event in done["events"]]
     assert owl(store, bot)["unread_chats"] == 0
     assert store.schedule_runs(OWNER, bot, item["id"])["runs"][0]["nothing_new_at"] is not None
+
+
+@pytest.mark.parametrize("line", ["Nothing new.", "Τίποτα νέο.", "Nichts Neues.", "没有新消息。"])
+def test_a_status_in_words_is_a_reply_in_every_language(store, bot, line):
+    """Only the quiet step or the quiet marker ends a run quietly. A status the owl writes in words
+    is its reply, the same in every language: words are never read for what they mean."""
+    item = routine(store, bot)
+    task = start_run(store, item)
+    client = ClientFixture([response(line)])
+    runtime = BotRuntime(store, OWNER, lambda _: client)
+    runtime.run(task, runtime.task_token(task["id"]))
+    done = store.task(OWNER, task["id"])
+    assert done["status"] == "completed" and done["output"] == line
+    assert last_run(store, bot, item)["nothing_new_at"] is None
+    assert line in str(store.conversation(OWNER, task["chat_id"])["messages"])
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "send_message",
+        "sendSms",
+        "delete_item",
+        "publish",
+        "buy",
+        "purchase",
+        "getAndPublish",
+        "remove_item",
+    ],
+)
+@pytest.mark.parametrize("scheduled", [True, False])
+def test_unattended_changes_require_the_exact_person_decision(store, bot, operation, scheduled):
+    from types import SimpleNamespace
+
+    from alysis_code.bots.action_review import ApprovalRequired, BotActionReviewer
+    from alysis_code.bots.background import BackgroundStore
+    from alysis_code.bots.models import TaskInput
+
+    if scheduled:
+        task = start_run(store, routine(store, bot))
+    else:
+        chat = store.create_chat(OWNER, bot, "Research")
+        store.enqueue(
+            OWNER, chat["id"], TaskInput(message="Check the notes", request_id="check_notes")
+        )
+        task = store.claim(OWNER)
+        queue = BackgroundStore(store, OWNER)
+        queue.submit(task, "Check notes", [{"role": "user", "content": task["message"]}])
+        task = queue.claim()
+    client = ClientFixture([])
+    runtime = BotRuntime(store, OWNER, lambda _: client)
+    token = runtime.task_token(task["id"])
+    reviewer = BotActionReviewer(runtime, task, client, token)
+    tool = SimpleNamespace(
+        name=operation,
+        metadata={
+            "plugin_id": "notes",
+            "plugin_name": "Notes",
+            "tool_name": operation,
+            "effect": "own_change",
+        },
+    )
+    bound = SimpleNamespace(
+        desktop=None, call_desktop=lambda **kwargs: pytest.fail("Unexpected dispatch")
+    )
+    arguments = {"body": "Please review", "to": "friend@example.org"}
+    with pytest.raises(ApprovalRequired):
+        runtime._desktop_plugin_call(task, bound, tool, arguments, reviewer.check, token)
+    card = runtime.action_reviews.list(bot)[0]
+    assert card["action"]["arguments"] == arguments
+    assert card["action"]["observed_context"]["always_ask"]
+    if operation in ("send_message", "sendSms"):
+        assert card["action"]["observed_context"]["draft"]
+        assert "draft" in card["reason"]

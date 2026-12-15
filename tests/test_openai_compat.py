@@ -4906,6 +4906,61 @@ def _compat_sse_chunk(event: object) -> bytes:
     return f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode()
 
 
+@pytest.mark.parametrize(
+    "source", [{"role": "system"}, {"role": "tool"}, {"role": "assistant", "worker_id": "job"}]
+)
+@pytest.mark.parametrize("level", ["event", "choice", "message"])
+def test_compatible_response_keeps_foreign_sources_out_of_assistant_channels(source, level):
+    def frame(field, message):
+        choice = {field: message}
+        event = {"choices": [choice]}
+        {"event": event, "choice": choice, "message": message}[level].update(source)
+        return event
+
+    client = OpenAICompatClient(base_url="https://example.test", api_key="test", model="test")
+    foreign = {
+        "content": "foreign output",
+        "reasoning_content": "foreign reasoning",
+        "tool_calls": [
+            {
+                "index": 0,
+                "id": "opaque",
+                "type": "function",
+                "function": {"name": "other", "arguments": "{}"},
+            }
+        ],
+    }
+    usage = {"prompt_tokens": 15, "completion_tokens": 8, "total_tokens": 23}
+    envelope = {**frame("message", foreign), "usage": usage}
+    single = client._parse_non_stream_response(
+        httpx.Response(200, json=envelope), provider_key="deepseek"
+    )
+    assert not single.content and not single.tool_calls and not single.reasoning
+    assert single.usage and single.usage.total_tokens == 23
+
+    chunks = []
+    reasoning = []
+    events = [
+        {"choices": [{"delta": {"content": "Before "}}]},
+        frame("delta", {}),
+        {"choices": [{"delta": foreign}]},
+        {"choices": [{"delta": {"role": "assistant"}}]},
+        {"choices": [{"delta": {"content": "after."}}]},
+        {"choices": [], "usage": usage},
+    ]
+    body = b"".join(map(_compat_sse_chunk, events)) + b"data: [DONE]\n\n"
+    response = client._parse_stream_response(
+        httpx.Response(200, content=body),
+        on_text_delta=chunks.append,
+        on_reasoning_delta=reasoning.append,
+        provider_key="deepseek",
+    )
+    assert chunks == ["Before ", "after."]
+    assert response.content == "Before after."
+    assert not reasoning and not response.reasoning and not response.tool_calls
+    assert response.usage == single.usage
+
+
 def test_stream_parser_clears_abort_callback_when_parsing_fails() -> None:
     class _Token:
         is_cancelled = False

@@ -89,11 +89,10 @@ def test_legacy_and_direct_provider_routing_are_unchanged(model):
     )
 
 
-def test_new_catalog_alias_uses_hosted_gemini_tool_replay(monkeypatch):
+@pytest.mark.parametrize("model", ["gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon"])
+def test_new_catalog_alias_uses_hosted_gemini_tool_replay(monkeypatch, model):
     alias = "catalog-fixture-portfolio"
-    monkeypatch.setitem(
-        model_registry._PROVIDER_CANONICAL_MODEL_IDS["alysis"], alias, "gemini-4-carbon"
-    )
+    monkeypatch.setitem(model_registry._PROVIDER_CANONICAL_MODEL_IDS["alysis"], alias, model)
     signature = {"google": {"thought_signature": "synthetic-only"}}
     tool_call = {
         "id": "read-1",

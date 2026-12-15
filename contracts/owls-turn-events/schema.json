@@ -1,0 +1,1995 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Alysis Owls turn events v1",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/TurnEvent"
+    },
+    {
+      "$ref": "#/$defs/ClientCommand"
+    }
+  ],
+  "$defs": {
+    "AppRef": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true,
+          "x-owl-plain": true,
+          "pattern": "^[^\\r\\n]+$"
+        },
+        "icon": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "TurnAction": {
+      "type": "object",
+      "properties": {
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true,
+          "x-owl-plain": true,
+          "pattern": "^[^\\r\\n]+$"
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        }
+      },
+      "required": [
+        "label",
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "Progress": {
+      "type": "object",
+      "properties": {
+        "done": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "done",
+        "total"
+      ],
+      "additionalProperties": false
+    },
+    "Proof": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "ref": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "kind",
+        "ref"
+      ],
+      "additionalProperties": false
+    },
+    "QuestionOption": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true,
+          "x-owl-plain": true,
+          "pattern": "^[^\\r\\n]+$"
+        },
+        "style": {
+          "enum": [
+            "primary",
+            "neutral",
+            "danger"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "label"
+      ],
+      "additionalProperties": false
+    },
+    "ApprovalDetail": {
+      "type": "object",
+      "properties": {
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true,
+          "x-owl-plain": true,
+          "pattern": "^[^\\r\\n]+$"
+        },
+        "value": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true
+        }
+      },
+      "required": [
+        "label",
+        "value"
+      ],
+      "additionalProperties": false
+    },
+    "ApprovalRaw": {
+      "type": "object",
+      "properties": {
+        "operationId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "request": {
+          "type": "string"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "DecisionResolution": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "status": {
+          "enum": [
+            "answered",
+            "skipped",
+            "allowed",
+            "saved",
+            "denied",
+            "expired",
+            "failed",
+            "sending",
+            "sent",
+            "discarded",
+            "replaced",
+            "signingIn",
+            "connected",
+            "dismissed",
+            "canceled",
+            "uncertain"
+          ]
+        },
+        "answer": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true
+        }
+      },
+      "required": [
+        "id",
+        "status"
+      ],
+      "additionalProperties": false
+    },
+    "DraftAttachment": {
+      "type": "object",
+      "properties": {
+        "artifactId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true
+        },
+        "mime": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "artifactId",
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "ArtifactPreview": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "sheetName": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true
+        },
+        "columns": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "x-owl-display": true
+          },
+          "minItems": 0
+        },
+        "rowCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "pageCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "CopyKey": {
+      "enum": [
+        "title.planLimitReached",
+        "title.planLimitWithoutReset",
+        "title.planInactive",
+        "title.providerNotConnected",
+        "title.providerSignedOut",
+        "title.providerRateLimited",
+        "title.providerOutage",
+        "title.apiKeyInvalid",
+        "title.apiKeyQuotaExceeded",
+        "title.apiKeyQuotaWithoutProvider",
+        "title.networkOffline",
+        "title.networkInterrupted",
+        "title.appNeedsSignIn",
+        "title.appUnavailable",
+        "title.fileGenerationFailed",
+        "title.toolFailed",
+        "title.pageUnavailable",
+        "title.timeout",
+        "title.safetyBlocked",
+        "title.unknown",
+        "title.tooLarge",
+        "title.fileNotSaved",
+        "title.stopEnded",
+        "title.stopUnconfirmed",
+        "title.actionHeld",
+        "title.actionNotApproved",
+        "title.noResult",
+        "title.unverified",
+        "title.unverifiedChange",
+        "title.secretInChat",
+        "title.modelTimeout",
+        "title.connectionLost",
+        "body.resetsAt",
+        "body.checkPlan",
+        "body.choosePlan",
+        "body.chooseModel",
+        "body.reconnectProvider",
+        "body.tryInAMinute",
+        "body.tryInFewMinutes",
+        "body.tryInAMoment",
+        "body.updateKey",
+        "body.addCredit",
+        "body.sendWhenBack",
+        "body.checkConnection",
+        "body.reconnectApp",
+        "body.nothingSaved",
+        "body.checkDetails",
+        "body.tryAgainOrSmaller",
+        "body.tryDifferentRequest",
+        "body.checkModelConnection",
+        "body.uncertain",
+        "body.stepsFinished",
+        "body.stepsFinishedUncertain",
+        "body.shorterMessage",
+        "body.messageSaved",
+        "body.filesAttached",
+        "action.seePlans",
+        "action.choosePlan",
+        "action.chooseModel",
+        "action.reconnect",
+        "action.tryAgain",
+        "action.updateKey",
+        "action.waitForConnection",
+        "action.tryDifferentMessage",
+        "action.editMessage",
+        "action.sendNewMessage",
+        "action.reviewRun",
+        "action.reviewResult",
+        "action.openModelSettings"
+      ]
+    },
+    "CopyParams": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true,
+          "x-owl-plain": true,
+          "pattern": "^[^\\r\\n]+$"
+        },
+        "app": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true,
+          "x-owl-plain": true,
+          "pattern": "^[^\\r\\n]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true,
+          "x-owl-plain": true,
+          "pattern": "^[^\\r\\n]+$"
+        },
+        "resetAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "CopyRef": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "$ref": "#/$defs/CopyKey"
+        },
+        "params": {
+          "$ref": "#/$defs/CopyParams"
+        }
+      },
+      "required": [
+        "key"
+      ],
+      "additionalProperties": false
+    },
+    "TurnCopy": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "$ref": "#/$defs/CopyRef"
+        },
+        "body": {
+          "$ref": "#/$defs/CopyRef"
+        },
+        "action": {
+          "$ref": "#/$defs/CopyRef"
+        }
+      },
+      "required": [
+        "title"
+      ],
+      "additionalProperties": false
+    },
+    "ErrorCause": {
+      "enum": [
+        "planLimitReached",
+        "planInactive",
+        "providerNotConnected",
+        "providerSignedOut",
+        "providerRateLimited",
+        "providerOutage",
+        "apiKeyInvalid",
+        "apiKeyQuotaExceeded",
+        "appNeedsSignIn",
+        "appUnavailable",
+        "fileGenerationFailed",
+        "toolFailed",
+        "networkOffline",
+        "timeout",
+        "safetyBlocked",
+        "unknown"
+      ]
+    },
+    "TurnAck": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "owlId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "type": {
+          "const": "turn.ack"
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true
+        }
+      },
+      "required": [
+        "v",
+        "turnId",
+        "owlId",
+        "seq",
+        "at",
+        "type",
+        "text"
+      ],
+      "additionalProperties": false
+    },
+    "OwlState": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "owlId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "type": {
+          "const": "owl.state"
+        },
+        "state": {
+          "enum": [
+            "idle",
+            "thinking",
+            "working",
+            "waiting",
+            "blocked",
+            "done"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true,
+          "x-owl-plain": true,
+          "pattern": "^[^\\r\\n]+$"
+        }
+      },
+      "required": [
+        "v",
+        "turnId",
+        "owlId",
+        "seq",
+        "at",
+        "type",
+        "state"
+      ],
+      "additionalProperties": false
+    },
+    "StepStarted": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "owlId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "type": {
+          "const": "step.started"
+        },
+        "stepId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true,
+          "x-owl-plain": true,
+          "pattern": "^[^\\r\\n]+$"
+        }
+      },
+      "required": [
+        "v",
+        "turnId",
+        "owlId",
+        "seq",
+        "at",
+        "type",
+        "stepId",
+        "label"
+      ],
+      "additionalProperties": false
+    },
+    "StepUpdated": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "owlId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "type": {
+          "const": "step.updated"
+        },
+        "stepId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true,
+          "x-owl-plain": true,
+          "pattern": "^[^\\r\\n]+$"
+        },
+        "detail": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true,
+          "x-owl-plain": true
+        },
+        "progress": {
+          "$ref": "#/$defs/Progress"
+        }
+      },
+      "required": [
+        "v",
+        "turnId",
+        "owlId",
+        "seq",
+        "at",
+        "type",
+        "stepId"
+      ],
+      "additionalProperties": false
+    },
+    "StepFinished": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "owlId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "type": {
+          "const": "step.finished"
+        },
+        "stepId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true,
+          "x-owl-plain": true,
+          "pattern": "^[^\\r\\n]+$"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "resultNote": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true,
+          "x-owl-plain": true
+        }
+      },
+      "required": [
+        "v",
+        "turnId",
+        "owlId",
+        "seq",
+        "at",
+        "type",
+        "stepId",
+        "label",
+        "ok"
+      ],
+      "additionalProperties": false
+    },
+    "ToolActivity": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "owlId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "type": {
+          "const": "tool.activity"
+        },
+        "activityId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "state": {
+          "enum": [
+            "running",
+            "done",
+            "failed"
+          ]
+        },
+        "labelRunning": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true,
+          "x-owl-plain": true,
+          "pattern": "^[^\\r\\n]+$"
+        },
+        "labelDone": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true,
+          "x-owl-plain": true,
+          "pattern": "^[^\\r\\n]+$"
+        },
+        "stepId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "app": {
+          "$ref": "#/$defs/AppRef"
+        },
+        "detail": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true,
+          "x-owl-plain": true
+        }
+      },
+      "required": [
+        "v",
+        "turnId",
+        "owlId",
+        "seq",
+        "at",
+        "type",
+        "activityId",
+        "state",
+        "labelRunning",
+        "labelDone"
+      ],
+      "additionalProperties": false
+    },
+    "MessageDelta": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "owlId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "type": {
+          "const": "message.delta"
+        },
+        "messageId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "kind": {
+          "enum": [
+            "ack",
+            "update",
+            "final",
+            "reply"
+          ]
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true
+        }
+      },
+      "required": [
+        "v",
+        "turnId",
+        "owlId",
+        "seq",
+        "at",
+        "type",
+        "messageId",
+        "kind",
+        "text"
+      ],
+      "additionalProperties": false
+    },
+    "MessageDone": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "owlId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "type": {
+          "const": "message.done"
+        },
+        "messageId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        }
+      },
+      "required": [
+        "v",
+        "turnId",
+        "owlId",
+        "seq",
+        "at",
+        "type",
+        "messageId"
+      ],
+      "additionalProperties": false
+    },
+    "ArtifactCreated": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "owlId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "type": {
+          "const": "artifact.created"
+        },
+        "artifactId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true
+        },
+        "mime": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "kind": {
+          "enum": [
+            "sheet",
+            "doc",
+            "pdf",
+            "image",
+            "code",
+            "page",
+            "file"
+          ]
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true
+        },
+        "verified": {
+          "type": "boolean"
+        },
+        "preview": {
+          "$ref": "#/$defs/ArtifactPreview"
+        }
+      },
+      "required": [
+        "v",
+        "turnId",
+        "owlId",
+        "seq",
+        "at",
+        "type",
+        "artifactId",
+        "name",
+        "mime",
+        "kind",
+        "sizeBytes",
+        "path",
+        "summary",
+        "verified"
+      ],
+      "additionalProperties": false
+    },
+    "QuestionAsked": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "owlId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "type": {
+          "const": "question.asked"
+        },
+        "questionId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/QuestionOption"
+          },
+          "minItems": 0
+        },
+        "allowOther": {
+          "type": "boolean"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true
+        }
+      },
+      "required": [
+        "v",
+        "turnId",
+        "owlId",
+        "seq",
+        "at",
+        "type",
+        "questionId",
+        "text",
+        "options",
+        "allowOther"
+      ],
+      "additionalProperties": false
+    },
+    "ApprovalRequested": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "owlId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "type": {
+          "const": "approval.requested"
+        },
+        "approvalId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true
+        },
+        "details": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ApprovalDetail"
+          },
+          "minItems": 0
+        },
+        "intent": {
+          "enum": [
+            "neutral",
+            "primary",
+            "warning",
+            "destructive"
+          ]
+        },
+        "canAlwaysAllow": {
+          "type": "boolean"
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "warning": {
+          "enum": [
+            "irreversible",
+            "security",
+            "sharesData"
+          ]
+        },
+        "raw": {
+          "$ref": "#/$defs/ApprovalRaw"
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true,
+          "x-owl-plain": true,
+          "pattern": "^[^\\r\\n]+$"
+        }
+      },
+      "required": [
+        "v",
+        "turnId",
+        "owlId",
+        "seq",
+        "at",
+        "type",
+        "approvalId",
+        "title",
+        "details",
+        "intent",
+        "canAlwaysAllow",
+        "expiresAt"
+      ],
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "intent": {
+            "const": "destructive"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "canAlwaysAllow": {
+            "const": false
+          }
+        }
+      }
+    },
+    "DraftCreated": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "owlId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "type": {
+          "const": "draft.created"
+        },
+        "draftId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "channel": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "from": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true
+        },
+        "to": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "x-owl-display": true
+          },
+          "minItems": 0
+        },
+        "body": {
+          "type": "string"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "cc": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "x-owl-display": true
+          },
+          "minItems": 0
+        },
+        "bcc": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "x-owl-display": true
+          },
+          "minItems": 0
+        },
+        "replaces": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "kind": {
+          "enum": [
+            "email",
+            "reply",
+            "message"
+          ]
+        },
+        "subject": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true
+        },
+        "attachments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DraftAttachment"
+          },
+          "minItems": 0
+        },
+        "sendable": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "v",
+        "turnId",
+        "owlId",
+        "seq",
+        "at",
+        "type",
+        "draftId",
+        "channel",
+        "from",
+        "to",
+        "body"
+      ],
+      "additionalProperties": false
+    },
+    "ConnectRequested": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "owlId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "type": {
+          "const": "connect.requested"
+        },
+        "app": {
+          "$ref": "#/$defs/AppRef"
+        },
+        "benefit": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true
+        },
+        "reason": {
+          "enum": [
+            "notConnected",
+            "needsSignIn"
+          ]
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        }
+      },
+      "required": [
+        "v",
+        "turnId",
+        "owlId",
+        "seq",
+        "at",
+        "type",
+        "app",
+        "benefit",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "TimelineEvent": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "owlId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "type": {
+          "const": "timeline.event"
+        },
+        "kind": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true
+        },
+        "link": {
+          "type": "string",
+          "minLength": 1
+        },
+        "decision": {
+          "$ref": "#/$defs/DecisionResolution"
+        }
+      },
+      "required": [
+        "v",
+        "turnId",
+        "owlId",
+        "seq",
+        "at",
+        "type",
+        "kind",
+        "text"
+      ],
+      "additionalProperties": false
+    },
+    "TurnBlocked": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "owlId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "type": {
+          "const": "turn.blocked"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true
+        },
+        "unblock": {
+          "$ref": "#/$defs/TurnAction"
+        },
+        "copy": {
+          "$ref": "#/$defs/TurnCopy"
+        }
+      },
+      "required": [
+        "v",
+        "turnId",
+        "owlId",
+        "seq",
+        "at",
+        "type",
+        "reason",
+        "unblock"
+      ],
+      "additionalProperties": false
+    },
+    "TurnFailed": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "owlId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "type": {
+          "const": "turn.failed"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true
+        },
+        "unchanged": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true
+        },
+        "retryable": {
+          "type": "boolean"
+        },
+        "cause": {
+          "$ref": "#/$defs/ErrorCause"
+        },
+        "next": {
+          "$ref": "#/$defs/TurnAction"
+        },
+        "copy": {
+          "$ref": "#/$defs/TurnCopy"
+        }
+      },
+      "required": [
+        "v",
+        "turnId",
+        "owlId",
+        "seq",
+        "at",
+        "type",
+        "reason",
+        "unchanged",
+        "retryable",
+        "cause"
+      ],
+      "additionalProperties": false
+    },
+    "TurnStopped": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "owlId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "type": {
+          "const": "turn.stopped"
+        },
+        "finishedBeforeStop": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true
+        }
+      },
+      "required": [
+        "v",
+        "turnId",
+        "owlId",
+        "seq",
+        "at",
+        "type",
+        "finishedBeforeStop"
+      ],
+      "additionalProperties": false
+    },
+    "TurnDone": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "owlId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "type": {
+          "const": "turn.done"
+        },
+        "outcome": {
+          "enum": [
+            "done",
+            "drafted",
+            "sent",
+            "scheduled",
+            "waiting"
+          ]
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true
+        },
+        "proof": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Proof"
+          },
+          "minItems": 0
+        },
+        "linkNotice": {
+          "const": "unverified"
+        }
+      },
+      "required": [
+        "v",
+        "turnId",
+        "owlId",
+        "seq",
+        "at",
+        "type",
+        "outcome",
+        "summary",
+        "proof"
+      ],
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "outcome": {
+            "const": "done"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "proof": {
+            "minItems": 1
+          }
+        }
+      }
+    },
+    "TurnStop": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "turn.stop"
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        }
+      },
+      "required": [
+        "type",
+        "turnId"
+      ],
+      "additionalProperties": false
+    },
+    "QuestionAnswer": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "question.answer"
+        },
+        "questionId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "optionId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "type",
+        "questionId"
+      ],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "optionId"
+          ]
+        },
+        {
+          "required": [
+            "text"
+          ]
+        }
+      ]
+    },
+    "ApprovalDecide": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "approval.decide"
+        },
+        "approvalId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "decision": {
+          "enum": [
+            "allowOnce",
+            "alwaysAllow",
+            "deny"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "approvalId",
+        "decision"
+      ],
+      "additionalProperties": false
+    },
+    "DraftSend": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "draft.send"
+        },
+        "draftId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "type",
+        "draftId"
+      ],
+      "additionalProperties": false
+    },
+    "DraftDiscard": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "draft.discard"
+        },
+        "draftId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "type",
+        "draftId"
+      ],
+      "additionalProperties": false
+    },
+    "DraftEdit": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "draft.edit"
+        },
+        "draftId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "body": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "draftId",
+        "version",
+        "body"
+      ],
+      "additionalProperties": false
+    },
+    "ConnectCompleted": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "connect.completed"
+        },
+        "app": {
+          "$ref": "#/$defs/AppRef"
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        }
+      },
+      "required": [
+        "type",
+        "app"
+      ],
+      "additionalProperties": false
+    },
+    "ConnectStart": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "connect.start"
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        }
+      },
+      "required": [
+        "type",
+        "requestId"
+      ],
+      "additionalProperties": false
+    },
+    "ConnectDismiss": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "connect.dismiss"
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        }
+      },
+      "required": [
+        "type",
+        "requestId"
+      ],
+      "additionalProperties": false
+    },
+    "EventEnvelope": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "owlId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "v",
+        "turnId",
+        "owlId",
+        "seq",
+        "at"
+      ],
+      "additionalProperties": false
+    },
+    "TurnEvent": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/TurnAck"
+        },
+        {
+          "$ref": "#/$defs/OwlState"
+        },
+        {
+          "$ref": "#/$defs/StepStarted"
+        },
+        {
+          "$ref": "#/$defs/StepUpdated"
+        },
+        {
+          "$ref": "#/$defs/StepFinished"
+        },
+        {
+          "$ref": "#/$defs/ToolActivity"
+        },
+        {
+          "$ref": "#/$defs/MessageDelta"
+        },
+        {
+          "$ref": "#/$defs/MessageDone"
+        },
+        {
+          "$ref": "#/$defs/ArtifactCreated"
+        },
+        {
+          "$ref": "#/$defs/QuestionAsked"
+        },
+        {
+          "$ref": "#/$defs/ApprovalRequested"
+        },
+        {
+          "$ref": "#/$defs/DraftCreated"
+        },
+        {
+          "$ref": "#/$defs/ConnectRequested"
+        },
+        {
+          "$ref": "#/$defs/TimelineEvent"
+        },
+        {
+          "$ref": "#/$defs/TurnBlocked"
+        },
+        {
+          "$ref": "#/$defs/TurnFailed"
+        },
+        {
+          "$ref": "#/$defs/TurnStopped"
+        },
+        {
+          "$ref": "#/$defs/TurnDone"
+        }
+      ]
+    },
+    "ClientCommand": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/TurnStop"
+        },
+        {
+          "$ref": "#/$defs/QuestionAnswer"
+        },
+        {
+          "$ref": "#/$defs/ApprovalDecide"
+        },
+        {
+          "$ref": "#/$defs/DraftSend"
+        },
+        {
+          "$ref": "#/$defs/DraftDiscard"
+        },
+        {
+          "$ref": "#/$defs/DraftEdit"
+        },
+        {
+          "$ref": "#/$defs/ConnectCompleted"
+        },
+        {
+          "$ref": "#/$defs/ConnectStart"
+        },
+        {
+          "$ref": "#/$defs/ConnectDismiss"
+        }
+      ]
+    }
+  }
+}

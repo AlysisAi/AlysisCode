@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import inspect
+import json
 
 import pytest
 from test_bots_browser import PREVIEW, task, token
@@ -18,6 +19,7 @@ from alysis_code.bots.browser_tools import (
     FILE_TOOLS,
     TOOL_OPERATIONS,
     BrowserInputNotSent,
+    BrowserNotSent,
     BrowserObservationExpired,
     BrowserRefusal,
 )
@@ -26,9 +28,13 @@ from alysis_code.bots.computer import ComputerViews
 from alysis_code.ide.managed_browser import (
     BrowserDialogOpenError,
     BrowserNoDialogError,
+    BrowserNotFoundError,
+    BrowserStaleFrameError,
+    BrowserTargetHiddenError,
     BrowserWaitTimeoutError,
     ManagedBrowserService,
 )
+from alysis_code.owl_computer.mcp_server import mcp_content
 
 PREVIEW_ORIGIN = "http://127.0.0.1:8123"
 PAY = "https://pay.example.net/checkout"
@@ -447,7 +453,8 @@ def test_an_older_browser_keeps_todays_tools_and_rules():
         # The other site's frame is not addressable: no frame section, no refs in it.
         assert "- frame" not in view and "Αριθμός κάρτας" not in view
         name = ref(view, '- textbox "Όνομα"')
-        with pytest.raises(BrowserRefusal, match="needs a newer owl computer"):
+        # Refused before anything was sent: the step changed nothing (owl_computer/api.py).
+        with pytest.raises(BrowserNotSent, match="needs a newer owl computer"):
             lab.call("browser_fill", {"source_id": observation["source_id"], "node": name,
                                       "text": "Αθηνά"})  # fmt: skip
         assert not lab.sent("fill")
@@ -505,7 +512,7 @@ def test_a_dialog_while_observing_is_read_plainly_and_answered(lab):
     assert answered["action"]["dialog"]["accepted"] is False and "page_view" in answered
     # The page reads again; the answered report cannot answer another dialog.
     assert "page_view" in lab.call()
-    with pytest.raises(BrowserObservationExpired, match="no longer current"):
+    with pytest.raises(BrowserNotSent, match="no longer current"):
         lab.call("browser_handle_dialog", {"source_id": report["source_id"], "accept": True})
 
 
@@ -750,6 +757,157 @@ def test_a_step_the_website_reported_nothing_about_keeps_its_receipt(lab):
     assert len(lab.sent("page_report")) == 1
 
 
+@pytest.mark.parametrize(
+    ("tool", "extra", "submits"),
+    [
+        ("browser_type", {}, False),
+        ("browser_fill", {}, False),
+        ("browser_fill", {"submit": True}, True),
+    ],
+)
+def test_entering_text_says_nothing_was_sent(lab, tool, extra, submits):
+    """Text put in a field sends nothing, and the step's receipt says so: a fact, with no word on
+    what to do next. A step that sends it keeps the receipt of sent input."""
+    observation = lab.call()
+    node = ref(observation["page_view"], '- textbox "Όνομα"')
+    result = lab.call(
+        tool, {"source_id": observation["source_id"], "node": node, "text": "Αθηνά", **extra}
+    )
+    message = result["action"]["message"]
+    if submits:
+        assert message.startswith("Input was sent once.")
+    else:
+        assert message == "The text was entered once; nothing was sent."
+    assert_outcome_leads(result)
+
+
+def test_typing_that_is_meant_to_be_sent_presses_enter_in_the_same_field(lab):
+    """A search or a one-line form is typed and sent in one step: the text, then Enter in that
+    field, and the receipt says it was sent."""
+    observation = lab.call()
+    node = ref(observation["page_view"], '- textbox "Όνομα"')
+    result = lab.call(
+        "browser_type",
+        {"source_id": observation["source_id"], "node": node, "text": "Αθηνά", "submit": True},
+    )
+    names = [call[0] for call in lab.browser.calls]
+    assert names.index("type") < names.index("press_key")
+    ((_, _, _, (typed_at, _), _),) = lab.sent("type")
+    ((_, _, _, (pressed_at, key), _),) = lab.sent("press_key")
+    assert pressed_at == typed_at and key == "Enter"
+    assert result["action"]["submitted"] is True
+    assert result["action"]["message"].startswith("Input was sent once.")
+    assert_outcome_leads(result)
+
+
+@pytest.mark.parametrize("typing_asked", [True, False])
+def test_typing_and_its_enter_answer_yes_to_one_question_only(lab, typing_asked):
+    """A step's yes to a question its page asks covers one question, as for a fill that sends:
+    when the typing already accepted one, the Enter after it answers no to any other."""
+    observation = lab.call()
+    node = ref(observation["page_view"], '- textbox "Όνομα"')
+    typed = lab.browser.type_text
+
+    def typing(*args, **kwargs):
+        result = typed(*args, **kwargs)
+        if typing_asked:
+            question = {"type": "confirm", "message": "¿Continuar?", "accepted": True}
+            return {**(result or {}), "dialogs": [question]}
+        return result
+
+    lab.browser.type_text = typing
+    lab.call(
+        "browser_type",
+        {
+            "source_id": observation["source_id"],
+            "node": node,
+            "text": "Αθηνά",
+            "submit": True,
+            "dialog": "accept",
+        },
+    )
+    ((*_, pressed),) = lab.sent("press_key")
+    assert ("dialog" in pressed) is not typing_asked
+
+
+def test_an_enter_refused_after_the_text_went_in_never_says_nothing_was_sent(lab):
+    observation = lab.call()
+    node = ref(observation["page_view"], '- textbox "Όνομα"')
+
+    def refused(*args, **kwargs):
+        raise BrowserNoDialogError("Synthetic refusal of the Enter")
+
+    lab.browser.press_key = refused
+    with pytest.raises(BrowserObservationExpired, match="Input was sent once"):
+        lab.call(
+            "browser_type",
+            {"source_id": observation["source_id"], "node": node, "text": "Αθηνά", "submit": True},
+        )
+    assert len(lab.sent("type")) == 1
+
+
+@pytest.mark.parametrize(
+    ("tool", "text"), [("browser_type", "Θεσσαλονίκη"), ("browser_fill", "Genève")]
+)
+@pytest.mark.parametrize(
+    "refusal", [BrowserNotFoundError, BrowserTargetHiddenError, BrowserStaleFrameError]
+)
+def test_an_enter_the_page_refused_before_any_key_went_out_sent_nothing(lab, tool, text, refusal):
+    """A page that replaces, hides or reloads a field once text is typed in it (a search box
+    whose suggestions widget takes over) leaves the step's Enter refused before any key went out:
+    the text was entered and nothing was sent, a known outcome, so the owl may go on from the page
+    it sees, the same Enter in the field now there included."""
+    observation = lab.call()
+    node = ref(observation["page_view"], '- textbox "Όνομα"')
+    pressed = lab.browser.press_key
+    refused = []
+
+    def press_key(*args, **kwargs):
+        if not refused:
+            refused.append(True)
+            raise refusal("Synthetic refusal before the key went out")
+        return pressed(*args, **kwargs)
+
+    lab.browser.press_key = press_key
+    result = lab.call(
+        tool, {"source_id": observation["source_id"], "node": node, "text": text, "submit": True}
+    )
+    assert refused and not lab.sent("press_key")
+    assert result["action"]["submitted"] is False
+    message = result["action"]["message"]
+    assert message.startswith("The text was entered") and "nothing was sent." in message
+    assert "Input was sent once" not in message
+    assert_outcome_leads(result)
+
+    again = lab.call()
+    lab.call(
+        "browser_key",
+        {
+            "source_id": again["source_id"],
+            "node": ref(again["page_view"], '- textbox "Όνομα"'),
+            "key": "Enter",
+        },
+    )
+    ((*_, (_, key), _),) = lab.sent("press_key")
+    assert key == "Enter"
+
+
+@pytest.mark.parametrize("tool", ["browser_click", "browser_fill"])
+def test_what_a_step_sent_comes_before_the_page_it_shows(lab, tool):
+    """A client may shorten a long answer or show only its start (an engine's preview of a large
+    tool result): the step's receipt comes first, so it survives however long the page is."""
+    assert_outcome_leads(submit_step(lab, tool))
+
+
+def assert_outcome_leads(result: dict) -> None:
+    assert next(iter(result)) == "action"
+    text = mcp_content({"result": result})[-1]["text"]
+    page = next(key for key in ("page_view", "dom", "content") if key in result)
+    assert text.index(json.dumps(result["action"]["message"], ensure_ascii=False)) < text.index(
+        f'"{page}"'
+    )
+
+
 def test_an_older_owl_computer_reports_nothing_and_is_never_asked():
     page, fields = form_page()
     older = frozenset(OPERATIONS) - {"page_reported"}
@@ -789,3 +947,148 @@ def test_only_the_reports_fixed_fields_reach_the_owl(lab):
         ],
         "more_failed_requests": 5,
     }
+
+
+@pytest.mark.parametrize("fails", ["before", "after"])
+def test_a_browser_check_failing_after_the_input_went_out_never_says_nothing_was_sent(
+    lab, monkeypatch, fails
+):
+    from alysis_code.ide.managed_browser import BrowserValidationError
+
+    observation = lab.call()
+    view = observation["page_view"]
+    line = next(line.strip() for line in view.splitlines() if '"Όνομα' in line)
+    arguments = {"source_id": observation["source_id"], "node": ref(view, line), "text": "Ada"}
+    browser = lab.browser
+    if fails == "before":
+
+        def refused(*_args, **_kwargs):
+            raise BrowserValidationError("Invalid text.")
+
+        monkeypatch.setattr(browser, "fill", refused)
+    else:
+        original = browser.snapshot
+
+        def snapshot(owner, session_id, **kwargs):
+            if lab.sent("fill"):
+                raise BrowserValidationError("Invalid page state.")
+            return original(owner, session_id, **kwargs)
+
+        monkeypatch.setattr(browser, "snapshot", snapshot)
+    with pytest.raises(BrowserObservationExpired) as failed:
+        lab.call("browser_fill", arguments)
+    # Refused before the text went out: not sent. The page check failing after it: unknown.
+    assert isinstance(failed.value, BrowserNotSent) is (fails == "before")
+
+
+def test_a_computers_report_that_input_went_out_crosses_to_the_host():
+    from alysis_code.bots.cloud_browser import remote_error
+    from alysis_code.bots.cloud_desktop_worker import browser_error_reply
+    from alysis_code.ide.managed_browser import BrowserSecurityError
+
+    sent = BrowserSecurityError("Download did not match one file from the observed page.")
+    sent.input_sent = True
+    for error, crossed in ((sent, True), (BrowserSecurityError("Invalid address."), False)):
+        rebuilt = remote_error(browser_error_reply(error, fatal=False))
+        assert isinstance(rebuilt, BrowserSecurityError)
+        assert getattr(rebuilt, "input_sent", False) is crossed
+
+
+@pytest.mark.parametrize(
+    "step", ["unknown ref", "old page list", "no screenshot", "closed chooser"]
+)
+def test_a_browser_step_refused_before_anything_went_out_says_nothing_was_sent(lab, step):
+    observation = lab.call()
+    source = observation["source_id"]
+    tool, arguments = {
+        "unknown ref": ("browser_fill", {"source_id": source, "node": 99999, "text": "Ada"}),
+        "old page list": ("browser_switch_page", {"source_id": "old", "page_id": "p1"}),
+        "no screenshot": ("browser_visual_click", {"source_id": source, "x": 5, "y": 5}),
+        "closed chooser": ("browser_choose_file", {"source_id": "old", "file_id": "a" * 32}),
+    }[step]
+    with pytest.raises(BrowserNotSent):
+        lab.adapter.call(task(), tool, arguments, token(), approved_origins=(), image_input=True)
+    # Nothing reached the page.
+    assert not any(lab.sent(name) for name in ("fill", "click", "switch_page", "choose_file"))
+
+
+@pytest.mark.parametrize("matches", [True, False])
+def test_a_fill_that_sends_presses_enter_only_once_its_field_shows_the_text(lab, matches):
+    """A field that refused or changed part of the text (a length limit, a mask) is never sent:
+    the step says Enter was not pressed and nothing was sent."""
+    observation = lab.call()
+    node = ref(observation["page_view"], '- textbox "Όνομα"')
+    filled = lab.browser.fill
+
+    def fill(*args, **kwargs):
+        return {**filled(*args, **kwargs), "value_matches": matches}
+
+    lab.browser.fill = fill
+    result = lab.call(
+        "browser_fill",
+        {"source_id": observation["source_id"], "node": node, "text": "Αθηνά", "submit": True},
+    )
+    ((*_, filled_with),) = lab.sent("fill")
+    assert "submit" not in filled_with or filled_with["submit"] is False
+    assert len(lab.sent("press_key")) == (1 if matches else 0)
+    assert result["action"]["submitted"] is matches
+    message = result["action"]["message"]
+    if matches:
+        assert message.startswith("Input was sent once.")
+    else:
+        assert "Enter was not pressed and nothing was sent." in message
+        assert "browser_key" not in message
+    assert_outcome_leads(result)
+
+
+@pytest.mark.parametrize("matches", [True, False])
+def test_typing_that_sends_presses_enter_only_once_its_field_shows_the_text(lab, matches):
+    """Typing the page ignored or changed is never sent, as a fill's isn't."""
+    observation = lab.call()
+    node = ref(observation["page_view"], '- textbox "Όνομα"')
+    typed = lab.browser.type_text
+
+    def type_text(*args, **kwargs):
+        return {**(typed(*args, **kwargs) or {}), "value_matches": matches}
+
+    lab.browser.type_text = type_text
+    result = lab.call(
+        "browser_type",
+        {"source_id": observation["source_id"], "node": node, "text": "東京", "submit": True},
+    )
+    assert len(lab.sent("press_key")) == (1 if matches else 0)
+    assert result["action"]["submitted"] is matches
+    assert ("Enter was not pressed" in result["action"]["message"]) is not matches
+
+
+def test_a_long_dialog_never_comes_before_what_the_step_did(lab):
+    """The receipt's own fields lead and the page's dialog text trails, however long it is."""
+    observation = lab.call()
+    node = ref(observation["page_view"], '- button "Αποστολή"')
+    clicked = lab.browser.click
+
+    def click(*args, **kwargs):
+        question = {"type": "alert", "message": "Ж" * 4096, "accepted": False}
+        return {**(clicked(*args, **kwargs) or {}), "dialogs": [question]}
+
+    lab.browser.click = click
+    result = lab.call("browser_click", {"source_id": observation["source_id"], "node": node})
+    keys = list(result["action"])
+    assert keys[:2] == ["name", "message"]
+    assert keys[-1] == "dialogs_answered"
+    text = mcp_content({"result": result})[-1]["text"]
+    assert text.index('"message"') < text.index("ЖЖЖ")
+
+
+@pytest.mark.parametrize(("submit", "expected"), [(False, False), (True, True)])
+def test_a_typing_step_says_in_its_structured_content_whether_it_sent(lab, submit, expected):
+    from alysis_code.owl_computer.mcp_server import mcp_structured
+
+    observation = lab.call()
+    node = ref(observation["page_view"], '- textbox "Όνομα"')
+    result = lab.call(
+        "browser_type",
+        {"source_id": observation["source_id"], "node": node, "text": "Αθηνά", "submit": submit},
+    )
+    assert mcp_structured({"result": result})["submitted"] is expected
+    assert "submitted" not in (mcp_structured({"result": lab.call()}) or {})

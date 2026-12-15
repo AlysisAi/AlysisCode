@@ -42,7 +42,7 @@ UNREADABLE_FRAME = "unreadable_frame"
 HOST_EFFECTS = (*PERSON_EFFECTS, UNREADABLE_FRAME)
 
 # Tools that only put a value into their target (typing, filling, choosing an option or a file):
-# they never activate it, though a fill may press Enter after it (``submit``). Every other acting
+# they never activate it, though typing or a fill may press Enter after it (``submit``). Every other acting
 # tool (click, check, drag, a key or a key chord) activates its target as a click does, so on a
 # submit control it sends the control's form. A new acting tool that only enters a value is
 # listed here; one that presses keys exposes them as ``key`` (Enter and Space submit).
@@ -105,6 +105,8 @@ _SINGLE_LINE_TYPES = frozenset(
 )
 _FORM_ASSOCIATED = frozenset({"BUTTON", "INPUT", "SELECT", "TEXTAREA", "FIELDSET", "OUTPUT"})
 _CONTROLS = frozenset({"BUTTON", "INPUT", "SELECT", "TEXTAREA"})
+# The controls that hold a value a step can send.
+_FIELDS = frozenset({"INPUT", "SELECT", "TEXTAREA"})
 # Inputs that block implicit submission when a form has no submit button and more than one of them
 # (HTML: "field that blocks implicit submission").
 _BLOCKING_TYPES = frozenset(
@@ -313,6 +315,117 @@ def structural_effects(
     }
 
 
+# What a control is and does, by its own attributes. How it looks (style, class) and the state
+# that scripts keep on it (data-*, aria state) change while a page is live and are left out.
+_IDENTITY_ATTRIBUTES = frozenset(
+    {
+        "accept",
+        "action",
+        "alt",
+        "aria-label",
+        "aria-labelledby",
+        "contenteditable",
+        "disabled",
+        "download",
+        "enctype",
+        "for",
+        "form",
+        "formaction",
+        "formenctype",
+        "formmethod",
+        "formnovalidate",
+        "formtarget",
+        "href",
+        "method",
+        "multiple",
+        "name",
+        "ping",
+        "readonly",
+        "rel",
+        "role",
+        "src",
+        "target",
+        "title",
+        "type",
+    }
+)
+# As much of an element's own text as an approval can name; the card shows less.
+_BASIS_TEXT_CHARS = 1000
+
+
+def approval_basis(
+    data: dict, backend_node_id: int, name: str, args: Any, *, document: int = 0
+) -> dict | None:
+    """What an approval of ``name`` on the element ``backend_node_id`` rests on, read from a DOM
+    snapshot like structural_effects: the document's address, what the element is (its tag, its
+    identifying attributes and its own text), what the page's structure says the step does, and
+    what the element's form would send (each control's identity, value and whether it is
+    chosen; a field the step types into gets its value from the step). A live page that changes
+    elsewhere while the person decides (a clock, an advert, a feed, an animated style) keeps the
+    same basis; a page where any of these changed does not. None when the element is gone.
+    """
+    page = _Document(data, document)
+    target = page.find(backend_node_id)
+    if target is None:
+        return None
+    nodes = page.nodes
+    kinds, texts = nodes.get("nodeType", ()), nodes.get("nodeValue", ())
+    checked = set(nodes.get("inputChecked", {}).get("index", ()))
+    selected = set(nodes.get("optionSelected", {}).get("index", ()))
+    entry = name in ENTRY_TOOLS
+
+    def identity(index: int) -> dict[str, str]:
+        return {
+            key: value for key, value in page.attrs(index).items() if key in _IDENTITY_ATTRIBUTES
+        }
+
+    def control(index: int) -> tuple:
+        if entry and index == target:
+            return (page.tag(index), identity(index))
+        value = page.text(page.values[index]) if index in page.values else None
+        chosen = (
+            sorted(i for i in page.form_members(index) if i in selected and i != index)
+            if page.tag(index) == "SELECT"
+            else []
+        )
+        return (
+            page.tag(index),
+            identity(index),
+            page.attrs(index).get("value") if value is None else value,
+            index in checked,
+            tuple(page.attrs(i).get("value", "") for i in chosen),
+        )
+
+    words: list[str] = []
+    for index in sorted(page.form_members(target)):
+        if index != target and index < min(len(kinds), len(texts)) and kinds[index] == 3:
+            words.append(page.text(texts[index]))
+            if sum(map(len, words)) > _BASIS_TEXT_CHARS:
+                break
+    form = page.form_owner(target)
+    shown = set(page.document.get("layout", {}).get("nodeIndex", ()))
+    return {
+        "url": page.url,
+        "target": (
+            page.tag(target),
+            # Shown: an element the page hid or took off its layout is not the one approved.
+            target in shown,
+            identity(target),
+            " ".join("".join(words).split())[:_BASIS_TEXT_CHARS],
+        ),
+        "effects": structural_effects(data, backend_node_id, name, args, document=document),
+        "form": [control(index) for index in page.form_controls(form)] if form is not None else [],
+        # Every field shown in the element's document, in a form or not: a step can send any of
+        # them, so one added, removed or changed while the person decides changes the step (a
+        # card form that gains a field). A live page's clock, adverts and feeds are no fields.
+        "fields": [
+            control(index)
+            for index in range(len(page.parents))
+            if page.tag(index) in _FIELDS and index in shown
+        ],
+    }
+
+
 def stays_on_page(
     data: dict, backend_node_id: int, name: str, args: Any, *, document: int = 0
 ) -> bool:
@@ -354,7 +467,8 @@ def stays_on_page(
         if page.plain_link(target):
             return True
     filling = name in {"browser_type", "browser_fill"}
-    enter = key == "Enter" or (name == "browser_fill" and getattr(args, "submit", False) is True)
+    # Typing or a fill that presses Enter after it (``submit``) sends the form as Enter does.
+    enter = key == "Enter" or (filling and getattr(args, "submit", False) is True)
     if filling and not enter and page.search_field(target):
         return True
     form = page.form_owner(target)

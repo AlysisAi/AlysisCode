@@ -1,0 +1,508 @@
+"""Reviewed operation metadata and the draft boundary, without any connector dispatch."""
+
+from dataclasses import FrozenInstanceError
+
+import pytest
+
+from alysis_code.acp.owl_drafts import OwlDrafts
+from alysis_code.acp.owl_operations import parse_owl_operation
+from tests.test_acp_agent import _decision_prompt, _owl_events, _wait_owl_event
+from tests.test_acp_agent import host_for as _host_fixture
+from tests.test_acp_resume_continuity import _offline as _offline
+from tests.test_owls_failures import _turn_event_validator
+
+host_for = _host_fixture
+
+REVISION = "ab" * 32
+BASE = {"v": 1, "revision": REVISION}
+CHAT = {
+    "channel": "message",
+    "kind": "message",
+    "bodyField": "body",
+    "targetFields": ["chatId"],
+    "reviewable": True,
+}
+
+
+def _delivery(**fields):
+    operation = parse_owl_operation({**BASE, "delivery": {**CHAT, **fields}})
+    assert operation and operation.delivery
+    return operation.delivery
+
+
+def _command(draft, action, **args):
+    return {"type": action, "draftId": draft["draftId"], "version": draft["version"], **args}
+
+
+def test_descriptor_is_an_immutable_snapshot():
+    fields = ["teamId", "channelId"]
+    op = parse_owl_operation(
+        {**BASE, "risk": "public", "delivery": {**CHAT, "targetFields": fields}}
+    )
+    fields.clear()
+    assert op.revision == REVISION and op.risk == "public"
+    assert op.delivery.body_field == "body" and op.delivery.target_fields == ("teamId", "channelId")
+    with pytest.raises(FrozenInstanceError):
+        op.delivery.reviewable = False
+    with pytest.raises(FrozenInstanceError):
+        op.revision = "cc" * 32
+    assert parse_owl_operation(BASE).delivery is None
+    for risk in ("destructive", "security", "public", "purchase", "warning"):
+        assert parse_owl_operation({**BASE, "risk": risk}).risk == risk
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"v": True},
+        {"v": 1.0},
+        {"v": 2},
+        {"revision": REVISION.upper()},
+        {"revision": REVISION[:-1]},
+        {"revision": REVISION + "\n"},
+        {"approval": "person"},
+        {"risk": None},
+        {"risk": "read"},
+        {"risk": []},
+        {"delivery": None},
+        {"delivery": True},
+        {"delivery": {}},
+    ],
+)
+def test_bad_operation_is_unusable(changes):
+    assert parse_owl_operation({**BASE, **changes}) is None
+    assert parse_owl_operation({"v": 1}) is None
+    assert parse_owl_operation([]) is None
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"reviewable": 1},
+        {"channel": "sms"},
+        {"kind": "forward"},
+        {"kind": "email"},
+        {"bodyField": "body\n"},
+        {"bodyField": "a.b"},
+        {"bodyField": "x" * 129},
+        {"bodyField": False},
+        {"targetFields": "to"},
+        {"targetFields": []},
+        {"targetFields": [""]},
+        {"targetFields": [{}]},
+        {"targetFields": ["a\u200bb"]},
+        {"targetFields": ["body"]},
+        {"targetFields": ["__proto__"]},
+        {"targetFields": ["USER", "user"]},
+        {"targetFields": ["ｂｏｄｙ"]},
+        {"targetFields": ["a", "a"]},
+        {"targetFields": [f"x{i}" for i in range(50)]},
+        {"sendable": True},
+    ],
+)
+def test_malformed_ambiguous_or_extended_delivery_is_unusable(fields):
+    assert parse_owl_operation({**BASE, "delivery": {**CHAT, **fields}}) is None
+
+
+@pytest.mark.parametrize(
+    ("name", "fields", "targets", "expected"),
+    [
+        ("send_chat_message", {}, {"chatId": "19:123@thread.v2"}, ["19:123@thread.v2"]),
+        (
+            "send_channel_message",
+            {"targetFields": ["teamId", "channelId"]},
+            {"channelId": "频道", "teamId": "Ομάδα"},
+            ["Ομάδα", "频道"],
+        ),
+        (
+            "forward_email",
+            {"targetFields": ["接收人", "频道"], "bodyField": "κείμενο"},
+            {"接收人": "山田", "频道": "二"},
+            ["山田", "二"],
+        ),
+        (
+            "send_message",
+            {"channel": "email", "kind": "email", "targetFields": ["to"]},
+            {"to": "a@example.test"},
+            ["a@example.test"],
+        ),
+        (
+            "x17",
+            {
+                "targetFields": ["παραλήπτες"],
+                "bodyField": "正文",
+                "channel": "email",
+                "kind": "reply",
+            },
+            {"παραλήπτες": ["a@example.test", "b@example.test"]},
+            ["a@example.test", "b@example.test"],
+        ),
+    ],
+)
+def test_review_and_edit_exact_declared_fields(host_for, name, fields, targets, expected):
+    delivery = _delivery(**fields)
+    original = "Πρώτη γραμμή.\n文。 2 < 3 & 4 > 1 می\u200cروم क्\u200dष 👨‍👩‍👧‍👦"
+    edited = "Αλλαγή。\n次の行 یاد\u200cگیری क्\u200cष 👩🏿‍🔬"
+    args = {**targets, delivery.body_field: original}
+    dispatched = []
+
+    def turn(session, message, token):
+        drafts = session.surface.owl_drafts
+        identity, result = drafts.wait(name, "Mail label", args, delivery=delivery)
+        assert drafts.begin_dispatch(identity)
+        assert not drafts.begin_dispatch(identity)
+        dispatched.append(result)
+        drafts.report(identity, "sent")
+        return 0
+
+    host = host_for(turn)
+    sid, prompt = _decision_prompt(host, "draft")
+
+    def command(draft, action, **kwargs):
+        return host.call(
+            "_alysis/owls/command",
+            {"sessionId": sid, "turnId": "draft", "command": _command(draft, action, **kwargs)},
+        )["accepted"]
+
+    first = _wait_owl_event(host, "draft.created")
+    assert first["body"] == original and first.get("sendable", True)
+    assert not command(first, "draft.send", version=True)
+    assert not command(first, "draft.edit", body="bad\u202e")
+    assert not command(first, "draft.edit", body="<b>edited</b>")
+    assert not command(first, "draft.edit", body="authorization: Bearer " + "x" * 24)
+    assert not command(first, "draft.edit", body=edited, to="other")
+    assert command(first, "draft.edit", body=edited)
+    assert not command(first, "draft.send")
+    new = host.out.wait_for(
+        lambda m: (
+            m.get("params", {}).get("update", {}).get("event", {}).get("replaces")
+            == first["draftId"]
+        )
+    )["params"]["update"]["event"]
+    for event in (first, new):
+        _turn_event_validator().validate(event)
+        assert event["channel"] == delivery.channel and event["kind"] == delivery.kind
+        assert event["to"] == expected and event["from"] == "Mail label"
+    assert new["body"] == edited and new["version"] == 2 and not dispatched
+    assert command(new, "draft.send")
+    assert not command(new, "draft.send")
+    host.out.wait_for(lambda m: m.get("id") == prompt)
+    assert dispatched == [{**targets, delivery.body_field: edited}]
+    assert args[delivery.body_field] == original
+    assert _owl_events(host, sid)[-1]["proof"] == [
+        {"kind": "messageDelivery", "ref": new["draftId"]}
+    ]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"subject": "x"},
+        {"is_html": False},
+        {"html": "<p>x</p>"},
+        {"attachments": []},
+        {"bcc": "other"},
+        {"other": None},
+        {"chatId": "x\ny"},
+        {"chatId": " x"},
+        {"chatId": ["x", None]},
+        {"chatId": []},
+        {"chatId": {"id": "a"}},
+        {"chatId": ""},
+        {"chatId": "x" * 1025},
+        {"chatId": ["x"] * 101},
+        {"body": None},
+        {"body": " "},
+        {"body": "\u202eabc"},
+        {"body": "x" * 24001},
+        {"body": "<p>Text</p>"},
+        {"body": "<\u200dp>Text"},
+        {"body": "Hello<!--hidden-->"},
+        {"body": "<![bogus]>"},
+        {"body": "a\x00b"},
+        {"body": ["a"]},
+    ],
+)
+def test_typed_review_rejects_opaque_inputs_even_if_legacy_would_allow(args):
+    drafts = OwlDrafts()
+    held = []
+
+    def publish(event):
+        if event["stage"] == "draft":
+            held.append(event)
+            assert event["sendable"] is False
+            assert event["body"] == "" and event["to"] == []
+            assert not drafts.command(_command(event, "draft.send"))
+            assert not drafts.command(_command(event, "draft.edit", body="Updated"))
+            assert drafts.command(_command(event, "draft.discard"))
+
+    drafts.begin(publish, show_held=True)
+    assert (
+        drafts.wait(
+            "send_message", "Chat", {"chatId": "42", "body": "Hi", **args}, delivery=_delivery()
+        )
+        is None
+    )
+
+    assert len(held) == 1
+
+
+@pytest.mark.parametrize(
+    "change", ["forward", "approval", "missing", "partial", "redacted", "unparsed"]
+)
+def test_typed_wait_has_no_word_or_raw_metadata_fallback(change):
+    drafts = OwlDrafts()
+    args = {"to": "Alice", "body": "hello"}
+    delivery = _delivery(targetFields=["to"], reviewable=change != "forward")
+    if change == "missing":
+        delivery = _delivery(targetFields=["actual"])
+    if change == "partial":
+        delivery = _delivery(targetFields=["to", "other"])
+    if change == "redacted":
+        args["body"] = "authorization: Bearer " + "x" * 24
+    if change == "unparsed":
+        delivery = {**CHAT, "targetFields": ["to"]}
+    held = []
+
+    def publish(event):
+        if event["stage"] == "draft":
+            held.append(event)
+            assert event.get("sendable") is False
+            assert drafts.command(_command(event, "draft.discard"))
+
+    drafts.begin(publish, show_held=True)
+    assert (
+        drafts.wait(
+            "send_email", "mail", args, delivery=delivery, separate_approval=change == "approval"
+        )
+        is None
+    )
+    assert len(held) == (0 if change in {"redacted", "unparsed"} else 1)
+
+
+@pytest.mark.parametrize("role", ["body", "edit", "sender", "recipient"])
+@pytest.mark.parametrize("text", ["می\u200cروم", "क्\u200dष", "क्\u200cष", "👨‍👩‍👧‍👦", "👩🏿‍🔬"])
+def test_joined_text_survives_review_and_dispatch_exactly(role, text):
+    drafts = OwlDrafts()
+    app = text if role == "sender" else "Chat"
+    target = text if role == "recipient" else "19:abc@thread.v2"
+    original = text if role == "body" else "Original"
+    edited = text if role == "edit" else "Edited"
+    args = {"chatId": target, "body": original}
+
+    def publish(event):
+        if event["stage"] != "draft":
+            return
+        assert event["from"] == app and event["to"] == [target]
+        if event["version"] == 1:
+            assert event["body"] == original
+            assert drafts.command(_command(event, "draft.edit", body=edited))
+        else:
+            assert event["body"] == edited
+            assert drafts.command(_command(event, "draft.send"))
+
+    drafts.begin(publish)
+    result = drafts.wait("x", app, args, delivery=_delivery())
+    assert result is not None
+    assert result[1] == {"chatId": target, "body": edited}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "\u200d",
+        "\u200c ",
+        "a\u200bb",
+        "a\u202eb",
+        "a\u2066b",
+        "a\ufeffb",
+        "a\u2060b",
+        "a\u00adb",
+        "a\u200fb",
+        "authoriza\u200dtion: Be\u200carer " + "x" * 24,
+    ],
+)
+def test_hidden_controls_still_block_bodies_edits_and_labels(value):
+    drafts = OwlDrafts()
+
+    def publish(event):
+        assert event["stage"] == "draft" and event["body"] == "Original"
+        assert not drafts.command(_command(event, "draft.edit", body=value))
+        assert drafts.command(_command(event, "draft.send"))
+
+    drafts.begin(publish)
+    args = {"chatId": "42", "body": "Original"}
+    assert drafts.wait("x", "Chat", {**args, "body": value}, delivery=_delivery()) is None
+    assert drafts.wait("x", value, args, delivery=_delivery()) is None
+    assert drafts.wait("x", "Chat", {**args, "chatId": value}, delivery=_delivery()) is None
+    assert drafts.wait("x", "Chat", args, delivery=_delivery())[1] == args
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["19:abc\u200d123@thread.v2", "19:a\u200cb", "abc\u200d", "\u200cabc", "a\u200db@example.test"],
+)
+def test_invisible_changes_to_opaque_destination_are_held(target):
+    drafts = OwlDrafts()
+    drafts.begin(lambda event: pytest.fail("unreviewable target"))
+    assert drafts.wait("x", "Chat", {"chatId": target, "body": "hi"}, delivery=_delivery()) is None
+
+
+def test_typed_review_does_not_dispatch_mutated_targets_or_retry_a_different_payload(monkeypatch):
+    drafts = OwlDrafts()
+    args = {"to": ["Α", "Β"], "body": "hello"}
+
+    def publish(event):
+        if event["stage"] == "draft":
+            args["to"].append("other")
+            args["hidden"] = "extra"
+            assert drafts.command(_command(event, "draft.send"))
+
+    drafts.begin(publish)
+    identity, result = drafts.wait("x", "Chat", args, delivery=_delivery(targetFields=["to"]))
+    assert result == {"to": ["Α", "Β"], "body": "hello"}
+    assert drafts.begin_dispatch(identity)
+    monkeypatch.setattr(drafts._changed, "wait", lambda *_: pytest.fail("unexpected retry"))
+    result["to"].append("other")
+    assert drafts.retry(identity, result) is None
+    assert drafts.cancel() == (identity, "uncertain")
+    assert drafts.retry(identity, {"to": ["Α", "Β"], "body": "hello"}) is None
+
+
+def test_typed_stop_before_dispatch_invalidates_send():
+    drafts = OwlDrafts()
+    drafts.begin(lambda event: drafts.command(_command(event, "draft.send")))
+    identity, _ = drafts.wait("x", "Chat", {"chatId": "42", "body": "hi"}, delivery=_delivery())
+    assert drafts.cancel() is None
+    assert not drafts.begin_dispatch(identity)
+
+
+def test_held_only_descriptor_never_guesses_payload_fields():
+    held = {"channel": "message", "kind": "reply", "reviewable": False}
+    op = parse_owl_operation({**BASE, "delivery": held})
+    assert op.delivery.body_field is None and op.delivery.target_fields == ()
+    for change in (
+        {"reviewable": True},
+        {"targetFields": ["to"]},
+        {"bodyField": "body"},
+        {"unknown": 1},
+    ):
+        assert parse_owl_operation({**BASE, "delivery": {**held, **change}}) is None
+    drafts = OwlDrafts()
+    events = []
+
+    def publish(event):
+        if event["stage"] == "draft":
+            events.append(event)
+            assert event["kind"] == "reply" and event["sendable"] is False
+            assert event["body"] == "" and event["to"] == []
+            assert not drafts.command(_command(event, "draft.send"))
+            assert drafts.command(_command(event, "draft.discard"))
+
+    args = {"to": "Alice", "body": "not for display"}
+    drafts.begin(publish, show_held=True)
+    assert drafts.wait("reply", "Miro", args, delivery=op.delivery) is None
+    assert len(events) == 1
+    assert drafts.wait("reply", "Miro", args, delivery=None) is None
+    assert len(events) == 1
+
+
+def test_stale_report_cannot_clear_typed_review_or_enable_unsafe_edits():
+    drafts = OwlDrafts()
+    events = []
+
+    def publish(event):
+        events.append(event)
+        if event["stage"] == "draft":
+            drafts.report("previous-draft", "sent")
+            assert not drafts.command(_command(event, "draft.edit", body="<b>new</b>"))
+            assert drafts.command(_command(event, "draft.send"))
+
+    drafts.begin(publish)
+    identity, _ = drafts.wait("x", "Chat", {"chatId": "42", "body": "hi"}, delivery=_delivery())
+    assert len(events) == 1
+    assert drafts.begin_dispatch(identity)
+    drafts.report("previous-draft", "sent")
+    assert drafts.cancel() == (identity, "uncertain")
+
+
+def test_confirmed_non_dispatch_requires_fresh_send_for_same_destination():
+    drafts = OwlDrafts()
+    cards = []
+
+    def publish(event):
+        if event["stage"] == "draft":
+            cards.append(event)
+            assert drafts.command(_command(event, "draft.send"))
+        elif event.get("retrying"):
+            assert not drafts.begin_dispatch(event["id"])
+            assert drafts.command(_command(cards[0], "draft.edit", body="Αλλαγή"))
+
+    drafts.begin(publish)
+    identity, args = drafts.wait("x", "Chat", {"chatId": "42", "body": "hi"}, delivery=_delivery())
+    assert drafts.begin_dispatch(identity)
+    retry, edited = drafts.retry(identity, args)
+    assert retry != identity and edited == {"chatId": "42", "body": "Αλλαγή"}
+    assert not drafts.begin_dispatch(identity)
+    assert drafts.begin_dispatch(retry)
+
+
+def test_old_waiter_returns_after_stop_and_new_turn(monkeypatch):
+    drafts = OwlDrafts()
+
+    def new_turn(*_):
+        assert drafts.cancel() is None
+        drafts.begin(lambda event: None)
+        monkeypatch.setattr(drafts._changed, "wait", lambda *_: pytest.fail("stale waiter"))
+
+    drafts.begin(lambda event: None)
+    monkeypatch.setattr(drafts._changed, "wait", new_turn)
+    assert drafts.wait("x", "Chat", {"chatId": "42", "body": "hi"}, delivery=_delivery()) is None
+
+
+@pytest.mark.parametrize(
+    ("name", "app", "extra"),
+    [
+        ("send_message", "Email", {}),
+        ("send_message", "Correo", {}),
+        ("send_email", "电子邮件", {}),
+        ("replyToMessage", "Correo", {}),
+        ("forward_email", "Correo", {}),
+        ("sendEmail", "电子邮件", {"attachments": ["a.pdf"]}),
+    ],
+)
+def test_unverified_draft_labels_preserve_review_fields(host_for, name, app, extra):
+    fields = {
+        "from": "Ανθή",
+        "to": ["山田"],
+        "cc": ["Ζωή"],
+        "bcc": ["نور"],
+        "subject": "Agenda",
+        "body": "一緒に確認しましょう。",
+    }
+    args = {**fields, "extra_recipients": ["Éva"], **extra}
+    results = []
+
+    def turn(session, message, token):
+        results.append(session.surface.owl_drafts.wait(name, app, args))
+        return 0
+
+    host = host_for(turn)
+    sid, prompt = _decision_prompt(host, "draft")
+    card = _wait_owl_event(host, "draft.created")
+
+    def command(action, **changes):
+        return host.call(
+            "_alysis/owls/command",
+            {"sessionId": sid, "turnId": "draft", "command": _command(card, action, **changes)},
+        )["accepted"]
+
+    assert not command("draft.send")
+    assert not command("draft.edit", body="Edit")
+    assert command("draft.discard")
+    host.out.wait_for(lambda m: m.get("id") == prompt)
+    assert results == [None]
+    _turn_event_validator().validate(card)
+    assert card["channel"] == card["kind"] == "message"
+    assert card["sendable"] is False
+    assert {key: card[key] for key in fields} == {**fields, "to": ["山田", "Éva"]}

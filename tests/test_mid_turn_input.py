@@ -957,7 +957,7 @@ def test_shift_left_does_not_recall_a_pending_steer(
 @pytest.mark.parametrize(
     "path",
     [
-        "docs/architecture.md",
+        "docs/cli-architecture.md",
         "docs/personas.md",
         "docs/personas_manual_qa.md",
         "docs/quickstart.md",

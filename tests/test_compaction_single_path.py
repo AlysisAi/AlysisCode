@@ -697,17 +697,18 @@ def test_a_compaction_buys_room_for_many_steps_wherever_it_starts(tmp_path: Path
     finally:
         session.close()
 
-    budget = checks[-1]["budget_tokens"]
-    distance = int(budget * 0.9) - int(budget * 0.7)
+    assert checks[-1]["budget_tokens"] == 37_488
+    window = 40_000
+    distance = int(window * 0.9) - int(window * 0.7)
     step_tokens = estimate_request_tokens(_step(0, size=4000), None)
     assert len(between) >= 3
     # After the first, each compaction comes about a whole distance later.
     assert min(between[1:]) >= int(0.7 * distance / step_tokens)
     started_at = {c["effective_trigger_tokens"] for c in checks}
     if trigger == "as configured":
-        assert started_at == {int(budget * 0.9)}
+        assert started_at == {int(window * 0.9)}
     else:
-        assert max(started_at) < int(budget * 0.9)
+        assert max(started_at) < int(window * 0.9)
     for check in checks:
         assert check["cut_to_tokens"] == min(
             check["target_tokens"],
