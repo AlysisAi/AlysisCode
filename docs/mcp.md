@@ -152,6 +152,62 @@ project overrides. Free-tier rate limits can also prevent calls; wait before
 retrying according to the server response. Remove the `parallel` entry or set
 `"enabled": false` to disable it.
 
+## SpecStream Search MCP example
+
+[SpecStream](https://specstream.ai/docs/mcp) provides web search and page extraction
+over a remote Streamable HTTP MCP server. Each search result carries its source URL.
+It needs a SpecStream API key, sent as a Bearer token.
+
+Merge the `specstream` server from
+[`examples/specstream-search-mcp.json`](examples/specstream-search-mcp.json) into the
+`servers` object in your **user MCP file** (see [Config Files](#config-files)
+for your platform's location), retaining your other servers. If you have no MCP
+config yet, you can use the example as the whole file:
+
+```json
+{
+  "schema_version": 1,
+  "servers": {
+    "specstream": {
+      "transport": "http",
+      "url": "https://api.specstream.ai/mcp?tools=search",
+      "headers": {
+        "Authorization": "Bearer ${SPECSTREAM_API_KEY}"
+      },
+      "trust": "explicit",
+      "enabled_in": ["interactive_chat", "one_shot"],
+      "allowed_tools": ["search_web", "read_pages"]
+    }
+  }
+}
+```
+
+Set `SPECSTREAM_API_KEY` in the environment that starts Alysis. The key stays out of
+the config file and is expanded into the `Authorization` header at runtime. The
+`?tools=search` query limits the server to its search tools, and `allowed_tools`
+narrows them to `search_web` and `read_pages`.
+Connection details belong in user config; project config cannot add this server.
+This opt-in server leaves the built-in `web_search` and your model settings unchanged.
+
+Check the connection from your workspace, then start a new session:
+
+```bash
+alysis-code mcp status
+alysis-code chat
+```
+
+Status should show `specstream` with `loaded:2` tools. In a write-capable session,
+ask: "Use `mcp__specstream__search_web` to find the official Python venv documentation,
+then use `mcp__specstream__read_pages` to read it and explain how to create a virtual
+environment." These aliases distinguish the MCP tools from the built-in web tools.
+The same server is available to `alysis-code run`; it is not exposed in readonly
+sessions or subagents.
+
+If status reports a startup warning, check that `SPECSTREAM_API_KEY` is set and
+valid; the server rejects an invalid key with HTTP 401. Also check network access to
+the endpoint and any project overrides. Remove the `specstream` entry or set
+`"enabled": false` to disable it.
+
 ## Project Overrides
 
 Project config can narrow an existing user server:
