@@ -193,8 +193,7 @@ export const BACKEND_ACTIONS: readonly BackendActionMetadata[] = [
   action("doctor.providers", "healthDiagnostics", "Provider Diagnostics", "Show provider diagnostics without exposing secrets.", [], ["doctor.providers"], false, false, false, "none"),
   action("doctor.bundle", "healthDiagnostics", "Doctor Bundle", "Create a redacted diagnostic bundle payload.", [], ["doctor.bundle"], false, false, false, "none"),
   action("sandbox.doctor", "healthDiagnostics", "Sandbox Doctor", "Run structured sandbox diagnostics.", [], ["sandbox.doctor"], false, false, false, "sandbox-doctor"),
-  action("sandbox.setup", "healthDiagnostics", "Sandbox Setup", "Set up the configured sandbox runtime after explicit confirmation.", [], ["sandbox.setup"], true, true, false, "sandbox-setup", true),
-  action("sandbox.pull", "healthDiagnostics", "Pull Sandbox Images", "Pull sandbox images after explicit confirmation.", [], ["sandbox.pull"], true, true, false, "sandbox-pull", true),
+  action("sandbox.setup", "healthDiagnostics", "Sandbox Setup", "Check the configured sandbox runtime after explicit confirmation.", [], ["sandbox.setup"], true, true, false, "sandbox-setup", true),
   action("update.check", "healthDiagnostics", "Check for Updates", "Check cached update status, with online checks only by explicit selection.", ["/update"], ["update.check"], false, false, false, "update-check")
 ] as const;
 

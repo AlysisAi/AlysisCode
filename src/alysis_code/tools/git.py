@@ -11,7 +11,7 @@ from typing import Any
 
 from ..command_text import command_text
 from ..diff_paths import iter_patch_paths, parse_diff_git_line
-from ..git_safe import build_git_process_env
+from ..git_safe import build_git_cmd, build_git_process_env
 from ..host_file_handles import open_host_file_read
 from .errors import GitDirectoryAccessError, GitError
 from .fs import (
@@ -50,9 +50,12 @@ def _run_git(
     input_s: str | None = None,
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    # Index writes (read-tree, add, apply --index) run hooks such as
+    # post-index-change; the shared command turns the project's hooks off.
+    command = build_git_cmd(root, ["--no-pager", *args], env=env)
     try:
         completed = subprocess.run(
-            ["git", "--no-pager", "-C", str(root), *args],
+            command,
             cwd=os.fspath(root),
             input=input_s.encode("utf-8") if input_s is not None else None,
             **({} if input_s is not None else {"stdin": subprocess.DEVNULL}),

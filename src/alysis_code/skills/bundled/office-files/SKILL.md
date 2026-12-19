@@ -6,7 +6,7 @@ uses_tools: [capability_status, shell_run, asset_view]
 
 Use when: The requested result is reading, creating, or editing a named saved Word, Excel, or PowerPoint file, in any language.
 
-Do not use when: The task is only conceptual, requires unsupported app behavior or an unsaved current view, or has no identified file. Prefer computer-use only for separately authorized interface work.
+Do not use when: The task is only conceptual, requires unsupported app behavior or an unsaved current view, or has no identified file.
 
 1. Use sufficient already-provided attachment content first. Otherwise check capability_status.office, then use its exact interpreter command through permitted shell_run. Never install or search for alternative converters automatically.
 2. Read references/formats.md. Use describe for the chosen format's exact schema. Inspect the source before editing; carry its source and selection hashes into the edit spec. Choose a new revision filename; never overwrite the original.

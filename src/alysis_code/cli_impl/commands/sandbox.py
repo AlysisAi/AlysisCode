@@ -7,10 +7,10 @@ import typer
 from ...config import ConfigError, load_config
 from ...sandbox_doctor import (
     SandboxDiagnostic,
-    configured_sandbox_images,
+    detect_bubblewrap_install_plan,
     diagnose_sandbox,
     format_sandbox_problem_message,
-    pull_sandbox_images,
+    install_bubblewrap,
     sandbox_env_summary,
 )
 from . import _patchable
@@ -31,9 +31,6 @@ def _sandbox_doctor_table(result: SandboxDiagnostic) -> Table:
     table.add_row("mode", result.configured_mode, "shell_sandbox.mode")
     table.add_row("configured backend", result.configured_backend, "shell_sandbox.backend")
     table.add_row("selected backend", result.selected_backend or "-", "")
-    if result.selected_backend not in {"windows-native", "windows-mxc"}:
-        table.add_row("sandbox image", result.docker_image, "dev shell/verify image")
-        table.add_row("server image", result.server_image, "server worker image")
     for check in result.checks:
         table.add_row(check.name, check.status, check.detail)
     return table
@@ -66,7 +63,6 @@ def _run_sandbox_doctor_command(*, include_smoke: bool, include_env: bool = Fals
         result = _patchable("diagnose_sandbox", diagnose_sandbox)(
             _patchable("load_config", load_config)(),
             include_smoke=include_smoke,
-            include_server_image=True,
         )
     except ConfigError as exc:
         console.print(f"[red]Sandbox config error:[/red] {exc}")
@@ -76,48 +72,16 @@ def _run_sandbox_doctor_command(*, include_smoke: bool, include_env: bool = Fals
         raise typer.Exit(code=1)
 
 
-def _run_sandbox_pull_command(
-    *,
-    images: list[str] | None = None,
-    include_server: bool = True,
-    timeout_s: int = 900,
-) -> None:
-    console = _console()
-    if images:
-        selected_images = tuple(images)
-    else:
-        try:
-            selected_images = _patchable("configured_sandbox_images", configured_sandbox_images)(
-                _patchable("load_config", load_config)(),
-                include_server=include_server,
-            )
-        except ConfigError as exc:
-            console.print(f"[red]Sandbox config error:[/red] {exc}")
-            raise typer.Exit(code=2) from exc
-    result = _patchable("pull_sandbox_images", pull_sandbox_images)(
-        selected_images, timeout_s=timeout_s
-    )
-    if result.error:
-        console.print(f"[red]Sandbox setup failed:[/red] {result.error}")
-        raise typer.Exit(code=1)
-    for item in result.results:
-        status = "pulled" if item.ok else "failed"
-        style = "green" if item.ok else "red"
-        console.print(f"[{style}]{status}[/{style}] {item.image}")
-        if not item.ok and item.output:
-            console.print(item.output)
-    if not result.ok:
-        raise typer.Exit(code=1)
-    _run_sandbox_doctor_command(include_smoke=True, include_env=False)
+def _bubblewrap_missing(result: SandboxDiagnostic) -> bool:
+    return any(check.name == "bubblewrap" and check.status == "missing" for check in result.checks)
 
 
-def _run_sandbox_setup_command(*, pull: bool = True) -> None:
+def _run_sandbox_setup_command(*, install: bool = True) -> None:
     console = _console()
     try:
         result = _patchable("diagnose_sandbox", diagnose_sandbox)(
             _patchable("load_config", load_config)(),
             include_smoke=False,
-            include_server_image=True,
         )
     except ConfigError as exc:
         console.print(f"[red]Sandbox config error:[/red] {exc}")
@@ -125,12 +89,21 @@ def _run_sandbox_setup_command(*, pull: bool = True) -> None:
     if result.ready:
         _print_sandbox_diagnostic(console=console, result=result)
         return
-    if pull and result.can_pull:
-        console.print("[bold]Downloading Alysis Code sandbox images...[/bold]")
-        _patchable("_run_sandbox_pull_command", _run_sandbox_pull_command)(include_server=True)
-        return
-    _print_sandbox_diagnostic(console=console, result=result)
-    raise typer.Exit(code=1)
+    plan = (
+        _patchable("detect_bubblewrap_install_plan", detect_bubblewrap_install_plan)()
+        if install and _bubblewrap_missing(result)
+        else None
+    )
+    if plan is None:
+        _print_sandbox_diagnostic(console=console, result=result)
+        raise typer.Exit(code=1)
+    console.print(f"[bold]Installing bubblewrap ({plan.display})...[/bold]")
+    console.print("[dim]You may be prompted for your sudo password.[/dim]")
+    installed = _patchable("install_bubblewrap", install_bubblewrap)(plan=plan)
+    if not installed.ok:
+        console.print(f"[red]Bubblewrap install did not complete:[/red] {installed.detail}")
+        raise typer.Exit(code=1)
+    _run_sandbox_doctor_command(include_smoke=True, include_env=False)
 
 
 @sandbox_app.command("doctor")
@@ -157,10 +130,10 @@ def sandbox_setup(
         "--native-windows",
         help="Install the experimental native Windows sandbox account and network rules (one UAC prompt).",
     ),
-    pull: bool = typer.Option(
+    install: bool = typer.Option(
         True,
-        "--pull/--no-pull",
-        help="Download missing Docker sandbox images when Docker is ready.",
+        "--install/--no-install",
+        help="Install bubblewrap with the system package manager when it is missing (Linux).",
     ),
 ) -> None:
     """Prepare Alysis Code's safe command runner."""
@@ -184,7 +157,7 @@ def sandbox_setup(
             "Setup completed. Select windows-native with network=off and run alysis sandbox doctor --smoke. This preview is not release-qualified."
         )
         return
-    _run_sandbox_setup_command(pull=pull)
+    _run_sandbox_setup_command(install=install)
 
 
 @sandbox_app.command("native-status")
@@ -237,26 +210,3 @@ def sandbox_recover_native() -> None:
     result = subprocess.run([str(helper), "recover"], check=False)
     if result.returncode:
         raise typer.Exit(code=result.returncode)
-
-
-@sandbox_app.command("pull")
-def sandbox_pull(
-    image: list[str] | None = typer.Option(
-        None,
-        "--image",
-        help="Specific sandbox image to pull. Repeat to pull more than one.",
-    ),
-    include_server: bool = typer.Option(
-        True,
-        "--server/--no-server",
-        help="Also pull the server worker sandbox image.",
-    ),
-    timeout_s: int = typer.Option(
-        900,
-        "--timeout",
-        min=1,
-        help="Per-image Docker pull timeout in seconds.",
-    ),
-) -> None:
-    """Download Alysis Code's Docker sandbox image(s)."""
-    _run_sandbox_pull_command(images=image, include_server=include_server, timeout_s=timeout_s)

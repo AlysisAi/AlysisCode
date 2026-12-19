@@ -116,10 +116,8 @@ from ..provider_telemetry import (
 )
 from ..runtime_kind import RuntimeKind
 from ..sandbox_doctor import (
-    configured_sandbox_images,
     diagnose_sandbox,
     format_sandbox_problem_message,
-    pull_sandbox_images,
 )
 from ..session_metrics import score_session_log
 from ..session_store import (
@@ -239,7 +237,6 @@ MANAGEMENT_METHODS = (
     "doctor.bundle",
     "sandbox.doctor",
     "sandbox.setup",
-    "sandbox.pull",
     "update.check",
     "report.create",
     "mcp.status",
@@ -1256,7 +1253,7 @@ def _doctor_summary(_params: dict[str, Any], _request_id: RequestId) -> dict[str
     api_key = resolve_api_key(cfg)
     web_search = resolve_web_search_runtime_status(cfg=cfg, api_key=api_key.key)
     try:
-        sandbox = diagnose_sandbox(cfg, include_smoke=False, include_server_image=False)
+        sandbox = diagnose_sandbox(cfg, include_smoke=False)
         sandbox_payload: dict[str, Any] = {
             "ready": sandbox.ready,
             "status": sandbox.status,
@@ -1343,39 +1340,16 @@ def _doctor_bundle(_params: dict[str, Any], _request_id: RequestId) -> dict[str,
     }
 
 
-def _sandbox_pull(params: dict[str, Any], _request_id: RequestId) -> dict[str, Any]:
-    cfg = load_config()
-    images = _string_list_param(params.get("images"))
-    if not images:
-        images = list(
-            configured_sandbox_images(
-                cfg,
-                include_server=_optional_bool(params, "include_server", default=True),
-            )
-        )
-    result = pull_sandbox_images(
-        images,
-        timeout_s=_positive_int(params, "timeout_s", default=900, upper=3600),
-    )
-    return {"result": _dataclass_payload(result), "changed": True}
-
-
 def _sandbox_setup(params: dict[str, Any], _request_id: RequestId) -> dict[str, Any]:
+    # Nothing to download: every sandbox is built into the system or, on Linux, is the
+    # bubblewrap package, which needs the user's own package manager and password.
+    del params
     cfg = load_config()
-    diagnostic = diagnose_sandbox(cfg, include_smoke=False, include_server_image=True)
-    pull_result = None
-    if (
-        not diagnostic.ready
-        and diagnostic.can_pull
-        and _optional_bool(params, "pull", default=True)
-    ):
-        pull_result = pull_sandbox_images(configured_sandbox_images(cfg, include_server=True))
-        diagnostic = diagnose_sandbox(cfg, include_smoke=True, include_server_image=True)
+    diagnostic = diagnose_sandbox(cfg, include_smoke=False)
     return {
         "diagnostic": _dataclass_payload(diagnostic),
-        "pull_result": _dataclass_payload(pull_result) if pull_result is not None else None,
         "message": format_sandbox_problem_message(diagnostic),
-        "changed": pull_result is not None,
+        "changed": False,
     }
 
 
@@ -3351,7 +3325,6 @@ _HANDLERS: dict[str, Callable[[dict[str, Any], RequestId], dict[str, Any]]] = {
     "doctor.providers.live": _doctor_providers_live,
     "doctor.bundle": _doctor_bundle,
     "sandbox.setup": _sandbox_setup,
-    "sandbox.pull": _sandbox_pull,
     "update.check": _update_check,
     "report.create": _report_create,
     "mcp.status": _mcp_status,

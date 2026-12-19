@@ -118,30 +118,6 @@ def git_path(root: Path, pathspec: str) -> Path:
     return path
 
 
-def ensure_info_exclude_entries(root: Path, entries: list[str]) -> Path:
-    exclude_path = git_path(root, "info/exclude")
-    exclude_path.parent.mkdir(parents=True, exist_ok=True)
-
-    normalized_entries = [entry.strip() for entry in entries if entry.strip()]
-    if not normalized_entries:
-        return exclude_path
-
-    if exclude_path.exists():
-        raw_lines = exclude_path.read_text(encoding="utf-8").splitlines()
-    else:
-        raw_lines = []
-
-    existing = {line.strip() for line in raw_lines if line.strip()}
-    to_append = [entry for entry in normalized_entries if entry not in existing]
-    if not to_append:
-        return exclude_path
-
-    with exclude_path.open("a", encoding="utf-8", newline="\n") as fh:
-        for entry in to_append:
-            fh.write(entry + "\n")
-    return exclude_path
-
-
 def ensure_runtime_artifact_excludes(root: Path) -> Path:
     exclude_path = git_path(root, "info/exclude")
     exclude_path.parent.mkdir(parents=True, exist_ok=True)

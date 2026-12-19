@@ -133,7 +133,6 @@ _MATERIAL_EDIT_TOOL_NAMES = {
     "fs_copy",
     "fs_delete",
     "fs_mkdir",
-    "shell_service_start",
     "workspace_preview_start",
 }
 _VERIFICATION_SHELL_MARKERS = (
@@ -339,26 +338,20 @@ _ONE_SHOT_COMPLETION_GATE_NUDGE_PREFIX = (
 _RUNTIME_MESSAGES: dict[str, str] = {
     "phase_understanding_request": "Understanding your request.",
     "phase_drafting_response": "Contacting model provider.",
-    "phase_compacted_history": "Compacted conversation history.",
-    "phase_retrying_step": "Retrying with higher temperature for this step.",
-    "phase_running_tool_steps": "Running {count} tool step(s): {names}.",
-    "phase_post_explore_bootstrap": (
-        "Detected post-explore stagnation; nudging implementation bootstrap."
-    ),
-    "phase_exploration_stagnation": (
-        "Detected exploration stagnation; nudging toward implementation."
-    ),
-    "phase_failed_edit_loop": "Detected failed edit loop; nudging strategy switch.",
-    "phase_continuing_one_shot": "Continuing one-shot execution after non-final progress update.",
-    "phase_continuing_execution": "Continuing execution after non-final progress update.",
-    "phase_completion_gate_repair": (
-        "Completion gate detected missing execution evidence; requesting action-oriented repair."
-    ),
+    "phase_compacted_history": "Shortened the earlier conversation to make room.",
+    "phase_retrying_step": "Trying this step again in a different way.",
+    "phase_running_tool_steps": "Running {count} step(s): {names}.",
+    "phase_post_explore_bootstrap": "Enough looking around; starting on the work.",
+    "phase_exploration_stagnation": "Enough looking around; starting on the work.",
+    "phase_failed_edit_loop": "The same edit keeps failing; trying another way.",
+    "phase_continuing_one_shot": "Not finished yet; continuing.",
+    "phase_continuing_execution": "Not finished yet; continuing.",
+    "phase_completion_gate_repair": "Nothing shows this is done yet; continuing.",
     "phase_optional_finalization_review": (
         "Requirements satisfied; running an optional final review."
     ),
     "phase_step_budget_handoff": (
-        "Step budget exhausted; preparing a concise handoff so the chat can continue."
+        "This turn reached its step limit; writing down where it stopped so you can continue."
     ),
     "phase_writing_final_response": "Writing the final response.",
     "one_shot_continuation_nudge": (
@@ -1298,7 +1291,6 @@ class TurnExecutionState:
                 in {
                     "explicit_command_io",
                     "functional_api_protocol",
-                    "persistent_service",
                     "explicit_host_user_verification_command",
                 }
             )
@@ -2784,13 +2776,10 @@ def _record_tool_effect(
         stopped = str(arguments.get("service_id") or result.get("service_id") or "").strip()
         if stopped:
             state.turn_stopped_service_ids.add(stopped)
-    elif normalized_tool in {"shell_service_start", "shell_background", "workspace_preview_start"}:
+    elif normalized_tool in {"shell_background", "workspace_preview_start"}:
         started = str(result.get("service_id") or "").strip()
         if started and str(result.get("ownership") or "") == "DURABLE_SERVICE":
             state.turn_started_service_ids.add(started)
-        replaced = str(arguments.get("replace_service_id") or "").strip()
-        if replaced:
-            state.turn_stopped_service_ids.add(replaced)
         started_command = arguments.get("cmd") or arguments.get("command")
         if isinstance(started_command, str) and started_command.strip():
             state.turn_started_commands.append(started_command.strip())
@@ -3552,9 +3541,9 @@ def _completion_gate_repair_stage(problems: list[str]) -> str:
 
 _LIVE_BACKGROUND_PROCESS_FINALIZATION_LINE = (
     "- You have {n} background process(es) started with shell_background; they are "
-    "terminated when this run ends. If the task requires a server/daemon to still "
-    "be running after you finish, start it with shell_service_start (durable) instead, "
-    "and re-verify."
+    "terminated when this run ends, and nothing keeps them running afterwards. If the "
+    "task asks for a server or daemon to stay running after you finish, say plainly in "
+    "your answer that it stops when this run ends."
 )
 
 

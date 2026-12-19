@@ -12,9 +12,23 @@ from pathlib import Path
 from uuid import uuid4
 
 import httpx
-from bots_coding_recovery import until
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def until(read, accepts, seconds=30):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        try:
+            value = read()
+            if accepts(value):
+                return value
+        except httpx.HTTPError:
+            pass
+        time.sleep(0.2)
+    raise AssertionError("Fault injection did not reach expected state")
+
+
 APP = ROOT.parent / "Alysis-Code-App-bots-dev"
 FIXTURE = """
 import json,sys

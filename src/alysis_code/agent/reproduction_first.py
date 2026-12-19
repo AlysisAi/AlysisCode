@@ -484,8 +484,10 @@ REPRODUCTION_FIRST_TURN_DIRECTIVE = (
 REPRODUCTION_FIRST_CONDITIONAL_DIRECTIVE = (
     "Reproduction-first protocol — apply it whenever the task reports defective "
     "behavior (an error, a crash, wrong output, a failing command); skip it for "
-    "tasks that report no symptom. The user's scope limits still apply:\n"
-    + _REPRODUCTION_FIRST_DIRECTIVE_BODY
+    "tasks that report no symptom, and for work that is not code (a document, a "
+    "spreadsheet, a deck). Skip it silently: never mention this protocol, a "
+    "reproduction, or why it does not apply, in progress updates or in your answer. "
+    "When it applies, the user's scope limits still apply:\n" + _REPRODUCTION_FIRST_DIRECTIVE_BODY
 )
 
 REPRO_PRE_EDIT_ADVISORY = (
@@ -597,28 +599,3 @@ _REPRO_STATUS_SUMMARY_LINES = {
         "reported symptom."
     ),
 }
-
-
-def build_repro_status_summary(assessment: ReproAssessment) -> str:
-    """The visible reproduction-status line appended to a bug-fix turn's summary.
-
-    Always emitted for an applicable turn -- a satisfied protocol reports plainly,
-    an unsatisfied one reports the deficit. Never silence.
-    """
-    if not assessment.applicable:
-        return ""
-    template = _REPRO_STATUS_SUMMARY_LINES.get(assessment.status, "")
-    if not template:
-        return ""
-    command = (
-        assessment.latest_post_fix_command or assessment.failing_pre_fix_command or ""
-    ).strip()
-    detail = f" (`{command}`)" if command else ""
-    line = template.format(detail=detail)
-    if assessment.edited_after_fix:
-        joined = ", ".join(assessment.edited_after_fix)
-        line += f" Note: the reproduction was edited after the fix ({joined})."
-    if assessment.surviving_artifacts:
-        joined = ", ".join(assessment.surviving_artifacts)
-        line += f" Reproduction scaffolding left in the tree: {joined}."
-    return f"\n\n---\n{line}"

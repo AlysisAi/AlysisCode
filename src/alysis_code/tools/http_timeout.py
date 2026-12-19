@@ -16,14 +16,6 @@ class HttpTimeoutBudget:
     write_s: float
     pool_s: float
 
-    def as_httpx_timeout(self) -> httpx.Timeout:
-        return httpx.Timeout(
-            connect=self.connect_s,
-            read=self.read_s,
-            write=self.write_s,
-            pool=self.pool_s,
-        )
-
 
 def build_http_timeout_budget(overall_s: float, *, profile: TimeoutProfile) -> HttpTimeoutBudget:
     total = float(overall_s)

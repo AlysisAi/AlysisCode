@@ -354,10 +354,6 @@ def connections(cfg: AppConfig | None = None) -> tuple[Connection, ...]:
     )
 
 
-def connected_profiles() -> frozenset[str]:
-    return frozenset(one.profile.name for one in connections())
-
-
 def read_sources(
     seconds: float | None = None,
     *,

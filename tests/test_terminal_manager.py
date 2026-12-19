@@ -472,10 +472,15 @@ def test_start_does_not_block_other_operations_during_slow_runner_start(
     try:
         assert runner.entered.wait(1.0)
 
-        started = time.perf_counter()
-        assert manager.list() == ()
-        elapsed = time.perf_counter() - started
-        assert elapsed < 0.1
+        # The runner stays blocked until release is set below, so list() can only finish here if it
+        # does not wait for the start in progress.
+        listed: list[tuple[object, ...]] = []
+        lister = threading.Thread(target=lambda: listed.append(manager.list()))
+        lister.start()
+        lister.join(5.0)
+        assert not lister.is_alive(), "list() waited for the slow start"
+        assert listed == [()]
+        assert thread.is_alive()
 
         release.set()
         thread.join(2.0)

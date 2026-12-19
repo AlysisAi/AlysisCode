@@ -88,7 +88,12 @@ def test_refresh_drops_stale_bindings_without_switching_accounts(monkeypatch, st
     from alysis_code.cli_impl.commands import welcome
 
     pinned = {"plugin_id": "alysis.notes"}
-    old = {"catalog_id": "github", "plugin_id": "hub.github", "connection_id": "ca_old"}
+    old = {
+        "catalog_id": "github",
+        "plugin_id": "hub.github",
+        "connection_id": "ca_old",
+        "tools": [{"readOnly": True}],
+    }
     other = {**old, "connection_id": "ca_other"}
     session = SimpleNamespace(
         host_tool_inputs={"connector_mcp": [pinned, old]}, mode="review", tools={"old": True}
@@ -221,3 +226,99 @@ def test_an_explicit_status_check_never_offers_sign_in_or_refreshes_tools(direct
     assert not frames and not refreshes and directory.lookups == 1
     assert "error" in cards.check({**REQUEST, "check_only": "yes"})
     assert directory.lookups == 1
+
+
+def test_owl_finds_allowed_apps_without_connecting_or_disclosing_accounts(directory):
+    cards = OwlConnections()
+    frames = []
+    cards.begin(frames.append)
+    cards.exclude = frozenset({"excluded"})
+    directory.catalog = lambda query: {
+        "apps": [
+            {"id": "hub.excluded", "catalog_id": "excluded", "name": "Private"},
+            {"id": "hub.plan", "catalog_id": "plan", "name": "Πλάνο", "key": "hidden"},
+        ]
+    }
+    assert cards.search_tool().run({"query": "Πλάνο"}) == {
+        "apps": [{"id": "plan", "name": "Πλάνο"}],
+        "partial": False,
+    }
+    assert cards.check({**REQUEST, "app": "excluded"})["status"] == "unavailable"
+    assert not frames
+    cards.begin(None)
+    assert cards.search({"query": "Πλάνο"})["status"] == "canceled"
+
+
+@pytest.mark.parametrize("read_only", [True, False])
+def test_refresh_reports_only_tools_available_in_the_current_mode(monkeypatch, read_only):
+    from alysis_code.acp.agent import _refresh_owl_apps
+    from alysis_code.cli_impl.commands import welcome
+
+    catalog = {
+        "catalog_id": "planner",
+        "plugin_id": "hub.planner",
+        "connection_id": "ca_work",
+        "tools": [{"readOnly": read_only}],
+    }
+    session = SimpleNamespace(host_tool_inputs={}, mode="readonly")
+    monkeypatch.setattr(hub_apps, "load_hub_catalogs", lambda **kw: ([catalog], {"loaded": 1}))
+    monkeypatch.setattr(welcome, "_rebuild_session_tools_for_mode", lambda **kw: None)
+    assert _refresh_owl_apps(session, frozenset(), "planner", "ca_work") is read_only
+
+
+def test_catalog_limit_is_actionable_without_exposing_service_text(directory):
+    cards = OwlConnections()
+
+    def over_limit(_app):
+        raise hub_apps.HubAppsError("connections_limit", "private provider detail")
+
+    directory.connect = over_limit
+
+    def choose(frame):
+        if frame["stage"] != "card":
+            return
+        command = {"type": "connect.start", "requestId": frame["requestId"]}
+        assert cards.command(command) == {"accepted": False, "reason": "connections_limit"}
+        cards.command({**command, "type": "connect.dismiss"})
+
+    cards.begin(choose)
+    assert cards.check(REQUEST) == {"status": "dismissed"}
+
+
+def test_only_eligible_desktop_apps_are_offered_and_duplicates_are_not_guessed(directory):
+    from alysis_code.acp.owl_connections import desktop_directory
+
+    entries = [
+        {"id": "alysis.linear", "name": "Linear", "aliases": ["linear"]},
+        {"id": "alysis.teams", "name": "Teams", "aliases": ["microsoft_teams"]},
+        {"id": "custom.other", "name": "Other", "aliases": ["linear"]},
+    ]
+    cards = OwlConnections()
+    cards.begin(lambda event: pytest.fail(str(event)))
+    cards.desktop = desktop_directory(entries, frozenset({"microsoft_teams"}))
+    assert list(cards.desktop) == ["alysis.linear"]
+    directory.catalog = lambda query: {
+        "apps": [{"name": "Linear", "catalog_id": "linear", "id": "hub.linear"}]
+    }
+    assert cards.search({"query": "Linear"})["apps"] == [{"id": "alysis.linear", "name": "Linear"}]
+    assert cards.check({**REQUEST, "app": "Linear", "check_only": True}) == {
+        "status": "notConnected"
+    }
+    cards.desktop_ready = lambda plugin: plugin == "alysis.linear"
+    assert cards.check({**REQUEST, "app": "alysis.linear"}) == {"status": "connected"}
+    entries[1]["aliases"].append("linear")
+    cards.desktop = desktop_directory(entries, frozenset())
+    assert cards.check({**REQUEST, "app": "linear"})["status"] == "unavailable"
+
+
+def test_catalog_account_is_rechecked_before_a_desktop_offer(directory):
+    cards = OwlConnections()
+    cards.begin(lambda event: pytest.fail(str(event)))
+    cards.desktop = {"alysis.notion": ("Notes", ("planner",))}
+    cards.hub_loaded = lambda app: app == "planner"
+    cards.refresh = lambda app, account: app == "planner" and account == "ca_planner"
+    directory.active = True
+    assert cards.check(REQUEST)["status"] == "connected"
+    directory.active = False
+    assert cards.check({**REQUEST, "check_only": True}) == {"status": "notConnected"}
+    assert cards.check(REQUEST)["status"] == "unavailable"

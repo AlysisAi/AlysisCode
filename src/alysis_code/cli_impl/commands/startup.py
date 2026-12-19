@@ -11,10 +11,11 @@ from ..execution_admission import (
     _resolve_api_key_override,
 )
 
+from ..permission_modes import permission_mode_from_text
 from .cli_common import *
 from .update import _cached_update_notice
 from ...command_text import command_text
-from ...git_safe import build_git_process_env
+from ...git_safe import build_git_cmd, build_git_process_env
 from ...provider_usage import session_provider_usage
 
 
@@ -274,7 +275,8 @@ def _is_git_dirty(root: Path) -> bool:
     if shutil.which("git") is None:
         return False
     proc = subprocess.run(
-        ["git", "-C", os.fspath(root), "status", "--porcelain"],
+        # Status can rewrite the index, which runs the project's hooks.
+        build_git_cmd(root, ["status", "--porcelain"]),
         check=False,
         capture_output=True,
         env=build_git_process_env(),
@@ -597,8 +599,7 @@ def _format_usage_source_for_display(row: dict[str, Any]) -> str:
 
 
 def _resolve_chat_mode_alias(value: str) -> str | None:
-    key = value.strip().lower()
-    return _CHAT_MODE_ALIASES.get(key)
+    return permission_mode_from_text(value)
 
 
 def _resolve_trace_level(value: str) -> str | None:

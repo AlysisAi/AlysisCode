@@ -19,6 +19,13 @@ from zipfile import BadZipFile, ZipFile
 
 from cryptography import x509
 
+from alysis_code.wheel_platforms import (
+    PORTABLE_WHEEL_TAG,
+    WINDOWS_PLATFORM_TAGS,
+    WINDOWS_WHEEL_TAG,
+    windows_asset_member,
+)
+
 
 class DistributionValidationError(ValueError):
     """A Python release distribution is incomplete or unsafe."""
@@ -55,7 +62,8 @@ def validate_distributions(
     project_file: Path,
     smoke: bool = True,
     expected_commit: str | None = None,
-) -> tuple[Path, Path]:
+) -> tuple[Path, Path, Path]:
+    """Admit the portable wheel, the Windows wheel and the sdist they were built from."""
     if expected_commit is not None and re.fullmatch(r"[a-f0-9]{40}", expected_commit) is None:
         raise DistributionValidationError("Expected source commit must be an exact Git SHA.")
     project_document = tomllib.loads(project_file.read_text(encoding="utf-8"))
@@ -65,29 +73,36 @@ def validate_distributions(
     normalized = re.sub(r"[-_.]+", "_", name).lower()
     wheels = sorted(dist_dir.glob("*.whl"))
     sdists = sorted(dist_dir.glob("*.tar.gz"))
-    if len(wheels) != 1 or len(sdists) != 1 or len(list(dist_dir.iterdir())) != 2:
+    if len(wheels) != 2 or len(sdists) != 1 or len(list(dist_dir.iterdir())) != 3:
         raise DistributionValidationError(
-            "Release output must contain exactly one wheel and one sdist."
+            "Release output must contain exactly two wheels (portable and Windows) and one sdist."
         )
-    wheel, sdist = wheels[0], sdists[0]
-    expected_wheel = f"{normalized}-{version}-py3-none-any.whl"
-    expected_sdist = f"{normalized}-{version}.tar.gz"
-    if wheel.name != expected_wheel or sdist.name != expected_sdist:
+    portable = dist_dir / f"{normalized}-{version}-{PORTABLE_WHEEL_TAG}.whl"
+    windows = dist_dir / f"{normalized}-{version}-{WINDOWS_WHEEL_TAG}.whl"
+    sdist = sdists[0]
+    if set(wheels) != {portable, windows} or sdist.name != f"{normalized}-{version}.tar.gz":
         raise DistributionValidationError(
             "Distribution filenames do not match the package identity."
         )
-    for path in (wheel, sdist):
+    for path in (portable, windows, sdist):
         if path.stat().st_size <= 0 or path.stat().st_size > _MAX_ARCHIVE_BYTES:
             raise DistributionValidationError("Distribution archive size is invalid.")
     certificates = _pinned_public_certificates(project_file.parent)
-    wheel_stamp = _validate_wheel(
-        wheel,
-        name=name,
-        version=version,
-        normalized=normalized,
-        expected_commit=expected_commit,
-        public_certificates=certificates,
-    )
+    stamps = [
+        _validate_wheel(
+            wheel,
+            name=name,
+            version=version,
+            normalized=normalized,
+            expected_commit=expected_commit,
+            public_certificates=wheel_certificates,
+            tags=tags,
+        )
+        for wheel, wheel_certificates, tags in (
+            (portable, {}, {PORTABLE_WHEEL_TAG}),
+            (windows, certificates, {f"py3-none-{tag}" for tag in WINDOWS_PLATFORM_TAGS}),
+        )
+    ]
     sdist_stamp = _validate_sdist(
         sdist,
         normalized=normalized,
@@ -95,8 +110,9 @@ def validate_distributions(
         expected_commit=expected_commit,
         public_certificates=certificates,
     )
-    if expected_commit is not None and wheel_stamp != sdist_stamp:
+    if expected_commit is not None and any(stamp != sdist_stamp for stamp in stamps):
         raise DistributionValidationError("Wheel and sdist build stamps differ.")
+    _validate_platform_split(portable, windows, sdist, normalized=normalized, version=version)
     hook = (
         project_document.get("tool", {})
         .get("hatch", {})
@@ -107,11 +123,7 @@ def validate_distributions(
     if hook.get("path") == "hatch_build.py":
         from alysis_code.windows_mxc_bundle import BUNDLE_FILES
 
-        with ZipFile(wheel) as wheel_archive, tarfile.open(sdist, "r:gz") as source_archive:
-            if "alysis_code/_windows_mxc_local.json" in wheel_archive.namelist():
-                raise DistributionValidationError(
-                    "Local Windows sandbox candidates cannot be released."
-                )
+        with ZipFile(windows) as wheel_archive, tarfile.open(sdist, "r:gz") as source_archive:
             for filename, expected in BUNDLE_FILES.items():
                 member = f"alysis_code/assets/windows-mxc/{filename}"
                 try:
@@ -128,8 +140,62 @@ def validate_distributions(
                         f"Windows sandbox bundle is missing: {filename}"
                     ) from exc
     if smoke:
-        _smoke_wheel(wheel, name=name, version=version, expected_commit=expected_commit)
-    return wheel, sdist
+        _smoke_wheel(
+            windows if os.name == "nt" else portable,
+            name=name,
+            version=version,
+            expected_commit=expected_commit,
+        )
+    return portable, windows, sdist
+
+
+def _validate_platform_split(
+    portable: Path, windows: Path, sdist: Path, *, normalized: str, version: str
+) -> None:
+    """The Windows wheel is the portable wheel plus exactly the sdist's Windows-only files."""
+    dist_info = f"{normalized}-{version}.dist-info/"
+    prefix = f"{normalized}-{version}/src/"
+    generated = {f"{dist_info}RECORD", f"{dist_info}WHEEL"}
+    try:
+        with (
+            ZipFile(portable) as portable_archive,
+            ZipFile(windows) as windows_archive,
+            tarfile.open(sdist, "r:gz") as source_archive,
+        ):
+            portable_names = set(portable_archive.namelist()) - generated
+            windows_names = set(windows_archive.namelist()) - generated
+            if "alysis_code/_windows_mxc_local.json" in portable_names | windows_names:
+                raise DistributionValidationError(
+                    "Local Windows sandbox candidates cannot be released."
+                )
+            if any(windows_asset_member(member) for member in portable_names):
+                raise DistributionValidationError(
+                    "The portable wheel contains Windows-only package data."
+                )
+            source_assets = {}
+            for member in source_archive.getmembers():
+                relative = member.name.removeprefix(prefix)
+                if member.isfile() and member.name.startswith(prefix):
+                    if windows_asset_member(relative):
+                        stream = source_archive.extractfile(member)
+                        source_assets[relative] = stream.read() if stream else b""
+            if windows_names != portable_names | set(source_assets):
+                raise DistributionValidationError(
+                    "The Windows wheel must be the portable wheel plus the sdist's "
+                    "Windows-only package data."
+                )
+            for member in portable_names:
+                if portable_archive.read(member) != windows_archive.read(member):
+                    raise DistributionValidationError(
+                        f"The portable and Windows wheels differ in {member}."
+                    )
+            for member, payload in source_assets.items():
+                if windows_archive.read(member) != payload:
+                    raise DistributionValidationError(
+                        f"The Windows wheel differs from the sdist in {member}."
+                    )
+    except (BadZipFile, KeyError, tarfile.TarError, OSError) as exc:
+        raise DistributionValidationError("Distribution archives are invalid.") from exc
 
 
 def _validate_build_stamp(source: bytes, *, expected_commit: str) -> bytes:
@@ -239,6 +305,7 @@ def _validate_wheel(
     normalized: str,
     expected_commit: str | None = None,
     public_certificates: dict[str, bytes] | None = None,
+    tags: set[str] | None = None,
 ) -> bytes | None:
     dist_info = f"{normalized}-{version}.dist-info"
     try:
@@ -291,6 +358,12 @@ def _validate_wheel(
                 raise DistributionValidationError(
                     "Wheel metadata identity does not match pyproject.toml."
                 )
+            if tags is not None:
+                wheel_metadata = email.message_from_bytes(archive.read(f"{dist_info}/WHEEL"))
+                if set(wheel_metadata.get_all("Tag") or ()) != tags:
+                    raise DistributionValidationError(
+                        "Wheel platform tags do not match its filename."
+                    )
             entry_points = archive.read(entry_points_name).decode("utf-8")
             if "alysis = alysis_code.cli:app" not in entry_points:
                 raise DistributionValidationError("Wheel console entry point is missing.")

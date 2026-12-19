@@ -518,7 +518,7 @@ The extension/CLI compatibility contract is feature-scoped:
   `session.show`, `session.score`, `tools.catalog`, `tool.list`, `tool.info`, `tool.trust`,
   `tool.untrust`, `skill.list`, `skill.info`, `skill.init`, `skill.validate`, `skill.install`,
   `skill.enable`, `skill.disable`, `skill.remove`, `doctor.summary`, `doctor.providers`,
-  `doctor.bundle`, `sandbox.doctor`, `sandbox.setup`, `sandbox.pull`, `update.check`,
+  `doctor.bundle`, `sandbox.doctor`, `sandbox.setup`, `update.check`,
   `report.create`, `mcp.status`, `mcp.prompts.list`, `mcp.prompts.get`, `mcp.auth.status`,
   `mcp.auth.login.start`, `mcp.auth.login.status`, `mcp.auth.login.cancel`, `mcp.auth.logout`, `hooks.list`, `hooks.doctor`, `hooks.trace`,
   `hooks.test`, `hooks.trust`, `hooks.untrust`, `hooks.init`, `hooks.effective`, `hooks.enable`,

@@ -19,6 +19,7 @@ from uuid import UUID, uuid4
 
 import httpx
 
+from ..http_env import EnvProxyClient
 from .desktop_linux import DesktopError
 
 
@@ -56,7 +57,7 @@ class CloudBilling:
             raise ValueError("Cloud billing requires a controller credential.")
         self._url = url.rstrip("/") + function
         self._headers = {"apikey": key, "Authorization": "Bearer " + key} if key else {}
-        self._client = client or httpx.Client(timeout=5, follow_redirects=False)
+        self._client = client or EnvProxyClient(timeout=5, follow_redirects=False)
 
     def close(self):
         self._client.close()

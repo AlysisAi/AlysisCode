@@ -1,5 +1,7 @@
 name: managed-cli-build-check
 
+# Runs only when dispatched by hand. It builds the runtime bundled in the VS Code extension,
+# which is not being released, so pull requests and pushes no longer start it.
 on:
   workflow_dispatch:
     inputs:
@@ -7,25 +9,6 @@ on:
         description: Rebuild and retest OpenSSL without reading or writing its build cache
         type: boolean
         default: false
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/managed-cli-build-check.yml
-      - .github/workflows/managed-cli-vsix-release.yml
-      - scripts/release/**
-      - tests/test_native_openssl_cache.py
-      - tests/test_windows_arm64_openssl_sbom.py
-      - uv.lock
-      - pyproject.toml
-  pull_request:
-    paths:
-      - .github/workflows/managed-cli-build-check.yml
-      - .github/workflows/managed-cli-vsix-release.yml
-      - scripts/release/**
-      - tests/test_native_openssl_cache.py
-      - tests/test_windows_arm64_openssl_sbom.py
-      - uv.lock
-      - pyproject.toml
 
 permissions:
   contents: read
@@ -45,7 +28,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
-          python-version: "3.11"
+          python-version: "3.12"
       - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
         with:
           version: "0.11.23"
@@ -82,7 +65,7 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           # Bootstrap only; the packaged interpreter remains checksum-pinned.
-          python-version: ${{ matrix.target == 'win32-arm64' && '3.13' || '3.11' }}
+          python-version: ${{ matrix.target == 'win32-arm64' && '3.13' || '3.12' }}
       - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
         with:
           version: "0.11.23"
@@ -136,7 +119,7 @@ jobs:
       - name: Install frozen build dependencies
         if: matrix.target != 'win32-arm64' && matrix.target != 'darwin-x64'
         env:
-          UV_PYTHON: ${{ steps.runtime-python.outputs.executable || '3.11' }}
+          UV_PYTHON: ${{ steps.runtime-python.outputs.executable || '3.12' }}
         run: uv sync --frozen --no-editable --extra managed-build
       - name: Build pinned static OpenSSL for Intel macOS
         if: matrix.target == 'darwin-x64' && steps.openssl-reuse.outputs.reuse != 'true'
@@ -200,4 +183,4 @@ jobs:
           docker run --rm --user "$(id -u):$(id -g)" --env HOME=/tmp \
             --env EXECUTABLE="$EXECUTABLE" --volume "$PWD:/workspace:ro" \
             --workdir /workspace "$MANYLINUX_IMAGE" \
-            /opt/python/cp311-cp311/bin/python scripts/release/smoke_managed_cli.py "$EXECUTABLE"
+            /opt/python/cp312-cp312/bin/python scripts/release/smoke_managed_cli.py "$EXECUTABLE"

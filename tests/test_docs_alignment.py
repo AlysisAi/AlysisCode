@@ -5,6 +5,8 @@ import subprocess
 import tomllib
 from pathlib import Path
 
+import yaml
+
 _ARTIFACT_SCAN_IGNORED_DIRS = {
     ".git",
     ".mypy_cache",
@@ -71,16 +73,17 @@ def test_python_runtime_baseline_is_documented_and_ci_aligned() -> None:
     pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
     readme = _read("README.md")
     server_doc = _read("docs/server.md")
-    contributing = _read(".github/CONTRIBUTING.md")
     ci = _read(".github/workflows/ci.yml")
+    # .github/CONTRIBUTING.md is not shared: the public repository keeps its own copy, so a
+    # test that runs in both repositories cannot check it.
 
-    assert pyproject["project"]["requires-python"] == ">=3.11"
-    assert pyproject["tool"]["ruff"]["target-version"] == "py311"
-    assert '"python-version":"3.11"' in ci
-    assert '"python-version":"3.12"' in ci
-    assert "Python 3.11+" in readme
-    assert "Python 3.11 or newer" in contributing
-    assert "Python 3.11 or newer" in server_doc
+    assert pyproject["project"]["requires-python"] == ">=3.12"
+    assert pyproject["tool"]["ruff"]["target-version"] == "py312"
+    tested_versions = yaml.safe_load(ci)["jobs"]["test"]["strategy"]["matrix"]["python-version"]
+    assert "3.11" not in tested_versions
+    assert "3.12" in tested_versions
+    assert "Python 3.12+" in readme
+    assert "Python 3.12 or newer" in server_doc
 
 
 def test_documented_install_command_points_at_the_installer_script() -> None:
@@ -139,11 +142,10 @@ def test_docs_index_links_only_existing_public_docs() -> None:
         assert target.exists(), raw_path
 
 
-def test_source_urls_and_container_docs_point_to_alysisai() -> None:
+def test_source_urls_point_to_alysisai() -> None:
     branding = _read("src/alysis_code/branding.py")
     sandbox = _read("docs/shell_sandbox.md")
 
     assert 'PROJECT_SOURCE_URL = "https://github.com/AlysisAi/AlysisCode"' in branding
-    assert "ghcr.io/alysisai/alysis-sandbox" in sandbox
     assert "ap" + "fivos/alysis" not in branding
     assert "ghcr.io/ap" + "fivos" not in sandbox

@@ -22,6 +22,7 @@ from collections.abc import Callable
 
 from ...llm_error_display import friendly_llm_error_message
 from ...subagent_labels import subagent_identity
+from ...surface.approval_text import approval_review_line, approval_title, failure_detail
 from ...surface.types import (
     ApprovalDecision,
     ApprovalRequest,
@@ -33,7 +34,7 @@ from ...surface.types import (
     ToolEndEvent,
     ToolOutputEvent,
     ToolStartEvent,
-    approval_review_line,
+    command_exit_note,
     remote_site_outcome,
 )
 from ...user_questions import UserQuestionBroker
@@ -121,6 +122,9 @@ class TuiSurface:
     """Surface implementation backed by a :class:`TuiTranscript`."""
 
     renders_error_panel = True
+    # Choosing Full access for a chat or run is the person's answer to everything it
+    # asks, as in the desktop app. See ``agent/action_approval.py``.
+    full_access_answers_approvals = True
 
     def __init__(
         self,
@@ -425,6 +429,8 @@ class TuiSurface:
         # A page the remote site refused, stalled, or dropped is an outcome of that
         # source, not an agent failure: a neutral "◦" trace line, never a red ✗.
         site_reason = remote_site_outcome(meta) if event.status != "done" else ""
+        # The tool worked and the command answered: not a failure, but no ✓ either.
+        answer = command_exit_note(meta)
         if (
             event.name == "send_chat_message"
             and event.status == "done"
@@ -451,7 +457,9 @@ class TuiSurface:
                 )
             elif event.status != "done" and not site_reason:
                 verdict = "approval declined" if meta.get("approval_declined") else "failed"
-                err = str(meta.get("error") or "")
+                err = failure_detail(
+                    meta.get("error"), declined=bool(meta.get("approval_declined"))
+                )
                 detail = f": {_truncate(err)}" if err else ""
                 self._t.append("error", f"✗ {display_name} ▸ {label} {verdict}{suffix}{detail}")
             if self._trace_level == "off":
@@ -486,23 +494,26 @@ class TuiSurface:
                     and self._last_tool_trace_name == event.name
                     and bool(entries)
                     and entries[-1][0] == "trace"
-                    and (entries[-1][1].startswith("✓") or entries[-1][1].startswith("  ↳"))
+                    and entries[-1][1].startswith(("✓", "◦", "  ↳"))
                 )
                 if grouped:
                     read_only = " (view only)" if tool_is_view_only(event.name) else ""
-                    self._t.append("trace", f"  ↳ {arg_detail}{read_only}{suffix}")
+                    detail = f"{arg_detail} · {answer}" if answer else arg_detail
+                    self._t.append("trace", f"  ↳ {detail}{read_only}{suffix}")
+                elif answer:
+                    self._t.append("trace", f"◦ {label} · {answer}{suffix}")
                 else:
                     self._t.append("trace", f"✓ {label}{suffix}")
                 self._last_tool_trace_name = event.name
         elif meta.get("approval_declined"):
-            err = str(meta.get("error") or "")
+            err = failure_detail(meta.get("error"), declined=True)
             detail = f": {_truncate(err)}" if err else ""
             self._t.append("error", f"✗ {label} approval declined{suffix}{detail}")
         elif site_reason:
             if self._trace_level != "off":
                 self._t.append("trace", f"◦ {label} · {site_reason}{suffix}")
         else:
-            err = str(meta.get("error") or "")
+            err = failure_detail(meta.get("error"))
             detail = f": {_truncate(err)}" if err else ""
             self._t.append("error", f"✗ {label} failed{suffix}{detail}")
         self._t.set_status(None)
@@ -688,7 +699,9 @@ class TuiSurface:
         if _worker_cancelled():
             return
         self._prepare_visible_output()
-        line = _truncate(approval_review_line(outcome, subject, reason), limit=480)
+        line = _truncate(
+            approval_review_line(outcome, subject, reason, kind=approval_kind), limit=480
+        )
         self._t.append("warn" if outcome == "deny" else "info", line)
 
     def standing_approval(self, request: ApprovalRequest) -> StandingApproval | None:
@@ -708,11 +721,11 @@ class TuiSurface:
 
     def request_approval(self, request: ApprovalRequest) -> ApprovalDecision:
         # Reaching this method already means the execution mode decided this
-        # action needs a human: ``fullaccess`` returns before requesting approval
+        # action needs a human: ``fullaccess`` is answered before this is called
         # and ``readonly`` raises. So the surface never second-guesses the gate —
         # it prompts, or fails closed when it cannot. (There used to be an
         # auto-approve short-circuit here; it let a Shift+Tab silently turn
-        # ``review`` into ``fullaccess`` while the footer still read "safe".)
+        # ``review`` into ``fullaccess`` while the footer still read "Ask first".)
         if _worker_cancelled():
             # The user interrupted this (now-abandoned) turn; deny without prompting.
             return ApprovalDecision(allow=False)
@@ -746,7 +759,8 @@ class TuiSurface:
                         self._session_dir_grants.add((str(request.kind), directory))
                         self._t.append(
                             "trace",
-                            f"· always allowing {request.kind} under {directory} this session",
+                            f"· in this chat, no more questions in {directory} for: "
+                            f"{approval_title(request.kind)}",
                         )
                         return ApprovalDecision(allow=True, allow_for_session=True)
                     # No coverable directory: honor the allow, once.
@@ -768,8 +782,8 @@ class TuiSurface:
         # No interactive approver reachable → fail closed.
         self._t.append(
             "warn",
-            f"Denied {request.kind}: approval required "
-            "(this mode gates the action, but no approval UI is available).",
+            f"Not done: {approval_title(request.kind)}. It needs your approval, and nothing here "
+            "can ask you.",
         )
         return ApprovalDecision(allow=False)
 

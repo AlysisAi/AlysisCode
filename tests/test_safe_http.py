@@ -27,14 +27,14 @@ def _mock_getaddrinfo(monkeypatch: pytest.MonkeyPatch, mapping: dict[str, list[s
 
 
 def _use_transport(monkeypatch: pytest.MonkeyPatch, transport: httpx.AsyncBaseTransport) -> None:
-    real_client = httpx.AsyncClient
+    real_client = safe_http_mod.EnvProxyAsyncClient
 
     class _Client(real_client):  # type: ignore[misc, valid-type]
         def __init__(self, *args: object, **kwargs: object) -> None:
             kwargs["transport"] = transport
             super().__init__(*args, **kwargs)
 
-    monkeypatch.setattr(safe_http_mod.httpx, "AsyncClient", _Client)
+    monkeypatch.setattr(safe_http_mod, "EnvProxyAsyncClient", _Client)
 
 
 @pytest.mark.parametrize(

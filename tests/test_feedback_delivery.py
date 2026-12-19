@@ -211,10 +211,10 @@ def test_unsafe_endpoints_rejected(tmp_path, monkeypatch, url):
 
 
 def transport(monkeypatch, handler):
-    client = httpx.Client
+    client = delivery.EnvProxyClient
     monkeypatch.setattr(
-        delivery.httpx,
-        "Client",
+        delivery,
+        "EnvProxyClient",
         lambda **kwargs: client(transport=httpx.MockTransport(handler), **kwargs),
     )
 

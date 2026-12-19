@@ -9,7 +9,7 @@ from typing import Any
 
 from ..command_text import command_text
 from ..file_classification import BROAD_SOURCE_EXTENSIONS, CODE_SCAN_SKIP_DIR_NAMES
-from ..git_safe import build_git_process_env
+from ..git_safe import build_git_cmd, build_git_process_env
 from ..repo_scan import scan_workspace
 from ..workspace_context import resolve_workspace_context
 from .symbols import SymbolSearchError, symbol_search
@@ -226,9 +226,11 @@ def _normalized_input_paths(*, root: Path, paths: list[str]) -> list[str]:
 
 
 def _git_changed_paths(root: Path) -> list[str]:
+    # A diff can rewrite the index, which runs the project's hooks.
+    command = build_git_cmd(root, ["diff", "--name-only", "HEAD", "--"])
     try:
         cp = subprocess.run(
-            ["git", "diff", "--name-only", "HEAD", "--"],
+            command,
             cwd=root,
             capture_output=True,
             env=build_git_process_env(),

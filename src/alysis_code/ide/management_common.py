@@ -49,7 +49,6 @@ MUTATING_MANAGEMENT_METHODS = frozenset(
         "skill.disable",
         "skill.remove",
         "sandbox.setup",
-        "sandbox.pull",
         "report.create",
         "mcp.auth.login.start",
         "mcp.auth.login.cancel",

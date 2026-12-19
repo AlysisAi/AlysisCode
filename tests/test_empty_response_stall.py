@@ -23,7 +23,6 @@ from alysis_code.agent.empty_response_stall import (
     resolve_empty_response_stall_policy,
     response_is_contentless,
 )
-from alysis_code.agent.turn.core import _salvage_summary
 from alysis_code.agent_loop import create_session
 from alysis_code.config import AppConfig
 from alysis_code.llm.openai_compat import LLMResponse, ToolCall
@@ -837,22 +836,6 @@ def test_stall_after_optional_check_preserves_the_gate_clear_answer(
         item.get("detail") == "gate_clear_answer_preserved_after_empty_response_stall"
         for item in interventions
     )
-
-
-def test_salvage_summary_reports_runtime_outcomes_separately_from_files() -> None:
-    summary = _salvage_summary(
-        headline="The endpoint stopped.",
-        salvaged_paths=[],
-        durable_service_ids=["svc_ready"],
-        material_edit_count=1,
-        verification_attempt_count=0,
-        missing_action="report the final result",
-        stop_reason="empty_response_stall",
-    )
-
-    assert "No file changes were found" in summary
-    assert "Durable services left running: svc_ready" in summary
-    assert "Changes left in the working tree" not in summary
 
 
 @pytest.mark.parametrize(

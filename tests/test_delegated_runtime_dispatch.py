@@ -10,7 +10,7 @@ from alysis_code import cli as cli_mod
 from alysis_code.agent_runtimes import host as host_mod
 from alysis_code.agent_runtimes.base import RuntimeTurnResult
 from alysis_code.cli import app
-from alysis_code.config import AppConfig, load_config, save_config
+from alysis_code.config import AppConfig, save_config
 
 
 def _seed_delegated_config(tmp_path: Path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
@@ -158,30 +158,6 @@ def test_delegated_fullaccess_is_rejected_before_provider_turn(
 
     assert result.exit_code == 2
     assert "does not support fullaccess" in result.output
-
-
-def test_delegated_default_launch_falls_back_from_native_fullaccess(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:  # type: ignore[no-untyped-def]
-    _seed_delegated_config(tmp_path, monkeypatch)
-    cfg = load_config()
-    cfg.default_mode = "fullaccess"
-    save_config(cfg)
-    captured: dict[str, object] = {}
-    monkeypatch.setattr(host_mod, "prepare_delegated_runtime", lambda *_a, **_k: "sample-agent")
-    monkeypatch.setattr(
-        host_mod, "run_delegated_once", lambda **kwargs: captured.update(kwargs) or 0
-    )
-
-    result = CliRunner().invoke(
-        app,
-        ["run", "inspect", "--path", os.fspath(tmp_path)],
-    )
-
-    assert result.exit_code == 0, result.output
-    assert captured["mode"] == "review"
-    assert "using review (read-only)" in result.output
 
 
 def test_delegated_run_resolves_required_deadline_from_environment(

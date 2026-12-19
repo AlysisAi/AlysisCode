@@ -205,6 +205,8 @@ class AnytimeCheckpointManager:
         if git_listing_may_apply(self.root):
             import subprocess
 
+            from ..git_safe import build_git_process_env
+
             try:
                 listing = subprocess.run(
                     [
@@ -218,6 +220,9 @@ class AnytimeCheckpointManager:
                         "--exclude-standard",
                     ],
                     capture_output=True,
+                    # Reading the index starts the repository's core.fsmonitor
+                    # program unless the host Git settings turn it off.
+                    env=build_git_process_env(),
                     timeout=max(0.001, min(0.5, stop_at - time.monotonic())),
                     check=False,
                 )

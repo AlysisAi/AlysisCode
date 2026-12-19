@@ -587,7 +587,6 @@ def _session_end_bridge_fixture(tmp_path, agent):
         ),
         agent_session=agent,
         artifact_store=ArtifactStore([]),
-        sensitive_media=False,
     )
     job = BridgeJob(
         job_id="retained-terminal",

@@ -240,7 +240,7 @@ def test_planning_backend_real_persona_helper_preserves_ask_ceiling(monkeypatch,
 
     session = _FakeChatSession(mode="auto", persona="code")
 
-    def apply_mode(*, session, next_mode, persist_default_mode):
+    def apply_mode(*, session, next_mode):
         session.mode = next_mode
 
     monkeypatch.setattr(loop, "_apply_chat_effective_mode", apply_mode)

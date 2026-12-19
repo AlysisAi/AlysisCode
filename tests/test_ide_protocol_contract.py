@@ -5,12 +5,10 @@ import json
 from pathlib import Path
 from typing import Any
 
-import pytest
-
 from alysis_code.ide import management_protocol
 from alysis_code.ide.health import SUPPORTED_METHODS, capabilities_payload
 from alysis_code.ide.protocol import ProtocolError
-from alysis_code.ide.stdio_bridge import StdioBridge
+from alysis_code.ide.stdio_bridge import StdioBridge, _reject_unsupported_run_start_fields
 from scripts.qa import check_ide_cli_parity as parity
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -229,13 +227,6 @@ def test_workspace_required_management_methods_fail_closed_before_handler_params
             raise AssertionError(f"{method} did not require explicit workspace binding")
 
 
-# Host responses match their pending request binding before checking credential fields,
-# so an unbound request is refused with a binding error instead.
-_BINDING_FIRST_RESPONSE_METHODS = frozenset(
-    {"computer.respond", "task_budget.respond", "computer_start_resolved.respond"}
-)
-
-
 def test_stdio_bridge_rejects_inline_secret_params_recursively_for_every_method() -> None:
     for method in SUPPORTED_METHODS:
         out = io.StringIO()
@@ -252,14 +243,83 @@ def test_stdio_bridge_rejects_inline_secret_params_recursively_for_every_method(
 
         payload = _json_lines(out)[0]
         assert payload["ok"] is False, method
-        if method not in _BINDING_FIRST_RESPONSE_METHODS:
-            assert payload["error"]["code"] == "inline_secret_rejected", method
+        assert payload["error"]["code"] == "inline_secret_rejected", method
         assert "must-not-leak" not in out.getvalue(), method
 
 
-@pytest.mark.usefixtures("mac_computer_use_protocol")
-def test_general_evidence_is_optional_and_does_not_change_protocol_version():
+def test_removed_computer_use_is_not_advertised_and_keeps_protocol_version():
     capabilities = capabilities_payload()
-    assert capabilities["features"]["computer_use_evidence"] == {"version": 1}
-    assert "computer_use_evidence" in capabilities["events"]
+    advertised = json.dumps(capabilities)
+    assert "computer_use" not in advertised and "task_budget" not in advertised
+    assert not {
+        "computer.respond",
+        "task_budget.respond",
+        "browser_start.respond",
+        "computer_start_resolved.respond",
+    } & set(SUPPORTED_METHODS)
     assert capabilities["protocol_version"] == "1"
+
+
+def test_session_create_refuses_removed_computer_use_options(tmp_path):
+    out = io.StringIO()
+    bridge = StdioBridge(stdout=out)
+    try:
+        for option, value in [
+            ("sensitive_media", True),
+            ("computer_use_host", {"operation_id": "operation-1"}),
+            ("browser_start_host", {"version": 1}),
+        ]:
+            bridge.process_line(
+                _request(
+                    "session.create",
+                    {"workspace": str(tmp_path), option: value},
+                    request_id=option,
+                )
+                + "\n"
+            )
+            [payload] = [line for line in _json_lines(out) if line.get("id") == option]
+            assert payload["ok"] is False
+            assert payload["error"]["code"] == "unsupported_session_option"
+            assert option in payload["error"]["message"]
+        assert bridge._sessions == {}  # noqa: SLF001
+        # Options sent switched off are not refused; creation goes on to its usual checks.
+        bridge.process_line(
+            _request(
+                "session.create",
+                {"workspace": str(tmp_path), "sensitive_media": False},
+                request_id="off",
+            )
+            + "\n"
+        )
+        [created] = [line for line in _json_lines(out) if line.get("id") == "off"]
+        assert created.get("error", {}).get("code") != "unsupported_session_option"
+    finally:
+        bridge.close()
+
+
+def test_run_start_treats_removed_computer_use_options_like_session_create():
+    base = {"workspace": "/project", "message": "hello"}
+    # Switched off, as older hosts send them, they are ignored (docs/ide_protocol.md).
+    for option, value in [
+        ("sensitive_media", False),
+        ("computer_use_host", None),
+        ("computer_use_evidence_version", None),
+    ]:
+        _reject_unsupported_run_start_fields({**base, option: value}, request_id="off")
+    # Asked for, they get the same refusal session.create gives.
+    try:
+        _reject_unsupported_run_start_fields(
+            {**base, "computer_use_destination": "desktop"}, request_id="on"
+        )
+    except ProtocolError as error:
+        assert error.code == "unsupported_session_option"
+        assert "computer_use_destination" in str(error)
+    else:
+        raise AssertionError("run.start accepted a retired Computer Use option")
+    # Anything else unknown is still refused as before.
+    try:
+        _reject_unsupported_run_start_fields({**base, "not_an_option": 1}, request_id="x")
+    except ProtocolError as error:
+        assert error.code == "unsupported_run_option"
+    else:
+        raise AssertionError("run.start accepted an unknown option")

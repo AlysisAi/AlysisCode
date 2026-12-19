@@ -669,15 +669,6 @@ def _preferred_make_target(path: Path) -> str | None:
     return None
 
 
-def _likely_has_python_tests(
-    *,
-    root: Path,
-    search_dirs: list[Path],
-    manifests: list[dict[str, str]],
-) -> bool:
-    return _python_test_command(root=root, search_dirs=search_dirs, manifests=manifests) is not None
-
-
 def _python_test_command(
     *,
     root: Path,

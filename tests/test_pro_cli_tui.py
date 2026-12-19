@@ -1,6 +1,7 @@
 """Pro account units and every advertised TUI effort survive save/reload and transport."""
 
 import json
+import re
 from dataclasses import replace
 from pathlib import Path
 
@@ -110,15 +111,32 @@ def isolated_environment(monkeypatch, tmp_path):
         monkeypatch.delenv(key, raising=False)
 
 
-@pytest.mark.parametrize("plan", ["pro", "Pro", "plan_15", "alpha", "beta"])
+@pytest.mark.parametrize("plan", ["pro", "Pro", "plan_15", "alpha", "plan_5"])
 def test_upgrade_opens_website_without_payment_or_local_entitlement(monkeypatch, plan):
     opened = []
     monkeypatch.setattr("webbrowser.open", lambda url: opened.append(url) or True)
     result = CliRunner().invoke(app, ["upgrade", plan])
     assert result.exit_code == 0, result.output
-    expected = {"alpha": "plan_5", "beta": "plan_1"}.get(plan, "plan_15")
+    expected = "plan_5" if plan in ("alpha", "plan_5") else "plan_15"
     assert opened[0].endswith("?upgrade=" + expected)
     assert "Payment happens on the website" in result.output
+
+
+def test_upgrade_help_and_hosted_model_suggestions_only_advertise_current_plans():
+    help_text = CliRunner().invoke(app, ["upgrade", "--help"])
+    assert help_text.exit_code == 0
+    descriptions = get_preset("alysis").suggested_model_descriptions
+    for text in [help_text.output, *descriptions.values()]:
+        assert not re.search(r"\b(beta|plan_1)\b", text, re.IGNORECASE)
+
+
+@pytest.mark.parametrize("plan", ["beta", "Beta", "plan_1"])
+def test_retired_plan_cannot_open_an_upgrade(monkeypatch, plan):
+    opened = []
+    monkeypatch.setattr("webbrowser.open", lambda url: opened.append(url) or True)
+    result = CliRunner().invoke(app, ["upgrade", plan])
+    assert result.exit_code != 0
+    assert opened == []
 
 
 def test_pro_status_uses_shared_base_units_and_separate_pending_cloud():

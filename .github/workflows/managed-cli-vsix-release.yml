@@ -175,7 +175,7 @@ jobs:
         with:
           # Bootstrap only; the packaged interpreter remains checksum-pinned.
           # ARM runners cache 3.13, avoiding an older bootstrap download.
-          python-version: ${{ matrix.target == 'win32-arm64' && '3.13' || '3.11' }}
+          python-version: ${{ matrix.target == 'win32-arm64' && '3.13' || '3.12' }}
       - name: Install pinned patched native Python
         id: runtime-python
         if: runner.os != 'Linux'
@@ -191,7 +191,7 @@ jobs:
       - name: Install frozen-build dependencies from the committed lock
         if: matrix.target != 'win32-arm64' && matrix.target != 'darwin-x64'
         env:
-          UV_PYTHON: ${{ steps.runtime-python.outputs.executable || '3.11' }}
+          UV_PYTHON: ${{ steps.runtime-python.outputs.executable || '3.12' }}
         run: uv sync --frozen --no-editable --extra managed-build
       - name: Build pinned native OpenSSL for Windows ARM64
         if: matrix.target == 'win32-arm64'
@@ -487,7 +487,7 @@ jobs:
             --volume "$PWD:/workspace:ro" \
             --workdir /workspace \
             "$MANYLINUX_IMAGE" \
-            /opt/python/cp311-cp311/bin/python scripts/release/smoke_managed_cli.py "$EXECUTABLE"
+            /opt/python/cp312-cp312/bin/python scripts/release/smoke_managed_cli.py "$EXECUTABLE"
       - name: Attest managed CLI build provenance
         uses: actions/attest@59d89421af93a897026c735860bf21b6eb4f7b26 # v4.1.0
         with:
@@ -522,7 +522,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
       - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
         with:
           version: "0.11.23"
@@ -801,7 +801,7 @@ jobs:
         with:
           # Bootstrap only; the packaged interpreter remains checksum-pinned.
           # ARM runners cache 3.13, avoiding an older bootstrap download.
-          python-version: ${{ matrix.target == 'win32-arm64' && '3.13' || '3.11' }}
+          python-version: ${{ matrix.target == 'win32-arm64' && '3.13' || '3.12' }}
       - name: Install pinned patched native Python
         id: runtime-python
         shell: bash

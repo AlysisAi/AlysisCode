@@ -30,6 +30,7 @@ from ..tools.registry import (
 from ..tools.registry import (
     tool_input_preview as _tool_input_preview,
 )
+from .approval_text import approval_review_line, approval_title, failure_detail
 from .console import (
     ascii_sanitize,
     console_glyph,
@@ -77,7 +78,7 @@ from .types import (
     ToolEndEvent,
     ToolOutputEvent,
     ToolStartEvent,
-    approval_review_line,
+    command_exit_note,
     remote_site_outcome,
 )
 
@@ -267,6 +268,10 @@ class _ThinkingSpinnerRenderable:
 
 
 class RichSurface:
+    # Choosing Full access for a chat or run is the person's answer to everything it
+    # asks, as in the desktop app. See ``agent/action_approval.py``.
+    full_access_answers_approvals = True
+
     def __init__(
         self,
         *,
@@ -609,12 +614,14 @@ class RichSurface:
     def on_status_update(self, status: StatusEvent) -> None:
         if not self._show_status_line:
             return
+        from ..cli_impl.permission_modes import permission_mode_label
+
         cwd = Path(status.workspace).name or status.workspace
-        parts = [cwd, status.model, status.mode]
+        parts = [cwd, status.model, permission_mode_label(status.mode)]
         if status.task and status.task != "-":
             parts.append(status.task)
         if status.dirty:
-            parts.append("dirty")
+            parts.append("uncommitted changes")
         self.console.print(" · ".join(parts), style=_STYLE_META, highlight=False)
 
     def on_user_message(self, text: str) -> None:
@@ -796,9 +803,9 @@ class RichSurface:
             elapsed = f"{elapsed} · approval {_format_duration_ms(approval_wait_ms)}"
         meta = event.meta if isinstance(event.meta, dict) else {}
         detail = ""
-        err = meta.get("error")
+        err = failure_detail(meta.get("error"), declined=bool(meta.get("approval_declined")))
         if err:
-            err_preview = _truncate_inline(_redact(str(err)), max_chars=140)
+            err_preview = _truncate_inline(_redact(err), max_chars=140)
             detail = f": {err_preview}"
         self._tool_start_info.pop(event.tool_call_id, None)
         summary = self._tool_output_summary.pop(event.tool_call_id, "").strip()
@@ -818,6 +825,8 @@ class RichSurface:
         elif event.status == "done":
             if self._trace_level != "off":
                 outcome = f"{display}: {summary}" if summary else display
+                if answer := command_exit_note(meta):
+                    outcome = f"{outcome} · {answer}"
                 message = f"{outcome} ({elapsed})"
         elif meta.get("approval_declined"):
             message = f"{display} approval declined ({elapsed}){detail}"
@@ -1069,7 +1078,9 @@ class RichSurface:
         role: str | None = None,
     ) -> None:
         prefix = self._event_scope_prefix(worker_id=worker_id, role=role)
-        self._emit_event_info(f"{prefix}{approval_review_line(outcome, subject, reason)}")
+        self._emit_event_info(
+            f"{prefix}{approval_review_line(outcome, subject, reason, kind=approval_kind)}"
+        )
 
     def emit_error(
         self,
@@ -1399,18 +1410,13 @@ class RichSurface:
         )
         bar_style = "red" if destructive else _STYLE_EMPHASIS
         title_style = "red" if destructive else _STYLE_EMPHASIS
-        target = command if request.command else files
-        if request.kind.startswith("custom_tool_run:"):
-            action_label = "Run custom tool"
-        else:
-            action_label = {
-                "shell_run": "Run command",
-                "fs_write": "Write files",
-                "fs_delete": "Delete files",
-            }.get(request.kind, f"Approve {request.kind}")
-        headline = action_label
+        # Without a command or files the preview is the only exact description there is.
+        target = command if request.command else files if request.files else preview or "-"
+        headline = approval_title(request.kind, files=request.files or (), preview=preview)
         if request.reason:
-            headline += f"{_separator(self.console)}{request.reason}"
+            from ..cli_impl.permission_modes import approval_reason_text
+
+            headline += f"{_separator(self.console)}{approval_reason_text(request.reason)}"
 
         self.console.print(
             _prefixed_text(

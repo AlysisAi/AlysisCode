@@ -28,6 +28,7 @@ from alysis_code.agent.turn_contract import (
 from alysis_code.agent_loop import SYSTEM_PROMPT, create_session
 from alysis_code.cancellation import InteractiveCancellationToken
 from alysis_code.cli import app as alysis_app
+from alysis_code.cli_impl.permission_modes import FULL_ACCESS_WARNING
 from alysis_code.config import AppConfig, ConfigError
 from alysis_code.interactive_input_guard import interactive_prompt_guard
 from alysis_code.llm.openai_compat import LLMError
@@ -2459,7 +2460,7 @@ def test_chat_mode_command_refreshes_environment_context_message(
         client = _DummyClient()
         stream = False
         mode = "review"
-        cfg = AppConfig(model="test-model", default_mode="review")
+        cfg = AppConfig(model="test-model")
         yes = False
         non_interactive = False
         one_shot_execution = False
@@ -2564,7 +2565,7 @@ def test_persona_clamp_and_restore_refresh_environment_context_message(
         client = _DummyClient()
         stream = False
         mode = "review"
-        cfg = AppConfig(model="test-model", default_mode="review")
+        cfg = AppConfig(model="test-model")
         yes = False
         non_interactive = False
         one_shot_execution = False
@@ -4137,7 +4138,7 @@ def test_chat_mode_command_accepts_fullaccess_numeric_alias(tmp_path: Path, monk
     assert result.exit_code == 0
     assert rebuilt["mode"] == "fullaccess"
     assert captured["mode"] == "fullaccess"
-    assert "full (fullaccess) disables write/shell safety guards" in result.output
+    assert FULL_ACCESS_WARNING in " ".join(result.output.split())
 
 
 def test_chat_turn_keyboard_interrupt_is_handled(tmp_path: Path, monkeypatch) -> None:

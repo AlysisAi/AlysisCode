@@ -217,53 +217,6 @@ class TestCompileCompcert(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Service tasks (PR4)
-# ---------------------------------------------------------------------------
-
-
-class TestServiceTasks(unittest.TestCase):
-    def test_persist_start_with_liveness_passes(self):
-        service_start = {
-            "type": "service_start",
-            "payload": {
-                "persist": True,
-                "pid_alive": True,
-                "liveness": "pid alive; listening on :8000",
-                "probe_port": 8000,
-                "port_listening": True,
-            },
-        }
-        bundle = _make_bundle(session=[service_start])
-        report = rs.evaluate_service_task(bundle, "hf-model-inference")
-        by = {c.name: c for c in report.checks}
-        self.assertEqual(by["pr4_service_liveness_recorded"].status, rs.PASS)
-        self.assertEqual(by["pr4_dead_service_notice_or_alive"].status, rs.PASS)
-        self.assertFalse(report.failed)
-
-    def test_dead_service_notice_text_passes(self):
-        bundle = _make_bundle(
-            session=[{"type": "assistant_message", "payload": {"content": "ok"}}],
-            extra_texts={
-                "runtime/transcript.txt": (
-                    "Service check: process started as a persistent service is no "
-                    "longer running: myserver (pid 42). Restart it or note why it is "
-                    "not needed."
-                )
-            },
-        )
-        report = rs.evaluate_service_task(bundle, "configure-git-webserver")
-        by = {c.name: c for c in report.checks}
-        self.assertEqual(by["pr4_dead_service_notice_or_alive"].status, rs.PASS)
-
-    def test_no_persist_no_notice_is_skip(self):
-        bundle = _make_bundle(session=[{"type": "final", "payload": {"content": "done"}}])
-        report = rs.evaluate_service_task(bundle, "qemu-alpine-ssh")
-        self.assertEqual(report.checks[0].name, "pr4_service_persistence_signal")
-        self.assertEqual(report.checks[0].status, rs.SKIP)
-        self.assertFalse(report.failed)
-
-
-# ---------------------------------------------------------------------------
 # filter-js-from-html + gcode-to-text (PR5)
 # ---------------------------------------------------------------------------
 

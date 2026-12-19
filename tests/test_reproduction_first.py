@@ -23,6 +23,7 @@ from alysis_code.agent.completion_certificate import (
 from alysis_code.agent.reproduction_first import (
     MAX_REPRO_REVISION_ROUNDS,
     REPRO_NOT_REPRODUCING_ADVISORY,
+    REPRODUCTION_FIRST_CONDITIONAL_DIRECTIVE,
     ReproAssessment,
     ReproPhase,
     ReproRun,
@@ -33,7 +34,6 @@ from alysis_code.agent.reproduction_first import (
     build_repro_artifacts_nudge_line,
     build_repro_nudge_line,
     build_repro_pre_edit_advisory,
-    build_repro_status_summary,
     classify_repro_phase,
     is_delivered_test_path,
     match_repro_artifacts,
@@ -445,53 +445,6 @@ def test_leftover_scaffolding_blocks_the_gate(buggy_repo: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_summary_reports_a_satisfied_protocol_plainly() -> None:
-    assessment = ReproAssessment(
-        status=ReproStatus.PASSING_POST_FIX,
-        applicable=True,
-        failing_pre_fix_command="python repro_slug.py",
-        latest_post_fix_command="python repro_slug.py",
-    )
-    summary = build_repro_status_summary(assessment)
-    assert "failed before the fix, passes after it" in summary
-    assert "python repro_slug.py" in summary
-
-
-@pytest.mark.parametrize(
-    ("status", "expected"),
-    [
-        (ReproStatus.NOT_ATTEMPTED, "none was run"),
-        (ReproStatus.NOT_REPRODUCING, "could not reproduce the reported symptom"),
-        (ReproStatus.FAILING_PRE_FIX, "never re-run afterwards"),
-        (ReproStatus.FAILING_POST_FIX, "STILL FAILS after it"),
-        (ReproStatus.PASSING_UNVALIDATED, "never observed failing before the fix"),
-    ],
-)
-def test_summary_states_every_unsatisfied_status_explicitly(
-    status: ReproStatus,
-    expected: str,
-) -> None:
-    summary = build_repro_status_summary(ReproAssessment(status=status, applicable=True))
-    assert expected in summary
-    assert summary.startswith("\n\n---\n⚠️")
-
-
-def test_summary_is_empty_for_a_non_applicable_turn() -> None:
-    assert build_repro_status_summary(ReproAssessment(applicable=False)) == ""
-
-
-def test_summary_surfaces_the_guardrail_signals() -> None:
-    assessment = ReproAssessment(
-        status=ReproStatus.PASSING_POST_FIX,
-        applicable=True,
-        edited_after_fix=("repro_slug.py",),
-        surviving_artifacts=("repro_slug.py",),
-    )
-    summary = build_repro_status_summary(assessment)
-    assert "edited after the fix (repro_slug.py)" in summary
-    assert "scaffolding left in the tree: repro_slug.py" in summary
-
-
 def test_editing_the_repro_after_the_fix_is_recorded(buggy_repo: Path) -> None:
     state = _bugfix_state()
     _write_file(state, buggy_repo, "repro_slug.py", created=True)
@@ -526,7 +479,6 @@ def test_non_bugfix_turn_never_enters_the_protocol(buggy_repo: Path) -> None:
     assessment = state.compute_repro_assessment(enabled=True, turn_intent="execute")
     assert assessment.applicable is False
     assert state.latest_repro_assessment == {}
-    assert build_repro_status_summary(assessment) == ""
 
     problems = _completion_gate_problems(
         state=state,
@@ -1244,3 +1196,10 @@ def test_scripted_non_bugfix_run_is_untouched_by_the_protocol(tmp_path: Path) ->
     assert "reproduction_first_task_shape" not in types
     assert "repro_run_observed" not in types
     assert "repro_pre_edit_advisory" not in types
+
+
+def test_conditional_directive_is_skipped_silently_for_work_that_is_not_code() -> None:
+    # QA-004: on a spreadsheet task the model told the person why the protocol did not apply.
+    directive = REPRODUCTION_FIRST_CONDITIONAL_DIRECTIVE
+    assert "work that is not code" in directive
+    assert "Skip it silently: never mention this protocol" in directive

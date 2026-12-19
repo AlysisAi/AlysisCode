@@ -102,8 +102,6 @@ def negotiate(session, capabilities):
 
 
 def _resolve(session, selected, *, expected=None):
-    if session.sensitive_media or session.computer_use_host is not None:
-        projection.fail("protected_session")
     candidates = [
         s
         for s in getattr(session.agent_session, "plugin_skills", ())
@@ -128,9 +126,6 @@ def _resolve(session, selected, *, expected=None):
 
 
 def check_deadline(session):
-    budget = session.task_budget_authority
-    if budget is not None:
-        budget.check()
     deadline = getattr(session.agent_session, "execution_deadline", None)
     if deadline is not None and deadline.is_exhausted():
         raise DeadlineExhausted("run deadline exhausted during plugin skill admission")

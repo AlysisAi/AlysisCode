@@ -4,6 +4,7 @@ import subprocess
 
 import pytest
 
+from alysis_code.git_safe import build_git_cmd
 from alysis_code.tools import git
 
 
@@ -30,7 +31,8 @@ def test_directory_denial_is_actionable_without_retry(tmp_path, monkeypatch, mes
     assert "shell_run using the configured approval policy" in str(caught.value)
     assert message.strip() in str(caught.value)
     assert len(calls) == 1
-    assert calls[0][0] == ["git", "--no-pager", "-C", str(tmp_path), "status"]
+    assert calls[0][0] == build_git_cmd(tmp_path, ["--no-pager", "status"])
+    assert calls[0][0][:3] == ["git", "-C", str(tmp_path)]
     assert calls[0][1]["cwd"] == str(tmp_path)
     assert calls[0][1]["env"]["GIT_TERMINAL_PROMPT"] == "0"
 

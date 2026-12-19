@@ -8,7 +8,7 @@ from ..branding import canonical_server_data_dir, env_get
 from ..config import ConfigError
 
 _LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost"}
-_WORKER_BACKENDS = {"bwrap", "docker"}
+_WORKER_BACKENDS = {"bwrap"}
 _SANDBOX_MODES = {"off", "warn", "strict"}
 _NETWORK_MODES = {"off", "on"}
 _DEFAULT_MAX_UPLOAD_BYTES = 50 * 1024 * 1024
@@ -67,12 +67,6 @@ def _parse_optional_base_url(raw: object, *, field_name: str) -> str | None:
 
 def _default_data_dir() -> Path:
     return canonical_server_data_dir()
-
-
-def _default_worker_backend() -> str:
-    if platform.system().lower() == "linux":
-        return "bwrap"
-    return "docker"
 
 
 @dataclass(frozen=True)
@@ -151,14 +145,23 @@ def resolve_server_settings(
         min_value=1,
     )
 
+    raw_worker_backend = env_get("ALYSIS_SERVER_WORKER_BACKEND")
+    if raw_worker_backend is not None and str(raw_worker_backend).strip().lower() == "docker":
+        raise ConfigError(
+            "Invalid ALYSIS_SERVER_WORKER_BACKEND: the Docker worker backend was removed. "
+            "Server mode runs on Linux, with each job inside bubblewrap."
+        )
     worker_backend = _parse_choice(
-        env_get("ALYSIS_SERVER_WORKER_BACKEND"),
+        raw_worker_backend,
         field_name="ALYSIS_SERVER_WORKER_BACKEND",
-        default=_default_worker_backend(),
+        default="bwrap",
         allowed=_WORKER_BACKENDS,
     )
-    if worker_backend == "bwrap" and platform.system().lower() != "linux":
-        raise ConfigError("ALYSIS_SERVER_WORKER_BACKEND=bwrap requires Linux. Use docker instead.")
+    if platform.system().lower() != "linux":
+        raise ConfigError(
+            "Server mode runs only on Linux, where each job runs inside bubblewrap. "
+            "On macOS and Windows, use Alysis Code directly instead."
+        )
 
     worker_sandbox_default = "strict"
     worker_sandbox_mode = _parse_choice(

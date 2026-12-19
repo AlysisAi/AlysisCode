@@ -114,9 +114,72 @@ def require_clean_candidate(root, source_commit):
         ) from error
 
 
+def wheel_platform(root):
+    """The wheel a standard build makes: everything, the portable part, or the Windows one."""
+    platforms = load_source_module(
+        "_alysis_wheel_platforms", Path(root) / "src/alysis_code/wheel_platforms.py"
+    )
+    choice = os.environ.get(platforms.WHEEL_PLATFORM_ENVIRONMENT, "") or "all"
+    if choice not in platforms.WHEEL_PLATFORMS:
+        raise ValueError(
+            f"{platforms.WHEEL_PLATFORM_ENVIRONMENT} must be one of "
+            + ", ".join(platforms.WHEEL_PLATFORMS)
+        )
+    return platforms, choice
+
+
+def windows_asset_files(root, directories, bundle_files):
+    """Map each Windows-only package file to its wheel path, refusing links and strays.
+
+    The folders are excluded from the wheel target and forced back in here, so an
+    untracked file in them would otherwise ship. Bundled Git and the sandbox helper
+    carry their own inventories; the files on disk must be exactly those.
+    """
+    assets = Path(root) / "src/alysis_code/assets"
+    forced = {}
+    for directory in directories:
+        base = assets / directory
+        names = set()
+        for path in sorted(base.rglob("*")):
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode) or (
+                getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            ):
+                raise ValueError(f"Windows package data cannot contain links: {path}")
+            if stat.S_ISDIR(info.st_mode):
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"Windows package data must be ordinary files: {path}")
+            relative = path.relative_to(base).as_posix()
+            names.add(relative)
+            forced[str(path)] = f"alysis_code/assets/{directory}/{relative}"
+        if not names:
+            raise ValueError(f"Windows package data is missing: {directory}")
+        if directory == "windows-git":
+            manifest = json.loads((base / "bundle-manifest.json").read_text(encoding="utf-8"))
+            expected = set(manifest["files"]) | {"bundle-manifest.json"}
+        elif directory == "windows-mxc":
+            expected = set(bundle_files)
+        else:
+            continue
+        if names != expected:
+            raise ValueError(
+                f"Windows package data does not match its inventory: {directory}: "
+                + ", ".join(sorted(names ^ expected)[:5])
+            )
+    return forced
+
+
 class CustomBuildHook(BuildHookInterface):
     def initialize(self, version, build_data):
+        platforms, platform = wheel_platform(self.root)
+        standard_wheel = self.target_name == "wheel" and version == "standard"
         if os.environ.get("ALYSIS_LOCAL_CANDIDATE") == "1":
+            if platform != "all":
+                raise ValueError(
+                    f"Local candidates carry every platform's files; unset "
+                    f"{platforms.WHEEL_PLATFORM_ENVIRONMENT}"
+                )
             if sys.platform == "darwin" and not os.environ.get("ALYSIS_WINDOWS_SANDBOX_BUNDLE"):
                 if (
                     self.target_name != "wheel"
@@ -139,8 +202,11 @@ class CustomBuildHook(BuildHookInterface):
                 platform_tag = sysconfig.get_platform().replace("-", "_").replace(".", "_")
                 build_data["tag"] = "py3-none-" + platform_tag
                 build_data["pure_python"] = False
+                self.include_windows_assets(platforms, build_data)
                 return
             self.initialize_candidate(version, build_data)
+            # The candidate supplies its own sandbox helper files.
+            self.include_windows_assets(platforms, build_data, skip={"windows-mxc"})
             return
         module_path = Path(self.root) / "src/alysis_code/windows_mxc_bundle.py"
         spec = spec_from_file_location("_alysis_windows_bundle_build", module_path)
@@ -160,6 +226,26 @@ class CustomBuildHook(BuildHookInterface):
                     raise ValueError(
                         f"Rebuild/sign the bundled sandbox after native source changes: {name}"
                     )
+        if not standard_wheel or platform == "portable":
+            return
+        self.include_windows_assets(platforms, build_data, bundle_files=module.BUNDLE_FILES)
+        if platform == "windows":
+            build_data["tag"] = platforms.WINDOWS_WHEEL_TAG
+            build_data["pure_python"] = False
+
+    def include_windows_assets(self, platforms, build_data, skip=(), bundle_files=None):
+        if bundle_files is None:
+            bundle = load_source_module(
+                "_alysis_windows_bundle_files",
+                Path(self.root) / "src/alysis_code/windows_mxc_bundle.py",
+            )
+            bundle_files = bundle.BUNDLE_FILES
+        directories = [
+            name for name in platforms.WINDOWS_ONLY_ASSET_DIRECTORIES if name not in skip
+        ]
+        build_data.setdefault("force_include", {}).update(
+            windows_asset_files(self.root, directories, bundle_files)
+        )
 
     def initialize_candidate(self, version, build_data):
         """Package a real local build without changing any checked-in release pins."""

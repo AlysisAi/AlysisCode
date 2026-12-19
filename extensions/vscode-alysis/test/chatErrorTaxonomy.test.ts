@@ -21,11 +21,11 @@ test("checkpoint setup failures explain that the action did not run", () => {
   assert.match(result.detail, /send your request again/);
 });
 
-test("an unavailable Docker runner gets setup recovery instead of a provider or CLI error", () => {
+test("an unavailable command runner gets setup recovery instead of a provider or CLI error", () => {
   for (const message of [
-    "failed to connect to the docker API at npipe:////./pipe/docker_engine: The system cannot find the file specified.",
-    "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
-    "Docker is not installed or not on PATH."
+    "Shell sandbox strict mode is enabled, but no usable backend is available: auto backend could not find a supported sandbox.",
+    "selected backend failed No usable sandbox backend was found for shell_sandbox.backend=auto.",
+    "Alysis Code needs a safe runner before it can execute tests and shell commands."
   ]) {
     const classified = classifyChatError(message);
     assert.equal(classified.kind, "sandbox_unavailable");

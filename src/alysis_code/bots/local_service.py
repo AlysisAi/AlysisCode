@@ -8,7 +8,6 @@ Closing the parent pipe shuts down the scheduler and its owned computers.
 from __future__ import annotations
 
 import asyncio
-import errno
 import hashlib
 import json
 import logging
@@ -17,6 +16,7 @@ import sys
 from pathlib import Path
 
 from ..config import load_config, resolve_profile_api_key
+from ..owl_computer.start_failure import start_failure_code
 from ..profiles import (
     active_subscription_selection_ready,
     get_active_profile,
@@ -232,30 +232,6 @@ def settings_from_bootstrap(value: object):
         desktop_enabled=desktop_enabled,
         service_mode="local",
     )
-
-
-def start_failure_code(error: BaseException) -> str:
-    """Why the service could not start, as a code the app shows in the person's language.
-
-    Only a fixed code crosses to the app: exception text can carry paths or settings, and the
-    app has to explain the failure in its own words and language anyway.
-    """
-    text = str(error).lower()
-    disk_full = (
-        (
-            isinstance(error, OSError)
-            and (error.errno == errno.ENOSPC or getattr(error, "winerror", None) in (39, 112))
-        )
-        or "disk is full" in text
-        or "no space left" in text
-    )
-    if disk_full:
-        return "disk_full"
-    if isinstance(error, OSError):
-        return "storage"
-    if isinstance(error, ValueError):
-        return "settings"
-    return "internal"
 
 
 async def serve() -> None:

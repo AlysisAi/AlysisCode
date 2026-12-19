@@ -10,6 +10,7 @@ from ...llm_error_display import classify_llm_error_display, friendly_llm_error_
 from ...llm.protocols import OPENAI_COMPAT_PROTOCOL, get_provider_protocol_capabilities
 from ...profiles import get_active_profile, resolve_effective_base_url
 from ...provider_telemetry import last_provider_call_summary, last_web_search_summary
+from ..permission_modes import permission_mode_label
 from ...step_budget import (
     DEFAULT_CHAT_MAX_STEPS,
     DEFAULT_SUBAGENT_MAX_STEPS,
@@ -17,17 +18,8 @@ from ...step_budget import (
 )
 
 
-_CHAT_MODE_STATUS_LABELS = {
-    "review": "safe (review)",
-    "auto": "fast (auto)",
-    "readonly": "read (readonly)",
-    "fullaccess": "full (fullaccess)",
-}
-
-
 def _chat_mode_status_label(mode: Any) -> str:
-    normalized = str(mode or "").strip().lower()
-    return _CHAT_MODE_STATUS_LABELS.get(normalized, normalized or "unknown")
+    return permission_mode_label(mode)
 
 
 def _session_execution_policy(session: Any) -> str:
@@ -924,11 +916,11 @@ def _chat_bottom_toolbar(
     mode = str(getattr(session, "mode", "?"))
     pending_mode = str(getattr(session, "pending_permissions_mode", "") or "").strip()
     if pending_mode and pending_mode != mode:
-        mode_display = f"{mode}→{pending_mode} next"
+        mode_display = f"{permission_mode_label(mode)}→{permission_mode_label(pending_mode)} next"
     elif pending_mode:
-        mode_display = f"{mode} (next base)"
+        mode_display = f"{permission_mode_label(mode)} (next base)"
     else:
-        mode_display = mode
+        mode_display = permission_mode_label(mode)
     stream_enabled = bool(getattr(session, "stream", False))
     stream = "on" if stream_enabled else "off"
     temperature_raw = getattr(getattr(session, "client", None), "temperature", "?")

@@ -31,7 +31,7 @@ from ..extensions.activation import (
     resolve_active_plugins,
 )
 from ..extensions.component_activation import (
-    PluginActivationIndex as _PluginActivationIndex,
+    PluginActivationIndex as _PluginActivationIndex,  # noqa: F401 - re-exported
 )
 from ..extensions.component_activation import (
     build_plugin_activation_index as _build_plugin_activation_index,
@@ -44,14 +44,6 @@ from ..extensions.component_activation import (
     filter_discovered_skills_for_plugins as _filter_discovered_skills_for_plugins,
 )
 from ..extensions.plugin_skills import PluginSkill, plugin_skill_context
-from ..host_images import (
-    HostImageValidationError,
-    active_host_image_coordinate_instruction,
-    is_configured_host_image_candidate,
-    prepared_host_image,
-    read_validated_host_image,
-    validate_ide_host_image,
-)
 from ..internal_artifacts import provider_history_messages
 from ..personas import DEFAULT_PERSONA, normalize_persona, persona_modes_enabled
 from ..repo_scan import (
@@ -67,9 +59,7 @@ from ..session_store import SessionStore
 from ..skills import (
     ConventionDocument,
     DiscoveredSkills,
-    SkillCatalog,
     SkillCatalogEntry,
-    SkillLifecycleState,
     build_skill_advertise_block,
     discover_skills,
     load_repo_conventions,
@@ -957,16 +947,24 @@ def session_shell_environment(cfg: Any, *, shell_disabled: bool) -> str | None:
 
     It is the decision create_session makes for the session's runner: a disabled runner in
     readonly mode or for sensitive media, otherwise the runner built from
-    select_shell_sandbox_backend on these sandbox settings. The runner never changes for
-    the life of a session, so the session keeps this value and every refresh reuses it.
+    select_shell_sandbox_backend on these sandbox settings. The session keeps this value with
+    its runner and every refresh reuses it, until a mode switch replaces both.
     """
+    try:
+        from ..sandbox_settings import resolve_shell_sandbox_settings
+
+        settings = None if shell_disabled else resolve_shell_sandbox_settings(cfg)
+    except Exception:  # noqa: BLE001 - a context line must never break prompt assembly
+        return None
+    return describe_session_shell(settings, shell_disabled=shell_disabled)
+
+
+def describe_session_shell(settings: Any, *, shell_disabled: bool) -> str | None:
     if shell_disabled:
         return "none (shell commands are disabled in this session)"
     try:
         from ..sandbox_runner import describe_shell_backend, select_shell_sandbox_backend
-        from ..sandbox_settings import resolve_shell_sandbox_settings
 
-        settings = resolve_shell_sandbox_settings(cfg)
         return describe_shell_backend(select_shell_sandbox_backend(settings))
     except Exception:  # noqa: BLE001 - a context line must never break prompt assembly
         return None
@@ -989,7 +987,6 @@ def _shell_execution_context_line(
     cfg: Any,
     *,
     mode: str,
-    sensitive_media: bool = False,
     runner: Any = None,
     local_commands: bool = True,
 ) -> str:
@@ -1000,13 +997,12 @@ def _shell_execution_context_line(
     its runner across config edits, so prefer its captured settings or actual
     loaded backend over newly resolved configuration.
     """
-    if mode == "readonly" or sensitive_media or not local_commands:
+    if mode == "readonly" or not local_commands:
         return "shell_run: disabled in this session."
     try:
         from ..sandbox_runner import (
             BwrapShellRunner,
             DisabledShellRunner,
-            DockerShellRunner,
             HostShellRunner,
             LazyShellRunner,
             SandboxBackendChoice,
@@ -1036,7 +1032,6 @@ def _shell_execution_context_line(
                 WindowsMxcRunner: "windows-mxc",
                 WindowsNativeRunner: "windows-native",
                 BwrapShellRunner: "bwrap",
-                DockerShellRunner: "docker",
                 SeatbeltShellRunner: "seatbelt",
             }
             backend = backends.get(type(runner))
@@ -1119,7 +1114,7 @@ def _shell_execution_context_line(
                 "do not edit or delete it. "
             )
         return line + "Backend startup still requires successful helper validation."
-    if backend in {"bwrap", "docker", "seatbelt"}:
+    if backend in {"bwrap", "seatbelt"}:
         line = f"shell_run: backend={backend}; shell=sh; use POSIX shell syntax."
         if backend == "seatbelt":
             line += (
@@ -1355,7 +1350,6 @@ def refresh_session_environment_context_message(session: Any) -> bool:
         shell_execution=_shell_execution_context_line(
             getattr(session, "cfg", None),
             mode=mode,
-            sensitive_media=bool(getattr(session, "sensitive_media", False)),
             runner=getattr(session, "shell_runner", None),
             local_commands=bool(getattr(session, "local_commands", True)),
         ),
@@ -2094,9 +2088,6 @@ def _image_attachment_instruction_text(instruction: str, *, image_count: int) ->
         "Use the visual content when answering. Do not infer image details from filenames, "
         "paths, or terminal text.]"
     )
-    coordinate_note = active_host_image_coordinate_instruction()
-    if coordinate_note:
-        note = f"{note}\n{coordinate_note}"
     if not instruction:
         return note
     return f"{instruction}\n\n{note}"
@@ -2151,62 +2142,21 @@ def _build_user_message(
 
     content_parts: list[dict[str, Any]] = []
     image_entries: list[dict[str, Any]] = []
-    supported_host_image_mime_types = frozenset(
-        {
-            "image/png",
-            "image/jpeg",
-            "image/gif",
-            "image/webp",
-            "image/bmp",
-            "image/tiff",
-        }
-    )
-
     for raw_path in image_paths:
         candidate = Path(raw_path).expanduser()
         resolved = candidate if candidate.is_absolute() else root / candidate
         resolved = resolved.resolve()
 
-        prepared = prepared_host_image(raw_path)
-        host_image = prepared[0] if prepared is not None else None
-        if prepared is None and is_configured_host_image_candidate(raw_path, workspace_root=root):
-            try:
-                host_image = validate_ide_host_image(
-                    raw_path,
-                    max_bytes=MAX_IMAGE_BYTES,
-                    supported_mime_types=supported_host_image_mime_types,
-                )
-            except HostImageValidationError as exc:
-                raise ConfigError(
-                    f"Host screen image rejected ({exc.code}): {exc.message}"
-                ) from exc
-            resolved = host_image.path
-
-        if prepared is None and (not resolved.exists() or not resolved.is_file()):
-            if host_image is not None:
-                raise ConfigError("Host screen image is no longer available.")
+        if not resolved.exists() or not resolved.is_file():
             raise ConfigError(f"Image file not found: {raw_path}")
 
-        mime = (
-            host_image.mime_type
-            if host_image is not None
-            else mimetypes.guess_type(resolved.name)[0]
-        )
+        mime = mimetypes.guess_type(resolved.name)[0]
         if not mime or not mime.startswith("image/"):
             raise ConfigError(
                 f"Unsupported image type for {raw_path}. Use a common image extension."
             )
 
-        try:
-            raw = (
-                prepared[1]
-                if prepared is not None
-                else read_validated_host_image(host_image, max_bytes=MAX_IMAGE_BYTES)
-                if host_image is not None
-                else resolved.read_bytes()
-            )
-        except HostImageValidationError as exc:
-            raise ConfigError(f"Host screen image rejected ({exc.code}): {exc.message}") from exc
+        raw = resolved.read_bytes()
         if len(raw) > MAX_IMAGE_BYTES:
             raise ConfigError(
                 f"Image is too large ({len(raw)} bytes): {raw_path}. "
@@ -2220,15 +2170,7 @@ def _build_user_message(
                 "image_url": {"url": f"data:{mime};base64,{b64}"},
             }
         )
-        image_entry: dict[str, Any] = {
-            "mime": mime,
-            "bytes": len(raw),
-        }
-        if host_image is not None:
-            image_entry["source"] = "host-screen"
-        else:
-            image_entry["path"] = os.fspath(resolved)
-        image_entries.append(image_entry)
+        image_entries.append({"mime": mime, "bytes": len(raw), "path": os.fspath(resolved)})
 
     content_parts.append(
         {
@@ -2242,107 +2184,6 @@ def _build_user_message(
     message = {"role": "user", "content": content_parts}
     log_payload["images"] = image_entries
     return message, log_payload
-
-
-_EPHEMERAL_HOST_IMAGE_MESSAGES_ATTR = "_alysis_ephemeral_host_image_messages"
-
-
-def _register_ephemeral_host_image_message(
-    session: Any,
-    *,
-    message: dict[str, Any],
-    log_payload: dict[str, Any],
-) -> None:
-    image_entries = log_payload.get("images")
-    if not isinstance(image_entries, list):
-        return
-    host_ordinals = frozenset(
-        index
-        for index, entry in enumerate(image_entries)
-        if isinstance(entry, dict) and entry.get("source") == "host-screen"
-    )
-    if not host_ordinals:
-        return
-    content = message.get("content")
-    if not isinstance(content, list):
-        return
-    host_urls: set[str] = set()
-    image_ordinal = 0
-    for part in content:
-        if not isinstance(part, dict) or part.get("type") != "image_url":
-            continue
-        image_url = part.get("image_url")
-        url = image_url.get("url") if isinstance(image_url, dict) else None
-        if image_ordinal in host_ordinals and isinstance(url, str):
-            host_urls.add(url)
-        image_ordinal += 1
-    if not host_urls:
-        return
-    pending = getattr(session, _EPHEMERAL_HOST_IMAGE_MESSAGES_ATTR, None)
-    if not isinstance(pending, list):
-        pending = []
-        setattr(session, _EPHEMERAL_HOST_IMAGE_MESSAGES_ATTR, pending)
-    pending.append((message, frozenset(host_urls)))
-
-
-def scrub_ephemeral_host_images(
-    session: Any,
-    *,
-    additional_messages: list[dict[str, Any]] | None = None,
-) -> None:
-    try:
-        pending = getattr(session, _EPHEMERAL_HOST_IMAGE_MESSAGES_ATTR, None)
-    except BaseException:  # noqa: BLE001 - sensitive cleanup must not escape
-        pending = None
-    try:
-        setattr(session, _EPHEMERAL_HOST_IMAGE_MESSAGES_ATTR, [])
-    except BaseException:  # noqa: BLE001 - sensitive cleanup must not escape
-        pass
-    host_urls: set[str] = set()
-    messages: list[dict[str, Any]] = []
-    if isinstance(additional_messages, list):
-        messages.extend(message for message in additional_messages if isinstance(message, dict))
-    if isinstance(pending, list):
-        for item in tuple(pending):
-            if not isinstance(item, tuple) or len(item) != 2:
-                continue
-            message, urls = item
-            if isinstance(message, dict):
-                messages.append(message)
-            if isinstance(urls, frozenset):
-                host_urls.update(url for url in urls if isinstance(url, str))
-    try:
-        session_messages = getattr(session, "messages", None)
-    except BaseException:  # noqa: BLE001 - sensitive cleanup must not escape
-        session_messages = None
-    if isinstance(session_messages, list):
-        messages.extend(message for message in session_messages if isinstance(message, dict))
-    seen_messages: set[int] = set()
-    for message in messages:
-        if id(message) in seen_messages:
-            continue
-        seen_messages.add(id(message))
-        try:
-            content = message.get("content")
-        except BaseException:  # noqa: BLE001 - sensitive cleanup must not escape
-            continue
-        if not isinstance(content, list):
-            continue
-        scrubbed: list[Any] = []
-        for part in content:
-            try:
-                if isinstance(part, dict) and part.get("type") == "image_url":
-                    image_url = part.get("image_url")
-                    url = image_url.get("url") if isinstance(image_url, dict) else None
-                    if isinstance(url, str) and url in host_urls:
-                        continue
-            except BaseException:  # noqa: BLE001 - sensitive cleanup must not escape
-                continue
-            scrubbed.append(part)
-        try:
-            message["content"] = scrubbed
-        except BaseException:  # noqa: BLE001 - sensitive cleanup must not escape
-            pass
 
 
 @dataclass(frozen=True)
@@ -2405,16 +2246,15 @@ def prepare_session_prompt_context(
     subagent_registry: dict[str, SubagentDefinition] | None = None,
     workspace_binding: WorkspaceBinding | None = None,
     workspace_trust_prompt: WorkspaceTrustPromptFn | None = None,
-    sensitive_media: bool = False,
     plugin_skills: tuple[PluginSkill, ...] = (),
     local_commands: bool = True,
 ) -> PreparedSessionPromptContext:
-    verification_enabled = bool(verification_enabled and not sensitive_media)
+    verification_enabled = bool(verification_enabled)
     if workspace_binding is None:
         session_root = root.resolve()
         workspace_context = resolve_workspace_context(
             session_root,
-            allow_subprocess=not sensitive_media,
+            allow_subprocess=True,
         )
         session_root = workspace_context.workspace_root.resolve()
         binding_requested_path: str | None = None
@@ -2428,24 +2268,11 @@ def prepare_session_prompt_context(
         binding_source = workspace_binding.binding_source
         binding_risk_level = workspace_binding.risk_level
         binding_created_path = workspace_binding.created_path
-
-    if sensitive_media:
-        activation_decision = ActivationDecision(
-            enabled_plugin_ids=frozenset(),
-            workspace_trust_was_prompted=False,
-            workspace_trust_granted=False,
-            untrusted_project_plugin_ids=frozenset(),
-        )
-        plugin_activation_index = _PluginActivationIndex(
-            slug_to_plugin_id={},
-            skill_lookup_to_plugin_id={},
-        )
-    else:
-        activation_decision = resolve_active_plugins(
-            repo_root=session_root,
-            workspace_trust_prompt=workspace_trust_prompt,
-        )
-        plugin_activation_index = _build_plugin_activation_index(session_root)
+    activation_decision = resolve_active_plugins(
+        repo_root=session_root,
+        workspace_trust_prompt=workspace_trust_prompt,
+    )
+    plugin_activation_index = _build_plugin_activation_index(session_root)
 
     session_cfg = clone_cfg(cfg)
     # On the account gateway, pictures are what the account declares (account_images.py).
@@ -2464,16 +2291,10 @@ def prepare_session_prompt_context(
     )
     resolved_skills_enabled = resolve_skills_enabled(session_cfg)
     skills_auto_invoke = bool(getattr(session_cfg, "skills_auto_invoke", True))
-    if sensitive_media:
-        resolved_subagents_enabled = False
-        resolved_skills_enabled = False
-        skills_auto_invoke = False
     if subagent_depth > 0:
         resolved_subagents_enabled = False
     effective_one_shot_execution = bool(one_shot_execution and subagent_depth == 0)
-    if sensitive_media:
-        resolved_subagent_registry = {}
-    elif subagent_registry is None:
+    if subagent_registry is None:
         try:
             resolved_subagent_registry = load_subagent_registry(
                 root=session_root,
@@ -2495,18 +2316,9 @@ def prepare_session_prompt_context(
         if resolved_skills_enabled
         else DiscoveredSkills(skills={}, ordered=(), issues=())
     )
-    skill_catalog = (
-        SkillCatalog(
-            effective=raw_discovered_skills,
-            entries=(),
-            global_state=SkillLifecycleState(),
-            project_state=SkillLifecycleState(),
-        )
-        if sensitive_media
-        else resolve_skill_catalog(
-            discovered=raw_discovered_skills,
-            workspace_root=workspace_context.workspace_root,
-        )
+    skill_catalog = resolve_skill_catalog(
+        discovered=raw_discovered_skills,
+        workspace_root=workspace_context.workspace_root,
     )
     discovered_skills, skills_dropped_counts = _filter_discovered_skills_for_plugins(
         discovered=skill_catalog.effective,
@@ -2549,7 +2361,6 @@ def prepare_session_prompt_context(
         include_persona_guidance=(
             trusted_system_prompt_override is None
             and subagent_depth == 0
-            and not sensitive_media
             and persona_modes_enabled(cfg)
         ),
         include_question_guidance=(
@@ -2572,7 +2383,7 @@ def prepare_session_prompt_context(
             if allow_write_globs is not None
             else None
         )
-    repo_scan_needed = not sensitive_media and _should_prepare_repo_scan(
+    repo_scan_needed = _should_prepare_repo_scan(
         cfg=session_cfg,
         verification_enabled=verification_enabled,
         authoritative_verification_commands=authoritative_verify_commands,
@@ -2589,11 +2400,7 @@ def prepare_session_prompt_context(
             repo_scan = None
     planner_workspace_context = repo_scan.to_dict() if repo_scan is not None else None
     recommended_verification_commands: list[str] = []
-    repo_summary_data = (
-        _RepoSummaryData(text="", top_level_paths=(), source="sensitive_media")
-        if sensitive_media
-        else _repo_summary_data(session_root)
-    )
+    repo_summary_data = _repo_summary_data(session_root)
     repo_summary = repo_summary_data.text
     if effective_one_shot_execution:
         repo_summary, _ = _resolve_one_shot_repo_bootstrap_context(
@@ -2637,9 +2444,7 @@ def prepare_session_prompt_context(
         authoritative=is_authoritative_verify_command_selection(effective_verification_selection),
     )
     configured_persona = str(getattr(cfg, "default_persona", "code") or "code").strip().lower()
-    shell_environment = session_shell_environment(
-        session_cfg, shell_disabled=mode == "readonly" or sensitive_media
-    )
+    shell_environment = session_shell_environment(session_cfg, shell_disabled=mode == "readonly")
     environment_context = _environment_context_message(
         mode=mode,
         persona=(
@@ -2682,16 +2487,13 @@ def prepare_session_prompt_context(
             session_cfg
         ).additional_workspace_roots,
         shell_execution=_shell_execution_context_line(
-            session_cfg, mode=mode, sensitive_media=sensitive_media, local_commands=local_commands
+            session_cfg, mode=mode, local_commands=local_commands
         ),
     )
-    if sensitive_media:
-        repo_conventions, conventions_context = (), None
-    else:
-        repo_conventions, conventions_context = _repo_conventions_context(
-            focus_path=workspace_context.focus_path,
-            workspace_root=workspace_context.workspace_root,
-        )
+    repo_conventions, conventions_context = _repo_conventions_context(
+        focus_path=workspace_context.focus_path,
+        workspace_root=workspace_context.workspace_root,
+    )
     skill_context = (
         build_skill_advertise_block(
             skills=discovered_skills.ordered,
@@ -2731,13 +2533,9 @@ def prepare_session_prompt_context(
     if skill_context:
         messages.append({"role": "user", "content": skill_context})
     # Plugin publisher guidance: its own short block right after the skill catalog, never in the
-    # system prompt, never in protected Computer Use sessions or with sensitive media.
+    # system prompt.
     shown_plugin_skills = (
-        plugin_skills
-        if resolved_skills_enabled
-        and not sensitive_media
-        and trusted_system_prompt_override is None
-        else ()
+        plugin_skills if resolved_skills_enabled and trusted_system_prompt_override is None else ()
     )
     plugin_skill_block = plugin_skill_context(shown_plugin_skills)
     if plugin_skill_block:

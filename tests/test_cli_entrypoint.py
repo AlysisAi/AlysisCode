@@ -347,11 +347,9 @@ assert "alysis_code.agent.tools_assembly" not in sys.modules
 # First use delegates to the real module, including the injected dependency
 # boundary used by embedders. Arguments, return values and errors are preserved.
 from alysis_code.agent import session
-from alysis_code.agent import browser_start, computer_use_tools, tool_definition, tools_assembly
+from alysis_code.agent import tool_definition, tools_assembly
 from typing import get_type_hints
 assert tool_definition.ToolDef is tools_assembly.ToolDef
-assert browser_start.ToolDef is tools_assembly.ToolDef
-assert computer_use_tools.ToolDef is tools_assembly.ToolDef
 assert "visual_delivery" in get_type_hints(tool_definition.ToolDef)
 sentinel = object()
 calls = []

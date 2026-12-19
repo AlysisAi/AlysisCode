@@ -1,7 +1,7 @@
 # Provider tool-contract recovery
 
-Computer Use and ephemeral-tool turns validate a complete provider response before
-dispatching any call. A rejected batch also rejects otherwise valid siblings.
+Ephemeral-tool turns validate a complete provider response before dispatching any
+call. A rejected batch also rejects otherwise valid siblings.
 Native call IDs and generated public IDs are committed to the turn's seen-ID set
 only after metadata projection and canonical response construction succeed.
 Unknown names, missing/duplicate/reused IDs and invalid provider-native linkage
@@ -40,8 +40,7 @@ The guard stays active through the rest of the recovery turn, including after a
 read, and resets on a new user turn. Normal Full Access permits requested repeats.
 
 Only bound `ToolDef.metadata.read_only == True` or the existing engine-owned
-built-in read contract exempts repeats. Computer observations/waits declare their
-read capability at their definitions. Model arguments, provider metadata,
+built-in read contract exempts repeats. Model arguments, provider metadata,
 descriptions and MCP annotations cannot grant this exemption. Unknown operation
 effects are conservatively treated as non-read for repeat admission. Fresh safe
 reads and distinct operations remain available; a write from a previously
@@ -53,13 +52,14 @@ No tool/site-specific write rule or new approval prompt is introduced.
 disclosing arguments, IDs or prior results. These are admission results for a
 valid provider batch, not a second provider-contract regeneration attempt.
 
-The compatible `computer_use_provider_contract_failure` event records only
-`step`, a closed `reason` code, `scope` (`computer_use` or `ephemeral_tools`),
-`attempt` and whether `retry` is allowed. `missing_tool_call_id` is now distinct.
+The `provider_tool_contract_failure` event records only `step`, a closed `reason`
+code (`unknown_tool` for a name outside the turn's tools), `scope`
+(`ephemeral_tools`), `attempt` and whether `retry` is allowed. It replaced
+`computer_use_provider_contract_failure` when Computer Use was removed.
+`missing_tool_call_id` is distinct.
 Unknown error attributes fall back to `invalid_tool_linkage`. Rejected names, IDs,
 arguments, provider metadata and exception prose are excluded from this event,
-the recovery prompt and visible failure messages. Existing sensitive turns remain
-non-streaming until validation and projection finish.
+the recovery prompt and visible failure messages.
 
 ## Controlled evidence
 
@@ -67,7 +67,7 @@ non-streaming until validation and projection finish.
 scripted providers and synthetic tools, plus transactional validator cases:
 
 - Mixed batches never dispatch a valid write sibling after any contract failure.
-- Fresh valid responses recover both ephemeral-tool and Computer Use turns.
+- Fresh valid responses recover ephemeral-tool turns.
 - Fresh-ID resubmissions of successful/uncertain writes are blocked, including
   after an intervening read and in mixed batches before hooks.
 - Previously rejected writes execute once; repeated bound reads and distinct
@@ -88,8 +88,7 @@ selected parallel cancellation/prelaunch checks. Original partial logs remain
 preserved; they are not silently relabeled as green.
 
 The incident `chat_20261009t135352z_792fe6e4` did not persist its rejected payload.
-These fixtures reproduce the general contract defects, not that exact payload or
-an inferred Computer Use action. This evidence does not qualify a live provider,
+These fixtures reproduce the general contract defects, not that exact payload. This evidence does not qualify a live provider,
 installed app, desktop action or combined integration. GitBridge's frozen
 corrected `fab7f3b19c98db8fe5388955a9cb90c63b658cc1` delta passes a textual
 apply check against this candidate; it was never applied. Check must combine and

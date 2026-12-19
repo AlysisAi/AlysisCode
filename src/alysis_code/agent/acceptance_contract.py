@@ -6,7 +6,6 @@ import os
 import re
 import shlex
 import shutil
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -36,7 +35,6 @@ class AcceptanceCriterionKind(StrEnum):
     CONTENT_FORMAT_SCHEMA = "content_format_schema"
     EXPLICIT_COMMAND_IO = "explicit_command_io"
     FUNCTIONAL_API_PROTOCOL = "functional_api_protocol"
-    PERSISTENT_SERVICE = "persistent_service"
     DEPENDENCY_VERSION = "dependency_version"
     PRESERVATION_UNCHANGED_PATH = "preservation_unchanged_path"
     THRESHOLD = "threshold"
@@ -153,9 +151,6 @@ class DeclaredRequirements:
     formats: tuple[tuple[str, str], ...] = ()
     # The request allows changing only the declared outputs.
     only_declared_outputs: bool = False
-    # A process the request requires to still be running after the turn.
-    keep_running: bool = False
-    ports: tuple[int, ...] = ()
     thresholds: tuple[AcceptanceThreshold, ...] = ()
 
     def is_empty(self) -> bool:
@@ -213,12 +208,10 @@ class AcceptanceCriterion:
     paths: tuple[str, ...] = tuple()
     path_refs: tuple[AcceptancePathRef, ...] = tuple()
     commands: tuple[str, ...] = tuple()
-    ports: tuple[int, ...] = tuple()
     thresholds: tuple[AcceptanceThreshold, ...] = tuple()
     required: bool = True
     status: AcceptanceCriterionStatus = AcceptanceCriterionStatus.UNVERIFIED
     evidence_ids: list[str] = field(default_factory=list)
-    service_ids: list[str] = field(default_factory=list)
     failure_summary: str = ""
     required_for_finalization: bool = True
     confidence: AcceptanceCriterionConfidence = AcceptanceCriterionConfidence.EXPLICIT
@@ -247,12 +240,10 @@ class AcceptanceCriterion:
             "paths": list(self.paths),
             "path_refs": [path_ref.as_payload() for path_ref in self.path_refs],
             "commands": list(self.commands),
-            "ports": list(self.ports),
             "thresholds": [threshold.as_payload() for threshold in self.thresholds],
             "required": self.required,
             "status": self.status.value,
             "evidence_ids": list(self.evidence_ids),
-            "service_ids": list(self.service_ids),
             "failure_summary": self.failure_summary,
             "required_for_finalization": self.required_for_finalization,
             "confidence": self.confidence.value,
@@ -680,32 +671,6 @@ def build_acceptance_contract(
             )
         )
 
-    for port in declared.ports:
-        criteria.append(
-            _criterion(
-                criteria,
-                kind=AcceptanceCriterionKind.FUNCTIONAL_API_PROTOCOL,
-                source=instruction_source,
-                description=f"Protocol/API behavior on port {port}",
-                ports=(port,),
-                confidence=AcceptanceCriterionConfidence.EXPLICIT,
-                enforcement=AcceptanceCriterionEnforcement.HARD,
-            )
-        )
-
-    if declared.keep_running:
-        criteria.append(
-            _criterion(
-                criteria,
-                kind=AcceptanceCriterionKind.PERSISTENT_SERVICE,
-                source=instruction_source,
-                description="Persistent service must survive finalization",
-                ports=tuple(declared.ports),
-                confidence=AcceptanceCriterionConfidence.EXPLICIT,
-                enforcement=AcceptanceCriterionEnforcement.HARD,
-            )
-        )
-
     if declared.only_declared_outputs and allowed_output_paths:
         criteria.append(
             _criterion(
@@ -1036,31 +1001,6 @@ def record_acceptance_tool_effect(
                 external_path_observations=contract.external_path_observations,
             )
         )
-    if current and normalized_tool in {
-        "shell_service_start",
-        "shell_service_status",
-        "workspace_preview_start",
-    }:
-        criterion_ids.extend(
-            _update_durable_service_criteria(
-                contract=contract,
-                result=result,
-            )
-        )
-    elif current and normalized_tool == "shell_background":
-        # persist=true routes shell_background through the durable-service
-        # manager, so its result carries durable ownership and is durable
-        # evidence. A plain background start produces no such payload and is
-        # still blocked exactly as before.
-        durable_criterion_ids = _update_durable_service_criteria(
-            contract=contract,
-            result=result,
-        )
-        criterion_ids.extend(
-            durable_criterion_ids
-            if durable_criterion_ids
-            else _block_session_owned_service_criteria(contract=contract)
-        )
     if current and same_workspace and normalized_tool in {"verify_run", "shell_run"}:
         criterion_ids.extend(
             _update_repo_surface_criteria(
@@ -1161,7 +1101,6 @@ def finalize_acceptance_contract(
     contract: AcceptanceContract | None,
     root: Path,
     touched_paths: set[str],
-    durable_service_status: Callable[[str], dict[str, Any]] | None = None,
 ) -> None:
     if contract is None:
         return
@@ -1212,25 +1151,6 @@ def finalize_acceptance_contract(
                     criterion.failure_summary = "Preservation path changed: " + ", ".join(changed)
                 elif criterion.status == AcceptanceCriterionStatus.UNVERIFIED:
                     criterion.status = AcceptanceCriterionStatus.PASSED
-        elif criterion.kind == AcceptanceCriterionKind.PERSISTENT_SERVICE:
-            if criterion.service_ids:
-                _finalize_persistent_service_criterion(
-                    criterion=criterion,
-                    durable_service_status=durable_service_status,
-                )
-            elif criterion.status == AcceptanceCriterionStatus.PASSED:
-                criterion.status = AcceptanceCriterionStatus.BLOCKED
-                criterion.failure_summary = (
-                    "Same-session service evidence is not durable-service evidence"
-                )
-        elif (
-            criterion.kind == AcceptanceCriterionKind.FUNCTIONAL_API_PROTOCOL
-            and criterion.service_ids
-        ):
-            _finalize_persistent_service_criterion(
-                criterion=criterion,
-                durable_service_status=durable_service_status,
-            )
         elif criterion.kind == AcceptanceCriterionKind.CONTENT_FORMAT_SCHEMA:
             _finalize_content_format_criterion(criterion=criterion, root=root)
 
@@ -1314,7 +1234,6 @@ def _criterion(
     paths: tuple[str, ...] = tuple(),
     path_refs: tuple[AcceptancePathRef, ...] = tuple(),
     commands: tuple[str, ...] = tuple(),
-    ports: tuple[int, ...] = tuple(),
     thresholds: tuple[AcceptanceThreshold, ...] = tuple(),
     required: bool | None = None,
     required_for_finalization: bool | None = None,
@@ -1334,7 +1253,6 @@ def _criterion(
         paths=tuple(_normalize_rel_path(path) for path in paths if _normalize_rel_path(path)),
         path_refs=tuple(path_refs),
         commands=tuple(_normalize_command(command) for command in commands if command.strip()),
-        ports=tuple(ports),
         thresholds=tuple(thresholds),
         required=resolved_required,
         required_for_finalization=resolved_required_for_finalization,
@@ -1352,7 +1270,6 @@ def _dedupe_criteria(criteria: list[AcceptanceCriterion]) -> list[AcceptanceCrit
             criterion.description.casefold(),
             criterion.paths,
             criterion.commands,
-            criterion.ports,
             tuple(
                 (item.metric, item.operator, item.value, item.unit) for item in criterion.thresholds
             ),
@@ -2176,12 +2093,6 @@ def _update_command_and_threshold_criteria(
                     origin=origin,
                 )
                 matched.append(criterion.criterion_id)
-        elif criterion.kind == AcceptanceCriterionKind.PERSISTENT_SERVICE and passed is True:
-            criterion.status = AcceptanceCriterionStatus.BLOCKED
-            criterion.failure_summary = (
-                "Same-session command succeeded but does not prove durable service lifetime"
-            )
-            matched.append(criterion.criterion_id)
         elif (
             criterion.kind == AcceptanceCriterionKind.REQUIRED_ARTIFACT_PATH
             and passed is True
@@ -2202,48 +2113,6 @@ def _update_command_and_threshold_criteria(
             criterion.status = AcceptanceCriterionStatus.PASSED
             criterion.failure_summary = ""
             matched.append(criterion.criterion_id)
-    return matched
-
-
-def _update_durable_service_criteria(
-    *,
-    contract: AcceptanceContract,
-    result: dict[str, Any],
-) -> list[str]:
-    matched: list[str] = []
-    service_id = str(result.get("service_id") or "").strip()
-    durable_payload = str(result.get("ownership") or "") == "DURABLE_SERVICE" and service_id
-    if not durable_payload:
-        return matched
-    for criterion in contract.criteria:
-        if criterion.kind == AcceptanceCriterionKind.FUNCTIONAL_API_PROTOCOL:
-            if not criterion.ports:
-                continue
-        elif criterion.kind != AcceptanceCriterionKind.PERSISTENT_SERVICE:
-            continue
-        if service_id not in criterion.service_ids:
-            criterion.service_ids.append(service_id)
-        if _durable_service_satisfies_criterion(criterion=criterion, payload=result):
-            criterion.status = AcceptanceCriterionStatus.PASSED
-            criterion.failure_summary = ""
-        else:
-            criterion.status = AcceptanceCriterionStatus.BLOCKED
-            criterion.failure_summary = _durable_service_failure_summary(result)
-        matched.append(criterion.criterion_id)
-    return matched
-
-
-def _block_session_owned_service_criteria(*, contract: AcceptanceContract) -> list[str]:
-    matched: list[str] = []
-    for criterion in contract.criteria:
-        if criterion.kind != AcceptanceCriterionKind.PERSISTENT_SERVICE:
-            continue
-        criterion.status = AcceptanceCriterionStatus.BLOCKED
-        criterion.failure_summary = (
-            "shell_background is session-owned and is reaped on AgentSession.close; "
-            "use shell_service_start for durable-service evidence"
-        )
-        matched.append(criterion.criterion_id)
     return matched
 
 
@@ -2437,33 +2306,6 @@ def _update_path_criteria(
     return matched
 
 
-def _finalize_persistent_service_criterion(
-    *,
-    criterion: AcceptanceCriterion,
-    durable_service_status: Callable[[str], dict[str, Any]] | None,
-) -> None:
-    if durable_service_status is None:
-        criterion.status = AcceptanceCriterionStatus.BLOCKED
-        criterion.failure_summary = "Durable service status recheck is unavailable"
-        return
-    failures: list[str] = []
-    for service_id in list(dict.fromkeys(criterion.service_ids)):
-        try:
-            payload = durable_service_status(service_id)
-        except Exception as exc:  # noqa: BLE001
-            failures.append(f"{service_id}: status recheck failed: {exc}")
-            continue
-        if _durable_service_satisfies_criterion(criterion=criterion, payload=payload):
-            criterion.status = AcceptanceCriterionStatus.PASSED
-            criterion.failure_summary = ""
-            return
-        failures.append(f"{service_id}: {_durable_service_failure_summary(payload)}")
-    criterion.status = AcceptanceCriterionStatus.BLOCKED
-    criterion.failure_summary = "Durable service readiness recheck failed: " + "; ".join(
-        failures[:4]
-    )
-
-
 def record_consumer_profile_observation(
     *,
     contract: AcceptanceContract | None,
@@ -2485,38 +2327,6 @@ def record_consumer_profile_observation(
         result_id=str(report.get("result_id") or ""),
         evidence_allowed=False,
     )
-
-
-def _durable_service_satisfies_criterion(
-    *,
-    criterion: AcceptanceCriterion,
-    payload: dict[str, Any],
-) -> bool:
-    if str(payload.get("ownership") or "") != "DURABLE_SERVICE":
-        return False
-    if str(payload.get("status") or "").casefold() != "running":
-        return False
-    if payload.get("alive") is not True:
-        return False
-    if payload.get("identity_valid") is not True:
-        return False
-    readiness = payload.get("readiness") if isinstance(payload.get("readiness"), dict) else {}
-    if str(readiness.get("status") or "").casefold() != "ready":
-        return False
-    if readiness.get("endpoint_owned") is not True:
-        return False
-    if readiness.get("strength") != "owned_endpoint":
-        return False
-    if criterion.ports:
-        if str(readiness.get("type") or "").casefold() != "tcp":
-            return False
-        try:
-            port = int(readiness.get("port") or 0)
-        except (TypeError, ValueError):
-            return False
-        if port not in set(criterion.ports):
-            return False
-    return True
 
 
 def durable_service_problem(payload: dict[str, Any]) -> str | None:

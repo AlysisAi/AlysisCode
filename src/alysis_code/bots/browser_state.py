@@ -10,7 +10,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .files import FILE_CHUNK_BYTES, MAX_FILE_BYTES
 from .object_storage import ObjectRef, ObjectStorageError
-from .store import ACTIVE, Conflict
+from .store_basics import ACTIVE, Conflict
 
 
 class BrowserStates:

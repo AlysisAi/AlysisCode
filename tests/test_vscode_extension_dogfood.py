@@ -1001,24 +1001,6 @@ def test_cached_extension_host_failure_is_not_mislabeled_as_download_failure() -
     assert dogfood.EXTENSION_HOST_DOWNLOAD_FAILURE not in message
 
 
-def test_normal_ci_runs_real_extension_host_on_all_desktop_platforms() -> None:
-    workflow = (dogfood.PROJECT_ROOT / ".github" / "workflows" / "ci.yml").read_text(
-        encoding="utf-8"
-    )
-
-    assert "VS Code extension (${{ matrix.os }})" in workflow
-    assert "ubuntu-latest" in workflow
-    assert "windows-latest" in workflow
-    assert "macos-latest" in workflow
-    assert "xvfb-run -a npm run test:integration" in workflow
-    assert "runner.os != 'Linux'" in workflow
-    assert workflow.count("npm run test:integration") >= 2
-    assert "npm run package:dev-vsix -- --pre-release" in workflow
-    assert workflow.count("vscode_extension_dogfood.py --mode mock --package-mode require") == 2
-    assert workflow.count("Dogfood unpacked VSIX") == 2
-    assert "npm audit --audit-level=high" in workflow
-
-
 def test_manual_real_provider_report_has_stable_required_checks(tmp_path: Path) -> None:
     required = dogfood.manual_required_checks()
     required_ids = {check["id"] for check in required}

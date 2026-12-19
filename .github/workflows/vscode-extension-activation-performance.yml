@@ -2,24 +2,6 @@ name: vscode-extension-activation-performance
 
 on:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - ".github/workflows/vscode-extension-activation-performance.yml"
-      - "extensions/vscode-alysis/package-lock.json"
-      - "extensions/vscode-alysis/package.json"
-      - "extensions/vscode-alysis/src/**"
-      - "extensions/vscode-alysis/test/integration/perf-activation/**"
-      - "extensions/vscode-alysis/test/perfActivation*.test.ts"
-  push:
-    branches:
-      - main
-    paths:
-      - ".github/workflows/vscode-extension-activation-performance.yml"
-      - "extensions/vscode-alysis/package-lock.json"
-      - "extensions/vscode-alysis/package.json"
-      - "extensions/vscode-alysis/src/**"
-      - "extensions/vscode-alysis/test/integration/perf-activation/**"
-      - "extensions/vscode-alysis/test/perfActivation*.test.ts"
 
 permissions:
   contents: read

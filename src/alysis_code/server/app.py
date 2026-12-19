@@ -118,9 +118,9 @@ def _append_common_agent_args(
         command.extend(["--temperature", str(temperature)])
 
 
-def _agent_entrypoint_prefix(settings: ServerSettings) -> list[str]:
-    if settings.worker_backend == "docker":
-        return ["python", "-m", "alysis_code"]
+def _agent_entrypoint_prefix() -> list[str]:
+    # Jobs run inside bubblewrap on the server's own filesystem, so the worker is
+    # this same interpreter.
     return [sys.executable, "-m", "alysis_code"]
 
 
@@ -131,7 +131,7 @@ def _build_run_job_command(
     model: str,
     base_url: str | None,
 ) -> list[str]:
-    command = _agent_entrypoint_prefix(settings) + ["run", "--path", "/workspace"]
+    command = _agent_entrypoint_prefix() + ["run", "--path", "/workspace"]
     _append_common_agent_args(
         command,
         mode=req.mode,

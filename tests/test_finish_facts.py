@@ -145,18 +145,14 @@ def test_the_turn_tracks_services_it_started_and_stopped(tmp_path: Path) -> None
     state = TurnExecutionState(execution_requested=True)
     started = {"service_id": "svc_a", "ownership": "DURABLE_SERVICE", "status": "running"}
     for tool, arguments, result in (
-        ("shell_service_start", {"cmd": "python -m http.server"}, started),
-        ("shell_service_start", {"cmd": "npm run dev"}, {**started, "service_id": "svc_b"}),
+        ("workspace_preview_start", {"access": "local"}, started),
+        ("workspace_preview_start", {"access": "lan"}, {**started, "service_id": "svc_b"}),
         ("shell_service_stop", {"service_id": "svc_b"}, {"service_id": "svc_b"}),
+        ("shell_background", {"cmd": "npm run dev"}, {"process_id": "p0"}),
         ("shell_background", {"cmd": "sleep 5"}, {"process_id": "p1"}),
         # Looking at a service from an earlier turn does not make it this turn's.
         ("shell_service_status", {"service_id": "svc_old"}, {**started, "service_id": "svc_old"}),
-        # A service replaced by a new one was stopped on purpose.
-        (
-            "shell_service_start",
-            {"cmd": "npm run dev", "replace_service_id": "svc_c"},
-            {**started, "service_id": "svc_d"},
-        ),
+        ("workspace_preview_start", {"access": "local"}, {**started, "service_id": "svc_d"}),
     ):
         _record_tool_effect(
             root=tmp_path,
@@ -518,7 +514,7 @@ def test_a_declaration_may_name_commands_alone(project, request_text) -> None:
 @pytest.mark.parametrize(
     "arguments",
     [
-        {"paths": [], "keep_running": {}},
+        {"paths": []},
         {"paths": [{"name": "calc.py", "directory": "", "role": "required_output"}]},
         {"commands": ["rm -rf build"]},
     ],
@@ -560,8 +556,7 @@ def test_a_command_the_user_did_not_write_cannot_be_declared(project) -> None:
         ("Fill in the form and run `pytest -q`.", {"commands": ["rm"]}, "not written"),
         ("Make sure `pytest -q` passes.", {"commands": ["make"]}, "not written"),
         ("Run `pytest -q` then `git status`.", {"commands": ["pytest -q then git status"]}, "not"),
-        # A port or a target is a number the request writes.
-        ("Keep the server running.", {"keep_running": {"port": 8080}}, "not written"),
+        # A target is a number the request writes.
         (
             "Accuracy must be at least 90%.",
             {"thresholds": [{"metric": "accuracy", "operator": ">=", "value": 99}]},

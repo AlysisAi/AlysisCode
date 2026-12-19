@@ -306,8 +306,6 @@ def test_user_skill_folders_can_be_left_out(workspace: Path, isolated_home: Path
 # The packaged skills: what each declares is a real tool, and Work offers every one.
 
 _BUNDLED = resources.files("alysis_code.skills").joinpath("bundled")
-# Tools a host adds to an ordinary chat when it can hand work to the person's own apps.
-_HOST_START_TOOLS = {"computer_discover", "computer_start"}
 
 
 def test_bundled_skills_declare_only_tools_the_engine_has() -> None:
@@ -320,22 +318,14 @@ def test_bundled_skills_declare_only_tools_the_engine_has() -> None:
 
     for name, tools in declared.items():
         for tool in tools:
-            assert tool in _HOST_START_TOOLS or get_builtin_tool_metadata(tool), (name, tool)
+            assert get_builtin_tool_metadata(tool), (name, tool)
     # The skills built on the desktop app's document and file tools say so.
     for name in ("documents", "spreadsheets", "presentations", "pdf"):
         assert {"document_operation", "artifact_check"} <= set(declared[name]), name
-    assert set(declared["computer-use"]) == _HOST_START_TOOLS
 
 
 @pytest.mark.parametrize("mode", ["auto", "review", "readonly"])
-def test_work_session_offers_every_bundled_skill_unchanged(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
-) -> None:
-    # Computer-use needs a host that hands work to the person's apps; that host's own tests
-    # cover it. Here the platform must not decide which skills a test sees.
-    monkeypatch.setattr(
-        "alysis_code.computer_use_platform_policy.computer_use_blocked", lambda: True
-    )
+def test_work_session_offers_every_bundled_skill_unchanged(tmp_path: Path, mode: str) -> None:
     root = tmp_path / "work"
     root.mkdir()
     cfg = AppConfig(model="test-model")

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import hmac
 import inspect
 import io
 import json
@@ -25,40 +24,7 @@ from typing import Any, TextIO, cast
 from urllib.parse import urlparse, urlsplit, urlunsplit
 
 from .. import __version__, feedback_delivery, hub_apps
-from .. import computer_use_attribution as attribution
 from ..agent.action_approval import decide_action_approval
-from ..agent.browser_start import (
-    COMPUTER_TARGET_UNVERIFIED,
-    BrowserStartHandoff,
-    valid_browser_start_url,
-    valid_computer_selection,
-    valid_unverified_target_refusal,
-)
-from ..agent.computer_start_resolved import (
-    HOST_CODES,
-    ProtocolUnavailable,
-    Refusal,
-    valid_descriptor,
-)
-from ..agent.computer_start_resolved import text as resolved_identity_text
-from ..agent.computer_use_files import (
-    COMPUTER_USE_FILE_PROMPT,
-    COMPUTER_USE_FILE_TOOL_NAMES,
-    validate_file_result,
-)
-from ..agent.computer_use_tools import (
-    COMPUTER_USE_RESPONSE_MODES,
-    COMPUTER_USE_SYSTEM_PROMPT,
-    COMPUTER_USE_TOOL_NAMES,
-    COMPUTER_USE_VERIFICATION_PROMPT,
-    COMPUTER_USE_VERIFICATION_TOOL_NAMES,
-)
-from ..agent.computer_use_upload_objectives import UploadObjectiveBinding, capture_upload_objective
-from ..agent.computer_use_uploads import (
-    COMPUTER_USE_UPLOAD_PROMPT,
-    COMPUTER_USE_UPLOAD_TOOL_NAMES,
-    upload_result_projection,
-)
 from ..agent.plan_wiring import (
     HOST_RENDERS_PLAN,
     PLAN_HOST_OPT_IN,
@@ -92,19 +58,6 @@ from ..code_review import (
     ReviewRequest,
 )
 from ..command_text import command_text
-from ..computer_use_platform_policy import (
-    CU_EVENTS,
-    UNAVAILABLE_MESSAGE,
-    W11_EVENTS,
-    W11_HOST_FIELDS,
-    W11_UNAVAILABLE_MESSAGE,
-    computer_use_blocked,
-    legacy_mac_computer_use_available,
-    mac_w7_computer_use_available,
-    refuse_computer_use,
-    refuse_unavailable_mac_w7_computer_use,
-    unqualified_computer_arguments,
-)
 from ..config import (
     ConfigError,
     _apply_legacy_temperature_override,
@@ -129,23 +82,8 @@ from ..host_actions import (
     normalize_host_action_result,
     normalize_host_error,
 )
-from ..host_images import (
-    HOST_SCREEN_REDACTION_MARKER,
-    HostImageBinding,
-    HostImageValidationError,
-    HostScreenRedactor,
-    ValidatedHostImage,
-    is_configured_host_image_candidate,
-    parse_host_image_binding_descriptor,
-    read_validated_host_image,
-    use_ide_host_image_binding,
-    validate_ide_host_image,
-)
-from ..llm.base import RequiredToolCallingUnsupportedError
-from ..llm.metadata import credential_scope_fingerprint
 from ..llm.protocols import OPENAI_COMPAT_PROTOCOL
 from ..llm.provider_limits import owl_provider_retry_scope
-from ..llm.resolved_entry import canonical as resolved_canonical
 from ..mcp import github_repository_policy as github_policy
 from ..mcp.connector_host import (
     CONNECTOR_MCP_ACTION,
@@ -203,8 +141,6 @@ from ..personas import (
 from ..profiles import (
     ProfileSpec,
     add_profile,
-    get_active_profile,
-    resolve_effective_base_url,
     set_active_profile,
     validate_base_url,
 )
@@ -214,18 +150,9 @@ from ..run_outcome import task_outcome_fields
 from ..runtime_kind import RuntimeKind
 from ..sandbox_settings import apply_sandbox_mode_to_config, resolve_shell_sandbox_settings
 from ..session_store import make_session_id, read_session_events, resolve_sessions_dir
-from ..skills.computer_use import (
-    computer_use_route_availability,
-    computer_use_workflow_instructions,
-)
 from ..surface.console import make_console
 from ..surface.events import InfoEmitted
 from ..surface.types import ApprovalDecision, ApprovalRequest, StandingApproval
-from ..task_budget import TaskBudgetAuthority, TaskBudgetRefused, task_budget_setup
-from ..task_budget import iso as budget_iso
-from ..task_budget import need as budget_need
-from ..task_budget import parse_binding as parse_task_budget_binding
-from ..task_budget import stamp as budget_stamp
 from ..tools.fs import _git_check_ignored, classify_sensitive_path
 from ..tools.history import HistorySearchError, history_search
 from ..tools.registry import built_in_subagent_tool_names
@@ -242,7 +169,6 @@ from .approval_binding import (
     runtime_instance_fingerprint,
 )
 from .artifacts import ArtifactRoot, ArtifactStore
-from .canonical_json import CanonicalJsonError, canonical_json_fingerprint
 from .cdp_websocket_transport import WebSocketCdpTransportFactory
 from .change_ledger import (
     ChangeLedger,
@@ -318,7 +244,6 @@ from .structured_state import (
     StructuredStateError,
     TaskRevisionConflict,
 )
-from .task_budget_channel import TaskBudgetChannel
 
 SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 SESSION_ID_MAX_LENGTH = 128
@@ -341,8 +266,6 @@ DEFAULT_APPROVAL_TIMEOUT_SECONDS = 300.0
 DEFAULT_HOST_ACTION_TIMEOUT_SECONDS = 30.0
 HOST_ACTION_RESOLUTION_RETENTION_SECONDS = 300.0
 HOST_ACTION_RESOLUTION_MAX = 512
-MAX_COMPUTER_USE_APPROVAL_SECONDS = 120.0
-DEFAULT_COMPUTER_USE_TIMEOUT_SECONDS = 45.0
 APPROVAL_RESOLUTION_RETENTION_SECONDS = 300.0
 APPROVAL_RESOLUTION_MAX = 512
 FINAL_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
@@ -376,7 +299,6 @@ CHAT_SEND_ALLOWED_FIELDS = frozenset(
         "person_request",
         "skill",
         "explicit_plugin_skill",
-        "host_image",
         "idempotency_key",
         "memory_scope",
         "project_folders",
@@ -398,10 +320,6 @@ RUN_START_SESSION_FIELDS = frozenset(
         "max_steps",
         "model",
         "base_url",
-        "computer_use_destination",
-        "computer_use_evidence_version",
-        "sensitive_media",
-        "computer_use_host",
         "active_workdir",
         "active_workdir_relpath",
         "workspace_trusted",
@@ -412,6 +330,7 @@ RUN_START_SESSION_FIELDS = frozenset(
         "connector_mcp",
         "hub_apps",
         "hub_apps_exclude",
+        "hub_app_target",
     }
 )
 RUN_START_TURN_FIELDS = CHAT_SEND_ALLOWED_FIELDS - {"session_id", "task_relation"}
@@ -427,34 +346,7 @@ SUPPORTED_IDE_IMAGE_MIME_TYPES = frozenset(
     }
 )
 TRACE_LEVELS = frozenset({"off", "compact", "full"})
-COMPUTER_USE_DESTINATION_VERSION = 1
 _SHA256_WITH_PREFIX_PATTERN = re.compile(r"^sha256:[a-f0-9]{64}$")
-# A sensitive-media session is a single-purpose, answer-only capability.  Keep
-# this allowlist deliberately small: a request which could change the model,
-# route, tool surface, prompt state, workdir, or durable state cannot race the
-# one-shot host-image turn.  ``chat.send`` is the only mutating turn operation
-# that remains available, and it independently rechecks the route binding.
-SENSITIVE_MEDIA_ALLOWED_SESSION_METHODS = frozenset(
-    {
-        "chat.send",
-        "job.status",
-        "session.status",
-        "session.usage",
-        "session.modelInfo",
-        "session.cancel",
-        "session.close",
-        "session.getEvents",
-        "computer.respond",
-        "task_budget.respond",
-        "approval.respond",
-    }
-)
-# Provider failures sometimes echo an encoded request body without a data-URL
-# prefix.  For the sensitive worker error boundary it is safer to discard such
-# a blob than to risk retaining screen pixels in a job/event transcript.
-_SENSITIVE_MEDIA_BASE64_BLOB_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/_-]{128,}={0,2}(?![A-Za-z0-9+/=_-])"
-)
 
 
 class BridgeCancellationError(CooperativeCancellationError):
@@ -467,121 +359,6 @@ class BridgeSessionCleanupError(RuntimeError):
 
 class BridgeCancellationToken(EventCancellationToken):
     error_class = BridgeCancellationError
-
-
-@dataclass(frozen=True, slots=True)
-class ComputerUseDestinationBinding:
-    """Nonsecret, immutable proof of the client route approved for host pixels."""
-
-    model: str
-    profile: str
-    auth_source: str
-    account_id: str
-    endpoint_digest: str
-    route_fingerprint: str
-
-    def to_protocol(self) -> dict[str, Any]:
-        return {
-            "version": COMPUTER_USE_DESTINATION_VERSION,
-            "model": self.model,
-            "profile": self.profile,
-            "auth_source": self.auth_source,
-            "account_id": self.account_id,
-            "endpoint_digest": self.endpoint_digest,
-            "route_fingerprint": self.route_fingerprint,
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class ComputerUseHostBinding:
-    """Main-process proof that a trusted, supervised native host is attached."""
-
-    operation_id: str
-    broker_fingerprint: str
-    authority_epoch: int
-    scope_digest: str
-    response_mode: str = "status_only"
-    observation_version: int | None = None
-    interaction_version: int | None = None
-    application_lifecycle_version: int | None = None
-    window_selection_version: int | None = None
-    verification_available: bool = False
-    files_available: bool = False
-    uploads_available: bool = False
-    task_budget: dict[str, Any] | None = None
-    upload_objective: UploadObjectiveBinding | None = None
-
-    def __post_init__(self) -> None:
-        objective = capture_upload_objective(self.upload_objective)
-        if objective is not None and not (self.uploads_available and self.verification_available):
-            raise ValueError("Upload objective evidence requires upload and verification tools")
-        object.__setattr__(self, "upload_objective", objective)
-
-    def to_protocol(self) -> dict[str, Any]:
-        return {
-            "version": 1,
-            "operation_id": self.operation_id,
-            "broker_fingerprint": self.broker_fingerprint,
-            "authority_epoch": self.authority_epoch,
-            "scope_digest": self.scope_digest,
-            "tools": list(
-                COMPUTER_USE_TOOL_NAMES
-                + (COMPUTER_USE_VERIFICATION_TOOL_NAMES if self.verification_available else ())
-                + (COMPUTER_USE_FILE_TOOL_NAMES if self.files_available else ())
-                + (COMPUTER_USE_UPLOAD_TOOL_NAMES if self.uploads_available else ())
-            ),
-            "response_mode": self.response_mode,
-            **({"interaction_version": 2} if self.interaction_version == 2 else {}),
-            **(
-                {"application_lifecycle_version": 1}
-                if self.application_lifecycle_version == 1
-                else {}
-            ),
-            **({"window_selection_version": 1} if self.window_selection_version == 1 else {}),
-            **({"observation_version": 1} if self.observation_version == 1 else {}),
-            **(
-                {"task_budget": _json_clone(self.task_budget)}
-                if self.task_budget is not None
-                else {}
-            ),
-            **(
-                {"upload_objective": self.upload_objective.to_protocol()}
-                if self.upload_objective is not None
-                else {}
-            ),
-        }
-
-
-@dataclass
-class PendingComputerUseRequest:
-    request_id: str
-    response_nonce: str
-    session_id: str
-    operation_id: str
-    job_id: str
-    tool_call_id: str
-    tool_name: str
-    arguments_fingerprint: str
-    expires_at: str
-    deadline: float
-    approval_preflight_expected: bool = False
-    done: threading.Event = field(default_factory=threading.Event)
-    response: dict[str, Any] | None = None
-    resolved: bool = False
-    host_succeeded: bool = False
-
-
-def _computer_use_request_remaining(pending: PendingComputerUseRequest) -> float:
-    """Seconds left before the earlier of the monotonic deadline and the original wall expiry.
-
-    Shorten-only: expires_at is the request's original, lease-clamped value and is never
-    re-armed. At or below zero the request has expired. This is not a continuous clock: it
-    cannot tell a suspended monotonic clock apart when wall time has also regressed.
-    """
-    return min(
-        pending.deadline - time.monotonic(),
-        budget_stamp(pending.expires_at) - time.time(),
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -621,8 +398,6 @@ class PendingApprovalRecord:
     result_status: str | None = None
     resolved: bool = False
     binding: ApprovalBinding | None = None
-    # Private host boundary, never sourced from ApprovalRequest.metadata.
-    host_expires_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -683,12 +458,6 @@ class BridgeJob:
     observed_inherited_execution: bool = field(default=False, repr=False)
     historical_verification: HistoricalVerification | None = field(default=None, repr=False)
     cancellation_event: threading.Event = field(default_factory=threading.Event)
-    # This descriptor is carried only by this worker. It is never copied to a
-    # process environment, session state, event, or subsequent job.
-    browser_start_handoff: dict[str, str] | None = field(default=None, repr=False)
-    host_image_binding: HostImageBinding | None = None
-    prepared_host_image: tuple[ValidatedHostImage, bytes] | None = field(default=None, repr=False)
-    computer_use_attribution: attribution.Collector | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -729,18 +498,6 @@ class BridgeSession:
     mutation_effects_started: bool = field(default=False, repr=False)
     mutation_error: BaseException | None = field(default=None, repr=False)
     queue_mutation_lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
-    sensitive_media: bool = False
-    computer_use_destination: ComputerUseDestinationBinding | None = None
-    browser_start_host: dict[str, Any] | None = None
-    pending_browser_start: dict[str, Any] | None = field(default=None, repr=False)
-    browser_start_consumed: bool = False
-    computer_start_resolved_host: dict[str, Any] | None = field(default=None, repr=False)
-    pending_resolved_start: dict[str, Any] | None = field(default=None, repr=False)
-    computer_use_host: ComputerUseHostBinding | None = None
-    task_budget_channel: TaskBudgetChannel | None = None
-    task_budget_authority: TaskBudgetAuthority | None = None
-    task_budget_consumed: bool = False
-    host_image_descriptor_consumed: bool = False
     pending_images: list[str] = field(default_factory=list)
     # Steering messages earlier turns ended without reading (chat.steer.take hands them out).
     unread_steers: list[str] = field(default_factory=list)
@@ -762,10 +519,6 @@ class BridgeSession:
     resolved_host_actions: dict[str, ResolvedHostActionRecord] = field(default_factory=dict)
     host_action_lock: threading.RLock = field(default_factory=threading.RLock)
     close_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
-
-    pending_computer_use: dict[str, PendingComputerUseRequest] = field(default_factory=dict)
-    resolved_computer_use_ids: set[str] = field(default_factory=set)
-    computer_use_lock: threading.RLock = field(default_factory=threading.RLock)
 
 
 # Built-in tools that cannot change the workspace: the registry's audited read-only set (the
@@ -1060,13 +813,6 @@ class StdioBridge(JsonLineBridge):
                 job = session.active_job
                 if _job_is_active(job) and job is not None:
                     _request_job_cancellation(job, "bridge_shutdown_interrupted")
-                    # A shutdown has no reason to retain one-shot host-media
-                    # authority while it waits for a worker to observe cancel.
-                    # A worker that has already captured it still checks cancel
-                    # before any provider call; a worker which has not started
-                    # cannot acquire it after this point.
-                    job.host_image_binding = None
-                    job.prepared_host_image = None
                     active.append((session, job))
 
         # Approval cancellation takes the per-session approval lock.  Keep it
@@ -1074,7 +820,6 @@ class StdioBridge(JsonLineBridge):
         for session, job in active:
             self._cancel_pending_approvals(session, "bridge_shutdown_interrupted")
             self._cancel_pending_host_actions(session, "bridge_shutdown_interrupted")
-            self._cancel_pending_computer_use(session, "bridge_shutdown_interrupted")
             session.surface.emit_warning(f"shutdown_active_job_interrupted {job.job_id}")
 
         deadline = time.monotonic() + self._shutdown_timeout_seconds
@@ -1125,7 +870,6 @@ class StdioBridge(JsonLineBridge):
     def process_line(self, line: str) -> None:
         request_id: RequestId = None
         request: ProtocolRequest | None = None
-        collector = None
         try:
             request = parse_request_line(line)
             request_id = request.id
@@ -1148,24 +892,8 @@ class StdioBridge(JsonLineBridge):
                 and self.role == "plugin_projection"
             ):
                 plugin_projection.strict_frame(line)
-            collector = self._attribution_rpc_owner(request) if self.role == "runtime" else None
-            with attribution.bind_collector(collector):
-                result, action = self._dispatch(request)
-            reply = response_message(request.id, result)
-            private_echo = (
-                result.get("computer_start_resolved_host")
-                if request.method == "session.create"
-                else None
-            )
-            if private_echo is not None:
-                reply["result"]["computer_start_resolved_host"] = private_echo
-            if collector is not None and collector.context["contextKind"] == "turn":
-                sidecar = self._attribution_accept_turn(request, result, collector)
-                if sidecar is not None:
-                    reply["computer_use_attribution"] = sidecar
-            else:
-                reply = attribution.rpc_reply(collector, reply) or reply
-            self._write_resolved_wire(reply) if private_echo is not None else self._write(reply)
+            result, action = self._dispatch(request)
+            self._write(response_message(request.id, result))
             self._p2_reply_written(request, result)
             if action is not None:
                 action()
@@ -1178,15 +906,14 @@ class StdioBridge(JsonLineBridge):
         except ProtocolError as e:
             self._p2_reject_owned_response(request)
             self._p2_reply_failed(request)
-            self._write_attribution_error(
-                collector,
+            self._write(
                 error_message(
                     e.request_id if e.request_id is not None else request_id,
                     e.code,
                     e.message,
-                ),
+                )
             )
-        except Exception as exc:  # noqa: BLE001 - unexpected exceptions may contain secrets
+        except Exception:  # noqa: BLE001 - unexpected exceptions may contain secrets
             self._p2_reject_owned_response(request)
             self._p2_reply_failed(request)
             # Only explicitly constructed ProtocolError messages are safe to
@@ -1194,144 +921,18 @@ class StdioBridge(JsonLineBridge):
             # double exceptions can embed credentials or caller-controlled
             # values in ``str(exc)``, so the catch-all boundary must not echo
             # their details onto the JSONL protocol.
-            # A protected Computer Use provider failure may carry one revalidated,
-            # closed-vocabulary diagnostic marker. Nothing else from the exception
-            # is projected onto the protocol.
-            from ..computer_use_diagnostics import protected_provider_diagnostic_marker
-
-            marker: str | None = None
-            with suppress(Exception):
-                marker = protected_provider_diagnostic_marker(exc)
-            self._write_attribution_error(
-                collector,
+            self._write(
                 error_message(
                     request_id,
                     "internal_error",
-                    "The IDE bridge encountered an unexpected internal error."
-                    + (f" {marker}" if marker else ""),
-                ),
-            )
-
-    def _write_attribution_error(self, collector, reply):
-        self._write(attribution.rpc_reply(collector, reply) or reply)
-
-    @attribution._safe
-    def _attribution_rpc_owner(self, request):
-        if request.method == "config.get":
-            return attribution.management_rpc_collector(request)
-        if computer_use_blocked():
-            return None
-        context = request.computer_use_attribution
-        if context is None or not attribution.valid_identity(request.id, numeric=True):
-            return None
-        if request.method == "session.create":
-            sensitive = request.params.get("sensitive_media", False)
-            if type(sensitive) is not bool:
-                return None
-            role = "protected" if sensitive else "ordinary"
-        elif request.method == "chat.send":
-            session = self._sessions.get(request.params.get("session_id"))
-            if session is None or session.closed:
-                return None
-            role = "protected" if session.sensitive_media else "ordinary"
-        else:
-            return None
-        if context["producerRole"] != role:
-            return None
-        return attribution.Collector(context)
-
-    @attribution._safe
-    def _attribution_accept_turn(self, request, result, collector):
-        # _start_job_thread assigns the worker under this same lock. Once it
-        # has done so, job_turn may already have captured an unbound owner;
-        # omit the ACK instead of reporting an unmeasured turn as zero work.
-        with self._state_lock:
-            session = self._sessions.get(result.get("session_id"))
-            job = self._jobs.get(result.get("job_id"))
-            if (
-                session is None
-                or job is None
-                or session.closed
-                or job.status in FINAL_JOB_STATUSES
-                or result.get("created") is False
-                or job.computer_use_attribution is not None
-                or job.thread is not None
-                or not attribution.valid_identity(session.session_id)
-                or not attribution.valid_identity(job.job_id)
-            ):
-                return None
-            captured_run = None
-
-            def emit(record):
-                nonlocal captured_run
-                if (
-                    self._sessions.get(session.session_id) is not session
-                    or session.closed
-                    or self._jobs.get(job.job_id) is not job
-                    or job.status in FINAL_JOB_STATUSES
-                ):
-                    return False
-                if record["kind"] != "summary" and (
-                    job.cancellation_event.is_set() or session.active_job is not job
-                ):
-                    return False
-                owner = session.surface.context
-                if owner.job_id == job.job_id and owner.run_id is not None:
-                    if captured_run is not None and captured_run != owner.run_id:
-                        return False
-                    captured_run = owner.run_id
-                if not attribution.valid_identity(captured_run, nullable=True):
-                    return False
-                envelope = session.surface.transient_envelope(
-                    ProtocolPayloadEvent(
-                        "computer_use_attribution",
-                        {
-                            "version": 1,
-                            "source": "engine",
-                            "context": dict(collector.context),
-                            "record": record,
-                        },
-                    ),
-                    context=EventContext(
-                        session_id=session.session_id, job_id=job.job_id, run_id=captured_run
-                    ),
+                    "The IDE bridge encountered an unexpected internal error.",
                 )
-                if len(json.dumps(envelope, ensure_ascii=False).encode()) > 20480:
-                    return False
-                self._write_transient_computer_use_request(envelope)
-                return True
-
-            collector.emit = emit
-            job.computer_use_attribution = collector
-            return {"version": 1, "context": dict(collector.context), "accepted": True}
+            )
 
     def _write(self, payload: dict[str, Any]) -> None:
         with self._write_lock:
             self.stdout.write(dumps_message(payload))
             self.stdout.flush()
-
-    def _write_resolved_wire(self, payload: dict[str, Any]) -> None:
-        refuse_unavailable_mac_w7_computer_use()
-        with self._write_lock:
-            self.stdout.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
-            self.stdout.flush()
-
-    def _write_transient_computer_use_request(self, payload: dict[str, Any]) -> None:
-        """Write one authenticated host request without generic value rewriting.
-
-        This path is intentionally limited to the non-replayed Computer Use
-        envelope. Its argument fingerprint covers the same parsed JSON values
-        delivered to the trusted host, including secret-shaped typed text.
-        """
-
-        refuse_computer_use()
-
-        def write(event: dict[str, Any]) -> None:
-            with self._write_lock:
-                self.stdout.write(json.dumps(event, ensure_ascii=True, sort_keys=True) + "\n")
-                self.stdout.flush()
-
-        self._publish_event(payload, write)
 
     def _dispatch(
         self, request: ProtocolRequest
@@ -1348,22 +949,7 @@ class StdioBridge(JsonLineBridge):
                 )
             _reject_inline_secrets(request.params, request_id=request.id)
             return plugin_projection.project(method, request.params, request.id), None
-        # Computer Use has one host-issued capability whose exact response
-        # location is checked only after its pending request binding is matched.
-        # Every other request still uses the ordinary unconditional secret guard.
-        if method not in {
-            "computer.respond",
-            "task_budget.respond",
-            "computer_start_resolved.respond",
-        }:
-            secret_params = request.params
-            if method == "session.create" and "computer_start_resolved_host" in secret_params:
-                secret_params = {
-                    k: v for k, v in secret_params.items() if k != "computer_start_resolved_host"
-                }
-            _reject_inline_secrets(secret_params, request_id=request.id)
-        if self.role == "runtime":
-            self._reject_sensitive_media_mutation(request)
+        _reject_inline_secrets(request.params, request_id=request.id)
         if method == "initialize":
             return self._runtime_health_payload(), None
         if method == "health":
@@ -1406,8 +992,7 @@ class StdioBridge(JsonLineBridge):
                 task_id = getattr(contract, "task_id", "")
                 recorded = (getattr(job, "result", None) or {}).get("task_outcome", {})
                 if (
-                    session.sensitive_media
-                    or job is None
+                    job is None
                     or (session.active_job is not None and session.active_job is not job)
                     or job.job_id != job_id
                     or job.session_id != session.session_id
@@ -1587,14 +1172,6 @@ class StdioBridge(JsonLineBridge):
             return self._code_review_start(request)
         if method == "code.review.result":
             return self._code_review_job_result(request), None
-        if method == "computer_start_resolved.respond":
-            return self._resolved_start_respond(request), None
-        if method == "browser_start.respond":
-            return self._browser_start_respond(request), None
-        if method == "computer.respond":
-            return self._computer_respond(request), None
-        if method == "task_budget.respond":
-            return self._task_budget_respond(request)
         if method == "job.status":
             return self._job_status(request), None
         if method == "session.list":
@@ -1767,30 +1344,6 @@ class StdioBridge(JsonLineBridge):
             "secret_values_included": False,
         }
 
-    def _reject_sensitive_media_mutation(self, request: ProtocolRequest) -> None:
-        """Fail closed on every non-read-only operation targeting a sensitive session.
-
-        The route proof belongs to the live client, not merely the original
-        session config.  Blocking all mutable session surfaces here prevents an
-        interleaved protocol request from changing model/tool/workdir state in
-        the interval before the worker's second route verification.
-        """
-
-        if request.method in SENSITIVE_MEDIA_ALLOWED_SESSION_METHODS:
-            return
-        raw_session_id = request.params.get("session_id")
-        if not isinstance(raw_session_id, str) or not raw_session_id.strip():
-            return
-        with self._state_lock:
-            session = self._sessions.get(raw_session_id.strip())
-            sensitive = bool(session is not None and not session.closed and session.sensitive_media)
-        if sensitive:
-            raise ProtocolError(
-                "sensitive_media_restricted",
-                "Sensitive host-context sessions permit only the approved answer turn, cancellation, and read-only inspection.",
-                request_id=request.id,
-            )
-
     def _apply_plan_limits(self, agent_session: Any) -> None:
         # ACP supplies its own source catalog. Desktop sessions use the account lookup.
         if self._plan_limits is not None:
@@ -1798,53 +1351,14 @@ class StdioBridge(JsonLineBridge):
 
     def _session_create(self, request: ProtocolRequest) -> dict[str, Any]:
         params = request.params
-        if "computer_start_resolved_host" in params and not mac_w7_computer_use_available():
-            raise ProtocolError(
-                "sensitive_media_restricted", W11_UNAVAILABLE_MESSAGE, request_id=request.id
-            )
-        if computer_use_blocked() and (
-            params.get("sensitive_media") is True
-            or any(
-                params.get(key) is not None
-                for key in (
-                    "computer_use_destination",
-                    "computer_use_host",
-                    "browser_start_host",
-                    "computer_start_resolved_host",
-                )
-            )
-        ):
-            raise ProtocolError(
-                "sensitive_media_restricted", UNAVAILABLE_MESSAGE, request_id=request.id
-            )
+        _refuse_retired_computer_use_params(params, request_id=request.id)
         if "explicit_plugin_skill" in params:
             plugin_projection.fail()
         mode = _mode_param(params, request_id=request.id)
         task_output_directory = _task_output_directory_param(params, request_id=request.id)
-        computer_use_destination = _computer_use_destination_param(
-            params,
-            request_id=request.id,
-        )
-        computer_use_host = _computer_use_host_param(
-            params,
-            request_id=request.id,
-        )
-        sensitive_media = _optional_bool(
-            params,
-            "sensitive_media",
-            default=False,
-            request_id=request.id,
-        )
         managed_browser_enabled = _optional_bool(
             params, "managed_browser_enabled", default=True, request_id=request.id
         )
-        computer_use_evidence_version = params.get("computer_use_evidence_version")
-        if "computer_use_evidence_version" in params and (
-            type(computer_use_evidence_version) is not int or computer_use_evidence_version != 1
-        ):
-            raise ProtocolError(
-                "invalid_params", "computer_use_evidence_version must be 1.", request_id=request.id
-            )
         provider_request_phase_version = params.get("provider_request_phase_version")
         if "provider_request_phase_version" in params and (
             type(provider_request_phase_version) is not int or provider_request_phase_version != 1
@@ -1852,85 +1366,12 @@ class StdioBridge(JsonLineBridge):
             raise ProtocolError(
                 "invalid_params", "provider_request_phase_version must be 1.", request_id=request.id
             )
-        provider_phases = provider_request_phase_version == 1 and not sensitive_media
-        reasoning_trace_events = _session_reasoning_trace_events(
-            params,
-            sensitive_media=sensitive_media,
-            request_id=request.id,
+        provider_phases = provider_request_phase_version == 1
+        reasoning_trace_events = _optional_bool(
+            params, "reasoning_trace", default=False, request_id=request.id
         )
-        # `sensitive_media` is the v1 wire name for the stricter host-context session.
-        # The destination and fixed host tools do not require an image or model vision;
-        # a bound screen image may be supplied later on chat.send when available.
-        if sensitive_media != (computer_use_destination is not None):
-            raise ProtocolError(
-                "computer_use_destination_required",
-                "sensitive_media requires one complete Computer Use destination binding.",
-                request_id=request.id,
-            )
-        if "computer_start_resolved_host" in params and not mac_w7_computer_use_available():
-            raise ProtocolError(
-                "invalid_params",
-                "Resolved Computer Use entry is not offered.",
-                request_id=request.id,
-            )
-        resolved_host = params.get("computer_start_resolved_host")
-        if "computer_start_resolved_host" in params and (
-            not valid_descriptor(resolved_host) or sensitive_media
-        ):
-            raise ProtocolError(
-                "invalid_params", "Invalid resolved Computer Use descriptor.", request_id=request.id
-            )
-        browser_start_host = _browser_start_host_param(params, request_id=request.id)
-        if (
-            resolved_host is not None
-            and browser_start_host is not None
-            and (
-                "discovery" in browser_start_host
-                or any(
-                    browser_start_host[k] != resolved_host[k]
-                    for k in ("operation_id", "host_nonce")
-                )
-            )
-        ):
-            raise ProtocolError(
-                "invalid_params", "Conflicting Computer Use routes.", request_id=request.id
-            )
-        if browser_start_host is not None and sensitive_media:
-            raise ProtocolError(
-                "invalid_browser_start_host",
-                "Browser start is only available in ordinary sessions.",
-                request_id=request.id,
-            )
-        if computer_use_host is not None and not sensitive_media:
-            raise ProtocolError(
-                "computer_use_destination_required",
-                "computer_use_host requires a sensitive host-context destination binding.",
-                request_id=request.id,
-            )
-        if sensitive_media and not legacy_mac_computer_use_available():
-            # Legacy Mac destination/host admission is separate from W11 N/O
-            # qualification. New negotiation is refused above, and the original
-            # identity, account, retirement and cancellation checks still apply.
-            raise ProtocolError(
-                "sensitive_media_restricted",
-                "Computer Use is unavailable until shared-engine isolation and runtime provenance are qualified.",
-                request_id=request.id,
-            )
         workspace = Path(str(params.get("workspace") or "."))
         requested_session_id = params.get("session_id")
-        if (
-            resolved_host is not None
-            and "session_id" in params
-            and (
-                not resolved_identity_text(requested_session_id, 256)
-                or requested_session_id != requested_session_id.strip()
-            )
-        ):
-            raise ProtocolError(
-                "invalid_session_id",
-                "Invalid exact resolved entry session identity.",
-                request_id=request.id,
-            )
         session_id = str(requested_session_id or make_session_id()).strip() or make_session_id()
         if requested_session_id is not None:
             _validate_session_id(session_id, request_id=request.id)
@@ -1944,19 +1385,10 @@ class StdioBridge(JsonLineBridge):
                 )
             if existing is not None:
                 self._remove_session_locked(session_id)
-        with attribution.phase("config"):
-            cfg = clone_cfg(load_config())
-            if computer_use_destination is None:
-                _apply_session_profile(cfg, params, request_id=request.id)
-                _apply_config_overrides(cfg, params, request_id=request.id)
-            else:
-                _apply_computer_use_route_overrides(
-                    cfg,
-                    params,
-                    computer_use_destination,
-                    request_id=request.id,
-                )
-            _apply_session_sandbox_profile(cfg, params, request_id=request.id)
+        cfg = clone_cfg(load_config())
+        _apply_session_profile(cfg, params, request_id=request.id)
+        _apply_config_overrides(cfg, params, request_id=request.id)
+        _apply_session_sandbox_profile(cfg, params, request_id=request.id)
         if not cfg.model:
             raise ProtocolError("config_error", "Model is not set.", request_id=request.id)
         yes = _optional_bool(params, "yes", default=False, request_id=request.id)
@@ -1973,12 +1405,6 @@ class StdioBridge(JsonLineBridge):
             "subagents_enabled",
             request_id=request.id,
         )
-        if sensitive_media and subagents_enabled is True:
-            raise ProtocolError(
-                "sensitive_media_restricted",
-                "sensitive_media sessions do not permit subagents.",
-                request_id=request.id,
-            )
         workspace_trusted = _optional_bool(
             params,
             "workspace_trusted",
@@ -1986,15 +1412,11 @@ class StdioBridge(JsonLineBridge):
             request_id=request.id,
         )
         requested_host_actions = _host_capabilities_param(params, request_id=request.id)
-        # A sensitive host-context session exposes only its fixed Computer Use
-        # tools, so it never receives generic host-action capabilities.
-        host_actions = (
-            requested_host_actions if workspace_trusted and not sensitive_media else frozenset()
-        )
+        # An untrusted workspace never receives host-action capabilities.
+        host_actions = requested_host_actions if workspace_trusted else frozenset()
         binding = _resolve_workspace(
             workspace,
             request_id=request.id,
-            allow_subprocess=not sensitive_media,
         )
         root = binding.workspace_context.workspace_root
         # A host that opts in gets a session without a plugin that was turned off, removed or
@@ -2005,7 +1427,7 @@ class StdioBridge(JsonLineBridge):
         )
         dropped_host_plugins: list[dict[str, str]] = []
         host_mcp = None
-        if workspace_trusted and not sensitive_media:
+        if workspace_trusted:
             try:
                 host_mcp_catalog = normalize_host_mcp_catalog(params.get("host_mcp"))
                 try:
@@ -2020,7 +1442,7 @@ class StdioBridge(JsonLineBridge):
             except HostActionError as exc:
                 raise ProtocolError(exc.code, exc.message, request_id=request.id) from exc
         google_mcp = []
-        if workspace_trusted and not sensitive_media:
+        if workspace_trusted:
             try:
                 google_catalogs = normalize_google_catalogs(params.get("google_mcp"))
                 if drop_inactive_plugins:
@@ -2045,7 +1467,7 @@ class StdioBridge(JsonLineBridge):
         # The user's own online plugins (Plugins M2d): the app keeps the login and calls the
         # server; the engine binds only the descriptor the person approved, with their marks.
         connector_mcp = []
-        if workspace_trusted and not sensitive_media:
+        if workspace_trusted:
             try:
                 connector_catalogs = normalize_connector_catalogs(params.get("connector_mcp"))
                 if drop_inactive_plugins:
@@ -2071,21 +1493,25 @@ class StdioBridge(JsonLineBridge):
         # result says why (hub_apps).
         # hub_apps_exclude leaves named apps out of this session entirely: the host's own rules
         # for it go further than those apps' tools can keep to.
+        # hub_app_target names the account a Work continuation asks for: that app loads first and
+        # only with that account, and the result says whether its tools are here (target_ready).
         hub_status: dict[str, Any] | None = None
         try:
             hub_exclude = hub_apps.excluded_hub_apps(params.get("hub_apps_exclude"))
+            hub_target = hub_apps.hub_app_target(params.get("hub_app_target"))
         except ValueError as exc:
             raise ProtocolError("invalid_field", str(exc), request_id=request.id) from exc
-        if (
-            _optional_bool(params, "hub_apps", default=False, request_id=request.id)
-            and not sensitive_media
-        ):
-            hub_catalogs, hub_status = hub_apps.load_hub_catalogs(exclude=hub_exclude)
+        if _optional_bool(params, "hub_apps", default=False, request_id=request.id):
+            hub_catalogs, hub_status = hub_apps.load_hub_catalogs(
+                exclude=hub_exclude, target=hub_target
+            )
             connector_mcp = [*connector_mcp, *hub_catalogs]
         if mode == "readonly":
             connector_mcp = [
                 {**c, "tools": [t for t in c["tools"] if t["readOnly"]]} for c in connector_mcp
             ]
+        if hub_status is not None and hub_target is not None:
+            hub_status["target_ready"] = hub_apps.hub_app_target_ready(connector_mcp, hub_target[0])
         if (GITHUB_MCP_ACTION in host_actions) != (host_mcp is not None):
             raise ProtocolError(
                 "invalid_github_mcp",
@@ -2120,12 +1546,7 @@ class StdioBridge(JsonLineBridge):
         github_was_dropped = any(
             item["plugin_id"] == GITHUB_PLUGIN_ID for item in dropped_host_plugins
         )
-        if (
-            "github_repository_policy" in params
-            and workspace_trusted
-            and not sensitive_media
-            and not github_was_dropped
-        ):
+        if "github_repository_policy" in params and workspace_trusted and not github_was_dropped:
             try:
                 github_repository_policy = github_policy.RepositoryPolicy.parse(
                     params["github_repository_policy"]
@@ -2186,22 +1607,6 @@ class StdioBridge(JsonLineBridge):
             _host_action_request, _host_action_operation
         )
 
-        def _emit_computer_use_evidence(envelope: dict[str, Any]) -> None:
-            # Existing authenticated pipe, never replay/session persistence. Bind to
-            # the live job and reject worker callbacks after release or cancellation.
-            bridge_session = session_ref.get("session")
-            if bridge_session is None or bridge_session.closed:
-                return
-            job = bridge_session.active_job
-            if (
-                not _job_is_active(job)
-                or job.cancellation_event.is_set()
-                or envelope.get("session_id") != bridge_session.session_id
-                or envelope.get("job_id") != job.job_id
-            ):
-                return
-            self._write_transient_computer_use_request(envelope)
-
         def _emit_provider_request_phase(envelope: dict[str, Any]) -> None:
             with self._state_lock:
                 session = session_ref.get("session")
@@ -2236,10 +1641,6 @@ class StdioBridge(JsonLineBridge):
             stream_reset=_optional_bool(
                 params, "stream_reset", default=False, request_id=request.id
             ),
-            emit_transient=_emit_computer_use_evidence
-            if computer_use_evidence_version == 1
-            else None,
-            computer_use_evidence_version=computer_use_evidence_version,
             emit_provider_request_phase=_emit_provider_request_phase if provider_phases else None,
         )
         surface.host_action_approval_protocol = int(
@@ -2247,12 +1648,6 @@ class StdioBridge(JsonLineBridge):
         )
         console = make_console(file=io.StringIO(), force_terminal=False, width=120)
         if _optional_bool(params, "user_questions", default=False, request_id=request.id):
-            if sensitive_media:
-                raise ProtocolError(
-                    "sensitive_media_restricted",
-                    "Questions are unavailable in sensitive sessions.",
-                    request_id=request.id,
-                )
             from ..user_questions import UserQuestionBroker
 
             surface.host_managed_user_questions = True
@@ -2265,143 +1660,63 @@ class StdioBridge(JsonLineBridge):
             setattr(surface, HOST_RENDERS_PLAN, True)
         agent_session: Any | None = None
         try:
-            with task_budget_setup(
-                computer_use_host is not None and computer_use_host.task_budget is not None
-            ):
-                agent_session = self._create_session(
-                    cfg=cfg,
-                    root=root,
-                    mode=mode,
-                    runtime_kind=RuntimeKind.INTERACTIVE_CHAT,
-                    yes=yes,
-                    max_steps=max_steps,
-                    no_log=no_log,
-                    api_key_override=None,
-                    console=console,
-                    surface=surface,
-                    non_interactive=True,
-                    eager_tool_schema_budget_tokens=DEFAULT_TOOL_SCHEMA_BUDGET_TOKENS,
-                    # An Owl host uses public web tools before waking its own computer.
-                    # This only prioritizes schemas that normal tool registration admits.
-                    **(
-                        {"eager_builtin_tool_names": frozenset({"web_search", "web_fetch"})}
-                        if not managed_browser_enabled and not sensitive_media
-                        else {}
-                    ),
-                    enable_chat_turn_step_budget=True,
-                    chat_turn_fixed_override=(
-                        max_steps if _param_is_present(params, "max_steps") else None
-                    ),
-                    verify_cmd=verify_cmd,
-                    subagents_enabled=subagents_enabled,
-                    workspace_binding=binding,
-                    # Sensitive sessions build only the fixed Computer Use tool
-                    # surface; they never receive the managed browser service.
-                    managed_browser_service=None if sensitive_media else managed_browser,
-                    managed_browser_owner_id=session_id,
-                    managed_browser_cancel_check=_managed_browser_cancelled,
-                    host_action_handler=_host_action_handler if host_actions else None,
-                    host_action_capabilities=host_actions,
-                    **({"host_mcp": host_mcp} if host_mcp is not None else {}),
-                    github_repository_policy=github_repository_policy,
-                    github_repository_policy_required=(
-                        workspace_trusted
-                        and not sensitive_media
-                        and not github_was_dropped
-                        and (
-                            host_mcp is not None
-                            or github_repository_policy is not None
-                            # APP offers connector access in every ordinary chat.
-                            # Its repository listing alone does not bind the plugin.
-                            or bool(
-                                requested_host_actions
-                                & (
-                                    github_policy.REPOSITORY_ACTIONS
-                                    - {"connectors.github.repositories"}
-                                )
+            agent_session = self._create_session(
+                cfg=cfg,
+                root=root,
+                mode=mode,
+                runtime_kind=RuntimeKind.INTERACTIVE_CHAT,
+                yes=yes,
+                max_steps=max_steps,
+                no_log=no_log,
+                api_key_override=None,
+                console=console,
+                surface=surface,
+                non_interactive=True,
+                eager_tool_schema_budget_tokens=DEFAULT_TOOL_SCHEMA_BUDGET_TOKENS,
+                # An Owl host uses public web tools before waking its own computer.
+                # This only prioritizes schemas that normal tool registration admits.
+                **(
+                    {"eager_builtin_tool_names": frozenset({"web_search", "web_fetch"})}
+                    if not managed_browser_enabled
+                    else {}
+                ),
+                enable_chat_turn_step_budget=True,
+                chat_turn_fixed_override=(
+                    max_steps if _param_is_present(params, "max_steps") else None
+                ),
+                verify_cmd=verify_cmd,
+                subagents_enabled=subagents_enabled,
+                workspace_binding=binding,
+                managed_browser_service=managed_browser,
+                managed_browser_owner_id=session_id,
+                managed_browser_cancel_check=_managed_browser_cancelled,
+                host_action_handler=_host_action_handler if host_actions else None,
+                host_action_capabilities=host_actions,
+                **({"host_mcp": host_mcp} if host_mcp is not None else {}),
+                github_repository_policy=github_repository_policy,
+                github_repository_policy_required=(
+                    workspace_trusted
+                    and not github_was_dropped
+                    and (
+                        host_mcp is not None
+                        or github_repository_policy is not None
+                        # APP offers connector access in every ordinary chat.
+                        # Its repository listing alone does not bind the plugin.
+                        or bool(
+                            requested_host_actions
+                            & (
+                                github_policy.REPOSITORY_ACTIONS
+                                - {"connectors.github.repositories"}
                             )
                         )
-                    ),
-                    **({"google_mcp": google_mcp} if google_mcp else {}),
-                    **({"connector_mcp": connector_mcp} if connector_mcp else {}),
-                    session_log_dir_override=session_log_dir,
-                    session_id_override=session_id,
-                    tool_dispatch_guard=checkpoint_guard,
-                    **(
-                        {
-                            "computer_discovery": browser_start_host.get("discovery"),
-                            "browser_start_host_request": lambda url: self._request_browser_start(
-                                session_ref["session"], url
-                            ),
-                        }
-                        if browser_start_host is not None
-                        else {}
-                    ),
-                    **(
-                        {
-                            "computer_start_resolved_host": copy.deepcopy(resolved_host),
-                            "computer_start_resolved_request": lambda plan, selection, call_id: (
-                                self._request_resolved_start(
-                                    session_ref["session"], plan, selection, call_id
-                                )
-                            ),
-                        }
-                        if resolved_host is not None
-                        else {}
-                    ),
-                    # AgentSession owns the complete startup restriction (hooks, MCP,
-                    # plugins/custom tools, skills, subagents, background probes).
-                    # The bridge passes this before the session can inspect artifact paths.
-                    **({"sensitive_media": True} if sensitive_media else {}),
-                    **(
-                        {
-                            "trusted_system_prompt_override": COMPUTER_USE_SYSTEM_PROMPT
-                            + computer_use_workflow_instructions()
-                            + computer_use_route_availability(
-                                interaction_v2=computer_use_host.interaction_version == 2,
-                                application_lifecycle_v1=computer_use_host.application_lifecycle_version
-                                == 1,
-                                window_selection_v1=computer_use_host.window_selection_version == 1,
-                            )
-                            + (
-                                COMPUTER_USE_VERIFICATION_PROMPT
-                                if computer_use_host.verification_available
-                                else ""
-                            )
-                            + (
-                                COMPUTER_USE_FILE_PROMPT
-                                if computer_use_host.files_available
-                                else ""
-                            )
-                            + (
-                                COMPUTER_USE_UPLOAD_PROMPT
-                                if computer_use_host.uploads_available
-                                else ""
-                            ),
-                            "computer_use_host_request": (
-                                lambda tool_name, arguments: self._request_computer_use(
-                                    session_ref["session"],
-                                    tool_name,
-                                    arguments,
-                                )
-                            ),
-                            "computer_use_response_mode": computer_use_host.response_mode,
-                            "computer_interaction_v2": computer_use_host.interaction_version == 2,
-                            "computer_application_lifecycle_v1": computer_use_host.application_lifecycle_version
-                            == 1,
-                            "computer_window_selection_v1": computer_use_host.window_selection_version
-                            == 1,
-                            "computer_observation_available": computer_use_host.observation_version
-                            == 1,
-                            "computer_use_verification_available": computer_use_host.verification_available,
-                            "computer_use_files_available": computer_use_host.files_available,
-                            "computer_use_uploads_available": computer_use_host.uploads_available,
-                            "computer_use_upload_objective": computer_use_host.upload_objective,
-                        }
-                        if computer_use_host is not None
-                        else {}
-                    ),
-                )
+                    )
+                ),
+                **({"google_mcp": google_mcp} if google_mcp else {}),
+                **({"connector_mcp": connector_mcp} if connector_mcp else {}),
+                session_log_dir_override=session_log_dir,
+                session_id_override=session_id,
+                tool_dispatch_guard=checkpoint_guard,
+            )
             active_workdir = _optional_str(params, "active_workdir", request_id=request.id)
             if active_workdir is None:
                 active_workdir = _optional_str(
@@ -2412,28 +1727,11 @@ class StdioBridge(JsonLineBridge):
             if active_workdir is not None:
                 set_session_active_workdir(agent_session, active_workdir, source="ide_protocol")
             persona_source = "config"
-            if not sensitive_media:
-                # Custom personas are project-supplied prompt overlays; the answer-only
-                # sensitive host-context session never loads them.
-                _attach_session_persona_registry(agent_session, cfg=cfg, root=root)
-                # Start on the persona `alysis chat` would, with its mode, write scope
-                # and model role in effect; a narrowing persona lowers the mode returned.
-                persona_source = _apply_bridge_session_persona(agent_session)
-                mode = str(getattr(agent_session, "mode", mode) or mode)
-            actual_destination = (
-                _actual_computer_use_destination(agent_session, request_id=request.id)
-                if computer_use_destination is not None
-                else None
-            )
-            if computer_use_destination is not None and not _same_computer_use_destination(
-                computer_use_destination,
-                actual_destination,
-            ):
-                raise ProtocolError(
-                    "computer_use_destination_mismatch",
-                    "The live CLI client does not match the approved Computer Use destination.",
-                    request_id=request.id,
-                )
+            _attach_session_persona_registry(agent_session, cfg=cfg, root=root)
+            # Start on the persona `alysis chat` would, with its mode, write scope
+            # and model role in effect; a narrowing persona lowers the mode returned.
+            persona_source = _apply_bridge_session_persona(agent_session)
+            mode = str(getattr(agent_session, "mode", mode) or mode)
             self._apply_plan_limits(agent_session)
         except Exception as exc:
             if agent_session is not None:
@@ -2444,16 +1742,6 @@ class StdioBridge(JsonLineBridge):
                     managed_browser.close_all()
             with self._state_lock:
                 self._remove_session_locked(session_id)
-            if isinstance(exc, ProtocolUnavailable):
-                raise ProtocolError(
-                    "computer_start_protocol_unavailable", str(exc), request_id=request.id
-                ) from None
-            if isinstance(exc, RequiredToolCallingUnsupportedError):
-                raise ProtocolError(
-                    "computer_use_tool_calling_unsupported",
-                    str(exc),
-                    request_id=request.id,
-                ) from exc
             if isinstance(exc, ConfigError):
                 raise ProtocolError("config_error", str(exc), request_id=request.id) from exc
             if isinstance(exc, ProviderAuthError):
@@ -2464,19 +1752,6 @@ class StdioBridge(JsonLineBridge):
                 # the user what to do instead of "an unexpected internal error".
                 raise ProtocolError("provider_auth_error", str(exc), request_id=request.id) from exc
             raise
-        if computer_use_host is not None and computer_use_host.task_budget is not None:
-            try:
-                _assert_task_budget_client_supported(agent_session)
-            except TaskBudgetRefused:
-                agent_session.close()
-                if managed_browser is not None:
-                    with suppress(Exception):
-                        managed_browser.close_all()
-                raise ProtocolError(
-                    "task_budget_unavailable",
-                    "This protected provider configuration does not support the exact task budget contract.",
-                    request_id=request.id,
-                ) from None
         if task_output_directory is not None:
             agent_session.host_task_output_directory = task_output_directory
         store = getattr(agent_session, "store", None)
@@ -2513,11 +1788,6 @@ class StdioBridge(JsonLineBridge):
             connector_mcp=connector_mcp,
             workspace_fence=workspace_fence,
             host_capability_fingerprint=capability_fingerprint,
-            sensitive_media=sensitive_media,
-            computer_use_destination=actual_destination,
-            computer_use_host=computer_use_host,
-            browser_start_host=browser_start_host,
-            computer_start_resolved_host=copy.deepcopy(resolved_host),
         )
         session_ref["session"] = bridge_session
         with self._state_lock:
@@ -2531,27 +1801,6 @@ class StdioBridge(JsonLineBridge):
             "session_dir": os.fspath(session_log_dir) if session_log_dir is not None else None,
             "reasoning_trace": reasoning_trace_events,
             **({"provider_request_phase_version": 1} if provider_phases else {}),
-            **({"computer_use_evidence_version": 1} if computer_use_evidence_version == 1 else {}),
-            **(
-                {"browser_start_host": dict(browser_start_host)}
-                if browser_start_host is not None
-                else {}
-            ),
-            **(
-                {"computer_use_destination": actual_destination.to_protocol()}
-                if actual_destination is not None
-                else {}
-            ),
-            **(
-                {"computer_use_host": computer_use_host.to_protocol()}
-                if computer_use_host is not None
-                else {}
-            ),
-            **(
-                {"computer_start_resolved_host": copy.deepcopy(resolved_host)}
-                if resolved_host is not None
-                else {}
-            ),
             "host_actions": _host_actions_session_payload(
                 bridge_session,
                 request_timeout_seconds=self._host_action_timeout_seconds,
@@ -2897,8 +2146,6 @@ class StdioBridge(JsonLineBridge):
             selected = plugin_admission.selection(params["explicit_plugin_skill"])
             if "skill" in params:
                 plugin_projection.fail()
-            if session.sensitive_media or session.computer_use_host is not None:
-                plugin_projection.fail("protected_session")
             self._p2_negotiate(session)
             plugin_admission.resolve(session, selected)
         from ..local_memory import validate_scope
@@ -2914,23 +2161,8 @@ class StdioBridge(JsonLineBridge):
         skill = validate_skill_invocation(
             session.agent_session,
             params.get("skill"),
-            sensitive_media=session.sensitive_media,
             request_id=request.id,
         )
-        if session.sensitive_media:
-            if project_folders:
-                raise ProtocolError(
-                    "invalid_field",
-                    "Project folders are unavailable in sensitive sessions.",
-                    request_id=request.id,
-                )
-            return self._chat_send_sensitive_turn(request, session, message)
-        if "host_image" in params:
-            raise ProtocolError(
-                "host_image_binding_unexpected",
-                "host_image is only valid for a sensitive screen-image session.",
-                request_id=request.id,
-            )
         turn_image_paths = _image_paths_param(
             params, workspace_root=session.root, request_id=request.id
         )
@@ -3088,162 +2320,6 @@ class StdioBridge(JsonLineBridge):
             "items": [_prompt_queue_item_payload(item) for item in items],
             "next_sequence": items[-1].sequence if items else after_sequence,
         }
-
-    def _chat_send_sensitive_turn(
-        self,
-        request: ProtocolRequest,
-        session: BridgeSession,
-        message: str,
-    ) -> tuple[dict[str, Any], Callable[[], None]]:
-        """Start the one-shot, answer-only turn of a sensitive host-context session.
-
-        The host-image descriptor and its validated bytes are a transient,
-        worker-local capability. They are never written to the durable prompt
-        queue, so this turn bypasses it and runs as a single direct job.
-        """
-
-        params = request.params
-        if params.get("context_blocks") or params.get("host_context"):
-            raise ProtocolError(
-                "sensitive_media_restricted",
-                "Sensitive host-context sessions do not accept context blocks.",
-                request_id=request.id,
-            )
-        if session.sensitive_media:
-            _assert_live_computer_use_destination(session, request_id=request.id)
-            with self._state_lock:
-                _reconcile_session_job_state(session)
-                if _session_busy(session):
-                    raise ProtocolError(
-                        "session_busy",
-                        "Session already has a running job.",
-                        request_id=request.id,
-                    )
-                if session.host_image_descriptor_consumed and "host_image" in params:
-                    raise ProtocolError(
-                        "host_image_binding_consumed",
-                        "The sensitive screen-image descriptor was already used.",
-                        request_id=request.id,
-                    )
-
-        # Start the session-local redactor before descriptor/path validation. A
-        # validation or thread-start failure must not be able to echo a staged
-        # host path or a provider-formatted data URL into bridge diagnostics.
-        redactor_started = False
-        if session.sensitive_media and "host_image" in params:
-            _activate_bridge_host_screen_redactor(session)
-            redactor_started = True
-        try:
-            host_image_binding = _host_image_binding_param(params, request_id=request.id)
-            if session.sensitive_media:
-                if host_image_binding is None and (
-                    "images" in params or "image_paths" in params or "host_image" in params
-                ):
-                    raise ProtocolError(
-                        "host_image_binding_missing",
-                        "The sensitive screen-image turn requires its one-shot host image descriptor.",
-                        request_id=request.id,
-                    )
-                if host_image_binding is not None and session.host_image_descriptor_consumed:
-                    raise ProtocolError(
-                        "host_image_binding_consumed",
-                        "The sensitive screen-image descriptor was already used.",
-                        request_id=request.id,
-                    )
-            elif host_image_binding is not None:
-                raise ProtocolError(
-                    "host_image_binding_unexpected",
-                    "host_image is only valid for a sensitive screen-image session.",
-                    request_id=request.id,
-                )
-            if host_image_binding is not None:
-                _extend_bridge_host_screen_redactor(session, [host_image_binding.root])
-            # ContextVars do not cross the worker-thread boundary. This scope exists
-            # only for parsing the request; the same binding is installed again around
-            # the exact worker turn below and is never placed on session/environment.
-            image_context = (
-                use_ide_host_image_binding(host_image_binding)
-                if host_image_binding is not None
-                else nullcontext()
-            )
-            prepared_image = None
-            with image_context:
-                turn_image_paths = _image_paths_param(
-                    params, workspace_root=session.root, request_id=request.id
-                )
-                if host_image_binding is not None and len(turn_image_paths) == 1:
-                    image = validate_ide_host_image(
-                        turn_image_paths[0],
-                        max_bytes=MAX_IDE_IMAGE_BYTES,
-                        supported_mime_types=SUPPORTED_IDE_IMAGE_MIME_TYPES,
-                    )
-                    prepared_image = (
-                        image,
-                        read_validated_host_image(image, max_bytes=MAX_IDE_IMAGE_BYTES),
-                    )
-            if host_image_binding is not None:
-                _extend_bridge_host_screen_redactor(session, turn_image_paths)
-            if host_image_binding is not None and len(turn_image_paths) != 1:
-                raise ProtocolError(
-                    "host_image_binding_invalid",
-                    "A sensitive screen-image turn requires exactly one host image.",
-                    request_id=request.id,
-                )
-            with self._state_lock:
-                _reconcile_session_job_state(session)
-                if _session_busy(session):
-                    raise ProtocolError(
-                        "session_busy", "Session already has a running job.", request_id=request.id
-                    )
-                basket_image_paths = list(session.pending_images)
-                if session.sensitive_media and basket_image_paths:
-                    raise ProtocolError(
-                        "sensitive_media_restricted",
-                        "Sensitive screen-image sessions do not keep an image basket.",
-                        request_id=request.id,
-                    )
-                image_paths = _dedupe_paths([*basket_image_paths, *turn_image_paths])
-                job = BridgeJob(
-                    job_id=_make_job_id(),
-                    session_id=session.session_id,
-                    created_at=_now_iso(),
-                    kind="session_turn",
-                    host_image_binding=host_image_binding,
-                    prepared_host_image=prepared_image,
-                )
-                if host_image_binding is not None:
-                    session.host_image_descriptor_consumed = True
-                self._register_job_locked(session, job)
-        except Exception:
-            if redactor_started:
-                _clear_bridge_host_screen_redactor(session)
-            raise
-
-        def _start() -> None:
-            try:
-                thread = threading.Thread(
-                    target=self._run_session_turn,
-                    args=(session, job, message, image_paths, basket_image_paths),
-                    name=f"alysis-ide-{job.job_id}",
-                    daemon=True,
-                )
-            except Exception as exc:  # noqa: BLE001 - thread allocation may fail under pressure.
-                safe_error = _redact_bridge_error(
-                    session,
-                    f"job_start_failed: {exc}",
-                    host_image_binding=job.host_image_binding,
-                    image_paths=image_paths,
-                )
-                self._finish_job_without_start(session, job, safe_error)
-                return
-            self._start_job_thread(session, job, thread)
-
-        return {
-            "session_id": session.session_id,
-            "job_id": job.job_id,
-            "status": "started",
-            "host_image_consumed": prepared_image is not None,
-        }, _start
 
     def _chat_queue_get(self, request: ProtocolRequest) -> dict[str, Any]:
         session = self._require_session(
@@ -3965,12 +3041,8 @@ class StdioBridge(JsonLineBridge):
                 )
             idempotency_key = str(raw_idempotency_key or uuid.uuid4().hex).strip()
             params["idempotency_key"] = idempotency_key
-            # A sensitive host-context request must not run workspace subprocess
-            # probes; session.create applies the same restriction to its binding.
             binding = _resolve_workspace(
-                Path(str(params.get("workspace") or ".")),
-                request_id=request.id,
-                allow_subprocess=params.get("sensitive_media") is not True,
+                Path(str(params.get("workspace") or ".")), request_id=request.id
             )
             workspace_root = binding.workspace_context.workspace_root
             session_id = _run_start_session_id(workspace_root, idempotency_key)
@@ -4074,7 +3146,6 @@ class StdioBridge(JsonLineBridge):
                     and job.session_id == session.session_id
                     and job.prompt_id == item.prompt_id
                     and job.prompt_sequence == item.sequence
-                    and not session.sensitive_media
                 ):
                     with suppress(PromptQueueError):
                         receipt = self._prompt_queue.completed_historical_verification(
@@ -4161,9 +3232,7 @@ class StdioBridge(JsonLineBridge):
             job.prompt_sequence = item.sequence
             job.prompt_lease_expires_at = item.lease_expires_at
             job.observed_inherited_execution = (
-                not session.sensitive_media
-                and job.session_id == session.session_id
-                and item.execution_started_at is not None
+                job.session_id == session.session_id and item.execution_started_at is not None
             )
             session.active_job = job
         self._schedule_prompt_reconciliation(session, job)
@@ -4365,7 +3434,6 @@ class StdioBridge(JsonLineBridge):
             # than leaving the session idle until the original lease expires.
             continue
 
-    @attribution.job_turn
     def _run_session_turn(
         self,
         session: BridgeSession,
@@ -4393,13 +3461,10 @@ class StdioBridge(JsonLineBridge):
         session.agent_session.own_computer_grant = (
             own_computer_grant if peer_message_id is None else None
         )
-        host_image_binding = job.host_image_binding
         heartbeat_stop = threading.Event()
         heartbeat_lost = threading.Event()
         heartbeat: threading.Thread | None = None
-        # A sensitive host-context session is answer-only and never logs, so it
-        # owns neither durable prompt markers nor a workspace change ledger.
-        checkpoint_supported = not session.sensitive_media and _checkpointing_supported(session)
+        checkpoint_supported = _checkpointing_supported(session)
         turn_touched_paths: set[str] = set()
         previous_outcome = getattr(session.agent_session, "last_turn_outcome", None)
 
@@ -4441,20 +3506,12 @@ class StdioBridge(JsonLineBridge):
                     daemon=True,
                 )
                 heartbeat.start()
-            worker_image_context = (
-                use_ide_host_image_binding(host_image_binding, prepared=job.prepared_host_image)
-                if host_image_binding is not None
-                else nullcontext()
-            )
-            budget_context = self._task_budget_context(session, job)
             edit_context = (
                 session.surface.observe_committed_edits(session.root)
-                if not session.sensitive_media and isinstance(session.surface, ProtocolEventSurface)
+                if isinstance(session.surface, ProtocolEventSurface)
                 else nullcontext()
             )
-            with worker_image_context, budget_context, edit_context:
-                if session.sensitive_media:
-                    _assert_live_computer_use_destination(session, request_id=None)
+            with edit_context:
                 with self._state_lock:
                     _mark_job_running(job)
                 self._apply_plan_limits(session.agent_session)
@@ -4515,8 +3572,6 @@ class StdioBridge(JsonLineBridge):
                             status="succeeded",
                         )
                     )
-                if session.sensitive_media:
-                    _assert_live_computer_use_destination(session, request_id=None)
                 with github_argument_scope(
                     session.github_repository_policy is not None
                     and session.github_repository_policy.mode == "allow_list"
@@ -4599,7 +3654,6 @@ class StdioBridge(JsonLineBridge):
                 receipt = None
                 if (
                     exit_code == 0
-                    and not session.sensitive_media
                     and getattr(session.agent_session, "last_turn_outcome", None)
                     is not previous_outcome
                     and completed_recorded
@@ -4671,28 +3725,9 @@ class StdioBridge(JsonLineBridge):
                     ),
                 )
             )
-            if job.browser_start_handoff is not None and exit_code == 0:
-                # Private handoff authority is never placed in replay, trace or session history.
-                self._write_transient_computer_use_request(
-                    session.surface.transient_envelope(
-                        ProtocolPayloadEvent(
-                            "info_emitted",
-                            {
-                                "message": f"job_completed {job.job_id} exit_code=0",
-                                "browser_start_handoff": dict(job.browser_start_handoff),
-                            },
-                        )
-                    )
-                )
-            else:
-                session.surface.emit_info(f"job_{job.status} {job.job_id} exit_code={exit_code}")
+            session.surface.emit_info(f"job_{job.status} {job.job_id} exit_code={exit_code}")
         except BridgeCancellationError as e:
-            error_message_text = _redact_bridge_error(
-                session,
-                e.reason or "cancelled_by_user",
-                host_image_binding=host_image_binding,
-                image_paths=image_paths,
-            )
+            error_message_text = _redact_bridge_error(e.reason or "cancelled_by_user")
             self._capture_failed_turn_checkpoint(session, job, paths=turn_touched_paths)
             heartbeat_stop.set()
             if heartbeat is not None:
@@ -4742,14 +3777,11 @@ class StdioBridge(JsonLineBridge):
                 )
                 p2_exit = 130 if cancelled else BUDGET_STOP_EXIT_CODE if p2_deadline else 1
                 safe_error = _redact_bridge_error(
-                    session,
                     (job.cancellation_reason or "cancelled_by_user")
                     if cancelled
                     else "run deadline exhausted during plugin skill admission"
                     if p2_deadline
-                    else e,
-                    host_image_binding=host_image_binding,
-                    image_paths=image_paths,
+                    else e
                 )
             if prompt_lease is not None:
                 with suppress(PromptQueueError):
@@ -4811,30 +3843,12 @@ class StdioBridge(JsonLineBridge):
             heartbeat_stop.set()
             session.agent_session.own_computer_grant = None
             with self._state_lock:
-                # A completed/cancelled/failed job can be retained in history;
-                # the raw one-shot descriptor must never be retained with it.
                 if explicit_plugin_skill is not None and job.prompt_id is not None:
                     self._p2_retire(prompt_id=job.prompt_id)
-                job.host_image_binding = None
-                job.prepared_host_image = None
-                job.browser_start_handoff = None
-                session.computer_start_resolved_host = None
-                with session.approval_lock:
-                    session.approved_approval_scopes[:] = [
-                        scope
-                        for scope in session.approved_approval_scopes
-                        if scope.kind != "computer_use"
-                    ]
                 _reconcile_session_job_state(session)
                 self._prune_terminal_jobs_locked()
                 # Steering this turn did not read must not reach the next turn.
                 _hold_unread_steers(session)
-            if session.task_budget_authority is not None:
-                session.task_budget_authority.close()
-            if session.task_budget_channel is not None:
-                session.task_budget_channel.close()
-            if host_image_binding is not None:
-                _clear_bridge_host_screen_redactor(session)
             session.surface.with_job(None)
             self._drain_prompt_queue(session)
 
@@ -4889,8 +3903,6 @@ class StdioBridge(JsonLineBridge):
         job.worker_never_started = True
         job.worker_reserved = False
         _mark_job_completed(job, status="failed", exit_code=1, error=message)
-        job.host_image_binding = None
-        job.prepared_host_image = None
         _reconcile_session_job_state(session)
         self._prune_terminal_jobs_locked()
 
@@ -4900,7 +3912,6 @@ class StdioBridge(JsonLineBridge):
         try:
             session.surface.emit_error("job_start_failed", message, False)
         finally:
-            _clear_bridge_host_screen_redactor(session)
             if session.close_when_idle:
                 self._schedule_session_close_after_job(session, job)
 
@@ -4918,9 +3929,7 @@ class StdioBridge(JsonLineBridge):
         try:
             return threading.Thread(**kwargs)
         except Exception as exc:  # No start is invoked by the Thread constructor.
-            message = _redact_bridge_error(
-                session, f"job_start_failed: {exc}", host_image_binding=job.host_image_binding
-            )
+            message = _redact_bridge_error(f"job_start_failed: {exc}")
             self._finish_job_without_start(session, job, message)
             return None
 
@@ -4980,15 +3989,11 @@ class StdioBridge(JsonLineBridge):
                     session.cancellation_uncertain = True
                 if not isinstance(exc, Exception):
                     raise
-                message = _redact_bridge_error(
-                    session, f"job_start_failed: {exc}", host_image_binding=job.host_image_binding
-                )
+                message = _redact_bridge_error(f"job_start_failed: {exc}")
                 if known_no_start:
                     self._mark_job_without_start_locked(session, job, message)
                 else:
                     _mark_job_completed(job, status="failed", exit_code=1, error=message)
-                    job.host_image_binding = None
-                    job.prepared_host_image = None
         if message is not None:
             self._report_job_start_failure(session, job, message)
             return False
@@ -5696,7 +4701,7 @@ class StdioBridge(JsonLineBridge):
                     message.get("content"), str
                 ):
                     session.surface.emit_message_end(message["content"], role=message["role"])
-        if normalized_target != session.session_id and not session.sensitive_media:
+        if normalized_target != session.session_id:
             # Like the terminal's /resume, the resumed session's persona (mode, write
             # scope, model role) comes back with its history. A session that continues
             # its own log restored it at session.create. Never under a running task.
@@ -5779,12 +4784,6 @@ class StdioBridge(JsonLineBridge):
             _required_str(params, "session_id", request_id=request.id),
             request_id=request.id,
         )
-        if session.sensitive_media:
-            raise ProtocolError(
-                "sensitive_media_restricted",
-                "Sensitive host-context sessions accept an optional bound image only on chat.send.",
-                request_id=request.id,
-            )
         image_paths = _image_paths_param(params, workspace_root=session.root, request_id=request.id)
         if not image_paths:
             raise ProtocolError(
@@ -5853,12 +4852,6 @@ class StdioBridge(JsonLineBridge):
             _required_str(request.params, "session_id", request_id=request.id),
             request_id=request.id,
         )
-        if session.sensitive_media:
-            raise ProtocolError(
-                "computer_use_destination_mismatch",
-                "A sensitive host-context session has an immutable model route.",
-                request_id=request.id,
-            )
         cfg = getattr(session.agent_session, "cfg", None)
         if cfg is None:
             raise ProtocolError(
@@ -5993,22 +4986,7 @@ class StdioBridge(JsonLineBridge):
         if cfg is None:
             cfg = clone_cfg(load_config())
         explicit_model = _optional_str(params, "model", request_id=request.id)
-        if session.sensitive_media and explicit_model is not None:
-            raise ProtocolError(
-                "computer_use_destination_mismatch",
-                "A sensitive host-context session has an immutable model route.",
-                request_id=request.id,
-            )
-        live_destination: ComputerUseDestinationBinding | None = None
-        if session.sensitive_media:
-            _assert_live_computer_use_destination(session, request_id=request.id)
-            live_destination = _actual_computer_use_destination(
-                session.agent_session,
-                request_id=request.id,
-            )
         model = str(explicit_model or getattr(cfg, "model", "") or "").strip()
-        if live_destination is not None:
-            model = live_destination.model
         if not model:
             raise ProtocolError("missing_field", "model is unavailable.", request_id=request.id)
         profile = str(getattr(cfg, "profile", "") or "")
@@ -6035,30 +5013,18 @@ class StdioBridge(JsonLineBridge):
         return {
             "session_id": session.session_id,
             "model": str(redact_secrets(model)),
-            "provider": (
-                live_destination.profile
-                if live_destination is not None
-                else active_profile or profile or str(getattr(cfg, "provider", "") or "")
-            ),
-            "profile": live_destination.profile
-            if live_destination is not None
-            else active_profile or profile or None,
-            # The generic IDE method historically returned a redacted endpoint. A
-            # sensitive host-context route returns only its digest commitment, even
-            # to the main process, so it can never become renderer-visible by error.
-            "base_url": None
-            if live_destination is not None
-            else str(redact_secrets(base_url))
-            if base_url
-            else None,
+            "provider": (active_profile or profile or str(getattr(cfg, "provider", "") or "")),
+            "profile": active_profile or profile or None,
+            # The endpoint is always returned redacted.
+            "base_url": str(redact_secrets(base_url)) if base_url else None,
             "base_url_redacted": bool(base_url),
             "context_window": (
                 int(metadata.context_window_tokens)
                 if metadata is not None
                 else _optional_int_attr(cfg, "context_window")
             ),
-            # Host image transport is fail-closed: an unknown model must not be
-            # treated as image-capable merely because the IDE method exists.
+            # An unknown model must not be treated as image-capable merely
+            # because the IDE method exists.
             "vision_support": bool(metadata.supports_vision) if metadata is not None else False,
             "tool_support": bool(
                 getattr(
@@ -6074,14 +5040,6 @@ class StdioBridge(JsonLineBridge):
                 "unknown": registry_unknown or metadata is None,
             },
             "secret_values_included": False,
-            **(
-                {
-                    "computer_use_destination": live_destination.to_protocol(),
-                    "route_fingerprint": live_destination.route_fingerprint,
-                }
-                if live_destination is not None
-                else {}
-            ),
         }
 
     def _session_personas_list(self, request: ProtocolRequest) -> dict[str, Any]:
@@ -6694,10 +5652,6 @@ class StdioBridge(JsonLineBridge):
                     "Session cancellation or original worker is still settling.",
                     request_id=request.id,
                 )
-            if session.sensitive_media:
-                reason = _redact_bridge_error(
-                    session, reason, host_image_binding=job.host_image_binding if job else None
-                )
             active = _job_is_active(job)
             session.cancellation_transitions += 1
             if close_when_idle or not active:
@@ -6739,7 +5693,6 @@ class StdioBridge(JsonLineBridge):
                 if response["status"] == "cancellation_requested":
                     self._cancel_pending_approvals(session, reason)
                     self._cancel_pending_host_actions(session, reason)
-                    self._cancel_pending_computer_use(session, reason)
                     session.surface.emit_warning(
                         f"cancellation_requested {job.job_id} reason={job.cancellation_reason}"
                     )
@@ -7216,1036 +6169,6 @@ class StdioBridge(JsonLineBridge):
             summary["historical_verification"] = job.historical_verification.as_payload()
         return summary
 
-    def _request_computer_use(
-        self, session: BridgeSession, tool_name: str, arguments: dict[str, Any]
-    ) -> dict[str, Any]:
-        if computer_use_blocked():
-            return {"error": "computer_use_host_unavailable", "message": UNAVAILABLE_MESSAGE}
-        host = session.computer_use_host
-        if unqualified_computer_arguments(
-            tool_name,
-            arguments,
-            interaction_v2=host is not None and host.interaction_version == 2,
-            application_lifecycle_v1=host is not None and host.application_lifecycle_version == 1,
-            window_selection_v1=host is not None and host.window_selection_version == 1,
-        ):
-            return {"error": "computer_use_route_unqualified"}
-        if (
-            not mac_w7_computer_use_available()
-            and host is not None
-            and any(getattr(host, field, None) is not None for field in W11_HOST_FIELDS)
-        ):
-            return {"error": "computer_use_route_unqualified"}
-        if (
-            tool_name == "computer_verify"
-            and host is not None
-            and host.upload_objective is not None
-        ):
-            # A terminal-objective result belongs to this exact configured
-            # session, route and job, not a replacement installed during a wait.
-            agent, job, destination = (
-                session.agent_session,
-                session.active_job,
-                session.computer_use_destination,
-            )
-            client, registry, cfg = agent.client, agent.model_registry, agent.cfg
-
-            def route_fields() -> tuple[Any, ...]:
-                return (
-                    client.model,
-                    client.base_url,
-                    agent.api_key_source,
-                    agent.api_key,
-                    getattr(getattr(client, "route_identity", None), "credential_scope", None),
-                    get_active_profile(cfg).name,
-                )
-
-            original_route = route_fields()
-
-            def current() -> None:
-                def owned() -> None:
-                    if (
-                        session.closed
-                        or session.computer_use_host is not host
-                        or session.agent_session is not agent
-                        or session.active_job is not job
-                        or session.computer_use_destination is not destination
-                        or agent.client is not client
-                        or agent.model_registry is not registry
-                        or agent.cfg is not cfg
-                        or route_fields() != original_route
-                        or job is None
-                        or not _job_is_active(job)
-                        or job.cancellation_event.is_set()
-                    ):
-                        raise BridgeCancellationError(
-                            getattr(job, "cancellation_reason", "")
-                            or "computer_use_authority_changed"
-                        )
-
-                owned()
-                _assert_live_computer_use_destination(session, request_id=None)
-                owned()
-
-            current()
-            result = self._exchange_computer_use(session, tool_name, arguments)
-            current()
-            return result
-        if tool_name not in {"computer_action", "computer_download", "computer_upload"}:
-            return self._exchange_computer_use(session, tool_name, arguments)
-        original = _json_clone(arguments)
-        # Protocol authority can never originate in provider tool arguments.
-        original.pop("approval_phase", None)
-        original.pop("approval_token", None)
-        preflight = self._exchange_computer_use(
-            session, tool_name, {**original, "approval_phase": "prepare"}
-        )
-        if "error" in preflight:
-            return preflight
-        if tool_name == "computer_download" and "file_result" in preflight:
-            if validate_file_result(preflight) and preflight["file_result"]["status"] in {
-                "needs_user_setup",
-                "permission_required",
-            }:
-                return preflight
-            return {
-                "error": "invalid_file_response",
-                "message": "Download preparation cannot return a dispatched transfer.",
-            }
-        if tool_name == "computer_upload" and "upload_result" in preflight:
-            projection = upload_result_projection(preflight)
-            if (
-                projection is not None
-                and projection["upload_result"]["status"] == "needs_user_setup"
-            ):
-                return preflight
-            return {
-                "error": "invalid_upload_response",
-                "message": "Upload preparation cannot return a dispatched transfer.",
-            }
-        challenge = preflight.get("approval_preflight")
-        if (
-            not isinstance(challenge, dict)
-            or challenge.get("version") != 1
-            or type(challenge.get("required")) is not bool
-            or not re.fullmatch(r"[a-f0-9]{64}", str(challenge.get("token", "")))
-            or not re.fullmatch(r"sha256:[a-f0-9]{64}", str(challenge.get("scope_digest", "")))
-        ):
-            return {
-                "error": "approval_preflight_required",
-                "message": "The host did not prepare a bound action approval.",
-            }
-        job = session.active_job
-        host = session.computer_use_host
-        if job is None or host is None or job.cancellation_event.is_set():
-            raise BridgeCancellationError(
-                getattr(job, "cancellation_reason", "") or "computer_use_authority_changed"
-            )
-        host_received_at = time.monotonic()
-        host_expires_at = _computer_use_approval_expiry(challenge.get("expires_at"))
-        if host_expires_at is None:
-            return {
-                "error": "approval_preflight_required",
-                "message": "The host did not provide a valid bounded approval expiry.",
-            }
-        dispatch_deadline = host_received_at + max(
-            0.0,
-            min(
-                MAX_COMPUTER_USE_APPROVAL_SECONDS,
-                (host_expires_at - datetime.now(UTC)).total_seconds(),
-            ),
-        )
-
-        def approval_expired() -> bool:
-            return datetime.now(UTC) >= host_expires_at or time.monotonic() >= dispatch_deadline
-
-        if approval_expired():
-            return {
-                "error": "computer_use_approval_expired",
-                "message": "The action approval expired; the action was not dispatched.",
-                "dispatch_state": "not_dispatched",
-            }
-        # The engine independently treats every Return/Enter as potentially executable.
-        keys = original.get("keys", [])
-        if session.mode == "readonly":
-            return {
-                "error": "approval_denied_by_policy",
-                "message": "Read only does not authorize control actions.",
-                "dispatch_state": "not_dispatched",
-            }
-        needs_approval = (
-            tool_name in {"computer_action", "computer_act", "computer_upload", "computer_download"}
-            or challenge["required"]
-            or (
-                original.get("action") == "key"
-                and isinstance(keys, list)
-                and any(str(key).lower() in {"return", "enter"} for key in keys)
-            )
-        )
-        if needs_approval:
-            turn_arguments = {
-                key: value
-                for key, value in original.items()
-                if key not in {"snapshot_id", "element_id"}
-            }
-            arguments_digest = hashlib.sha256(
-                json.dumps(
-                    turn_arguments, sort_keys=True, ensure_ascii=True, separators=(",", ":")
-                ).encode()
-            ).hexdigest()
-            scope = {
-                "type": "computer_use_turn_action",
-                "job_id": job.job_id,
-                "operation_id": host.operation_id,
-                "scope_digest": challenge["scope_digest"],
-                "arguments_digest": arguments_digest,
-            }
-            preview = str(challenge.get("preview", "Computer Use action"))[:2000]
-            action_text = str(challenge.get("action_text", ""))[:10000]
-            if action_text:
-                preview += "\n\nExact text:\n" + action_text
-            preview += "\n\nTurn permission covers only this exact action and target in this turn."
-            approval = ApprovalRequest(
-                kind="computer_use",
-                reason=str(challenge.get("reason", "Approval required"))[:2000],
-                preview=preview,
-                command=None,
-                allow_for_session_scope=scope,
-                metadata={
-                    "operation_id": host.operation_id,
-                    "arguments_digest": hashlib.sha256(
-                        json.dumps(
-                            original, sort_keys=True, ensure_ascii=True, separators=(",", ":")
-                        ).encode()
-                    ).hexdigest(),
-                    "tool_call_id": session.surface.current_tool_call_id() or "",
-                    "scope_digest": challenge["scope_digest"],
-                    "approval_scope": "turn",
-                },
-            )
-
-            def emit_transient(event: Any) -> None:
-                envelope = session.surface._sequencer.envelope(
-                    event, context=session.surface.context
-                )
-                self._write_transient_computer_use_request(envelope)
-
-            dispatch_deadline = min(
-                dispatch_deadline,
-                time.monotonic()
-                + min(self._approval_timeout_seconds, MAX_COMPUTER_USE_APPROVAL_SECONDS),
-            )
-
-            class BoundActionSurface:
-                def standing_approval(_self, request):
-                    return self._standing_approval(session, request)
-
-                def request_approval(_self, request):
-                    return self._request_approval(
-                        session,
-                        request,
-                        emit_transient,
-                        host_expires_at=host_expires_at,
-                        host_deadline=dispatch_deadline,
-                    )
-
-            decision = decide_action_approval(
-                approval,
-                mode=session.mode,
-                root=session.root,
-                surface=BoundActionSurface(),
-                can_ask_person=True,
-                expiry_as_error=False,
-            )
-            if job is not session.active_job or job.cancellation_event.is_set() or session.closed:
-                raise BridgeCancellationError(
-                    getattr(job, "cancellation_reason", "") or "computer_use_authority_changed"
-                )
-            if approval_expired():
-                return {
-                    "error": "computer_use_approval_expired",
-                    "message": "The action approval expired; the action was not dispatched.",
-                    "dispatch_state": "not_dispatched",
-                }
-            if not decision.allow:
-                return {
-                    "error": "approval_denied_by_policy"
-                    if decision.status == "denied_by_policy"
-                    else "computer_use_approval_" + (decision.status or "denied"),
-                    "message": "The action was not dispatched: approval "
-                    + (decision.status or "denied")
-                    + ".",
-                    "dispatch_state": "not_dispatched",
-                }
-        if job is not session.active_job or job.cancellation_event.is_set() or session.closed:
-            raise BridgeCancellationError(
-                getattr(job, "cancellation_reason", "") or "computer_use_authority_changed"
-            )
-        # Even a cached turn permission cannot revive this particular challenge.
-        if approval_expired():
-            return {
-                "error": "computer_use_approval_expired",
-                "message": "The action approval expired; the action was not dispatched.",
-                "dispatch_state": "not_dispatched",
-            }
-        return self._exchange_computer_use(
-            session,
-            tool_name,
-            {**original, "approval_phase": "execute", "approval_token": challenge["token"]},
-        )
-
-    def _task_budget_context(self, session: BridgeSession, job: BridgeJob) -> Any:
-        host = session.computer_use_host
-        if host is None or host.task_budget is None:
-            return nullcontext()
-        refuse_computer_use()
-        budget_need(not session.task_budget_consumed)
-        session.task_budget_consumed = True
-        agent = session.agent_session
-        _assert_task_budget_client_supported(agent)
-        client = agent.client
-        registry = agent.model_registry
-        pinned = {
-            key: _json_clone(getattr(client, key, None))
-            for key in ("model", "base_url", "api_key", "extra_headers")
-        }
-        pinned_route, pinned_auth = client.route_identity, getattr(client, "provider_auth", None)
-
-        def current() -> str:
-            budget_need(
-                not session.closed
-                and session.agent_session is agent
-                and agent.client is client
-                and agent.model_registry is registry
-                and session.active_job is job
-                and not job.cancellation_event.is_set()
-                and _job_is_active(job)
-            )
-            _assert_task_budget_client_supported(agent)
-            budget_need(
-                client.route_identity == pinned_route
-                and getattr(client, "provider_auth", None) is pinned_auth
-                and all(getattr(client, key, None) == value for key, value in pinned.items())
-            )
-            _assert_live_computer_use_destination(session, request_id=None)
-            budget_need(
-                not session.closed
-                and session.active_job is job
-                and not job.cancellation_event.is_set()
-            )
-            return job.job_id
-
-        def emit(payload: dict[str, Any]) -> None:
-            current()
-            # The joined HTTP worker does not inherit threading.local surface
-            # context. Bind the captured actual job, never a provider field.
-            previous = session.surface.context.job_id
-            session.surface.with_job(job.job_id)
-            try:
-                self._write_transient_computer_use_request(
-                    session.surface.transient_envelope(
-                        ProtocolPayloadEvent("task_budget_request", payload)
-                    )
-                )
-            finally:
-                session.surface.with_job(previous)
-
-        channel = TaskBudgetChannel(
-            host.task_budget, host.operation_id, emit=emit, assert_current=current
-        )
-        authority = TaskBudgetAuthority(
-            host.task_budget,
-            exchange=channel.exchange,
-            assert_current=current,
-            cancelled=lambda: job.cancellation_event.is_set() or session.closed,
-        )
-        session.task_budget_channel, session.task_budget_authority = channel, authority
-        agent.execution_deadline = authority.execution_deadline(agent.execution_deadline)
-        return authority.activate()
-
-    def _task_budget_respond(
-        self, request: ProtocolRequest
-    ) -> tuple[dict[str, Any], Callable[[], None]]:
-        if computer_use_blocked():
-            raise ProtocolError("task_budget_refused", UNAVAILABLE_MESSAGE, request_id=request.id)
-        session = self._require_session(
-            _required_str(request.params, "session_id", request_id=request.id),
-            request_id=request.id,
-        )
-        try:
-            budget_need(session.task_budget_channel is not None)
-            return session.task_budget_channel.respond(request.params, session.session_id)
-        except TaskBudgetRefused:
-            raise ProtocolError(
-                "task_budget_refused",
-                "The exact private task budget request is no longer available.",
-                request_id=request.id,
-            ) from None
-
-    def _request_browser_start(self, session: BridgeSession, url: Any) -> Any:
-        if computer_use_blocked():
-            return {"error": "browser_start_unavailable", "message": UNAVAILABLE_MESSAGE}
-        selection = url if isinstance(url, dict) else None
-        if selection is not None:
-            if not valid_computer_selection(
-                selection, (session.browser_start_host or {}).get("discovery")
-            ):
-                return {"error": "computer_start_invalid_selection"}
-        elif not valid_browser_start_url(url):
-            return {"error": "browser_start_invalid_url"}
-        with self._state_lock:
-            entry = getattr(session.agent_session, "resolved_entry", None)
-            if entry is not None:
-                return {"error": "browser_start_unavailable"}
-            host, job = session.browser_start_host, session.active_job
-            call_id = session.surface.current_tool_call_id()
-            if (
-                host is None
-                or session.closed
-                or session.sensitive_media
-                or session.browser_start_consumed
-                or session.pending_browser_start is not None
-                or session.pending_resolved_start is not None
-                or job is None
-                or not _job_is_active(job)
-                or session.surface.context.job_id != job.job_id
-                or not call_id
-            ):
-                return {"error": "browser_start_unavailable"}
-            _check_job_cancelled(job)
-            identities = {
-                "session_id": session.session_id,
-                "job_id": job.job_id,
-                "tool_call_id": call_id,
-                "operation_id": host["operation_id"],
-                "host_nonce": host["host_nonce"],
-                "request_id": str(uuid.uuid4()),
-            }
-            pending = {
-                "identities": identities,
-                "done": threading.Event(),
-                "deadline": time.monotonic() + 30.0,
-                "response": None,
-            }
-            pending["selection_target_ids"] = (
-                tuple(selection["target_ids"]) if selection is not None else ()
-            )
-            # valid_computer_selection already checked each ID against this pinned inventory.
-            pending["inventory_target_ids"] = frozenset(
-                target["target_id"] for target in host.get("discovery", {}).get("targets", [])
-            )
-            session.pending_browser_start = pending
-            payload = {
-                key: value
-                for key, value in identities.items()
-                if key not in {"session_id", "job_id"}
-            }
-            self._write_transient_computer_use_request(
-                session.surface.transient_envelope(
-                    ProtocolPayloadEvent(
-                        "browser_start_request",
-                        {
-                            **payload,
-                            **({"selection": selection} if selection is not None else {"url": url}),
-                        },
-                    )
-                )
-            )
-        try:
-            while not pending["done"].wait(0.05):
-                with self._state_lock:
-                    _check_job_cancelled(job)
-                    if session.closed or session.active_job is not job:
-                        raise BridgeCancellationError("cancelled_by_user")
-                    if time.monotonic() >= pending["deadline"]:
-                        return {"error": "browser_start_timeout"}
-            with self._state_lock:
-                _check_job_cancelled(job)
-                if session.closed or session.active_job is not job:
-                    raise BridgeCancellationError("cancelled_by_user")
-                refuse_computer_use()
-                response = pending["response"]
-                if not response["allow"]:
-                    return {
-                        "error": response.get("code") or "browser_start_refused",
-                        **(
-                            {"unverified_target_ids": list(response["unverified_target_ids"])}
-                            if "unverified_target_ids" in response
-                            else {}
-                        ),
-                    }
-                session.browser_start_consumed = True
-                job.browser_start_handoff = {
-                    key: identities[key] for key in ("request_id", "operation_id", "host_nonce")
-                }
-                return BrowserStartHandoff(identities["request_id"])
-        finally:
-            with self._state_lock:
-                if session.pending_browser_start is pending:
-                    session.pending_browser_start = None
-
-    def _request_resolved_start(
-        self, session: BridgeSession, plan: dict, selection: dict, call_id: str
-    ) -> Any:
-        if not mac_w7_computer_use_available():
-            return {"error": "browser_start_unavailable", "message": UNAVAILABLE_MESSAGE}
-        with self._state_lock:
-            host, job = session.computer_start_resolved_host, session.active_job
-            entry = getattr(session.agent_session, "resolved_entry", None)
-            if (
-                host is None
-                or entry is None
-                or entry.mode != "resolved"
-                or entry.retired
-                or session.closed
-                or session.sensitive_media
-                or session.browser_start_consumed
-                or session.pending_browser_start is not None
-                or session.pending_resolved_start is not None
-                or job is None
-                or not _job_is_active(job)
-                or session.surface.context.job_id != job.job_id
-                or session.surface.current_tool_call_id() != call_id
-            ):
-                return {"error": "browser_start_unavailable"}
-            _check_job_cancelled(job)
-            if not all(
-                resolved_identity_text(v, 256) for v in (session.session_id, job.job_id, call_id)
-            ):
-                return {"error": "computer_use_start_request_invalid"}
-            identities = {
-                "version": 1,
-                "session_id": session.session_id,
-                "job_id": job.job_id,
-                "tool_call_id": call_id,
-                "request_id": str(uuid.uuid4()),
-                **{
-                    k: host[k]
-                    for k in ("operation_id", "host_nonce", "generation_nonce", "inventory_nonce")
-                },
-            }
-            timeout = 30.0
-            deadline = getattr(session.agent_session, "execution_deadline", None)
-            if deadline is not None:
-                remaining = deadline.remaining_seconds()
-                if remaining is not None:
-                    timeout = min(timeout, max(0.0, remaining))
-            exchange_deadline = time.monotonic() + timeout
-            if entry.exchange_deadline is None:
-                entry.exchange_deadline = exchange_deadline
-            exchange_deadline = min(exchange_deadline, entry.exchange_deadline)
-            if time.monotonic() >= exchange_deadline:
-                return {"error": "browser_start_timeout"}
-            pending = {
-                "identities": identities,
-                "done": threading.Event(),
-                "deadline": exchange_deadline,
-                "response": None,
-                "selection": copy.deepcopy(selection),
-                "entry": entry,
-            }
-            session.pending_resolved_start = pending
-            payload = {k: v for k, v in identities.items() if k not in {"session_id", "job_id"}}
-            payload.update(plan=copy.deepcopy(plan), selection=copy.deepcopy(selection))
-            if len(resolved_canonical(payload)) > 262144:
-                session.pending_resolved_start = None
-                return {"error": "computer_use_start_request_invalid"}
-            self._publish_event(
-                session.surface.transient_envelope(
-                    ProtocolPayloadEvent("computer_start_resolved_request", payload)
-                ),
-                self._write_resolved_wire,
-            )
-        try:
-            while not pending["done"].wait(0.05):
-                with self._state_lock:
-                    _check_job_cancelled(job)
-                    if session.closed or session.active_job is not job:
-                        return Refusal("computer_start_owner_invalid", "unknown")
-                    if not entry.live(
-                        session.agent_session.client,
-                        session.agent_session.stream,
-                        session.agent_session.cfg,
-                    ):
-                        return Refusal("computer_start_capability_lost", "unknown")
-                    if time.monotonic() >= pending["deadline"]:
-                        return {"error": "browser_start_timeout"}
-            with self._state_lock:
-                _check_job_cancelled(job)
-                if session.closed or session.active_job is not job:
-                    return Refusal("computer_start_owner_invalid", "unknown")
-                if not entry.live(
-                    session.agent_session.client,
-                    session.agent_session.stream,
-                    session.agent_session.cfg,
-                ):
-                    return Refusal("computer_start_capability_lost", "unknown")
-                refuse_computer_use()
-                response = pending["response"]
-                if not response["allow"]:
-                    return {
-                        "error": response["code"],
-                        **(
-                            {"unverified_target_ids": response["unverified_target_ids"]}
-                            if "unverified_target_ids" in response
-                            else {}
-                        ),
-                    }
-                session.browser_start_consumed = True
-                job.browser_start_handoff = {
-                    k: identities[k] for k in ("request_id", "operation_id", "host_nonce")
-                }
-                session.computer_start_resolved_host = None
-                return BrowserStartHandoff(identities["request_id"])
-        finally:
-            with self._state_lock:
-                if session.pending_resolved_start is pending:
-                    session.pending_resolved_start = None
-
-    def _resolved_start_respond(self, request: ProtocolRequest) -> dict[str, Any]:
-        if not mac_w7_computer_use_available():
-            raise ProtocolError(
-                "computer_start_response_invalid", UNAVAILABLE_MESSAGE, request_id=request.id
-            )
-        params = request.params
-        with self._state_lock:
-            session = (
-                self._sessions.get(params.get("session_id"))
-                if isinstance(params.get("session_id"), str)
-                else None
-            )
-            pending = session.pending_resolved_start if session is not None else None
-            job = session.active_job if session is not None else None
-            if (
-                pending is None
-                or session.closed
-                or session.computer_start_resolved_host is None
-                or job is None
-                or not _job_is_active(job)
-                or job.cancellation_event.is_set()
-                or pending["done"].is_set()
-                or time.monotonic() >= pending["deadline"]
-                or job.job_id != pending["identities"]["job_id"]
-                or any(params.get(k) != v for k, v in pending["identities"].items())
-            ):
-                raise ProtocolError(
-                    "computer_start_response_invalid",
-                    "The exact entry request is unavailable.",
-                    request_id=request.id,
-                )
-            keys = set(pending["identities"])
-            allow = params.get("allow")
-            code = params.get("code")
-            expected = keys | ({"allow"} if allow is True else {"allow", "code"})
-            unverified = allow is False and code == COMPUTER_TARGET_UNVERIFIED
-            if unverified:
-                expected.add("unverified_target_ids")
-            valid = (
-                getattr(request, "resolved_entry_valid", True)
-                and type(params.get("version")) is int
-                and type(allow) is bool
-                and set(params) == expected
-                and (allow is True or isinstance(code, str) and code in HOST_CODES)
-            )
-            if valid and unverified:
-                valid = valid_unverified_target_refusal(
-                    {"error": code, "unverified_target_ids": params.get("unverified_target_ids")},
-                    tuple(pending["selection"]["target_ids"]),
-                    frozenset(
-                        t["target_id"]
-                        for t in session.computer_start_resolved_host["discovery"]["targets"]
-                    ),
-                )
-            pending["response"] = (
-                {
-                    "allow": allow,
-                    **({"code": code} if allow is False else {}),
-                    **(
-                        {"unverified_target_ids": list(params["unverified_target_ids"])}
-                        if valid and unverified
-                        else {}
-                    ),
-                }
-                if valid
-                else {"allow": False, "code": "computer_start_response_invalid"}
-            )
-            pending["done"].set()
-            if not valid:
-                raise ProtocolError(
-                    "computer_start_response_invalid",
-                    "Invalid owned entry response.",
-                    request_id=request.id,
-                )
-            return {"status": "accepted", "request_id": params["request_id"]}
-
-    def _browser_start_respond(self, request: ProtocolRequest) -> dict[str, Any]:
-        if computer_use_blocked():
-            raise ProtocolError(
-                "browser_start_response_refused", UNAVAILABLE_MESSAGE, request_id=request.id
-            )
-        params = request.params
-        with self._state_lock:
-            session = (
-                self._sessions.get(params.get("session_id"))
-                if isinstance(params.get("session_id"), str)
-                else None
-            )
-            pending = session.pending_browser_start if session is not None else None
-            job = session.active_job if session is not None else None
-            identity_keys = {
-                "session_id",
-                "job_id",
-                "tool_call_id",
-                "operation_id",
-                "host_nonce",
-                "request_id",
-            }
-            unverified = (
-                params.get("allow") is False and params.get("code") == COMPUTER_TARGET_UNVERIFIED
-            )
-            valid = (
-                pending is not None
-                and session is not None
-                and not session.closed
-                and job is not None
-                and _job_is_active(job)
-                and not job.cancellation_event.is_set()
-                and not pending["done"].is_set()
-                and time.monotonic() < pending["deadline"]
-                # Authenticated verification refusals are consumed even when malformed,
-                # then reduced to a closed invalid-correlation result. They cannot time
-                # out into another admission attempt or project arbitrary host text.
-                and (
-                    unverified
-                    or set(params) in (identity_keys | {"allow"}, identity_keys | {"allow", "code"})
-                )
-                and type(params.get("allow")) is bool
-                and all(params.get(key) == value for key, value in pending["identities"].items())
-                and job.job_id == pending["identities"]["job_id"]
-                and (
-                    "code" not in params
-                    or isinstance(params["code"], str)
-                    and re.fullmatch(r"[a-z][a-z0-9_]{0,95}", params["code"]) is not None
-                )
-            )
-            if not valid:
-                raise ProtocolError(
-                    "browser_start_response_refused",
-                    "The exact browser start request is no longer available.",
-                    request_id=request.id,
-                )
-            pending["response"] = {
-                "allow": params["allow"],
-                **({"code": params["code"]} if "code" in params else {}),
-            }
-            if unverified:
-                candidate = {
-                    "error": COMPUTER_TARGET_UNVERIFIED,
-                    "unverified_target_ids": params.get("unverified_target_ids"),
-                }
-                if set(params) == identity_keys | {
-                    "allow",
-                    "code",
-                    "unverified_target_ids",
-                } and valid_unverified_target_refusal(
-                    candidate, pending["selection_target_ids"], pending["inventory_target_ids"]
-                ):
-                    pending["response"]["unverified_target_ids"] = list(
-                        candidate["unverified_target_ids"]
-                    )
-                # Missing IDs deliberately reach the engine's fail-closed admission latch.
-            pending["done"].set()
-            return {"status": "accepted", "request_id": params["request_id"]}
-
-    def _exchange_computer_use(
-        self,
-        session: BridgeSession,
-        tool_name: str,
-        arguments: dict[str, Any],
-    ) -> dict[str, Any]:
-        if computer_use_blocked():
-            return {"error": "computer_use_host_unavailable", "message": UNAVAILABLE_MESSAGE}
-        host = session.computer_use_host
-        if unqualified_computer_arguments(
-            tool_name,
-            arguments,
-            interaction_v2=host is not None and host.interaction_version == 2,
-            application_lifecycle_v1=host is not None and host.application_lifecycle_version == 1,
-            window_selection_v1=host is not None and host.window_selection_version == 1,
-        ):
-            return {"error": "computer_use_route_unqualified"}
-        if (
-            not mac_w7_computer_use_available()
-            and host is not None
-            and any(getattr(host, field, None) is not None for field in W11_HOST_FIELDS)
-        ):
-            return {"error": "computer_use_route_unqualified"}
-        if host is None or tool_name not in COMPUTER_USE_TOOL_NAMES + (
-            COMPUTER_USE_VERIFICATION_TOOL_NAMES if host.verification_available else ()
-        ) + (COMPUTER_USE_FILE_TOOL_NAMES if host.files_available else ()) + (
-            COMPUTER_USE_UPLOAD_TOOL_NAMES if host.uploads_available else ()
-        ):
-            return {
-                "error": "computer_use_host_unavailable",
-                "message": "The trusted Computer Use host is unavailable for this session.",
-            }
-        context = session.surface.context
-        job_id = str(context.job_id or "").strip()
-        current_tool_call_id = getattr(session.surface, "current_tool_call_id", None)
-        tool_call_id = (
-            str(current_tool_call_id() or "").strip() if callable(current_tool_call_id) else ""
-        )
-        if not job_id or not tool_call_id:
-            return {
-                "error": "computer_use_binding_missing",
-                "message": "The Computer Use request is missing its job or tool-call binding.",
-            }
-        with self._state_lock:
-            active_job = session.active_job
-        if active_job is None or active_job.job_id != job_id or not _job_is_active(active_job):
-            return {
-                "error": "computer_use_job_inactive",
-                "message": "The Computer Use job is no longer active.",
-            }
-        if active_job.cancellation_event.is_set():
-            raise BridgeCancellationError("cancelled_by_user")
-
-        budget = session.task_budget_authority
-        if host.task_budget is not None:
-            budget_need(budget is not None)
-            budget.ensure_lease()
-        clean_arguments = _json_clone(arguments)
-        try:
-            # The app recomputes this from the arguments it parses, so both sides use
-            # the same canonical form (see ide/canonical_json.py).
-            arguments_fingerprint = canonical_json_fingerprint(clean_arguments)
-        except CanonicalJsonError:
-            return {
-                "error": "invalid_tool_arguments_json",
-                "message": "Computer Use arguments must be valid JSON with finite numbers.",
-            }
-        request_id = f"cu_{uuid.uuid4().hex}"
-        response_nonce = uuid.uuid4().hex + uuid.uuid4().hex
-        expires_at = _expires_at(DEFAULT_COMPUTER_USE_TIMEOUT_SECONDS)
-        if budget is not None:
-            expires_at = budget_iso(
-                min(budget_stamp(expires_at), budget_stamp(budget.binding["leaseExpiresAt"]))
-            )
-        pending = PendingComputerUseRequest(
-            request_id=request_id,
-            response_nonce=response_nonce,
-            session_id=session.session_id,
-            operation_id=host.operation_id,
-            job_id=job_id,
-            tool_call_id=tool_call_id,
-            tool_name=tool_name,
-            arguments_fingerprint=arguments_fingerprint,
-            expires_at=expires_at,
-            deadline=time.monotonic() + max(0, budget_stamp(expires_at) - time.time()),
-            approval_preflight_expected=(
-                tool_name in {"computer_action", "computer_download", "computer_upload"}
-                and clean_arguments.get("approval_phase") == "prepare"
-            ),
-        )
-        # Serialize the final cancellation check with session.cancel's event set.
-        # A request emitted while this lock is held is ordered before Stop; once
-        # Stop has acquired the lock, no later host request can be registered.
-        with self._state_lock:
-            active_job = session.active_job
-            if (
-                active_job is None
-                or active_job.job_id != job_id
-                or not _job_is_active(active_job)
-                or active_job.cancellation_event.is_set()
-            ):
-                raise BridgeCancellationError("cancelled_by_user")
-            with session.computer_use_lock:
-                session.pending_computer_use[request_id] = pending
-
-            envelope = session.surface.transient_envelope(
-                ProtocolPayloadEvent(
-                    "computer_use_request",
-                    {
-                        "protocol_version": 1,
-                        "request_id": request_id,
-                        "response_nonce": response_nonce,
-                        "operation_id": host.operation_id,
-                        "tool_name": tool_name,
-                        "tool_call_id": tool_call_id,
-                        "arguments": clean_arguments,
-                        "arguments_fingerprint": arguments_fingerprint,
-                        "broker_fingerprint": host.broker_fingerprint,
-                        "authority_epoch": host.authority_epoch,
-                        "scope_digest": host.scope_digest,
-                        "expires_at": expires_at,
-                        **(
-                            {"budget_lease_id": budget.binding["leaseId"]}
-                            if budget is not None
-                            else {}
-                        ),
-                    },
-                )
-            )
-            # Deliberately bypass _record_and_write_event: arguments may contain typed text or
-            # Accessibility labels and are never eligible for replay, trace, or persistence.
-            self._write_transient_computer_use_request(envelope)
-
-        try:
-            while True:
-                remaining = _computer_use_request_remaining(pending)
-                if remaining <= 0:
-                    with session.computer_use_lock:
-                        if not pending.resolved:
-                            pending.response = {
-                                "error": "computer_use_timeout",
-                                "message": "The Computer Use host did not respond before expiry.",
-                            }
-                            pending.resolved = True
-                            pending.done.set()
-                    break
-                if pending.done.wait(timeout=min(0.05, remaining)):
-                    break
-                if session.closed or active_job.cancellation_event.is_set():
-                    self._cancel_pending_computer_use(session, "cancelled_by_user")
-                    raise BridgeCancellationError("cancelled_by_user")
-            # session.cancel sets the job event before it resolves pending host
-            # requests.  Recheck after the wait wakes so its synthetic host error
-            # cannot flow back through the ordinary tool/final-failure path after
-            # Stop has already been acknowledged.
-            if session.closed:
-                raise BridgeCancellationError("cancelled_by_user")
-            _check_job_cancelled(active_job)
-            refuse_computer_use()
-            response = pending.response or {
-                "error": "invalid_host_response",
-                "message": "The Computer Use host returned no response.",
-            }
-            # A success accepted in time but adopted after expiry projects nothing.
-            # Engine first causes and host errors keep their own codes.
-            if pending.host_succeeded and _computer_use_request_remaining(pending) <= 0:
-                response = {
-                    "error": "computer_use_timeout",
-                    "message": "The Computer Use host response was not adopted before expiry.",
-                }
-        finally:
-            with session.computer_use_lock:
-                session.pending_computer_use.pop(request_id, None)
-                session.resolved_computer_use_ids.add(request_id)
-                while len(session.resolved_computer_use_ids) > 512:
-                    session.resolved_computer_use_ids.pop()
-
-        if budget is not None and response.get("error") == "computer_use_lease_renewal_required":
-            # A validated host response refused this call before dispatch. The
-            # short mutation allowance can end before its wall-clock expiry.
-            # Renew only through the independent host verifier; never replay the
-            # refused action or an approval from the retired lease.
-            return budget.renew_after_host_refusal()
-        return response
-
-    def _computer_respond(self, request: ProtocolRequest) -> dict[str, Any]:
-        if computer_use_blocked():
-            raise ProtocolError(
-                "computer_use_host_unavailable", UNAVAILABLE_MESSAGE, request_id=request.id
-            )
-        params = request.params
-        session_id = _required_str(params, "session_id", request_id=request.id)
-        request_key = _required_str(params, "request_id", request_id=request.id)
-        session = self._require_session(session_id, request_id=request.id)
-        host = session.computer_use_host
-        if host is None:
-            raise ProtocolError(
-                "computer_use_host_unavailable",
-                "The session has no trusted Computer Use host binding.",
-                request_id=request.id,
-            )
-        with session.computer_use_lock:
-            pending = session.pending_computer_use.get(request_key)
-            if pending is None:
-                code = (
-                    "duplicate_response"
-                    if request_key in session.resolved_computer_use_ids
-                    else "unknown_computer_request"
-                )
-                raise ProtocolError(
-                    code,
-                    "No unresolved Computer Use request exists with that id.",
-                    request_id=request.id,
-                )
-            if pending.resolved:
-                raise ProtocolError(
-                    "duplicate_response",
-                    "The Computer Use request was already resolved.",
-                    request_id=request.id,
-                )
-            expected_strings = {
-                "response_nonce": pending.response_nonce,
-                "operation_id": pending.operation_id,
-                "job_id": pending.job_id,
-                "tool_call_id": pending.tool_call_id,
-                "tool_name": pending.tool_name,
-                "arguments_fingerprint": pending.arguments_fingerprint,
-                "expires_at": pending.expires_at,
-            }
-            for field_name, expected in expected_strings.items():
-                supplied = _required_str(params, field_name, request_id=request.id)
-                if not hmac.compare_digest(expected, supplied):
-                    raise ProtocolError(
-                        "computer_use_binding_mismatch",
-                        f"Computer Use response {field_name} does not match the pending request.",
-                        request_id=request.id,
-                    )
-            if _computer_use_request_remaining(pending) <= 0:
-                pending.response = {
-                    "error": "computer_use_timeout",
-                    "message": "The Computer Use host response arrived after expiry.",
-                }
-                pending.resolved = True
-                pending.done.set()
-                raise ProtocolError(
-                    "expired_computer_request",
-                    "The Computer Use request has expired.",
-                    request_id=request.id,
-                )
-            ok = _approval_required_bool(params, "ok", request_id=request.id)
-            _reject_computer_response_inline_secrets(
-                params, pending=pending, ok=ok, request_id=request.id
-            )
-            if ok:
-                raw_result = params.get("result")
-                if not isinstance(raw_result, dict):
-                    raise ProtocolError(
-                        "invalid_computer_response",
-                        "A successful Computer Use response requires an object result.",
-                        request_id=request.id,
-                    )
-                response = _json_clone(raw_result)
-            else:
-                raw_error = params.get("error")
-                if not isinstance(raw_error, dict):
-                    raise ProtocolError(
-                        "invalid_computer_response",
-                        "A failed Computer Use response requires an error object.",
-                        request_id=request.id,
-                    )
-                code = str(raw_error.get("code") or "computer_use_failed").strip()
-                message = str(
-                    raw_error.get("message") or "Computer Use host request failed."
-                ).strip()
-                response = {
-                    "error": code[:128] or "computer_use_failed",
-                    "message": message[:2000] or "Computer Use host request failed.",
-                }
-            pending.host_succeeded = ok
-            pending.response = response
-            pending.resolved = True
-            pending.done.set()
-        return {
-            "session_id": session.session_id,
-            "request_id": request_key,
-            "status": "resolved",
-            "ok": ok,
-        }
-
     def _approval_respond(self, request: ProtocolRequest) -> dict[str, Any]:
         session_id = _approval_required_str(request.params, "session_id", request_id=request.id)
         approval_id = _approval_required_str(request.params, "approval_id", request_id=request.id)
@@ -8313,8 +6236,6 @@ class StdioBridge(JsonLineBridge):
             selected_all = [event for event in retained if int(event["sequence"]) > after_sequence]
             selected = selected_all[:max_events]
             truncated = after_sequence < lowest - 1 or len(selected_all) > len(selected)
-        if session.sensitive_media:
-            selected = [_redact_sensitive_media_projection(session, event) for event in selected]
         return {
             "session_id": session_id,
             "events": selected,
@@ -9059,6 +6980,8 @@ class StdioBridge(JsonLineBridge):
                 "terminal.list",
                 "terminal.read",
                 "connectors.status",
+                "connectors.plugins.search",
+                "connectors.plugins.offer",
                 "connectors.github.repositories",
                 "browser.list",
                 "browser.read",
@@ -9354,8 +7277,8 @@ class StdioBridge(JsonLineBridge):
         """What the permission rules and session grants decide, without showing a prompt.
 
         The same rules :meth:`_request_approval` applies before it shows the card, in the same
-        order: a deny rule wins; credential files, folders outside the project, Computer Use
-        and "ask" rules need a person; an allow rule or an earlier "allow for session" grant
+        order: a deny rule wins; credential files, folders outside the project and "ask"
+        rules need a person; an allow rule or an earlier "allow for session" grant
         decides the rest. ``None`` means no rule applies (the reviewer may decide).
         """
 
@@ -9393,8 +7316,7 @@ class StdioBridge(JsonLineBridge):
         if evaluation.decision is PolicyEffect.DENY:
             return StandingApproval("deny", "a permission rule denies this")
         if (
-            kind == "computer_use"
-            or sensitive
+            sensitive
             or authentication
             or (external_directory and not review_external)
             or metadata.get("mandatory_explicit_approval") is True
@@ -9420,40 +7342,10 @@ class StdioBridge(JsonLineBridge):
         session: BridgeSession,
         approval_request: ApprovalRequest,
         emit_event: Callable[[Any], None],
-        *,
-        host_expires_at: datetime | None = None,
-        host_deadline: float | None = None,
     ) -> ApprovalDecision:
         approval_id = uuid.uuid4().hex
         kind = _approval_kind(approval_request)
-        timeout_seconds = (
-            min(self._approval_timeout_seconds, MAX_COMPUTER_USE_APPROVAL_SECONDS)
-            if kind == "computer_use"
-            else self._approval_timeout_seconds
-        )
-        # Capture both boundaries before binding construction or UI emission. Never
-        # restart this duration after elapsed preflight transport or a dialog.
-        if host_deadline is not None and host_expires_at is None:
-            raise ValueError("A host deadline requires its original UTC expiry.")
-        approval_wall_time = datetime.now(UTC)
-        approval_started = time.monotonic()
-        expires_at = _expires_at(timeout_seconds)
-        if host_expires_at is not None:
-            if kind != "computer_use" or host_expires_at.tzinfo != UTC or host_deadline is None:
-                raise ValueError("Host expiry is limited to trusted Computer Use approvals.")
-            timeout_seconds = max(
-                0.0,
-                min(
-                    timeout_seconds,
-                    host_deadline - approval_started,
-                    (host_expires_at - approval_wall_time).total_seconds(),
-                ),
-            )
-            expires_at = (
-                (approval_wall_time + timedelta(seconds=timeout_seconds))
-                .isoformat(timespec="milliseconds")
-                .replace("+00:00", "Z")
-            )
+        timeout_seconds = self._approval_timeout_seconds
         scope, scope_key, scope_warning = _approval_scope_for_request(kind, approval_request)
         allow_for_session_supported = scope is not None and scope_key is not None
         context = session.surface.context
@@ -9519,14 +7411,9 @@ class StdioBridge(JsonLineBridge):
             scope_key=scope_key,
             allow_for_session_supported=allow_for_session_supported,
             allow_for_session_warning=None if allow_for_session_supported else scope_warning,
-            expires_at=expires_at if host_expires_at is not None else _expires_at(timeout_seconds),
-            deadline=(
-                min(host_deadline, approval_started + timeout_seconds)
-                if host_deadline is not None
-                else time.monotonic() + timeout_seconds
-            ),
+            expires_at=_expires_at(timeout_seconds),
+            deadline=(time.monotonic() + timeout_seconds),
             binding=binding,
-            host_expires_at=host_expires_at,
         )
         mandatory_explicit_approval = (
             pending.metadata.get("mandatory_explicit_approval") is True
@@ -9601,11 +7488,8 @@ class StdioBridge(JsonLineBridge):
             emit_event(_approval_result_event(pending, decision, "denied_by_policy"))
             return decision
 
-        # Persistent allow rules predate and know nothing about host screen control;
-        # a Computer Use action always needs a person (deny rules still apply above).
         if (
             not mandatory_explicit_approval
-            and kind != "computer_use"
             and policy_evaluation is not None
             and policy_evaluation.decision is PolicyEffect.ALLOW
         ):
@@ -9618,9 +7502,6 @@ class StdioBridge(JsonLineBridge):
                 )
             )
             return ApprovalDecision(allow=True, allow_for_session=False)
-
-        if host_expires_at is not None and _approval_deadline_expired(pending):
-            return ApprovalDecision(allow=False, status="expired")
         auto_allowed = False
         with session.approval_lock:
             self._prune_resolved_approvals_locked(session, time.monotonic())
@@ -9634,8 +7515,6 @@ class StdioBridge(JsonLineBridge):
                 session.pending_approvals[approval_id] = pending
 
         if auto_allowed:
-            if host_expires_at is not None and _approval_deadline_expired(pending):
-                return ApprovalDecision(allow=False, status="expired")
             emit_event(
                 InfoEmitted(
                     message=(
@@ -9649,23 +7528,12 @@ class StdioBridge(JsonLineBridge):
         emit_event(_approval_prompt_event(pending))
 
         try:
-            if not pending.done.wait(
-                timeout=timeout_seconds
-                if host_expires_at is None
-                else max(0.0, pending.deadline - time.monotonic())
-            ):
+            if not pending.done.wait(timeout=timeout_seconds):
                 with session.approval_lock:
                     if not pending.resolved:
                         self._expire_pending_approval_locked(session, pending)
 
             with session.approval_lock:
-                if (
-                    host_expires_at is not None
-                    and pending.decision is not None
-                    and pending.decision.allow
-                    and _approval_deadline_expired(pending)
-                ):
-                    self._expire_pending_approval_locked(session, pending)
                 decision = pending.decision or ApprovalDecision(allow=False)
                 result_status = pending.result_status or ("allowed" if decision.allow else "denied")
                 # _resolve_approval records a session grant exactly once. Adding it
@@ -9716,11 +7584,7 @@ class StdioBridge(JsonLineBridge):
                     request_id=request_id,
                 )
 
-            if (
-                _approval_deadline_expired(pending, now)
-                if pending.host_expires_at is not None
-                else now > pending.deadline
-            ):
+            if now > pending.deadline:
                 self._expire_pending_approval_locked(session, pending)
                 return _json_clone(pending.response or _approval_response(pending, "expired"))
 
@@ -9874,19 +7738,6 @@ class StdioBridge(JsonLineBridge):
                 pending.done.set()
             session.pending_approvals.clear()
 
-    def _cancel_pending_computer_use(self, session: BridgeSession, reason: str) -> None:
-        clean_reason = str(redact_secrets(reason or "cancelled_by_user"))[:1000]
-        with session.computer_use_lock:
-            for pending in list(session.pending_computer_use.values()):
-                if pending.resolved:
-                    continue
-                pending.response = {
-                    "error": "computer_use_cancelled",
-                    "message": clean_reason or "cancelled_by_user",
-                }
-                pending.resolved = True
-                pending.done.set()
-
     def _require_session_for_approval(
         self,
         session_id: str,
@@ -9987,23 +7838,8 @@ class StdioBridge(JsonLineBridge):
                     raise BridgeSessionCleanupError("Original worker is still settling.")
                 session.close_when_idle = True
                 self._p2_retire(session_id=session.session_id)
-                session.computer_start_resolved_host = None
-                entry = getattr(session.agent_session, "resolved_entry", None)
-                if entry is not None:
-                    entry.retire("computer_start_owner_invalid")
-                # One-shot host-media authority is never retained past a close
-                # request, even when owned-resource cleanup must be retried.
-                for retained_job in (session.active_job, session.last_job):
-                    if retained_job is not None:
-                        retained_job.host_image_binding = None
-                        retained_job.prepared_host_image = None
-            if session.task_budget_authority is not None:
-                session.task_budget_authority.close()
-            if session.task_budget_channel is not None:
-                session.task_budget_channel.close()
             self._clear_session_approvals(session)
             self._clear_session_host_actions(session)
-            self._cancel_pending_computer_use(session, "session_closed")
             if session.managed_browser is not None:
                 try:
                     session.managed_browser.close_all()
@@ -10017,8 +7853,6 @@ class StdioBridge(JsonLineBridge):
                 raise BridgeSessionCleanupError(
                     "Agent session cleanup is incomplete; retry session close."
                 ) from exc
-            finally:
-                _clear_bridge_host_screen_redactor(session)
             with self._state_lock:
                 session.closed = True
             if session.host_actions:
@@ -10109,65 +7943,7 @@ class StdioBridge(JsonLineBridge):
             write(event)
 
     def _record_and_write_event(self, payload: dict[str, Any]) -> None:
-        if (not mac_w7_computer_use_available() and payload.get("type") in W11_EVENTS) or (
-            computer_use_blocked() and payload.get("type") in CU_EVENTS
-        ):
-            return
-        raw_session_id = str(payload.get("session_id") or "")
-        raw_job_id = str(payload.get("job_id") or "")
-        with self._state_lock:
-            session = self._sessions.get(raw_session_id)
-            payload_job = self._jobs.get(raw_job_id) if raw_job_id else None
-            binding = (
-                payload_job.host_image_binding
-                if payload_job is not None and payload_job.session_id == raw_session_id
-                else session.active_job.host_image_binding
-                if session is not None and session.active_job is not None
-                else None
-            )
-            sensitive_job_event = bool(
-                session is not None
-                and session.sensitive_media
-                and payload_job is not None
-                and payload_job.session_id == session.session_id
-            )
-            if sensitive_job_event:
-                event_payload = payload.get("payload")
-                event_message = (
-                    str(event_payload.get("message") or "")
-                    if isinstance(event_payload, dict)
-                    else ""
-                )
-                canonical_job_cancelled = payload.get("type") == "warning_emitted" and (
-                    event_message.startswith(f"job_cancelled {raw_job_id} reason=")
-                )
-                cancellation_accepted = bool(
-                    payload_job.cancellation_event.is_set()
-                    or payload_job.status in {"cancellation_requested", "cancelled"}
-                )
-                if cancellation_accepted and not canonical_job_cancelled:
-                    return
-                clean_payload = _redact_sensitive_media_projection(
-                    session,
-                    payload,
-                    host_image_binding=binding,
-                )
-                if not isinstance(clean_payload, dict):
-                    return
-                # Hold the same transition lock used by session.cancel through
-                # the observable write. An event which wins this lock is fully
-                # visible before Stop; once Stop wins, later job output is dropped.
-                self._publish_event(clean_payload, self._write, replay=True)
-                return
-        clean_payload = (
-            _redact_sensitive_media_projection(
-                session,
-                payload,
-                host_image_binding=binding,
-            )
-            if session is not None and session.sensitive_media
-            else redact_secrets(payload)
-        )
+        clean_payload = redact_secrets(payload)
         if not isinstance(clean_payload, dict):
             return
         self._publish_event(clean_payload, self._write, replay=True)
@@ -10271,11 +8047,6 @@ def _approval_scope_for_request(
     kind: str,
     request: ApprovalRequest,
 ) -> tuple[dict[str, Any] | None, str | None, str | None]:
-    if kind == "computer_use":
-        scope = _raw_approval_scope(request)
-        if scope and scope.get("type") == "computer_use_turn_action":
-            return scope, _scope_key(scope), None
-        return None, None, "Computer Use requires an exact action scope for this turn."
 
     if _is_command_scoped_approval_kind(kind):
         command = _approval_command_scope_text(kind, request)
@@ -10373,10 +8144,7 @@ def _approved_scope_matches(
         approved_type = _scope_type(approved.scope)
         if approved_type != scope_type or approved.kind != kind:
             continue
-        if scope_type == "computer_use_turn_action":
-            if approved.scope == scope:
-                return True
-        elif scope_type == SCOPE_EXACT_COMMAND_HASH:
+        if scope_type == SCOPE_EXACT_COMMAND_HASH:
             if approved.scope.get("command_hash") == scope.get("command_hash"):
                 return True
         elif scope_type == SCOPE_EXACT_FILE_SET:
@@ -10412,7 +8180,7 @@ def _approval_prompt_event(pending: PendingApprovalRecord) -> ProtocolPayloadEve
     metadata.setdefault("kind", pending.kind)
     binding_payload = _approval_binding_payload(pending)
     return ProtocolPayloadEvent(
-        "approval.required" if pending.kind == "computer_use" else "prompt_for_input",
+        "prompt_for_input",
         {
             "prompt_id": pending.approval_id,
             "prompt_text": pending.preview
@@ -10443,18 +8211,6 @@ def _approval_result_event(
     decision: ApprovalDecision,
     status: str,
 ) -> ProtocolPayloadEvent:
-    if pending.kind == "computer_use":
-        return ProtocolPayloadEvent(
-            "prompt_for_input",
-            {
-                "kind": "approval_result",
-                "approval_id": pending.approval_id,
-                "approval_kind": pending.kind,
-                "status": status,
-                "allow": decision.allow,
-                "allow_for_session": decision.allow_for_session,
-            },
-        )
     metadata = {
         "status": status,
         "allow": bool(decision.allow),
@@ -10531,12 +8287,6 @@ def _validate_optional_approval_bindings(
     }
     for field_name, expected_value in expected.items():
         if field_name not in params:
-            if pending.kind == "computer_use":
-                raise ProtocolError(
-                    "approval_binding_mismatch",
-                    "Computer Use decisions require every approval binding.",
-                    request_id=request_id,
-                )
             continue
         supplied = params[field_name]
         if supplied is not None and not isinstance(supplied, str):
@@ -10584,72 +8334,12 @@ def _json_object(value: Any) -> dict[str, Any]:
     return json.loads(json.dumps(value, ensure_ascii=True, default=str))
 
 
-def _computer_use_approval_expiry(value: Any) -> datetime | None:
-    """Exact Date.toISOString wire form; only the authenticated host supplies it."""
-    if not isinstance(value, str) or not re.fullmatch(
-        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z", value
-    ):
-        return None
-    try:
-        expiry = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    # Control actions allow up to two minutes for human review. A shorter host
-    # expiry (including file/upload challenges) remains authoritative throughout.
-    if expiry > datetime.now(UTC) + timedelta(seconds=MAX_COMPUTER_USE_APPROVAL_SECONDS):
-        return None
-    return expiry
-
-
-def _approval_deadline_expired(
-    pending: PendingApprovalRecord, monotonic_now: float | None = None
-) -> bool:
-    return (time.monotonic() if monotonic_now is None else monotonic_now) >= pending.deadline or (
-        pending.host_expires_at is not None and datetime.now(UTC) >= pending.host_expires_at
-    )
-
-
 def _expires_at(timeout_seconds: float) -> str:
     return (
         (datetime.now(UTC) + timedelta(seconds=max(0.0, timeout_seconds)))
         .isoformat(timespec="milliseconds")
         .replace("+00:00", "Z")
     )
-
-
-def _reject_computer_response_inline_secrets(
-    params: dict[str, Any], *, pending: PendingComputerUseRequest, ok: bool, request_id: RequestId
-) -> None:
-    """Permit one bound host preflight capability, never general credential input."""
-    guarded_params = params
-    result = params.get("result")
-    preflight = result.get("approval_preflight") if isinstance(result, dict) else None
-    if (
-        ok
-        and pending.tool_name in {"computer_action", "computer_download", "computer_upload"}
-        and pending.approval_preflight_expected
-        and isinstance(preflight, dict)
-        and type(preflight.get("version")) is int
-        and preflight.get("version") == 1
-        and type(preflight.get("required")) is bool
-        and isinstance(preflight.get("token"), str)
-        and re.fullmatch(r"[a-f0-9]{64}", preflight["token"])
-        and isinstance(preflight.get("scope_digest"), str)
-        and re.fullmatch(r"sha256:[a-f0-9]{64}", preflight["scope_digest"])
-    ):
-        # Shallow copies remove only this leaf from the inspection view. Keep
-        # the original host response/token exact for preparation and execution;
-        # malicious neighboring fields remain subject to the recursive guard.
-        guarded_params = {
-            **params,
-            "result": {
-                **result,
-                "approval_preflight": {
-                    key: value for key, value in preflight.items() if key != "token"
-                },
-            },
-        }
-    _reject_inline_secrets(guarded_params, request_id=request_id)
 
 
 def _mcp_lifecycle_protocol_error(
@@ -10823,649 +8513,12 @@ def _apply_config_overrides(cfg: Any, params: dict[str, Any], *, request_id: Req
         )
 
 
-def _computer_use_destination_param(
-    params: dict[str, Any],
-    *,
-    request_id: RequestId,
-) -> ComputerUseDestinationBinding | None:
-    raw = params.get("computer_use_destination")
-    if raw is None:
-        return None
-    if not isinstance(raw, dict):
-        raise ProtocolError(
-            "invalid_computer_use_destination",
-            "computer_use_destination must be an object.",
-            request_id=request_id,
-        )
-    expected_fields = {
-        "version",
-        "model",
-        "profile",
-        "auth_source",
-        "account_id",
-        "endpoint_digest",
-        "route_fingerprint",
-    }
-    if set(raw) != expected_fields:
-        raise ProtocolError(
-            "invalid_computer_use_destination",
-            "computer_use_destination has an invalid schema.",
-            request_id=request_id,
-        )
-    if raw.get("version") != COMPUTER_USE_DESTINATION_VERSION:
-        raise ProtocolError(
-            "invalid_computer_use_destination",
-            "computer_use_destination version is unsupported.",
-            request_id=request_id,
-        )
-    values: dict[str, str] = {}
-    for field_name in ("model", "profile", "auth_source", "account_id"):
-        value = raw.get(field_name)
-        if not isinstance(value, str) or not value.strip():
-            raise ProtocolError(
-                "invalid_computer_use_destination",
-                f"computer_use_destination.{field_name} must be a non-empty string.",
-                request_id=request_id,
-            )
-        values[field_name] = _identity_text(value)
-    endpoint_digest = raw.get("endpoint_digest")
-    route_fingerprint = raw.get("route_fingerprint")
-    if (
-        not isinstance(endpoint_digest, str)
-        or _SHA256_WITH_PREFIX_PATTERN.fullmatch(endpoint_digest) is None
-        or not isinstance(route_fingerprint, str)
-        or _SHA256_WITH_PREFIX_PATTERN.fullmatch(route_fingerprint) is None
-    ):
-        raise ProtocolError(
-            "invalid_computer_use_destination",
-            "computer_use_destination digests are invalid.",
-            request_id=request_id,
-        )
-    binding = _computer_use_destination(
-        model=values["model"],
-        profile=values["profile"],
-        auth_source=values["auth_source"],
-        account_id=values["account_id"],
-        endpoint_digest=endpoint_digest,
-    )
-    if not hmac.compare_digest(binding.route_fingerprint, route_fingerprint):
-        raise ProtocolError(
-            "invalid_computer_use_destination",
-            "computer_use_destination fingerprint is invalid.",
-            request_id=request_id,
-        )
-    return binding
-
-
-def _browser_start_host_param(
-    params: dict[str, Any], *, request_id: RequestId
-) -> dict[str, Any] | None:
-    if "browser_start_host" not in params:
-        return None
-    raw = params["browser_start_host"]
-    valid = (
-        isinstance(raw, dict)
-        and {"version", "operation_id", "host_nonce"}
-        <= set(raw)
-        <= {"version", "operation_id", "host_nonce", "discovery"}
-        and type(raw.get("version")) is int
-        and raw["version"] == 1
-        and isinstance(raw.get("operation_id"), str)
-        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", raw["operation_id"]) is not None
-        and isinstance(raw.get("host_nonce"), str)
-    )
-    try:
-        valid = valid and str(uuid.UUID(raw["host_nonce"])) == raw["host_nonce"]
-    except (ValueError, AttributeError, TypeError):
-        valid = False
-    if not valid:
-        raise ProtocolError(
-            "invalid_browser_start_host",
-            "Browser start host binding is invalid.",
-            request_id=request_id,
-        )
-    if "discovery" in raw:
-        d = raw["discovery"]
-        if (
-            isinstance(d, dict)
-            and "application_lifecycle_version" in d
-            and not mac_w7_computer_use_available()
-        ):
-            raise ProtocolError(
-                "invalid_browser_start_host", W11_UNAVAILABLE_MESSAGE, request_id=request_id
-            )
-        try:
-            valid = (
-                isinstance(d, dict)
-                and {"version", "targets"}
-                <= set(d)
-                <= {"version", "targets", "application_lifecycle_version"}
-                and (
-                    "application_lifecycle_version" not in d
-                    or type(d["application_lifecycle_version"]) is int
-                    and d["application_lifecycle_version"] == 1
-                )
-                and type(d["version"]) is int
-                and d["version"] == 1
-                and isinstance(d["targets"], list)
-                and len(d["targets"]) <= 128
-                and all(
-                    isinstance(t, dict)
-                    and {"target_id", "name", "route"}
-                    <= set(t)
-                    <= {"target_id", "name", "route", "availability"}
-                    and (
-                        "availability" not in t
-                        # Installed: not running. no_window: running without an open window.
-                        # Both are native apps that the plan must open before use.
-                        or t["availability"] in {"installed", "no_window"}
-                        and t["route"] == "native"
-                    )
-                    and str(uuid.UUID(t["target_id"])) == t["target_id"]
-                    and isinstance(t["name"], str)
-                    and 1 <= len(t["name"]) <= 128
-                    and t["route"] in {"native", "chrome"}
-                    for t in d["targets"]
-                )
-                and len({t["target_id"] for t in d["targets"]}) == len(d["targets"])
-            )
-        except (ValueError, TypeError, KeyError, AttributeError):
-            valid = False
-        if not valid:
-            raise ProtocolError(
-                "invalid_browser_start_host",
-                "Invalid discovery capabilities.",
-                request_id=request_id,
-            )
-    # Nested inventory is a host capability; caller mutation cannot change it after validation.
-    import copy
-
-    return copy.deepcopy(raw)
-
-
-def _computer_use_host_param(
-    params: dict[str, Any],
-    *,
-    request_id: RequestId,
-) -> ComputerUseHostBinding | None:
-    raw = params.get("computer_use_host")
-    if raw is None:
-        return None
-    if not isinstance(raw, dict):
-        raise ProtocolError(
-            "invalid_computer_use_host",
-            "computer_use_host must be an object.",
-            request_id=request_id,
-        )
-    if W11_HOST_FIELDS.intersection(raw) and not mac_w7_computer_use_available():
-        raise ProtocolError(
-            "invalid_computer_use_host", W11_UNAVAILABLE_MESSAGE, request_id=request_id
-        )
-    required_fields = {
-        "version",
-        "operation_id",
-        "broker_fingerprint",
-        "authority_epoch",
-        "scope_digest",
-        "tools",
-    }
-    actual_fields = set(raw)
-    if (
-        not required_fields <= actual_fields
-        or not actual_fields
-        <= {
-            *required_fields,
-            "response_mode",
-            "task_budget",
-            "upload_objective",
-            "observation_version",
-            "interaction_version",
-            "application_lifecycle_version",
-            "window_selection_version",
-        }
-        or raw.get("version") != 1
-    ):
-        raise ProtocolError(
-            "invalid_computer_use_host",
-            "computer_use_host has an invalid or unsupported schema.",
-            request_id=request_id,
-        )
-    operation_id = raw.get("operation_id")
-    if (
-        not isinstance(operation_id, str)
-        or not operation_id.strip()
-        or operation_id != operation_id.strip()
-        or len(operation_id) > 512
-        or any(ord(character) < 32 or ord(character) == 127 for character in operation_id)
-    ):
-        raise ProtocolError(
-            "invalid_computer_use_host",
-            "computer_use_host.operation_id is invalid.",
-            request_id=request_id,
-        )
-    broker_fingerprint = raw.get("broker_fingerprint")
-    scope_digest = raw.get("scope_digest")
-    if (
-        not isinstance(broker_fingerprint, str)
-        or _SHA256_WITH_PREFIX_PATTERN.fullmatch(broker_fingerprint) is None
-        or not isinstance(scope_digest, str)
-        or _SHA256_WITH_PREFIX_PATTERN.fullmatch(scope_digest) is None
-    ):
-        raise ProtocolError(
-            "invalid_computer_use_host",
-            "computer_use_host fingerprints are invalid.",
-            request_id=request_id,
-        )
-    authority_epoch = raw.get("authority_epoch")
-    if (
-        not isinstance(authority_epoch, int)
-        or isinstance(authority_epoch, bool)
-        or authority_epoch < 1
-    ):
-        raise ProtocolError(
-            "invalid_computer_use_host",
-            "computer_use_host.authority_epoch must be a positive integer.",
-            request_id=request_id,
-        )
-    tools = raw.get("tools")
-    admitted_tool_sets = tuple(
-        COMPUTER_USE_TOOL_NAMES + verification + files + uploads
-        for verification in ((), COMPUTER_USE_VERIFICATION_TOOL_NAMES)
-        for files in ((), COMPUTER_USE_FILE_TOOL_NAMES)
-        for uploads in ((), COMPUTER_USE_UPLOAD_TOOL_NAMES)
-    )
-    if not isinstance(tools, list) or tuple(tools) not in admitted_tool_sets:
-        raise ProtocolError(
-            "invalid_computer_use_host",
-            "computer_use_host must advertise exactly the fixed Computer Use tool set.",
-            request_id=request_id,
-        )
-    if "interaction_version" in raw and (
-        type(raw["interaction_version"]) is not int or raw["interaction_version"] != 2
-    ):
-        raise ProtocolError(
-            "invalid_computer_use_host", "Unsupported interaction version.", request_id=request_id
-        )
-    if "application_lifecycle_version" in raw and (
-        type(raw["application_lifecycle_version"]) is not int
-        or raw["application_lifecycle_version"] != 1
-        or raw.get("interaction_version") != 2
-    ):
-        raise ProtocolError(
-            "invalid_computer_use_host",
-            "Application lifecycle requires interaction v2 and lifecycle v1.",
-            request_id=request_id,
-        )
-    if "observation_version" in raw and (
-        type(raw["observation_version"]) is not int or raw["observation_version"] != 1
-    ):
-        raise ProtocolError(
-            "invalid_computer_use_host", "Unsupported observation version.", request_id=request_id
-        )
-    if "window_selection_version" in raw and (
-        type(raw["window_selection_version"]) is not int
-        or raw["window_selection_version"] != 1
-        or raw.get("interaction_version") != 2
-    ):
-        raise ProtocolError(
-            "invalid_computer_use_host",
-            "Window selection requires interaction v2 and window selection v1.",
-            request_id=request_id,
-        )
-    response_mode = raw.get("response_mode", "status_only")
-    if response_mode not in COMPUTER_USE_RESPONSE_MODES:
-        raise ProtocolError(
-            "invalid_computer_use_host",
-            "computer_use_host.response_mode is unsupported.",
-            request_id=request_id,
-        )
-    try:
-        # Present null is not an absent feature: configuration must be exact.
-        if "upload_objective" in raw and raw["upload_objective"] is None:
-            raise ValueError("Invalid upload objective binding")
-        objective = capture_upload_objective(raw.get("upload_objective"))
-        if objective is not None and not (
-            "computer_upload" in tools and "computer_verify" in tools
-        ):
-            raise ValueError("Missing objective evidence tools")
-    except ValueError as exc:
-        raise ProtocolError(
-            "invalid_computer_use_host",
-            "computer_use_host.upload_objective is invalid.",
-            request_id=request_id,
-        ) from exc
-    return ComputerUseHostBinding(
-        operation_id=operation_id,
-        broker_fingerprint=broker_fingerprint,
-        authority_epoch=authority_epoch,
-        scope_digest=scope_digest,
-        response_mode=response_mode,
-        observation_version=raw.get("observation_version"),
-        interaction_version=raw.get("interaction_version"),
-        application_lifecycle_version=raw.get("application_lifecycle_version"),
-        window_selection_version=raw.get("window_selection_version"),
-        verification_available="computer_verify" in tools,
-        files_available="computer_download" in tools,
-        uploads_available="computer_upload" in tools,
-        task_budget=parse_task_budget_binding(raw["task_budget"]) if "task_budget" in raw else None,
-        upload_objective=objective,
-    )
-
-
-def _apply_computer_use_route_overrides(
-    cfg: Any,
-    params: dict[str, Any],
-    destination: ComputerUseDestinationBinding,
-    *,
-    request_id: RequestId,
-) -> None:
-    """Bind a cloned session to its already-selected route; never create a transient route."""
-
-    model = _required_str(params, "model", request_id=request_id)
-    raw_base_url = _required_str(params, "base_url", request_id=request_id)
-    normalized_base_url = _validate_ide_base_url(raw_base_url, request_id=request_id)
-    if (
-        model != destination.model
-        or _computer_use_endpoint_digest(normalized_base_url) != destination.endpoint_digest
-    ):
-        raise ProtocolError(
-            "computer_use_destination_mismatch",
-            "The requested model endpoint does not match the approved Computer Use destination.",
-            request_id=request_id,
-        )
-    try:
-        profile = get_active_profile(cfg)
-        actual_endpoint = resolve_effective_base_url(cfg=cfg, profile=profile)
-    except ConfigError as exc:
-        raise ProtocolError("config_error", str(exc), request_id=request_id) from exc
-    if (
-        profile.name != destination.profile
-        or _computer_use_endpoint_digest(actual_endpoint) != destination.endpoint_digest
-    ):
-        raise ProtocolError(
-            "computer_use_destination_mismatch",
-            "The loaded provider route does not match the approved Computer Use destination.",
-            request_id=request_id,
-        )
-    # Do not feed base_url into the ordinary IDE override path: it would manufacture
-    # an unauthenticated transient native profile and could silently replace a selected
-    # subscription/client route. The active cloned profile is the only allowed route.
-    cfg.model = model
-
-
-def _assert_task_budget_client_supported(agent: Any) -> None:
-    from ..agent.session import AgentSession
-    from ..llm.anthropic_messages import AnthropicMessagesClient
-    from ..llm.gemini_generate_content import GeminiGenerateContentClient
-    from ..llm.gemini_interactions import GeminiInteractionsClient
-    from ..llm.openai_compat import OpenAICompatClient
-    from ..llm.openai_responses import OpenAIResponsesClient
-    from ..model_registry import ModelRegistry
-    from ..provider_auth.openai_codex import OpenAICodexSubscriptionAuth
-
-    client = getattr(agent, "client", None)
-    budget_need(
-        type(agent) is AgentSession
-        and type(client)
-        in {
-            OpenAIResponsesClient,
-            OpenAICompatClient,
-            AnthropicMessagesClient,
-            GeminiGenerateContentClient,
-            GeminiInteractionsClient,
-        }
-    )
-    budget_need(
-        type(agent.model_registry) is ModelRegistry
-        and not agent.model_registry._provider_auth_metadata_allowed
-    )
-    budget_need(
-        agent.sensitive_media
-        and agent.conversation_compactor is None
-        and not agent.subagents_enabled
-    )
-    budget_need(getattr(client, "_transport", None) is None)
-    auth = getattr(client, "provider_auth", None)
-    budget_need(auth is None or type(auth) is OpenAICodexSubscriptionAuth)
-    budget_need(not getattr(client, "explicit_cached_content_enabled", False))
-
-
-def _actual_computer_use_destination(
-    agent_session: Any,
-    *,
-    request_id: RequestId,
-) -> ComputerUseDestinationBinding:
-    cfg = getattr(agent_session, "cfg", None)
-    client = getattr(agent_session, "client", None)
-    registry = getattr(agent_session, "model_registry", None)
-    if cfg is None or client is None or registry is None:
-        raise ProtocolError(
-            "computer_use_route_unavailable",
-            "The CLI cannot prove its live model route for a screen image.",
-            request_id=request_id,
-        )
-    model = _identity_text(getattr(client, "model", ""))
-    base_url = _identity_text(getattr(client, "base_url", ""))
-    auth_source = _identity_text(getattr(agent_session, "api_key_source", ""))
-    if not model or not base_url or not auth_source:
-        raise ProtocolError(
-            "computer_use_route_unavailable",
-            "The CLI cannot prove its live model route for a screen image.",
-            request_id=request_id,
-        )
-    try:
-        profile = get_active_profile(cfg)
-        # ModelRegistry is route-scoped by the cloned session config. Query it here
-        # so vision metadata and the destination proof share the same registry/client.
-        registry.get(model)
-    except Exception as exc:  # noqa: BLE001 - fail closed at the host-image boundary.
-        raise ProtocolError(
-            "computer_use_route_unavailable",
-            "The CLI cannot prove its live model route for a screen image.",
-            request_id=request_id,
-        ) from exc
-    route_identity = getattr(client, "route_identity", None)
-    account_id = _identity_text(getattr(route_identity, "credential_scope", ""))
-    if not account_id:
-        account_id = credential_scope_fingerprint(getattr(agent_session, "api_key", ""))
-    if not account_id:
-        raise ProtocolError(
-            "computer_use_route_unavailable",
-            "The CLI cannot prove its live account route for a screen image.",
-            request_id=request_id,
-        )
-    return _computer_use_destination(
-        model=model,
-        profile=_identity_text(profile.name),
-        auth_source=auth_source,
-        account_id=account_id,
-        endpoint_digest=_computer_use_endpoint_digest(base_url),
-    )
-
-
-def _computer_use_destination(
-    *,
-    model: str,
-    profile: str,
-    auth_source: str,
-    account_id: str,
-    endpoint_digest: str,
-) -> ComputerUseDestinationBinding:
-    canonical = json.dumps(
-        {
-            "account_id": account_id,
-            "auth_source": auth_source,
-            "endpoint_digest": endpoint_digest,
-            "model": model,
-            "profile": profile,
-            "version": COMPUTER_USE_DESTINATION_VERSION,
-        },
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
-    fingerprint = hashlib.sha256(f"computer-use-route-v1\0{canonical}".encode()).hexdigest()
-    return ComputerUseDestinationBinding(
-        model=model,
-        profile=profile,
-        auth_source=auth_source,
-        account_id=account_id,
-        endpoint_digest=endpoint_digest,
-        route_fingerprint=f"sha256:{fingerprint}",
-    )
-
-
-def _computer_use_endpoint_digest(value: str) -> str:
-    normalized = _normalize_computer_use_endpoint(value)
-    digest = hashlib.sha256(f"computer-use-endpoint-v1\0{normalized}".encode()).hexdigest()
-    return f"sha256:{digest}"
-
-
-def _normalize_computer_use_endpoint(value: Any) -> str:
-    raw = _identity_text(value)
-    if not raw:
-        return ""
-    try:
-        parsed = urlparse(raw)
-    except ValueError:
-        return raw
-    if not parsed.scheme or not parsed.netloc:
-        return raw
-    try:
-        hostname = str(parsed.hostname or "").lower()
-        port = parsed.port
-    except ValueError:
-        return raw
-    if not hostname:
-        return raw
-    if ":" in hostname and not hostname.startswith("["):
-        hostname = f"[{hostname}]"
-    userinfo = parsed.netloc.rsplit("@", 1)[0] if "@" in parsed.netloc else ""
-    authority = f"{userinfo}@" if userinfo else ""
-    authority += hostname
-    if port is not None and not (
-        (parsed.scheme.lower() == "https" and port == 443)
-        or (parsed.scheme.lower() == "http" and port == 80)
-    ):
-        authority += f":{port}"
-    path = parsed.path.rstrip("/")
-    return f"{parsed.scheme.lower()}://{authority}{path}" + (
-        f"?{parsed.query}" if parsed.query else ""
-    )
-
-
 def _identity_text(value: Any) -> str:
     return re.sub(r"[\x00-\x1f\x7f]", " ", str(value or "")).strip()
 
 
-def _same_computer_use_destination(
-    expected: ComputerUseDestinationBinding,
-    actual: ComputerUseDestinationBinding | None,
-) -> bool:
-    return (
-        actual is not None
-        and hmac.compare_digest(
-            expected.route_fingerprint,
-            actual.route_fingerprint,
-        )
-        and (
-            expected.model == actual.model
-            and expected.profile == actual.profile
-            and expected.auth_source == actual.auth_source
-            and expected.account_id == actual.account_id
-            and expected.endpoint_digest == actual.endpoint_digest
-        )
-    )
-
-
-def _assert_live_computer_use_destination(
-    session: BridgeSession,
-    *,
-    request_id: RequestId,
-) -> None:
-    expected = session.computer_use_destination
-    if expected is None:
-        raise ProtocolError(
-            "computer_use_destination_required",
-            "The sensitive host-context session has no destination binding.",
-            request_id=request_id,
-        )
-    actual = _actual_computer_use_destination(
-        session.agent_session,
-        request_id=request_id,
-    )
-    if not _same_computer_use_destination(expected, actual):
-        raise ProtocolError(
-            "computer_use_destination_mismatch",
-            "The live CLI client no longer matches the approved Computer Use destination.",
-            request_id=request_id,
-        )
-
-
-def _host_image_binding_param(
-    params: dict[str, Any],
-    *,
-    request_id: RequestId,
-) -> HostImageBinding | None:
-    if "host_image" not in params:
-        return None
-    try:
-        return parse_host_image_binding_descriptor(
-            params.get("host_image"),
-            max_bytes=MAX_IDE_IMAGE_BYTES,
-        )
-    except HostImageValidationError as exc:
-        raise ProtocolError(exc.code, exc.message, request_id=request_id) from exc
-
-
-def _activate_bridge_host_screen_redactor(session: BridgeSession) -> None:
-    """Install a redactor before the bridge touches a host-media descriptor.
-
-    AgentSession replaces this redactor with its richer turn redactor once it
-    builds the provider request. Starting one here covers the earlier
-    descriptor/path-validation and thread-start error boundaries as well.
-    """
-
-    activate = getattr(session.agent_session, "activate_host_screen_redactor", None)
-    if not callable(activate):
-        return
-    with suppress(Exception):
-        activate(HostScreenRedactor())
-
-
-def _extend_bridge_host_screen_redactor(
-    session: BridgeSession,
-    paths: list[str] | list[Path],
-) -> None:
-    redactor = getattr(session.agent_session, "host_screen_redactor", None)
-    add_path = getattr(redactor, "add_path", None)
-    if not callable(add_path):
-        return
-    for path in paths:
-        with suppress(Exception):
-            add_path(path)
-
-
-def _clear_bridge_host_screen_redactor(session: BridgeSession) -> None:
-    clear = getattr(session.agent_session, "clear_host_screen_redactor", None)
-    if callable(clear):
-        with suppress(Exception):
-            clear()
-
-
-def _redact_bridge_error(
-    session: BridgeSession | None,
-    value: Any,
-    *,
-    host_image_binding: HostImageBinding | None = None,
-    image_paths: list[str] | None = None,
-) -> str:
-    """Redact a bridge failure before it can reach a job, event, or response.
-
-    The session redactor knows data URLs that were materialized while building a
-    request. A small bridge-local redactor supplements it after AgentSession's
-    turn-finally has cleared that state, and the blob fallback handles provider
-    error bodies that echo raw base64 without a ``data:image`` prefix.
-    """
+def _redact_bridge_error(value: Any) -> str:
+    """Redact a bridge failure before it can reach a job, event, or response."""
 
     from ..failure_category import is_provider_billing_error
     from ..llm.types import LLMError
@@ -11476,61 +8529,7 @@ def _redact_bridge_error(
         if isinstance(value, LLMError) and is_provider_billing_error(value)
         else str(value)
     )
-    redacted = _redact_sensitive_media_projection(
-        session,
-        display,
-        host_image_binding=host_image_binding,
-        image_paths=image_paths,
-    )
-    # Protected turns replace and scrub their original exception before reaching
-    # this layer. Only this revalidated closed metadata can survive that boundary.
-    from ..computer_use_diagnostics import protected_provider_diagnostic_marker
-
-    marker = protected_provider_diagnostic_marker(value)
-    return f"{redacted} {marker}" if marker else str(redacted)
-
-
-def _redact_sensitive_media_projection(
-    session: BridgeSession | None,
-    value: Any,
-    *,
-    host_image_binding: HostImageBinding | None = None,
-    image_paths: list[str] | None = None,
-) -> Any:
-    """Apply both turn-local and bridge-local host-media redaction recursively."""
-
-    redacted: Any = value
-    redact_host_screen_value = (
-        getattr(session.agent_session, "redact_host_screen_value", None)
-        if session is not None
-        else None
-    )
-    if callable(redact_host_screen_value):
-        with suppress(Exception):
-            redacted = redact_host_screen_value(redacted)
-    fallback = HostScreenRedactor()
-    if host_image_binding is not None:
-        fallback.add_path(host_image_binding.root)
-    for path in image_paths or []:
-        fallback.add_path(path)
-    redacted = fallback.redact_value(redacted)
-    redacted = redact_secrets(redacted)
-    return _redact_sensitive_media_base64_blobs(redacted)
-
-
-def _redact_sensitive_media_base64_blobs(value: Any) -> Any:
-    if isinstance(value, str):
-        return _SENSITIVE_MEDIA_BASE64_BLOB_PATTERN.sub(HOST_SCREEN_REDACTION_MARKER, value)
-    if isinstance(value, list):
-        return [_redact_sensitive_media_base64_blobs(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_redact_sensitive_media_base64_blobs(item) for item in value)
-    if isinstance(value, dict):
-        return {
-            _redact_sensitive_media_base64_blobs(key): _redact_sensitive_media_base64_blobs(item)
-            for key, item in value.items()
-        }
-    return value
+    return str(redact_secrets(display))
 
 
 def _validate_ide_base_url(base_url: str, *, request_id: RequestId) -> str:
@@ -11614,7 +8613,6 @@ def _apply_agent_session_mode(agent_session: Any, mode: str) -> None:
     chat_loop._apply_chat_effective_mode(
         session=agent_session,
         next_mode=mode,
-        persist_default_mode=False,
     )
 
 
@@ -11687,7 +8685,6 @@ def _resolve_workspace(
     path: Path,
     *,
     request_id: RequestId,
-    allow_subprocess: bool = True,
 ) -> Any:
     try:
         return resolve_startup_workspace_binding(
@@ -11698,7 +8695,7 @@ def _resolve_workspace(
             source="ide_protocol",
             action=WorkspaceAction.CHAT,
             console=None,
-            allow_subprocess=allow_subprocess,
+            allow_subprocess=True,
         )
     except WorkspaceBindingError as e:
         raise ProtocolError("workspace_rejected", str(e), request_id=request_id) from e
@@ -11761,7 +8758,6 @@ def _model_reads_images(cfg: Any) -> bool:
 
 def _session_status_payload(session: BridgeSession) -> dict[str, Any]:
     cfg = getattr(session.agent_session, "cfg", None)
-    sensitive_media = bool(session.sensitive_media)
     messages = getattr(session.agent_session, "messages", None)
     active_workdir = None
     active_workdir_relpath = None
@@ -11787,12 +8783,8 @@ def _session_status_payload(session: BridgeSession) -> dict[str, Any]:
         "mcp_up_front": list(getattr(session.agent_session, "mcp_up_front", None) or []),
         # Whether the model takes images: in a prompt and in tool results alike.
         "model_reads_images": _model_reads_images(cfg),
-        # The renderer-facing status projection must never receive the raw
-        # endpoint selected for a sensitive Computer Use destination.
-        "base_url": None
-        if sensitive_media
-        else str(redact_secrets(getattr(cfg, "base_url", "") or "")),
-        "base_url_redacted": sensitive_media,
+        "base_url": str(redact_secrets(getattr(cfg, "base_url", "") or "")),
+        "base_url_redacted": False,
         "temperature": getattr(cfg, "temperature", None),
         "stream": bool(getattr(cfg, "stream", False)),
         "max_steps": int(getattr(cfg, "max_steps", 0) or 0),
@@ -11810,12 +8802,6 @@ def _session_status_payload(session: BridgeSession) -> dict[str, Any]:
         "pending_host_actions": len(session.pending_host_actions),
         "host_actions": sorted(session.host_actions),
         "workspace_trusted": session.workspace_trusted,
-        "sensitive_media": sensitive_media,
-        **(
-            {"route_fingerprint": session.computer_use_destination.route_fingerprint}
-            if sensitive_media and session.computer_use_destination is not None
-            else {}
-        ),
     }
 
 
@@ -11903,18 +8889,6 @@ def _set_session_trace_level(session: BridgeSession, level: str) -> str:
             with suppress(Exception):
                 agent_surface.trace_level = applied
     return applied
-
-
-def _session_reasoning_trace_events(
-    params: dict[str, Any],
-    *,
-    sensitive_media: bool,
-    request_id: RequestId,
-) -> bool:
-    """Whether a new session streams reasoning events: host opt-in, never Computer Use."""
-
-    requested = _optional_bool(params, "reasoning_trace", default=False, request_id=request_id)
-    return requested and not sensitive_media
 
 
 def _session_trace_status_payload(session: BridgeSession, retained_events: int) -> dict[str, Any]:
@@ -12101,11 +9075,6 @@ def _optional_int_attr(value: Any, attr: str) -> int | None:
         return int(raw)
     except (TypeError, ValueError):
         return None
-
-
-def _optional_bool_attr(value: Any, attr: str) -> bool | None:
-    raw = getattr(value, attr, None)
-    return raw if isinstance(raw, bool) else None
 
 
 def _required_bool(params: dict[str, Any], field: str, *, request_id: RequestId) -> bool:
@@ -12320,6 +9289,40 @@ def _verify_commands_param(params: dict[str, Any], *, request_id: RequestId) -> 
     )
 
 
+# Session options of the removed Computer Use feature. An older host that still
+# asks for one gets a clear refusal instead of an ordinary session it did not
+# ask for.
+RETIRED_COMPUTER_USE_SESSION_FIELDS = frozenset(
+    {
+        "sensitive_media",
+        "computer_use_destination",
+        "computer_use_host",
+        "computer_use_evidence_version",
+        "browser_start_host",
+        "computer_start_resolved_host",
+    }
+)
+
+
+def _refuse_retired_computer_use_params(
+    params: dict[str, Any],
+    *,
+    request_id: RequestId,
+) -> None:
+    retired = sorted(
+        key
+        for key in RETIRED_COMPUTER_USE_SESSION_FIELDS
+        if key in params and params[key] is not None and params[key] is not False
+    )
+    if retired:
+        raise ProtocolError(
+            "unsupported_session_option",
+            "Computer Use is no longer available in this version of Alysis. "
+            f"Remove these session options: {', '.join(retired)}.",
+            request_id=request_id,
+        )
+
+
 def _reject_unsupported_chat_send_fields(
     params: dict[str, Any],
     *,
@@ -12339,7 +9342,11 @@ def _reject_unsupported_run_start_fields(
     *,
     request_id: RequestId,
 ) -> None:
-    unsupported = sorted(set(params) - RUN_START_ALLOWED_FIELDS)
+    _refuse_retired_computer_use_params(params, request_id=request_id)
+    # Retired Computer Use options sent switched off are ignored, as session.create does.
+    unsupported = sorted(
+        set(params) - RUN_START_ALLOWED_FIELDS - RETIRED_COMPUTER_USE_SESSION_FIELDS
+    )
     if unsupported:
         raise ProtocolError(
             "unsupported_run_option",
@@ -12373,8 +9380,7 @@ def _image_paths_param(
                 request_id=request_id,
             )
         candidate = Path(item).expanduser()
-        candidate_was_absolute = candidate.is_absolute()
-        if not candidate_was_absolute:
+        if not candidate.is_absolute():
             candidate = root / candidate
         if candidate.is_symlink():
             raise ProtocolError(
@@ -12386,32 +9392,11 @@ def _image_paths_param(
         try:
             resolved_path.relative_to(root)
         except ValueError as exc:
-            if not candidate_was_absolute:
-                raise ProtocolError(
-                    "image_path_outside_workspace",
-                    "Relative image paths must stay inside the resolved workspace.",
-                    request_id=request_id,
-                ) from exc
-            try:
-                host_image = validate_ide_host_image(
-                    item,
-                    max_bytes=MAX_IDE_IMAGE_BYTES,
-                    supported_mime_types=SUPPORTED_IDE_IMAGE_MIME_TYPES,
-                )
-            except HostImageValidationError as host_exc:
-                if host_exc.code == "host_image_root_missing":
-                    raise ProtocolError(
-                        "image_path_outside_workspace",
-                        "Image paths outside the workspace require a configured secure host image root.",
-                        request_id=request_id,
-                    ) from host_exc
-                raise ProtocolError(
-                    host_exc.code,
-                    host_exc.message,
-                    request_id=request_id,
-                ) from host_exc
-            resolved.append(os.fspath(host_image.path))
-            continue
+            raise ProtocolError(
+                "image_path_outside_workspace",
+                "Image paths must stay inside the resolved workspace.",
+                request_id=request_id,
+            ) from exc
         if not resolved_path.exists():
             raise ProtocolError(
                 "image_not_found", "Image path does not exist.", request_id=request_id
@@ -12445,7 +9430,6 @@ def _image_paths_param(
 
 def _image_entry(path: str, *, workspace_root: Path) -> dict[str, Any]:
     resolved_path = Path(path).resolve()
-    host_screen = is_configured_host_image_candidate(path, workspace_root=workspace_root)
     try:
         relpath = os.fspath(resolved_path.relative_to(workspace_root.resolve()))
     except ValueError:
@@ -12459,11 +9443,8 @@ def _image_entry(path: str, *, workspace_root: Path) -> dict[str, Any]:
         "relpath": relpath,
         "mime_type": mime,
         "size_bytes": size_bytes,
+        "path": os.fspath(resolved_path),
     }
-    if host_screen:
-        payload["source"] = "host-screen"
-    else:
-        payload["path"] = os.fspath(resolved_path)
     return payload
 
 
@@ -13052,14 +10033,7 @@ def _mark_job_completed(
     result: dict[str, Any] | None = None,
 ) -> None:
     if job.status in FINAL_JOB_STATUSES:
-        # Idempotent terminal callers (shutdown/cancel races) must not retain a
-        # descriptor merely because another path finalized the job first.
-        job.host_image_binding = None
         return
-    collector = job.computer_use_attribution
-    if collector is not None:
-        collector.finish({"completed": "returned", "cancelled": "cancelled"}.get(status, "failed"))
-        job.computer_use_attribution = None
     now = _now_iso()
     job.status = status
     job.updated_at = now
@@ -13070,9 +10044,6 @@ def _mark_job_completed(
     if result is not None:
         clean_result = redact_secrets(result)
         job.result = clean_result if isinstance(clean_result, dict) else None
-    # ``last_job`` and retained job history are intentionally diagnostic only.
-    # Never retain the filesystem capability used to validate host pixels.
-    job.host_image_binding = None
 
 
 def _request_job_cancellation(job: BridgeJob, reason: str) -> dict[str, Any]:
@@ -13101,11 +10072,6 @@ def _request_job_cancellation(job: BridgeJob, reason: str) -> dict[str, Any]:
     job.cancellation_event.set()
     job.cancellation_reason = clean_reason
     job.cancellation_requested_at = job.cancellation_requested_at or now
-    # Cancel revokes future acquisition of this one-shot capability. A worker
-    # that already captured it still observes the same cancellation token before
-    # entering the provider call; the descriptor itself is never retained in
-    # bridge job history while cancellation is pending.
-    job.host_image_binding = None
     if job.status != "cancellation_requested":
         job.status = "cancellation_requested"
     job.updated_at = now
@@ -13153,8 +10119,6 @@ def _task_relation_param(
         )
     agent = getattr(session, "agent_session", session)
     try:
-        if getattr(session, "sensitive_media", False):
-            raise ValueError("task_relation requires ordinary interactive chat")
         # A generic **kwargs sink is not evidence of an implemented consumer.
         parameter = inspect.signature(agent.run_turn).parameters.get("task_relation")
         if parameter is None or parameter.kind not in (

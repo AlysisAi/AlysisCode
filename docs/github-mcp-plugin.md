@@ -66,7 +66,7 @@ catalog plus installed plugin provenance into the existing capability fingerprin
 `session.create.host_mcp` in the response contains `protocol_version`,
 `plugin_id`, `server_id`, `manifest_sha256`, `package_sha256`, `source_kind`,
 `scope` and accepted `tool_names`. Readonly sessions exclude write tools.
-Sensitive Computer Use and untrusted sessions receive no MCP catalog.
+Untrusted sessions receive no MCP catalog.
 
 A plugin turned off, removed or changed after the host read its state fails
 `session.create` by default. A host that sees the `host_plugin_drop` feature
@@ -160,11 +160,11 @@ The host obtains its exact existing operation/account/repository/tool/arguments
 approval before writes. The engine requires host approval authority for write
 tools and blocks them in readonly or restricted persona contexts. Every remote
 write (`mcp.github.call` and `mcp.google.call` writes, `github.pr.create`,
-`github.git.push`) asks a person, one call at a time, also in Full Access: the
-approval is marked `always_ask_person` and `mandatory_explicit_approval` (no AI
-reviewer, saved allow rule or allow-for-session), and the host executes it only with
-a person-approved receipt for that exact preparation. Read tools
-remain usable in readonly sessions. Cancellation, job identity, workspace fence,
+`github.git.push`) needs an approval for that one call: it is marked
+`always_ask_person` and `mandatory_explicit_approval` (no AI reviewer, saved allow
+rule or allow-for-session), and the host executes it only with a receipt for that
+exact preparation. A person gives it, or in Full Access the desktop app does for them.
+Read tools remain usable in readonly sessions. Cancellation, job identity, workspace fence,
 capability fingerprint, deadlines and duplicate-response checks reuse the existing
 broker. The host revalidates before network dispatch and after every async boundary.
 

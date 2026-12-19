@@ -537,7 +537,6 @@ class AppConfig(BaseModel):
     # _migrate_serialized_provider_retry_defaults.
     provider_retry_defaults_applied: bool = False
     model_metadata_policy: str = "warn"
-    default_mode: str = "review"  # review|auto|readonly|fullaccess
     # Default persona for interactive chat: code|architect|ask|debug. Personas
     # are conventions (prompt overlay, model role, default execution mode)
     # layered on the execution-mode gate; "code" is the no-op persona and
@@ -706,6 +705,10 @@ class AppConfig(BaseModel):
     web_search_adapter: str = "auto"
     # Session-only. Never persist an Alysis Owls restriction into the user's profile.
     _owl_search: bool = PrivateAttr(default=False)
+    # Session-only. The permission mode that decides this session's sandbox, for hosts that
+    # let it (see sandbox_settings.cfg_for_permission_mode). Never persisted: a mode chosen
+    # for one chat must not become the sandbox of the next.
+    _sandbox_permission_mode: str | None = PrivateAttr(default=None)
 
     web_search_base_url: str | None = None
     web_search_model: str | None = None
@@ -1061,6 +1064,11 @@ def _migrate_legacy_agent_runtime_config(
     return {"connection", "subscription", "codex_cli", "llm_backend"}
 
 
+# Settings that no longer exist. Older releases wrote every field into the file, so these are
+# dropped on load instead of being carried along as unknown keys.
+_REMOVED_CONFIG_KEYS = frozenset({"default_mode"})
+
+
 def load_config() -> AppConfig:
     path = config_path()
     if not path.exists():
@@ -1105,6 +1113,7 @@ def load_config() -> AppConfig:
         for k, v in raw.items()
         if k not in AppConfig.model_fields
         and k != "web_search_enabled"
+        and k not in _REMOVED_CONFIG_KEYS
         and k not in migrated_runtime_keys
     }
     cfg = AppConfig(**known)
@@ -1954,7 +1963,6 @@ _SETTABLE_KEYS: set[str] = {
     "provider_retry_base_delay_seconds",
     "provider_retry_max_delay_seconds",
     "model_metadata_policy",
-    "default_mode",
     "default_persona",
     "persona_modes_enabled",
     "plan_tool_enabled",
@@ -2684,10 +2692,6 @@ def resolve_web_fetch_trusted_domains(cfg: AppConfig | None) -> tuple[str, ...]:
     return tuple(str(entry) for entry in entries)
 
 
-def resolve_web_search_enabled(cfg: AppConfig | None) -> bool:
-    return resolve_web_search_mode(cfg) != "off"
-
-
 def resolve_web_search_adapter(cfg: AppConfig | None) -> str:
     if getattr(cfg, "_owl_search", False):
         return DDGS_ADAPTER
@@ -3311,12 +3315,6 @@ def set_config_value(
         if normalized not in _MODEL_METADATA_POLICIES:
             raise ConfigError("model_metadata_policy must be one of: strict, warn")
         cfg.model_metadata_policy = normalized
-        return cfg
-
-    if key == "default_mode":
-        if value not in {"review", "auto", "readonly", "fullaccess"}:
-            raise ConfigError("default_mode must be one of: review, auto, readonly, fullaccess")
-        cfg.default_mode = value
         return cfg
 
     if key == "default_persona":

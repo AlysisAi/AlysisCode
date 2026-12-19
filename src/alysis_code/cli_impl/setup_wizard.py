@@ -67,14 +67,11 @@ from ..reasoning_contracts import (
 from ..sandbox_doctor import (
     BubblewrapInstallPlan,
     SandboxDiagnostic,
-    SandboxPullResult,
     detect_bubblewrap_install_plan,
     diagnose_sandbox,
     format_sandbox_problem_message,
     install_bubblewrap,
-    pull_sandbox_images,
 )
-from ..sandbox_settings import apply_sandbox_mode_to_config
 from ..surface.console import make_console
 from ..workspace_binding import WorkspaceBindingError, resolve_workspace_binding
 
@@ -1696,37 +1693,22 @@ def _prompt_and_check_sandbox(console: Console, cfg: AppConfig) -> _SandboxStepR
         return _SandboxStepResult(ready=True, status=result.selected_backend or result.status)
 
     console.print(Panel(_sandbox_problem_text(result), title="Sandbox", border_style="yellow"))
-    if result.can_pull:
-        try:
-            should_pull = _prompt_yes_no(
-                "Sandbox image not found. Pull it now? (~50MB) [Y/n]", default=True
-            )
-        except (_GoBack, KeyboardInterrupt, Abort, EOFError):
-            console.print(
-                "[yellow]Sandbox skipped. You can finish this later with `alysis sandbox setup`.[/yellow]"
-            )
-            return _SandboxStepResult(ready=False, status="skipped")
-        if should_pull:
-            try:
-                return _pull_sandbox(console, cfg, result)
-            except (_GoBack, KeyboardInterrupt, Abort, EOFError):
-                console.print(
-                    "[yellow]Sandbox skipped. You can finish this later with `alysis sandbox setup`.[/yellow]"
-                )
-                return _SandboxStepResult(ready=False, status="skipped")
-        console.print("[yellow]You can finish this later with `alysis sandbox setup`.[/yellow]")
-        return _SandboxStepResult(ready=False, status="not ready")
-
     return _offer_sandbox_choice(console, cfg, result)
+
+
+SANDBOX_LATER_LABEL = "Continue without a sandbox"
+SANDBOX_LATER_DETAIL = (
+    "A chat asks you before each command. Add a sandbox anytime with `alysis sandbox setup`."
+)
 
 
 def _offer_sandbox_choice(
     console: Console, cfg: AppConfig, result: SandboxDiagnostic
 ) -> _SandboxStepResult:
-    """No usable backend was found: let the user install one, opt out, or defer.
+    """No usable backend was found: let the person install one or go on without.
 
-    The secure default stays strict; this only surfaces an explicit, discoverable
-    opt-out so a brand-new user is not silently blocked on their first task.
+    Going on is safe and does not block the first task: a chat then asks before each
+    command (``sandbox_for_permission_mode``), so there is nothing to switch off here.
     """
     del result  # diagnosis already printed; we only need the decision now
     plan = detect_bubblewrap_install_plan()
@@ -1739,27 +1721,12 @@ def _offer_sandbox_choice(
                 f"Runs: {plan.display}",
             )
         )
-    rows.append(
-        (
-            "disable",
-            "Run without sandbox for now (less safe)",
-            "Commands run on the host shell. Re-enable anytime in /config.",
-        )
-    )
-    rows.append(
-        (
-            "later",
-            "Decide later",
-            "Finish with `alysis sandbox setup`.",
-        )
-    )
+    rows.append(("later", SANDBOX_LATER_LABEL, SANDBOX_LATER_DETAIL))
     try:
         selected = _run_wizard_picker(
             console=console,
             title="Sandbox",
-            subtitle=(
-                "No sandbox backend (bubblewrap or Docker) was found. How do you want to proceed?"
-            ),
+            subtitle=("No sandbox (bubblewrap) was found. How do you want to proceed?"),
             rows=rows,
             current_value=rows[0][0],
             cancel_hint="skip",
@@ -1772,24 +1739,8 @@ def _offer_sandbox_choice(
 
     if selected == "install_bwrap":
         return _install_bwrap_and_recheck(console, cfg, plan)
-    if selected == "disable":
-        return _disable_sandbox(console, cfg)
     console.print("[yellow]You can finish this later with `alysis sandbox setup`.[/yellow]")
     return _SandboxStepResult(ready=False, status="not ready")
-
-
-def _disable_sandbox(console: Console, cfg: AppConfig) -> _SandboxStepResult:
-    apply_sandbox_mode_to_config(cfg, "off")
-    try:
-        save_config(cfg)
-    except (ConfigError, OSError) as exc:
-        console.print(f"[yellow]Could not save the sandbox setting:[/yellow] {exc}")
-        return _SandboxStepResult(ready=False, status="not ready")
-    console.print(
-        "[yellow]Sandbox disabled - Alysis Code will run commands directly on the host shell. "
-        "Re-enable anytime with /config -> Sandbox.[/yellow]"
-    )
-    return _SandboxStepResult(ready=False, status="disabled")
 
 
 def _install_bwrap_and_recheck(
@@ -1825,62 +1776,9 @@ def _install_bwrap_and_recheck(
     return _SandboxStepResult(ready=False, status="not ready")
 
 
-def _pull_sandbox(
-    console: Console,
-    cfg: AppConfig,
-    initial_result: SandboxDiagnostic,
-) -> _SandboxStepResult:
-    console.print("[dim]Pulling Alysis Code sandbox image...[/dim]")
-    try:
-        pull_result = pull_sandbox_images(timeout_s=900)
-    except (KeyboardInterrupt, Abort, EOFError):
-        raise
-    except Exception as exc:  # noqa: BLE001
-        log_path = _write_exception_log("sandbox_pull", exc)
-        console.print(f"[yellow]Sandbox image pull failed:[/yellow] {exc}")
-        if log_path is not None:
-            console.print(f"[dim]Details saved to: {log_path}[/dim]")
-        console.print("[yellow]You can finish this later with `alysis sandbox setup`.[/yellow]")
-        return _SandboxStepResult(ready=False, status="pull failed")
-
-    if not pull_result.ok:
-        log_path = _write_sandbox_pull_log(pull_result)
-        console.print(
-            Panel(_sandbox_problem_text(initial_result), title="Sandbox", border_style="yellow")
-        )
-        console.print(
-            f"[yellow]Sandbox image pull failed:[/yellow] {pull_result.error or 'image pull failed'}"
-        )
-        if log_path is not None:
-            console.print(f"[dim]Raw pull output saved to: {log_path}[/dim]")
-        console.print("[yellow]You can finish this later with `alysis sandbox setup`.[/yellow]")
-        return _SandboxStepResult(ready=False, status="pull failed")
-
-    console.print("[green]Sandbox image pulled.[/green]")
-    try:
-        final_result = diagnose_sandbox(cfg, include_smoke=True)
-    except Exception as exc:  # noqa: BLE001
-        console.print(
-            f"[yellow]Sandbox check failed after pull:[/yellow] {exc}. "
-            "Re-run with `alysis sandbox doctor`."
-        )
-        return _SandboxStepResult(ready=False, status="check failed")
-    _print_sandbox_status(console, final_result)
-    if final_result.ready:
-        return _SandboxStepResult(
-            ready=True, status=final_result.selected_backend or final_result.status
-        )
-    console.print(
-        Panel(_sandbox_problem_text(final_result), title="Sandbox", border_style="yellow")
-    )
-    console.print("[yellow]You can finish this later with `alysis sandbox setup`.[/yellow]")
-    return _SandboxStepResult(ready=False, status="not ready")
-
-
 def _print_sandbox_status(console: Console, result: SandboxDiagnostic) -> None:
     backend = result.selected_backend or result.status
     console.print(f"Backend detected: {backend}")
-    console.print(f"Image present: {result.docker_image}")
     if result.ready:
         console.print("[green]Sandbox ready[/green]")
 
@@ -2078,8 +1976,6 @@ def _api_key_summary_label(api_key_result: _ApiKeyStepResult) -> Text:
 def _sandbox_summary_label(sandbox_result: _SandboxStepResult) -> Text:
     if sandbox_result.ready:
         return Text(f"ready ({sandbox_result.status})", style="green")
-    if sandbox_result.status == "disabled":
-        return Text("off - host execution (less safe); re-enable via /config", style="yellow")
     if sandbox_result.status == "skipped":
         return Text("skipped - run `alysis sandbox setup` to finish", style="yellow")
     return Text(
@@ -2386,25 +2282,6 @@ def _prompt_yes_no(prompt: str, *, default: bool) -> bool:
 def _is_cancel_token(value: str) -> bool:
     normalized = str(value or "").strip().casefold()
     return normalized in {"\x1b", "esc", "escape", "cancel", "q", "quit"}
-
-
-def _write_sandbox_pull_log(result: SandboxPullResult) -> Path | None:
-    lines = [
-        f"ok={result.ok}",
-        f"error={result.error or ''}",
-        "",
-    ]
-    for item in result.results:
-        lines.extend(
-            [
-                f"image={item.image}",
-                f"ok={item.ok}",
-                "output:",
-                item.output,
-                "",
-            ]
-        )
-    return _write_log("sandbox_pull", "\n".join(lines))
 
 
 def _write_exception_log(prefix: str, exc: BaseException) -> Path | None:

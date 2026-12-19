@@ -214,7 +214,10 @@ jobs:
           trap 'exit 130' INT
           trap 'exit 143' TERM
           uv run --frozen --no-sync python scripts/generate_build_info.py --require-clean --no-fetch
-          uv build --clear --no-create-gitignore --no-build-isolation --no-sources --out-dir dist/python
+          # One sdist and two wheels built from it: the portable wheel for macOS and
+          # Linux, and the Windows wheel that adds the Windows-only package data.
+          ALYSIS_WHEEL_PLATFORM=portable uv build --clear --no-create-gitignore --no-build-isolation --no-sources --out-dir dist/python
+          ALYSIS_WHEEL_PLATFORM=windows uv build --wheel --no-create-gitignore --no-build-isolation --no-sources --out-dir dist/python dist/python/*.tar.gz
 
       - name: Validate archive identity, inventory, and clean installation
         run: >-
@@ -303,7 +306,7 @@ jobs:
           PY
           shopt -s nullglob
           artifacts=(dist/python/*)
-          test "${#artifacts[@]}" -eq 2
+          test "${#artifacts[@]}" -eq 3
           for artifact in "${artifacts[@]}"; do
             source_receipt="$(mktemp)"
             gh attestation verify "$artifact" \

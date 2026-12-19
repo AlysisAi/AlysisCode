@@ -9,7 +9,6 @@ from alysis_code.config import AppConfig
 from alysis_code.sandbox_runner import (
     BwrapShellRunner,
     DisabledShellRunner,
-    DockerShellRunner,
     HostShellRunner,
     LazyShellRunner,
     SeatbeltShellRunner,
@@ -23,7 +22,6 @@ from alysis_code.windows_sandbox import WindowsNativeRunner
 RUNNERS = [
     HostShellRunner(),
     BwrapShellRunner(),
-    DockerShellRunner(),
     SeatbeltShellRunner(),
     WindowsNativeRunner(ShellSandboxSettings()),
     WindowsMxcRunner(ShellSandboxSettings()),

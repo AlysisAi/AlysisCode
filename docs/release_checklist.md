@@ -9,9 +9,9 @@ If a tag's publishing run timed out after its exact source passed complete CI,
 run `release.yml` manually from the public repository's default branch. Supply
 the existing `release_tag`, its independently verified full `release_commit`,
 and the successful complete `ci_run_id`. Do not move the tag or change the
-package version to recover publication. Recovery verifies all four Python
-test jobs, platform reliability jobs, workflow lint and package smoke from that
-exact source; it then repeats release qualification on Windows, macOS and Linux.
+package version to recover publication. Recovery verifies both shards of all three
+Python test suites, platform reliability jobs, workflow lint and package smoke from
+that exact source; it then repeats release qualification on Windows, macOS and Linux.
 The packages are built from the tag, validated and signed with provenance,
 an explicit release-source binding and the dependency SBOM before the existing
 `pypi` environment approval and trusted-publisher upload.
@@ -174,12 +174,12 @@ an explicit release-source binding and the dependency SBOM before the existing
   Python test surface. Python-looking outputs, plain directories, and
   agent-created tests are not enough to create that surface.
 - Required output paths missing at finalization, unexpected material scope
-  changes, missed thresholds, and durable-service evidence gaps must keep the
-  completion gate closed or produce a truthful blocker.
-- Persistent-service criteria must require `shell_service_start` ownership,
-  live readiness on finalization recheck, and matching TCP readiness when a
-  port is specified. `shell_background` remains session-owned and insufficient
-  for durability.
+  changes, and missed thresholds must keep the completion gate closed or
+  produce a truthful blocker. A workspace preview the turn started that is not
+  ready at finalization is stated to the agent once.
+- Background commands stop when their session ends. A task that asks for a
+  server to stay running after the run gets an answer that says it stops,
+  never a claim that it keeps running.
 
 ## Deadlines, Diagnostics, And Compatibility
 

@@ -1,7 +1,7 @@
 # IDE release status
 
-This source release includes the VS Code integration, shared sidebar, JetBrains development
-preview, and the CLI protocol and release tooling they require. It does not include production
+This source release includes the VS Code integration, shared sidebar, and the CLI protocol and
+release tooling they require. It does not include production
 signed VSIX packages and does not announce Marketplace availability. Component packages are
 for development and testing only.
 
@@ -10,8 +10,6 @@ for development and testing only.
 Use [the extension checklist](vscode_extension_release_checklist.md) for component checks,
 [signing operations](managed-cli-signing-operations.md) for protected signing configuration,
 and [remote acceptance](vscode_remote_acceptance.md) for WSL and Remote SSH validation.
-JetBrains preview setup and limitations are documented in
-[its README](../extensions/jetbrains-alysis/README.md).
 
 ## Production gates still required
 

@@ -85,7 +85,7 @@ def test_provider_httpx_accepts_unmodified_bracketed_ipv6_no_proxy(
 
 @pytest.mark.parametrize("malformed", ["[::1]:not-a-port", "[::1]:8443/path", "[bad]:443"])
 def test_provider_proxy_compat_does_not_turn_malformed_brackets_into_bypass(malformed):
-    from alysis_code.llm.httpx_proxy_compat import _literal_pattern
+    from alysis_code.http_env import _literal_pattern
 
     pattern = f"all://*{malformed}"
     assert _literal_pattern(pattern) == pattern

@@ -88,25 +88,6 @@ def reasoning_trace_callback(
     return callback if capability.has_visible_reasoning and supported else None
 
 
-def reasoning_summary_callback(
-    callback: Callable[[str], None] | None,
-    *,
-    capability: ReasoningTraceCapability | None,
-    stream: bool,
-) -> Callable[[str], None] | None:
-    """Honor the resolved route's display policy at the transport boundary.
-
-    Standalone clients without factory metadata retain callback-based opt-in.
-    Configured clients must also honor adapter overrides and model capability,
-    including callers outside the main agent loop. This never changes effort
-    or provider continuation state.
-    """
-    if callback is None or capability is None:
-        return callback
-    supported = capability.supports_streaming if stream else capability.supports_buffered
-    return callback if capability.has_safe_summary and supported else None
-
-
 @dataclass(frozen=True)
 class ProviderProtocolCapabilities:
     """Provider capabilities separated by chat protocol and web-search adapter surface.

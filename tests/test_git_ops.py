@@ -6,7 +6,6 @@ from pathlib import Path
 
 from alysis_code.git_ops import (
     current_branch,
-    ensure_info_exclude_entries,
     ensure_runtime_artifact_excludes,
 )
 
@@ -53,30 +52,6 @@ def _git_args(cmd: list[str]) -> list[str]:
     return cleaned
 
 
-def test_ensure_info_exclude_entries_appends_missing_lines(monkeypatch, tmp_path: Path) -> None:
-    git_dir = tmp_path / ".git"
-    (git_dir / "info").mkdir(parents=True)
-    exclude_path = git_dir / "info" / "exclude"
-    exclude_path.write_text("# existing\n/.alysis/\n", encoding="utf-8")
-
-    def fake_run(cmd, **_kwargs):  # type: ignore[no-untyped-def]
-        args = _git_args(cmd)
-        if args == ["rev-parse", "--git-path", "info/exclude"]:
-            return _cp(returncode=0, stdout=str(exclude_path) + "\n")
-        raise AssertionError(f"unexpected git args: {args}")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    resolved = ensure_info_exclude_entries(tmp_path, ["/.alysis/", "/.alysis_images/"])
-
-    assert resolved == exclude_path
-    assert exclude_path.read_text(encoding="utf-8").splitlines() == [
-        "# existing",
-        "/.alysis/",
-        "/.alysis_images/",
-    ]
-
-
 def test_ensure_runtime_artifact_excludes_installs_shared_entries(
     monkeypatch, tmp_path: Path
 ) -> None:
@@ -110,33 +85,6 @@ def test_ensure_runtime_artifact_excludes_installs_shared_entries(
         "*.pyo",
         "# END alysis runtime artifacts",
     ]
-
-
-def test_info_exclude_writes_use_lf_and_repair_crlf_files(monkeypatch, tmp_path: Path) -> None:
-    # Windows text mode used to write "\r\n"; Git reads a CRLF blank line in info/exclude
-    # as an empty pattern that matches every path ending in "/".
-    git_dir = tmp_path / ".git"
-    (git_dir / "info").mkdir(parents=True)
-    exclude_path = git_dir / "info" / "exclude"
-    exclude_path.write_bytes(b"# another tool\r\n.kilo/setup-script\r\n\r\n")
-
-    def fake_run(cmd, **_kwargs):  # type: ignore[no-untyped-def]
-        args = _git_args(cmd)
-        if args == ["rev-parse", "--git-path", "info/exclude"]:
-            return _cp(returncode=0, stdout=str(exclude_path) + "\n")
-        raise AssertionError(f"unexpected git args: {args}")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    ensure_runtime_artifact_excludes(tmp_path)
-    ensure_info_exclude_entries(tmp_path, ["/extra/"])
-
-    data = exclude_path.read_bytes()
-    assert b"\r" not in data
-    assert data.startswith(
-        b"# another tool\n.kilo/setup-script\n\n# BEGIN alysis runtime artifacts\n"
-    )
-    assert data.endswith(b"# END alysis runtime artifacts\n/extra/\n")
 
 
 def test_folders_stay_unignored_after_runtime_excludes_in_a_real_repo(tmp_path: Path) -> None:

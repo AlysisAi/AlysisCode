@@ -87,8 +87,8 @@ def test_plugin_mutation_preserves_trust_bytes(hooks, monkeypatch, operation, pr
 def test_rollback_does_not_write_an_unchanged_trust_store(hooks, monkeypatch):
     _, _, _, install = hooks
     monkeypatch.setattr(
-        mod,
-        "save_hooks_trust_state",
+        trust,
+        "save_trust_state",
         lambda *_a, **_k: pytest.fail("installer must not write whole-hook trust"),
     )
     monkeypatch.setattr(

@@ -86,9 +86,13 @@ VERIFIER_BROWSER_ACTION_TOOL_NAMES = (
     "browser_click",
     "browser_type",
 )
-VERIFIER_MANAGED_SERVICE_TOOL_NAMES = (
+# A verifier runs the app only for its own checks: a session-owned background
+# command (reaped with the session) or a static workspace preview.
+VERIFIER_APP_RUN_TOOL_NAMES = (
+    "shell_background",
+    "shell_output",
+    "shell_kill",
     "workspace_preview_start",
-    "shell_service_start",
     "shell_service_status",
     "shell_service_stop",
 )
@@ -189,7 +193,7 @@ def built_in_subagents(
     verifier_tools = (
         *diagnostic_tools,
         *VERIFIER_BROWSER_ACTION_TOOL_NAMES,
-        *VERIFIER_MANAGED_SERVICE_TOOL_NAMES,
+        *VERIFIER_APP_RUN_TOOL_NAMES,
     )
     registry = {
         "dependency-scout": SubagentDefinition(
@@ -571,8 +575,9 @@ def built_in_subagents(
                 "context reads instead of re-reading changed files wholesale.\n"
                 "- When a user-facing web UI change has a local run target, browser-smoke the "
                 "changed flow at a mobile-ish viewport and report snapshots/screenshots plus "
-                "runtime observations as Visual QA evidence. Start the app with managed "
-                "service tools, navigate to its preview URL, and stop it before handoff. A "
+                "runtime observations as Visual QA evidence. Start the app with "
+                "`shell_background` (a static site with `workspace_preview_start`), "
+                "navigate to its preview URL, and stop it before handoff. A "
                 "passing build is not a browser smoke.\n"
                 "- For every check, report the exact command, exit status, and salient "
                 "output observed in this turn. Never claim a check passed unless you ran "

@@ -25,6 +25,12 @@ def remote_site_outcome(meta: Mapping[str, Any] | None) -> str:
     return ""
 
 
+def command_exit_note(meta: Mapping[str, Any] | None) -> str:
+    """ "exit code 2" when a finished command did not exit cleanly, else ""."""
+    code = meta.get("exit_code") if isinstance(meta, Mapping) else None
+    return f"exit code {code}" if type(code) is int and code != 0 else ""
+
+
 @dataclass(frozen=True, slots=True)
 class StatusEvent:
     mode: str
@@ -129,18 +135,6 @@ class ManagedBrowserApproval(ApprovalRequest):
     """The display origin of the paused browser operation, if it has a destination."""
 
     display_origin: str | None = None
-
-
-def approval_review_line(outcome: str, subject: str, reason: str = "") -> str:
-    """One readable line for an approval the reviewer answered ("Approve for me")."""
-
-    lead = {
-        "allow": "Approved for you",
-        "deny": "Not approved",
-        "ask_person": "Asking you",
-    }.get(outcome, "Reviewed")
-    line = f"{lead}: {subject}"
-    return f"{line} - {reason}" if reason else line
 
 
 @dataclass(frozen=True, slots=True)

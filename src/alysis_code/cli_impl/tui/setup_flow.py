@@ -85,9 +85,6 @@ _PROGRESS_ALIASES = {
     "runtime_logging_in": ("workspace", "Subscription"),
     "diagnosing_sandbox": ("sandbox_choice", "Sandbox"),
     "installing_sandbox": ("sandbox_choice", "Sandbox"),
-    "pulling_sandbox": ("sandbox_choice", "Sandbox"),
-    "disabling_sandbox": ("sandbox_choice", "Sandbox"),
-    "sandbox_pull_confirm": ("sandbox_choice", "Sandbox"),
 }
 _MAX_KEY_ATTEMPTS = _wiz._MAX_API_KEY_VALIDATION_ATTEMPTS
 _POST_COMMIT_STAGES = frozenset(
@@ -97,10 +94,7 @@ _POST_COMMIT_STAGES = frozenset(
         "runtime_logging_in",
         "diagnosing_sandbox",
         "sandbox_choice",
-        "sandbox_pull_confirm",
         "installing_sandbox",
-        "pulling_sandbox",
-        "disabling_sandbox",
         "login_confirm",
         "logging_in",
     }
@@ -132,10 +126,7 @@ _STAGE_MODE: dict[str, Mode] = {
     "runtime_logging_in": "busy",
     "diagnosing_sandbox": "busy",
     "installing_sandbox": "busy",
-    "pulling_sandbox": "busy",
-    "disabling_sandbox": "busy",
     "logging_in": "busy",
-    "sandbox_pull_confirm": "confirm",
     "model_not_found_confirm": "confirm",
     "login_confirm": "confirm",
     "runtime_login_confirm": "confirm",
@@ -251,9 +242,7 @@ class SetupFlow:
 
     def busy_kind(self) -> str:
         return (
-            "terminal"
-            if self.stage in {"installing_sandbox", "pulling_sandbox", "runtime_logging_in"}
-            else "thread"
+            "terminal" if self.stage in {"installing_sandbox", "runtime_logging_in"} else "thread"
         )
 
     def _hosted_alysis(self) -> bool:
@@ -556,20 +545,6 @@ class SetupFlow:
             busy_label="Installing bubblewrap… (watch the terminal — you may be asked for sudo)",
         )
 
-    def _screen_pulling_sandbox(self) -> Screen:
-        return Screen(
-            stage="pulling_sandbox",
-            mode="busy",
-            busy_kind="terminal",
-            title="Sandbox",
-            busy_label="Pulling sandbox image… (this can take a minute)",
-        )
-
-    def _screen_disabling_sandbox(self) -> Screen:
-        return Screen(
-            stage="disabling_sandbox", mode="busy", title="Sandbox", busy_label="Disabling sandbox…"
-        )
-
     def _screen_logging_in(self) -> Screen:
         return Screen(
             stage="logging_in", mode="busy", title="Alysis Code account", busy_label="Connecting…"
@@ -589,15 +564,8 @@ class SetupFlow:
             )
         rows.append(
             Row(
-                label="Run without sandbox for now (less safe)",
-                description="Commands run on the host shell. Re-enable anytime in /config.",
-                value="disable",
-            )
-        )
-        rows.append(
-            Row(
-                label="Decide later",
-                description="Finish with `alysis sandbox setup`.",
+                label=_wiz.SANDBOX_LATER_LABEL,
+                description=_wiz.SANDBOX_LATER_DETAIL,
                 value="later",
             )
         )
@@ -605,20 +573,9 @@ class SetupFlow:
             stage="sandbox_choice",
             mode="list",
             title="Sandbox",
-            subtitle="No sandbox backend (bubblewrap or Docker) was found. How do you want to proceed?",
+            subtitle="No sandbox (bubblewrap) was found. How do you want to proceed?",
             rows=rows,
             hint="↑↓ move · Enter select · Esc skip",
-        )
-
-    def _screen_sandbox_pull_confirm(self) -> Screen:
-        return Screen(
-            stage="sandbox_pull_confirm",
-            mode="confirm",
-            title="Sandbox",
-            subtitle="The sandbox image was not found locally.",
-            lines=[("Pull the Alysis Code sandbox image now? (~50MB)", "plain")],
-            hint="Y pull · N skip · Esc skip",
-            confirm_default=True,
         )
 
     def _screen_model_not_found_confirm(self) -> Screen:
@@ -829,8 +786,6 @@ class SetupFlow:
             return "skipped"
         if r.ready:
             return f"ready ({r.status})"
-        if r.status == "disabled":
-            return "off — host execution (less safe); re-enable via /config"
         if r.status == "skipped":
             return "skipped — run `alysis sandbox setup` to finish"
         return f"{r.status} — run `alysis sandbox setup` to finish"
@@ -896,11 +851,6 @@ class SetupFlow:
                 self._finish(False)
             else:
                 self._goto(self._resume_stage or "welcome")
-        elif self.stage == "sandbox_pull_confirm":
-            if yes:
-                self._goto("pulling_sandbox")
-            else:
-                self._sandbox_skip()
         elif self.stage == "model_not_found_confirm":
             if yes:
                 self._accept_unconfirmed_model()
@@ -976,7 +926,7 @@ class SetupFlow:
             return
         if prev is None:
             # On a confirm/busy/terminal screen Esc is a soft "skip back".
-            if self.stage in {"sandbox_choice", "sandbox_pull_confirm"}:
+            if self.stage == "sandbox_choice":
                 self._sandbox_skip()
                 return
             if self.stage == "login_confirm":
@@ -1504,35 +1454,17 @@ class SetupFlow:
             )
             self._after_sandbox()
             return
-        if result.can_pull:
-            self._goto("sandbox_pull_confirm")
-            return
         self._sandbox_plan = detect_bubblewrap_install_plan()
         self._goto("sandbox_choice")
 
     def _choose_sandbox(self, value: str) -> None:
         if value == "install_bwrap":
             self._goto("installing_sandbox")
-        elif value == "disable":
-            self._goto("disabling_sandbox")
         else:
             self._sandbox_skip()
 
     def _sandbox_skip(self) -> None:
         self.sandbox_result = _SandboxStepResult(ready=False, status="not ready")
-        self._after_sandbox()
-
-    def _run_disabling_sandbox(self) -> None:
-        from ...config import save_config
-        from ...sandbox_settings import apply_sandbox_mode_to_config
-
-        apply_sandbox_mode_to_config(self.cfg, "off")
-        try:
-            save_config(self.cfg)
-            self.sandbox_result = _SandboxStepResult(ready=False, status="disabled")
-        except (ConfigError, OSError) as exc:
-            self.sandbox_result = _SandboxStepResult(ready=False, status="not ready")
-            self._set_status(f"Could not save the sandbox setting: {exc}", "warn")
         self._after_sandbox()
 
     def _run_installing_sandbox(self) -> None:
@@ -1544,26 +1476,6 @@ class SetupFlow:
             self.sandbox_result = _SandboxStepResult(ready=False, status="not ready")
             self._after_sandbox()
             self._set_status(f"Bubblewrap install did not complete: {install.detail}", "warn")
-            return
-        self._recheck_sandbox(diagnose_sandbox)
-
-    def _run_pulling_sandbox(self) -> None:
-        from ...sandbox_doctor import diagnose_sandbox, pull_sandbox_images
-
-        self._report("Pulling sandbox image…")
-        try:
-            pull = pull_sandbox_images(timeout_s=900)
-        except Exception as exc:  # noqa: BLE001
-            self.sandbox_result = _SandboxStepResult(ready=False, status="pull failed")
-            self._after_sandbox()
-            self._set_status(f"Sandbox image pull failed: {exc}", "warn")
-            return
-        if not pull.ok:
-            self.sandbox_result = _SandboxStepResult(ready=False, status="pull failed")
-            self._after_sandbox()
-            self._set_status(
-                f"Sandbox image pull failed: {pull.error or 'image pull failed'}", "warn"
-            )
             return
         self._recheck_sandbox(diagnose_sandbox)
 

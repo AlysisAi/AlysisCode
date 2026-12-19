@@ -35,6 +35,7 @@ from ..workspace_binding import WorkspaceAction, WorkspaceBindingError
 from .commands import _patchable as _cli_patchable
 from .commands._shared import Mode, _console
 from .execution_admission import _apply_temperature_override, _resolve_api_key_override
+from .permission_modes import DEFAULT_PERMISSION_MODE
 
 _RUN_DEPENDENCIES: ContextVar[dict[str, Any] | None] = ContextVar("run_dependencies", default=None)
 
@@ -127,7 +128,6 @@ def _raw_benchmark_profile_requested(*, benchmark: bool) -> bool:
 
 
 def _apply_raw_benchmark_profile(cfg: Any) -> None:
-    cfg.default_mode = "auto"
     cfg.routing_mode = "code_only"
     cfg.subagents_enabled = False
     cfg.skills_enabled = False
@@ -364,18 +364,12 @@ def run(
             )
             raise typer.Exit(code=2)
 
-    effective_mode = (mode.value if mode else effective.default_mode) or "review"
+    effective_mode = mode.value if mode else DEFAULT_PERMISSION_MODE
     effective_yes = bool(yes or raw_benchmark_profile)
     fixed_step_override = (
         effective.max_steps if (max_steps_provided or raw_benchmark_profile) else None
     )
     delegated_execution = effective.execution.backend == "delegated"
-    if delegated_execution and mode is None and str(effective_mode).strip().lower() == "fullaccess":
-        effective_mode = "review"
-        console.print(
-            "[yellow]Delegated runtimes do not inherit the native fullaccess default; "
-            "using review (read-only). Pass --mode auto to allow workspace writes.[/yellow]"
-        )
     binding_source = _path_binding_source(path_source, path)
 
     try:

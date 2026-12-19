@@ -11,12 +11,6 @@ from typing import Any
 import pytest
 
 from alysis_code.agent import tools_assembly
-from alysis_code.agent.browser_start import build_browser_start_tool, build_computer_start_tools
-from alysis_code.agent.computer_start_resolved import Entry
-from alysis_code.agent.computer_use_tools import (
-    COMPUTER_USE_RESPONSE_MODES,
-    build_computer_use_tools,
-)
 from alysis_code.agent.llm_calls import _registered_tool_schema_list
 from alysis_code.agent.tools_assembly import ToolDef
 from alysis_code.context.tool_schema_budgeter import (
@@ -25,12 +19,9 @@ from alysis_code.context.tool_schema_budgeter import (
     MODEL_FACING_SCHEMA_ANNOTATION_KEYS,
 )
 from alysis_code.custom_tools.discovery import _validate_input_schema
-from alysis_code.llm.resolved_entry import NAME as RESOLVED_ENTRY_TOOL
 from alysis_code.mcp.manager import _validate_function_tool_schema
 from alysis_code.tools.registry import iter_builtin_tool_metadata
 from tests.test_host_actions import _build_tools
-
-pytestmark = pytest.mark.usefixtures("mac_computer_use_protocol")
 
 KEYWORD_NAMES = sorted(JSON_SCHEMA_NAMED_SCHEMA_MAP_KEYS)
 
@@ -134,22 +125,6 @@ def _every_built_in_tool(tmp_path: Path) -> dict[str, ToolDef]:
                 metadata={"tool_type": "builtin", "compact_parameters_for_model": True},
             ),
         )
-    for mode in COMPUTER_USE_RESPONSE_MODES:
-        computer = build_computer_use_tools(
-            lambda *_args: {},
-            response_mode=mode,
-            observation_available=True,
-            interaction_v2=True,
-            application_lifecycle_v1=True,
-            window_selection_v1=True,
-            verification_available=True,
-            files_available=True,
-            uploads_available=True,
-        )
-        tools.update({f"{name}@{mode}": tool for name, tool in computer.items()})
-    tools["browser_start"] = build_browser_start_tool(lambda _request: None)
-    tools.update(build_computer_start_tools(lambda _request: None, {"targets": []}))
-    tools[RESOLVED_ENTRY_TOOL] = Entry.tool(SimpleNamespace(run=lambda _args: {}))
     return tools
 
 
@@ -160,25 +135,11 @@ def _final_schema_bytes(tools: dict[str, ToolDef]) -> dict[str, str]:
     }
 
 
-def test_every_built_in_and_computer_use_tool_schema_is_byte_identical(
+def test_every_built_in_tool_schema_is_byte_identical(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     tools = _every_built_in_tool(tmp_path)
-    names = {key.split("@", 1)[0] for key in tools}
-    assert {
-        "computer_state",
-        "computer_action",
-        "computer_wait",
-        "computer_verify",
-        "computer_download",
-        "computer_file_status",
-        "computer_upload",
-        "computer_upload_status",
-        "computer_discover",
-        "computer_start",
-        "browser_start",
-        RESOLVED_ENTRY_TOOL,
-    } <= names
+    names = set(tools)
     assert {spec.name for spec in iter_builtin_tool_metadata()} <= names
 
     after = _final_schema_bytes(tools)
@@ -192,5 +153,5 @@ def test_every_built_in_and_computer_use_tool_schema_is_byte_identical(
     before = _final_schema_bytes(tools)
 
     assert before == after
-    # Built-in, browser and Computer Use tools never reach the custom/MCP budgeter.
+    # Built-in tools never reach the custom/MCP budgeter.
     assert calls == []

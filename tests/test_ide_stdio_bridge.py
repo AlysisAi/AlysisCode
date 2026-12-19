@@ -530,9 +530,6 @@ def test_output_declarations_require_exact_completed_job_and_current_task(
         session.agent_session.last_turn_outcome = {"terminal": True, "task_id": "stale"}
         assert _send_bridge_request(bridge, out, "session.outputArtifacts", params)["ok"] is False
         session.agent_session.last_turn_outcome = {"terminal": True, "task_id": "current-task"}
-        session.sensitive_media = True
-        assert _send_bridge_request(bridge, out, "session.outputArtifacts", params)["ok"] is False
-        session.sensitive_media = False
         job.result = {"task_outcome": {"task_id": "other-task"}}
         assert _send_bridge_request(bridge, out, "session.outputArtifacts", params)["ok"] is False
         job.result = {"task_outcome": {"task_id": "current-task"}}

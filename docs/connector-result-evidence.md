@@ -54,7 +54,6 @@ It is not a semantic completion certificate: a login page or wrong artifact can
 return 200. `proves_requested_outcome` remains false; matching content to the goal
 is still the agent's responsibility. Other verification methods, including native
 browser observations, are not mechanically certified by this narrow link check.
-The existing Computer Use completion protocol remains separate and unchanged.
 
 ## Controlled verification and remaining recovery work
 

@@ -53,7 +53,8 @@ def test_requested_app_beyond_the_limit_uses_one_slot_after_an_explicit_refresh(
     assert _refresh_owl_apps(session, frozenset(), "zulu", "ca_zulu")
     assert session.tools["zebra"] == "ca_zebra" and session.tools["zulu"] == "ca_zulu"
     assert _refresh_owl_apps(session, frozenset(), "zebra", "ca_zebra")
-    assert client.tool_reads == ["zebra", "zulu"]
+    # An explicit reload rechecks the requested app, while leaving its neighbors cached.
+    assert client.tool_reads == ["zebra", "zulu", "zebra"]
     assert all(account == "ca_" + app for app, account in session.tools.items())
     assert session.owl_apps_generation == 3 and not client.calls
 

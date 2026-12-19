@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import http.cookiejar
 import json
 import os
@@ -10,6 +11,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from contextlib import ExitStack
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -20,7 +22,6 @@ from alysis_code.durable_service_manager import (
     SERVICE_PREVIEW_TOKEN,
     DurableServiceManager,
     _pid_exists,
-    _terminate_windows_process_tree,
 )
 from alysis_code.sandbox_settings import ShellSandboxSettings
 
@@ -60,163 +61,7 @@ def _wait_loaded_popen(manager: DurableServiceManager, service_id: str) -> None:
         popen.wait(timeout=3)
 
 
-def test_durable_http_service_survives_manager_recreation_and_fresh_stop(
-    tmp_path: Path,
-) -> None:
-    root = tmp_path / "workspace"
-    state_dir = tmp_path / "sessions" / "durable_services"
-    root.mkdir()
-    (root / "index.html").write_bytes(b"ok\n")
-    port = _free_tcp_port()
-    manager = _manager(root, state_dir)
-    service_id = ""
-
-    try:
-        started = manager.start(
-            cmd=_shell_join(
-                [
-                    sys.executable,
-                    "-m",
-                    "http.server",
-                    str(port),
-                    "--bind",
-                    "127.0.0.1",
-                ]
-            ),
-            cwd=root,
-            readiness={
-                "type": "tcp",
-                "host": "127.0.0.1",
-                "port": port,
-                "timeout_s": 5,
-            },
-        )
-        service_id = started.service_id
-
-        assert started.payload["ownership"] == "DURABLE_SERVICE"
-        assert started.payload["status"] == "running"
-        assert started.payload["readiness"]["status"] == "ready"
-        _assert_http_ready(port)
-
-        fresh_manager = _manager(root, state_dir)
-        status = fresh_manager.status(service_id)
-        assert status["status"] == "running"
-        assert status["readiness"]["status"] == "ready"
-
-        stopped = fresh_manager.stop(service_id)
-        _wait_loaded_popen(manager, service_id)
-        assert stopped["stopped"] is True
-        assert not (state_dir / service_id / SERVICE_METADATA).exists()
-    finally:
-        if service_id:
-            manager.stop(service_id)
-
-
-def test_tcp_readiness_failure_stops_process_without_leak(tmp_path: Path) -> None:
-    root = tmp_path / "workspace"
-    state_dir = tmp_path / "sessions" / "durable_services"
-    root.mkdir()
-    manager = _manager(root, state_dir)
-    port = _free_tcp_port()
-
-    started = manager.start(
-        cmd=_python_cmd("import time; time.sleep(30)"),
-        cwd=root,
-        readiness={
-            "type": "tcp",
-            "host": "127.0.0.1",
-            "port": port,
-            "timeout_s": 0.2,
-            "interval_s": 0.05,
-        },
-    )
-
-    try:
-        assert started.payload["failure_category"] == "readiness_failed"
-        assert started.payload["alive"] is False
-        _wait_loaded_popen(manager, started.service_id)
-    finally:
-        manager.stop(started.service_id)
-
-
-@pytest.mark.skipif(os.name != "nt", reason="Windows process-tree regression")
-def test_windows_status_is_non_mutating_and_stop_reaps_shell_child(
-    tmp_path: Path,
-) -> None:
-    root = tmp_path / "workspace"
-    state_dir = tmp_path / "sessions" / "durable_services"
-    child_pid_path = tmp_path / "child.pid"
-    root.mkdir()
-    manager = _manager(root, state_dir)
-    service_id = ""
-    child_pid = 0
-
-    try:
-        started = manager.start(
-            cmd=_python_cmd(
-                "from pathlib import Path; import os, time; "
-                f"Path({str(child_pid_path)!r}).write_text(str(os.getpid()), "
-                "encoding='ascii'); time.sleep(30)"
-            ),
-            cwd=root,
-            readiness={"type": "process_alive", "timeout_s": 2},
-        )
-        service_id = started.service_id
-
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            try:
-                child_pid = int(child_pid_path.read_text(encoding="ascii"))
-            except (FileNotFoundError, ValueError):
-                time.sleep(0.02)
-                continue
-            break
-        assert child_pid > 0
-
-        # Repeated status calls exercise the Windows liveness probe. They must
-        # not signal either the shell launcher or its Python child.
-        for _ in range(25):
-            status = manager.status(service_id)
-            assert status["status"] == "running"
-            assert status["alive"] is True
-            assert _pid_exists(child_pid)
-
-        stopped = manager.stop(service_id)
-        assert stopped["stopped"] is True
-        deadline = time.monotonic() + 5
-        while _pid_exists(child_pid) and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert not _pid_exists(child_pid)
-    finally:
-        if service_id:
-            manager.stop(service_id)
-        if child_pid and _pid_exists(child_pid):
-            _terminate_windows_process_tree(pid=child_pid, timeout_s=1)
-
-
-def test_failed_service_returns_sanitized_startup_error(tmp_path: Path) -> None:
-    root = tmp_path / "workspace"
-    state_dir = tmp_path / "sessions" / "durable_services"
-    root.mkdir()
-    manager = _manager(root, state_dir)
-    port = _free_tcp_port()
-
-    started = manager.start(
-        cmd=_python_cmd(
-            "import sys; print('image pull unauthorized', file=sys.stderr); sys.exit(2)"
-        ),
-        cwd=root,
-        readiness={"type": "tcp", "host": "127.0.0.1", "port": port, "timeout_s": 1},
-    )
-
-    try:
-        assert started.payload["failure_category"] == "readiness_failed"
-        assert started.payload["startup_error"] == "image pull unauthorized"
-    finally:
-        manager.stop(started.service_id)
-
-
-def test_workspace_preview_serves_loopback_without_docker(tmp_path: Path) -> None:
+def test_workspace_preview_serves_loopback_without_a_sandbox_runtime(tmp_path: Path) -> None:
     root = tmp_path / "workspace"
     state_dir = tmp_path / "sessions" / "durable_services"
     root.mkdir()
@@ -224,11 +69,7 @@ def test_workspace_preview_serves_loopback_without_docker(tmp_path: Path) -> Non
     manager = DurableServiceManager(
         root=root,
         state_dir=state_dir,
-        settings=ShellSandboxSettings(
-            mode="strict",
-            backend="docker",
-            docker_image="private.invalid/sandbox:dev",
-        ),
+        settings=ShellSandboxSettings(mode="strict", backend="bwrap"),
     )
     service_id = ""
     try:
@@ -339,78 +180,6 @@ def test_lan_preview_is_dynamically_addressed_and_temporarily_authenticated(
             manager.stop(service_id)
 
 
-@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="Unix sockets unavailable")
-def test_unix_socket_readiness(tmp_path: Path) -> None:
-    root = tmp_path / "workspace"
-    state_dir = tmp_path / "sessions" / "durable_services"
-    root.mkdir()
-    # Darwin limits AF_UNIX paths to roughly 104 bytes; pytest's temp root can
-    # exceed that before the socket filename is appended.
-    socket_path = Path("/tmp") / f"alysis-{os.getpid()}-{tmp_path.name[-12:]}.sock"
-    manager = _manager(root, state_dir)
-    service_id = ""
-
-    code = f"""
-import os
-import socket
-import time
-path = {str(socket_path)!r}
-try:
-    os.unlink(path)
-except FileNotFoundError:
-    pass
-server = socket.socket(socket.AF_UNIX)
-server.bind(path)
-server.listen(1)
-time.sleep(30)
-"""
-    try:
-        started = manager.start(
-            cmd=_python_cmd(code),
-            cwd=root,
-            readiness={"type": "unix_socket", "path": str(socket_path), "timeout_s": 5},
-        )
-        service_id = started.service_id
-
-        assert started.payload["status"] == "running"
-        assert started.payload["readiness"]["status"] == "ready"
-        assert started.payload["readiness"]["path"] == str(socket_path)
-    finally:
-        if service_id:
-            manager.stop(service_id)
-        socket_path.unlink(missing_ok=True)
-
-
-def test_metadata_excludes_secret_env_and_command_contents(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    root = tmp_path / "workspace"
-    state_dir = tmp_path / "sessions" / "durable_services"
-    root.mkdir()
-    secret = "ROUND2_DURABLE_SERVICE_SECRET"
-    monkeypatch.setenv("OPENAI_API_KEY", secret)
-    manager = _manager(root, state_dir)
-    service_id = ""
-
-    try:
-        started = manager.start(
-            cmd=_python_cmd(f"import time; print({secret!r}, flush=True); time.sleep(30)"),
-            cwd=root,
-            readiness={"type": "process_alive", "timeout_s": 1},
-        )
-        service_id = started.service_id
-        metadata_text = (state_dir / service_id / SERVICE_METADATA).read_text(encoding="utf-8")
-
-        assert secret not in metadata_text
-        assert "OPENAI_API_KEY" not in metadata_text
-        assert "time.sleep" not in metadata_text
-        assert "cmd_sha256" in metadata_text
-    finally:
-        if service_id:
-            manager.stop(service_id)
-
-
 @pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="Linux procfs required")
 def test_stale_pid_metadata_does_not_kill_unrelated_process(tmp_path: Path) -> None:
     root = tmp_path / "workspace"
@@ -446,3 +215,132 @@ def test_stale_pid_metadata_does_not_kill_unrelated_process(tmp_path: Path) -> N
 
     assert payload["stopped"] is False
     assert payload["failure_category"] == "stale_metadata_identity_mismatch"
+
+
+def test_preview_survives_manager_recreation_and_fresh_stop(tmp_path: Path) -> None:
+    root = tmp_path / "workspace"
+    state_dir = tmp_path / "sessions" / "durable_services"
+    root.mkdir()
+    (root / "index.html").write_bytes(b"ok\n")
+    manager = _manager(root, state_dir)
+    service_id = ""
+
+    try:
+        started = manager.start_preview(cwd=root, access="local")
+        service_id = started.service_id
+
+        assert started.payload["ownership"] == "DURABLE_SERVICE"
+        assert started.payload["status"] == "running"
+        assert started.payload["readiness"]["status"] == "ready"
+        with urllib.request.urlopen(started.payload["access_url"], timeout=2) as response:
+            assert response.read() == b"ok\n"
+
+        fresh_manager = _manager(root, state_dir)
+        status = fresh_manager.status(service_id)
+        assert status["status"] == "running"
+        assert status["readiness"]["status"] == "ready"
+
+        stopped = fresh_manager.stop(service_id)
+        _wait_loaded_popen(manager, service_id)
+        assert stopped["stopped"] is True
+        assert not (state_dir / service_id / SERVICE_METADATA).exists()
+    finally:
+        if service_id:
+            manager.stop(service_id)
+
+
+def test_preview_that_cannot_bind_stops_without_leak(tmp_path: Path) -> None:
+    root = tmp_path / "workspace"
+    state_dir = tmp_path / "sessions" / "durable_services"
+    root.mkdir()
+    manager = _manager(root, state_dir)
+
+    # The preview tries every localhost address. Reserving only IPv4 leaves
+    # the same port available on IPv6, and vice versa.
+    with ExitStack() as listeners:
+        port = 0
+        seen = set()
+        for family, kind, proto, _, address in socket.getaddrinfo(
+            "localhost", 0, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP
+        ):
+            if family not in (socket.AF_INET, socket.AF_INET6) or (family, address) in seen:
+                continue
+            seen.add((family, address))
+            try:
+                listener = listeners.enter_context(socket.socket(family, kind, proto))
+                listener.bind((address[0], port, *address[2:]))
+                listener.listen(1)
+            except OSError as exc:
+                # The resolver can list IPv6 even when the host has disabled it.
+                if exc.errno not in (
+                    errno.EAFNOSUPPORT,
+                    errno.EADDRNOTAVAIL,
+                    errno.EPROTONOSUPPORT,
+                ):
+                    raise
+                continue
+            port = listener.getsockname()[1]
+        assert port > 0, "Expected at least one usable localhost address"
+        started = manager.start_preview(cwd=root, access="local", port=port)
+        try:
+            assert started.payload["failure_category"] == "readiness_failed"
+            assert started.payload["alive"] is False
+            _wait_loaded_popen(manager, started.service_id)
+        finally:
+            manager.stop(started.service_id)
+
+
+def test_metadata_excludes_secret_env(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "workspace"
+    state_dir = tmp_path / "sessions" / "durable_services"
+    root.mkdir()
+    secret = "ROUND2_DURABLE_SERVICE_SECRET"
+    monkeypatch.setenv("OPENAI_API_KEY", secret)
+    manager = _manager(root, state_dir)
+    service_id = ""
+
+    try:
+        started = manager.start_preview(cwd=root, access="local")
+        service_id = started.service_id
+        metadata_text = (state_dir / service_id / SERVICE_METADATA).read_text(encoding="utf-8")
+
+        assert secret not in metadata_text
+        assert "OPENAI_API_KEY" not in metadata_text
+        assert "cmd_sha256" in metadata_text
+    finally:
+        if service_id:
+            manager.stop(service_id)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows process liveness regression")
+def test_windows_status_is_non_mutating_and_stop_ends_the_preview(tmp_path: Path) -> None:
+    root = tmp_path / "workspace"
+    state_dir = tmp_path / "sessions" / "durable_services"
+    root.mkdir()
+    manager = _manager(root, state_dir)
+    service_id = ""
+
+    try:
+        started = manager.start_preview(cwd=root, access="local")
+        service_id = started.service_id
+        pid = int(started.payload["pid"])
+        # Repeated status calls exercise the Windows liveness probe. They must
+        # not signal the preview process.
+        for _ in range(25):
+            status = manager.status(service_id)
+            assert status["status"] == "running"
+            assert status["alive"] is True
+            assert _pid_exists(pid)
+
+        stopped = manager.stop(service_id)
+        assert stopped["stopped"] is True
+        deadline = time.monotonic() + 5
+        while _pid_exists(pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not _pid_exists(pid)
+    finally:
+        if service_id:
+            manager.stop(service_id)

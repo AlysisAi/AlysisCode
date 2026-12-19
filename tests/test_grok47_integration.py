@@ -103,9 +103,7 @@ def test_setup_offers_grok47_without_live_catalog_and_saves_xai_profile(
         lambda *_args, **_kwargs: SimpleNamespace(
             ready=True,
             status="ready",
-            selected_backend="docker",
-            docker_image="test",
-            can_pull=False,
+            selected_backend="bwrap",
         ),
     )
 

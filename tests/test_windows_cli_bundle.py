@@ -9,12 +9,12 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from _windows_package_data import add_windows_package_data
 
 from alysis_code import windows_mxc as mxc
 from alysis_code import windows_mxc_bundle as bundle
 from alysis_code.background_runner import build_background_shell_runner_from_settings
 from alysis_code.config import AppConfig, ConfigError
-from alysis_code.durable_service_manager import DurableServiceManager
 from alysis_code.sandbox_runner import (
     build_shell_runner_from_settings,
     select_shell_sandbox_backend,
@@ -61,6 +61,9 @@ def test_release_hook_refuses_source_changes_after_bundle_was_signed(tmp_path, m
     module.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(Path(bundle.__file__), module)
     shutil.copytree(bundle.BUNDLE_ROOT, module.parent / "assets/windows-mxc", dirs_exist_ok=True)
+    # The hook reads which wheel to make, and checks the other Windows-only folders.
+    shutil.copy2(repository / "src/alysis_code/wheel_platforms.py", module.parent)
+    add_windows_package_data(root)
     hook = CustomBuildHook(str(root), {}, None, None, "unused", "wheel")
     hook.initialize("standard", {})
     changed = root / next(name for name in source_files if name.startswith("native/"))
@@ -147,7 +150,7 @@ def test_default_settings_select_platform_backend(
     assert settings.mode == "strict"
 
 
-@pytest.mark.parametrize("backend", ("docker", "bwrap", "windows-native"))
+@pytest.mark.parametrize("backend", ("bwrap", "windows-native"))
 def test_explicit_backend_is_preserved(no_helper_overrides, monkeypatch, backend):
     monkeypatch.setattr(platform, "system", lambda: "Windows")
     cfg = AppConfig(model="fixture", extra_fields={"shell_sandbox": {"backend": backend}})
@@ -164,7 +167,7 @@ def test_full_access_remains_explicit(no_helper_overrides, monkeypatch):
 @pytest.mark.parametrize(
     "factory", (build_shell_runner_from_settings, build_background_shell_runner_from_settings)
 )
-def test_default_cannot_fall_back_even_with_docker_and_host_approval(
+def test_default_cannot_fall_back_even_with_other_tools_and_host_approval(
     tmp_path, monkeypatch, factory
 ):
     monkeypatch.setattr(platform, "system", lambda: "Windows")
@@ -177,16 +180,6 @@ def test_default_cannot_fall_back_even_with_docker_and_host_approval(
     for mode in ("warn", "strict"):
         with pytest.raises(ConfigError, match="broken installed bundle"):
             factory(ShellSandboxSettings(mode=mode, unavailable_fallback="ask"), tmp_path)
-
-
-def test_default_durable_service_cannot_bypass_windows_backend(tmp_path, monkeypatch):
-    monkeypatch.setattr(platform, "system", lambda: "Windows")
-    monkeypatch.setattr(shutil, "which", lambda name: f"fixture-{name}")
-    manager = DurableServiceManager(
-        root=tmp_path, state_dir=tmp_path / "state", settings=ShellSandboxSettings()
-    )
-    with pytest.raises(RuntimeError, match="Host fallback is disabled"):
-        manager._build_launch(cmd="must-not-run", cwd=tmp_path, service_id="fixture")
 
 
 @pytest.mark.parametrize("name", ("ALYSIS_WINDOWS_MXC_HELPER", "ALYSIS_WINDOWS_MXC_SHA256"))

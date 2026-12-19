@@ -385,8 +385,7 @@ def loop_mod(monkeypatch: pytest.MonkeyPatch):  # type: ignore[no-untyped-def]
 
     applied: list[str] = []
 
-    def _fake_apply_mode(*, session, next_mode, persist_default_mode):  # type: ignore[no-untyped-def]
-        assert persist_default_mode is False
+    def _fake_apply_mode(*, session, next_mode):  # type: ignore[no-untyped-def]
         session.mode = next_mode
         applied.append(next_mode)
 
@@ -565,7 +564,7 @@ def _run_chat_command(
         session.persona = persona
         return "readonly"
 
-    def _fake_apply_mode(*, session, next_mode, persist_default_mode):  # type: ignore[no-untyped-def]
+    def _fake_apply_mode(*, session, next_mode):  # type: ignore[no-untyped-def]
         session.mode = next_mode
 
     # Patch at the facade: its wrapper syncs these globals into the command

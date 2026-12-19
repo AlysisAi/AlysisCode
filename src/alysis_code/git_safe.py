@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import hashlib
 import os
 import subprocess
-import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -90,13 +88,28 @@ def git_hooks_enabled(env: Mapping[str, str] | None = None) -> bool:
 
 
 def resolve_disabled_hooks_dir(root: Path, env: Mapping[str, str] | None = None) -> Path:
+    """The ``core.hooksPath`` that keeps a project's hooks from running on the host.
+
+    Git runs whatever it finds there, so nobody else may be able to put a file in
+    it, also before Alysis first uses it. A folder in a shared temporary directory
+    fails that: another user can create it first and add a hook. On Linux and
+    macOS this is ``/dev/null``, where Git looks for ``/dev/null/<hook>``, which
+    can't exist; there is no folder to create. Windows has no such path, so it is
+    a folder in Alysis's own data folder in the user's profile, which no other
+    user can create. It is not created: Git finds no hook in a missing folder,
+    and the file worker that applies patches inside the sandbox cannot write to
+    the profile. ``ALYSIS_GIT_HOOKS_PATH`` replaces both and is created.
+    ``root`` is kept for callers.
+    """
     source = env if env is not None else os.environ
     override = str(env_get_from(source, "ALYSIS_GIT_HOOKS_PATH") or "").strip()
-    if override:
-        target = Path(override).expanduser()
-    else:
-        root_hash = hashlib.sha256(os.fspath(root.resolve()).encode("utf-8")).hexdigest()[:16]
-        target = Path(tempfile.gettempdir()) / "alysis-agent" / "hooks-disabled" / root_hash
+    if not override:
+        if os.name != "nt":
+            return Path(os.devnull)
+        from .config import _data_dir
+
+        return _data_dir() / "git-hooks-disabled"
+    target = Path(override).expanduser()
     target.mkdir(parents=True, exist_ok=True)
     return target
 

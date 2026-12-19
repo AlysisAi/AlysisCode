@@ -22,6 +22,7 @@ from ..branding import env_get
 from ..config import IMAGE_QUALITIES, AppConfig, ImageGenerationConfig
 from ..error_text import sanitize_error_summary
 from ..host_file_handles import guard_host_mutation, mkdir_host_path, rename_host_file_no_replace
+from ..http_env import EnvProxyClient
 from ..profiles import get_active_profile, resolve_effective_base_url
 
 _OUTPUT_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
@@ -233,7 +234,7 @@ def generate_images(
     )
     started = time.perf_counter()
     try:
-        with httpx.Client(
+        with EnvProxyClient(
             timeout=httpx.Timeout(effective_timeout),
             follow_redirects=False,
             transport=transport,
@@ -559,7 +560,7 @@ def _download_image(
     if host != endpoint_host and not _public_network_host(host):
         raise ImageGenerationError("Provider image URL resolves to a non-public network address")
     try:
-        with httpx.Client(
+        with EnvProxyClient(
             timeout=httpx.Timeout(timeout_s),
             follow_redirects=False,
             transport=transport,

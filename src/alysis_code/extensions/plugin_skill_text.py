@@ -28,7 +28,7 @@ _HIDDEN_CHARACTERS = re.compile(
 _LINE_BREAKS = re.compile("[\r\n\t\u0085\u2028\u2029]")
 _WRAPPER_IMITATIONS = re.compile(
     r"<\s*/?\s*(skill_context|plugin_skill_context|plugin_guidance|explicit_skill_context"
-    r"|skill_instructions|computer_use_workflow|system|developer|tool_call|function_calls)\b"
+    r"|skill_instructions|system|developer|tool_call|function_calls)\b"
     r"|\[/?MCP_UNTRUSTED_TEXT|UNTRUSTED MCP TEXT|<\|",
     re.IGNORECASE,
 )

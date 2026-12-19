@@ -58,8 +58,6 @@ def _rebuild_plan_client(client: Any, registry: ModelRegistry) -> Any:
     replacement.enable_thinking = client.enable_thinking
     if names := base.required_tool_names_for_client(client):
         base.require_tool_calling(replacement, names)
-    if base.serial_tool_calls_required(client):
-        base.require_serial_tool_calls(replacement)
     if base.omitted_reasoning_display_required(client):
         base.require_omitted_reasoning_display(replacement)
     if base.stateless_responses_required(client):

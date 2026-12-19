@@ -57,7 +57,7 @@ _BLOCKED_SUFFIXES = {
     ".tmp",
     ".trace",
 }
-_PUBLIC_EDITOR_PACKAGES = {"vscode-alysis", "jetbrains-alysis", "shared-ui"}
+_PUBLIC_EDITOR_PACKAGES = {"vscode-alysis", "shared-ui"}
 _PUBLIC_VERIFICATION_KEY = "extensions/vscode-alysis/resources/managed-cli-release-public.pem"
 _PUBLIC_GIT_CA_BUNDLE = "src/alysis_code/assets/windows-git/ucrt64/etc/ssl/cert.pem"
 # Exact upstream runtime assets, not a general size or credential-file exception.

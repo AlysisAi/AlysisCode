@@ -57,8 +57,14 @@ def _choose(settings, system, tools=(), seatbelt=False):  # type: ignore[no-unty
     ("settings", "system", "tools", "seatbelt", "expected"),
     [
         (STRICT, "Linux", ("bwrap", "docker"), False, SandboxBackendChoice("bwrap")),
-        (STRICT, "Linux", ("docker",), False, SandboxBackendChoice("docker")),
-        # macOS keeps Docker when it is installed; Seatbelt fills the gap when it is not.
+        # Docker is never a sandbox: without bubblewrap, Linux has no backend.
+        (
+            STRICT,
+            "Linux",
+            ("docker",),
+            False,
+            SandboxBackendChoice(None, "auto backend could not find a supported sandbox"),
+        ),
         (STRICT, "Darwin", ("docker",), True, SandboxBackendChoice("seatbelt")),
         (STRICT, "Darwin", (), True, SandboxBackendChoice("seatbelt")),
         (
@@ -138,7 +144,7 @@ def test_builders_follow_the_fallback(no_sandbox_here, tmp_path: Path) -> None: 
     )
 
 
-def test_builders_choose_seatbelt_on_macos_without_docker(monkeypatch, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
+def test_builders_choose_seatbelt_on_macos(monkeypatch, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
     monkeypatch.setattr(sandbox_runner_mod.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(sandbox_runner_mod.shutil, "which", lambda _name: None)
     monkeypatch.setattr(sandbox_runner_mod.os.path, "exists", lambda path: True)

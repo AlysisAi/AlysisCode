@@ -620,7 +620,6 @@
         "report create",
         "run",
         "sandbox doctor",
-        "sandbox pull",
         "sandbox setup",
         "sessions list",
         "sessions score",
@@ -855,7 +854,6 @@
         "session.usage",
         "sandbox.doctor",
         "sandbox.setup",
-        "sandbox.pull",
         "update.check",
         "session.modelInfo",
         "session.subagents.setEnabled",
@@ -1003,7 +1001,7 @@
         "chat.steer.take"
       ],
       "status": "implemented_in_bridge_only",
-      "rationale": "Hosts add a user message to the running turn through the same steering inbox the TUI uses; the turn reads it at its next step and logs steer_message_delivered with the text. chat.steer.take returns messages a finished turn did not read so the host can send them next. Refused without a running turn and on sensitive (Computer Use) sessions.",
+      "rationale": "Hosts add a user message to the running turn through the same steering inbox the TUI uses; the turn reads it at its next step and logs steer_message_delivered with the text. chat.steer.take returns messages a finished turn did not read so the host can send them next. Refused without a running turn.",
       "bridge_only_rationale": "The backend and typed client are complete; the Alysis Code desktop app is the first host to use them. A VS Code steering control belongs to a later frontend wave."
     },
     {
@@ -1262,20 +1260,6 @@
       ],
       "status": "intentionally_cli_only",
       "rationale": "Change the name and photo of the signed-in Alysis Code account, list, connect and remove apps of the catalog Alysis's server brokers, list or use the usage-limit resets the account was given, and design the owl of a desktop app project. The saved device key authenticates each, and the desktop app runs them with --json. VS Code has no account sign-in (login and logout stay blocked), no account profile or billing page and no project avatars."
-    },
-    {
-      "id": "ide.methods.desktop_host_responses",
-      "surface": "ide_bridge_method",
-      "names": [
-        "browser_start.respond",
-        "computer.respond",
-        "computer_start_resolved.respond",
-        "task_budget.respond"
-      ],
-      "status": "implemented_in_bridge_only",
-      "desktop_host_only": true,
-      "rationale": "Capability-negotiated responses from the trusted Alysis Code desktop host for browser start, Computer Use, resolved application start and per-turn task budgets.",
-      "bridge_only_rationale": "The desktop owns these private media, approval and budget boundaries. VS Code does not negotiate or implement the desktop host capability; these methods are intentionally excluded from its typed client coverage, while bridge dispatch and protocol documentation remain required."
     },
     {
       "id": "ide.methods.composer_catalog",

@@ -63,7 +63,7 @@ jobs:
         run: uv run --frozen --no-sync ruff format --check .
 
   test:
-    name: test (ubuntu-latest, py${{ matrix.python-version }})
+    name: test (ubuntu-latest, py${{ matrix.python-version }}, shard ${{ matrix.shard }} of 2)
     needs: [workflow-lint, preflight]
     runs-on: ubuntu-latest
     # Leave room for the full sandbox, Office and protocol integration suite.
@@ -71,12 +71,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {"python-version":"3.11"}
-          - {"python-version":"3.12"}
-          - {"python-version":"3.13"}
-          # Fresh WSL installs Ubuntu 26.04, whose system Python is 3.14.
-          - {"python-version":"3.14"}
+        # Fresh WSL installs Ubuntu 26.04, whose system Python is 3.14.
+        python-version: ["3.12", "3.13", "3.14"]
+        # Each version's suite runs as two jobs at once, and every test file runs in exactly one
+        # of them. Public-repository runners are free, so this halves the wait at no cost.
+        shard: [1, 2]
 
     steps:
       - name: Check out repository
@@ -114,23 +113,34 @@ jobs:
           fi
           bwrap --unshare-all --ro-bind / / --proc /proc --dev /dev true
 
+      # An offline test can run first on any worker. Cache the vocabulary before
+      # tests block sockets so a failed first lookup cannot pin the fallback.
+      - name: Cache the token vocabulary for offline tests
+        env:
+          TIKTOKEN_CACHE_DIR: ${{ runner.temp }}/tiktoken
+        run: >-
+          uv run --frozen --no-sync python -c
+          "import tiktoken; from alysis_code.token_budget import _TOKEN_ENCODING_NAME;
+          tiktoken.get_encoding(_TOKEN_ENCODING_NAME)"
+
       - name: Test
         env:
+          TIKTOKEN_CACHE_DIR: ${{ runner.temp }}/tiktoken
           ALYSIS_TEST_OFFICE_SOFFICE: /usr/bin/soffice
           ALYSIS_RUN_BWRAP_RUNTIME_TESTS: "1"
         # Four worker processes, one test file per worker so module fixtures share a
         # process. A crashed worker fails the run instead of restarting silently.
         run: >-
           uv run --frozen --no-sync pytest -q -n 4 --dist loadfile --max-worker-restart=0
-          --durations=50
-          --junitxml="${{ runner.temp }}/pytest-python-${{ matrix.python-version }}.xml"
+          --durations=50 --test-shard=${{ matrix.shard }}/2
+          --junitxml="${{ runner.temp }}/pytest-python-${{ matrix.python-version }}-shard-${{ matrix.shard }}.xml"
 
       - name: Preserve test timings and results
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: pytest-python-${{ matrix.python-version }}
-          path: ${{ runner.temp }}/pytest-python-${{ matrix.python-version }}.xml
+          name: pytest-python-${{ matrix.python-version }}-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/pytest-python-${{ matrix.python-version }}-shard-${{ matrix.shard }}.xml
           if-no-files-found: warn
           retention-days: 7
 
@@ -274,106 +284,6 @@ jobs:
           env -i HOME="$install_home" SHELL=/bin/bash PATH="$install_home/.local/bin:/usr/bin:/bin" sh scripts/install.sh
           "$install_home/.local/bin/alysis" --help > /dev/null
 
-  vscode-extension:
-    name: VS Code extension (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - ubuntu-latest
-          - windows-latest
-          - macos-15
-          - macos-15-intel
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-
-      - name: Set up Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: extensions/vscode-alysis/package-lock.json
-
-      - name: Install uv for packaged extension dogfood
-        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
-        with:
-          version: "0.11.23"
-
-      - name: Install the Linux file-worker sandbox
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install --no-install-recommends -y bubblewrap
-
-      - name: Sync locked bridge dependencies
-        run: uv sync --frozen --no-editable --managed-python --python "3.12" --extra dev --extra documents
-
-      - name: Install extension dependencies
-        working-directory: extensions/vscode-alysis
-        run: npm ci
-
-      - name: Compile, lint, and run extension unit tests
-        working-directory: extensions/vscode-alysis
-        run: npm run compile && npm run lint && npm test
-
-      - name: Test real Extension Host on Linux
-        if: runner.os == 'Linux'
-        working-directory: extensions/vscode-alysis
-        run: xvfb-run -a npm run test:integration
-
-      - name: Test real Extension Host on Windows and macOS
-        if: runner.os != 'Linux'
-        working-directory: extensions/vscode-alysis
-        run: npm run test:integration
-
-      - name: Test current Stable Extension Host on Linux
-        if: runner.os == 'Linux'
-        working-directory: extensions/vscode-alysis
-        env:
-          VSCODE_TEST_VERSION: stable
-        run: xvfb-run -a npm run test:integration
-
-      - name: Test current Stable Extension Host on Windows and macOS
-        if: runner.os != 'Linux'
-        working-directory: extensions/vscode-alysis
-        env:
-          VSCODE_TEST_VERSION: stable
-        run: npm run test:integration
-
-      - name: Package the pre-release VSIX on every supported desktop OS
-        working-directory: extensions/vscode-alysis
-        run: npm run package:dev-vsix -- --pre-release
-
-      - name: Dogfood unpacked VSIX on Linux
-        if: runner.os == 'Linux'
-        run: xvfb-run -a uv run --frozen python scripts/qa/vscode_extension_dogfood.py --mode mock --package-mode require --extension-host run
-
-      - name: Dogfood unpacked VSIX on Windows and macOS
-        if: runner.os != 'Linux'
-        run: uv run --frozen python scripts/qa/vscode_extension_dogfood.py --mode mock --package-mode require --extension-host run
-
-      - name: Audit production extension dependencies
-        if: runner.os == 'Linux'
-        working-directory: extensions/vscode-alysis
-        run: npm run test:picomatch-security && npm audit --audit-level=high
-
-      - name: Retain packaged extension test evidence
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: vscode-dogfood-${{ matrix.os }}
-          path: |
-            qa_reports/vscode_dogfood/**/summary.json
-            qa_reports/vscode_dogfood/**/report.json
-            qa_reports/vscode_dogfood/**/report.md
-          if-no-files-found: ignore
-
   package:
     name: package smoke
     runs-on: ubuntu-latest
@@ -383,7 +293,6 @@ jobs:
       - test
       - reliability-qualification
       - macos-smoke
-      - vscode-extension
 
     steps:
       - name: Check out repository
@@ -418,7 +327,10 @@ jobs:
           trap 'exit 130' INT
           trap 'exit 143' TERM
           uv run --frozen --no-sync python scripts/generate_build_info.py --require-clean --no-fetch
-          uv build --clear --no-create-gitignore --no-build-isolation --no-sources --out-dir dist/python
+          # One sdist and two wheels built from it: the portable wheel for macOS and
+          # Linux, and the Windows wheel that adds the Windows-only package data.
+          ALYSIS_WHEEL_PLATFORM=portable uv build --clear --no-create-gitignore --no-build-isolation --no-sources --out-dir dist/python
+          ALYSIS_WHEEL_PLATFORM=windows uv build --wheel --no-create-gitignore --no-build-isolation --no-sources --out-dir dist/python dist/python/*.tar.gz
 
       - name: Validate archive identity, inventory, and clean installation
         run: >-

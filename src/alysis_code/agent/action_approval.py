@@ -8,9 +8,9 @@ from pathlib import Path
 from typing import Any
 
 from ..surface import ApprovalDecision, ApprovalRequest, StandingApproval
-from ..surface.types import approval_review_line
+from ..surface.approval_text import approval_review_line
 from ..tools.fs import classify_sensitive_path
-from .errors import AgentRuntimeError, ApprovalReviewDeniedError
+from .errors import AgentRuntimeError, ApprovalDeclinedError, ApprovalReviewDeniedError
 
 
 def action_needs_person(request: ApprovalRequest, root: Path) -> bool:
@@ -74,10 +74,12 @@ def decide_action_approval(
     """Reuse modes, standing rules and the existing reviewer; never grant a mode.
 
     Full Access removes Alysis action prompts, including mandatory-person prompts,
-    except requests marked ``always_ask_person`` (remote connector writes), which
-    always reach a person. Explicit deny rules, readonly admission and separate
-    tool/provider/OS constraints remain restrictions, not confirmations this
-    function can waive.
+    except requests marked ``always_ask_person`` (remote connector writes, shell
+    commands whose effects are unresolved). Those reach whoever answers for the
+    person: a host that asks, or one that declares ``full_access_answers_approvals``
+    and so says yes itself, as the desktop app does when its chat has Full access.
+    Explicit deny rules, readonly admission and separate tool/provider/OS constraints
+    remain restrictions, not confirmations this function can waive.
     """
     from .scoped_access import SandboxAccessApproval
 
@@ -151,7 +153,10 @@ def decide_action_approval(
                 else:
                     surface.emit_info(
                         approval_review_line(
-                            verdict.outcome, request.kind, verdict.reason or verdict.error
+                            verdict.outcome,
+                            request.kind,
+                            verdict.reason or verdict.error,
+                            kind=request.kind,
                         )
                     )
             if verdict.outcome == "allow":
@@ -163,8 +168,7 @@ def decide_action_approval(
             # Keep uncertainty distinct from a risk finding in the manual card.
             request = replace(
                 request,
-                reason=request.reason
-                + " Automatic review needs your decision: "
+                reason=f"{request.reason.rstrip('. ')}. Alysis checked this and leaves it to you: "
                 + (verdict.reason or verdict.error),
                 metadata={
                     **request.metadata,
@@ -175,15 +179,31 @@ def decide_action_approval(
                     },
                 },
             )
+    # Before the check below: an answer given with the mode needs nobody to be there.
+    if mode == "fullaccess" and getattr(surface, "full_access_answers_approvals", False) is True:
+        return ApprovalDecision(allow=True)
     if not can_ask_person:
         raise AgentRuntimeError(
-            f"{request.reason or 'This action needs approval'}. Nobody can "
-            "be asked in this run, so it did not run.",
+            f"{(request.reason or 'This action needs approval').rstrip('.')}. It needs a "
+            "person's approval. Nobody can be asked in this run, so it did not run.",
             result_payload={"dispatch_state": "not_dispatched"},
         )
     decision = surface.request_approval(request)
     if review:
         reviewer.record_person_decision(allowed=decision.allow)
+    if expiry_as_error and not decision.allow and decision.status == "expired":
+        # Not a person's "no", but the turn still stops (QA-005): another route, or a helper
+        # asking again, only puts the same question to someone who is not there.
+        raise ApprovalDeclinedError(
+            request.kind,
+            status="expired",
+            message="The action was not dispatched: its approval expired before anyone answered.",
+            result_payload={
+                "error_code": "approval_expired",
+                "dispatch_state": "not_dispatched",
+                "recoverable": False,
+            },
+        )
     if expiry_as_error and not decision.allow and decision.status not in (None, "denied"):
         raise AgentRuntimeError(
             "The action was not dispatched: approval " + decision.status + ".",

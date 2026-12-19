@@ -154,7 +154,6 @@ from .owl_prompt import RESEARCH_GUIDANCE as RESEARCH_GUIDANCE
 from .owl_tables import PRESENT_TABLE, TABLE_TOOL, OwlTables
 from .owl_tools import (
     MANAGED_ASSISTANT_TOOLS,
-    NO_PROGRESS_NOTE_TOOLS,
     PERSON_ZONE_TOOLS,
     ROUTINE_TOOLS,
     TOOL_DEFINITIONS,
@@ -182,6 +181,7 @@ from .reply_review import (
     validate_tool_response,
 )
 from .reply_style import (
+    NO_PROGRESS_NOTE_TOOLS,
     TurnUpdates,
     grounded_reply,
     intro_request,

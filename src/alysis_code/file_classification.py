@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
@@ -436,57 +435,3 @@ def classify_path(path: str) -> PathClassification:
         "unknown",
         "unknown extensionless paths",
     )
-
-
-def describe_path_kinds(paths: list[str]) -> str:
-    labels = [classify_path(path).label for path in paths if normalize_classification_path(path)]
-    if not labels:
-        return "unknown paths"
-    unique = list(dict.fromkeys(labels))
-    if set(unique) <= {"docs", "config"}:
-        if set(unique) == {"docs"}:
-            return "docs only"
-        if set(unique) == {"config"}:
-            return "config only"
-        return "docs/config only"
-    if len(unique) == 1:
-        return f"{unique[0]} only"
-    return ", ".join(unique)
-
-
-def symbol_definition_regex(symbol: str, path_or_suffix: str) -> re.Pattern[str]:
-    escaped = re.escape(symbol)
-    suffix = path_or_suffix if path_or_suffix.startswith(".") else _suffix(path_or_suffix)
-    suffix = suffix.casefold()
-    if suffix == ".py":
-        return re.compile(rf"(?m)^\s*(?:async\s+def|def|class)\s+{escaped}\b")
-    if suffix in {".cjs", ".js", ".jsx", ".mjs", ".mts", ".ts", ".tsx"}:
-        return re.compile(
-            rf"(?m)^\s*(?:export\s+)?(?:async\s+)?function\s+{escaped}\b"
-            rf"|^\s*(?:export\s+)?(?:const|let|var)\s+{escaped}\s*="
-            rf"|^\s*(?:export\s+)?class\s+{escaped}\b"
-        )
-    if suffix == ".go":
-        return re.compile(rf"(?m)^\s*func\s+(?:\([^)]*\)\s*)?{escaped}\b")
-    if suffix == ".rs":
-        return re.compile(
-            rf"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?"
-            rf"(?:fn|struct|enum|trait)\s+{escaped}\b"
-        )
-    if suffix == ".java":
-        annotation = r"(?:@[A-Za-z_$][\w$.]*(?:\([^)]*\))?\s+)*"
-        modifier = (
-            r"(?:(?:public|protected|private|abstract|static|final|sealed|non-sealed|"
-            r"strictfp|synchronized|native|default)\s+)*"
-        )
-        generic_prefix = r"(?:<[^;{}()]+>\s+)?"
-        return_type = (
-            r"(?:(?:[A-Za-z_$][\w$.]*|void|boolean|byte|short|int|long|float|double|char)"
-            r"(?:\s*<[^;{}()]+>)?(?:\s*\[\])*\s+)+"
-        )
-        prefix = annotation + modifier + generic_prefix
-        return re.compile(
-            rf"(?m)^\s*{prefix}(?:class|interface|enum|record)\s+{escaped}\b"
-            rf"|^\s*{prefix}(?:{return_type})?{escaped}\s*\("
-        )
-    return re.compile(rf"\b{escaped}\b")

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
@@ -17,13 +16,10 @@ from alysis_code.config import AppConfig, ConfigError
 from alysis_code.sandbox_runner import (
     BwrapShellRunner,
     DisabledShellRunner,
-    DockerShellRunner,
     HostShellRunner,
     build_shell_runner,
 )
 from alysis_code.sandbox_settings import resolve_shell_sandbox_settings
-
-TEST_DOCKER_IMAGE = "test/alysis-sandbox:dev"
 
 
 @pytest.fixture(autouse=True)
@@ -39,14 +35,8 @@ def _cfg(
     backend: str = "auto",
     network: str = "off",
     preview_access: str = "auto",
-    docker_image: str = TEST_DOCKER_IMAGE,
     clear_env: bool = False,
-    docker_pids_limit: int | None = None,
-    docker_memory: str | None = None,
-    docker_cpus: str | None = None,
-    docker_read_only: bool = False,
     protect_repo_meta: bool = False,
-    docker_env_allowlist: list[str] | None = None,
 ) -> AppConfig:
     cfg = AppConfig(model="test-model")
     cfg.extra_fields = {
@@ -55,14 +45,8 @@ def _cfg(
             "backend": backend,
             "network": network,
             "preview_access": preview_access,
-            "docker_image": docker_image,
             "clear_env": clear_env,
-            "docker_pids_limit": docker_pids_limit,
-            "docker_memory": docker_memory,
-            "docker_cpus": docker_cpus,
-            "docker_read_only": docker_read_only,
             "protect_repo_meta": protect_repo_meta,
-            "docker_env_allowlist": docker_env_allowlist,
         }
     }
     return cfg
@@ -155,124 +139,41 @@ def _create_dir_symlink_or_skip(link: Path, target: Path) -> None:
         pytest.skip("directory symlink creation is not supported on this platform")
 
 
-def _patch_successful_docker_popen(
-    monkeypatch: pytest.MonkeyPatch,
-    captured: dict[str, object],
-    *,
-    stdout: str = "",
-    stderr: str = "",
-    returncode: int = 0,
-) -> None:
-    class FakePopen:
-        def __init__(self, *args, **kwargs):  # type: ignore[no-untyped-def]
-            captured["args"] = args
-            captured["kwargs"] = kwargs
-            self.returncode: int | None = None
-
-        def communicate(self, timeout: int | None = None) -> tuple[str, str]:
-            captured["communicate_timeout"] = timeout
-            self.returncode = returncode
-            return stdout, stderr
-
-        def poll(self) -> int | None:
-            return self.returncode
-
-        def kill(self) -> None:
-            captured["killed"] = True
-            self.returncode = -9
-
-        def wait(self, timeout: int | None = None) -> int:
-            captured["wait_timeout"] = timeout
-            if self.returncode is None:
-                self.returncode = 0
-            return self.returncode
-
-    monkeypatch.setattr(sandbox_runner_mod.subprocess, "Popen", FakePopen)
-
-
-def _patch_timeout_docker_popen(
-    monkeypatch: pytest.MonkeyPatch,
-    captured: dict[str, object],
-) -> None:
-    class FakePopen:
-        def __init__(self, *args, **kwargs):  # type: ignore[no-untyped-def]
-            captured["args"] = args
-            captured["kwargs"] = kwargs
-            self.args = args[0]
-            self.returncode: int | None = None
-
-        def communicate(self, timeout: int | None = None) -> tuple[str, str]:
-            captured["communicate_timeout"] = timeout
-            raise subprocess.TimeoutExpired(cmd=self.args, timeout=timeout)
-
-        def poll(self) -> int | None:
-            return self.returncode
-
-        def kill(self) -> None:
-            captured["killed"] = True
-            self.returncode = -9
-
-        def wait(self, timeout: int | None = None) -> int:
-            captured["wait_timeout"] = timeout
-            if self.returncode is None:
-                self.returncode = -9
-            return self.returncode
-
-    monkeypatch.setattr(sandbox_runner_mod.subprocess, "Popen", FakePopen)
-
-
-def _patch_docker_cleanup_run(
-    monkeypatch: pytest.MonkeyPatch,
-    cleanup_calls: list[list[str]],
-) -> None:
-    def fake_run(args, **_kwargs):  # type: ignore[no-untyped-def]
-        cleanup_calls.append(list(args))
-        return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
-
-    monkeypatch.setattr(sandbox_runner_mod.subprocess, "run", fake_run)
-
-
 def test_resolve_shell_sandbox_settings_env_overrides_config(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cfg = _cfg(
         mode="warn",
-        backend="docker",
+        backend="auto",
         network="on",
         preview_access="local",
         clear_env=False,
-        docker_pids_limit=128,
-        docker_memory="512m",
-        docker_cpus="1",
-        docker_read_only=False,
-        docker_env_allowlist=["LANG"],
     )
     monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_MODE", "strict")
     monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_BACKEND", "bwrap")
     monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_NETWORK", "off")
     monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_PREVIEW_ACCESS", "lan")
-    monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_DOCKER_IMAGE", "sandbox:test")
     monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_CLEAR_ENV", "1")
-    monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_DOCKER_PIDS_LIMIT", "256")
-    monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_DOCKER_MEMORY", "1g")
-    monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_DOCKER_CPUS", "1.5")
-    monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_DOCKER_READ_ONLY", "1")
     monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_PROTECT_REPO_META", "1")
-    monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_DOCKER_ENV_ALLOWLIST", "LANG,GIT_AUTHOR_NAME")
 
     settings = resolve_shell_sandbox_settings(cfg)
     assert settings.mode == "strict"
     assert settings.backend == "bwrap"
     assert settings.network == "off"
     assert settings.preview_access == "lan"
-    assert settings.docker_image == "sandbox:test"
     assert settings.clear_env is True
-    assert settings.docker_pids_limit == 256
-    assert settings.docker_memory == "1g"
-    assert settings.docker_cpus == "1.5"
-    assert settings.docker_read_only is True
     assert settings.protect_repo_meta is True
-    assert settings.docker_env_allowlist == ("LANG", "GIT_AUTHOR_NAME")
+
+
+def test_resolve_shell_sandbox_settings_rejects_removed_docker_backend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(ConfigError, match="Docker sandbox was removed"):
+        resolve_shell_sandbox_settings(_cfg(mode="strict", backend="docker"))
+
+    monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_BACKEND", "Docker")
+    with pytest.raises(ConfigError, match="ALYSIS_SHELL_SANDBOX_BACKEND"):
+        resolve_shell_sandbox_settings(_cfg(mode="strict"))
 
 
 def test_resolve_shell_sandbox_settings_defaults_from_plain_app_config() -> None:
@@ -309,32 +210,6 @@ def test_resolve_shell_sandbox_settings_invalid_env_value_raises(
         resolve_shell_sandbox_settings(cfg)
 
 
-def test_resolve_shell_sandbox_settings_parses_docker_hardening_fields() -> None:
-    cfg = _cfg(
-        mode="warn",
-        backend="docker",
-        docker_pids_limit=256,
-        docker_memory="1g",
-        docker_cpus="1.5",
-        docker_read_only=True,
-        protect_repo_meta=True,
-        docker_env_allowlist=["GIT_AUTHOR_NAME", "LANG"],
-    )
-    settings = resolve_shell_sandbox_settings(cfg)
-    assert settings.docker_pids_limit == 256
-    assert settings.docker_memory == "1g"
-    assert settings.docker_cpus == "1.5"
-    assert settings.docker_read_only is True
-    assert settings.protect_repo_meta is True
-    assert settings.docker_env_allowlist == ("GIT_AUTHOR_NAME", "LANG")
-
-
-def test_resolve_shell_sandbox_settings_invalid_pids_limit_raises() -> None:
-    cfg = _cfg(docker_pids_limit=0)
-    with pytest.raises(ConfigError, match="docker_pids_limit"):
-        resolve_shell_sandbox_settings(cfg)
-
-
 def test_build_shell_runner_default_auto_prefers_hardened_bwrap_on_linux(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -353,7 +228,7 @@ def test_build_shell_runner_default_auto_prefers_hardened_bwrap_on_linux(
     assert runner.profile == "hardened"
 
 
-def test_build_shell_runner_default_auto_uses_hardened_docker_when_bwrap_absent(
+def test_build_shell_runner_default_auto_never_falls_back_to_docker(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -364,48 +239,8 @@ def test_build_shell_runner_default_auto_uses_hardened_docker_when_bwrap_absent(
         lambda name: "/usr/bin/docker" if name == "docker" else None,
     )
 
-    runner = build_shell_runner(_plain_cfg(), tmp_path)
-    assert isinstance(runner, DockerShellRunner)
-    assert runner.network == "off"
-    assert runner.clear_env is True
-    assert runner.protect_repo_meta is True
-
-
-def test_build_shell_runner_passes_docker_hardening_settings(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(sandbox_runner_mod.platform, "system", lambda: "Linux")
-    monkeypatch.setattr(
-        sandbox_runner_mod.shutil,
-        "which",
-        lambda name: "/usr/bin/docker" if name == "docker" else None,
-    )
-    warnings: list[str] = []
-    warning_callback = warnings.append
-
-    runner = build_shell_runner(
-        _cfg(
-            mode="warn",
-            backend="docker",
-            docker_pids_limit=300,
-            docker_memory="2g",
-            docker_cpus="2",
-            docker_read_only=True,
-            protect_repo_meta=True,
-            docker_env_allowlist=["LANG", "GIT_SSH_COMMAND"],
-        ),
-        tmp_path,
-        warning_callback=warning_callback,
-    )
-    assert isinstance(runner, DockerShellRunner)
-    assert runner.pids_limit == 300
-    assert runner.memory_limit == "2g"
-    assert runner.cpus == "2"
-    assert runner.read_only_rootfs is True
-    assert runner.protect_repo_meta is True
-    assert runner.env_allowlist == ("LANG", "GIT_SSH_COMMAND")
-    assert runner.warning_callback is warning_callback
+    with pytest.raises(ConfigError, match="Install bubblewrap"):
+        build_shell_runner(_plain_cfg(), tmp_path)
 
 
 def test_build_shell_runner_warn_mode_returns_disabled_runner_when_no_backend(
@@ -442,14 +277,14 @@ def test_create_session_defers_strict_shell_runner_construction_until_shell_run(
         call_count += 1
         raise ConfigError(
             "Shell sandbox strict mode is enabled, but no usable backend is available: "
-            "auto backend could not find bwrap or docker. Install bubblewrap (Linux) or "
-            "Docker, or set ALYSIS_SHELL_SANDBOX_MODE=off for explicit unsafe host execution."
+            "auto backend could not find a supported sandbox. Install bubblewrap (Linux), or "
+            "set ALYSIS_SHELL_SANDBOX_MODE=off for explicit unsafe host execution."
         )
 
     monkeypatch.setattr(agent_loop_mod, "build_shell_runner", fail_build_shell_runner)
 
     session = create_session(
-        cfg=_cfg(mode="strict", backend="docker"),
+        cfg=_cfg(mode="strict", backend="bwrap"),
         root=tmp_path,
         mode="auto",
         yes=True,
@@ -860,254 +695,6 @@ def test_bwrap_runner_binds_active_python_runtime_after_tmpfs(
     path_entries = _argv_setenv_value(argv, "PATH").split(os.pathsep)
     assert path_entries[:2] == ["/usr/local/bin", "/usr/bin"]
     assert venv_bin_s not in path_entries
-
-
-def test_shell_run_with_docker_runner_wraps_command(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: dict[str, object] = {}
-
-    _patch_successful_docker_popen(monkeypatch, captured, stdout="ok")
-
-    runner = DockerShellRunner(
-        network="off",
-        docker_image=TEST_DOCKER_IMAGE,
-        clear_env=False,
-    )
-    shell_mod.shell_run(root=tmp_path, cmd="echo hi", cwd="work", runner=runner)
-
-    argv = list(captured["args"][0])  # type: ignore[index]
-    assert argv[0] == "docker"
-    assert argv[1] == "run"
-    assert TEST_DOCKER_IMAGE in argv
-    assert "--init" in argv
-    name_idx = argv.index("--name")
-    assert re.fullmatch(r"alysis-sbx-[0-9a-f]{12}", argv[name_idx + 1])
-    mount = f"{os.fspath(tmp_path.resolve())}:/workspace:rw"
-    assert "-v" in argv
-    assert mount in argv
-    network_idx = argv.index("--network")
-    assert argv[network_idx + 1] == "none"
-    workdir_idx = argv.index("-w")
-    assert argv[workdir_idx + 1] == "/workspace/work"
-    assert argv[-3] == "sh"
-    assert argv[-2] == "-lc"
-    assert argv[-1] == "mkdir -p /tmp/home && echo hi"
-
-
-def test_docker_runner_uses_init_and_unique_container_name(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: dict[str, object] = {}
-    _patch_successful_docker_popen(monkeypatch, captured)
-
-    runner = DockerShellRunner(network="off", docker_image=TEST_DOCKER_IMAGE)
-    runner.run(root=tmp_path, cwd=tmp_path, cmd="echo hi", timeout_s=5)
-
-    argv = list(captured["args"][0])  # type: ignore[index]
-    assert "--init" in argv
-    name_idx = argv.index("--name")
-    assert re.fullmatch(r"alysis-sbx-[0-9a-f]{12}", argv[name_idx + 1])
-
-
-def test_docker_runner_timeout_kills_and_removes_container(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: dict[str, object] = {}
-    cleanup_calls: list[list[str]] = []
-    warnings: list[str] = []
-    _patch_timeout_docker_popen(monkeypatch, captured)
-    _patch_docker_cleanup_run(monkeypatch, cleanup_calls)
-
-    runner = DockerShellRunner(
-        network="off",
-        docker_image=TEST_DOCKER_IMAGE,
-        warning_callback=warnings.append,
-    )
-    with pytest.raises(shell_mod.ShellError, match="Command timed out after 2s"):
-        shell_mod.shell_run(root=tmp_path, cmd="sleep 999", timeout_s=2, runner=runner)
-
-    argv = list(captured["args"][0])  # type: ignore[index]
-    name = argv[argv.index("--name") + 1]
-    assert ["docker", "kill", "--signal=KILL", name] in cleanup_calls
-    assert ["docker", "rm", "-f", name] in cleanup_calls
-    assert captured["killed"] is True
-    assert captured["wait_timeout"] == 5
-
-
-def test_docker_runner_timeout_emits_warning_callback(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: dict[str, object] = {}
-    cleanup_calls: list[list[str]] = []
-    warnings: list[str] = []
-    _patch_timeout_docker_popen(monkeypatch, captured)
-    _patch_docker_cleanup_run(monkeypatch, cleanup_calls)
-
-    runner = DockerShellRunner(
-        network="off",
-        docker_image=TEST_DOCKER_IMAGE,
-        warning_callback=warnings.append,
-    )
-    with pytest.raises(subprocess.TimeoutExpired):
-        runner.run(root=tmp_path, cwd=tmp_path, cmd="sleep 999", timeout_s=2)
-
-    assert cleanup_calls
-    assert any("timeout" in warning.lower() or "kill" in warning.lower() for warning in warnings)
-
-
-def test_docker_runner_adds_repo_metadata_read_only_mounts_when_enabled(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: dict[str, object] = {}
-    (tmp_path / ".git").mkdir()
-
-    _patch_successful_docker_popen(monkeypatch, captured)
-
-    runner = DockerShellRunner(
-        network="off",
-        docker_image=TEST_DOCKER_IMAGE,
-        clear_env=False,
-        protect_repo_meta=True,
-    )
-    runner.run(root=tmp_path, cwd=tmp_path, cmd="echo hi", timeout_s=5)
-
-    argv = list(captured["args"][0])  # type: ignore[index]
-    ro_mount = f"{os.fspath((tmp_path / '.git').resolve())}:/workspace/.git:ro"
-    assert ro_mount in argv
-
-
-def test_docker_runner_skips_symlinked_repo_metadata_mounts(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: dict[str, object] = {}
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    _create_dir_symlink_or_skip(tmp_path / ".git", outside)
-
-    _patch_successful_docker_popen(monkeypatch, captured)
-
-    runner = DockerShellRunner(
-        network="off",
-        docker_image=TEST_DOCKER_IMAGE,
-        clear_env=False,
-        protect_repo_meta=True,
-    )
-    runner.run(root=tmp_path, cwd=tmp_path, cmd="echo hi", timeout_s=5)
-
-    argv = list(captured["args"][0])  # type: ignore[index]
-    outside_mount = f"{os.fspath(outside.resolve())}:/workspace/.git:ro"
-    assert outside_mount not in argv
-
-
-def test_docker_runner_does_not_forward_host_path_home(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    captured: dict[str, object] = {}
-
-    _patch_successful_docker_popen(monkeypatch, captured)
-    monkeypatch.setenv("PATH", "__HOST_PATH_SENTINEL__")
-    monkeypatch.setenv("HOME", "__HOST_HOME_SENTINEL__")
-    monkeypatch.setenv("LANG", "en_US.UTF-8")
-
-    runner = DockerShellRunner(network="off", clear_env=False)
-    runner.run(root=tmp_path, cwd=tmp_path, cmd="echo hi", timeout_s=5)
-
-    argv = list(captured["args"][0])  # type: ignore[index]
-    e_values: list[str] = []
-    for idx, arg in enumerate(argv[:-1]):
-        if arg == "-e":
-            e_values.append(argv[idx + 1])
-    keys = {item.split("=", 1)[0].upper() for item in e_values if "=" in item}
-    joined = " ".join(e_values)
-
-    assert "PATH" not in keys
-    assert "__HOST_PATH_SENTINEL__" not in joined
-    assert "__HOST_HOME_SENTINEL__" not in joined
-    assert "HOME=/tmp/home" in e_values
-
-
-def test_docker_runner_prefixes_command_with_home_setup(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    captured: dict[str, object] = {}
-
-    _patch_successful_docker_popen(monkeypatch, captured)
-    runner = DockerShellRunner(network="off", clear_env=False)
-    runner.run(root=tmp_path, cwd=tmp_path, cmd="echo hi", timeout_s=5)
-
-    argv = list(captured["args"][0])  # type: ignore[index]
-    assert argv[-3] == "sh"
-    assert argv[-2] == "-lc"
-    assert argv[-1].startswith("mkdir -p /tmp/home && ")
-    assert argv[-1].endswith("echo hi")
-
-
-def test_docker_runner_applies_runtime_limits_and_read_only(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    captured: dict[str, object] = {}
-
-    _patch_successful_docker_popen(monkeypatch, captured)
-    runner = DockerShellRunner(
-        network="off",
-        clear_env=False,
-        pids_limit=256,
-        memory_limit="1g",
-        cpus="1.25",
-        read_only_rootfs=True,
-    )
-    runner.run(root=tmp_path, cwd=tmp_path, cmd="echo hi", timeout_s=5)
-
-    argv = list(captured["args"][0])  # type: ignore[index]
-    pids_idx = argv.index("--pids-limit")
-    assert argv[pids_idx + 1] == "256"
-    memory_idx = argv.index("--memory")
-    assert argv[memory_idx + 1] == "1g"
-    cpus_idx = argv.index("--cpus")
-    assert argv[cpus_idx + 1] == "1.25"
-    assert "--read-only" in argv
-    tmpfs_idx = argv.index("--tmpfs")
-    assert argv[tmpfs_idx + 1] == "/tmp:rw,exec,nosuid,nodev"
-
-
-def test_docker_runner_allowlist_filters_env(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    captured: dict[str, object] = {}
-
-    _patch_successful_docker_popen(monkeypatch, captured)
-    monkeypatch.setenv("LANG", "en_US.UTF-8")
-    monkeypatch.setenv("GIT_AUTHOR_NAME", "Alysis Code")
-    monkeypatch.setenv("SHOULD_DROP_ME", "1")
-    runner = DockerShellRunner(
-        network="off",
-        clear_env=False,
-        env_allowlist=("GIT_AUTHOR_NAME",),
-    )
-    runner.run(root=tmp_path, cwd=tmp_path, cmd="echo hi", timeout_s=5)
-
-    argv = list(captured["args"][0])  # type: ignore[index]
-    e_values: list[str] = []
-    for idx, arg in enumerate(argv[:-1]):
-        if arg == "-e":
-            e_values.append(argv[idx + 1])
-    keys = {item.split("=", 1)[0].upper() for item in e_values if "=" in item}
-
-    assert "GIT_AUTHOR_NAME" in keys
-    assert "LANG" in keys
-    assert "SHOULD_DROP_ME" not in keys
-    assert "HOME=/tmp/home" in e_values
 
 
 def test_bwrap_runner_strips_sensitive_env_vars(

@@ -15,6 +15,8 @@ from .. import hub_apps
 from ..agent.owl_messages import SEND
 from ..agent.tool_definition import ToolDef
 from ..llm.types import ToolCall
+from ..mcp.connector_host import is_verified_connector
+from ..mcp.models import ResolvedMcpServer
 from ..mcp.plugin_hub import is_hub_plugin
 from .owl_text import chat_note
 from .owl_turn import _public_text
@@ -25,6 +27,31 @@ _CATALOG_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,127}")
 
 def _key(value: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
+def desktop_directory(raw: Any, exclude: frozenset[str]) -> dict[str, tuple[str, tuple[str, ...]]]:
+    """The host's offer list contains display data only, never mounts or grants."""
+    if not isinstance(raw, list) or len(raw) > 64:
+        return {}
+    result = {}
+    for item in raw:
+        if not isinstance(item, dict):
+            return {}
+        plugin, name, aliases = item.get("id"), item.get("name"), item.get("aliases")
+        if not (
+            is_verified_connector(plugin)
+            and isinstance(name, str)
+            and 1 <= len(name.strip()) <= 120
+            and _public_text(name) == name
+            and isinstance(aliases, list)
+            and len(aliases) <= 16
+            and all(isinstance(a, str) and _CATALOG_ID.fullmatch(a) for a in aliases)
+        ):
+            continue
+        keys = (plugin.removeprefix("alysis."), *aliases)
+        if not exclude.intersection(keys) and plugin not in exclude:
+            result[plugin] = (name.strip(), keys)
+    return result
 
 
 def _valid_request(args: dict[str, Any]) -> bool:
@@ -85,18 +112,17 @@ def connection_batch(
         calls = [c for c in calls if c.name != "tool_search"]
     return bool(calls) and all(
         call.name == CONNECT_TOOL
-        and call.arguments.keys() <= {"app", "benefit", "check_only"}
+        and call.arguments.keys() <= {"app", "benefit", "check_only", "introduction", "next_step"}
         and _valid_request(call.arguments)
         and ((not searches and len(calls) == 1) or call.arguments.get("check_only") is True)
         for call in calls
     )
 
 
-def _matches(client: hub_apps.HubAppsClient, app: str) -> list[dict[str, Any]]:
+def _directory(client: hub_apps.HubAppsClient, app: str) -> list[dict[str, Any]]:
     rows = client.catalog(app).get("apps")
     if not isinstance(rows, list):
         raise hub_apps.HubAppsError("unavailable")
-    query = _key(app)
     matches = []
     for row in rows:
         # A malformed list is not an authoritative absence or a unique match.
@@ -109,9 +135,15 @@ def _matches(client: hub_apps.HubAppsClient, app: str) -> list[dict[str, Any]]:
             and _CATALOG_ID.fullmatch(row["catalog_id"])
         ):
             raise hub_apps.HubAppsError("unavailable")
-        if query in {_key(row["name"]), row["catalog_id"]}:
-            matches.append(row)
+        matches.append(row)
     return matches
+
+
+def _matches(client: hub_apps.HubAppsClient, app: str) -> list[dict[str, Any]]:
+    query = _key(app)
+    return [
+        row for row in _directory(client, app) if query in {_key(row["name"]), row["catalog_id"]}
+    ]
 
 
 class _ChooseAccount(Exception):
@@ -131,6 +163,12 @@ class OwlConnections:
         self._dismissed: set[str] = set()
         self.refresh: Callable[[str, str], bool] = lambda _app, _account: False
         self.exclude: frozenset[str] = frozenset()
+        self.desktop: dict[str, tuple[str, tuple[str, ...]]] = {}
+        self.desktop_ready: Callable[[str], bool] = lambda _plugin: False
+        self.hub_loaded: Callable[[str], bool] = lambda _app: False
+        self.mount: Callable[[ResolvedMcpServer], bool] = lambda _server: False
+        self._mount: ResolvedMcpServer | None = None
+        self._started = False
 
     def begin(
         self,
@@ -143,6 +181,8 @@ class OwlConnections:
             self._turn += 1
             self._dismissed.clear()
             self._card = None
+            self._mount = None
+            self._started = False
             self._publish = publish
             self._on_lookup = on_lookup
             self._changed.notify_all()
@@ -180,7 +220,9 @@ class OwlConnections:
             raise hub_apps.HubAppsError("unavailable")
         return selected
 
-    def command(self, command: dict[str, Any]) -> dict[str, Any]:
+    def command(
+        self, command: dict[str, Any], *, mount: ResolvedMcpServer | None = None
+    ) -> dict[str, Any]:
         action, identifier = command.get("type"), command.get("requestId")
         with self._changed:
             card = self._card
@@ -196,11 +238,24 @@ class OwlConnections:
             if action == "connect.completed":
                 if command.get("app") != card["app"]:
                     return {"accepted": False}
+                if app_id in self.desktop:
+                    if not self._started:
+                        return {"accepted": False}
+                    if mount is None:
+                        return {"accepted": True}
+                    if mount.owl_plugin_id != app_id:
+                        return {"accepted": False}
+                    self._mount = mount
                 self._wake = True
                 self._changed.notify_all()
                 return {"accepted": True}
             if action != "connect.start" or self._starting:
                 return {"accepted": False}
+            if app_id in self.desktop:
+                if not self._started and self._publish:
+                    self._publish({"stage": "resolution", "id": identifier, "status": "signingIn"})
+                self._started = True
+                return {"accepted": True, "pluginId": app_id}
             self._starting = True
         try:
             value = hub_apps.HubAppsClient.from_saved_account(timeout_s=6).connect(app_id)
@@ -215,7 +270,11 @@ class OwlConnections:
                 or parsed.password
             ):
                 return {"accepted": False}
-        except (ValueError, hub_apps.HubAppsError):
+        except hub_apps.HubAppsError as exc:
+            if exc.reason == "connections_limit":
+                return {"accepted": False, "reason": exc.reason}
+            return {"accepted": False}
+        except ValueError:
             return {"accepted": False}
         finally:
             with self._changed:
@@ -250,9 +309,44 @@ class OwlConnections:
                     self._on_lookup(observed)
             return {"status": status, **details}
 
+        query = _key(app)
+        choices = [
+            plugin
+            for plugin, (name, aliases) in self.desktop.items()
+            if query in (plugin, _key(name), *aliases)
+        ]
+        if len(choices) > 1:
+            return result("unavailable", observed=True, choices=choices, guidance="Ask which app.")
+        desktop = choices[0] if choices else None
+        if desktop and self.desktop_ready(desktop):
+            return result("connected", observed=True)
+        # A mounted catalog tool can outlive a sign-in. Recheck the selected account
+        # through the ordinary broker path before continuing with that identity.
+        bound = (
+            {key for key in self.desktop[desktop][1] if self.hub_loaded(key)}
+            if desktop and query != desktop
+            else set()
+        )
+        if query in bound:
+            bound = {query}
+        if len(bound) > 1:
+            return result(
+                "unavailable",
+                observed=True,
+                choices=sorted(bound),
+                guidance="Ask which connected app to use.",
+            )
         try:
-            client = hub_apps.HubAppsClient.from_saved_account(timeout_s=8)
-            matches = _matches(client, app)
+            if bound:
+                desktop = None
+                client = hub_apps.HubAppsClient.from_saved_account(timeout_s=8)
+                matches = _matches(client, next(iter(bound)))
+            elif desktop:
+                client = None
+                matches = [{"name": self.desktop[desktop][0], "catalog_id": desktop}]
+            else:
+                client = hub_apps.HubAppsClient.from_saved_account(timeout_s=8)
+                matches = _matches(client, app)
             if len(matches) != 1:
                 choices = sorted({row["catalog_id"] for row in matches})
                 if len(choices) > 1:
@@ -277,7 +371,13 @@ class OwlConnections:
                     return {"status": "canceled"}
                 if app_id in self._dismissed:
                     return {"status": "dismissed"}
-            account = self._account(client, app_id)
+            account = self._account(client, app_id) if client is not None else None
+            if bound and not account and not check_only:
+                return result(
+                    "unavailable",
+                    observed=True,
+                    guidance="Check the selected account in Connect apps.",
+                )
             with self._changed:
                 if turn != self._turn or self._cancelled:
                     return {"status": "canceled"}
@@ -317,8 +417,17 @@ class OwlConnections:
             if app_id in self._dismissed or self._card is not None:
                 return {"status": "dismissed"}
             self._starting = False
+            self._mount = None
+            self._started = False
             self._card = card
-            publish({"stage": "card", **card})
+            # Optional narration is display-only. Providers can emit nulls or
+            # extra prose here. Drop unsafe notes independently of the offer.
+            notes = {}
+            for key in ("introduction", "next_step"):
+                value = args.get(key)
+                if isinstance(value, str) and (note := chat_note(value)):
+                    notes[key] = note
+            publish({"stage": "card", **card, **notes})
         deadline = time.monotonic() + 1800
         status = "canceled"
         account = None
@@ -342,6 +451,15 @@ class OwlConnections:
                     if not self._wake:
                         break
                     self._wake = False
+                    mount = self._mount
+                    if desktop and mount is not None:
+                        self._card = None
+                        self._mount = None
+                if desktop and mount is not None:
+                    status = "connected" if self.mount(mount) else "failed"
+                    break
+                if client is None:
+                    continue
                 try:
                     account = self._account(client, app_id)
                 except (_ChooseAccount, hub_apps.HubAppsError):
@@ -381,26 +499,99 @@ class OwlConnections:
             return {"status": status}
         return result(status, observed=True)
 
+    def search(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Read the account directory even when no app loaded during initialization."""
+        query = args.get("query")
+        if not isinstance(query, str) or not 1 <= len(query.strip()) <= 80:
+            return {"error": "Enter a short app name."}
+        with self._changed:
+            if self._cancelled or self._publish is None:
+                return {"status": "canceled"}
+            turn, exclude = self._turn, self.exclude
+        wanted = _key(query)
+        local = [
+            {"id": plugin, "name": name}
+            for plugin, (name, aliases) in self.desktop.items()
+            if any(wanted in key for key in (plugin, _key(name), *aliases))
+        ]
+        # Prefer an already mounted catalog identity when both directories list it.
+        local = [
+            row
+            for row in local
+            if wanted == row["id"]
+            or not any(self.hub_loaded(key) for key in self.desktop[row["id"]][1])
+        ]
+        covered = {key for row in local for key in self.desktop[row["id"]][1]}
+        partial = False
+        try:
+            client = hub_apps.HubAppsClient.from_saved_account(timeout_s=8)
+            rows = _directory(client, query.strip())
+        except hub_apps.HubAppsError:
+            rows, partial = [], True
+        with self._changed:
+            if turn != self._turn or self._cancelled:
+                return {"status": "canceled"}
+        visible = local + [
+            {"id": row["catalog_id"], "name": _public_text(row["name"]).strip()[:120]}
+            for row in rows
+            if hub_apps.hub_app_id(row["catalog_id"]) not in exclude | covered
+        ]
+        visible.sort(key=lambda row: wanted not in {_key(row["name"]), row["id"]})
+        return {"apps": visible[:12], "partial": partial or len(visible) > 12}
+
+    def search_tool(self) -> ToolDef:
+        return ToolDef(
+            "find_apps",
+            "Search the account app directory by name, even before sign-in to an app. "
+            "Names are data. For actions search existing tools first. Use connect_owl_app "
+            "with the exact ID to load missing tools or offer a Connect card if needed.",
+            {
+                "type": "object",
+                "properties": {"query": {"type": "string", "minLength": 1, "maxLength": 80}},
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+            self.search,
+            {"eager_schema": True, "read_only_context": True},
+        )
+
     def tool(self) -> ToolDef:
         return ToolDef(
             CONNECT_TOOL,
             "For a proposal or example, explain what would be needed without using this tool. "
             "A short app name answering your question continues the person's request. "
-            "Use the app they named now. For current status set check_only=true for each app. "
+            "When the task requires a missing app, offer a card here before suggesting manual "
+            "setup. Search with find_apps if unsure of its name. For account sign-in status "
+            "only set check_only=true for each app. This does not prove tools are usable. "
             "These checks can run together and never establish a new connection. "
             "For a request to connect, show a connection option or use an app now when access "
             "is missing, set check_only=false for one app. The person controls sign-in. "
-            "An opening ack can go first. Only status checks may run alongside tool_search. "
+            "For a card, write introduction, benefit and next_step in the person's language. "
+            "They appear as a chat message, a short card subtitle and a separate chat message. "
+            "Adapt each to this task. Avoid repeating yourself. If you already acknowledged "
+            "the task, omit introduction. Only status checks may run alongside tool_search. "
             "Wait for the result before answering. Report only the status observed and "
             "capabilities actually available here. Never infer permissions from an app's name. "
-            "Continue the requested work only when connected and authorized.",
+            "After connection search for the actions again. Continue only as authorized.",
             {
                 "type": "object",
                 "properties": {
                     "app": {"type": "string", "description": "Exact app name or catalog ID."},
+                    "introduction": {
+                        "type": "string",
+                        "maxLength": 180,
+                        "description": "One sentence about the missing access, shown only if needed.",
+                    },
                     "benefit": {
                         "type": "string",
-                        "description": "One short reason in the person's language.",
+                        "maxLength": 240,
+                        "description": "One short line about what connecting this app enables.",
+                    },
+                    "next_step": {
+                        "type": "string",
+                        "maxLength": 180,
+                        "description": "One sentence on what you will do once connected. "
+                        "Name the specific result they asked for. Do not promise unapproved actions.",
                     },
                     "check_only": {
                         "type": "boolean",

@@ -87,11 +87,13 @@ def test_event_sequence_follows_publication_order(tmp_path, monkeypatch, publish
             if publish_private:
                 from alysis_code.ide.event_stream import ProtocolPayloadEvent
 
-                monkeypatch.setattr(sb, "refuse_computer_use", lambda: None)
                 private = session.surface.transient_envelope(
-                    ProtocolPayloadEvent("task_budget_request", {"request_id": "private"})
+                    ProtocolPayloadEvent(
+                        "provider_request_phase",
+                        {"version": 1, "request_id": "private", "phase": "started"},
+                    )
                 )
-                bridge._write_transient_computer_use_request(private)
+                bridge._publish_event(private, bridge._write)
             session.surface.emit_warning("Cancellation requested.")
         finally:
             release.set()
@@ -127,7 +129,6 @@ def test_terminal_A_is_read_only_even_with_B_and_close(tmp_path, monkeypatch, st
     for name in [
         "_cancel_pending_approvals",
         "_cancel_pending_host_actions",
-        "_cancel_pending_computer_use",
         "_close_session",
         "_drain_prompt_queue",
         "_schedule_session_close_after_job",
@@ -172,7 +173,6 @@ def test_exact_not_found_before_effects(tmp_path, monkeypatch, kind):
     for name in [
         "_cancel_pending_approvals",
         "_cancel_pending_host_actions",
-        "_cancel_pending_computer_use",
         "_close_session",
     ]:
         monkeypatch.setattr(b, name, forbidden)
@@ -203,26 +203,6 @@ def test_legacy_absence_closes_idle_but_qualified_does_not(tmp_path):
     result = wire(job_id="A")
     assert result["error"]["code"] == "job_not_found" and closed == []
     assert call()["status"] == "closed" and closed == [True] and s.closed
-
-
-@pytest.mark.parametrize("qualified", [False, True])
-def test_sensitive_reason_uses_captured_binding_before_revocation(tmp_path, monkeypatch, qualified):
-    b, s, closed, call, wire = harness(tmp_path)
-    a = job(b, s)
-    s.sensitive_media = True
-    binding = object()
-    a.host_image_binding = binding
-    seen = []
-
-    def redact(owner, reason, *, host_image_binding):
-        seen.append((owner, reason, host_image_binding))
-        return "safe reason"
-
-    monkeypatch.setattr(sb, "_redact_bridge_error", redact)
-    result = call(reason="private path", **({"job_id": "A"} if qualified else {}))
-    assert seen == [(s, "private path", binding)]
-    assert a.cancellation_reason == "safe reason" and a.host_image_binding is None
-    assert result["status"] == "cancellation_requested"
 
 
 def test_callbacks_hold_A_vacancy_across_all_real_admission_joins(tmp_path, monkeypatch):

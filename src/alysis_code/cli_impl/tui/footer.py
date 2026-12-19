@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from prompt_toolkit.formatted_text import FormattedText
 
+from ..permission_modes import permission_mode_label
 from .content import pretty_model_label
 from .state import TuiState
 
@@ -27,14 +28,6 @@ _BRAND_MARK = "◇"
 _BRANCH_MARK = "⎇"
 _SUBAGENT_MARK = "↪"
 _DOT = "  ·  "
-
-# Compact labels for the execution-mode badge (full names live in the /permissions popup).
-_MODE_SHORT = {
-    "review": "safe",
-    "auto": "fast",
-    "readonly": "read",
-    "fullaccess": "full",
-}
 
 # Full-word labels for the persona badge (state.persona is empty when persona
 # modes are disabled, which hides the half entirely). All four personas render
@@ -141,10 +134,10 @@ def _line2(state: TuiState) -> tuple[Fragments, Fragments]:
         # Amber when either side names the unguarded full mode.
         # A non-default persona prefixes it (e.g. "arch·read") so the gate half
         # of the badge is never hidden by the persona half.
-        short = _MODE_SHORT.get(state.exec_mode, state.exec_mode)
+        short = permission_mode_label(state.exec_mode)
         pending = str(state.pending_exec_mode or "").strip()
         if pending and pending != state.exec_mode:
-            pending_short = _MODE_SHORT.get(pending, pending)
+            pending_short = permission_mode_label(pending)
             short = f"{short}→{pending_short} next"
         elif pending:
             short = f"{short} (next base)"

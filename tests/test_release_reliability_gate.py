@@ -244,9 +244,16 @@ def test_release_reuses_complete_ci_with_native_prerequisites():
     for step in (ci_setup, ci_test):
         assert "if" not in step
         assert not step.get("continue-on-error", False)
-    for entry in ci["strategy"]["matrix"]["include"]:
-        name = ci["name"].replace("${{ matrix.python-version }}", entry["python-version"])
-        assert name in REQUIRED_JOBS
+    # The release requires exactly the test jobs CI runs: every Python version, every shard.
+    matrix = ci["strategy"]["matrix"]
+    ci_test_jobs = {
+        ci["name"]
+        .replace("${{ matrix.python-version }}", version)
+        .replace("${{ matrix.shard }}", str(shard))
+        for version in matrix["python-version"]
+        for shard in matrix["shard"]
+    }
+    assert ci_test_jobs == {name for name in REQUIRED_JOBS if name.startswith("test (")}
     verification = next(
         step
         for step in release_jobs["validate-release-source"]["steps"]
@@ -273,6 +280,14 @@ def test_ci_full_suite_runs_on_four_processes_with_one_file_per_worker():
     assert "--durations=50" in arguments
     assert any(argument.startswith("--junitxml=") for argument in arguments)
     assert not any(argument.startswith(("-p", "--deselect", "-k")) for argument in arguments)
+    # The suite is split by test file into shards 1 to N, one job each, so together they run it all.
+    from scripts.release.validate_completed_ci import TEST_SHARDS
+
+    assert ci_test["run"].count("--test-shard") == 1
+    assert f"--test-shard=${{{{ matrix.shard }}}}/{TEST_SHARDS}" in ci_test["run"]
+    assert ci["strategy"]["matrix"]["shard"] == list(range(1, TEST_SHARDS + 1))
+    assert ci["name"].endswith(f"shard ${{{{ matrix.shard }}}} of {TEST_SHARDS})")
+    assert not ci["strategy"].get("fail-fast", True)
     # The job installs the dev extra, which must carry the worker plugin.
     sync = next(step for step in ci["steps"] if "uv sync" in step.get("run", ""))
     assert "--extra dev" in sync["run"]

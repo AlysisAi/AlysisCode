@@ -333,10 +333,8 @@ def test_launcher_settings_that_open_a_route_keep_the_person_decision(harness, s
     assert card.metadata["always_ask_person"]
 
 
-@pytest.mark.parametrize(
-    "backend", ["host", "bwrap", "docker", "windows-mxc", "windows-native", None]
-)
-def test_only_seatbelt_is_claimed_as_contained(harness, backend):
+@pytest.mark.parametrize("backend", ["host", "bwrap", "windows-mxc", "windows-native", None])
+def test_settings_for_another_backend_do_not_certify_the_runner(harness, backend):
     assert isinstance(harness.run("pytest -q", backend=backend), ApprovalDeclinedError)
     assert not harness.dispatched
 

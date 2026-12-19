@@ -128,9 +128,8 @@ def test_append_common_agent_args_skips_optional_when_missing() -> None:
     assert "--temperature" not in command
 
 
-def test_agent_entrypoint_prefix_is_backend_aware() -> None:
-    assert _agent_entrypoint_prefix(_settings(worker_backend="docker"))[0] == "python"
-    assert _agent_entrypoint_prefix(_settings(worker_backend="bwrap"))[0] == sys.executable
+def test_agent_entrypoint_prefix_runs_this_interpreter() -> None:
+    assert _agent_entrypoint_prefix() == [sys.executable, "-m", "alysis_code"]
 
 
 def test_build_run_job_command_inserts_end_of_options_sentinel() -> None:
@@ -185,7 +184,7 @@ def test_create_app_smoke_openapi_generation(tmp_path: Path) -> None:
         token=None,
         max_upload_bytes=1024,
         max_concurrent_jobs=1,
-        worker_backend="docker",
+        worker_backend="bwrap",
         worker_sandbox_mode="warn",
         worker_network="on",
         default_model="gpt-test",
@@ -211,7 +210,7 @@ def test_create_app_token_auth_dependency_enforces_bearer_and_accepts_valid_toke
         token="secret-token",
         max_upload_bytes=1024,
         max_concurrent_jobs=1,
-        worker_backend="docker",
+        worker_backend="bwrap",
         worker_sandbox_mode="warn",
         worker_network="on",
         default_model="gpt-test",
@@ -271,7 +270,7 @@ def test_create_app_fullaccess_run_job_route_preserves_mode_and_serves_no_forge_
         token="secret-token",
         max_upload_bytes=1024,
         max_concurrent_jobs=1,
-        worker_backend="docker",
+        worker_backend="bwrap",
         worker_sandbox_mode="warn",
         worker_network="on",
         default_model="gpt-test",
@@ -318,7 +317,7 @@ def test_create_app_auth_locality_policy_via_asgi_transport(tmp_path: Path) -> N
         token=None,
         max_upload_bytes=1024,
         max_concurrent_jobs=1,
-        worker_backend="docker",
+        worker_backend="bwrap",
         worker_sandbox_mode="warn",
         worker_network="on",
         default_model="gpt-test",
@@ -359,7 +358,7 @@ def test_create_app_auth_token_policy_via_asgi_transport(tmp_path: Path) -> None
         token="secret-token",
         max_upload_bytes=1024,
         max_concurrent_jobs=1,
-        worker_backend="docker",
+        worker_backend="bwrap",
         worker_sandbox_mode="warn",
         worker_network="on",
         default_model="gpt-test",

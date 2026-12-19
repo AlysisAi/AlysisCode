@@ -4,10 +4,10 @@ build-backend = "hatchling.build"
 
 [project]
 name = "alysis-code"
-version = "0.18.7"
+version = "0.18.8"
 description = "The open-source AI assistant engine and CLI behind Alysis, a team of AI owls for all your work. Desktop app for macOS and Windows. Any model, sandboxed by default."
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 license = { text = "Apache-2.0" }
 keywords = [
   "agent",
@@ -39,7 +39,6 @@ classifiers = [
   "Operating System :: POSIX :: Linux",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3 :: Only",
-  "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
   "Topic :: Software Development",
@@ -139,6 +138,11 @@ packages = ["src/alysis_code"]
 exclude = [
   "**/__pycache__/**",
   "**/*.py[cod]",
+  # Windows-only payloads. hatch_build.py adds them back unless ALYSIS_WHEEL_PLATFORM
+  # is "portable" (see src/alysis_code/wheel_platforms.py).
+  "/src/alysis_code/assets/git-sign",
+  "/src/alysis_code/assets/windows-git",
+  "/src/alysis_code/assets/windows-mxc",
 ]
 
 [tool.hatch.build.hooks.custom]
@@ -172,11 +176,11 @@ markers = [
 # Historical live-evaluation input: preserve its exact bytes and known defects.
 extend-exclude = ["scripts/qa/fixtures/bots_coding_context"]
 line-length = 100
-target-version = "py311"
+target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
-ignore = ["B008", "E501", "UP017", "UP042"]
+ignore = ["B008", "E501", "UP017", "UP040", "UP042", "UP047"]
 
 [tool.ruff.format]
 quote-style = "double"

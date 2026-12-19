@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any
 
@@ -159,7 +159,6 @@ class ToolCall:
     name: str
     arguments: dict[str, Any]
     provider_metadata: dict[str, Any] | None = None
-    _resolved_entry_proof: object | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)

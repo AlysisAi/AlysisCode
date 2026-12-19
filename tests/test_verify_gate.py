@@ -26,7 +26,6 @@ from alysis_code.verify_gate import (
     _normalize_execution_semantics_parts,
     _verification_family_for_result,
     assess_verification_command_execution,
-    compact_verification_payload,
     is_authoritative_verify_command_selection,
     is_toolchain_unavailable_verification_output,
     refine_generic_fallback_verify_command_selection,
@@ -472,39 +471,6 @@ def test_verify_run_payload_primary_failure_prefers_module_not_found_over_pytest
     assert primary_failure["snippet"] == "E   ModuleNotFoundError: No module named 'mathlet'"
 
 
-def test_compact_verification_payload_preserves_primary_failure_hint(tmp_path: Path) -> None:
-    artifact = tmp_path / "verify" / "primary_failure_compact.txt"
-    artifact.parent.mkdir(parents=True, exist_ok=True)
-    artifact.write_text("failed\n", encoding="utf-8")
-    result = VerifyRunResult(
-        commands=["pytest tests/test_notes.py -q"],
-        command_results=[
-            VerifyCommandResult(
-                command="pytest tests/test_notes.py -q",
-                exit_code=1,
-                output=(
-                    "FAILED tests/test_notes.py::test_filter - AssertionError: "
-                    "expected left side to equal right side after normalization\n"
-                ),
-            )
-        ],
-        artifact_path=artifact,
-    )
-    payload = verify_run_result_to_payload(root=tmp_path, result=result)
-
-    compact_payload = compact_verification_payload(payload, output_preview_chars=48)
-
-    assert compact_payload is not None
-    primary_failure = compact_payload["primary_failure"]
-    assert isinstance(primary_failure, dict)
-    assert primary_failure["command"] == "pytest tests/test_notes.py -q"
-    assert primary_failure["effective_command"] == "pytest tests/test_notes.py -q"
-    assert str(primary_failure["snippet"]).startswith("FAILED tests/test_notes.py::")
-    assert str(primary_failure["snippet"]).endswith("...")
-    assert primary_failure["output_truncated"] is False
-    assert primary_failure["fallback_used"] is False
-
-
 def test_verify_run_payload_includes_structured_pytest_failure_summary(tmp_path: Path) -> None:
     artifact = tmp_path / "verify" / "pytest_failure_summary.txt"
     artifact.parent.mkdir(parents=True, exist_ok=True)
@@ -617,38 +583,6 @@ def test_verify_run_payload_normalizes_absolute_pytest_nodeid(tmp_path: Path) ->
             "message": "AssertionError: expected 2 == 3",
         }
     ]
-
-
-def test_compact_verification_payload_preserves_failure_summary(tmp_path: Path) -> None:
-    artifact = tmp_path / "verify" / "compact_failure_summary.txt"
-    artifact.parent.mkdir(parents=True, exist_ok=True)
-    artifact.write_text("failed\n", encoding="utf-8")
-    result = VerifyRunResult(
-        commands=["pytest tests/test_calc.py -q"],
-        command_results=[
-            VerifyCommandResult(
-                command="pytest tests/test_calc.py -q",
-                exit_code=1,
-                output=(
-                    "FAILED tests/test_calc.py::test_add - AssertionError: expected 2 == 3\n"
-                    '  File "src/calc.py", line 4, in add\n'
-                    "E   AssertionError: expected 2 == 3\n"
-                ),
-            )
-        ],
-        artifact_path=artifact,
-    )
-    payload = verify_run_result_to_payload(root=tmp_path, result=result)
-
-    compact_payload = compact_verification_payload(payload, output_preview_chars=48)
-
-    assert compact_payload is not None
-    summary = compact_payload["failure_summary"]
-    assert isinstance(summary, dict)
-    assert summary["framework"] == "pytest"
-    assert summary["likely_next_files"] == ["tests/test_calc.py", "src/calc.py"]
-    command_summary = compact_payload["command_results"][0]["failure_summary"]
-    assert command_summary == summary
 
 
 def test_verify_run_payload_summarizes_generic_python_traceback(tmp_path: Path) -> None:
@@ -2917,43 +2851,28 @@ def test_verify_sandbox_mode_off_allows_explicit_host_execution(
     assert "ok via host" in artifact.read_text(encoding="utf-8")
 
 
-def test_verify_gate_can_use_docker_runner_when_enabled(tmp_path: Path, monkeypatch) -> None:
-    calls: list[object] = []
+def test_verify_gate_can_use_bwrap_runner_when_enabled(tmp_path: Path, monkeypatch) -> None:
+    sandboxed: list[str] = []
 
     monkeypatch.setenv("ALYSIS_VERIFY_SANDBOX_MODE", "warn")
-    monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_BACKEND", "docker")
+    monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_BACKEND", "bwrap")
     monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_NETWORK", "off")
-    monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_DOCKER_IMAGE", "test/alysis-sandbox:dev")
     monkeypatch.setattr(
         sandbox_runner_mod.shutil,
         "which",
-        lambda name: "/usr/bin/docker" if name == "docker" else None,
+        lambda name, **_kwargs: f"/usr/bin/{name}" if name in {"bwrap", "pytest"} else None,
     )
     monkeypatch.setattr(sandbox_runner_mod.platform, "system", lambda: "Linux")
 
-    class FakePopen:
-        def __init__(self, cmd, **_kwargs):  # type: ignore[no-untyped-def]
-            calls.append(cmd)
-            if not (isinstance(cmd, list) and cmd and cmd[0] == "docker"):
-                raise AssertionError(f"unexpected command invocation: {cmd!r}")
-            self.returncode: int | None = None
+    def fake_bwrap_run(self, *, cmd, **_kwargs):  # type: ignore[no-untyped-def]
+        sandboxed.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
 
-        def communicate(self, timeout: int | None = None) -> tuple[str, str]:
-            self.returncode = 0
-            return "ok\n", ""
+    def unexpected_host_run(cmd, **_kwargs):  # type: ignore[no-untyped-def]
+        raise AssertionError(f"host subprocess should not run: {cmd!r}")
 
-        def poll(self) -> int | None:
-            return self.returncode
-
-        def kill(self) -> None:
-            self.returncode = -9
-
-        def wait(self, timeout: int | None = None) -> int:
-            if self.returncode is None:
-                self.returncode = 0
-            return self.returncode
-
-    monkeypatch.setattr(subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(sandbox_runner_mod.BwrapShellRunner, "run", fake_bwrap_run)
+    monkeypatch.setattr(subprocess, "run", unexpected_host_run)
 
     artifact = tmp_path / "verify" / "T03.txt"
     result = run_task_verification(
@@ -2963,7 +2882,7 @@ def test_verify_gate_can_use_docker_runner_when_enabled(tmp_path: Path, monkeypa
         cfg=AppConfig(model="test-model"),
     )
     assert result.all_passed is True
-    assert any(isinstance(cmd, list) and cmd and cmd[0] == "docker" for cmd in calls)
+    assert sandboxed == ["pytest -q"]
     body = artifact.read_text(encoding="utf-8")
     assert "exit_code: 0" in body
     assert "ok" in body
@@ -2978,10 +2897,8 @@ def test_verify_gate_default_strict_without_backend_records_failure(
         calls.append(str(cmd))
         raise AssertionError("host subprocess should not run when verify sandbox is unavailable")
 
-    monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_BACKEND", "docker")
-    # Windows platform discovery may invoke `ver`; this test observes execution,
-    # not OS discovery, so make that independent of the machine running it.
-    monkeypatch.setattr(sandbox_runner_mod.platform, "system", lambda: "Windows")
+    monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_BACKEND", "bwrap")
+    monkeypatch.setattr(sandbox_runner_mod.platform, "system", lambda: "Linux")
     monkeypatch.setattr(sandbox_runner_mod.shutil, "which", lambda _name: None)
     monkeypatch.setattr(subprocess, "run", fake_run)
 
@@ -3010,8 +2927,8 @@ def test_verify_gate_warn_without_backend_fails_closed_without_host_subprocess(
             "host subprocess should not run in warn mode when backend is unavailable"
         )
 
-    monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_BACKEND", "docker")
-    monkeypatch.setattr(sandbox_runner_mod.platform, "system", lambda: "Windows")
+    monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_BACKEND", "bwrap")
+    monkeypatch.setattr(sandbox_runner_mod.platform, "system", lambda: "Linux")
     monkeypatch.setattr(sandbox_runner_mod.shutil, "which", lambda _name: None)
     monkeypatch.setattr(subprocess, "run", fake_run)
 

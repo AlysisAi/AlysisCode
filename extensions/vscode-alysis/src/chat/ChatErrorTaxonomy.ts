@@ -166,14 +166,11 @@ export function classifyChatError(error: unknown, context: ChatErrorContext = {}
   }
 
   if (code === "sandbox_unavailable" ||
-    /failed to connect to the docker API|cannot connect to the docker daemon|docker is (?:installed, but it is not running|not installed)|no usable sandbox backend/i.test(message)) {
-    const dockerStopped = /failed to connect to the docker API|cannot connect to the docker daemon|docker is installed, but it is not running/i.test(message);
+    /no usable (?:sandbox )?backend|needs a safe runner before it can execute/i.test(message)) {
     return {
       kind: "sandbox_unavailable",
       title: "Command execution needs setup",
-      detail: dockerStopped
-        ? "Docker is not reachable. Start Docker on the computer running this workspace, then retry. File reading and Git review remain available."
-        : "The command runner is unavailable. Check the workspace setup to enable shell commands and tests. File reading and Git review remain available.",
+      detail: "The command runner is unavailable. Check the workspace setup to enable shell commands and tests. File reading and Git review remain available.",
       actions: [
         cockpitAction("Check setup", COMMANDS.runDoctor, { primary: true }),
         cockpitAction("Open setup guide", COMMANDS.openSetupGuide)

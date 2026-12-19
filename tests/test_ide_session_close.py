@@ -1,4 +1,4 @@
-"""A retained engine must not retain a retired computer-control session."""
+"""A retained engine must not retain a closed chat session."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from alysis_code.ide.stdio_bridge import (
 )
 
 
-def harness(tmp_path, *, sensitive=True, cleanup=lambda: None, grace=2.0):
+def harness(tmp_path, *, cleanup=lambda: None, grace=2.0):
     out = io.StringIO()
     bridge = StdioBridge(
         stdout=out,
@@ -39,7 +39,6 @@ def harness(tmp_path, *, sensitive=True, cleanup=lambda: None, grace=2.0):
         ),
         agent_session=SimpleNamespace(close=cleanup),
         artifact_store=ArtifactStore([]),
-        sensitive_media=sensitive,
     )
     bridge._sessions[session.session_id] = session
 
@@ -57,18 +56,14 @@ def harness(tmp_path, *, sensitive=True, cleanup=lambda: None, grace=2.0):
     return bridge, session, request
 
 
-@pytest.mark.parametrize("sensitive", [True, False])
-def test_close_forgets_the_session_jobs_and_approval_authority(tmp_path, sensitive):
+def test_close_forgets_the_session_jobs_and_approval_authority(tmp_path):
     closed = []
-    bridge, session, request = harness(
-        tmp_path, sensitive=sensitive, cleanup=lambda: closed.append(True)
-    )
+    bridge, session, request = harness(tmp_path, cleanup=lambda: closed.append(True))
     job = BridgeJob(
         job_id="old-job", session_id=session.session_id, created_at="now", status="completed"
     )
     bridge._jobs[job.job_id] = job
     session.last_job = job
-    session.resolved_computer_use_ids.add("old-request")
     assert "session.close" in capabilities_payload()["methods"]
     reply = request("session.close", session_id=session.session_id)
     assert reply["result"] == {"session_id": "chat-one", "status": "closed", "worker_settled": True}
@@ -94,7 +89,6 @@ def test_close_waits_for_terminal_workers_before_returning_process_to_pool(tmp_p
         # Model the finally block that runs after the terminal event.
         while not session.close_when_idle:
             finished.wait(0.001)
-        session.resolved_computer_use_ids.add("last-worker-write")
         finished.set()
 
     job.thread = threading.Thread(target=worker)
@@ -214,7 +208,7 @@ def test_close_cleanup_failure_never_confirms_reuse(tmp_path):
 
 
 def test_close_cancels_queued_followups_before_the_chat_id_can_be_reused(tmp_path):
-    bridge, session, request = harness(tmp_path, sensitive=False)
+    bridge, session, request = harness(tmp_path)
     queued = bridge._prompt_queue.enqueue(
         session_id=session.session_id,
         idempotency_key="old-followup",

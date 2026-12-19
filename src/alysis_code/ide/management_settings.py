@@ -5,7 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from ..computer_use_attribution import phase
 from ..config import (
     AppConfig,
     config_path,
@@ -80,30 +79,29 @@ def _provider_auth_reasoning(params: dict[str, Any], request_id: RequestId) -> d
 def _config_get(_params: dict[str, Any], request_id: RequestId) -> dict[str, Any]:
     from ..llm.metadata import credential_scope_fingerprint
 
-    with phase("config"):
-        cfg = load_config()
-        api_key = resolve_api_key(cfg)
-        return {
-            "config": _safe_config_payload(cfg),
-            "active_profile": str((cfg.extra_fields or {}).get("active_profile") or ""),
-            "api_key": _api_key_status(api_key),
-            # `config show`'s credential_id: the one-way route fingerprint of the key in use
-            # (empty without one), never the key. With it the desktop app reads the account
-            # here instead of starting a CLI process for every account read. As with
-            # provider.auth.status, its wire name keeps clear of the credential-field
-            # redactor, which hides any `credential*` field.
-            "route_scope": credential_scope_fingerprint(api_key.key),
-            "config_path": str(config_path()),
-            "credentials_path": str(credentials_path()),
-            # The saved-keys file (`credentials_path` above is hidden by that redactor): the
-            # app watches it for key changes. A file location, not credential material.
-            "saved_keys_path": str(credentials_path()),
-            # The profiles whose saved key is still in that plain file: names, never keys.
-            "unprotected": list(plain_profile_keys()),
-            # Those of them the protected store has a copy of.
-            "unprotected_copied": list(copied_profile_keys()),
-            "secret_values_included": False,
-        }
+    cfg = load_config()
+    api_key = resolve_api_key(cfg)
+    return {
+        "config": _safe_config_payload(cfg),
+        "active_profile": str((cfg.extra_fields or {}).get("active_profile") or ""),
+        "api_key": _api_key_status(api_key),
+        # `config show`'s credential_id: the one-way route fingerprint of the key in use
+        # (empty without one), never the key. With it the desktop app reads the account
+        # here instead of starting a CLI process for every account read. As with
+        # provider.auth.status, its wire name keeps clear of the credential-field
+        # redactor, which hides any `credential*` field.
+        "route_scope": credential_scope_fingerprint(api_key.key),
+        "config_path": str(config_path()),
+        "credentials_path": str(credentials_path()),
+        # The saved-keys file (`credentials_path` above is hidden by that redactor): the
+        # app watches it for key changes. A file location, not credential material.
+        "saved_keys_path": str(credentials_path()),
+        # The profiles whose saved key is still in that plain file: names, never keys.
+        "unprotected": list(plain_profile_keys()),
+        # Those of them the protected store has a copy of.
+        "unprotected_copied": list(copied_profile_keys()),
+        "secret_values_included": False,
+    }
 
 
 def _config_schema(_params: dict[str, Any], _request_id: RequestId) -> dict[str, Any]:
@@ -205,7 +203,6 @@ def _sandbox_doctor(params: dict[str, Any], _request_id: RequestId) -> dict[str,
     diagnostic = diagnose_sandbox(
         cfg,
         include_smoke=_optional_bool(params, "smoke", default=False),
-        include_server_image=_optional_bool(params, "include_server", default=True),
     )
     result = {
         "diagnostic": _dataclass_payload(diagnostic),

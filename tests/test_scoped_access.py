@@ -245,7 +245,7 @@ def test_mac_native_trust_authority_is_visible_in_effective_approval(
     manager.prepare(proposal, command="tool download", tool="shell_run")
     details = json.loads(requests[0].preview)
     assert bool(details["system_trust_authority"]) == expected
-    assert ("daemon network fetches" in requests[0].reason) == expected
+    assert ("own service, which can use the internet" in requests[0].reason) == expected
 
 
 def test_turn_grants_reuse_only_access_and_expire_on_next_user_message(access):
@@ -312,7 +312,7 @@ def test_file_tools_ask_once_per_turn_to_read_an_external_folder(access, monkeyp
     assert first.path == str(extra) and len(requests) == 1
     # Whoever decides is told the real duration and its limits.
     assert requests[0].metadata["access"] == "read"
-    assert "file-tool reads until the next user message" in requests[0].reason
+    assert "read files until your next message" in requests[0].reason
     scope = json.loads(requests[0].preview)["scope"]
     assert "until the next user message" in scope and "commands and writes get no access" in scope
     assert events[0][1]["scope"] == scope
@@ -327,7 +327,7 @@ def test_file_tools_ask_once_per_turn_to_read_an_external_folder(access, monkeyp
     # Reading never admits a write to the same folder, and a write is one operation.
     manager.external_file_root("fs_write", {"path": str(extra / "out.txt"), "content": "x"})
     assert len(requests) == 2 and requests[1].metadata["access"] == "write"
-    assert "this operation" in requests[1].reason
+    assert "this step only" in requests[1].reason
     assert json.loads(requests[1].preview)["write_folders"] == [str(extra)]
     manager.external_file_root("fs_write", {"path": str(extra / "out.txt"), "content": "y"})
     assert len(requests) == 3
@@ -369,7 +369,7 @@ def test_file_reads_are_asked_each_time_without_a_turn_boundary(access):
     manager.external_file_root("fs_read", {"path": str(extra / "a.txt")})
     manager.external_file_root("fs_read", {"path": str(extra / "b.txt")})
     assert len(requests) == 2
-    assert all("this operation" in request.reason for request in requests)
+    assert all("this step only" in request.reason for request in requests)
 
 
 def test_declined_file_read_is_not_remembered(access):
@@ -731,7 +731,7 @@ def test_reviewer_is_asked_once_per_turn_for_reads_under_one_folder(access):
         manager.external_file_root("fs_read", {"path": str(extra / name)})
     assert len(client.calls) == 1 and not surface.requests
     # The reviewed request states the duration it was approved for.
-    assert "file-tool reads until the next user message" in str(client.calls[0])
+    assert "read files until your next message" in str(client.calls[0])
     store.append("user_message", {"content": "Thanks. Now check the project only."})
     manager.external_file_root("fs_read", {"path": str(extra / "a.txt")})
     assert len(client.calls) == 2 and not surface.requests
@@ -830,10 +830,30 @@ def test_shell_scoped_runner_never_changes_following_command(access, monkeypatch
     assert len(captured) == 1 and captured[0].network == "on"
 
 
-def test_desktop_standing_rules_only_exempt_validated_folder_requests(tmp_path):
-    from test_ide_computer_use_host import _bridge_session
+def _bridge_session(tmp_path: Path):
+    from alysis_code.ide.event_stream import EventContext, EventSequencer, ProtocolEventSurface
+    from alysis_code.ide.stdio_bridge import ArtifactStore, BridgeSession, StdioBridge
 
-    bridge, _out, session, _job = _bridge_session(tmp_path)
+    bridge = StdioBridge(stdout=io.StringIO())
+    session_id = "desktop-session"
+    session = BridgeSession(
+        session_id=session_id,
+        root=tmp_path,
+        mode="review",
+        surface=ProtocolEventSurface(
+            context=EventContext(session_id=session_id),
+            emit=bridge._record_and_write_event,  # noqa: SLF001
+            sequencer=EventSequencer(),
+        ),
+        agent_session=SimpleNamespace(close=lambda: None),
+        artifact_store=ArtifactStore([]),
+    )
+    bridge._sessions[session_id] = session  # noqa: SLF001
+    return bridge, session
+
+
+def test_desktop_standing_rules_only_exempt_validated_folder_requests(tmp_path):
+    bridge, session = _bridge_session(tmp_path)
     try:
         args = dict(
             kind="sandbox_access",

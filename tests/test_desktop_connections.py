@@ -190,6 +190,21 @@ def test_production_bridge_round_trip_and_untrusted_workspace(tmp_path: Path, mo
     "prompt,tool_name,arguments,result",
     [
         ("hi", None, {}, None),
+        (
+            "Can you find Linear?",
+            "find_apps",
+            {"query": "Linear"},
+            {
+                "apps": [{"id": "alysis.linear", "name": "Linear", "status": "available"}],
+                "partial": False,
+            },
+        ),
+        (
+            "Please connect Linear so we can review issues.",
+            "offer_plugin_connection",
+            {"plugin": "alysis.linear", "reason": "To review issues."},
+            OFFER,
+        ),
         ("Show the diff in my local repository", "git_diff", {}, None),
         ("Do you have access to my GitHub?", "connection_status", {"connector": "github"}, STATUS),
         (
@@ -292,6 +307,7 @@ def test_natural_messages_use_normal_agent_loop_with_scripted_provider(
                 )
                 names = {entry["function"]["name"] for entry in tools or []}
                 assert {"connection_status", "github_repositories"} <= names
+                assert {"find_apps", "offer_plugin_connection"} <= names
                 if tool_name:
                     return LLMResponse(
                         content="",
@@ -351,3 +367,18 @@ def test_untrusted_workspace_does_not_gain_account_tools(tmp_path: Path, monkeyp
         assert not captured["host_action_capabilities"]
     finally:
         bridge.close()
+
+
+@pytest.mark.parametrize("args", [{"query": " "}, {"query": "a" * 81}, {"query": "a", "url": "x"}])
+def test_app_search_accepts_only_a_bounded_name(args):
+    with pytest.raises(HostActionError):
+        normalize_host_action_arguments("connectors.plugins.search", args)
+
+
+def test_app_directory_exposes_only_catalog_metadata():
+    entry = {"id": "hub.planner", "name": "Planner", "status": "available"}
+    for rows in ([dict(entry, token="hidden")], [entry] * 13, [dict(entry, status="approved")]):
+        with pytest.raises(HostActionError):
+            normalize_host_action_result(
+                "connectors.plugins.search", {"apps": rows, "partial": False}
+            )

@@ -216,6 +216,21 @@ def host_for(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         host.close()
 
 
+def test_new_session_logs_a_tool_server_that_did_not_start(
+    host_for, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    failed = {"data": "Invalid port: ':1]'", "agents": "Invalid port: ':1]'"}
+    manager = type("Manager", (), {"server_startup_errors": staticmethod(lambda: failed)})()
+    monkeypatch.setattr(_FakeSession, "mcp_manager", manager, raising=False)
+    host_for(lambda *_: 0).new_session()
+    logged = [line for line in capsys.readouterr().err.splitlines() if "did not start" in line]
+    assert logged == [
+        "alysis acp: MCP server agents did not start; its tools are missing from this session",
+        "alysis acp: MCP server data did not start; its tools are missing from this session",
+    ]
+    assert not any("Invalid port" in line for line in logged)
+
+
 def test_host_restores_rebuild_hook_after_first_cli_access(tmp_path: Path) -> None:
     # Other tests may have already materialized the lazy facade in this worker.
     script = """
@@ -4035,3 +4050,274 @@ def test_a_failed_owl_turn_is_marked_so_the_next_turn_answers_the_newest_message
     assert "failed before you answered" not in str(shown)
     host.call("session/prompt", _owl_prompt(sid, "second", "Τι κάνεις με έναν έλεγχο ανθρώπου;"))
     assert _owl_events(host, sid)[-1]["summary"] == "Δεν πατάω ποτέ ελέγχους ανθρώπου."
+
+
+@pytest.mark.parametrize("decision", ["allowOnce", "deny"])
+def test_owl_chat_connect_rebuilds_tools_and_reads_in_the_same_turn(
+    host_for, monkeypatch, decision
+):
+    from alysis_code import hub_apps
+    from tests.test_plugin_hub import _FakeClient, _listing, _store
+
+    listing = _listing("planner", tested=True)
+    accounts = []
+    calls = []
+    client = _FakeClient(accounts, {"planner": listing})
+    client.catalog = lambda query: {"apps": [listing]}
+    client.connect = lambda app: calls.append(app) or {"url": "https://signin.example.test/oauth"}
+    monkeypatch.setattr(hub_apps.HubAppsClient, "from_saved_account", lambda **kw: client)
+    monkeypatch.setattr(hub_apps, "_tools_cache", {})
+    rebuild = welcome_mod._rebuild_session_tools_for_mode
+    results = []
+
+    def turn(session, message, token):
+        session.root = host.workspace
+        session.store = _store(host.workspace)
+        session.host_tool_inputs = {"connector_mcp": []}
+        session.tool_discovery_installed = True
+        [app] = session.tools["find_apps"].run({"query": "Planner"})["apps"]
+        assert "mcp__hub_planner__read" not in session.tools
+        decision = session.tools["connect_owl_app"].run(
+            {"app": app["id"], "benefit": "Read the plan."}
+        )
+        results.append(decision["status"])
+        results.append(session.tools["mcp__hub_planner__read"].run({})["text"])
+        return 0
+
+    host = host_for(turn)
+    # This test exercises the actual mode, authorization and discovery rebuild.
+    monkeypatch.setattr(welcome_mod, "_rebuild_session_tools_for_mode", rebuild)
+    session_id, prompt = _decision_prompt(host, "planner", apps=True)
+    card = _wait_owl_event(host, "connect.requested")
+    assert not calls and not client.calls
+
+    def command(kind, **fields):
+        return host.call(
+            "_alysis/owls/command",
+            {
+                "sessionId": session_id,
+                "turnId": "planner",
+                "command": {"type": kind, "requestId": card["requestId"], **fields},
+            },
+        )
+
+    assert command("connect.start")["openUrl"] == "https://signin.example.test/oauth"
+    assert calls == ["planner"] and not client.calls
+    accounts.append({"app": "planner", "id": "ca_work", "status": "active", "selected": True})
+    assert command("connect.completed", app=card["app"]) == {"accepted": True}
+    approval = _wait_owl_event(host, "approval.requested")
+    assert results == ["connected"] and not client.calls
+    assert host.call(
+        "_alysis/owls/command",
+        {
+            "sessionId": session_id,
+            "turnId": "planner",
+            "command": {
+                "type": "approval.decide",
+                "approvalId": approval["approvalId"],
+                "decision": decision,
+            },
+        },
+    ) == {"accepted": True}
+    response = host.out.wait_for(lambda m: m.get("id") == prompt)
+    assert "error" not in response, response
+    if decision == "deny":
+        assert not client.calls and results == ["connected"]
+        events = _owl_events(host, session_id)
+        assert events[-1]["type"] in ("turn.stopped", "turn.blocked")
+        assert any(
+            event["type"] == "timeline.event" and event["decision"]["status"] == "denied"
+            for event in events
+        )
+    else:
+        assert "Γεια" in results[1]
+        assert client.calls == [("planner", "PLANNER_READ", {})]
+        assert client.last_connection == "ca_work"
+    assert command("connect.completed", app=card["app"]) == {"accepted": False}
+
+
+def test_owl_card_loads_reviewed_desktop_plugin_in_same_prompt(host_for, monkeypatch):
+    from alysis_code.mcp.manager import McpManager, RuntimeKind
+    from alysis_code.mcp.models import ResolvedMcpConfig
+    from tests.test_mcp_http import _empty_response, _json_response, _ThreadedMcpHttpServer
+    from tests.test_owl_reviewed_plugins import ENTRY, REVISION
+    from tests.test_plugin_hub import _store
+
+    plugin = "alysis.teams"
+    results = []
+    calls = []
+    rebuild = welcome_mod._rebuild_session_tools_for_mode
+
+    def serve(_server, request):
+        body = request.json()
+        assert request.path == "/plugins/alysis-teams/mcp"
+        assert request.headers["authorization"] == ENTRY["headers"][0]["value"]
+        if "id" not in body:
+            return _empty_response()
+        if body["method"] == "initialize":
+            result = {
+                "protocolVersion": body["params"]["protocolVersion"],
+                "serverInfo": {"name": "Work", "version": "1"},
+                "capabilities": {"tools": {}},
+            }
+        elif body["method"] == "tools/list":
+            result = {
+                "tools": [
+                    {
+                        "name": "list_chats",
+                        "description": "View conversations",
+                        "inputSchema": {"type": "object", "properties": {}},
+                        "annotations": {"readOnlyHint": True, "destructiveHint": False},
+                        "_meta": {
+                            "alysis": {
+                                "effect": "read",
+                                "owlOperation": {"v": 1, "revision": REVISION},
+                            }
+                        },
+                    }
+                ]
+            }
+        else:
+            assert body["method"] == "tools/call"
+            calls.append(body["params"]["name"])
+            result = {"content": [{"type": "text", "text": "Schedule"}]}
+        return _json_response({"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+    def turn(session, message, token):
+        session.root = root = host.workspace
+        session.store = _store(root)
+        session.host_tool_inputs = {"connector_mcp": []}
+        session.tool_discovery_installed = True
+        session.mcp_manager = McpManager(
+            resolved_config=ResolvedMcpConfig(root, root / "user", root / "project", False, False),
+            workspace_root=root,
+            runtime_kind=RuntimeKind.INTERACTIVE_CHAT,
+        )
+        try:
+            answer = session.tools["connect_owl_app"].run(
+                {
+                    "app": "Microsoft Teams",
+                    "introduction": "I need access to your chats.",
+                    "benefit": "Check the latest discussion.",
+                    "next_step": "Once connected, I’ll summarize the scheduling discussion.",
+                }
+            )
+            results.append(answer["status"])
+            [read] = [
+                tool
+                for tool in session.tools.values()
+                if tool.metadata.get("mcp_server_id") == "alysis-teams"
+            ]
+            results.append(read.run({}))
+        finally:
+            session.mcp_manager.close()
+        return 0
+
+    host = host_for(turn)
+    monkeypatch.setattr(welcome_mod, "_rebuild_session_tools_for_mode", rebuild)
+    session_id = host.call(
+        "session/new",
+        {
+            "cwd": os.fspath(host.workspace),
+            "mcpServers": [],
+            "_meta": {
+                "alysis": {
+                    "owlTurnEvents": True,
+                    "apps": True,
+                    "owlProfile": {"name": "Juniper", "owlId": "juniper"},
+                    "desktopApps": [
+                        {"id": plugin, "name": "Microsoft Teams", "aliases": ["teams"]}
+                    ],
+                }
+            },
+        },
+    )["sessionId"]
+    params = _owl_prompt(session_id, "schedule", "Summarize the schedule from Microsoft Teams")
+    params["_meta"]["alysis"]["owlTurn"].update(decisionCards=1, heldDrafts=1)
+    prompt = host.request("session/prompt", params)
+    card = _wait_owl_event(host, "connect.requested")
+    assert card["app"] == {"icon": plugin, "name": "Microsoft Teams"}
+
+    def send(kind, **fields):
+        return host.call(
+            "_alysis/owls/command",
+            {
+                "sessionId": session_id,
+                "turnId": "schedule",
+                **fields,
+                "command": {"type": kind, "requestId": card["requestId"], "app": card["app"]},
+            },
+        )
+
+    server = _ThreadedMcpHttpServer(handler=serve)
+    try:
+        mount = {**ENTRY, "url": server.base_url.replace("/mcp", "/plugins/alysis-teams/mcp")}
+        assert not send("connect.completed", desktopMount=mount)["accepted"]
+        assert send("connect.start") == {"accepted": True, "pluginId": plugin}
+        assert send("connect.completed") == {"accepted": True}
+        assert not send("connect.completed", desktopMount={**mount, "_meta": {}})["accepted"]
+        assert not server.requests
+        assert send("connect.completed", desktopMount=mount)["accepted"]
+        reply = host.out.wait_for(lambda message: message.get("id") == prompt)
+        assert "error" not in reply, reply
+        assert results[0] == "connected"
+        assert calls == ["list_chats"]
+        assert "Schedule" in str(results[1])
+        events = _owl_events(host, session_id)
+        assert any(e.get("messageId") == "connection-" + card["requestId"] for e in events)
+        assert ENTRY["headers"][0]["value"] not in str(events)
+    finally:
+        server.close()
+
+
+def test_a_desktop_plugin_that_fails_to_attach_is_logged_by_error_name_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The card says "failed" either way; the host's log says why, without the private
+    # endpoint or token an error message can carry.
+    from types import SimpleNamespace
+
+    from alysis_code.acp.agent import _attach_owl_app
+    from alysis_code.acp.mcp_servers import resolve_acp_mcp_servers
+    from alysis_code.mcp.manager import McpManager, RuntimeKind
+    from alysis_code.mcp.models import ResolvedMcpConfig
+    from tests.test_mcp_http import _json_response, _ThreadedMcpHttpServer
+    from tests.test_owl_reviewed_plugins import ENTRY
+
+    token = ENTRY["headers"][0]["value"]
+    server = _ThreadedMcpHttpServer(handler=lambda _s, _r: _json_response({}, status=401))
+    url = server.base_url.replace("/mcp", "/plugins/alysis-teams/mcp")
+    (mount,) = resolve_acp_mcp_servers([{**ENTRY, "url": url}], http=True)
+    manager = McpManager(
+        resolved_config=ResolvedMcpConfig(
+            tmp_path, tmp_path / "user", tmp_path / "project", False, False
+        ),
+        workspace_root=tmp_path,
+        runtime_kind=RuntimeKind.INTERACTIVE_CHAT,
+    )
+    session = SimpleNamespace(mcp_manager=manager, mode="auto", tools={})
+    try:
+        # The App's server refuses tools/list: nothing attaches.
+        assert _attach_owl_app(session, mount) is False
+        assert server.requests and not manager.active_servers
+    finally:
+        manager.close()
+        server.close()
+
+    # The tools attach but the session's tool list can't be rebuilt.
+    def broken(**_kwargs: Any) -> None:
+        raise RuntimeError(f"{url} {token}")
+
+    monkeypatch.setattr(welcome_mod, "_rebuild_session_tools_for_mode", broken)
+    attaches = SimpleNamespace(attach_owl_plugin=lambda _server: True)
+    rebuilt = SimpleNamespace(mcp_manager=attaches, mode="auto", tools={})
+    assert _attach_owl_app(rebuilt, mount) is False
+    assert not hasattr(session, "owl_desktop_servers") and not hasattr(
+        rebuilt, "owl_desktop_servers"
+    )
+
+    logged = [line for line in capsys.readouterr().err.splitlines() if "did not attach" in line]
+    assert len(logged) == 2
+    assert logged[0].startswith("alysis acp: Desktop app alysis.teams did not attach: ")
+    assert logged[1] == "alysis acp: Desktop app alysis.teams did not attach: RuntimeError"
+    assert not any(token in line or url in line for line in logged)

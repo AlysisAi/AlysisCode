@@ -10,8 +10,6 @@ from acceptance_declared import declared_contract
 
 import alysis_code.agent_loop as agent_loop_mod
 from alysis_code.agent.acceptance_contract import (
-    AcceptanceCriterionKind,
-    AcceptanceCriterionStatus,
     finalize_acceptance_contract,
 )
 from alysis_code.agent.turn.exploration import (
@@ -173,7 +171,7 @@ def test_shell_run_semantic_progress_classifier_distinguishes_dumps_from_progres
         focused=False,
     )
     assert _is_action_progress_tool("shell_background")
-    assert _is_action_progress_tool("shell_service_start")
+    assert not _is_action_progress_tool("shell_service_start")
     assert _is_action_progress_tool("workspace_preview_start")
     assert _is_action_progress_tool("shell_service_status", result={"ready": True})
     assert _is_exploration_only_tool("shell_service_status", result={"ready": False})
@@ -1107,70 +1105,6 @@ def test_rejected_passing_verify_command_does_not_grant_coverage(
     assert "verification_failed" not in problems
 
 
-def test_shell_service_start_counts_as_material_work_and_durable_acceptance(
-    tmp_path: Path,
-) -> None:
-    contract = declared_contract(
-        root=tmp_path,
-        instruction="Keep the service running on port 8080.",
-        roles={},
-        keep_running={"port": 8080},
-    )
-    state = TurnExecutionState(
-        execution_requested=True,
-        acceptance_contract=contract,
-    )
-    payload = {
-        "service_id": "svc_ready",
-        "ownership": "DURABLE_SERVICE",
-        "status": "running",
-        "alive": True,
-        "identity_valid": True,
-        "readiness": {
-            "type": "tcp",
-            "status": "ready",
-            "port": 8080,
-            "endpoint_owned": True,
-            "strength": "owned_endpoint",
-        },
-    }
-
-    _record_tool_effect(
-        root=tmp_path,
-        state=state,
-        tool_name="shell_service_start",
-        arguments={"cmd": "python -m http.server 8080"},
-        status="ok",
-        result=payload,
-        known_verification_commands=[],
-    )
-    finalize_acceptance_contract(
-        contract=contract,
-        root=tmp_path,
-        touched_paths=set(),
-        durable_service_status=lambda _service_id: payload,
-    )
-
-    criteria = [
-        criterion
-        for criterion in contract.criteria
-        if criterion.kind == AcceptanceCriterionKind.PERSISTENT_SERVICE
-    ]
-    assert state.material_edit_count == 1
-    assert state.material_edit_tools == {"shell_service_start"}
-    assert criteria[0].status == AcceptanceCriterionStatus.PASSED
-    assert state.failed_verification_commands() == set()
-    problems = _completion_gate_problems(
-        state=state,
-        final_text="Implemented and verified.",
-        blocked=False,
-        verification_expected=True,
-        require_material_edit_evidence=False,
-    )
-    assert "no_material_edits" not in problems
-    assert "acceptance_criteria_unverified" not in problems
-
-
 def test_completion_gate_problems_include_missing_acceptance_artifact(
     tmp_path: Path,
 ) -> None:
@@ -1720,9 +1654,9 @@ def test_provider_declared_final_after_failed_service_tool_avoids_model_control(
         session_log_dir_override=sessions_dir,
         session_id_override="structured-final-after-service-failure",
     )
-    session.tools["shell_service_start"] = ToolDef(
-        name="shell_service_start",
-        description="Start a durable local service.",
+    session.tools["workspace_preview_start"] = ToolDef(
+        name="workspace_preview_start",
+        description="Start a workspace preview.",
         parameters={"type": "object", "properties": {}},
         run=lambda _args: {"error": "Durable service tools are unavailable in this session."},
     )
@@ -1738,8 +1672,8 @@ def test_provider_declared_final_after_failed_service_tool_avoids_model_control(
                 tool_calls=[
                     ToolCall(
                         id="tc-service",
-                        name="shell_service_start",
-                        arguments={"cmd": "npm run dev"},
+                        name="workspace_preview_start",
+                        arguments={"access": "auto"},
                     )
                 ],
                 raw={},

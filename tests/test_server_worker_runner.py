@@ -13,7 +13,6 @@ from alysis_code.server.settings import ServerSettings
 from alysis_code.server.store import ServerStore
 from alysis_code.server.worker_runner import (
     BwrapProcessRunner,
-    DockerProcessRunner,
     JobRunner,
     JobState,
 )
@@ -84,7 +83,10 @@ class _BlockingPopen:
         self.terminate_calls = 0
 
     def wait(self) -> int:
-        self._release_event.wait(timeout=2.0)
+        # Only the test releases this process. If it never does, report a failure instead of
+        # pretending the job finished.
+        if not self._release_event.wait(timeout=60.0):
+            return 124
         return 143 if self._terminated else 0
 
     def poll(self) -> int | None:
@@ -141,6 +143,16 @@ def _wait_for_status(
     raise AssertionError(f"job {job_id} did not reach status {expected_status!r}")
 
 
+def _wait_for_spawns(fake_runner: _SequencedRunner, count: int, *, timeout_s: float = 2.0) -> None:
+    # A job is marked running before its process starts, so wait for the start itself.
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if len(fake_runner.spawn_calls) >= count:
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"expected {count} spawned job(s), saw {len(fake_runner.spawn_calls)}")
+
+
 def _read_json(path: Path) -> dict[str, object]:
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -178,35 +190,6 @@ def test_bwrap_runner_mounts_job_dir(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert argv[job_bind_idx + 1] == os.fspath(job_dir.resolve())
     assert argv[job_bind_idx + 2] == "/alysis_job"
     assert "--setenv" in argv
-
-
-def test_docker_runner_mounts_job_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    job_dir = tmp_path / "job"
-    job_dir.mkdir()
-    captured: dict[str, object] = {}
-
-    monkeypatch.setattr(worker_runner_mod, "shutil_which", lambda _name: "/usr/bin/docker")
-
-    def fake_popen(args, **_kwargs):  # type: ignore[no-untyped-def]
-        captured["args"] = args
-        return _DummyPopen(args)
-
-    monkeypatch.setattr(worker_runner_mod.subprocess, "Popen", fake_popen)
-
-    image = "test/alysis-sandbox:server"
-    runner = DockerProcessRunner(image=image, network="on")
-    runner.spawn(
-        workspace=workspace,
-        job_dir=job_dir,
-        argv=["alysis", "--help"],
-        env={"FOO": "bar"},
-    )
-    argv = list(captured["args"])
-    job_mount = f"{os.fspath(job_dir.resolve())}:/alysis_job:rw"
-    assert job_mount in argv
-    assert image in argv
 
 
 class _CapturingRunner:
@@ -272,38 +255,8 @@ def test_job_runner_maps_config_and_data_to_alysis_job(
     runner.close()
 
 
-def test_job_runner_uses_default_linux_path_for_docker_workers(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    settings = _settings(tmp_path, worker_backend="docker")
-    store = ServerStore(settings)
-    run_id = store.create_empty_run()
-    run_paths = store.get_run_paths(run_id)
-    job_paths = store.create_job_paths(run_id, "job_docker")
-
-    state = JobState(
-        job_id="job_docker",
-        run_id=run_id,
-        status="queued",
-        command=["alysis", "run", "--help"],
-        created_at="2026-02-22T00:00:00+00:00",
-        logs_path=os.fspath(job_paths.logs_path),
-    )
-    runner = JobRunner(settings, store)
-    fake_runner = _CapturingRunner()
-    monkeypatch.setattr(runner, "_outer_runner", lambda: fake_runner)
-    monkeypatch.setenv("PATH", r"C:\\Windows\\System32;C:\\Program Files\\Git\\bin")
-
-    runner._run_job_inner(state, run_paths, job_paths)
-
-    assert fake_runner.last_env is not None
-    assert fake_runner.last_env["PATH"] == worker_runner_mod._DEFAULT_PATH
-    runner.close()
-
-
-def test_job_runner_sets_strict_inner_shell_sandbox_for_docker_workers(tmp_path: Path) -> None:
-    settings = _settings(tmp_path, worker_backend="docker")
+def test_job_runner_sets_strict_inner_shell_sandbox_for_workers(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
     store = ServerStore(settings)
     runner = JobRunner(settings, store)
 
@@ -332,6 +285,7 @@ def test_job_runner_uses_bounded_worker_pool_for_queued_jobs(
     try:
         first_job = runner.start_job(run_id=run_id, command=["alysis", "run", "job-1"])
         _wait_for_status(runner, first_job, "running")
+        _wait_for_spawns(fake_runner, 1)
 
         queued_jobs = [
             runner.start_job(run_id=run_id, command=["alysis", "run", f"job-{idx}"])
@@ -438,8 +392,14 @@ def test_cancel_queued_job_marks_terminal_and_skips_spawn(
 
         release_first.set()
         _wait_for_status(runner, first_job, "succeeded")
-        time.sleep(0.05)
-        assert len(fake_runner.spawn_calls) == 1
+        # The single worker takes jobs in order, so once a later job has run, the worker has
+        # already passed the cancelled one.
+        later_job = runner.start_job(run_id=run_id, command=["alysis", "run", "job-3"])
+        _wait_for_status(runner, later_job, "succeeded")
+        assert [call["argv"] for call in fake_runner.spawn_calls] == [
+            ["alysis", "run", "job-1"],
+            ["alysis", "run", "job-3"],
+        ]
     finally:
         release_first.set()
         runner.close()

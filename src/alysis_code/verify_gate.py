@@ -39,7 +39,7 @@ from .sandbox_runner import (
     execution_scope_fingerprint,
     with_closed_stdin,
 )
-from .sandbox_settings import resolve_shell_sandbox_settings
+from .sandbox_settings import permission_mode_sandbox, resolve_shell_sandbox_settings
 from .verification_command_analysis import (
     VerificationCommandEvidentiaryCapability,
     VerificationCommandStatus,
@@ -1903,39 +1903,6 @@ def _normalize_shell_command(command: str) -> str:
     return " ".join(str(command or "").split())
 
 
-def _normalize_command_for_control_flow_detection(command: str) -> str | None:
-    normalized = _normalize_shell_command(command)
-    if not normalized:
-        return None
-
-    current = normalized
-    while True:
-        parts = _split_shell_command_parts(current)
-        if not parts:
-            return None
-
-        stripped_env = _strip_execution_env_prefix(parts)
-        if stripped_env is None:
-            return None
-        if stripped_env != parts:
-            current = shlex.join(stripped_env)
-            continue
-
-        stripped_runner = _strip_execution_runner_prefix(parts)
-        if stripped_runner is None:
-            return None
-        if stripped_runner != parts:
-            current = shlex.join(stripped_runner)
-            continue
-
-        wrapped = _unwrap_shell_wrapper_command(current)
-        if wrapped and wrapped != current:
-            current = wrapped
-            continue
-
-        return current
-
-
 def _unwrap_shell_wrapper_command(command: str) -> str | None:
     parts = _split_shell_command_parts(command)
     if not parts:
@@ -1961,23 +1928,6 @@ def _unwrap_shell_wrapper_command(command: str) -> str | None:
     return None
 
 
-def _strip_execution_env_prefix(parts: list[str]) -> list[str] | None:
-    out = list(parts)
-    if not out:
-        return None
-    if out[0].lower() == "env":
-        out = out[1:]
-        if not out or out[0].startswith("-"):
-            return None
-    while out and _is_env_assignment_token(out[0]):
-        out = out[1:]
-    return out or None
-
-
-def _strip_execution_runner_prefix(parts: list[str]) -> list[str] | None:
-    return strip_verify_runner_prefix(parts)
-
-
 def _normalize_execution_semantics_parts(command: str) -> list[str] | None:
     analysis = analyze_verification_command(command, trusted=True)
     return list(analysis.parts) if analysis.parts else None
@@ -1985,14 +1935,6 @@ def _normalize_execution_semantics_parts(command: str) -> list[str] | None:
 
 def _verification_family_for_result(command: str) -> str | None:
     return analyze_verification_command(command, trusted=True).command_family
-
-
-def _has_shell_control_flow(command: str) -> bool:
-    analysis = analyze_verification_command(command, trusted=True)
-    return analysis.shell_control_flow in {"unsafe", "pipeline"} or analysis.rejection_reason in {
-        "disallowed_shell_control_flow",
-        "unsafe_pipeline",
-    }
 
 
 def assess_verification_command_execution(
@@ -2399,135 +2341,6 @@ def verify_run_result_to_payload(
     if primary_failure_summary is not None:
         payload["failure_summary"] = primary_failure_summary
     return payload
-
-
-def compact_verification_payload(
-    payload: dict[str, object] | None,
-    *,
-    max_command_results: int = 8,
-    output_preview_chars: int = 240,
-) -> dict[str, object] | None:
-    if not isinstance(payload, dict):
-        return None
-
-    max_results = max(1, int(max_command_results))
-    max_preview_chars = max(1, int(output_preview_chars))
-    raw_results = payload.get("command_results")
-    compact_results: list[dict[str, Any]] = []
-    total_results = 0
-    if isinstance(raw_results, list):
-        total_results = len(raw_results)
-        for item in raw_results[:max_results]:
-            if not isinstance(item, dict):
-                continue
-            preview_text = str(item.get("output_preview") or "")
-            preview, preview_truncated = _truncate_verify_output(
-                preview_text,
-                max_chars=max_preview_chars,
-            )
-            compact_item: dict[str, Any] = {
-                "command": str(item.get("command") or ""),
-                "effective_command": str(
-                    item.get("effective_command") or item.get("command") or ""
-                ),
-                "exit_code": item.get("exit_code"),
-                "ok": item.get("ok"),
-                "real_execution": item.get("real_execution"),
-                "fallback_used": bool(item.get("fallback_used", False)),
-                "output_preview": preview,
-            }
-            if item.get("fallback_reason") is not None:
-                compact_item["fallback_reason"] = str(item.get("fallback_reason") or "")
-            if item.get("non_execution_reason") is not None:
-                compact_item["non_execution_reason"] = str(item.get("non_execution_reason") or "")
-            if item.get("host_launcher_unavailable") is True:
-                compact_item["host_launcher_unavailable"] = True
-            raw_failure_summary = item.get("failure_summary")
-            if isinstance(raw_failure_summary, dict):
-                compact_summary = _compact_failure_summary(raw_failure_summary)
-                if compact_summary:
-                    compact_item["failure_summary"] = compact_summary
-            if preview_truncated or bool(item.get("output_truncated")):
-                compact_item["output_truncated"] = True
-            compact_results.append(compact_item)
-
-    compact_payload: dict[str, object] = {
-        "summary": str(payload.get("summary") or ""),
-        "all_passed": payload.get("all_passed"),
-        "failed_commands": list(payload.get("failed_commands") or []),
-        "failure_category": payload.get("failure_category"),
-        "command_results": compact_results,
-        "command_results_total": total_results,
-        "command_results_truncated": total_results > len(compact_results),
-        "fallback_used": bool(payload.get("fallback_used", False)),
-        "fallback_count": int(payload.get("fallback_count") or 0),
-    }
-    raw_primary_failure = payload.get("primary_failure")
-    if isinstance(raw_primary_failure, dict):
-        compact_primary_failure: dict[str, object] = {}
-        command = str(raw_primary_failure.get("command") or "").strip()
-        effective_command = str(raw_primary_failure.get("effective_command") or "").strip()
-        snippet = _extract_failure_snippet_line(
-            str(raw_primary_failure.get("snippet") or ""),
-            max_chars=max_preview_chars,
-            allow_fallback=True,
-        )
-        if command:
-            compact_primary_failure["command"] = command
-        if effective_command:
-            compact_primary_failure["effective_command"] = effective_command
-        if snippet:
-            compact_primary_failure["snippet"] = snippet
-        if raw_primary_failure.get("output_truncated") is not None:
-            compact_primary_failure["output_truncated"] = bool(
-                raw_primary_failure.get("output_truncated")
-            )
-        if raw_primary_failure.get("fallback_used") is not None:
-            compact_primary_failure["fallback_used"] = bool(
-                raw_primary_failure.get("fallback_used")
-            )
-        if compact_primary_failure:
-            compact_payload["primary_failure"] = compact_primary_failure
-    if payload.get("artifact_path") is not None:
-        compact_payload["artifact_path"] = payload.get("artifact_path")
-    if payload.get("artifact_saved") is not None:
-        compact_payload["artifact_saved"] = bool(payload.get("artifact_saved"))
-    if payload.get("artifact_location") is not None:
-        compact_payload["artifact_location"] = str(payload.get("artifact_location") or "")
-    raw_failure_summary = payload.get("failure_summary")
-    if isinstance(raw_failure_summary, dict):
-        compact_summary = _compact_failure_summary(raw_failure_summary)
-        if compact_summary:
-            compact_payload["failure_summary"] = compact_summary
-    return compact_payload
-
-
-def _compact_failure_summary(summary: dict[str, Any]) -> dict[str, object]:
-    compact: dict[str, object] = {}
-    framework = str(summary.get("framework") or "").strip()
-    primary_error = str(summary.get("primary_error") or "").strip()
-    if framework:
-        compact["framework"] = framework
-    if primary_error:
-        compact["primary_error"] = _clip_verification_failure_snippet(
-            primary_error,
-            max_chars=VERIFICATION_FAILURE_SNIPPET_MAX_CHARS,
-        )
-    for key, limit in (
-        ("failing_tests", 4),
-        ("stack_frames", 6),
-        ("likely_next_files", 8),
-    ):
-        value = summary.get(key)
-        if isinstance(value, list) and value:
-            compact[key] = value[:limit]
-    if summary.get("output_truncated") is not None:
-        compact["output_truncated"] = bool(summary.get("output_truncated"))
-    if summary.get("heuristic") is not None:
-        compact["heuristic"] = bool(summary.get("heuristic"))
-    if summary.get("confidence") is not None:
-        compact["confidence"] = summary.get("confidence")
-    return compact
 
 
 def resolve_verify_artifact_payload(*, root: Path, artifact_path: Path) -> VerifyArtifactPayload:
@@ -3068,6 +2881,10 @@ def resolve_verify_sandbox_mode(cfg: AppConfig) -> str:
         field_name="verify_sandbox.mode",
         default=mode,
     )
+    # Commands and their checks get the same authority.
+    policy = permission_mode_sandbox(cfg)
+    if policy is not None:
+        mode = policy.mode
     mode = _parse_verify_sandbox_mode(
         env_get("ALYSIS_VERIFY_SANDBOX_MODE"),
         field_name="ALYSIS_VERIFY_SANDBOX_MODE",

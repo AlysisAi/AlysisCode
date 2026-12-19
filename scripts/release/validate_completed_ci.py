@@ -29,8 +29,14 @@ OFFICIAL_REPOSITORY = "AlysisAi/AlysisCode"
 CI_WORKFLOW = ".github/workflows/ci.yml"
 FULL_COMMIT = re.compile(r"[0-9a-f]{40}")
 
+TEST_SHARDS = 2
 REQUIRED_JOBS = {
-    *(f"test (ubuntu-latest, py{version})" for version in ("3.11", "3.12", "3.13", "3.14")),
+    # Every shard of every Python version must pass; together they run the whole suite.
+    *(
+        f"test (ubuntu-latest, py{version}, shard {shard} of {TEST_SHARDS})"
+        for version in ("3.12", "3.13", "3.14")
+        for shard in range(1, TEST_SHARDS + 1)
+    ),
     *(
         f"production reliability ({os_name}, py3.12)"
         for os_name in ("ubuntu-latest", "windows-latest", "macos-15")

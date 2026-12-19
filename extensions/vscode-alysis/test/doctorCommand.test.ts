@@ -128,13 +128,13 @@ test("/doctor failure appears in Timeline and Diagnostics with redacted stdio", 
   assert.match(`${failure?.stdout}\n${failure?.stderr}`, /<redacted>/);
 });
 
-test("/doctor keeps a working CLI healthy when Docker is stopped", async () => {
+test("/doctor keeps a working CLI healthy when no sandbox is installed", async () => {
   reset();
   const runtime = new CockpitRuntimeState();
   registerRunDoctorCommand(
     context(),
     { runDoctor: async () => ({
-      stdout: "Docker daemon failed: failed to connect to the docker API at npipe:////./pipe/docker_engine",
+      stdout: "bubblewrap missing bubblewrap (`bwrap`) is not installed.\nAlysis Code needs a safe runner before it can execute tests and shell commands.",
       stderr: "", exitCode: 1
     }) } as any,
     config, output(), statusBar(), runtime
@@ -143,8 +143,8 @@ test("/doctor keeps a working CLI healthy when Docker is stopped", async () => {
   const snapshot = runtime.snapshot();
   assert.equal(snapshot.cliHealth.status, "ok");
   assert.equal(snapshot.sandboxDoctor.status, "failed");
-  assert.match(errors[0], /Start Docker/);
-  assert.doesNotMatch(errors[0], /exit code|npipe|upgrade/);
+  assert.match(errors[0], /command runner is unavailable/);
+  assert.doesNotMatch(errors[0], /exit code|bwrap|upgrade/);
 });
 
 test("/doctor missing sandbox subcommand reports old or incomplete CLI", async () => {

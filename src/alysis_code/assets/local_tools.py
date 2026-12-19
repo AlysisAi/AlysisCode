@@ -48,7 +48,6 @@ class LocalAssetViewer:
         self.execution_deadline = execution_deadline
         self._pending: dict[str, dict[str, Any]] = {}
         self._sensitive_inflight: list[dict[str, Any]] = []
-        self._computer_use_readiness: dict[str, object] | None = None
 
     def status(self) -> dict[str, Any]:
         pillow_ready = importlib.util.find_spec("PIL") is not None
@@ -66,17 +65,6 @@ class LocalAssetViewer:
             "resolution": None
             if pillow_ready and vision_ready
             else "Use a configured model with image-input support and install Pillow. No alternate provider is selected automatically.",
-        }
-        # Only the actual readiness lookup used by this viewer is summarized later.
-        # No request, image, credential or global configuration is consulted there.
-        self._computer_use_readiness = {
-            key: result[key]
-            for key in (
-                "state",
-                "image_decoder_available",
-                "model_supports_vision",
-                "model_capability_source",
-            )
         }
         return result
 

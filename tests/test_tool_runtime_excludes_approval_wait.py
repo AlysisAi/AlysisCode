@@ -113,11 +113,12 @@ def test_tool_elapsed_excludes_approval_wait(
     events = [event for event in surface.tool_end_events if event.name == "fs_write"]
     assert len(events) == 1
     event = events[0]
-    # The human waited ~400ms; the write itself is milliseconds. Pre-fix,
-    # elapsed_ms carried the whole 400ms+.
-    assert event.approval_wait_ms >= 300
-    assert event.elapsed_ms < 300
-    assert event.elapsed_ms >= 0
+    # The wait is reported on its own, exactly as the surface counted it. Had it been counted in
+    # the tool's runtime, elapsed_ms would be at least the wait itself; a millisecond write stays far
+    # below it even on a busy machine, so no fixed bound is needed.
+    assert event.approval_wait_ms == surface.approval_wait_ms_total
+    assert event.approval_wait_ms >= 400
+    assert 0 <= event.elapsed_ms < event.approval_wait_ms
 
 
 def test_tui_surface_accumulates_approval_wait() -> None:

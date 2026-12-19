@@ -231,6 +231,7 @@ def test_connect_tunnels_buffered_bytes_to_pinned_numeric_address() -> None:
         b"GET http://example.test/ HTTP/1.0\r\n\r\n",
         ("127.0.0.1",),
         ("169.254.169.254",),
+        ("168.63.129.16",),
         ("10.0.0.1",),
         (_PUBLIC_V4, "127.0.0.1"),
         ("::ffff:127.0.0.1",),
@@ -356,7 +357,9 @@ def test_local_mode_still_rejects_unspecified_multicast_reserved_and_transition(
     assert dialer.calls == []
 
 
-@pytest.mark.parametrize("address", ["10.0.0.8", "192.168.1.20", "169.254.1.2", "fe80::1"])
+@pytest.mark.parametrize(
+    "address", ["10.0.0.8", "192.168.1.20", "169.254.1.2", "fe80::1", "168.63.129.16"]
+)
 def test_loopback_only_mode_rejects_lan_and_link_local_addresses(address: str) -> None:
     dialer = RecordingDialer()
     with BrowserEgressProxy(
@@ -368,6 +371,23 @@ def test_loopback_only_mode_rejects_lan_and_link_local_addresses(address: str) -
         response = _request(
             proxy,
             b"CONNECT local.test:443 HTTP/1.1\r\nHost: local.test:443\r\n\r\n",
+        )
+    assert response.startswith(b"HTTP/1.1 403")
+    assert dialer.calls == []
+
+
+def test_local_destinations_still_refuse_the_cloud_platform_host_service() -> None:
+    """Azure's host service looks public, but no site lives there: refused even where the
+    browser may reach the person's own network."""
+    dialer = RecordingDialer()
+    with BrowserEgressProxy(
+        resolver=lambda _host, _port: ("168.63.129.16",),
+        dialer=dialer,
+        allow_local_destinations=True,
+    ) as proxy:
+        response = _request(
+            proxy,
+            b"CONNECT host.test:80 HTTP/1.1\r\nHost: host.test:80\r\n\r\n",
         )
     assert response.startswith(b"HTTP/1.1 403")
     assert dialer.calls == []

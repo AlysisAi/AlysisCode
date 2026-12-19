@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .http_env import EnvProxyClient
 from .llm.protocols import (
     ANTHROPIC_MESSAGES_PROTOCOL,
     GEMINI_GENERATE_CONTENT_PROTOCOL,
@@ -210,7 +211,7 @@ def discover_provider_models(
         )
 
     try:
-        with httpx.Client(
+        with EnvProxyClient(
             timeout=float(timeout_s),
             transport=transport,
             follow_redirects=False,

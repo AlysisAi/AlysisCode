@@ -17,6 +17,7 @@ import httpx
 from . import __version__, alysis_cloud
 from .config import load_persisted_profile_keys
 from .feedback_report import FeedbackReportError, _redact_jsonable, sanitize_feedback_text
+from .http_env import EnvProxyClient
 
 MAX_REQUEST_BYTES = 262144
 MAX_DESCRIPTION_CHARS = 8000
@@ -227,7 +228,7 @@ def send_feedback(prepared: PreparedFeedback) -> FeedbackReceipt:
         headers["Authorization"] = f"Bearer {key}"
     try:
         # Never forward account credentials or the report across redirects.
-        with httpx.Client(timeout=15.0, follow_redirects=False) as client:
+        with EnvProxyClient(timeout=15.0, follow_redirects=False) as client:
             with client.stream(
                 "POST",
                 endpoint,

@@ -18,7 +18,7 @@ from ..model_registry import (
     ModelRegistry,
 )
 from .browser import BrowserImageResult
-from .store import LimitReached, encode
+from .store_basics import LimitReached, encode
 
 MAX_IMAGE_BYTES = 1024 * 1024
 PREFIX = "data:image/png;base64,"

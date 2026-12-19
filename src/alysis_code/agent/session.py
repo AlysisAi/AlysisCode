@@ -10,7 +10,6 @@ import subprocess
 import sys
 import threading
 import time
-import traceback
 import warnings
 from _thread import LockType
 from collections import Counter
@@ -48,18 +47,6 @@ from ..compaction.call_policy import compaction_provider_call
 from ..compaction.conversation_compactor import ConversationCompactor
 from ..compaction.settings import resolve_compaction_settings
 from ..compaction.tool_output_offload import ToolOutputOffloader
-from ..computer_use_attribution import measured
-from ..computer_use_diagnostics import (
-    DIAGNOSTIC_ATTRIBUTE,
-    DIAGNOSTIC_CLASSES,
-    DIAGNOSTIC_CODES,
-    computer_use_provider_diagnostic,
-)
-from ..computer_use_platform_policy import (
-    UNAVAILABLE_MESSAGE,
-    computer_use_blocked,
-    mac_w7_computer_use_available,
-)
 from ..config import (
     AppConfig,
     ConfigError,
@@ -80,14 +67,11 @@ from ..crash_diagnostics import (
     build_error_event_fields,
 )
 from ..custom_tools import (
-    CustomToolDiscoveryResult,
     CustomToolSessionState,
-    ProjectToolTrustState,
     build_custom_tool_session_state,
 )
 from ..durable_service_manager import DurableServiceManager
 from ..edit_discipline import EditDisciplineState
-from ..embedded_browser_visual import ComputerUseViewer
 from ..error_text import sanitize_error_text_for_output
 from ..execution_deadline import (
     MINIMUM_FORCED_SUMMARY_SECONDS,
@@ -102,7 +86,7 @@ from ..extensions.activation import (
 )
 from ..extensions.plugin_skills import PluginSkill, active_plugin_skills
 from ..failure_category import FailureCategory, classify_failure_category
-from ..git_safe import build_git_process_env
+from ..git_safe import build_git_cmd, build_git_process_env
 from ..hooks import (
     HOOK_AUDIT_ARTIFACT_PARTS,
     HookDispatcher,
@@ -111,7 +95,6 @@ from ..hooks import (
     load_resolved_hooks_config,
 )
 from ..host_actions import HostActionHandler
-from ..host_images import HostScreenRedactor
 from ..internal_artifacts import (
     ArtifactVisibility,
     mark_message_internal,
@@ -119,13 +102,8 @@ from ..internal_artifacts import (
 )
 from ..llm.base import (
     ChatClient,
-    RequiredToolCallingUnsupportedError,
     count_input_tokens_if_supported,
     effective_tools_for_client,
-    require_omitted_reasoning_display,
-    require_serial_tool_calls,
-    require_stateless_responses,
-    require_tool_calling,
 )
 from ..llm.cache_policy import build_prompt_cache_namespace, derive_prompt_cache_stream_key
 from ..llm.factory import _resolve_base_url, make_llm_client
@@ -138,7 +116,7 @@ from ..llm.openai_compat import OpenAICompatClient as _OpenAICompatClient
 from ..llm.output_limit import planned_output_limit
 from ..llm.protocols import OPENAI_COMPAT_PROTOCOL, get_provider_protocol_capabilities
 from ..llm.provider_limits import provider_retry_snapshot_values
-from ..llm.types import InputTokenCount, LLMUsage, UsageConfidence, UsageSource
+from ..llm.types import InputTokenCount, UsageConfidence, UsageSource
 from ..mcp import github_repository_policy as github_policy
 from ..mcp.config import load_resolved_mcp_config, with_host_servers
 from ..mcp.manager import McpManager, create_mcp_manager
@@ -196,8 +174,12 @@ from ..sandbox_runner import (
     build_shell_runner_from_settings,
     with_closed_stdin,
 )
-from ..sandbox_settings import resolve_shell_sandbox_settings
-from ..service_persistence import PersistentServiceRegistry, pid_alive
+from ..sandbox_settings import (
+    ShellSandboxSettings,
+    cfg_for_permission_mode,
+    permission_mode_of,
+    resolve_shell_sandbox_settings,
+)
 from ..session_store import (
     SessionStore,
     SessionStoreUnavailableError,
@@ -247,24 +229,13 @@ from ..workspace_provisioning import (
     resolve_provisioning_decision,
 )
 from .approval_review import ApprovalReviewer
-from .browser_start import build_browser_start_tool, build_computer_start_tools
 from .cache_keepalive import (
     CacheKeepaliveRequest,
     ParentCacheKeepalive,
     cache_keepalive_unsupported_reason,
 )
-from .computer_use_files import COMPUTER_USE_FILE_TOOL_NAMES
-from .computer_use_tools import (
-    COMPUTER_USE_TOOL_NAMES,
-    COMPUTER_USE_VERIFICATION_TOOL_NAMES,
-    ComputerUseHostRequest,
-    build_computer_use_tools,
-    reset_computer_use_snapshot_binding,
-)
-from .computer_use_upload_objectives import UploadObjectiveBinding, capture_upload_objective
-from .computer_use_uploads import COMPUTER_USE_UPLOAD_TOOL_NAMES
 from .empty_response_stall import EmptyResponseStallTracker
-from .errors import AgentRuntimeError, SessionWorkdirError
+from .errors import SessionWorkdirError
 from .finish_evidence import FinishEvidence
 from .llm_calls import (
     TOOL_CONTEXT_MESSAGE_KEY,
@@ -284,11 +255,11 @@ from .prompt_context import (
     _workspace_binding_context_message,
     _workspace_relpath_for_path,
     _WorkspaceGroundingDescriptor,
+    describe_session_shell,
     prepare_session_prompt_context,
     resolve_session_active_workdir_path,
     resolve_session_active_workdir_relpath,
     resolve_workdir_relpath_within_workspace,
-    scrub_ephemeral_host_images,
     set_session_active_workdir,
 )
 from .read_ledger import SessionReadLedger
@@ -343,7 +314,7 @@ def _build_workspace_trust_prompt(
         decision = surface.request_approval(
             ApprovalRequest(
                 kind="workspace_trust",
-                reason="Trust this workspace's plugin enable/disable overrides?",
+                reason="This project turns plugins on or off for you",
                 preview=preview,
                 files=[request.repo_root],
                 metadata=request.model_dump(mode="json"),
@@ -457,9 +428,11 @@ def _git_branch(root: Path) -> str:
 
 
 def _git_is_dirty(root: Path) -> bool:
+    # Status can rewrite the index, which runs the project's hooks.
+    command = build_git_cmd(root, ["status", "--porcelain"])
     try:
         proc = subprocess.run(
-            ["git", "-C", os.fspath(root), "status", "--porcelain"],
+            command,
             check=False,
             capture_output=True,
             env=build_git_process_env(),
@@ -574,471 +547,6 @@ def _add_event_diagnostics(
     return payload
 
 
-_PROTECTED_COMPUTER_USE_FAILURE_MESSAGE = (
-    "Computer Use stopped because the protected provider or host request failed."
-)
-_SCRUBBED_EXCEPTION_MESSAGE = "[redacted: protected Computer Use failure]"
-
-
-def _protected_computer_use_failure(error: BaseException) -> BaseException:
-    """Return a payload-free replacement while preserving control-flow semantics."""
-
-    if isinstance(error, BaseExceptionGroup):
-        for nested in error.exceptions:
-            control_flow = _protected_control_flow_exception(nested)
-            if control_flow is not None:
-                return _protected_computer_use_failure(control_flow)
-    if isinstance(error, CooperativeCancellationError):
-        try:
-            return type(error)("cancelled_by_user")
-        except BaseException:  # noqa: BLE001 - concrete bridge cancellation types vary
-            return CooperativeCancellationError("cancelled_by_user")
-    if isinstance(error, KeyboardInterrupt):
-        return KeyboardInterrupt()
-    if isinstance(error, SystemExit):
-        code = error.code if isinstance(error.code, int | None) else 1
-        return SystemExit(code)
-    if isinstance(error, GeneratorExit):
-        return GeneratorExit()
-    if not isinstance(error, Exception):
-        try:
-            replacement = type(error)()
-        except BaseException:  # noqa: BLE001 - custom cancellation types vary
-            replacement = None
-        if isinstance(replacement, BaseException):
-            return replacement
-    replacement = AgentRuntimeError(_PROTECTED_COMPUTER_USE_FAILURE_MESSAGE)
-    setattr(replacement, DIAGNOSTIC_ATTRIBUTE, computer_use_provider_diagnostic(error))
-    return replacement
-
-
-def _protected_control_flow_exception(error: BaseException) -> BaseException | None:
-    """Find a cancellation/control-flow signal, including inside exception groups."""
-
-    if isinstance(
-        error,
-        (CooperativeCancellationError, KeyboardInterrupt, SystemExit, GeneratorExit),
-    ):
-        return error
-    if isinstance(error, BaseExceptionGroup):
-        for nested in error.exceptions:
-            control_flow = _protected_control_flow_exception(nested)
-            if control_flow is not None:
-                return control_flow
-    if not isinstance(error, Exception):
-        return error
-    return None
-
-
-def _scrub_sensitive_transport_carrier(
-    carrier: object | None,
-    *,
-    seen: set[int],
-) -> None:
-    """Best-effort zeroization for HTTP request/response objects on error paths."""
-
-    if carrier is None or isinstance(carrier, (str, bytes, int, float, bool)):
-        return
-    carrier_id = id(carrier)
-    if carrier_id in seen:
-        return
-    seen.add(carrier_id)
-
-    for linked_name in ("request", "response"):
-        try:
-            linked = getattr(carrier, linked_name, None)
-        except BaseException:  # noqa: BLE001 - cleanup must remain best effort
-            linked = None
-        if linked is not carrier:
-            try:
-                _scrub_sensitive_transport_carrier(linked, seen=seen)
-            except BaseException:  # noqa: BLE001 - zeroization must not escape
-                pass
-
-    for content_name in ("_content", "_body"):
-        try:
-            if hasattr(carrier, content_name):
-                setattr(carrier, content_name, b"")
-        except BaseException:  # noqa: BLE001 - third-party transports vary
-            pass
-
-    try:
-        stream = getattr(carrier, "stream", None)
-    except BaseException:  # noqa: BLE001 - third-party transports vary
-        stream = None
-    if stream is not None:
-        try:
-            if hasattr(stream, "_stream"):
-                stream._stream = b""
-        except BaseException:  # noqa: BLE001 - third-party transports vary
-            pass
-        try:
-            if hasattr(stream, "_content"):
-                stream._content = b""
-        except BaseException:  # noqa: BLE001 - third-party transports vary
-            pass
-
-    for mapping_name in ("headers", "extensions"):
-        try:
-            mapping = getattr(carrier, mapping_name, None)
-            clear = getattr(mapping, "clear", None)
-            if callable(clear):
-                clear()
-        except BaseException:  # noqa: BLE001 - third-party transports vary
-            pass
-
-    try:
-        url = getattr(carrier, "url", None)
-        copy_with = getattr(url, "copy_with", None)
-        if callable(copy_with):
-            carrier.url = copy_with(
-                username=None,
-                password=None,
-                path="/",
-                query=None,
-                fragment=None,
-            )
-    except BaseException:  # noqa: BLE001 - URL implementations vary
-        pass
-
-
-def _detach_sensitive_exception(error: BaseException) -> None:
-    """Clear BaseException-owned state without invoking subclass overrides."""
-
-    # Several built-in exceptions retain payloads in C-level slots independent
-    # from ``BaseException.args`` and ``__dict__``. Zeroize those carriers only
-    # after the payload-free outward replacement has been created.
-    slot_values: tuple[tuple[str, object], ...] = ()
-    if isinstance(error, SystemExit):
-        slot_values = (("code", 1),)
-    elif isinstance(error, UnicodeDecodeError):
-        slot_values = (
-            ("encoding", "utf-8"),
-            ("object", b""),
-            ("start", 0),
-            ("end", 0),
-            ("reason", _SCRUBBED_EXCEPTION_MESSAGE),
-        )
-    elif isinstance(error, (UnicodeEncodeError, UnicodeTranslateError)):
-        slot_values = (
-            ("encoding", "utf-8"),
-            ("object", ""),
-            ("start", 0),
-            ("end", 0),
-            ("reason", _SCRUBBED_EXCEPTION_MESSAGE),
-        )
-    elif isinstance(error, StopIteration):
-        slot_values = (("value", None),)
-    elif isinstance(error, OSError):
-        slot_values = (
-            ("filename", None),
-            ("filename2", None),
-            ("strerror", _SCRUBBED_EXCEPTION_MESSAGE),
-        )
-    elif isinstance(error, SyntaxError):
-        slot_values = (
-            ("msg", _SCRUBBED_EXCEPTION_MESSAGE),
-            ("filename", None),
-            ("text", None),
-        )
-    elif isinstance(error, ImportError):
-        slot_values = (
-            ("msg", _SCRUBBED_EXCEPTION_MESSAGE),
-            ("name", None),
-            ("path", None),
-        )
-    elif isinstance(error, AttributeError):
-        slot_values = (("name", None), ("obj", None))
-    elif isinstance(error, NameError):
-        slot_values = (("name", None),)
-    for attribute, value in slot_values:
-        try:
-            BaseException.__setattr__(error, attribute, value)
-        except BaseException:  # noqa: BLE001 - zeroization must not escape
-            pass
-    # User-defined exception subclasses can retain independent payloads in
-    # ``__slots__`` even after args/dict/traceback detachment. Best-effort
-    # overwrite every declared custom slot without invoking subclass setters.
-    try:
-        error_type_mro = type(error).__mro__
-    except BaseException:  # noqa: BLE001 - hostile metaclasses must not escape
-        error_type_mro = ()
-    for error_type in error_type_mro:
-        try:
-            declared_slots = vars(error_type).get("__slots__", ())
-        except BaseException:  # noqa: BLE001 - cleanup must remain best effort
-            declared_slots = ()
-        if isinstance(declared_slots, str):
-            declared_slots = (declared_slots,)
-        if not isinstance(declared_slots, (tuple, list)):
-            continue
-        for slot_name in declared_slots:
-            if not isinstance(slot_name, str) or slot_name in {"__dict__", "__weakref__"}:
-                continue
-            if slot_name.startswith("__") and not slot_name.endswith("__"):
-                owner_name = error_type.__name__.lstrip("_")
-                slot_name = f"_{owner_name}{slot_name}"
-            try:
-                BaseException.__setattr__(error, slot_name, None)
-            except BaseException:  # noqa: BLE001 - extension slots can be typed/read-only
-                pass
-    try:
-        current_traceback = BaseException.__getattribute__(error, "__traceback__")
-        if current_traceback is not None:
-            traceback.clear_frames(current_traceback)
-    except BaseException:  # noqa: BLE001 - zeroization must not escape
-        pass
-    for attribute, value in (
-        ("args", (_SCRUBBED_EXCEPTION_MESSAGE,)),
-        ("__traceback__", None),
-        ("__cause__", None),
-        ("__context__", None),
-    ):
-        try:
-            BaseException.__setattr__(error, attribute, value)
-        except BaseException:  # noqa: BLE001 - zeroization must not escape
-            pass
-
-
-def _scrub_sensitive_exception_chain(error: BaseException) -> None:
-    """Detach tracebacks and sensitive transport state from an exception graph."""
-
-    pending: list[BaseException] = [error]
-    seen_exceptions: set[int] = set()
-    seen_carriers: set[int] = set()
-    while pending:
-        current = pending.pop()
-        current_id = id(current)
-        if current_id in seen_exceptions:
-            continue
-        seen_exceptions.add(current_id)
-
-        try:
-            cause = BaseException.__getattribute__(current, "__cause__")
-            context = BaseException.__getattribute__(current, "__context__")
-            if isinstance(cause, BaseException):
-                pending.append(cause)
-            if isinstance(context, BaseException):
-                pending.append(context)
-
-            try:
-                nested = getattr(current, "exceptions", ())
-            except BaseException:  # noqa: BLE001 - custom properties vary
-                nested = ()
-            if isinstance(nested, tuple):
-                pending.extend(item for item in nested if isinstance(item, BaseException))
-
-            try:
-                state = BaseException.__getattribute__(current, "__dict__")
-            except BaseException:  # noqa: BLE001 - custom exceptions vary
-                state = {}
-            state_values = tuple(state.values()) if isinstance(state, dict) else ()
-            for value in state_values:
-                if isinstance(value, BaseException):
-                    pending.append(value)
-                    continue
-                if isinstance(value, dict):
-                    nested_values = tuple(value.values())
-                    pending.extend(
-                        item for item in nested_values if isinstance(item, BaseException)
-                    )
-                    try:
-                        value.clear()
-                    except BaseException:  # noqa: BLE001 - best-effort cleanup
-                        pass
-
-            for carrier_name in ("request", "response"):
-                try:
-                    carrier = getattr(current, carrier_name, None)
-                except BaseException:  # noqa: BLE001 - custom properties vary
-                    carrier = None
-                try:
-                    _scrub_sensitive_transport_carrier(carrier, seen=seen_carriers)
-                except BaseException:  # noqa: BLE001 - zeroization must not escape
-                    pass
-
-            try:
-                state.clear()
-            except BaseException:  # noqa: BLE001 - best-effort cleanup
-                pass
-        except BaseException:  # noqa: BLE001 - zeroization must not escape
-            pass
-        finally:
-            _detach_sensitive_exception(current)
-
-
-_OMIT_SENSITIVE_IMAGE_PART = object()
-
-
-def _without_sensitive_image_parts(value: Any) -> Any:
-    if isinstance(value, dict):
-        if value.get("type") == "image_url":
-            return _OMIT_SENSITIVE_IMAGE_PART
-        cleaned: dict[Any, Any] = {}
-        for key, item in value.items():
-            clean_item = _without_sensitive_image_parts(item)
-            if clean_item is not _OMIT_SENSITIVE_IMAGE_PART:
-                cleaned[key] = clean_item
-        return cleaned
-    if isinstance(value, list):
-        cleaned_items = (_without_sensitive_image_parts(item) for item in value)
-        return [item for item in cleaned_items if item is not _OMIT_SENSITIVE_IMAGE_PART]
-    if isinstance(value, tuple):
-        cleaned_items = (_without_sensitive_image_parts(item) for item in value)
-        return tuple(item for item in cleaned_items if item is not _OMIT_SENSITIVE_IMAGE_PART)
-    return value
-
-
-def _sanitized_sensitive_message_history(
-    value: Any,
-    *,
-    redactor: HostScreenRedactor | None,
-) -> list[dict[str, Any]] | None:
-    if not isinstance(value, list):
-        return None
-    try:
-        active_redactor = redactor if redactor is not None else HostScreenRedactor()
-        redacted = active_redactor.redact_value(value)
-        without_images = _without_sensitive_image_parts(redacted)
-        if not isinstance(without_images, list):
-            return None
-        return [item for item in without_images if isinstance(item, dict)]
-    except BaseException:  # noqa: BLE001 - zeroization must not escape
-        return None
-
-
-def _overwrite_sensitive_message_aliases(
-    original: Any,
-    sanitized: list[dict[str, Any]],
-) -> None:
-    if not isinstance(original, list):
-        return
-    original_messages = [item for item in original if isinstance(item, dict)]
-    for original_message, safe_message in zip(original_messages, sanitized, strict=False):
-        try:
-            original_message.clear()
-            original_message.update(copy.deepcopy(safe_message))
-        except BaseException:  # noqa: BLE001 - zeroization must not escape
-            try:
-                original_message.clear()
-            except BaseException:  # noqa: BLE001 - zeroization must not escape
-                pass
-
-
-def _force_revoke_sensitive_session_state(
-    session: Any,
-    *,
-    redactor: HostScreenRedactor | None,
-) -> None:
-    """Fail-closed revocation used when a protected turn cannot exit cleanly."""
-
-    try:
-        session_state = object.__getattribute__(session, "__dict__")
-    except BaseException:  # noqa: BLE001 - zeroization must not escape
-        return
-    if not isinstance(session_state, dict):
-        return
-
-    try:
-        original_messages = session_state.get("messages")
-        original_startup_messages = session_state.get("startup_messages")
-        safe_startup_messages = _sanitized_sensitive_message_history(
-            original_startup_messages,
-            redactor=redactor,
-        )
-        safe_messages = _sanitized_sensitive_message_history(
-            original_messages,
-            redactor=redactor,
-        )
-        if safe_startup_messages is None:
-            safe_startup_messages = []
-        if safe_messages is None:
-            safe_messages = copy.deepcopy(safe_startup_messages)
-        _overwrite_sensitive_message_aliases(
-            original_startup_messages,
-            safe_startup_messages,
-        )
-        _overwrite_sensitive_message_aliases(original_messages, safe_messages)
-        session_state["startup_messages"] = safe_startup_messages
-        session_state["messages"] = safe_messages
-        if isinstance(original_startup_messages, list):
-            original_startup_messages.clear()
-        if isinstance(original_messages, list):
-            original_messages.clear()
-        if not any(
-            message.get("role") == "system" and bool(message.get("content"))
-            for message in safe_messages
-        ):
-            session_state["sensitive_session_poisoned"] = True
-    except BaseException:  # noqa: BLE001 - zeroization must not escape
-        session_state["startup_messages"] = []
-        session_state["messages"] = []
-        session_state["sensitive_session_poisoned"] = True
-
-    try:
-        pending = session_state.get("_alysis_ephemeral_host_image_messages")
-        session_state["_alysis_ephemeral_host_image_messages"] = []
-        if isinstance(pending, list):
-            for item in tuple(pending):
-                if not isinstance(item, tuple) or len(item) != 2:
-                    continue
-                pending_message = item[0]
-                safe_pending = _sanitized_sensitive_message_history(
-                    [pending_message],
-                    redactor=redactor,
-                )
-                if safe_pending is not None:
-                    _overwrite_sensitive_message_aliases([pending_message], safe_pending)
-            pending.clear()
-    except BaseException:  # noqa: BLE001 - zeroization must not escape
-        pass
-
-    try:
-        cache_state = session_state.get("host_screen_client_cache_state")
-        session_state["host_screen_client_cache_state"] = None
-        if isinstance(cache_state, tuple) and len(cache_state) == 2:
-            original_values = cache_state[1]
-            if isinstance(original_values, dict):
-                original_values.clear()
-    except BaseException:  # noqa: BLE001 - zeroization must not escape
-        pass
-
-    try:
-        session_redactor = session_state.get("host_screen_redactor")
-        session_state["host_screen_redactor"] = None
-        for active_redactor in (redactor, session_redactor):
-            try:
-                redactor_state = object.__getattribute__(active_redactor, "__dict__")
-                if isinstance(redactor_state, dict):
-                    for field_name in ("_paths", "_payloads"):
-                        values = redactor_state.get(field_name)
-                        if isinstance(values, set):
-                            values.clear()
-                        redactor_state[field_name] = set()
-            except BaseException:  # noqa: BLE001 - zeroization must not escape
-                pass
-    except BaseException:  # noqa: BLE001 - zeroization must not escape
-        pass
-
-    try:
-        store = session_state.get("store")
-        store_state = object.__getattribute__(store, "__dict__")
-        if isinstance(store_state, dict):
-            store_state["_transient_payload_redactor"] = None
-    except BaseException:  # noqa: BLE001 - zeroization must not escape
-        pass
-
-    try:
-        tools = session_state.get("tools")
-        tools_state = object.__getattribute__(tools, "__dict__")
-        binding = tools_state.get("_snapshot_binding") if isinstance(tools_state, dict) else None
-        binding_state = object.__getattribute__(binding, "__dict__")
-        if isinstance(binding_state, dict):
-            binding_state["snapshot_id"] = None
-    except BaseException:  # noqa: BLE001 - zeroization must not escape
-        pass
-
-
 @dataclass
 class AgentSession:
     cfg: AppConfig
@@ -1131,7 +639,6 @@ class AgentSession:
     mcp_manager: McpManager | None = None
     terminal_manager: TerminalManager | None = None
     durable_service_manager: DurableServiceManager | None = None
-    persistent_service_registry: PersistentServiceRegistry | None = None
     edit_discipline: EditDisciplineState | None = None
     managed_browser_service: ManagedBrowserService | None = None
     managed_browser_owner_id: str | None = None
@@ -1142,8 +649,12 @@ class AgentSession:
     api_key_source: str = "missing"
     shell_runner: Any | None = None
     # The shell shell_run uses, as <environment_context> names it ("cmd.exe (host)",
-    # "sh (Docker sandbox)", ...). Set with the runner; neither changes during a session.
+    # "sh (bwrap sandbox)", ...). Set with the runner; both change only when a mode switch
+    # changes where commands run (see prepare_session_execution).
     shell_environment: str | None = None
+    # What the session's own runners were built from. None when the host supplied the runner
+    # or the session never runs commands on this computer.
+    command_sandbox_settings: ShellSandboxSettings | None = None
     no_log: bool = False
     non_interactive: bool = False
     one_shot_execution: bool = False
@@ -1247,13 +758,6 @@ class AgentSession:
     crash_diagnostics: CrashDiagnosticLogger | None = None
     crash_diagnostic_log_path: str | None = None
     process_group_registry: ProcessGroupRegistry | None = None
-    host_screen_redactor: HostScreenRedactor | None = None
-    host_screen_client_cache_state: tuple[Any, dict[str, Any]] | None = None
-    sensitive_media: bool = False
-    # Retain the original distinction between answer-only host context and an
-    # installed protected tool surface; losing all tools must not downgrade CU.
-    _sensitive_tool_surface_required: bool = field(default=False, init=False, repr=False)
-    sensitive_session_poisoned: bool = False
     # Empty-response handling is budgeted per session, not per turn: two failed
     # recovery cycles mean the endpoint is not answering, and re-spending the
     # budget every turn would reintroduce the unbounded retrying this bounds.
@@ -1280,7 +784,6 @@ class AgentSession:
         return "deliver the requested analysis or report"
 
     def __post_init__(self) -> None:
-        self._sensitive_tool_surface_required = self.sensitive_media and bool(self.tools)
         self._bind_provider_retry_observer(self.client)
         if self.subagent_coordinator is None and self.child_scheduler is None:
             # Compatibility for callers that construct AgentSession directly
@@ -1405,48 +908,6 @@ class AgentSession:
         except Exception:  # noqa: BLE001 - diagnostics must not break a provider.
             pass
 
-    def activate_host_screen_redactor(self, redactor: HostScreenRedactor) -> None:
-        self.host_screen_redactor = redactor
-        self.store.set_transient_payload_redactor(redactor.redact_value)
-
-    def redact_host_screen_value(self, value: Any) -> Any:
-        redactor = self.host_screen_redactor
-        return redactor.redact_value(value) if redactor is not None else value
-
-    def clear_host_screen_redactor(self) -> None:
-        try:
-            self.store.set_transient_payload_redactor(None)
-        finally:
-            self.host_screen_redactor = None
-
-    def disable_host_screen_client_cache(self) -> None:
-        client = self.client
-        disabled_values = {
-            "prompt_cache_key": None,
-            "prompt_cache_retention": None,
-            "prompt_cache_policy_metadata": None,
-            "prompt_cache_request_field_values": {},
-            "prompt_cache_control_enabled": False,
-            "explicit_cached_content_enabled": False,
-            "session_id": None,
-        }
-        original: dict[str, Any] = {}
-        for name, disabled_value in disabled_values.items():
-            if not hasattr(client, name):
-                continue
-            original[name] = copy.deepcopy(getattr(client, name))
-            setattr(client, name, disabled_value)
-        self.host_screen_client_cache_state = (client, original)
-
-    def restore_host_screen_client_cache(self) -> None:
-        state = self.host_screen_client_cache_state
-        self.host_screen_client_cache_state = None
-        if state is None:
-            return
-        client, original = state
-        for name, value in original.items():
-            setattr(client, name, value)
-
     def _reap_tracked_process_groups(self, *, event: ReapEvent) -> None:
         """Terminate or report the process groups this session's runner started.
 
@@ -1503,14 +964,6 @@ class AgentSession:
         chat_endpoint = getattr(self, "chat_endpoint", None)
         if chat_endpoint is not None:
             chat_endpoint.close()
-        entry = getattr(self, "resolved_entry", None)
-        if entry is not None:
-            entry.retire("computer_start_owner_invalid")
-        if any(
-            tool.metadata.get("computer_window_selection_v1") is True
-            for tool in self.tools.values()
-        ):
-            reset_computer_use_snapshot_binding(self.tools)
         self._reap_tracked_process_groups(event=ReapEvent.SESSION_CLOSE)
         if self.cache_keepalive is not None:
             self.cache_keepalive.close()
@@ -1649,7 +1102,7 @@ class AgentSession:
                 self.store.close()
 
     def _hook_warning(self, message: str, *, code: str = "hook_warning") -> None:
-        clean = str(self.redact_host_screen_value(message) or "").strip()
+        clean = str(message or "").strip()
         if not clean:
             return
         self.store.append("warning", {"warning": code, "message": clean})
@@ -1678,7 +1131,7 @@ class AgentSession:
         return result
 
     def _hook_notice(self, message: str) -> None:
-        clean = str(self.redact_host_screen_value(message) or "").strip()
+        clean = str(message or "").strip()
         if not clean:
             return
         self.store.append("hook_notice", {"message": clean})
@@ -1707,7 +1160,7 @@ class AgentSession:
         appended_count = 0
         for role, messages in (("system", system_messages), ("user", user_messages)):
             for raw_message in messages:
-                text = str(self.redact_host_screen_value(raw_message) or "").strip()
+                text = str(raw_message or "").strip()
                 if not text:
                     continue
                 message: dict[str, Any] = {"role": role, "content": text}
@@ -1896,63 +1349,6 @@ class AgentSession:
         try:
             tool_list = effective_tools_for_client(client, tool_list)
             usage = getattr(response, "usage", None)
-            if self.sensitive_media and usage is not None:
-
-                def _non_negative_usage_int(name: str) -> int | None:
-                    value = getattr(usage, name, None)
-                    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                        return None
-                    return value
-
-                def _non_negative_usage_float(name: str) -> float | None:
-                    value = getattr(usage, name, None)
-                    if isinstance(value, bool) or not isinstance(value, int | float):
-                        return None
-                    parsed = float(value)
-                    return parsed if parsed >= 0 and parsed < float("inf") else None
-
-                source = getattr(usage, "source", UsageSource.PROVIDER_RESPONSE)
-                if not isinstance(source, UsageSource):
-                    source = UsageSource.PROVIDER_RESPONSE
-                confidence = getattr(usage, "confidence", UsageConfidence.REPORTED)
-                if not isinstance(confidence, UsageConfidence):
-                    confidence = UsageConfidence.REPORTED
-                # Computer Use accounting retains only provider-independent
-                # numeric totals. Provider model labels, arbitrary raw usage
-                # maps (including their keys), and currency strings are an
-                # unnecessary durable channel for snapshot-derived content.
-                usage = LLMUsage(
-                    prompt_tokens=_non_negative_usage_int("prompt_tokens"),
-                    completion_tokens=_non_negative_usage_int("completion_tokens"),
-                    total_tokens=_non_negative_usage_int("total_tokens"),
-                    cached_prompt_tokens=_non_negative_usage_int("cached_prompt_tokens"),
-                    input_tokens_uncached=_non_negative_usage_int("input_tokens_uncached"),
-                    input_tokens_uncached_derived=bool(
-                        getattr(usage, "input_tokens_uncached_derived", False)
-                    ),
-                    cache_read_input_tokens=_non_negative_usage_int("cache_read_input_tokens"),
-                    cache_creation_input_tokens=_non_negative_usage_int(
-                        "cache_creation_input_tokens"
-                    ),
-                    cache_creation_5m_input_tokens=_non_negative_usage_int(
-                        "cache_creation_5m_input_tokens"
-                    ),
-                    cache_creation_1h_input_tokens=_non_negative_usage_int(
-                        "cache_creation_1h_input_tokens"
-                    ),
-                    reasoning_tokens=_non_negative_usage_int("reasoning_tokens"),
-                    provider_cost_usd=_non_negative_usage_float("provider_cost_usd"),
-                    provider_cost_currency=None,
-                    raw_provider_usage=None,
-                    source=source,
-                    confidence=confidence,
-                    output_includes_reasoning=bool(
-                        getattr(usage, "output_includes_reasoning", True)
-                    ),
-                    total_includes_reasoning=bool(getattr(usage, "total_includes_reasoning", True)),
-                    input_tokens_scope=getattr(usage, "input_tokens_scope", "request"),
-                    initial_prompt_tokens=_non_negative_usage_int("initial_prompt_tokens"),
-                )
             provider_reading = None
             if operation in {"main_llm", "context_overflow_retry", "forced_final_summary_llm"}:
                 provider_reading = capture_provider_usage(usage, client=client)
@@ -1970,12 +1366,7 @@ class AgentSession:
             prompt_token_confidence = str(
                 usage_context.get("api_usage_confidence") or UsageConfidence.REPORTED.value
             )
-            # Protected Computer Use must remain promptly stoppable after the
-            # main provider response. A provider-specific count endpoint is
-            # optional accounting and can otherwise start a second blocking
-            # network request after the response cancellation checkpoint.
-            # Keep the local estimator for sensitive turns instead.
-            if prompt_tokens is None and not self.sensitive_media:
+            if prompt_tokens is None:
                 try:
                     counted_input = count_input_tokens_if_supported(
                         client=client,
@@ -2012,11 +1403,7 @@ class AgentSession:
             usage_record = build_usage_record(
                 role=role_override or self.usage_role,
                 requested_model=getattr(client, "model", None) or self.client.model,
-                response_model=(
-                    getattr(client, "model", None) or self.client.model
-                    if self.sensitive_media
-                    else getattr(response, "response_model", None)
-                ),
+                response_model=getattr(response, "response_model", None),
                 messages=list(messages or []),
                 response_content=str(getattr(response, "content", "") or ""),
                 response_tool_calls=response_tool_calls,
@@ -2235,7 +1622,7 @@ class AgentSession:
         rewrite_payload = None
         # Owls receive their language preference before composing the answer.
         # A rewrite here would change the reviewed draft after the check.
-        if allow_language_rewrite and not self.sensitive_media and not self.owl_turn_updates:
+        if allow_language_rewrite and not self.owl_turn_updates:
             emitted_text, rewrite_payload = _rewrite_final_summary_for_language(
                 client=self.client,
                 final_text=emitted_text,
@@ -2244,9 +1631,6 @@ class AgentSession:
                 explicit_language_override=explicit_language_override,
                 record_usage=lambda **kw: self._record_llm_usage(client=self.client, **kw),
             )
-        # The protected provider already received the explicit language
-        # directive. Starting a second provider request here would make Stop
-        # non-interruptible after the Computer Use work itself has completed.
         if rewrite_payload is not None:
             self.store.append("final_summary_rewrite", rewrite_payload)
         # Host verdicts and artifact identity are appended after any model
@@ -2301,11 +1685,7 @@ class AgentSession:
                 kind=internal_fallback_kind or "forced_final_summary_fallback",
             )
         extra_payload: dict[str, Any] | None = None
-        if (
-            internal_fallback
-            or PROVIDER_METADATA_KEY in history_message
-            or (self.sensitive_media and assistant_response is not None)
-        ):
+        if internal_fallback or PROVIDER_METADATA_KEY in history_message:
             extra_payload = {"message": history_message}
         if internal_fallback:
             extra_payload = {
@@ -2741,7 +2121,6 @@ class AgentSession:
         exit_code: int | None,
         reason: str,
         terminal: bool = True,
-        trusted_entry_blocked: bool = False,
         provider_diagnostic: str | None = None,
     ) -> dict[str, Any]:
         state = self._turn_execution_state
@@ -2761,13 +2140,8 @@ class AgentSession:
             task_id=task_id,
             state=state_payload,
             terminal=terminal,
-            trusted_entry_blocked=trusted_entry_blocked,
         )
-        if (
-            provider_diagnostic
-            and record["outcome"] == "provider_failure"
-            and not self.sensitive_media
-        ):
+        if provider_diagnostic and record["outcome"] == "provider_failure":
             record["provider_diagnostic"] = provider_diagnostic
         record["session_id"] = self.store.session_id
         record["runtime_kind"] = self.runtime_kind.value
@@ -2814,20 +2188,7 @@ class AgentSession:
             error = failure if failure is not None else cleanup_failures[-1]
             if not terminal.get("terminal"):
                 finish["status"] = "exception"
-            diagnostic = getattr(error, DIAGNOSTIC_ATTRIBUTE, None)
-            error_class = getattr(diagnostic, "error_class", None) or type(error).__name__
-            finish["exception_type"] = (
-                error_class
-                if type(error_class) is str and error_class in DIAGNOSTIC_CLASSES
-                else "UnknownError"
-            )
-            if not self.sensitive_media:
-                finish["exception_type"] = type(error).__name__
-            code = getattr(diagnostic, "code", None) or getattr(
-                error, "computer_use_error_code", None
-            )
-            if isinstance(code, str) and code in DIAGNOSTIC_CODES:
-                finish["error_code"] = code
+            finish["exception_type"] = type(error).__name__
         state = self._turn_execution_state
         running_unknown = False
         try:
@@ -2836,19 +2197,11 @@ class AgentSession:
                 if self.terminal_manager
                 else []
             )
-            services = []
-            if self.persistent_service_registry:
-                for service in self.persistent_service_registry.records():
-                    if self.durable_service_manager:
-                        if self.durable_service_manager.is_running(service.service_id):
-                            services.append(service.service_id)
-                    elif pid_alive(service.pid):
-                        services.append(service.service_id)
             registry = getattr(self.child_scheduler, "registry", None)
             children = registry.snapshot() if registry is not None else {}
         except Exception:
             logging.getLogger(__name__).warning("Finish evidence process observations unavailable")
-            processes, services, children = [], [], {}
+            processes, children = [], {}
             running_unknown = True
         touched = getattr(state, "turn_touched_repo_paths", set())
         record = recorder.close(
@@ -2857,10 +2210,8 @@ class AgentSession:
             created_paths=getattr(state, "agent_created_paths", set()) & touched,
             artifact_checks=getattr(state, "artifact_check_observations", ()),
             processes=[p.process_id for p in processes],
-            persistent_services=services,
             process_started_alive=running_unknown
-            or any(p.started_at_wall >= started for p in processes)
-            or bool(set(services) & getattr(state, "turn_started_service_ids", set())),
+            or any(p.started_at_wall >= started for p in processes),
             child_runs=[
                 k
                 for k, v in children.items()
@@ -2883,23 +2234,6 @@ class AgentSession:
         task_relation: str | None = None,
     ) -> int:
         new_task_instruction(self, instruction, task_relation, chat_only=chat_only)
-
-        def _terminal_evidence(origin: str, outcome: str) -> None:
-            from .turn.core import _finish_computer_use_evidence
-
-            _finish_computer_use_evidence(self, origin=origin, outcome=outcome)
-
-        entry = getattr(self, "resolved_entry", None)
-        if entry is not None and entry.retired is not None:
-            # A capture belongs to one turn. Later ordinary work keeps its
-            # normal client, but cannot reuse or advertise the retired V tool.
-            self.tools.pop("computer_start_resolved_v1", None)
-            self.tool_list = [
-                tool
-                for tool in self.tool_list
-                if (tool.get("name") or tool.get("function", {}).get("name"))
-                != "computer_start_resolved_v1"
-            ]
 
         self._turn_execution_state = None
         self.stop_reason = None
@@ -2988,11 +2322,7 @@ class AgentSession:
         self._turn_owner_thread_id = turn_thread_id
         self._bind_provider_retry_observer(self.client)
         result: int | None = None
-        protected_failure: BaseException | None = None
 
-        # A native snapshot is a short-lived capability for one turn only. Revoke any
-        # residue before entering the provider loop, then again at the single cleanup
-        # boundary shared by success, cancellation, and exceptional exits.
         def _execute_turn() -> int:
             interrupted = False
             try:
@@ -3009,7 +2339,6 @@ class AgentSession:
                     **({"task_relation": task_relation} if task_relation is not None else {}),
                 )
             except KeyboardInterrupt:
-                _terminal_evidence("cancel", "cancelled")
                 interrupted = True
                 self._record_task_outcome(exit_code=130, reason="cancelled_by_user")
                 # Interactive Esc/Ctrl-C uses KeyboardInterrupt for its established
@@ -3038,9 +2367,6 @@ class AgentSession:
                 )
                 raise
             except CooperativeCancellationError as exc:
-                _terminal_evidence(
-                    "deadline" if is_budget_cancellation(exc) else "cancel", "cancelled"
-                )
                 interrupted = True
                 # The budget watchdog cancels through the same cooperative channel a
                 # user does, so the two are told apart by reason. A budget stop is a
@@ -3054,12 +2380,10 @@ class AgentSession:
                     raise KeyboardInterrupt(str(exc)) from None
                 if not is_budget_cancellation(exc):
                     self._record_task_outcome(exit_code=130, reason="cancelled")
-                    if not self.sensitive_media:
-                        self._emit_terminal_error(exc)
+                    self._emit_terminal_error(exc)
                     raise
                 return self._finalize_run_budget_stop()
             except Exception as exc:
-                _terminal_evidence("unknown", "failed")
                 # Single authoritative terminal-failure boundary: every caller (one-shot
                 # run, interactive chat, subagents) routes turns through
                 # here, so one durable, redacted record makes a crashed build
@@ -3081,11 +2405,9 @@ class AgentSession:
                     }
                     else "terminal_error",
                 )
-                if not self.sensitive_media:
-                    self._emit_terminal_error(exc)
+                self._emit_terminal_error(exc)
                 raise
             finally:
-                self.__dict__.pop("_computer_use_evidence_state", None)
                 # Same reasoning as the boundary above: this is the only per-turn point
                 # that sees normal returns, exceptions, and cancellation, so turn-level
                 # process hygiene belongs here rather than in the loop's success path.
@@ -3200,39 +2522,13 @@ class AgentSession:
                                 self._turn_owner_thread_id = None
 
         try:
-            if self.sensitive_media and self.sensitive_session_poisoned:
-                poisoned_error = AgentRuntimeError(_PROTECTED_COMPUTER_USE_FAILURE_MESSAGE)
-                poisoned_error.computer_use_error_code = "poisoned_session"  # type: ignore[attr-defined]
-                raise poisoned_error
-            reset_computer_use_snapshot_binding(self.tools)
             result = _execute_turn()
-        except BaseException as exc:
-            # The inner lifecycle owns task outcomes and cooperative cancellation.
-            # Protected host failures additionally end the original exception's
-            # lifetime before publishing a sanitized replacement.
-            if self.sensitive_media:
-                protected_failure = _protected_computer_use_failure(exc)
-                _scrub_sensitive_exception_chain(exc)
-            else:
-                raise
         finally:
-            entry = getattr(self, "resolved_entry", None)
-            if entry is not None:
-                entry.retire(entry.retired or "computer_start_owner_invalid")
-            cleanup_redactor = self.host_screen_redactor if self.sensitive_media else None
             cleanup_failures: list[BaseException] = []
-            cleanup_steps = (
-                lambda: reset_computer_use_snapshot_binding(self.tools),
-                lambda: scrub_ephemeral_host_images(self),
-                self.restore_host_screen_client_cache,
-                self.clear_host_screen_redactor,
-                lambda: self._release_turn_owner_thread(turn_thread_id),
-            )
-            for cleanup_step in cleanup_steps:
-                try:
-                    cleanup_step()
-                except BaseException as cleanup_exc:
-                    cleanup_failures.append(cleanup_exc)
+            try:
+                self._release_turn_owner_thread(turn_thread_id)
+            except BaseException as cleanup_exc:
+                cleanup_failures.append(cleanup_exc)
 
             recorder = self._finish_evidence
             self._finish_evidence = None
@@ -3241,62 +2537,14 @@ class AgentSession:
                     self._append_finish_evidence(
                         recorder,
                         finish_started,
-                        (protected_failure or sys.exception()) if result is None else None,
+                        sys.exception() if result is None else None,
                         cleanup_failures,
                     )
                 except Exception:
                     logging.getLogger(__name__).warning("Could not record finish evidence")
-
-            if self.sensitive_media and (protected_failure is not None or cleanup_failures):
-                _force_revoke_sensitive_session_state(self, redactor=cleanup_redactor)
-
-            if cleanup_failures and self.sensitive_media:
-                cleanup_control_flow = next(
-                    (
-                        control_flow
-                        for cleanup_failure in cleanup_failures
-                        if (control_flow := _protected_control_flow_exception(cleanup_failure))
-                        is not None
-                    ),
-                    None,
-                )
-                primary_control_flow = (
-                    _protected_control_flow_exception(protected_failure)
-                    if protected_failure is not None
-                    else None
-                )
-                if protected_failure is None:
-                    protected_failure = _protected_computer_use_failure(
-                        cleanup_control_flow or cleanup_failures[0]
-                    )
-                elif primary_control_flow is None and cleanup_control_flow is not None:
-                    protected_failure = _protected_computer_use_failure(cleanup_control_flow)
-                for cleanup_failure in cleanup_failures:
-                    _scrub_sensitive_exception_chain(cleanup_failure)
-                cleanup_failures.clear()
-                cleanup_failure = None
-            elif cleanup_failures:
+            if cleanup_failures:
                 raise cleanup_failures[-1]
 
-            if self.sensitive_media:
-                cleanup_redactor = None
-                cleanup_steps = ()
-                cleanup_step = None
-                cleanup_control_flow = None
-                primary_control_flow = None
-                control_flow = None
-
-        if protected_failure is not None:
-            # Leave the original handler before raising. Raising the replacement
-            # inside ``except`` would keep the raw exception reachable through
-            # ``__context__`` even with ``from None``.
-            instruction = _SCRUBBED_EXCEPTION_MESSAGE
-            image_paths = None
-            ephemeral_system_messages = None
-            ephemeral_user_messages = None
-            cancellation_token = None
-            self._emit_terminal_error(protected_failure)
-            raise protected_failure from None
         if result is None:
             raise AssertionError("run_turn completed without a result")
         return result
@@ -3367,22 +2615,17 @@ class AgentSession:
         """
         try:
             fields = build_error_event_fields(error, operation=operation)
-            redact_value = getattr(self, "redact_host_screen_value", None)
-            redacted_fields = redact_value(fields) if callable(redact_value) else fields
-            if not isinstance(redacted_fields, dict):
-                redacted_fields = {"error_type": type(error).__name__, "operation": operation}
         except BaseException:  # noqa: BLE001 - diagnostics must never mask the real failure
             fields = {"error_type": type(error).__name__, "operation": operation}
-            redacted_fields = fields
         try:
-            self.store.append("terminal_error", dict(redacted_fields))
+            self.store.append("terminal_error", dict(fields))
         except BaseException:  # noqa: BLE001 - best-effort durable record
             pass
         if self.crash_diagnostics is not None:
             try:
                 self.crash_diagnostics.event(
                     "terminal_error",
-                    dict(redacted_fields),
+                    dict(fields),
                     durable=True,
                 )
             except BaseException:  # noqa: BLE001 - best-effort diagnostic event
@@ -3488,6 +2731,162 @@ def _pre_provision_declared_test_runner(
             pass
 
 
+def _command_runners(
+    *,
+    cfg: AppConfig,
+    settings: ShellSandboxSettings,
+    root: Path,
+    mode: str,
+    store: Any,
+    process_group_registry: ProcessGroupRegistry | None,
+) -> tuple[Any, Any]:
+    """The foreground and background runners a session in ``mode`` runs commands with."""
+
+    if mode == "readonly":
+        return (
+            DisabledShellRunner(reason="shell_run is disabled in readonly mode."),
+            DisabledBackgroundRunner(
+                reason="Background shell tools are disabled in readonly mode."
+            ),
+        )
+
+    def _sandbox_warning_callback(message: str) -> None:
+        store.append("sandbox_warning", {"message": message})
+
+    def _with_process_group_registry(built_runner: Any) -> Any:
+        # Attach the session's registry to whichever runner the (possibly patched)
+        # builder produced. Backends that cannot be reaped by process group simply do
+        # not declare the field and are left untouched.
+        if not dataclasses.is_dataclass(built_runner):
+            return built_runner
+        field_names = {f.name for f in dataclasses.fields(built_runner)}
+        if "process_group_registry" not in field_names:
+            return built_runner
+        return dataclasses.replace(built_runner, process_group_registry=process_group_registry)
+
+    def _load_shell_runner_from_resolved_settings() -> Any:
+        # stdin is closed for every foreground command, not just verification:
+        # nobody is watching the terminal, so a tool that stops to ask a
+        # question (ssh-keygen's "Overwrite (y/n)?", apt's config prompts) would
+        # otherwise hold the pipe open until the hard kill.
+        patched_build_shell_runner = _patchable("build_shell_runner", build_shell_runner)
+        if patched_build_shell_runner is not build_shell_runner:
+            return with_closed_stdin(
+                _with_process_group_registry(
+                    patched_build_shell_runner(
+                        cfg=cfg,
+                        root=root,
+                        warning_callback=_sandbox_warning_callback,
+                    )
+                )
+            )
+        return with_closed_stdin(
+            _with_process_group_registry(
+                _patchable(
+                    "build_shell_runner_from_settings",
+                    build_shell_runner_from_settings,
+                )(
+                    settings,
+                    root,
+                    warning_callback=_sandbox_warning_callback,
+                )
+            )
+        )
+
+    return (
+        LazyShellRunner(_load_shell_runner_from_resolved_settings, settings=settings),
+        LazyBackgroundShellRunner(
+            lambda: _patchable(
+                "build_background_shell_runner_from_settings",
+                build_background_shell_runner_from_settings,
+            )(
+                settings,
+                root,
+                warning_callback=_sandbox_warning_callback,
+            ),
+            settings=settings,
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class SessionExecution:
+    """Where a session runs commands, prepared for a mode but not yet in use.
+
+    Preparing and using are separate so that a mode switch is all or nothing: the tools are
+    built against this, and the session adopts both or keeps what it had.
+    """
+
+    cfg: Any
+    shell_runner: Any
+    background_runner: Any
+    shell_environment: str | None
+    settings: ShellSandboxSettings | None
+    replaces_runners: bool
+
+    def adopt(self, session: Any) -> None:
+        if self.cfg is not getattr(session, "cfg", None):
+            session.cfg = self.cfg
+        if not self.replaces_runners:
+            return
+        session.shell_runner = self.shell_runner
+        session.shell_environment = self.shell_environment
+        session.command_sandbox_settings = self.settings
+        if session.terminal_manager is not None:
+            session.terminal_manager.use_runner(self.background_runner, self.settings)
+        if session.durable_service_manager is not None:
+            session.durable_service_manager.settings = self.settings
+
+
+def prepare_session_execution(session: Any, mode: str) -> SessionExecution:
+    """Where ``session`` would run commands in ``mode``.
+
+    The sandbox follows the mode when the session's configuration says it does
+    (``cfg_for_permission_mode``). Otherwise the settings captured at creation stay, and only
+    entering or leaving read-only mode changes the runners: a session created read-only has
+    none that can run a command, and would refuse every command in its next mode too.
+    """
+
+    cfg = getattr(session, "cfg", None)
+    current = SessionExecution(
+        cfg=cfg,
+        shell_runner=getattr(session, "shell_runner", None),
+        background_runner=None,
+        shell_environment=getattr(session, "shell_environment", None),
+        settings=getattr(session, "command_sandbox_settings", None),
+        replaces_runners=False,
+    )
+    if current.settings is None:
+        # The host supplied the runner, or the session never runs commands here.
+        return current
+    settings = current.settings
+    if permission_mode_of(cfg) is not None:
+        cfg = cfg_for_permission_mode(cfg, mode)
+        settings = resolve_shell_sandbox_settings(cfg)
+    disabled = mode == "readonly"
+    if (
+        settings == current.settings
+        and isinstance(current.shell_runner, DisabledShellRunner) == disabled
+    ):
+        return dataclasses.replace(current, cfg=cfg)
+    runner, background_runner = _command_runners(
+        cfg=cfg,
+        settings=settings,
+        root=session.root,
+        mode=mode,
+        store=session.store,
+        process_group_registry=getattr(session, "process_group_registry", None),
+    )
+    return SessionExecution(
+        cfg=cfg,
+        shell_runner=runner,
+        background_runner=background_runner,
+        shell_environment=describe_session_shell(settings, shell_disabled=disabled),
+        settings=settings,
+        replaces_runners=True,
+    )
+
+
 def create_session(
     *,
     cfg: AppConfig,
@@ -3560,57 +2959,15 @@ def create_session(
     connector_mcp: list[dict[str, Any]] | None = None,
     readonly_child_web_tool_names: Collection[str] | None = None,
     child_managed_browser_tool_names: Collection[str] | None = None,
-    sensitive_media: bool = False,
-    browser_start_host_request: Callable[[Any], Any] | None = None,
-    computer_discovery: dict[str, Any] | None = None,
-    computer_start_resolved_host: dict[str, Any] | None = None,
-    computer_start_resolved_request: Callable[..., Any] | None = None,
-    computer_use_host_request: ComputerUseHostRequest | None = None,
-    computer_use_response_mode: str = "status_only",
-    computer_observation_available: bool = False,
-    computer_interaction_v2: bool = False,
-    computer_application_lifecycle_v1: bool = False,
-    computer_window_selection_v1: bool = False,
-    computer_use_verification_available: bool = False,
-    computer_use_files_available: bool = False,
-    computer_use_uploads_available: bool = False,
-    computer_use_upload_objective: UploadObjectiveBinding | dict[str, Any] | None = None,
     managed_session_persistence: Any | None = None,
     approval_reviewer: ApprovalReviewer | None = None,
     cloud_connections: BoundConnections | None = None,
 ) -> AgentSession:
-    if not mac_w7_computer_use_available() and (
-        computer_start_resolved_host is not None
-        or computer_start_resolved_request is not None
-        or computer_interaction_v2
-        or computer_application_lifecycle_v1
-        or computer_window_selection_v1
-    ):
-        raise ConfigError("This Computer Use route is not qualified.")
-    if computer_use_blocked() and (
-        sensitive_media
-        or browser_start_host_request is not None
-        or computer_discovery is not None
-        or computer_start_resolved_host is not None
-        or computer_start_resolved_request is not None
-        or computer_use_host_request is not None
-        or computer_observation_available
-        or computer_interaction_v2
-        or computer_application_lifecycle_v1
-        or computer_window_selection_v1
-        or computer_use_verification_available
-        or computer_use_files_available
-        or computer_use_uploads_available
-        or computer_use_upload_objective is not None
-    ):
-        raise ConfigError(UNAVAILABLE_MESSAGE)
     # Trusted embedding hosts may supply an exclusive capability surface. This
     # never supplements it with repository, shell, plugin or discovery tools.
     if tools_override is not None:
         if (
-            sensitive_media
-            or cloud_connections is not None
-            or browser_start_host_request is not None
+            cloud_connections is not None
             or host_mcp
             or google_mcp
             or subagents_enabled
@@ -3619,19 +2976,8 @@ def create_session(
             raise ConfigError("An exclusive host tool surface cannot mix execution authorities")
         if any(name != tool.name for name, tool in tools_override.items()):
             raise ConfigError("Host tool names must match their registration")
-    # Copy the trusted original scope before any workspace/provider callback.
-    computer_use_upload_objective = capture_upload_objective(computer_use_upload_objective)
-    if computer_use_upload_objective is not None and not (
-        sensitive_media
-        and computer_use_host_request is not None
-        and computer_use_uploads_available
-        and computer_use_verification_available
-    ):
-        raise ConfigError("Upload objective evidence requires a sensitive upload verification host")
-    if sensitive_media and browser_start_host_request is not None:
-        raise ConfigError("Browser start requires an ordinary host session")
     # Verification runs the project's commands on this computer.
-    verification_enabled = bool(verification_enabled and not sensitive_media and local_commands)
+    verification_enabled = bool(verification_enabled and local_commands)
     surface = surface or NoopSurface()
     resolved_runtime_kind = resolve_session_runtime_kind(
         runtime_kind=runtime_kind,
@@ -3644,20 +2990,18 @@ def create_session(
         non_interactive=non_interactive,
     )
     # Plugins M2b: skills of the host plugins bound in this session, from their verified
-    # descriptors. Protected Computer Use sessions keep their fixed prompt.
+    # descriptors.
     plugin_skills = (
         active_plugin_skills(
             root, host_mcp=host_mcp, google_mcp=google_mcp, connector_mcp=connector_mcp
         )
         if (host_mcp is not None or google_mcp or connector_mcp)
         and trusted_system_prompt_override is None
-        and not sensitive_media
         else ()
     )
     if (
         github_repository_policy_required
         and (github_repository_policy is None or github_repository_policy.mode == "allow_list")
-        and not sensitive_media
         and trusted_system_prompt_override is None
     ):
         policy_guidance = (
@@ -3671,9 +3015,7 @@ def create_session(
         trusted_system_prompt_append = "\n\n".join(
             part for part in (trusted_system_prompt_append, policy_guidance) if part
         )
-    prompt_context = measured(
-        "prompt_assembly",
-        prepare_session_prompt_context,
+    prompt_context = prepare_session_prompt_context(
         cfg=cfg,
         root=root,
         mode=mode,
@@ -3695,7 +3037,6 @@ def create_session(
         subagent_registry=subagent_registry,
         workspace_binding=workspace_binding,
         workspace_trust_prompt=workspace_trust_prompt,
-        sensitive_media=sensitive_media,
         plugin_skills=plugin_skills,
     )
     root = prompt_context.root
@@ -3781,7 +3122,7 @@ def create_session(
     cache_affinity_preset = find_preset_for_profile(active_profile)
     # The ChatGPT subscription route sends only a hashed digest of this key
     # (provider_auth/openai_codex.py), so it also gets session-scoped affinity,
-    # including in protected Computer Use sessions and in Manual cache mode.
+    # including in Manual cache mode.
     subscription_cache_affinity = (
         str(active_profile.auth_provider or "").strip().lower() == "openai-codex"
     )
@@ -3801,20 +3142,12 @@ def create_session(
     registry = ModelRegistry(cfg=session_cfg, api_key=api_key)
     # Deprecated no-op: recorded for observability and the (ignored)
     # AgentSession.routing_mode field; nothing consults it.
-    routing_mode = (
-        "code_only"
-        if sensitive_media
-        else str(getattr(session_cfg, "routing_mode", "auto") or "auto")
-    )
+    routing_mode = str(getattr(session_cfg, "routing_mode", "auto") or "auto")
     resolved_subagents_enabled = prompt_context.resolved_subagents_enabled
     resolved_skills_enabled = prompt_context.resolved_skills_enabled
     skills_auto_invoke = prompt_context.skills_auto_invoke
     activation_decision = prompt_context.activation_decision
-    plugin_activation_index = (
-        _PluginActivationIndex(slug_to_plugin_id={}, skill_lookup_to_plugin_id={})
-        if sensitive_media
-        else _build_plugin_activation_index(root)
-    )
+    plugin_activation_index = _build_plugin_activation_index(root)
     plugin_activation_dropped_counts: Counter[str] = Counter(
         prompt_context.plugin_activation_dropped_counts
     )
@@ -3828,26 +3161,19 @@ def create_session(
     if not session_id:
         session_id = make_session_id()
     provider_session_id = str(provider_session_id or "").strip() or session_id
-    prompt_cache_stream_key = None if sensitive_media else resolve_prompt_cache_key(session_cfg)
-    if (
-        prompt_cache_stream_key is None
-        and (not sensitive_media or subscription_cache_affinity)
-        and session_cfg.cache.prompt_cache_key_enabled
-    ):
+    prompt_cache_stream_key = resolve_prompt_cache_key(session_cfg)
+    if prompt_cache_stream_key is None and session_cfg.cache.prompt_cache_key_enabled:
         prompt_cache_stream_key = derive_prompt_cache_stream_key(
             session_id=provider_session_id,
             parent_session_id=prompt_cache_parent_session_id,
             # A protected session never exposes its raw id as a routing hint,
             # even if a later model switch leaves the subscription route.
-            digest_only=sensitive_media,
+            digest_only=False,
         )
     if host_mcp_servers and mcp_manager is not None:
         # A supplied manager already fixes the session's servers; adding to it would be ignored.
         raise ConfigError("Host MCP servers cannot be added to a supplied MCP manager.")
-    if sensitive_media and mcp_manager is not None:
-        mcp_manager.close()
-        mcp_manager = None
-    if not sensitive_media and mcp_manager is None:
+    if mcp_manager is None:
         create_mcp_manager_fn = _patchable("create_mcp_manager", create_mcp_manager)
         if create_mcp_manager_fn is not _DEFAULT_CREATE_MCP_MANAGER:
             mcp_manager = create_mcp_manager_fn(
@@ -3876,11 +3202,9 @@ def create_session(
     compaction_settings = resolve_compaction_settings(session_cfg)
     runtime_context_features = resolve_runtime_context_features(
         settings=compaction_settings,
-        enable_compaction=enable_compaction and not sensitive_media,
-        enable_tool_output_offload=(False if sensitive_media else enable_tool_output_offload),
-        enable_conversation_summarization=(
-            False if sensitive_media else enable_conversation_summarization
-        ),
+        enable_compaction=enable_compaction,
+        enable_tool_output_offload=enable_tool_output_offload,
+        enable_conversation_summarization=enable_conversation_summarization,
         logging_enabled=not no_log,
         explicit_session_artifact_root=session_log_dir_override is not None,
     )
@@ -3903,64 +3227,24 @@ def create_session(
         active_model_refs.append(
             ActiveModelRef(role=ROLE_COMPACTOR, model_name=compactor_model_name)
         )
-    model_metadata_policy_result = measured(
-        "model_metadata",
-        evaluate_active_model_metadata_policy,
+    model_metadata_policy_result = evaluate_active_model_metadata_policy(
         cfg=session_cfg,
         registry=registry,
         active_models=active_model_refs,
     )
-    client = client_override or measured(
-        "client_construction",
-        _make_session_llm_client,
+    client = client_override or _make_session_llm_client(
         cfg=session_cfg,
         api_key=api_key,
         model=session_cfg.model,
         timeout_s=llm_timeout_s,
         temperature=coding_temperature,
         prompt_cache_key=prompt_cache_stream_key,
-        prompt_cache_retention=(
-            None if sensitive_media else resolve_prompt_cache_retention(session_cfg)
-        ),
+        prompt_cache_retention=resolve_prompt_cache_retention(session_cfg),
         prompt_cache_namespace=_prompt_cache_namespace(ROLE_CODING),
         enable_thinking=llm_enable_thinking,
         reasoning_effort=llm_reasoning_effort,
         session_id=provider_session_id,
     )
-    resolved_entry = None
-    if computer_start_resolved_host is not None:
-        from .computer_start_resolved import Entry
-
-        if (
-            sensitive_media
-            or computer_discovery is not None
-            or computer_start_resolved_request is None
-        ):
-            raise ValueError("Invalid resolved Computer Use route")
-        resolved_entry = Entry(
-            computer_start_resolved_host,
-            computer_start_resolved_request,
-            client,
-            session_cfg.stream,
-            session_cfg,
-        )
-    if sensitive_media and computer_use_host_request is not None:
-        require_tool_calling(
-            client,
-            COMPUTER_USE_TOOL_NAMES
-            + (COMPUTER_USE_VERIFICATION_TOOL_NAMES if computer_use_verification_available else ())
-            + (COMPUTER_USE_FILE_TOOL_NAMES if computer_use_files_available else ())
-            + (COMPUTER_USE_UPLOAD_TOOL_NAMES if computer_use_uploads_available else ()),
-        )
-        require_omitted_reasoning_display(client)
-        require_serial_tool_calls(client)
-        require_stateless_responses(client)
-        if getattr(client, "supports_tool_calling", True) is False:
-            raise RequiredToolCallingUnsupportedError(
-                "The selected model or provider does not support the required Computer Use "
-                "tools (computer_state, computer_action, computer_wait). Choose a tool-capable "
-                "model or provider."
-            )
     sessions_dir = (
         session_log_dir_override
         if session_log_dir_override is not None
@@ -3968,10 +3252,8 @@ def create_session(
     )
     try:
         store = SessionStore(
-            enabled=(not no_log) and not sensitive_media,
-            artifact_persistence_enabled=(
-                not sensitive_media and ((not no_log) or session_log_dir_override is not None)
-            ),
+            enabled=not no_log,
+            artifact_persistence_enabled=(not no_log or session_log_dir_override is not None),
             sessions_dir=sessions_dir,
             session_id=session_id,
             cwd=str(initial_active_workdir),
@@ -4056,13 +3338,6 @@ def create_session(
     )
 
     usage_summary = UsageSummary()
-    empty_custom_tool_discovery = CustomToolDiscoveryResult(
-        global_tools=(),
-        project_tools=(),
-        effective_tools=(),
-        shadowed_tools=(),
-        issues=(),
-    )
     custom_tool_session_state = build_custom_tool_session_state(
         workspace_root=root,
         custom_tools_enabled=bool(getattr(session_cfg, "custom_tools_enabled", True)),
@@ -4075,8 +3350,6 @@ def create_session(
             allow_write_globs=allow_write_globs,
             persona_allow_write_globs=persona_allow_write_globs,
         ),
-        discovery=empty_custom_tool_discovery if sensitive_media else None,
-        trust_state=ProjectToolTrustState() if sensitive_media else None,
     )
     (
         custom_tool_session_state,
@@ -4261,7 +3534,6 @@ def create_session(
             "yes": yes,
             "non_interactive": non_interactive,
             "one_shot_execution": effective_one_shot_execution,
-            "sensitive_media": bool(sensitive_media),
             "enable_chat_turn_step_budget": enable_chat_turn_step_budget,
             "workspace_grounding": prompt_context.workspace_grounding.to_payload(),
             "chat_turn_fixed_override": chat_turn_fixed_override,
@@ -4312,11 +3584,7 @@ def create_session(
             "compaction_max_chunk_messages": compaction_settings.max_chunk_messages,
             "compaction_safety_margin_tokens": compaction_settings.safety_margin_tokens,
             "compactor_model": compactor_model_name,
-            "mcp": (
-                mcp_manager.startup_metadata()
-                if mcp_manager is not None
-                else {"disabled": True, "reason": "sensitive_media"}
-            ),
+            "mcp": mcp_manager.startup_metadata(),
         },
     )
 
@@ -4359,94 +3627,28 @@ def create_session(
 
     resolved_sandbox_settings = resolve_shell_sandbox_settings(session_cfg)
     process_group_registry = ProcessGroupRegistry()
-
-    def _sandbox_warning_callback(message: str) -> None:
-        store.append("sandbox_warning", {"message": message})
-
-    def _with_process_group_registry(built_runner: Any) -> Any:
-        # Attach the session's registry to whichever runner the (possibly patched)
-        # builder produced. Backends that cannot be reaped by process group -- the
-        # Docker runner tears its container down through the docker CLI instead --
-        # simply do not declare the field and are left untouched.
-        if not dataclasses.is_dataclass(built_runner):
-            return built_runner
-        field_names = {f.name for f in dataclasses.fields(built_runner)}
-        if "process_group_registry" not in field_names:
-            return built_runner
-        return dataclasses.replace(built_runner, process_group_registry=process_group_registry)
-
-    def _load_shell_runner_from_resolved_settings() -> Any:
-        # stdin is closed for every foreground command, not just verification:
-        # nobody is watching the terminal, so a tool that stops to ask a
-        # question (ssh-keygen's "Overwrite (y/n)?", apt's config prompts) would
-        # otherwise hold the pipe open until the hard kill.
-        patched_build_shell_runner = _patchable("build_shell_runner", build_shell_runner)
-        if patched_build_shell_runner is not build_shell_runner:
-            return with_closed_stdin(
-                _with_process_group_registry(
-                    patched_build_shell_runner(
-                        cfg=session_cfg,
-                        root=root,
-                        warning_callback=_sandbox_warning_callback,
-                    )
-                )
-            )
-        return with_closed_stdin(
-            _with_process_group_registry(
-                _patchable(
-                    "build_shell_runner_from_settings",
-                    build_shell_runner_from_settings,
-                )(
-                    resolved_sandbox_settings,
-                    root,
-                    warning_callback=_sandbox_warning_callback,
-                )
-            )
-        )
-
-    if mode == "readonly" or sensitive_media:
-        runner = DisabledShellRunner(
-            reason=(
-                "shell_run is disabled for sensitive-media sessions."
-                if sensitive_media
-                else "shell_run is disabled in readonly mode."
-            )
-        )
-        bg_runner = DisabledBackgroundRunner(
-            reason=(
-                "Background shell tools are disabled for sensitive-media sessions."
-                if sensitive_media
-                else "Background shell tools are disabled in readonly mode."
-            )
-        )
-    elif shell_runner_override is not None:
+    if shell_runner_override is not None and mode != "readonly":
         # A trusted host owns both execution and cancellation; do not silently
         # create an unscoped background runner beside its foreground backend.
-        runner = with_closed_stdin(shell_runner_override)
-        bg_runner = DisabledBackgroundRunner(
+        runner: Any = with_closed_stdin(shell_runner_override)
+        bg_runner: Any = DisabledBackgroundRunner(
             reason="Background commands are unavailable in this host workspace."
         )
     else:
-        runner = LazyShellRunner(
-            _load_shell_runner_from_resolved_settings, settings=resolved_sandbox_settings
-        )
-        bg_runner = LazyBackgroundShellRunner(
-            lambda: _patchable(
-                "build_background_shell_runner_from_settings",
-                build_background_shell_runner_from_settings,
-            )(
-                resolved_sandbox_settings,
-                root,
-                warning_callback=_sandbox_warning_callback,
-            ),
+        runner, bg_runner = _command_runners(
+            cfg=session_cfg,
             settings=resolved_sandbox_settings,
+            root=root,
+            mode=mode,
+            store=store,
+            process_group_registry=process_group_registry,
         )
 
     # Warmup: close a declared-but-missing test-runner gap before the model
     # discovers it by failing a test run. Placed here because it must go through
     # the session's own shell runner -- the environment the agent's commands
     # resolve, and the one the operator's sandbox policy governs.
-    if not sensitive_media and tools_override is None:
+    if tools_override is None:
         _pre_provision_declared_test_runner(
             store=store,
             root=workspace_context.workspace_root,
@@ -4460,10 +3662,7 @@ def create_session(
         runner=bg_runner,
         settings=resolved_sandbox_settings,
     )
-    # Session-scoped: only the persist starts this run made, so the
-    # finalization re-check cannot report a neighbouring session's service.
-    persistent_service_registry = PersistentServiceRegistry()
-    # Session-scoped for the same reason, and shared between the tool layer
+    # Session-scoped, and shared between the tool layer
     # (which scores overwrites) and the turn controller (which counts repeated
     # failures and reports scratch files) so both halves see one run's history.
     edit_discipline_state = EditDisciplineState()
@@ -4536,7 +3735,6 @@ def create_session(
             if (
                 resolved_runtime_kind == RuntimeKind.INTERACTIVE_CHAT
                 and not non_interactive
-                and not sensitive_media
                 and persona_modes_enabled(session_cfg)
             )
             else None
@@ -4605,127 +3803,93 @@ def create_session(
                 return dict(tools_override)
             return build_tools(**kwargs)
 
-        tools = (
-            (
-                measured(
-                    "fixed_tools",
-                    build_computer_use_tools,
-                    computer_use_host_request,
-                    response_mode=computer_use_response_mode,
-                    observation_available=computer_observation_available,
-                    interaction_v2=computer_interaction_v2,
-                    application_lifecycle_v1=computer_application_lifecycle_v1,
-                    window_selection_v1=computer_window_selection_v1,
-                    viewer=ComputerUseViewer(root=root, cfg=session_cfg)
-                    if computer_observation_available
-                    else None,
-                    verification_available=computer_use_verification_available,
-                    files_available=computer_use_files_available,
-                    uploads_available=computer_use_uploads_available,
-                    upload_objective=computer_use_upload_objective,
-                )
-                if sensitive_media and computer_use_host_request is not None
-                else {}
-            )
-            if sensitive_media
-            else build_session_tools(
-                root=root,
-                console=console,
-                surface=surface,
-                persona_switch_state=persona_switch_state,
-                store=store,
-                process_group_registry=process_group_registry,
-                mode=mode,
-                yes=yes,
-                cfg=session_cfg,
-                api_key=api_key,
-                max_steps=max_steps,
-                no_log=no_log,
-                usage_role=usage_role,
-                usage_summary=usage_summary,
-                model_registry=registry,
-                deny_write_prefixes=deny_write_prefixes,
-                allow_write_globs=allow_write_globs,
-                persona_allow_write_globs=persona_allow_write_globs,
-                non_interactive=non_interactive,
-                shell_runner=runner,
-                shell_environment=prompt_context.shell_environment,
-                terminal_manager=terminal_manager,
-                durable_service_manager=durable_service_manager,
-                persistent_service_registry=persistent_service_registry,
-                edit_discipline=edit_discipline_state,
-                managed_browser_service=managed_browser_service,
-                managed_browser_owner_id=managed_browser_owner_id,
-                managed_browser_cancel_check=managed_browser_cancel_check,
-                verification_enabled=verification_enabled,
-                authoritative_verification_commands=authoritative_verify_commands,
-                effective_verification_commands=effective_verification_commands,
-                verify_command_selection=prompt_context.effective_verification_selection,
-                get_verify_command_selection=_get_verify_command_selection,
-                one_shot_execution=effective_one_shot_execution,
-                completion_gate_tools_enabled=completion_gate_tools_enabled,
-                skills_enabled=resolved_skills_enabled,
-                skill_registry=discovered_skills.skills,
-                skill_offered=_skill_offered,
-                plugin_skills=prompt_context.plugin_skills,
-                subagents_enabled=resolved_subagents_enabled,
-                helper_subagents_enabled=helper_subagents_enabled,
-                subagent_depth=subagent_depth,
-                subagent_registry=resolved_subagent_registry,
-                session_log_dir_override=session_log_dir_override,
-                step_budget_runtime=step_budget_runtime,
-                emit_web_search_runtime_diagnostics=(subagent_depth == 0),
-                runtime_kind=resolved_runtime_kind,
-                mcp_manager=mcp_manager,
-                custom_tool_session_state=custom_tool_session_state,
-                get_active_workdir_relpath=_get_active_workdir_relpath,
-                set_active_workdir_callback=_set_active_workdir,
-                create_session_factory=create_session,
-                prompt_cache_parent_session_id=(prompt_cache_parent_session_id or session_id),
-                execution_deadline=execution_deadline,
-                crash_diagnostic_log_path=resolved_crash_diagnostic_log_path,
-                crash_diagnostics=crash_diagnostics,
-                tool_dispatch_guard=tool_dispatch_guard,
-                host_action_handler=host_action_handler,
-                host_action_capabilities=host_action_capabilities,
-                host_mcp=host_mcp,
-                github_repository_policy=github_repository_policy,
-                github_repository_policy_required=github_repository_policy_required,
-                google_mcp=google_mcp,
-                connector_mcp=connector_mcp,
-                subagent_coordinator_sink=_capture_subagent_coordinator,
-                child_scheduler_sink=_capture_child_scheduler,
-                tool_availability_sink=_capture_tool_availability,
-                mode_withheld_tool_names_sink=_capture_mode_withheld_tool_names,
-                parent_steer_inbox=parent_steer_inbox,
-                read_ledger_sink=_capture_read_ledger,
-                artifact_output_access_sink=_capture_artifact_output_access,
-                post_command_snapshot_sink=_capture_post_command_snapshot,
-                readonly_child_web_tool_names=readonly_child_web_tool_names,
-                child_managed_browser_tool_names=child_managed_browser_tool_names,
-                approval_reviewer=session_approval_reviewer,
-                local_commands=local_commands,
-            )
+        tools = build_session_tools(
+            root=root,
+            console=console,
+            surface=surface,
+            persona_switch_state=persona_switch_state,
+            store=store,
+            process_group_registry=process_group_registry,
+            mode=mode,
+            yes=yes,
+            cfg=session_cfg,
+            api_key=api_key,
+            max_steps=max_steps,
+            no_log=no_log,
+            usage_role=usage_role,
+            usage_summary=usage_summary,
+            model_registry=registry,
+            deny_write_prefixes=deny_write_prefixes,
+            allow_write_globs=allow_write_globs,
+            persona_allow_write_globs=persona_allow_write_globs,
+            non_interactive=non_interactive,
+            shell_runner=runner,
+            shell_environment=prompt_context.shell_environment,
+            terminal_manager=terminal_manager,
+            durable_service_manager=durable_service_manager,
+            edit_discipline=edit_discipline_state,
+            managed_browser_service=managed_browser_service,
+            managed_browser_owner_id=managed_browser_owner_id,
+            managed_browser_cancel_check=managed_browser_cancel_check,
+            verification_enabled=verification_enabled,
+            authoritative_verification_commands=authoritative_verify_commands,
+            effective_verification_commands=effective_verification_commands,
+            verify_command_selection=prompt_context.effective_verification_selection,
+            get_verify_command_selection=_get_verify_command_selection,
+            one_shot_execution=effective_one_shot_execution,
+            completion_gate_tools_enabled=completion_gate_tools_enabled,
+            skills_enabled=resolved_skills_enabled,
+            skill_registry=discovered_skills.skills,
+            skill_offered=_skill_offered,
+            plugin_skills=prompt_context.plugin_skills,
+            subagents_enabled=resolved_subagents_enabled,
+            helper_subagents_enabled=helper_subagents_enabled,
+            subagent_depth=subagent_depth,
+            subagent_registry=resolved_subagent_registry,
+            session_log_dir_override=session_log_dir_override,
+            step_budget_runtime=step_budget_runtime,
+            emit_web_search_runtime_diagnostics=(subagent_depth == 0),
+            runtime_kind=resolved_runtime_kind,
+            mcp_manager=mcp_manager,
+            custom_tool_session_state=custom_tool_session_state,
+            get_active_workdir_relpath=_get_active_workdir_relpath,
+            set_active_workdir_callback=_set_active_workdir,
+            create_session_factory=create_session,
+            prompt_cache_parent_session_id=(prompt_cache_parent_session_id or session_id),
+            execution_deadline=execution_deadline,
+            crash_diagnostic_log_path=resolved_crash_diagnostic_log_path,
+            crash_diagnostics=crash_diagnostics,
+            tool_dispatch_guard=tool_dispatch_guard,
+            host_action_handler=host_action_handler,
+            host_action_capabilities=host_action_capabilities,
+            host_mcp=host_mcp,
+            github_repository_policy=github_repository_policy,
+            github_repository_policy_required=github_repository_policy_required,
+            google_mcp=google_mcp,
+            connector_mcp=connector_mcp,
+            subagent_coordinator_sink=_capture_subagent_coordinator,
+            child_scheduler_sink=_capture_child_scheduler,
+            tool_availability_sink=_capture_tool_availability,
+            mode_withheld_tool_names_sink=_capture_mode_withheld_tool_names,
+            parent_steer_inbox=parent_steer_inbox,
+            read_ledger_sink=_capture_read_ledger,
+            artifact_output_access_sink=_capture_artifact_output_access,
+            post_command_snapshot_sink=_capture_post_command_snapshot,
+            readonly_child_web_tool_names=readonly_child_web_tool_names,
+            child_managed_browser_tool_names=child_managed_browser_tool_names,
+            approval_reviewer=session_approval_reviewer,
+            local_commands=local_commands,
         )
-        if cloud_connections is not None and not sensitive_media:
+        if cloud_connections is not None:
             connected_tools = cloud_connections.tools()
             if set(connected_tools) & set(tools):
                 raise ConfigError("Cloud and host connection tools cannot share the same names.")
             tools.update(connected_tools)
-        if browser_start_host_request is not None:
-            tools["browser_start"] = build_browser_start_tool(browser_start_host_request)
-            if computer_discovery is not None:
-                tools.update(
-                    build_computer_start_tools(browser_start_host_request, computer_discovery)
-                )
-        if resolved_entry is not None:
-            tools["computer_start_resolved_v1"] = resolved_entry.tool()
         plan_wiring = new_plan_wiring(
             cfg=session_cfg,
             record=store.append,
             subagent_depth=subagent_depth,
             runtime_kind=resolved_runtime_kind,
-            sensitive_media=sensitive_media,
             host_supplies_tools=tools_override is not None,
         )
         tools.update(plan_wiring.tool_defs() if plan_wiring is not None else {})
@@ -4734,7 +3898,7 @@ def create_session(
         from .tool_discovery import discovery_scope, install_session_tool_discovery, model_visible
 
         mcp_up_front: list[dict[str, Any]] = []
-        tool_discovery_installed = not sensitive_media and tools_override is None
+        tool_discovery_installed = tools_override is None
         if tool_discovery_installed:
             mcp_up_front = install_session_tool_discovery(
                 tools,
@@ -4824,20 +3988,19 @@ def create_session(
                     del messages[index]
                     pinned_prefix_len -= 1
                 break
-        if not sensitive_media:
-            from ..mcp.untrusted_content import server_instructions_context
+        from ..mcp.untrusted_content import server_instructions_context
 
-            host_guidance = server_instructions_context(
-                {
-                    catalog["server_id"]: catalog["instructions"]
-                    for catalog in ([host_mcp] if host_mcp else []) + (google_mcp or [])
-                    if isinstance(catalog.get("instructions"), str)
-                }
-            )
-            if host_guidance:
-                messages.insert(pinned_prefix_len, {"role": "user", "content": host_guidance})
-                pinned_prefix_len += 1
-        if not sensitive_media and mcp_manager is not None:
+        host_guidance = server_instructions_context(
+            {
+                catalog["server_id"]: catalog["instructions"]
+                for catalog in ([host_mcp] if host_mcp else []) + (google_mcp or [])
+                if isinstance(catalog.get("instructions"), str)
+            }
+        )
+        if host_guidance:
+            messages.insert(pinned_prefix_len, {"role": "user", "content": host_guidance})
+            pinned_prefix_len += 1
+        if mcp_manager is not None:
             instructions_builder = getattr(mcp_manager, "server_instructions_context", None)
             instructions_context = (
                 instructions_builder() if callable(instructions_builder) else None
@@ -4852,7 +4015,6 @@ def create_session(
         if task_notes_enabled(
             runtime_kind=resolved_runtime_kind,
             subagent_depth=subagent_depth,
-            sensitive_media=sensitive_media,
         ):
             # Protect the notebook entry point through within-turn compaction.
             # Its contents stay on disk and are read on demand with normal tools.
@@ -4905,7 +4067,7 @@ def create_session(
                 loaded_paths=(),
                 untrusted_project_paths=(),
             )
-            if sensitive_media or not hooks_enabled
+            if not hooks_enabled
             else load_resolved_hooks_config(workspace_context.workspace_root)
         )
         hooks_config, hook_dropped_counts = _filter_hooks_config_for_plugins(
@@ -5030,9 +4192,7 @@ def create_session(
 
         conversation_compactor: ConversationCompactor | None = None
         if conversation_summarization_enabled and compactor_model_name:
-            compactor_client = compactor_client_override or measured(
-                "client_construction",
-                _make_session_llm_client,
+            compactor_client = compactor_client_override or _make_session_llm_client(
                 cfg=session_cfg,
                 api_key=api_key,
                 model=compactor_model_name,
@@ -5078,7 +4238,7 @@ def create_session(
                 ),
             )
 
-        if not sensitive_media and _surface_needs_startup_git_status(surface):
+        if _surface_needs_startup_git_status(surface):
             git_branch = _patchable("_git_branch", _git_branch)
             git_is_dirty = _patchable("_git_is_dirty", _git_is_dirty)
             startup_branch = git_branch(root)
@@ -5181,9 +4341,7 @@ def create_session(
             messages=messages,
             tool_availability_snapshot=tool_availability_holder["snapshot"],
             eager_tool_schema_budget_tokens=(
-                eager_tool_schema_budget_tokens
-                if not sensitive_media and tools_override is None
-                else None
+                eager_tool_schema_budget_tokens if tools_override is None else None
             ),
             eager_builtin_tool_names=eager_builtin_tool_names,
             compact_owl_catalog=compact_owl_catalog,
@@ -5197,7 +4355,6 @@ def create_session(
             mcp_manager=mcp_manager,
             terminal_manager=terminal_manager,
             durable_service_manager=durable_service_manager,
-            persistent_service_registry=persistent_service_registry,
             edit_discipline=edit_discipline_state,
             subagents_enabled=resolved_subagents_enabled,
             enforce_explicit_subagent_requests=bool(enforce_explicit_subagent_requests),
@@ -5211,6 +4368,9 @@ def create_session(
             post_command_snapshots=post_command_snapshot_holder,
             shell_runner=runner,
             shell_environment=prompt_context.shell_environment,
+            command_sandbox_settings=(
+                resolved_sandbox_settings if shell_runner_override is None else None
+            ),
             step_budget_runtime=step_budget_runtime,
             planner_workspace_context=prompt_context.planner_workspace_context,
             workspace_grounding=prompt_context.workspace_grounding,
@@ -5231,7 +4391,6 @@ def create_session(
             crash_diagnostics=crash_diagnostics,
             crash_diagnostic_log_path=resolved_crash_diagnostic_log_path,
             process_group_registry=process_group_registry,
-            sensitive_media=bool(sensitive_media),
             approval_reviewer=session_approval_reviewer,
             host_tool_inputs={
                 "host_action_handler": host_action_handler,
@@ -5258,7 +4417,7 @@ def create_session(
             conversation_compactor.memory_source_reader = lambda **args: read_source_context(
                 session, **args
             )
-        if subagent_depth == 0 and store.enabled and not sensitive_media:
+        if subagent_depth == 0 and store.enabled:
             # Persist the process's provider/web-search telemetry to the run's artifact
             # dir so retry/throttle/latency history survives exit. Only the top-level
             # session registers the sink; nested subagent/candidate calls in the same
@@ -5266,7 +4425,6 @@ def create_session(
             set_provider_telemetry_sink(
                 store.runtime_artifact_path("diagnostics", "provider_telemetry.jsonl")
             )
-        session.resolved_entry = resolved_entry
         attach_chat_messaging(
             session,
             owner_handle=chat_messaging_owner_handle,

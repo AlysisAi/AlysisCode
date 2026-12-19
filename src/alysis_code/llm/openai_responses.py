@@ -15,12 +15,6 @@ from typing import Any
 import httpx
 
 from ..cancellation import CooperativeCancellationError
-from ..computer_use_call_diagnostics import (
-    _count_provider_images,
-    _provider_attempt_ordinal,
-    _provider_serialization_ordinal,
-    note_computer_use_provider_evidence,
-)
 from ..error_text import sanitize_error_text_for_output
 from ..execution_deadline import DeadlineExhausted
 from ..mcp.github_policy_json import arguments as github_policy_arguments
@@ -32,12 +26,10 @@ from ..provider_auth import (
 from ..provider_telemetry import ProviderCallTelemetryRecorder
 from ..request_estimation import estimate_provider_payload_tokens
 from ..web_search_adapters import AUTO_WEB_SEARCH_ADAPTER, OPENAI_RESPONSES_ADAPTER
-from . import resolved_entry
 from .base import (
     input_token_count_request,
     omitted_reasoning_display_required,
     scoped_input_token_counter,
-    serial_tool_calls_required,
     stateless_responses_required,
 )
 from .cache_policy import merge_cache_policy_metadata
@@ -85,6 +77,7 @@ from .request_plan import LLMRequestPlan, RequestCachePlan, WireRequestDiagnosti
 from .request_shape import build_request_shape_report
 from .streaming import (
     SSEFrame,
+    decode_text_chunks,
     iter_lines_from_text_chunks,
     iter_sse_frames,
     parse_sse_json_frame,
@@ -1024,12 +1017,6 @@ def _responses_tool_from_chat_tool(tool: dict[str, Any]) -> dict[str, Any] | Non
     raise LLMError(f"OpenAI Responses does not support tool type {tool_type!r}")
 
 
-def _tools_contain_function(tools: list[dict[str, Any]] | None, name: str) -> bool:
-    if not tools:
-        return False
-    return any(_function_name_from_tool(tool) == name for tool in tools if isinstance(tool, dict))
-
-
 def _is_alysis_web_search_function(tool: dict[str, Any]) -> bool:
     return _function_name_from_tool(tool) == _ALYSIS_WEB_SEARCH_FUNCTION_NAME
 
@@ -1439,22 +1426,16 @@ def _parse_response_tool_calls(data: dict[str, Any]) -> list[ToolCall]:
                 "status": item.get("status"),
             }
         }
-        checked = resolved_entry.arguments(item.get("arguments"), name=name, call_id=call_id)
-        if resolved_entry.active() and name == resolved_entry.NAME and item.get("name") != name:
-            checked = ({}, None)
         restricted_args = github_policy_arguments(item.get("arguments"), name)
         tool_calls.append(
             ToolCall(
                 id=call_id,
                 name=name,
                 arguments=(
-                    checked[0]
-                    if checked is not None
-                    else restricted_args
+                    restricted_args
                     if restricted_args is not None
                     else _parse_arguments(item.get("arguments") or "{}")
                 ),
-                _resolved_entry_proof=checked[1] if checked is not None else None,
                 provider_metadata=provider_metadata,
             )
         )
@@ -1549,7 +1530,6 @@ class _OpenAIResponsesStreamAccumulator:
         self.headers = headers
         self.response: dict[str, Any] = {"object": "response", "output": []}
         self.output_items: dict[int, dict[str, Any]] = {}
-        self._resolved_selectors: dict[int, dict[str, str]] = {}
         self.text_parts: dict[tuple[int, int], dict[str, Any]] = {}
         self.reasoning_summary_parts: dict[tuple[int, int], dict[str, Any]] = {}
         self.reasoning_delta_keys: set[tuple[int, int] | None] = set()
@@ -1719,20 +1699,7 @@ class _OpenAIResponsesStreamAccumulator:
                     }
                 )
 
-    def _check_resolved_selectors(self, index: int, item: dict[str, Any]) -> None:
-        if not resolved_entry.active():
-            return
-        # Remember first non-empty selectors even across empty/missing updates.
-        selectors = self._resolved_selectors.setdefault(index, {})
-        for key in ("id", "call_id", "name"):
-            value = item.get(key)
-            if isinstance(value, str) and value:
-                previous = selectors.setdefault(key, value)
-                if previous != value:
-                    resolved_entry.invalidate_parent()
-
     def _set_output_item(self, index: int, item: dict[str, Any]) -> None:
-        self._check_resolved_selectors(index, item)
         copied = copy.deepcopy(item)
         existing = self.output_items.get(index)
         if existing is not None:
@@ -1990,25 +1957,8 @@ class _OpenAIResponsesStreamAccumulator:
             data,
             event_type="response.function_call_arguments.delta",
         )
-        self._check_resolved_selectors(
-            output_index,
-            {
-                **data,
-                "id": data.get("item_id"),
-            },
-        )
         delta = data.get("delta")
         if isinstance(delta, str):
-            item = self.output_items.get(output_index)
-            name = (
-                item.get("name", resolved_entry.NAME)
-                if isinstance(item, dict)
-                else resolved_entry.NAME
-            )
-            if resolved_entry.active():
-                resolved_entry.bound_stream(
-                    "".join(self.argument_chunks.get(output_index, ())) + delta, name
-                )
             self.argument_chunks.setdefault(output_index, []).append(delta)
         item = self.output_items.get(output_index)
         if isinstance(item, dict) and str(item.get("type") or "") == "function_call":
@@ -2023,13 +1973,6 @@ class _OpenAIResponsesStreamAccumulator:
         output_index = _event_output_index(
             data,
             event_type="response.function_call_arguments.done",
-        )
-        self._check_resolved_selectors(
-            output_index,
-            {
-                **data,
-                "id": data.get("item_id"),
-            },
         )
         item = self.output_items.get(output_index)
         before = copy.deepcopy(item) if isinstance(item, dict) else None
@@ -2653,8 +2596,6 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
                 payload["reasoning"] = copy.deepcopy(reasoning)
             if mapped_tools:
                 payload["tools"] = mapped_tools
-                if serial_tool_calls_required(self):
-                    payload["parallel_tool_calls"] = False
                 payload["tool_choice"] = (
                     "auto"
                     if tool_choice is None
@@ -2679,16 +2620,6 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
                 payload["max_output_tokens"] = int(max_tokens)
             if stream:
                 payload["stream"] = True
-            evidence_ordinal = _provider_serialization_ordinal()
-            if evidence_ordinal is not None:
-                evidence: dict[str, object] = {
-                    "phase": "serialized",
-                    "attemptOrdinal": evidence_ordinal,
-                }
-                image_count = _count_provider_images(payload)
-                if image_count is not None:
-                    evidence["serializedImageCount"] = image_count
-                note_computer_use_provider_evidence(evidence)
             if self.provider_auth is not None:
                 payload = self.provider_auth.adapt_responses_payload(payload)
             if self.provider_key == "alysis":
@@ -2697,12 +2628,11 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
                 payload.pop("temperature", None)
             if stateless_responses:
                 # Authentication adapters may rewrite the complete provider
-                # dialect. Reassert the sensitive-session boundary after that
-                # rewrite so no route can re-enable storage or continuation.
-                # Stateless reasoning items can only be replayed when the API
-                # returns their encrypted continuation payload, so this include
-                # value is part of the required Computer Use protocol rather
-                # than an optional response enhancement.
+                # dialect. Reassert the stateless boundary after that rewrite so
+                # no route can re-enable storage or continuation. Stateless
+                # reasoning items can only be replayed when the API returns
+                # their encrypted continuation payload, so this include value is
+                # required rather than an optional response enhancement.
                 payload["store"] = False
                 payload.pop("previous_response_id", None)
                 raw_include = payload.get("include")
@@ -2875,28 +2805,7 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
         def _transport_payload_bytes() -> bytes:
             # This is the body actually passed to HTTPX, after authentication
             # adaptation and every retry edit. Preparation is not transport entry.
-            body = _json_bytes(payload)
-            ordinal = _provider_attempt_ordinal(prepare=True)
-            if ordinal is not None:
-                evidence: dict[str, object] = {
-                    "phase": "payload_prepared_at_transport",
-                    "attemptOrdinal": ordinal,
-                }
-                count = _count_provider_images(payload)
-                if count is not None:
-                    evidence["adaptedImageCount"] = count
-                if self.provider_auth is None:
-                    evidence["adapter"] = "none"
-                else:
-                    from ..provider_auth.openai_codex import OpenAICodexSubscriptionAuth
-
-                    evidence["adapter"] = (
-                        "openai_codex_subscription"
-                        if isinstance(self.provider_auth, OpenAICodexSubscriptionAuth)
-                        else "other"
-                    )
-                note_computer_use_provider_evidence(evidence)
-            return body
+            return _json_bytes(payload)
 
         def _send_request() -> LLMResponse:
             nonlocal input_mode, payload, previous_response_id, reasoning
@@ -3185,16 +3094,12 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
                     )
                 yield chunk
 
-        text_chunks = resolved_entry.decode_chunks(
+        text_chunks = decode_text_chunks(
             _observed_byte_chunks(),
             encoding=response.encoding or "utf-8",
         )
         for frame in iter_sse_frames(iter_lines_from_text_chunks(text_chunks)):
-            raw_event = (
-                resolved_entry.provider_loads(frame.data)
-                if resolved_entry.active()
-                else parse_sse_json_frame(frame, stream_name="OpenAI Responses stream")
-            )
+            raw_event = parse_sse_json_frame(frame, stream_name="OpenAI Responses stream")
             if not isinstance(raw_event, dict):
                 raise LLMError("OpenAI Responses stream emitted non-object JSON event")
             progress_revision = accumulator.progress_revision
@@ -3206,9 +3111,6 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
             }:
                 record_stream_diagnostic(response, raw_event, event_count=accumulator.event_count)
             accumulator.handle(frame, raw_event)
-            if resolved_entry.active():
-                for item in accumulator.output_items.values():
-                    resolved_entry.bound_stream(item.get("arguments"), item.get("name", ""))
             if accumulator.progress_revision != progress_revision:
                 last_meaningful_progress = progress_clock()
             if (
@@ -3221,24 +3123,12 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
                 complete_http1_response(response, body_chunks, cancellation_token)
                 break
         data = accumulator.finish()
-        if resolved_entry.active():
-            for index, item in enumerate(data.get("output", [])):
-                if isinstance(item, dict) and item.get("name") == resolved_entry.NAME:
-                    resolved_entry.bound_stream(item.get("arguments"))
-                    if index in accumulator.argument_chunks and item.get("arguments") != "".join(
-                        accumulator.argument_chunks[index]
-                    ):
-                        resolved_entry.invalidate_parent()
         return self._parse_chat_response(_response_from_json(data))
 
     @staticmethod
     def _parse_chat_response(response: httpx.Response) -> LLMResponse:
         try:
-            data = (
-                resolved_entry.provider_loads(response.content)
-                if resolved_entry.active()
-                else response.json()
-            )
+            data = response.json()
         except Exception as e:  # noqa: BLE001
             raise LLMError("OpenAI Responses returned non-JSON response") from e
         if not isinstance(data, dict):
@@ -3418,8 +3308,3 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
             response_id=response_id,
             model=response_model,
         )
-
-
-resolved_entry._register_client(
-    OpenAIResponsesClient, ("chat", "_parse_chat_response", "_parse_stream_response")
-)

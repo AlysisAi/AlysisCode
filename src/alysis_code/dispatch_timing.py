@@ -142,53 +142,6 @@ def resolve_wait_slice_seconds(environ: Mapping[str, str] | None = None) -> floa
     )
 
 
-def should_promote_to_background(
-    elapsed_seconds: float,
-    threshold_seconds: float | None = None,
-) -> bool:
-    """True when a command has blocked dispatch for at least the threshold.
-
-    Boundary is inclusive: a command that has run *exactly* the threshold has
-    already held the slot for as long as the policy allows.
-    """
-    threshold = (
-        resolve_background_promotion_seconds()
-        if threshold_seconds is None
-        else _finite_or(threshold_seconds, DEFAULT_BACKGROUND_PROMOTION_SECONDS)
-    )
-    elapsed = _finite_or(elapsed_seconds, 0.0)
-    if elapsed < 0.0:
-        return False
-    return elapsed >= max(0.0, threshold)
-
-
-def clamp_wait_seconds(
-    requested_seconds: float,
-    *,
-    remaining_seconds: float | None = None,
-    reserve_seconds: float = 0.0,
-    minimum_seconds: float = 0.0,
-) -> float:
-    """Clamp a requested wait to what the deadline can still afford.
-
-    ``remaining_seconds`` of ``None`` means "no deadline applies", in which case
-    the request stands. Otherwise the wait is capped at the remaining time less
-    ``reserve_seconds`` (the cleanup reserve), floored at ``minimum_seconds`` so
-    a caller can always make one non-blocking probe rather than being told to
-    wait for a negative duration.
-    """
-    requested = max(0.0, _finite_or(requested_seconds, 0.0))
-    floor = max(0.0, _finite_or(minimum_seconds, 0.0))
-    if remaining_seconds is None:
-        return max(requested, floor)
-    remaining = _finite_or(remaining_seconds, 0.0)
-    reserve = max(0.0, _finite_or(reserve_seconds, 0.0))
-    affordable = remaining - reserve
-    if affordable <= 0.0:
-        return floor
-    return max(floor, min(requested, affordable))
-
-
 def next_wait_slice(remaining_seconds: float, slice_seconds: float | None = None) -> float:
     """Duration of the next wait slice.
 

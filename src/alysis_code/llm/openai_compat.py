@@ -36,9 +36,7 @@ from ..reasoning_contracts import (
 )
 from ..request_estimation import estimate_provider_payload_tokens
 from ..run_provenance import active_sampling_settings, apply_sampling_to_payload
-from ..task_budget import current_task_budget
 from ..transport_retry import RETRY_REASON_TRANSPORT_CONNECTION_DROP
-from . import resolved_entry
 from .base import (
     RequiredToolCallingUnsupportedError,
     required_tool_names_for_client,
@@ -141,6 +139,7 @@ from .streaming import (
     STREAM_ASSEMBLY_CONCAT,
     STREAM_ASSEMBLY_CUMULATIVE,
     STREAM_ASSEMBLY_SETTINGS,
+    decode_text_chunks,
     iter_lines_from_text_chunks,
 )
 from .temperature_compat import documented_temperature_omit_reason
@@ -278,7 +277,7 @@ def _stream_events(lines: Iterator[str], attempt: _HTTPAttempt) -> Iterator[dict
             return
         pending.append(data)
         try:
-            event = resolved_entry.provider_loads("\n".join(pending))
+            event = json.loads("\n".join(pending))
         except json.JSONDecodeError:
             continue
         if not isinstance(event, dict):
@@ -1366,7 +1365,6 @@ def _parse_tool_calls(tool_calls_raw: list[dict[str, Any]]) -> list[ToolCall]:
             fn = tc["function"]
             name = fn["name"]
             args_s = fn.get("arguments") or "{}"
-            checked = resolved_entry.arguments(fn.get("arguments"), name=name, call_id=tc_id)
             if not isinstance(args_s, str):
                 args_s = json.dumps(args_s)
             restricted_args = github_policy_arguments(fn.get("arguments"), name)
@@ -1375,13 +1373,8 @@ def _parse_tool_calls(tool_calls_raw: list[dict[str, Any]]) -> list[ToolCall]:
                     id=tc_id,
                     name=name,
                     arguments=(
-                        checked[0]
-                        if checked is not None
-                        else restricted_args
-                        if restricted_args is not None
-                        else _parse_arguments(args_s)
+                        restricted_args if restricted_args is not None else _parse_arguments(args_s)
                     ),
-                    _resolved_entry_proof=checked[1] if checked is not None else None,
                     provider_metadata=_gemini_tool_call_provider_metadata(tc),
                 )
             )
@@ -1403,9 +1396,6 @@ def _parse_stream_tool_calls(tool_chunks: dict[int, dict[str, Any]]) -> list[Too
             continue
         tc_id = chunk.get("id") or f"call_{idx}"
         args_s = chunk.get("arguments") or "{}"
-        checked = resolved_entry.arguments(
-            chunk.get("arguments"), name=name, call_id=chunk.get("id") or f"call_{idx}"
-        )
         metadata = chunk.get("provider_metadata")
         restricted_args = github_policy_arguments(args_s, name)
         out.append(
@@ -1413,13 +1403,8 @@ def _parse_stream_tool_calls(tool_chunks: dict[int, dict[str, Any]]) -> list[Too
                 id=tc_id,
                 name=name,
                 arguments=(
-                    checked[0]
-                    if checked is not None
-                    else restricted_args
-                    if restricted_args is not None
-                    else _parse_arguments(args_s)
+                    restricted_args if restricted_args is not None else _parse_arguments(args_s)
                 ),
-                _resolved_entry_proof=checked[1] if checked is not None else None,
                 provider_metadata=dict(metadata)
                 if isinstance(metadata, dict) and metadata
                 else None,
@@ -1610,7 +1595,7 @@ def alysis_trial_error_message(err: LLMError) -> str | None:
         and message.startswith("Hosted model capacity is busy. Retry in ")
     ):
         return message[:2048]
-    # Paid-plan answers (Plan 1 / Plan 5) are written for people and carry the
+    # Paid-plan answers are written for people and carry the
     # reset date or upgrade link, so show them as sent. A paused model names
     # itself and how long the pause lasts.
     if code == "plan_limit_reached" and isinstance(message, str):
@@ -2254,7 +2239,7 @@ class OpenAICompatClient(DeclaredOutputLimit):
 
     def _http_client_context(self, *, url: str, headers: dict[str, str]) -> Any:
         timeout = _httpx_request_timeout(self.timeout_s)
-        if self._transport is not None or current_task_budget() is not None:
+        if self._transport is not None:
             return provider_httpx_client(timeout=timeout, transport=self._transport)
         trust = managed_gateway_trust(url)
         if trust is None:
@@ -2851,8 +2836,8 @@ class OpenAICompatClient(DeclaredOutputLimit):
             required_tool_names = required_tool_names_for_client(self)
             if required_tool_names:
                 raise RequiredToolCallingUnsupportedError(
-                    "The selected model or provider does not support the required Computer Use "
-                    f"tools ({', '.join(required_tool_names)}). Choose a tool-capable model or "
+                    "The selected model or provider does not support the required tools "
+                    f"({', '.join(required_tool_names)}). Choose a tool-capable model or "
                     "provider."
                 )
         if cached_tool_calling_compat_disabled and (tools or tool_choice is not None):
@@ -3361,8 +3346,7 @@ class OpenAICompatClient(DeclaredOutputLimit):
                                 if required_tool_names:
                                     raise RequiredToolCallingUnsupportedError(
                                         "The selected model or provider rejected the required "
-                                        "Computer Use tools "
-                                        f"({', '.join(required_tool_names)}). Choose a "
+                                        f"tools ({', '.join(required_tool_names)}). Choose a "
                                         "tool-capable model or provider."
                                     ) from e
                                 payload.pop("tools", None)
@@ -3580,11 +3564,7 @@ class OpenAICompatClient(DeclaredOutputLimit):
         trace_adapter: str | None = None,
     ) -> LLMResponse:
         try:
-            data = (
-                resolved_entry.provider_loads(resp.content)
-                if resolved_entry.active()
-                else resp.json()
-            )
+            data = resp.json()
         except Exception as e:  # noqa: BLE001
             raise LLMError("LLM returned non-JSON response") from e
 
@@ -3750,7 +3730,7 @@ class OpenAICompatClient(DeclaredOutputLimit):
                 _check_stream_liveness(check_progress=True)
                 yield chunk
 
-        text_chunks = resolved_entry.decode_chunks(
+        text_chunks = decode_text_chunks(
             _observed_byte_chunks(),
             encoding=resp.encoding or "utf-8",
         )
@@ -3873,8 +3853,6 @@ class OpenAICompatClient(DeclaredOutputLimit):
 
                             tc_id = raw_tc.get("id")
                             if isinstance(tc_id, str) and tc_id and tc_id != entry["id"]:
-                                if entry["id"]:
-                                    resolved_entry.invalidate_parent()
                                 entry["id"] = tc_id
                                 event_progress = True
 
@@ -3896,23 +3874,13 @@ class OpenAICompatClient(DeclaredOutputLimit):
                                 continue
                             name = fn.get("name")
                             if isinstance(name, str) and name and name != entry["name"]:
-                                if entry["name"]:
-                                    resolved_entry.invalidate_parent()
                                 entry["name"] = name
                                 event_progress = True
                             args_piece = fn.get("arguments")
-                            if (
-                                resolved_entry.active()
-                                and entry["name"] == resolved_entry.NAME
-                                and args_piece is not None
-                                and not isinstance(args_piece, str)
-                            ):
-                                resolved_entry.invalidate_parent()
                             if isinstance(args_piece, str):
                                 args_suffix = _chunk_suffix(entry["arguments"], args_piece)
                                 if args_suffix:
                                     entry["arguments"] += args_suffix
-                                    resolved_entry.bound_stream(entry["arguments"], entry["name"])
                                     event_progress = True
 
                 if event_progress:
@@ -3973,8 +3941,3 @@ class OpenAICompatClient(DeclaredOutputLimit):
         except Exception:
             body = "<unable to read response body>"
         return body
-
-
-resolved_entry._register_client(
-    OpenAICompatClient, ("chat", "_parse_non_stream_response", "_parse_stream_response_body")
-)

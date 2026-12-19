@@ -31,7 +31,7 @@ chat._sync_cli_globals(cli)
 assert loop._reset_chat_conversation is original_reset
 assert loop._refresh_chat_hud_context_cache is cli._refresh_chat_hud_context_cache
 session = SimpleNamespace(mode='review', store=None)
-loop._apply_chat_effective_mode(session=session, next_mode='auto', persist_default_mode=False)
+loop._apply_chat_effective_mode(session=session, next_mode='auto')
 assert session.mode == 'auto' and calls == ['auto', 'auto'], calls
 """
     root = Path(__file__).resolve().parents[1]

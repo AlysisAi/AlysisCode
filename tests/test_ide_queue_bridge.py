@@ -1218,22 +1218,21 @@ def test_memory_scope_belongs_to_queued_turn_and_idempotency(configured_workspac
 
 
 @pytest.mark.parametrize(
-    "value,enabled,sensitive,code",
+    "value,enabled,code",
     [
-        ({"name": "missing", "arguments": "task"}, True, False, "skill_not_found"),
-        ({"name": "review", "arguments": "task"}, False, False, "skills_unavailable"),
-        ({"name": "review", "arguments": "task"}, True, True, "skills_unavailable"),
-        ({"name": "review", "instructions": "injected"}, True, False, "invalid_skill"),
-        ("review", True, False, "invalid_skill"),
+        ({"name": "missing", "arguments": "task"}, True, "skill_not_found"),
+        ({"name": "review", "arguments": "task"}, False, "skills_unavailable"),
+        ({"name": "review", "instructions": "injected"}, True, "invalid_skill"),
+        ("review", True, "invalid_skill"),
     ],
 )
-def test_explicit_skill_validation_fails_closed(value, enabled, sensitive, code):
+def test_explicit_skill_validation_fails_closed(value, enabled, code):
     from alysis_code.ide.protocol import ProtocolError
     from alysis_code.ide.skill_invocation import validate_skill_invocation
 
     session = SimpleNamespace(skills_enabled=enabled, skill_registry={})
     with pytest.raises(ProtocolError) as error:
-        validate_skill_invocation(session, value, sensitive_media=sensitive)
+        validate_skill_invocation(session, value)
     assert error.value.code == code
 
 

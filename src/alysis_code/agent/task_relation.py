@@ -22,11 +22,7 @@ def new_task_instruction(
         return None
     if type(task_relation) is not str or task_relation != "new_task":
         raise ValueError("task_relation must be new_task when present")
-    if (
-        getattr(session, "runtime_kind", None) != RuntimeKind.INTERACTIVE_CHAT
-        or getattr(session, "sensitive_media", False)
-        or chat_only
-    ):
+    if getattr(session, "runtime_kind", None) != RuntimeKind.INTERACTIVE_CHAT or chat_only:
         raise ValueError("task_relation requires ordinary interactive chat")
     if (
         getattr(session, "acceptance_instruction", None) is not None

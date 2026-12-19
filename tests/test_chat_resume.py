@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from rich.console import Console
 
 from alysis_code import cli as cli_mod
@@ -257,6 +258,76 @@ def test_load_chat_resume_runtime_settings_defaults_legacy_trace_to_compact(
         "stream": None,
         "trace_level": "compact",
     }
+
+
+def _started(mode: str) -> dict[str, Any]:
+    return {"type": "session_start", "payload": {"mode": mode}}
+
+
+def _switched(mode: str) -> dict[str, Any]:
+    return {
+        "type": "session_setting_changed",
+        "payload": {"setting": "permission_mode", "value": mode},
+    }
+
+
+@pytest.mark.parametrize(
+    ("events", "expected"),
+    [
+        ([_started("review")], "review"),
+        ([_started("readonly")], "readonly"),
+        ([_started("auto"), _switched("review")], "review"),
+        ([_started("review"), _switched("readonly"), _switched("auto")], "auto"),
+        # Reopened once already: the newest start is the chat's latest mode.
+        ([_started("auto"), _switched("readonly"), _started("readonly")], "readonly"),
+        # Full access is never kept: the chat falls back to the mode before it.
+        ([_started("review"), _switched("fullaccess")], "review"),
+        ([_started("readonly"), _switched("auto"), _switched("fullaccess")], "auto"),
+        ([_started("fullaccess")], "auto"),
+        ([_started("fullaccess"), _switched("review")], "review"),
+        ([_started("unknown")], "auto"),
+        ([], "auto"),
+    ],
+)
+def test_a_reopened_chat_keeps_its_own_mode_but_never_full_access(
+    tmp_path: Path, events: list[dict[str, Any]], expected: str
+) -> None:
+    log_path = tmp_path / "chat.jsonl"
+    log_path.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+
+    assert cli_mod._load_chat_resume_permission_mode(log_path) == expected
+
+
+@pytest.mark.parametrize(
+    ("now", "chat_had", "expected"),
+    [(False, True, False), (False, False, False), (True, False, False), (True, True, True)],
+)
+def test_reopening_a_chat_never_brings_back_full_access_or_skipped_approvals(
+    tmp_path: Path, monkeypatch, now: bool, chat_had: bool, expected: bool
+) -> None:
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir()
+    (sessions_dir / "old-chat.jsonl").write_text(
+        json.dumps({"type": "session_start", "payload": {"mode": "fullaccess", "yes": chat_had}})
+        + "\n",
+        encoding="utf-8",
+    )
+    current = _FakeSession()
+    current.cfg = AppConfig(model="test-model")
+    current.root = tmp_path
+    current.mode = "fullaccess"
+    current.yes = now
+    current.store = _FakeStore(sessions_dir=sessions_dir, session_id="current-session")
+    reopened: dict[str, Any] = {}
+
+    def create_session(**kwargs: Any) -> None:
+        reopened.update(kwargs)
+        raise RuntimeError("only how the chat reopens matters here")
+
+    monkeypatch.setattr(cli_mod, "create_session", create_session)
+    cli_mod._resume_chat_session(session=current, target_session_id="old-chat")
+
+    assert (reopened["mode"], reopened["yes"]) == ("auto", expected)
 
 
 def test_load_chat_resume_messages_uses_latest_compacted_snapshot(tmp_path: Path) -> None:

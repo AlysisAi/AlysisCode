@@ -9,7 +9,6 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import Any
 
-from ..computer_use_call_diagnostics import RESULT_CODES as COMPUTER_USE_RESULT_CODES
 from ..llm.metadata import (
     ANTHROPIC_MESSAGES_PROVIDER_METADATA_KEY,
     GEMINI_GENERATE_CONTENT_PROVIDER_METADATA_KEY,
@@ -61,85 +60,6 @@ _DIRECT_PATH_FIELDS = (
 )
 _PATCH_PATH_RE = re.compile(r"^(?:\+\+\+|---)\s+(?:[ab]/)?([^\t\r\n]+)", re.MULTILINE)
 _TAINT_VALUE_KEYS = _CONTENT_ARGUMENT_KEYS | frozenset({"insert_content", "replacement", "target"})
-_COMPUTER_USE_TAINT_VALUE_KEYS = _TAINT_VALUE_KEYS | frozenset(
-    {
-        "bundle_id",
-        "help",
-        "label",
-        "name",
-        "title",
-        "window_title",
-    }
-)
-_COMPUTER_USE_NUMERIC_TAINT_KEYS = frozenset(
-    {
-        "delta_x",
-        "delta_y",
-        "height",
-        "pid",
-        "to_x",
-        "to_y",
-        "width",
-        "x",
-        "y",
-    }
-)
-_COMPUTER_USE_TOOL_NAMES = frozenset(
-    {
-        "computer_state",
-        "computer_action",
-        "computer_wait",
-        "computer_verify",
-        "computer_download",
-        "computer_file_status",
-        "computer_upload",
-        "computer_upload_status",
-    }
-)
-# These are protocol capabilities, not general content-bearing values. Keep them
-# out of _TAINT_VALUE_KEYS: Computer Use needs byte-exact transient dispatch, while
-# its durable projections explicitly replace these fields.
-_COMPUTER_USE_PRIVATE_IDENTIFIER_KEYS = frozenset(
-    {
-        "element_id",
-        "artifact_id",
-        "artifactid",
-        "upload_id",
-        "uploadid",
-        "table_id",
-        "account_element_id",
-        "status_element_id",
-        "merchant_element_id",
-        "period_element_id",
-        "period_from_element_id",
-        "period_through_element_id",
-        "parent_id",
-        "previous_snapshot_id",
-        "snapshot_id",
-        "window_id",
-        "window_ref",
-        "inventory_id",
-        "window_title_digest",
-    }
-)
-_REDACTED_COMPUTER_USE_IDENTIFIER = "[redacted: transient computer use identifier]"
-_COMPUTER_USE_WINDOW_REFERENCE_RE = re.compile(
-    r"window_(?:ref|inventory)_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
-    re.IGNORECASE,
-)
-_COMPUTER_USE_RAW_IDENTIFIER_RE = re.compile(
-    r"(?:[\"']?)(?:element_id|artifact_id|artifactId|upload_id|uploadId|table_id|account_element_id|status_element_id|merchant_element_id|period_element_id|period_from_element_id|period_through_element_id|previous_snapshot_id|snapshot_id|window_ref|inventory_id)(?:[\"']?)"
-    r"\s*:\s*(?P<quote>[\"'])(?P<value>.*?)(?P=quote)",
-    re.IGNORECASE,
-)
-
-
-def redact_computer_use_window_references(text: str) -> str:
-    """Project terminal prose without retaining issued or invented window tokens.
-
-    This projection is display-only; private tool dispatch remains byte-exact.
-    """
-    return _COMPUTER_USE_WINDOW_REFERENCE_RE.sub("[window reference]", text)
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,7 +106,7 @@ class _ProtectedProtocolValue:
         self.value = value
 
 
-def _new_computer_use_protocol_id(kind: str, seen: set[str]) -> str:
+def _new_protocol_id(kind: str, seen: set[str]) -> str:
     while True:
         candidate = f"alysis_cu_{kind}_{secrets.token_hex(20)}"
         if candidate not in seen:
@@ -252,17 +172,6 @@ def sensitive_tool_boundary(
         return SensitiveToolBoundary(
             sensitive=True, categories=("ephemeral_tool_io",), ephemeral_io=True
         )
-    normalized_tool_name = str(tool_name or "").strip().casefold()
-    computer_use_sensitive = normalized_tool_name in {
-        "computer_state",
-        "computer_action",
-        "computer_wait",
-        "computer_verify",
-        "computer_download",
-        "computer_file_status",
-        "computer_upload",
-        "computer_upload_status",
-    }
     paths = _candidate_paths(tool_name, arguments)
     categories: list[str] = []
     sensitive_paths: list[str] = []
@@ -276,16 +185,12 @@ def sensitive_tool_boundary(
     policy_categories = _policy_categories(result)
     policy = result.get(_SENSITIVE_POLICY_KEY) if isinstance(result, dict) else None
     policy_sensitive = isinstance(policy, dict) and policy.get("sensitive") is True
-    if not sensitive_paths and not policy_sensitive and not computer_use_sensitive:
+    if not sensitive_paths and not policy_sensitive:
         return SensitiveToolBoundary()
     return SensitiveToolBoundary(
         sensitive=True,
         paths=_normalized_unique_strings(sensitive_paths or list(paths)),
-        categories=_normalized_unique_strings(
-            categories
-            + list(policy_categories)
-            + (["host_ui_context"] if computer_use_sensitive else [])
-        ),
+        categories=_normalized_unique_strings(categories + list(policy_categories)),
     )
 
 
@@ -304,25 +209,6 @@ def _redact_content_fields(value: Any, *, parent_key: str = "") -> Any:
     return copy.deepcopy(value)
 
 
-def _redact_computer_use_identifier_fields(value: Any, *, parent_key: str = "") -> Any:
-    if parent_key.casefold() in (
-        _COMPUTER_USE_PRIVATE_IDENTIFIER_KEYS
-        | _COMPUTER_USE_NUMERIC_TAINT_KEYS
-        | {"_raw_arguments", "assertions"}
-    ):
-        return _REDACTED_COMPUTER_USE_IDENTIFIER
-    if isinstance(value, dict):
-        return {
-            str(key): _redact_computer_use_identifier_fields(item, parent_key=str(key))
-            for key, item in value.items()
-        }
-    if isinstance(value, list):
-        return [_redact_computer_use_identifier_fields(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_redact_computer_use_identifier_fields(item) for item in value)
-    return copy.deepcopy(value)
-
-
 def redact_sensitive_tool_arguments(
     tool_name: str,
     arguments: Any,
@@ -335,8 +221,6 @@ def redact_sensitive_tool_arguments(
     if effective.ephemeral_io:
         return {"_alysis_redacted": True, "message": _REDACTED_ARGUMENT}
     redacted = _redact_content_fields(arguments)
-    if str(tool_name or "").strip().casefold() in _COMPUTER_USE_TOOL_NAMES:
-        redacted = _redact_computer_use_identifier_fields(redacted)
     return redacted
 
 
@@ -385,20 +269,6 @@ def redact_sensitive_tool_result(
             stub["retryable"] = False
         else:
             stub["error"] = "Sensitive tool operation failed; details redacted."
-            if normalized_tool in _COMPUTER_USE_TOOL_NAMES:
-                # Closed diagnostics survive persistence/duplicate guards. These strings
-                # carry no recovery authority; that remains in the operation-local latch.
-                code = result.get("error")
-                if not isinstance(code, str) or code not in COMPUTER_USE_RESULT_CODES:
-                    code = result.get("error_code")
-                if isinstance(code, str) and code in COMPUTER_USE_RESULT_CODES - {"none", "other"}:
-                    stub["error_code"] = code
-                previous = result.get("previous_error_code")
-                if isinstance(previous, str) and previous in COMPUTER_USE_RESULT_CODES - {
-                    "none",
-                    "other",
-                }:
-                    stub["previous_error_code"] = previous
     return stub
 
 
@@ -457,114 +327,25 @@ def _add_taint_variants(values: set[str], raw_value: Any) -> None:
     _collect_json_text(text)
 
 
-def _collect_computer_use_private_identifier_values(
-    value: Any,
-    values: set[str],
-    *,
-    semantic_element_scope: bool = False,
-) -> None:
-    if isinstance(value, dict):
-        for key, item in value.items():
-            normalized_key = str(key).casefold()
-            if normalized_key == "_raw_arguments" and isinstance(item, str):
-                for match in _COMPUTER_USE_RAW_IDENTIFIER_RE.finditer(item):
-                    raw_identifier = match.group("value")
-                    if match.group("quote") == '"':
-                        try:
-                            decoded_identifier = json.loads(f'"{raw_identifier}"')
-                        except (TypeError, ValueError, json.JSONDecodeError):
-                            decoded_identifier = raw_identifier
-                    else:
-                        decoded_identifier = raw_identifier
-                    if isinstance(decoded_identifier, str) and decoded_identifier:
-                        values.add(decoded_identifier)
-                continue
-            if (
-                (
-                    normalized_key in _COMPUTER_USE_PRIVATE_IDENTIFIER_KEYS
-                    or (semantic_element_scope and normalized_key == "id")
-                )
-                and isinstance(item, str)
-                and item
-            ):
-                values.add(item)
-            else:
-                _collect_computer_use_private_identifier_values(
-                    item,
-                    values,
-                    semantic_element_scope=(semantic_element_scope or normalized_key == "elements"),
-                )
-        return
-    if isinstance(value, list | tuple):
-        for item in value:
-            _collect_computer_use_private_identifier_values(
-                item,
-                values,
-                semantic_element_scope=semantic_element_scope,
-            )
-
-
-def collect_computer_use_private_identifiers(
-    tool_name: str,
-    arguments: Any,
-    result: Any = None,
-) -> tuple[str, ...]:
-    """Collect exact Computer Use capability IDs for durable text projection only.
-
-    This intentionally remains separate from the global approved-content taint
-    collector. Callers may use these values to sanitize persistence, replay, and
-    presentation copies without ever changing the live Computer Use arguments.
-    """
-
-    if str(tool_name or "").strip().casefold() not in _COMPUTER_USE_TOOL_NAMES:
-        return ()
-    values: set[str] = set()
-    _collect_computer_use_private_identifier_values(arguments, values)
-    _collect_computer_use_private_identifier_values(result, values)
-    return tuple(sorted(values, key=lambda item: (-len(item), item)))
-
-
 def _collect_taint_values(
     value: Any,
     values: set[str],
     *,
     parent_key: str = "",
-    taint_keys: Collection[str] = _TAINT_VALUE_KEYS,
-    numeric_taint_keys: Collection[str] = (),
 ) -> None:
     if isinstance(value, dict):
         for key, item in value.items():
             normalized_key = str(key).casefold()
-            if normalized_key in taint_keys and isinstance(item, str | bytes):
+            if normalized_key in _TAINT_VALUE_KEYS and isinstance(item, str | bytes):
                 _add_taint_variants(values, item)
-            elif (
-                normalized_key in numeric_taint_keys
-                and not isinstance(item, bool)
-                and isinstance(item, int | float)
-                and math.isfinite(float(item))
-                and float(item) not in {-1.0, 0.0, 1.0}
-            ):
-                values.add(json.dumps(item, ensure_ascii=False, allow_nan=False))
             else:
-                _collect_taint_values(
-                    item,
-                    values,
-                    parent_key=normalized_key,
-                    taint_keys=taint_keys,
-                    numeric_taint_keys=numeric_taint_keys,
-                )
+                _collect_taint_values(item, values, parent_key=normalized_key)
         return
     if isinstance(value, list | tuple):
         for item in value:
-            _collect_taint_values(
-                item,
-                values,
-                parent_key=parent_key,
-                taint_keys=taint_keys,
-                numeric_taint_keys=numeric_taint_keys,
-            )
+            _collect_taint_values(item, values, parent_key=parent_key)
         return
-    if parent_key in taint_keys:
+    if parent_key in _TAINT_VALUE_KEYS:
         _add_taint_variants(values, value)
 
 
@@ -590,31 +371,12 @@ def collect_sensitive_response_taints(
         _collect_ephemeral_values(arguments, values)
         _collect_ephemeral_values(result, values)
         return tuple(sorted(values, key=lambda item: (-len(item), item)))
-    normalized_tool_name = str(tool_name or "").strip().casefold()
-    taint_keys = (
-        _COMPUTER_USE_TAINT_VALUE_KEYS
-        if normalized_tool_name in _COMPUTER_USE_TOOL_NAMES
-        else _TAINT_VALUE_KEYS
-    )
-    numeric_taint_keys = (
-        _COMPUTER_USE_NUMERIC_TAINT_KEYS if normalized_tool_name in _COMPUTER_USE_TOOL_NAMES else ()
-    )
-    _collect_taint_values(
-        arguments,
-        values,
-        taint_keys=taint_keys,
-        numeric_taint_keys=numeric_taint_keys,
-    )
+    _collect_taint_values(arguments, values)
     if not (isinstance(result, dict) and "error" in result):
         if isinstance(result, str | bytes):
             _add_taint_variants(values, result)
         else:
-            _collect_taint_values(
-                result,
-                values,
-                taint_keys=taint_keys,
-                numeric_taint_keys=numeric_taint_keys,
-            )
+            _collect_taint_values(result, values)
     return tuple(sorted(values, key=lambda item: (-len(item), item)))
 
 
@@ -646,6 +408,85 @@ def _collect_ephemeral_values(value: Any, values: set[str]) -> None:
             values.add(json.dumps(value, ensure_ascii=False, allow_nan=False))
 
 
+# Capability identifiers a private observation tool may return. They are not
+# content, but they must never reach a requested-result summary.
+_PRIVATE_IDENTIFIER_KEYS = frozenset(
+    {
+        "element_id",
+        "artifact_id",
+        "artifactid",
+        "upload_id",
+        "uploadid",
+        "table_id",
+        "account_element_id",
+        "status_element_id",
+        "merchant_element_id",
+        "period_element_id",
+        "period_from_element_id",
+        "period_through_element_id",
+        "parent_id",
+        "previous_snapshot_id",
+        "snapshot_id",
+        "window_id",
+        "window_ref",
+        "inventory_id",
+        "window_title_digest",
+    }
+)
+_RAW_PRIVATE_IDENTIFIER_RE = re.compile(
+    r"(?:[\"']?)(?:element_id|artifact_id|artifactId|upload_id|uploadId|table_id|account_element_id|status_element_id|merchant_element_id|period_element_id|period_from_element_id|period_through_element_id|previous_snapshot_id|snapshot_id|window_ref|inventory_id)(?:[\"']?)"
+    r"\s*:\s*(?P<quote>[\"'])(?P<value>.*?)(?P=quote)",
+    re.IGNORECASE,
+)
+
+
+def _collect_private_identifier_values(
+    value: Any,
+    values: set[str],
+    *,
+    semantic_element_scope: bool = False,
+) -> None:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            normalized_key = str(key).casefold()
+            if normalized_key == "_raw_arguments" and isinstance(item, str):
+                for match in _RAW_PRIVATE_IDENTIFIER_RE.finditer(item):
+                    raw_identifier = match.group("value")
+                    if match.group("quote") == '"':
+                        try:
+                            decoded_identifier = json.loads(f'"{raw_identifier}"')
+                        except (TypeError, ValueError, json.JSONDecodeError):
+                            decoded_identifier = raw_identifier
+                    else:
+                        decoded_identifier = raw_identifier
+                    if isinstance(decoded_identifier, str) and decoded_identifier:
+                        values.add(decoded_identifier)
+                continue
+            if (
+                (
+                    normalized_key in _PRIVATE_IDENTIFIER_KEYS
+                    or (semantic_element_scope and normalized_key == "id")
+                )
+                and isinstance(item, str)
+                and item
+            ):
+                values.add(item)
+            else:
+                _collect_private_identifier_values(
+                    item,
+                    values,
+                    semantic_element_scope=(semantic_element_scope or normalized_key == "elements"),
+                )
+        return
+    if isinstance(value, list | tuple):
+        for item in value:
+            _collect_private_identifier_values(
+                item,
+                values,
+                semantic_element_scope=semantic_element_scope,
+            )
+
+
 # Summary disclosure is independent of raw-tool retention. These values must
 # remain private even when a tool explicitly allows requested-result prose.
 _SUMMARY_SECRET_NAME = re.compile(
@@ -660,7 +501,7 @@ _SUMMARY_ASSIGNMENT = re.compile(
 
 def collect_requested_summary_protections(value: Any) -> tuple[str, ...]:
     values: set[str] = set()
-    _collect_computer_use_private_identifier_values(value, values)
+    _collect_private_identifier_values(value, values)
 
     def visit(item: Any) -> None:
         if isinstance(item, dict):
@@ -701,7 +542,7 @@ def collect_requested_summary_protections(value: Any) -> tuple[str, ...]:
                 return
             if isinstance(decoded, dict | list):
                 values.add(candidate)
-                _collect_computer_use_private_identifier_values(decoded, values)
+                _collect_private_identifier_values(decoded, values)
                 visit(decoded)
 
     visit(value)
@@ -917,7 +758,7 @@ def _protect_gemini_generate_content_linkage(metadata: dict[str, Any]) -> None:
 def _protect_provider_linkage_in_place(metadata: dict[str, Any]) -> None:
     _protect_protocol_key(metadata, ROUTE_IDENTITY_PROVIDER_METADATA_KEY)
 
-    ephemeral_linkage = metadata.get(_COMPUTER_USE_EPHEMERAL_LINKAGE_KEY)
+    ephemeral_linkage = metadata.get(_EPHEMERAL_LINKAGE_KEY)
     if isinstance(ephemeral_linkage, dict):
         _protect_protocol_key(ephemeral_linkage, "provider_call_id")
 
@@ -965,7 +806,7 @@ def _redact_provider_metadata_taints(value: Any, taints: tuple[str, ...]) -> Any
     return value if restored == value else restored
 
 
-_COMPUTER_USE_EPHEMERAL_LINKAGE_KEY = "_alysis_computer_use_ephemeral_linkage"
+_EPHEMERAL_LINKAGE_KEY = "_alysis_ephemeral_linkage"
 _PROVIDER_IDENTIFIER_KEYS = frozenset({"id", "call_id", "item_id", "message_id", "response_id"})
 _PROVIDER_OPAQUE_REPLAY_KEYS = frozenset(
     {
@@ -995,7 +836,7 @@ def _collect_provider_identifier_values(value: Any, values: set[str]) -> None:
             _collect_provider_identifier_values(item, values)
 
 
-def collect_computer_use_provider_identifiers(response: Any) -> tuple[str, ...]:
+def collect_provider_linkage_identifiers(response: Any) -> tuple[str, ...]:
     """Collect provider-owned linkage before it is removed from durable state."""
 
     values: set[str] = set()
@@ -1009,9 +850,23 @@ def collect_computer_use_provider_identifiers(response: Any) -> tuple[str, ...]:
     return tuple(sorted(values, key=lambda item: (-len(item), item)))
 
 
-def _computer_use_contract_error(code: str = "invalid_tool_linkage") -> ValueError:
-    error = ValueError("Provider returned malformed Computer Use tool linkage")
-    error.computer_use_error_code = code  # type: ignore[attr-defined]
+# Closed codes a rejected provider tool response is reported with.
+TOOL_CONTRACT_ERROR_CODES = frozenset(
+    {
+        "invalid_tool_linkage",
+        "missing_tool_call_id",
+        "unknown_tool",
+        "reused_tool_call_id",
+        "reasoning_encryption_missing",
+        "reasoning_summary_refused",
+        "provider_tool_metadata_mismatch",
+    }
+)
+
+
+def _tool_contract_error(code: str = "invalid_tool_linkage") -> ValueError:
+    error = ValueError("Provider returned malformed private tool linkage")
+    error.tool_contract_error_code = code  # type: ignore[attr-defined]
     return error
 
 
@@ -1023,7 +878,7 @@ def _native_tool_arguments_match(value: Any, expected: Any) -> bool:
     return _decoded_tool_arguments(value) == _decoded_tool_arguments(expected)
 
 
-def _project_openai_computer_use_replay(
+def _project_openai_replay(
     metadata: dict[str, Any],
     *,
     provider_call_ids: list[str],
@@ -1033,21 +888,21 @@ def _project_openai_computer_use_replay(
 ) -> tuple[dict[str, Any], list[str]]:
     output_items = metadata.get("output_items")
     if not isinstance(output_items, list):
-        raise _computer_use_contract_error()
+        raise _tool_contract_error()
     native_calls = [
         item
         for item in output_items
         if isinstance(item, dict) and item.get("type") == "function_call"
     ]
     if len(native_calls) != len(provider_call_ids):
-        raise _computer_use_contract_error()
+        raise _tool_contract_error()
 
     projected_items: list[dict[str, Any]] = []
     call_index = 0
     native_call_ids: list[str] = []
     for raw_item in output_items:
         if not isinstance(raw_item, dict):
-            raise _computer_use_contract_error()
+            raise _tool_contract_error()
         item_type = str(raw_item.get("type") or "")
         if item_type == "web_search_call" and allow_web_search:
             # Hosted search and local functions can share a Responses output
@@ -1056,7 +911,7 @@ def _project_openai_computer_use_replay(
             if not isinstance(raw_item.get("id"), str) or not isinstance(
                 raw_item.get("action"), dict
             ):
-                raise _computer_use_contract_error()
+                raise _tool_contract_error()
             projected_items.append(
                 {
                     key: copy.deepcopy(raw_item[key])
@@ -1075,7 +930,7 @@ def _project_openai_computer_use_replay(
                     raw_item.get("arguments"), tool_arguments[call_index]
                 )
             ):
-                raise _computer_use_contract_error("provider_tool_metadata_mismatch")
+                raise _tool_contract_error("provider_tool_metadata_mismatch")
             projected_call: dict[str, Any] = {
                 "type": "function_call",
                 "call_id": native_id,
@@ -1094,15 +949,14 @@ def _project_openai_computer_use_replay(
             item_id = raw_item.get("id")
             encrypted_content = raw_item.get("encrypted_content")
             if not isinstance(encrypted_content, str) or not encrypted_content:
-                raise _computer_use_contract_error("reasoning_encryption_missing")
+                raise _tool_contract_error("reasoning_encryption_missing")
             if not isinstance(item_id, str) or not item_id:
-                raise _computer_use_contract_error()
+                raise _tool_contract_error()
             summary = raw_item.get("summary", [])
             if not isinstance(summary, list) or summary:
-                # Computer Use requests explicitly suppress readable reasoning.
-                # A provider that nevertheless returns a summary must not gain
-                # a transient or durable side channel for host-screen content.
-                raise _computer_use_contract_error("reasoning_summary_refused")
+                # A readable reasoning summary would be a transient or durable
+                # side channel for private tool content, so it is refused.
+                raise _tool_contract_error("reasoning_summary_refused")
             projected_reasoning = {
                 "type": "reasoning",
                 "encrypted_content": encrypted_content,
@@ -1116,11 +970,11 @@ def _project_openai_computer_use_replay(
             item_id = raw_item.get("id")
             content = raw_item.get("content")
             if not isinstance(item_id, str) or not item_id or not isinstance(content, list):
-                raise _computer_use_contract_error()
+                raise _tool_contract_error()
             projected_content: list[dict[str, Any]] = []
             for part in content:
                 if not isinstance(part, dict):
-                    raise _computer_use_contract_error()
+                    raise _tool_contract_error()
                 part_type = str(part.get("type") or "")
                 if part_type == "output_text":
                     text = part.get("text")
@@ -1130,7 +984,7 @@ def _project_openai_computer_use_replay(
                         or not isinstance(annotations, list)
                         or (annotations and not allow_web_search)
                     ):
-                        raise _computer_use_contract_error()
+                        raise _tool_contract_error()
                     projected_annotations = []
                     for annotation in annotations:
                         if (
@@ -1141,7 +995,7 @@ def _project_openai_computer_use_replay(
                             or type(annotation.get("start_index")) is not int
                             or type(annotation.get("end_index")) is not int
                         ):
-                            raise _computer_use_contract_error()
+                            raise _tool_contract_error()
                         projected_annotations.append(
                             {
                                 key: annotation[key]
@@ -1155,11 +1009,11 @@ def _project_openai_computer_use_replay(
                 if part_type == "refusal":
                     refusal = part.get("refusal")
                     if not isinstance(refusal, str):
-                        raise _computer_use_contract_error()
+                        raise _tool_contract_error()
                     projected_content.append({"type": "refusal", "refusal": refusal})
                     continue
                 else:
-                    raise _computer_use_contract_error()
+                    raise _tool_contract_error()
             projected_items.append(
                 {
                     "type": "message",
@@ -1170,11 +1024,11 @@ def _project_openai_computer_use_replay(
                 }
             )
             continue
-        raise _computer_use_contract_error()
+        raise _tool_contract_error()
     return {"output_items": projected_items, "call_ids_rewritten": True}, native_call_ids
 
 
-def _project_anthropic_computer_use_replay(
+def _project_anthropic_replay(
     metadata: dict[str, Any],
     *,
     provider_call_ids: list[str],
@@ -1184,21 +1038,21 @@ def _project_anthropic_computer_use_replay(
 ) -> tuple[dict[str, Any], list[str]]:
     content_blocks = metadata.get("content_blocks")
     if not isinstance(content_blocks, list):
-        raise _computer_use_contract_error()
+        raise _tool_contract_error()
     native_calls = [
         block
         for block in content_blocks
         if isinstance(block, dict) and block.get("type") == "tool_use"
     ]
     if len(native_calls) != len(provider_call_ids):
-        raise _computer_use_contract_error()
+        raise _tool_contract_error()
 
     projected_blocks: list[dict[str, Any]] = []
     native_call_ids: list[str] = []
     call_index = 0
     for raw_block in content_blocks:
         if not isinstance(raw_block, dict):
-            raise _computer_use_contract_error()
+            raise _tool_contract_error()
         block_type = str(raw_block.get("type") or "")
         if block_type == "server_tool_use" and allow_web_search:
             if (
@@ -1206,7 +1060,7 @@ def _project_anthropic_computer_use_replay(
                 or not isinstance(raw_block.get("id"), str)
                 or not isinstance(raw_block.get("input"), dict)
             ):
-                raise _computer_use_contract_error()
+                raise _tool_contract_error()
             projected_blocks.append(
                 {key: copy.deepcopy(raw_block[key]) for key in ("type", "id", "name", "input")}
             )
@@ -1215,7 +1069,7 @@ def _project_anthropic_computer_use_replay(
             if not isinstance(raw_block.get("tool_use_id"), str) or not isinstance(
                 raw_block.get("content"), (list, dict)
             ):
-                raise _computer_use_contract_error()
+                raise _tool_contract_error()
             projected_blocks.append(
                 {key: copy.deepcopy(raw_block[key]) for key in ("type", "tool_use_id", "content")}
             )
@@ -1230,7 +1084,7 @@ def _project_anthropic_computer_use_replay(
                     raw_block.get("input"), tool_arguments[call_index]
                 )
             ):
-                raise _computer_use_contract_error()
+                raise _tool_contract_error()
             projected_blocks.append(
                 {
                     "type": "tool_use",
@@ -1244,19 +1098,19 @@ def _project_anthropic_computer_use_replay(
             continue
         if block_type == "thinking":
             if set(raw_block) - {"type", "thinking", "signature"}:
-                raise _computer_use_contract_error()
+                raise _tool_contract_error()
             if raw_block.get("thinking") != "" or not isinstance(raw_block.get("signature"), str):
-                raise _computer_use_contract_error()
+                raise _tool_contract_error()
             projected_blocks.append(copy.deepcopy(raw_block))
             continue
         if block_type == "redacted_thinking":
             if set(raw_block) != {"type", "data"} or not isinstance(raw_block.get("data"), str):
-                raise _computer_use_contract_error()
+                raise _tool_contract_error()
             projected_blocks.append(copy.deepcopy(raw_block))
             continue
         if block_type == "text":
             if not isinstance(raw_block.get("text"), str):
-                raise _computer_use_contract_error()
+                raise _tool_contract_error()
             projected_text = {"type": "text", "text": raw_block["text"]}
             if allow_web_search and raw_block.get("citations") is not None:
                 citations = raw_block["citations"]
@@ -1265,7 +1119,7 @@ def _project_anthropic_computer_use_replay(
                     or citation.get("type") != "web_search_result_location"
                     for citation in citations
                 ):
-                    raise _computer_use_contract_error()
+                    raise _tool_contract_error()
                 projected_text["citations"] = [
                     {
                         key: copy.deepcopy(citation[key])
@@ -1276,11 +1130,11 @@ def _project_anthropic_computer_use_replay(
                 ]
             projected_blocks.append(projected_text)
             continue
-        raise _computer_use_contract_error()
+        raise _tool_contract_error()
     return {"content_blocks": projected_blocks}, native_call_ids
 
 
-def _project_gemini_computer_use_replay(
+def _project_gemini_replay(
     metadata: dict[str, Any],
     *,
     provider_call_ids: list[str],
@@ -1289,26 +1143,26 @@ def _project_gemini_computer_use_replay(
 ) -> tuple[dict[str, Any], list[str]]:
     content = metadata.get("content")
     if not isinstance(content, dict) or str(content.get("role") or "") != "model":
-        raise _computer_use_contract_error()
+        raise _tool_contract_error()
     parts = content.get("parts")
     if not isinstance(parts, list):
-        raise _computer_use_contract_error()
+        raise _tool_contract_error()
     native_calls = []
     for part in parts:
         function_call = part.get("functionCall") if isinstance(part, dict) else None
         if isinstance(function_call, dict):
             native_calls.append(function_call)
     if len(native_calls) != len(provider_call_ids):
-        raise _computer_use_contract_error()
+        raise _tool_contract_error()
 
     projected_parts: list[dict[str, Any]] = []
     native_call_ids: list[str] = []
     call_index = 0
     for raw_part in parts:
         if not isinstance(raw_part, dict):
-            raise _computer_use_contract_error()
+            raise _tool_contract_error()
         if "partMetadata" in raw_part and not isinstance(raw_part.get("partMetadata"), dict):
-            raise _computer_use_contract_error()
+            raise _tool_contract_error()
         function_call = raw_part.get("functionCall")
         if isinstance(function_call, dict):
             if set(raw_part) - {
@@ -1318,9 +1172,9 @@ def _project_gemini_computer_use_replay(
                 "thought_signature",
                 "partMetadata",
             }:
-                raise _computer_use_contract_error()
+                raise _tool_contract_error()
             if set(function_call) - {"id", "name", "args"}:
-                raise _computer_use_contract_error()
+                raise _tool_contract_error()
             native_id = str(function_call.get("id") or "")
             if (
                 (native_id and native_id != provider_call_ids[call_index])
@@ -1329,7 +1183,7 @@ def _project_gemini_computer_use_replay(
                     function_call.get("args"), tool_arguments[call_index]
                 )
             ):
-                raise _computer_use_contract_error()
+                raise _tool_contract_error()
             # All remaining keys are allowlisted and validated above. Preserve
             # their original ordering and representation so the signed Part is
             # byte-identical when serialized by the same JSON encoder later.
@@ -1349,12 +1203,12 @@ def _project_gemini_computer_use_replay(
             "thought_signature",
             "partMetadata",
         }:
-            raise _computer_use_contract_error()
+            raise _tool_contract_error()
         text = raw_part.get("text")
         if raw_part.get("thought") is True and isinstance(text, str) and text:
-            raise _computer_use_contract_error()
+            raise _tool_contract_error()
         if text is not None and not isinstance(text, str):
-            raise _computer_use_contract_error()
+            raise _tool_contract_error()
         projected_parts.append(copy.deepcopy(raw_part))
     return {"content": {"role": "model", "parts": projected_parts}}, native_call_ids
 
@@ -1379,7 +1233,7 @@ def _gemini_function_call_id_omissions(
     return omissions if len(omissions) == expected_count else [False] * expected_count
 
 
-def _project_computer_use_provider_metadata(
+def _project_provider_metadata(
     provider_metadata: Any,
     *,
     provider_call_ids: list[str],
@@ -1402,16 +1256,16 @@ def _project_computer_use_provider_metadata(
 
     native_call_ids: list[str] | None = None
     projectors = (
-        (OPENAI_RESPONSES_PROVIDER_METADATA_KEY, _project_openai_computer_use_replay),
-        (ANTHROPIC_MESSAGES_PROVIDER_METADATA_KEY, _project_anthropic_computer_use_replay),
-        (GEMINI_GENERATE_CONTENT_PROVIDER_METADATA_KEY, _project_gemini_computer_use_replay),
+        (OPENAI_RESPONSES_PROVIDER_METADATA_KEY, _project_openai_replay),
+        (ANTHROPIC_MESSAGES_PROVIDER_METADATA_KEY, _project_anthropic_replay),
+        (GEMINI_GENERATE_CONTENT_PROVIDER_METADATA_KEY, _project_gemini_replay),
     )
     for key, projector in projectors:
         metadata = provider_metadata.get(key)
         if metadata is None:
             continue
         if not isinstance(metadata, dict):
-            raise _computer_use_contract_error()
+            raise _tool_contract_error()
         projected_metadata, candidate_ids = projector(
             metadata,
             provider_call_ids=provider_call_ids,
@@ -1428,13 +1282,13 @@ def _project_computer_use_provider_metadata(
             ),
         )
         if native_call_ids is not None and candidate_ids != native_call_ids:
-            raise _computer_use_contract_error()
+            raise _tool_contract_error()
         native_call_ids = candidate_ids
         projected[key] = projected_metadata
     return projected or None, native_call_ids
 
 
-def _replace_computer_use_response(
+def _replace_response(
     response: Any,
     *,
     tool_calls: list[Any],
@@ -1464,19 +1318,19 @@ def _replace_computer_use_response(
         )
 
 
-def canonicalize_computer_use_response_for_dispatch(
+def canonicalize_ephemeral_response_for_dispatch(
     response: Any,
     *,
+    allowed_tool_names: Collection[str],
     used_protocol_ids: set[str] | None = None,
-    allowed_tool_names: Collection[str] | None = None,
     allow_web_search: bool = False,
 ) -> Any:
-    """Own Computer Use linkage IDs and reject tools outside the fixed contract.
+    """Own private tool linkage IDs and reject tools outside the turn's contract.
 
-    Provider output is untrusted. A model must not be able to persist UI data by
-    placing it in a syntactically valid tool ID or tool name. Replace every
-    Computer Use call ID with a fresh Alysis-owned opaque identifier and
-    canonicalize known tool names. Provider-native linkage and signed replay
+    Provider output is untrusted. A model must not be able to persist private data
+    by placing it in a syntactically valid tool ID or tool name. Replace every
+    call ID with a fresh Alysis-owned opaque identifier and canonicalize known
+    tool names. Provider-native linkage and signed replay
     blocks remain exact only inside the transient response envelope; they are
     never used as durable public IDs. Arguments remain the original objects for
     byte-exact trusted dispatch.
@@ -1484,30 +1338,25 @@ def canonicalize_computer_use_response_for_dispatch(
 
     response_tool_calls = list(getattr(response, "tool_calls", []) or [])
     if not response_tool_calls:
-        return _replace_computer_use_response(
+        return _replace_response(
             response,
             tool_calls=[],
             provider_metadata=None,
         )
-    canonical_names = {
-        name.casefold(): name
-        for name in (_COMPUTER_USE_TOOL_NAMES if allowed_tool_names is None else allowed_tool_names)
-    }
+    canonical_names = {name.casefold(): name for name in allowed_tool_names}
     tool_names: list[str] = []
     for tool_call in response_tool_calls:
         normalized_name = str(getattr(tool_call, "name", "") or "").strip().casefold()
         canonical_name = canonical_names.get(normalized_name)
         if canonical_name is None:
-            error = ValueError("Provider returned a tool outside the fixed Computer Use contract")
-            error.computer_use_error_code = "unknown_computer_use_tool"  # type: ignore[attr-defined]
-            raise error
+            raise _tool_contract_error("unknown_tool")
         tool_names.append(canonical_name)
 
     provider_call_ids = [
         str(getattr(tool_call, "id", "") or "") for tool_call in response_tool_calls
     ]
     if any(not call_id for call_id in provider_call_ids):
-        raise _computer_use_contract_error("missing_tool_call_id")
+        raise _tool_contract_error("missing_tool_call_id")
     tool_arguments = [getattr(tool_call, "arguments", None) for tool_call in response_tool_calls]
     seen = used_protocol_ids if used_protocol_ids is not None else set()
     if len(set(provider_call_ids)) != len(provider_call_ids) or any(
@@ -1516,28 +1365,24 @@ def canonicalize_computer_use_response_for_dispatch(
         # A full stateless replay cannot disambiguate two native calls with the
         # same provider ID, and opaque provider signatures prevent renaming that
         # ID safely. Reject reuse before any host action is dispatched.
-        raise _computer_use_contract_error("reused_tool_call_id")
+        raise _tool_contract_error("reused_tool_call_id")
     # Validate the entire batch and provider-native envelope transactionally.
     # Rejection must not reserve either native IDs or generated public IDs.
     pending_seen = set(seen)
     pending_seen.update(provider_call_ids)
-    call_ids = [
-        _new_computer_use_protocol_id("call", pending_seen) for _tool_call in response_tool_calls
-    ]
-    provider_metadata, native_call_ids = _project_computer_use_provider_metadata(
+    call_ids = [_new_protocol_id("call", pending_seen) for _tool_call in response_tool_calls]
+    provider_metadata, native_call_ids = _project_provider_metadata(
         getattr(response, "provider_metadata", None),
         provider_call_ids=provider_call_ids,
         tool_names=tool_names,
         tool_arguments=tool_arguments,
-        allow_web_search=allow_web_search and allowed_tool_names is not None,
+        allow_web_search=allow_web_search,
     )
     replay_call_ids = native_call_ids if native_call_ids is not None else call_ids
     provider_call_id_omitted = _gemini_function_call_id_omissions(
         provider_metadata,
         expected_count=len(response_tool_calls),
     )
-
-    from ..llm.resolved_entry import canonical_call_proof
 
     canonical_calls: list[Any] = []
     for index, tool_call in enumerate(response_tool_calls):
@@ -1547,7 +1392,7 @@ def canonicalize_computer_use_response_for_dispatch(
         if provider_call_id_omitted[index]:
             linkage["provider_call_id_omitted"] = True
         tool_metadata = {
-            _COMPUTER_USE_EPHEMERAL_LINKAGE_KEY: linkage,
+            _EPHEMERAL_LINKAGE_KEY: linkage,
         }
         try:
             canonical_calls.append(
@@ -1556,11 +1401,6 @@ def canonicalize_computer_use_response_for_dispatch(
                     id=call_ids[index],
                     name=tool_names[index],
                     provider_metadata=tool_metadata,
-                    **(
-                        {"_resolved_entry_proof": canonical_call_proof(tool_call, call_ids[index])}
-                        if hasattr(tool_call, "_resolved_entry_proof")
-                        else {}
-                    ),
                 )
             )
         except (TypeError, ValueError):
@@ -1573,7 +1413,7 @@ def canonicalize_computer_use_response_for_dispatch(
                 )
             )
 
-    canonical_response = _replace_computer_use_response(
+    canonical_response = _replace_response(
         response,
         tool_calls=canonical_calls,
         provider_metadata=provider_metadata,
@@ -1584,7 +1424,7 @@ def canonicalize_computer_use_response_for_dispatch(
     return canonical_response
 
 
-def computer_use_ephemeral_provider_replay_state(response: Any) -> dict[str, dict[str, Any]]:
+def capture_ephemeral_provider_replay_state(response: Any) -> dict[str, dict[str, Any]]:
     """Capture minimum native replay state in run-turn memory only."""
 
     provider_metadata = getattr(response, "provider_metadata", None)
@@ -1593,18 +1433,16 @@ def computer_use_ephemeral_provider_replay_state(response: Any) -> dict[str, dic
         canonical_call_id = str(getattr(tool_call, "id", "") or "")
         tool_metadata = getattr(tool_call, "provider_metadata", None)
         linkage = (
-            tool_metadata.get(_COMPUTER_USE_EPHEMERAL_LINKAGE_KEY)
-            if isinstance(tool_metadata, dict)
-            else None
+            tool_metadata.get(_EPHEMERAL_LINKAGE_KEY) if isinstance(tool_metadata, dict) else None
         )
         provider_call_id = (
             str(linkage.get("provider_call_id") or "") if isinstance(linkage, dict) else ""
         )
         if not canonical_call_id or not provider_call_id:
-            raise _computer_use_contract_error()
+            raise _tool_contract_error()
         state: dict[str, Any] = {
             "provider_call_id": provider_call_id,
-            # ``canonicalize_computer_use_response_for_dispatch`` already
+            # ``canonicalize_ephemeral_response_for_dispatch`` already
             # schema-projects this envelope and validates its call name,
             # arguments, and linkage.  Preserve that native representation
             # exactly; rebuilding it from the public ToolCall can invalidate
@@ -1618,23 +1456,13 @@ def computer_use_ephemeral_provider_replay_state(response: Any) -> dict[str, dic
     return states
 
 
-def strip_computer_use_provider_state_for_persistence(response: Any) -> Any:
-    """Remove all native replay capabilities from durable Computer Use state."""
+def strip_ephemeral_provider_state_for_persistence(response: Any) -> Any:
+    """Remove all native replay capabilities from durable private tool state."""
 
     stripped_calls: list[Any] = []
     for tool_call in getattr(response, "tool_calls", None) or []:
         try:
-            stripped_calls.append(
-                replace(
-                    tool_call,
-                    provider_metadata=None,
-                    **(
-                        {"_resolved_entry_proof": None}
-                        if hasattr(tool_call, "_resolved_entry_proof")
-                        else {}
-                    ),
-                )
-            )
+            stripped_calls.append(replace(tool_call, provider_metadata=None))
         except (TypeError, ValueError):
             stripped_calls.append(
                 _PersistenceSafeToolCall(
@@ -1644,14 +1472,14 @@ def strip_computer_use_provider_state_for_persistence(response: Any) -> Any:
                     provider_metadata=None,
                 )
             )
-    return _replace_computer_use_response(
+    return _replace_response(
         response,
         tool_calls=stripped_calls,
         provider_metadata=None,
     )
 
 
-def inject_ephemeral_computer_use_provider_state(
+def inject_ephemeral_provider_state(
     messages: list[dict[str, Any]],
     replay_state: Mapping[str, Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
@@ -1681,7 +1509,7 @@ def inject_ephemeral_computer_use_provider_state(
             if matching_state is not None and state.get("provider_metadata") != matching_state.get(
                 "provider_metadata"
             ):
-                raise _computer_use_contract_error()
+                raise _tool_contract_error()
             matching_state = state
             if state.get("provider_call_id_omitted") is not True:
                 canonical_to_provider[canonical_call_id] = provider_call_id
@@ -1710,7 +1538,7 @@ def inject_ephemeral_computer_use_provider_state(
     return injected
 
 
-def scrub_consumed_computer_use_provider_state(
+def scrub_consumed_ephemeral_provider_state(
     messages: list[dict[str, Any]],
     replay_state: Mapping[str, Mapping[str, Any]],
     *,
@@ -1720,7 +1548,7 @@ def scrub_consumed_computer_use_provider_state(
 
     Provider clients are synchronous at this boundary, but transports, test
     doubles, and diagnostics may retain the list object they were handed.  A
-    Computer Use request therefore gets scrubbed in place as soon as the call
+    private tool request therefore gets scrubbed in place as soon as the call
     returns: assistant arguments are redacted, native replay metadata is
     removed, and tool-result linkage is restored to the Alysis-owned ID.
     """
@@ -2125,13 +1953,13 @@ def inject_ephemeral_sensitive_tool_messages(
 
 
 __all__ = [
+    "TOOL_CONTRACT_ERROR_CODES",
     "SensitiveToolBoundary",
-    "canonicalize_computer_use_response_for_dispatch",
-    "collect_computer_use_provider_identifiers",
-    "collect_computer_use_private_identifiers",
+    "canonicalize_ephemeral_response_for_dispatch",
+    "collect_provider_linkage_identifiers",
     "collect_sensitive_response_taints",
-    "computer_use_ephemeral_provider_replay_state",
-    "inject_ephemeral_computer_use_provider_state",
+    "capture_ephemeral_provider_replay_state",
+    "inject_ephemeral_provider_state",
     "inject_ephemeral_sensitive_tool_messages",
     "redact_assistant_tool_call_message",
     "redact_consumed_sensitive_tool_messages",
@@ -2140,8 +1968,8 @@ __all__ = [
     "redact_sensitive_tool_result",
     "redact_sensitive_response_for_persistence",
     "redact_sensitive_response_taints",
-    "scrub_consumed_computer_use_provider_state",
+    "scrub_consumed_ephemeral_provider_state",
     "sensitive_result_stub",
     "sensitive_tool_boundary",
-    "strip_computer_use_provider_state_for_persistence",
+    "strip_ephemeral_provider_state_for_persistence",
 ]

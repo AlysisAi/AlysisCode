@@ -58,7 +58,6 @@ RELIABILITY_TESTS = (
     "test_durable_service_cleanup_recovery.py",
     "test_durable_service_manager.py",
     "test_shell_service_integration.py",
-    "test_service_deadline_handoff.py",
     "test_managed_host_deadline_resolver.py",
     "test_managed_host_deadline_contract.py",
     "test_managed_host_startup_deadline.py",

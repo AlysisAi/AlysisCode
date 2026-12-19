@@ -12,8 +12,7 @@ from alysis_code.cli_impl.tui.state import TuiState
 def setup(monkeypatch):
     from alysis_code.cli_impl.chat import loop
 
-    def apply_mode(*, session, next_mode, persist_default_mode):
-        assert not persist_default_mode
+    def apply_mode(*, session, next_mode):
         session.mode = next_mode
 
     monkeypatch.setattr(loop, "_apply_chat_effective_mode", apply_mode)

@@ -7,7 +7,7 @@ import re
 import socket
 import stat
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -206,7 +206,6 @@ class SessionStore:
             enabled if artifact_persistence_enabled is None else bool(artifact_persistence_enabled)
         )
         self._events: list[dict[str, Any]] = []
-        self._transient_payload_redactor: Callable[[Any], Any] | None = None
         self._web_research = SessionWebResearchTracker()
         # An uncommitted-record boundary the store still owes the log: set
         # when a failed write could not be truncated away and the boundary
@@ -291,12 +290,6 @@ class SessionStore:
         """
 
         with self._lock:
-            payload = self._redact_transient_payload(payload)
-            observation_payload = (
-                self._redact_transient_payload(observation_payload)
-                if observation_payload is not None
-                else None
-            )
             event = self._build_event(event_type=event_type, payload=payload)
             event_id = f"{self.session_id}:{len(self._events) + 1}"
             event["event_id"] = event_id
@@ -621,27 +614,10 @@ class SessionStore:
         self.active_workdir = cwd
         self.active_workdir_relpath = active_workdir_relpath
 
-    def set_transient_payload_redactor(
-        self,
-        redactor: Callable[[Any], Any] | None,
-    ) -> None:
-        """Install a turn-scoped redactor for events and store-owned artifacts."""
-
-        with self._lock:
-            self._transient_payload_redactor = redactor
-
-    def _redact_transient_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
-        redactor = self._transient_payload_redactor
-        if redactor is None:
-            return payload
-        redacted = redactor(payload)
-        return redacted if isinstance(redacted, dict) else {}
-
     def append_artifact_jsonl(self, *parts: str, payload: dict[str, Any]) -> Path | None:
         with self._lock:
             if not self.enabled:
                 return None
-            payload = self._redact_transient_payload(payload)
             path = self.runtime_artifact_path(*parts)
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("a", encoding="utf-8") as fh:

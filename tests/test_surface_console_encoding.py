@@ -123,7 +123,7 @@ def test_rich_surface_warning_and_status_render_ascii_safe_on_cp1252_stream() ->
 
     rendered = stream.getvalue()
     _assert_ascii_safe(rendered)
-    assert "repo - model - review - task - dirty" in rendered
+    assert "repo - model - Ask first - task - uncommitted changes" in rendered
     assert "Warning:" in rendered
     assert "[REDACTED]" in rendered
 

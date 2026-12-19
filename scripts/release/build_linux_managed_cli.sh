@@ -16,7 +16,7 @@ docker run --rm \
   bash -euxo pipefail -c '
     # Bootstrap with the image interpreter, then package only the patched,
     # hash-pinned distribution that includes the required shared library.
-    /opt/python/cp311-cp311/bin/python scripts/release/install_managed_cli_python.py \
+    /opt/python/cp312-cp312/bin/python scripts/release/install_managed_cli_python.py \
       --target "${OUTPUT_NAME#alysis-}" --destination /tmp/alysis-python \
       --receipt "managed-cli-out/${OUTPUT_NAME#alysis-}.python-runtime.json"
     uv sync --frozen --no-editable --extra managed-build

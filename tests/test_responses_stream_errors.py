@@ -5,11 +5,10 @@ import json
 import httpx
 import pytest
 
-from alysis_code.agent.session import _protected_computer_use_failure
-from alysis_code.computer_use_diagnostics import computer_use_provider_diagnostic
 from alysis_code.llm.openai_responses import OpenAIResponsesClient, _responses_stream_error
 from alysis_code.llm.provider_limits import ProviderRetrySettings
 from alysis_code.llm.types import LLMError
+from alysis_code.provider_failure_diagnostics import provider_failure_diagnostic
 
 
 def event(kind, data):
@@ -108,7 +107,7 @@ def test_sse_failure_after_published_text_is_not_replayed():
     assert len(requests) == 1
 
 
-def test_protected_sse_diagnostics_do_not_retain_provider_payload():
+def test_sse_diagnostics_keep_only_closed_provider_facts():
     error = _responses_stream_error(
         {
             "type": "error",
@@ -118,11 +117,10 @@ def test_protected_sse_diagnostics_do_not_retain_provider_payload():
         },
         "error",
     )
-    protected = _protected_computer_use_failure(error)
-    diagnostic = computer_use_provider_diagnostic(protected)
+    diagnostic = provider_failure_diagnostic(error)
     assert diagnostic.code == "unsupported_parameter"
     assert diagnostic.parameter == "tools"
-    assert "private document canary" not in repr(vars(protected))
+    assert "private document canary" not in repr(diagnostic)
     unknown = _responses_stream_error({"code": "private-code", "param": "private-param"}, "error")
-    assert computer_use_provider_diagnostic(unknown).code == "none"
-    assert computer_use_provider_diagnostic(unknown).parameter == "none"
+    assert provider_failure_diagnostic(unknown).code == "none"
+    assert provider_failure_diagnostic(unknown).parameter == "none"

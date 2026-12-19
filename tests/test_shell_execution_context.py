@@ -148,10 +148,8 @@ def test_posix_host_including_wsl_ignores_inherited_windows_shell(
     assert "cmd.exe" not in line
 
 
-@pytest.mark.parametrize(
-    ("system", "backend"), [("Linux", "bwrap"), ("Windows", "docker"), ("Darwin", "seatbelt")]
-)
-def test_non_windows_sandbox_shells_are_posix_even_on_windows_host(
+@pytest.mark.parametrize(("system", "backend"), [("Linux", "bwrap"), ("Darwin", "seatbelt")])
+def test_posix_sandbox_shells_report_posix_syntax(
     system: str, backend: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(prompt_context.platform, "system", lambda: system)
@@ -165,8 +163,8 @@ def test_unavailable_backend_does_not_claim_host_execution_or_powershell(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Windows auto selects the bundled native backend without probing external
-    # executables; use the explicitly missing Docker backend for this case.
-    cfg = _config(backend="docker", unavailable_fallback="refuse")
+    # executables; use bubblewrap, which Windows cannot provide, for this case.
+    cfg = _config(backend="bwrap", unavailable_fallback="refuse")
     assert "unavailable; no selected sandbox backend and no host fallback" in (
         prompt_context._shell_execution_context_line(cfg, mode="auto")
     )
@@ -183,10 +181,9 @@ def test_unavailable_backend_does_not_claim_host_execution_or_powershell(
     assert "backend=host" not in line
 
 
-@pytest.mark.parametrize(("mode", "sensitive"), [("readonly", False), ("auto", True)])
-def test_disabled_session_has_no_active_shell(mode: str, sensitive: bool) -> None:
+def test_disabled_session_has_no_active_shell() -> None:
     line = prompt_context._shell_execution_context_line(
-        _config(backend="windows-mxc"), mode=mode, sensitive_media=sensitive
+        _config(backend="windows-mxc"), mode="readonly"
     )
     assert line == "shell_run: disabled in this session."
 
@@ -314,11 +311,11 @@ def test_loaded_auto_runner_is_not_reselected_when_availability_changes(
         lambda: host, settings=resolve_shell_sandbox_settings(cfg)
     )
     assert lazy._resolve_runner() is host
-    monkeypatch.setattr(sandbox_runner.shutil, "which", lambda _name: "docker.exe")
+    monkeypatch.setattr(sandbox_runner.shutil, "which", lambda name: f"C:\\tools\\{name}.exe")
     line = prompt_context._shell_execution_context_line(cfg, mode="auto", runner=lazy)
     assert "backend=host; shell=cmd.exe" in line
     assert "Each command requires approval" in line
-    assert "backend=docker" not in line
+    assert "backend=windows-mxc" not in line
 
 
 def test_retained_disabled_runner_does_not_claim_execution_after_mode_change() -> None:

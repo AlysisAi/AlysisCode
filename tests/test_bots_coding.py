@@ -346,7 +346,7 @@ def test_parent_reports_actual_child_receipt_without_more_tools(handoff):
 
 
 def test_registered_subdirectory_never_expands_to_parent_git_repo(tmp_path):
-    from alysis_code.bots.coding_worker import ScopedRunner, workspace_binding
+    from alysis_code.bots.coding_worker import ScopedLinuxRunner, workspace_binding
 
     (tmp_path / ".git").mkdir()
     child = tmp_path / "selected"
@@ -354,7 +354,7 @@ def test_registered_subdirectory_never_expands_to_parent_git_repo(tmp_path):
     binding = workspace_binding(child)
     assert binding.workspace_context.workspace_root == child
     assert binding.workspace_context.git_root is None
-    runner = ScopedRunner(workspace=child)
+    runner = ScopedLinuxRunner(workspace=child)
     with pytest.raises(ValueError, match="leave the registered"):
         runner.run(root=tmp_path, cwd=child, cmd="true", timeout_s=1)
 
@@ -381,7 +381,7 @@ def test_receipt_retrieval_is_scoped_to_bot(handoff):
 
 def test_host_session_uses_exact_workspace_and_never_loads_keys_or_hooks(tmp_path, monkeypatch):
     from alysis_code.agent import session as session_module
-    from alysis_code.bots.coding_worker import Broker, ScopedRunner, make_session
+    from alysis_code.bots.coding_worker import Broker, ScopedLinuxRunner, make_session
 
     root = (tmp_path / "repo").resolve()
     root.mkdir()
@@ -405,10 +405,9 @@ def test_host_session_uses_exact_workspace_and_never_loads_keys_or_hooks(tmp_pat
         {
             "base_url": "https://api.z.ai/api/coding/paas/v4",
             "model": "glm-5.3-flash",
-            "image": "alysis-bots-dev:local",
             "verify": [],
         },
-        ScopedRunner(workspace=selected),
+        ScopedLinuxRunner(workspace=selected),
     )
     try:
         assert session.root == selected
@@ -490,8 +489,9 @@ def test_current_request_and_historical_context_have_separate_channels(tmp_path,
         workspace=root,
         state=state,
         broker=None,
-        settings={"image": "unused-fixture", "verify": []},
+        settings={"verify": []},
         stop=threading.Event(),
+        runner=coding_worker.ScopedLinuxRunner(workspace=root),
     )
     assert captured["instruction"] == "Only correct the current test."
     assert "Historical request to deploy a website." in captured["ephemeral_system_messages"][0]

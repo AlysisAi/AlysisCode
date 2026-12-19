@@ -2970,9 +2970,6 @@ class ModelRegistry:
         _ = api_key
         self._cfg = cfg
         self._profile = profile
-        from .task_budget import provider_auth_network_allowed
-
-        self._provider_auth_metadata_allowed = provider_auth_network_allowed()
         self.plan_input_limits: dict[str, int] = {}
         self.plan_max_output_tokens: int | None = None
         self.plan_output_limits: dict[str, int] = {}
@@ -3400,13 +3397,6 @@ class ModelRegistry:
         return _FALLBACKS[field_name], "fallback"
 
     def get(self, model_name: str, *, include_provider_auth: bool = True) -> ModelMeta:
-        from .task_budget import provider_auth_network_allowed
-
-        include_provider_auth = (
-            include_provider_auth
-            and self._provider_auth_metadata_allowed
-            and provider_auth_network_allowed()
-        )
         requested = model_name.strip() or self._cfg.model.strip() or "unknown-model"
         warnings: list[str] = []
         if "model_capabilities" in self._cfg.extra_fields:

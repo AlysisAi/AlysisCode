@@ -461,7 +461,7 @@ def test_surface_fails_closed_when_no_ui():
     assert decision.allow is False
     assert any(role == "warn" for role, _ in t.entries)
     warning_text = "\n".join(text for role, text in t.entries if role == "warn")
-    assert "no approval UI is available" in warning_text
+    assert "nothing here can ask you" in warning_text
     assert "auto-approve is off" not in warning_text
 
 

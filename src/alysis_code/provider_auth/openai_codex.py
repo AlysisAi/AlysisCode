@@ -702,9 +702,6 @@ class OpenAICodexSubscriptionAuth:
             )
         if not force_refresh and record.expires_at > time.time() + _REFRESH_SKEW_SECONDS:
             return record
-        from ..task_budget import refuse_budgeted_auth_refresh
-
-        refuse_budgeted_auth_refresh()
         lock = _refresh_lock(self.provider_id)
         acquired = False
         try:
@@ -997,12 +994,9 @@ class OpenAICodexSubscriptionAuth:
         )
 
     def _client(self, *, timeout: float) -> httpx.Client:
-        import httpx
+        from ..http_env import EnvProxyClient
 
-        from ..task_budget import refuse_budgeted_auth_refresh
-
-        refuse_budgeted_auth_refresh()
-        return httpx.Client(
+        return EnvProxyClient(
             timeout=timeout,
             transport=self._transport,
             follow_redirects=False,

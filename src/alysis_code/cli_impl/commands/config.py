@@ -36,8 +36,8 @@ def config_show() -> None:
     api_key = _patchable("resolve_api_key", resolve_api_key)(cfg)
     data["api_key_set"] = bool(api_key.key)
     data["api_key_source"] = api_key.source
-    # Match the live route identity used by the Computer Use IDE boundary while
-    # keeping the credential itself outside this machine-readable snapshot.
+    # A fingerprint identifies the credential without putting it in this
+    # machine-readable snapshot.
     data["credential_id"] = credential_scope_fingerprint(api_key.key)
     data["credentials_path"] = os.fspath(credentials_path())
     # The profiles whose saved key is still in the plain file: names, never keys.

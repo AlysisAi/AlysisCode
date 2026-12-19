@@ -303,7 +303,7 @@ def test_config_panel_spec_lists_tracked_models():
 
 
 def test_status_mode_label_matches_tui_mode_label():
-    assert _chat_mode_status_label("auto") == "fast (auto)"
+    assert _chat_mode_status_label("auto") == "Ask if risky"
 
 
 def test_toolbar_panel_spec_active_available():

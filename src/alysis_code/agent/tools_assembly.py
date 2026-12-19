@@ -125,10 +125,6 @@ from ..mcp.manager import (
     mcp_tool_declared_title,
 )
 from ..mcp.models import ResolvedMcpConfig, ResolvedMcpServer
-from ..mcp.native_relay_guard import (
-    legacy_windows_description_max_chars,
-    legacy_windows_observation_tool,
-)
 from ..mcp.person_approval import call_approval, tool_server_approval
 from ..mcp.plugin_hub import is_hub_plugin
 from ..mcp.untrusted_content import build_host_owned_mcp_tool_description
@@ -151,13 +147,6 @@ from ..read_only_commands import is_read_only_command
 from ..runtime_kind import RuntimeKind, normalize_runtime_kind
 from ..sandbox_runner import select_shell_sandbox_backend
 from ..sandbox_settings import resolve_shell_sandbox_settings
-from ..service_persistence import (
-    PersistentServiceRecord,
-    PersistentServiceRegistry,
-    check_service,
-    readiness_spec_for_port,
-    resolve_probe_port,
-)
 from ..session_store import SessionStore
 from ..skills import SkillBundle, SkillReadError, read_skill_bundle_file, resolve_skill_by_name
 from ..subagents import (
@@ -172,8 +161,9 @@ from ..surface import (
     NoopSurface,
     PatchEvent,
 )
+from ..surface.approval_text import approval_review_line
 from ..surface.base import Surface
-from ..surface.types import ManagedBrowserApproval, approval_review_line
+from ..surface.types import ManagedBrowserApproval
 from ..task_scope import (
     ancestor_directory_scope_patterns,
     is_non_material_untracked_path,
@@ -255,14 +245,13 @@ from ..workspace_context import resolve_workspace_context
 from . import _patchable
 from .action_approval import decide_action_approval, mcp_call_approval
 from .approval_review import ApprovalReviewer, ReviewVerdict
-from .computer_use_evidence import observed_facts, valid_facts
-from .computer_use_history import COMPUTER_USE_OBSERVATION_METADATA_KEY
 from .errors import (
     AgentRuntimeError,
     ApprovalDeclinedError,
     SessionWorkdirError,
 )
 from .mutation_classification import classify_mutation_paths
+from .observed_facts import observed_facts, valid_facts
 from .prompt_context import (
     _MODE_FULLACCESS,
     ALWAYS_PROTECTED_WRITE_PREFIXES,
@@ -728,12 +717,9 @@ _BUILTIN_MODEL_DESCRIPTIONS: dict[str, str] = {
     "shell_background": (
         "Run a titled command for the session lifetime; killed when this session ends."
     ),
-    "shell_service_start": (
-        "Start a durable service with durable lifetime; keeps running after this session ends."
-    ),
-    "workspace_preview_start": ("Serve files without Docker; semantic access chooses a free port."),
-    "shell_service_status": "Check a service that outlives the session.",
-    "shell_service_stop": ("Stop a durable service; others keep running after the session ends."),
+    "workspace_preview_start": "Serve workspace files; semantic access chooses a free port.",
+    "shell_service_status": "Check a workspace preview.",
+    "shell_service_stop": "Stop a workspace preview.",
     "shell_output": "Read process output.",
     "shell_wait": "Wait for output/exit.",
     "shell_kill": "Stop a background process.",
@@ -915,7 +901,6 @@ LOCAL_COMMAND_TOOL_NAMES = frozenset(
         "shell_output",
         "shell_list",
         "shell_kill",
-        "shell_service_start",
         "shell_service_status",
         "shell_service_stop",
         "verify_run",
@@ -1135,7 +1120,6 @@ def build_tools(
     process_group_registry: ProcessGroupRegistry | None = None,
     terminal_manager: TerminalManager | None = None,
     durable_service_manager: DurableServiceManager | None = None,
-    persistent_service_registry: PersistentServiceRegistry | None = None,
     edit_discipline: EditDisciplineState | None = None,
     verification_enabled: bool = True,
     authoritative_verification_commands: list[str] | None = None,
@@ -1484,7 +1468,12 @@ def build_tools(
                 )
             else:
                 surface.emit_info(
-                    approval_review_line(verdict.outcome, subject, verdict.reason or verdict.error)
+                    approval_review_line(
+                        verdict.outcome,
+                        subject,
+                        verdict.reason or verdict.error,
+                        kind=request.kind,
+                    )
                 )
         except Exception:  # noqa: BLE001 - a notice never blocks the action
             pass
@@ -1607,7 +1596,7 @@ def build_tools(
             decision = _request_action_approval(
                 FileMetadataApproval(
                     kind="fs_read",
-                    reason="Verify the requested output file before and after this task.",
+                    reason="Checks the file you asked for, before and after this task.",
                     preview=f"Read file metadata only for the requested output: {path}",
                     files=[path],
                     metadata={
@@ -1659,7 +1648,7 @@ def build_tools(
         return "This command deletes " + "; ".join(described)
 
     def _contained_delete_reason(
-        cmd: str, refusal: str, *, tool_name: str, access_grant, durable_execution: bool
+        cmd: str, refusal: str, *, tool_name: str, access_grant
     ) -> str | None:
         """Why a refused recursive delete is decided instead, or ``None`` to keep the refusal.
 
@@ -1685,9 +1674,7 @@ def build_tools(
             or not refusal.startswith("Recursive delete")
         ):
             return None
-        if _bounding_sandbox(cmd, tool_name, access_grant, durable=durable_execution) != (
-            "windows-mxc"
-        ):
+        if _bounding_sandbox(cmd, tool_name, access_grant) != "windows-mxc":
             return None
         return (
             f"{refusal}. It runs in the sandbox, so it can remove files only in the "
@@ -1721,8 +1708,8 @@ def build_tools(
         if _approver_unavailable():
             raise AgentRuntimeError(
                 "No sandbox is available on this computer, so each command needs your "
-                "approval, and this run cannot ask for it. Install Docker (or bubblewrap on "
-                "Linux), or use Full access.",
+                "approval, and this run cannot ask for it. Install bubblewrap (Linux), or use "
+                "Full access.",
                 denial_code="approval_required",
             )
         reason = (
@@ -1822,7 +1809,7 @@ def build_tools(
             "fs_delete",
             "fs_mkdir",
         }
-        shell_cwd_tools = {"shell_run", "shell_background", "shell_service_start"}
+        shell_cwd_tools = {"shell_run", "shell_background"}
 
         if normalized_tool in write_tools:
             guidance = (
@@ -2059,7 +2046,7 @@ def build_tools(
         decision = _request_action_approval(
             ApprovalRequest(
                 kind=kind,
-                reason="sensitive files require an explicit one-time approval",
+                reason="This file can hold passwords or keys, so Alysis asks every time",
                 preview=preview,
                 files=[finding["path"] for finding in findings],
                 metadata={
@@ -2191,7 +2178,7 @@ def build_tools(
             decision = _request_action_approval(
                 ApprovalRequest(
                     kind=kind,
-                    reason="file deletion requires confirmation",
+                    reason="Alysis asks before it deletes files",
                     preview=preview,
                     files=files or [],
                     allow_for_session_scope=exact_file_set_scope(files or [], operation=kind)
@@ -2226,17 +2213,14 @@ def build_tools(
         if not decision.allow:
             raise ApprovalDeclinedError(tool_name)
 
-    def _bounding_sandbox(
-        cmd: str, tool_name: str, access_grant, *, durable: bool = False
-    ) -> str | None:
+    def _bounding_sandbox(cmd: str, tool_name: str, access_grant) -> str | None:
         """The proven sandbox that bounds this command, if one does.
 
         Judged from what executes the command: the launcher's settings, the
         operation's own settings, and the default runner (the real one once
         loaded, otherwise the settings its loader captured). They must all be
-        the same proven sandbox. A host or unknown runner, a durable service
-        and every tool whose runner is not inspected here keep the person
-        decision.
+        the same proven sandbox. A host or unknown runner and every tool whose
+        runner is not inspected here keep the person decision.
 
         A literal Git command that changes the repository is contained like
         the rest: the runner gives it the metadata without what a later Git
@@ -2245,22 +2229,21 @@ def build_tools(
         literal push keeps the person there too: what it changes is a remote.
 
         Seatbelt bounds a command that has no route to a remote, so any grant
-        keeps the person. MXC bounds a command as a sandbox: extra
+        keeps the person. Bubblewrap does the same, with two limits: a command
+        that is given the whole Git directory keeps the person, and so does
+        every command in a project whose Git metadata it cannot write-protect
+        as a whole. MXC bounds a command as a sandbox: extra
         access (network, a local preview, folders) is requested and goes
         through the access review, and that review is the decision about it.
         Credentials are never part of that and keep the person.
         """
         from ..background_runner import LazyBackgroundShellRunner
-        from ..sandbox_runner import LazyShellRunner, contained_backend
+        from ..sandbox_runner import NO_ROUTE_BACKENDS, LazyShellRunner, contained_backend
 
         reviewed = None
         if tool_name == "verify_run":
             scopes: list[object] = [verify_scope_settings]
-        elif (
-            tool_name in {"shell_run", "shell_background"}
-            and access_grant is not None
-            and not durable
-        ):
+        elif tool_name in {"shell_run", "shell_background"} and access_grant is not None:
             if access_grant.settings != host_file_settings:
                 if contained_backend(access_grant.settings, reviewed_access=True) != "windows-mxc":
                     return None
@@ -2288,7 +2271,7 @@ def build_tools(
             if found is None or backend not in {None, found}:
                 return None
             backend = found
-        if backend == "seatbelt":
+        if backend in NO_ROUTE_BACKENDS:
             if tool_name == "verify_run":
                 from ..verify_gate import glob_expansion_may_yield_git
 
@@ -2296,9 +2279,20 @@ def build_tools(
                 # the command into a Git command this judgement never saw.
                 if glob_expansion_may_yield_git(cmd):
                     return None
-            # A literal Git command that changes the repository is contained
-            # like the rest: the runner gives it the metadata without what a
-            # later Git would run.
+            if backend != "seatbelt":
+                from ..linux_containment import program_folders_exposed, receives_git_metadata
+                from ..project_folders import allowed_roots
+
+                if receives_git_metadata(cmd) or program_folders_exposed(
+                    (
+                        *allowed_roots(root),
+                        *map(Path, host_file_settings.additional_workspace_roots),
+                    )
+                ):
+                    return None
+            # Under Seatbelt a literal Git command that changes the repository
+            # is contained like the rest: the runner gives it the metadata
+            # without what a later Git would run.
             return backend
         if backend == "windows-mxc":
             from ..git_native import git_metadata_writes, programs_exposed, writes_a_remote
@@ -2348,7 +2342,6 @@ def build_tools(
         *,
         tool_name: str = "shell_run",
         scoped_execution: bool = False,
-        durable_execution: bool = False,
     ):
         """The dialect of the shell that will run a command, for every check that reads one.
 
@@ -2359,8 +2352,7 @@ def build_tools(
 
         ``tool_name`` picks the runner that executes the command. Access that
         was granted counts only where the command runs with it
-        (``scoped_execution``) or carries credentials, and a durable service's
-        settings only where that service runs it.
+        (``scoped_execution``) or carries credentials.
         """
         from ..background_runner import HostBackgroundRunner
         from ..sandbox_runner import HostShellRunner, LazyShellRunner
@@ -2392,10 +2384,6 @@ def build_tools(
             if selected_runner is not None
             else [shell_runner, getattr(terminal_manager, "_runner", None)]
         )
-        if durable_service_manager is not None and (
-            tool_name == "shell_service_start" or durable_execution
-        ):
-            settings_hints.append(getattr(durable_service_manager, "settings", None))
         for runner in runners:
             if isinstance(runner, LazyShellRunner):
                 settings_hints.append(runner.execution_settings)
@@ -2421,9 +2409,9 @@ def build_tools(
         cwd: str | None = None,
         access_grant=None,
         scoped_execution: bool = False,
-        durable_execution: bool = False,
     ) -> ExecutionDirectoryIdentity | None:
         from ..command_review_rules import github_write_reason
+        from ..sandbox_runner import NO_ROUTE_BACKENDS
 
         credential_access = _credential_access(access_grant)
         if credential_access and (
@@ -2439,11 +2427,10 @@ def build_tools(
             access_grant,
             tool_name=tool_name,
             scoped_execution=scoped_execution,
-            durable_execution=durable_execution,
         )
-        contained_by = _bounding_sandbox(cmd, tool_name, access_grant, durable=durable_execution)
-        if contained_by == "seatbelt" and dialect != "posix":
-            # Seatbelt runs /bin/sh. A PowerShell hint means something that
+        contained_by = _bounding_sandbox(cmd, tool_name, access_grant)
+        if contained_by in NO_ROUTE_BACKENDS and dialect != "posix":
+            # These sandboxes run sh. A PowerShell hint means something that
             # executes commands here is not the sandbox that was certified.
             contained_by = None
         inherited_route = None
@@ -2496,7 +2483,7 @@ def build_tools(
                 and bool(
                     access_grant.settings.additional_read_files or access_grant.settings.forward_env
                 ),
-                remote_unreachable=contained_by == "seatbelt",
+                remote_unreachable=contained_by in NO_ROUTE_BACKENDS,
             )
         if remote_write or inherited_route:
             execution_directory = ExecutionDirectoryIdentity.capture(
@@ -2568,7 +2555,6 @@ def build_tools(
         cwd: str | None = None,
         access_grant=None,
         scoped_execution: bool = False,
-        durable_execution: bool = False,
     ) -> ExecutionDirectoryIdentity | None:
         _admit_routine_action(tool_name, cmd, command=cmd)
         if persona_write_scope_active:
@@ -2593,7 +2579,6 @@ def build_tools(
             cwd=cwd,
             access_grant=access_grant,
             scoped_execution=scoped_execution,
-            durable_execution=durable_execution,
         )
         if mode == "readonly" and not is_full_access_mode:
             raise AgentRuntimeError(
@@ -2605,7 +2590,6 @@ def build_tools(
             access_grant,
             tool_name=tool_name,
             scoped_execution=scoped_execution,
-            durable_execution=durable_execution,
         )
         critical = _critical_delete_reason(cmd, cwd, dialect)
         operation_approved = (
@@ -2627,7 +2611,6 @@ def build_tools(
                 decision.reason,
                 tool_name=tool_name,
                 access_grant=access_grant,
-                durable_execution=durable_execution,
             )
             if contained_delete is None:
                 raise AgentRuntimeError(
@@ -2641,7 +2624,7 @@ def build_tools(
         # for rm with its recursive and force options, and the Windows sandbox,
         # for the Windows spellings it bounds.
         each_time = contained_delete or (
-            f"sensitive command: {decision.reason}" if not decision.waivable else None
+            f"This command needs a check: {decision.reason}" if not decision.waivable else None
         )
         if each_time:
             operation_approved = False
@@ -2653,7 +2636,11 @@ def build_tools(
                 tool_name=tool_name,
                 concern=critical
                 or each_time
-                or (f"sensitive command: {decision.reason}" if decision.needs_confirm else None),
+                or (
+                    f"This command needs a check: {decision.reason}"
+                    if decision.needs_confirm
+                    else None
+                ),
                 session_grant_allowed=critical is None and each_time is None,
             )
             return remote_write
@@ -2712,7 +2699,7 @@ def build_tools(
             critical
             or each_time
             or (
-                f"sensitive command: {decision.reason}"
+                f"This command needs a check: {decision.reason}"
                 if decision.needs_confirm and not yes
                 else None
             )
@@ -2806,8 +2793,8 @@ def build_tools(
             if _approver_unavailable():
                 raise AgentRuntimeError(
                     "No sandbox is available on this computer, so verification commands need "
-                    "your approval, and this run cannot ask for it. Install Docker (or "
-                    "bubblewrap on Linux), or use Full access.",
+                    "your approval, and this run cannot ask for it. Install bubblewrap "
+                    "(Linux), or use Full access.",
                     denial_code="approval_required",
                 )
             choice = _request_action_approval(
@@ -2854,7 +2841,7 @@ def build_tools(
             choice = _request_action_approval(
                 ApprovalRequest(
                     kind="verify_run",
-                    reason=f"sensitive command in verification set: {sensitive_reason}",
+                    reason=f"One of these commands needs a check: {sensitive_reason}",
                     preview=preview,
                     command=command_label,
                     allow_for_session_scope=exact_verify_command_set_scope(commands),
@@ -2970,7 +2957,7 @@ def build_tools(
         decision = _request_action_approval(
             ApprovalRequest(
                 kind=f"custom_tool_run:{spec.name}",
-                reason="Authorize this custom tool within the current task",
+                reason="A custom tool runs its own code",
                 preview=preview,
                 files=[spec.relative_tool_path],
                 command=spec.name,
@@ -3494,7 +3481,7 @@ def build_tools(
             decision = _request_action_approval(
                 ApprovalRequest(
                     kind="persona_switch",
-                    reason=f"model proposes a persona switch: {reason or 'no reason given'}",
+                    reason=f"Alysis suggests another persona: {reason or 'no reason given'}",
                     preview=f"Switch persona to {persona_raw} for the rest of the session?",
                     metadata={"persona": persona_raw},
                 )
@@ -4193,7 +4180,7 @@ def build_tools(
             ManagedBrowserApproval(
                 kind=kind,
                 display_origin=origin,
-                reason="managed browser actions can launch processes or change remote page state",
+                reason="This can open a browser or change something on a website",
                 preview=_browser_action_preview(kind, args, origin),
                 command=kind,
                 metadata={
@@ -5850,22 +5837,6 @@ def build_tools(
             "startup_error": payload.get("startup_error"),
         }
 
-    def _guard_service_readiness_spec(
-        raw_readiness: Any, *, cwd: str
-    ) -> tuple[dict[str, Any] | None, ExecutionDirectoryIdentity | None]:
-        if raw_readiness is None:
-            return None, None
-        if not isinstance(raw_readiness, dict):
-            raise AgentRuntimeError("readiness must be an object when provided")
-        readiness = dict(raw_readiness)
-        directory = None
-        if str(readiness.get("type") or "").strip().lower() == "command":
-            command = str(readiness.get("command") or "").strip()
-            if not command:
-                raise AgentRuntimeError("readiness.command is required for command readiness")
-            directory = guard_shell(command, tool_name="shell_service_start", cwd=cwd)
-        return readiness, directory
-
     def _format_bg_snapshot(
         *,
         process_id: str,
@@ -6141,72 +6112,6 @@ def build_tools(
                 },
             }
 
-    def _persist_background_start(
-        *,
-        cmd: str,
-        cwd_path: Path,
-        effective_cwd_relpath: str,
-        probe_port: int | None,
-        deadline_warning: dict[str, Any] | None,
-        write_directory: ExecutionDirectoryIdentity | None,
-    ) -> dict[str, Any]:
-        """Route a persist=true background start to the durable-service manager.
-
-        Persistence is deliberately not reimplemented here. The durable manager
-        already spawns into its own session, redirects stdio to files under the
-        session's service directory, and is excluded from every reaping path --
-        so routing keeps one implementation and one lifecycle rather than a
-        second, subtly different one.
-        """
-
-        manager = _require_durable_service_manager()
-        readiness = readiness_spec_for_port(probe_port) if probe_port is not None else None
-        try:
-            if write_directory is not None:
-                write_directory.check()
-            started = manager.start(
-                cmd=cmd,
-                cwd=cwd_path,
-                readiness=readiness,
-                **({"execution_directory": write_directory} if write_directory else {}),
-                **(
-                    {"execution_deadline": execution_deadline}
-                    if execution_deadline is not None
-                    else {}
-                ),
-            )
-        except ValueError as exc:
-            raise AgentRuntimeError(f"Invalid durable service request: {exc}") from exc
-        except (ConfigError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
-            raise AgentRuntimeError(f"Failed to start durable service: {exc}") from exc
-        payload = dict(started.payload)
-        payload["lifetime"] = "durable"
-        payload["persist"] = True
-        record = PersistentServiceRecord(
-            service_id=started.service_id,
-            command=cmd,
-            pid=int(payload.get("pid") or 0),
-            probe_port=probe_port,
-            status_probe=lambda: manager.status(started.service_id),
-        )
-        # A start that silently produced nothing is the failure this PR exists
-        # for, so say now whether the process is up and the port is answering.
-        payload.update(check_service(record).as_payload())
-        if persistent_service_registry is not None:
-            persistent_service_registry.register(record)
-        store.append(
-            "service_start",
-            {
-                **_service_event_payload(payload),
-                "cwd": effective_cwd_relpath,
-                "persist": True,
-                "probe_port": probe_port,
-            },
-        )
-        if deadline_warning is not None:
-            payload.update(deadline_warning)
-        return payload
-
     def _shell_background(args: dict[str, Any]) -> dict[str, Any]:
         deadline_decision = _deadline_start_decision(
             DeadlineOperation.SHELL_BACKGROUND,
@@ -6214,22 +6119,14 @@ def build_tools(
         )
         deadline_warning = None
         if deadline_decision is not None and not bool(deadline_decision.get("allowed")):
-            if bool(args.get("persist")):
-                return _deadline_error(
-                    "The shared deadline prevents starting a new durable service; existing services are preserved.",
-                    start_decision=deadline_decision,
-                )
             deadline_warning = _deadline_warning_fields(
                 "Deadline policy would normally block background work; start proceeded because "
                 "this is advisory and not safety.",
                 start_decision=deadline_decision,
             )
-        manager = _require_terminal_manager()
+        # Checked before any approval is asked.
+        _require_terminal_manager()
         cmd = str(args.get("cmd", ""))
-        if args.get("permissions") is not None and bool(args.get("persist")):
-            raise AgentRuntimeError(
-                "Scoped preview/access grants require persist=false; they cannot create durable services."
-            )
         access_grant = scoped_access.prepare(
             args.get("permissions"),
             command=cmd,
@@ -6239,10 +6136,6 @@ def build_tools(
         has_scoped_access = (
             args.get("permissions") is not None or access_grant.settings != host_file_settings
         )
-        if has_scoped_access and bool(args.get("persist")):
-            raise AgentRuntimeError(
-                "Turn/operation access grants cannot create durable services; use persist=false."
-            )
         effective_cwd_relpath = _resolve_workspace_relative_path(
             tool_name="shell_background",
             raw_path=args.get("cwd"),
@@ -6265,23 +6158,9 @@ def build_tools(
             cwd=effective_cwd_relpath,
             access_grant=access_grant,
             scoped_execution=has_scoped_access,
-            # A durable service is started by another manager with its own settings.
-            durable_execution=bool(args.get("persist")),
         )
         cwd_path = root if not effective_cwd_relpath else (root / effective_cwd_relpath).resolve()
-        try:
-            probe_port = resolve_probe_port(requested=args.get("probe_port"), cmd=cmd)
-        except ValueError as exc:
-            raise AgentRuntimeError(str(exc)) from exc
-        if bool(args.get("persist")):
-            return _persist_background_start(
-                cmd=cmd,
-                cwd_path=cwd_path,
-                effective_cwd_relpath=effective_cwd_relpath,
-                probe_port=probe_port,
-                deadline_warning=deadline_warning,
-                write_directory=write_directory,
-            )
+        manager = _require_terminal_manager()
         store.append("bg_start", {"cmd": cmd, "cwd": effective_cwd_relpath})
         scoped_start: dict[str, Any] = {}
         if has_scoped_access:
@@ -6490,66 +6369,6 @@ def build_tools(
         guard_terminal_op("shell_list")
         return {"processes": _format_bg_summaries(manager)}
 
-    def _shell_service_start(args: dict[str, Any]) -> dict[str, Any]:
-        deadline_decision = _deadline_start_decision(
-            DeadlineOperation.SHELL_BACKGROUND,
-            minimum_remaining_seconds=MINIMUM_TOOL_START_SECONDS,
-        )
-        if deadline_decision is not None and not bool(deadline_decision.get("allowed")):
-            return _deadline_error(
-                "The shared deadline prevents starting a new durable service; existing services are preserved.",
-                start_decision=deadline_decision,
-            )
-        manager = _require_durable_service_manager()
-        cmd = str(args.get("cmd", ""))
-        effective_cwd_relpath = _resolve_workspace_relative_path(
-            tool_name="shell_service_start",
-            raw_path=args.get("cwd"),
-            raw_base=args.get("cwd_base"),
-            field_name="cwd",
-            base_field_name="cwd_base",
-            allow_empty=True,
-        )
-        cwd_path = root if not effective_cwd_relpath else (root / effective_cwd_relpath).resolve()
-        write_directory = guard_shell(cmd, tool_name="shell_service_start", cwd=str(cwd_path))
-        readiness, readiness_directory = _guard_service_readiness_spec(
-            args.get("readiness"), cwd=str(cwd_path)
-        )
-        try:
-            for directory in (write_directory, readiness_directory):
-                if directory is not None:
-                    directory.check()
-            started = manager.start(
-                cmd=cmd,
-                cwd=cwd_path,
-                readiness=readiness,
-                replace_service_id=args.get("replace_service_id"),
-                **(
-                    {"execution_directory": write_directory or readiness_directory}
-                    if write_directory or readiness_directory
-                    else {}
-                ),
-                **(
-                    {"execution_deadline": execution_deadline}
-                    if execution_deadline is not None
-                    else {}
-                ),
-            )
-        except ValueError as exc:
-            raise AgentRuntimeError(f"Invalid durable service request: {exc}") from exc
-        except (ConfigError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
-            raise AgentRuntimeError(f"Failed to start durable service: {exc}") from exc
-        payload = dict(started.payload)
-        payload["lifetime"] = "durable"
-        store.append(
-            "service_start",
-            {
-                **_service_event_payload(payload),
-                "cwd": effective_cwd_relpath,
-            },
-        )
-        return payload
-
     def _workspace_preview_start(args: dict[str, Any]) -> dict[str, Any]:
         deadline_decision = _deadline_start_decision(
             DeadlineOperation.SHELL_BACKGROUND,
@@ -6576,11 +6395,8 @@ def build_tools(
             decision = _request_action_approval(
                 ApprovalRequest(
                     kind="workspace_preview_lan",
-                    reason=(
-                        "LAN preview access exposes an authenticated workspace server to other "
-                        "devices on the current network"
-                    ),
-                    preview="Start a temporary authenticated LAN workspace preview",
+                    reason=("Other devices on your network will be able to open this preview"),
+                    preview="Start a temporary preview other devices on your network can open with its link",
                 )
             )
             if not decision.allow:
@@ -6666,7 +6482,6 @@ def build_tools(
     _append_builtin_tool("shell_wait", run=_shell_wait)
     _append_builtin_tool("shell_kill", run=_shell_kill)
     _append_builtin_tool("shell_list", run=_shell_list)
-    _append_builtin_tool("shell_service_start", run=_shell_service_start)
     _append_builtin_tool("workspace_preview_start", run=_workspace_preview_start)
     _append_builtin_tool("shell_service_status", run=_shell_service_status)
     _append_builtin_tool("shell_service_stop", run=_shell_service_stop)
@@ -6759,10 +6574,7 @@ def build_tools(
                     decision = _request_action_approval(
                         ApprovalRequest(
                             kind=tool_name,
-                            reason=(
-                                "opaque IDE task and debug configurations may execute arbitrary "
-                                "workspace commands"
-                            ),
+                            reason=("A task or debug setup from your editor can run any command"),
                             preview=(
                                 f"IDE host execution: {action}\n"
                                 f"{identifier_field}: {opaque_id}\n"
@@ -7857,7 +7669,7 @@ def build_tools(
                     return result
                 # The desktop user's rule: every call to their own tool server asks a person,
                 # whatever the server claims, except tools the person marked "only reads".
-                # Resource reads and the app's own Computer Use server keep the mode rules.
+                # Resource reads keep the mode rules.
                 rule = (
                     call_approval(
                         tool_server_approval(),
@@ -7980,9 +7792,9 @@ def build_tools(
                             "This tool can reach other people or can't be undone, so it asks"
                             " before every call."
                             if declared == "asks"
-                            else "Your own tool servers ask you before every call, also in Full access."
+                            else "Your own tool servers ask you before every call."
                             if every_call
-                            else "This configured MCP tool can act outside the project sandbox."
+                            else "This tool can act outside the sandbox."
                         ),
                         preview=(
                             f"Run MCP tool\nserver: {server_id}\ntool: {binding.tool_name}\n"
@@ -8081,14 +7893,6 @@ def build_tools(
                     return run_read(dispatch, current_mcp_cancellation_token())
                 return dispatch()
 
-            # The app's own Windows CU helper gets a wider, still finite budget so its
-            # full calling contract (and the host note ahead of it) stays visible.
-            description_max_chars = (
-                legacy_windows_description_max_chars(
-                    getattr(bound_binding, "server_id", None), bound_binding.tool_name
-                )
-                or 1000
-            )
             tools.append(
                 ToolDef(
                     name=bound_binding.tool_alias,
@@ -8132,15 +7936,12 @@ def build_tools(
                             and getattr(bound_binding, "destructive_hint", False) is not True
                             and getattr(bound_binding, "declared_effect", None) in {None, "read"}
                         ),
-                        COMPUTER_USE_OBSERVATION_METADATA_KEY: legacy_windows_observation_tool(
-                            getattr(bound_binding, "server_id", None), bound_binding.tool_name
-                        ),
                         "ephemeral_io": getattr(bound_binding, "ephemeral_io", False),
                         "requested_result_summary": getattr(
                             bound_binding, "requested_result_summary", False
                         ),
                         "compact_parameters_for_model": True,
-                        "model_description_max_chars": description_max_chars,
+                        "model_description_max_chars": 1000,
                     },
                 )
             )

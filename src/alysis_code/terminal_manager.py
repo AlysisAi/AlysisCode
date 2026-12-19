@@ -512,6 +512,12 @@ class TerminalManager:
         self._pending_starts = 0
         self._lock = threading.Lock()
 
+    def use_runner(self, runner: BackgroundShellRunner, settings: ShellSandboxSettings) -> None:
+        """Start later commands with ``runner``; commands already running are not touched."""
+        with self._lock:
+            self._runner = runner
+            self._settings = settings
+
     def start(
         self,
         *,

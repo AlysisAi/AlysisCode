@@ -49,6 +49,7 @@ from .app import (
 )
 from .app import _STYLE as _CHAT_STYLE
 from .owl import load_owl_animation
+from .screen_guard import terminal_reserved_for_screen
 from .selection_bindings import selection_editing_bindings
 from .setup_flow import Row, SetupFlow
 
@@ -547,7 +548,8 @@ def run_setup_tui(
 
         threading.Thread(target=_spin, daemon=True).start()
 
-    result = app.run(pre_run=_pre_run)
+    with terminal_reserved_for_screen():
+        result = app.run(pre_run=_pre_run)
     return bool(result)
 
 

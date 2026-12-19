@@ -487,7 +487,7 @@ test("FE-13: the newly-wired gap actions are cataloged with the right safety fla
     assert.equal(action?.workspaceTrustRequired, false, id);
   }
   // Mutations: trust + confirm.
-  for (const id of ["config.set", "sandbox.setup", "sandbox.pull", "mcp.auth.login.start"]) {
+  for (const id of ["config.set", "sandbox.setup", "mcp.auth.login.start"]) {
     const action = byId(id);
     assert.ok(action, `${id} cataloged`);
     assert.equal(action?.mutates, true, id);
@@ -504,13 +504,13 @@ test("FE-13: gap actions gate on the bridge advertising their method (present->e
   assert.equal(advertised.isActionSupported(byId("doctor.bundle")), true);
   assert.equal(advertised.isActionSupported(byId("config.set")), true);
   assert.equal(advertised.isActionSupported(byId("update.check")), true);
-  assert.equal(advertised.isActionSupported(byId("sandbox.pull")), false, "not advertised -> gated");
+  assert.equal(advertised.isActionSupported(byId("sandbox.setup")), false, "not advertised -> gated");
   const none = controllerFor(bridgeMock([]));
   assert.equal(none.isActionSupported(byId("update.check")), false);
 });
 
 test("FE-13: gap mutations are blocked in untrusted workspaces", async () => {
-  for (const id of ["config.set", "sandbox.setup", "sandbox.pull", "mcp.auth.login.start"]) {
+  for (const id of ["config.set", "sandbox.setup", "mcp.auth.login.start"]) {
     reset();
     workspaceTrusted = false;
     const bridge = bridgeMock([id]);
@@ -1778,7 +1778,7 @@ test("backend action controller routes health diagnostics and cached update chec
     { method: "doctor.bundle" },
     {
       method: "sandbox.doctor",
-      params: { smoke: true, include_server: false }
+      params: { smoke: true }
     },
     {
       method: "update.check",
@@ -1839,33 +1839,27 @@ test("backend action controller performs online update checks only after explici
   });
 });
 
-test("backend action controller trust-gates sandbox setup and pull", async () => {
+test("backend action controller trust-gates sandbox setup", async () => {
   reset();
   workspaceTrusted = false;
-  const bridge = bridgeMock(["sandbox.setup", "sandbox.pull"]);
+  const bridge = bridgeMock(["sandbox.setup"]);
   const controller = controllerFor(bridge);
 
   await assert.rejects(controller.executeAction("sandbox.setup"), /requires Workspace Trust/);
-  await assert.rejects(controller.executeAction("sandbox.pull"), /requires Workspace Trust/);
   assert.deepEqual(bridge.calls, []);
 
   reset();
-  const trustedBridge = bridgeMock(["sandbox.setup", "sandbox.pull"]);
+  const trustedBridge = bridgeMock(["sandbox.setup"]);
   const trustedController = controllerFor(trustedBridge);
   await trustedController.executeAction("sandbox.setup");
-  await trustedController.executeAction("sandbox.pull", "img-a,img-b");
 
   assert.deepEqual(trustedBridge.calls, [
     {
       method: "sandbox.setup",
-      params: { workspace_trusted: true, pull: false }
-    },
-    {
-      method: "sandbox.pull",
-      params: { workspace_trusted: true, images: ["img-a", "img-b"], include_server: false }
+      params: { workspace_trusted: true }
     }
   ]);
-  assert.equal(warnings.filter((message) => /can make changes/.test(message)).length, 2);
+  assert.equal(warnings.filter((message) => /can make changes/.test(message)).length, 1);
 });
 
 test("backend action controller redacts secret-looking output", async () => {
@@ -2136,7 +2130,6 @@ function bridgeMock(methods: string[], featureValues: Record<string, unknown> = 
     doctorBundle: async () => record(bridge, "doctor.bundle", undefined, { bundle: {} }),
     sandboxDoctor: async (params: unknown) => record(bridge, "sandbox.doctor", params, { ok: true }),
     sandboxSetup: async (params: unknown) => record(bridge, "sandbox.setup", params, { changed: true }),
-    sandboxPull: async (params: unknown) => record(bridge, "sandbox.pull", params, { changed: true }),
     updateCheck: async (params: unknown) => record(bridge, "update.check", params, { cached: true }),
     conventionsRender: async (params: unknown) => record(bridge, "conventions.render", params, { rendered: "" })
   };
@@ -2365,7 +2358,6 @@ const BRIDGE_METHOD_TO_PROTOCOL: Record<string, string> = {
   doctorBundle: "doctor.bundle",
   sandboxDoctor: "sandbox.doctor",
   sandboxSetup: "sandbox.setup",
-  sandboxPull: "sandbox.pull",
   updateCheck: "update.check",
   mcpStatus: "mcp.status",
   mcpPromptsList: "mcp.prompts.list",
@@ -2574,8 +2566,6 @@ function contractArgsForAction(actionId: string): string {
     case "ext.enable":
     case "ext.disable":
       return "publisher.plugin";
-    case "sandbox.pull":
-      return "img-a,img-b";
     default:
       return "";
   }

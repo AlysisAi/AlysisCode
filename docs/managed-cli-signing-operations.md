@@ -61,9 +61,9 @@ cryptography. This supplies the missing Windows ARM64 development libraries and
 avoids an Intel macOS collision between cryptography and Python's `libssl.3.dylib`.
 The resulting OpenSSL component and dependency edge are recorded in the SBOM.
 
-The unsigned `managed-cli-build-check.yml` workflow exercises the same native build
-helpers, executable version/health/stdio checks, and runtime inventory before a new
-immutable release tag is created. It receives no signing environment and does not
+The unsigned `managed-cli-build-check.yml` workflow, dispatched by hand, exercises the same
+native build helpers, executable version/health/stdio checks, and runtime inventory before a
+new immutable release tag is created. It receives no signing environment and does not
 replace the signed candidate's provenance, signature, or installation checks.
 
 ### Protected environments

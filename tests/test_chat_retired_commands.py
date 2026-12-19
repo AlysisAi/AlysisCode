@@ -14,6 +14,7 @@ from typer.testing import CliRunner
 from alysis_code import agent_loop as agent_loop_mod
 from alysis_code import cli as cli_mod
 from alysis_code.cli import app as alysis_app
+from alysis_code.cli_impl.chat import loop as chat_loop_mod
 from alysis_code.cli_impl.chat_slash_completer import get_chat_specs
 from alysis_code.config import AppConfig
 from alysis_code.session_store import read_session_events
@@ -65,7 +66,7 @@ def test_retired_forge_command_is_unknown_and_the_next_message_runs_normally(
         client = _DummyClient()
         stream = False
         mode = "review"
-        cfg = AppConfig(model="test-model", default_mode="review")
+        cfg = AppConfig(model="test-model")
 
         def run_turn(self, instruction: str, **_kwargs: Any) -> int:
             captured["run_turn_calls"] += 1
@@ -83,6 +84,11 @@ def test_retired_forge_command_is_unknown_and_the_next_message_runs_normally(
         "_rebuild_session_tools_for_mode",
         lambda *, session, mode: captured["rebuild_modes"].append(mode),
     )
+
+    # Chat copies these hooks from the CLI into its module globals. Restore both
+    # copies so later sessions still rebuild their tools when switching modes.
+    for name in ("create_session", "_rebuild_session_tools_for_mode"):
+        monkeypatch.setattr(chat_loop_mod, name, getattr(cli_mod, name), raising=False)
 
     result = runner.invoke(
         alysis_app,

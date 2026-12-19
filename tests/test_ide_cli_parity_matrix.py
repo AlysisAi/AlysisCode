@@ -249,21 +249,6 @@ def test_advertised_ide_methods_have_dispatch_docs_protocol_and_client_coverage(
     assert client_required_methods <= ts_client_methods
 
 
-def test_desktop_host_responses_have_explicit_bridge_only_policy() -> None:
-    desktop_host_responses = parity.extract_desktop_host_response_methods()
-    assert desktop_host_responses == {
-        "browser_start.respond",
-        "computer.respond",
-        "computer_start_resolved.respond",
-        "task_budget.respond",
-    }
-    assert desktop_host_responses <= parity.desktop_host_only_methods(parity.load_parity_matrix())
-    for method in desktop_host_responses:
-        entry = _matrix_entry("ide_bridge_method", method)
-        assert entry["status"] == "implemented_in_bridge_only"
-        assert "desktop" in str(entry["bridge_only_rationale"]).lower()
-
-
 def test_desktop_only_methods_are_declared_in_the_matrix_and_absent_from_the_vscode_client():
     desktop_only = parity.desktop_host_only_methods(parity.load_parity_matrix())
     # The desktop app's settings calls: VS Code keeps its own typed provider controls.
@@ -299,15 +284,6 @@ def test_a_bridge_method_without_the_desktop_only_declaration_needs_the_vscode_c
     assert "AlysisProtocol.ts is missing advertised IDE bridge methods" in errors
     assert "AlysisBridgeClient.ts is missing typed request coverage" in errors
     assert "provider.auth.selectModel" in errors
-
-
-def test_desktop_host_responses_must_be_declared_desktop_only(monkeypatch):
-    def undeclare(entries):
-        del entries["ide.methods.desktop_host_responses"]["desktop_host_only"]
-
-    errors = _validation_errors_with(monkeypatch, undeclare)
-    assert "does not declare desktop_host_only" in errors
-    assert "- computer.respond" in errors
 
 
 def test_the_desktop_only_declaration_is_refused_where_it_does_not_apply(monkeypatch):

@@ -25,7 +25,7 @@ def test_exact_file_access_uses_supported_containment(backend, system):
         ({"mode": "off"}, "Windows"),
         ({"mode": "warn"}, "Windows"),
         ({"backend": "windows-native"}, "Windows"),
-        ({"backend": "docker"}, "Windows"),
+        ({"backend": "bwrap"}, "Windows"),
         ({"clear_env": False}, "Windows"),
         ({"protect_repo_meta": False}, "Windows"),
         ({}, "Linux"),

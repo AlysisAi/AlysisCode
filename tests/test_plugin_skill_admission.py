@@ -9,11 +9,11 @@ import time
 
 import httpx
 import pytest
+from _provider_wire_helpers import text_body
 
 from alysis_code.config import AppConfig
 from alysis_code.ide import stdio_bridge
 from alysis_code.llm.openai_responses import OpenAIResponsesClient
-from tests.test_computer_start_resolved_review import text_body
 from tests.test_custom_plugins import _catalog, _descriptor, _save, root  # noqa: F401
 from tests.test_ide_host_actions import _request, _respond, _response_for
 from tests.test_plugin_skill_projection import TEXT
@@ -378,7 +378,6 @@ def test_bytes_change_during_host_wait_refuses_exact_object(setup):
         ("extra", "invalid_request"),
         ("bool", "invalid_request"),
         ("ordinary", "invalid_request"),
-        ("protected", "protected_session"),
     ],
 )
 def test_sync_refusals_are_closed_and_never_queue(setup, mutation, reason):
@@ -396,9 +395,7 @@ def test_sync_refusals_are_closed_and_never_queue(setup, mutation, reason):
     elif mutation == "bool":
         selected["admission_id"] = True
     elif mutation == "ordinary":
-        extras["skill"] = {"name": "computer-use"}
-    elif mutation == "protected":
-        bridge._sessions[sid].sensitive_media = True
+        extras["skill"] = {"name": "file-skill"}
     ack = send(setup, sid, **extras)
     assert ack["error"]["code"] == "plugin_skill_unavailable", ack
     assert ack["error"]["details"] == {"reason": reason}

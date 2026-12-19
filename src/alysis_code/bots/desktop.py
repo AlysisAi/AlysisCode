@@ -12,7 +12,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import Field, field_validator, model_validator
 
@@ -32,10 +32,14 @@ from .desktop_linux import (
 )
 from .files import MAX_FILE_BYTES
 from .models import FileInput, Input, tool_input
-from .store import Store
 from .tool_parameters import tool_parameters
 from .workspace_files import export_file, import_file
 from .workspaces import WorkspaceLease, WorkspaceStore
+
+if TYPE_CHECKING:
+    # Only named in annotations: New Owls passes its own state here (owl_computer/state.py), and
+    # importing old Owls' store at run time would pull in nearly all of old Owls.
+    from .store import Store
 
 
 class Observe(Input):

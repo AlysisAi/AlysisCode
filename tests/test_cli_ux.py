@@ -69,7 +69,7 @@ def _patch_setup_wizard_dependencies(monkeypatch) -> None:
     monkeypatch.setattr(
         setup_wizard_mod,
         "_prompt_and_check_sandbox",
-        lambda _console, _cfg: setup_wizard_mod._SandboxStepResult(ready=True, status="docker"),
+        lambda _console, _cfg: setup_wizard_mod._SandboxStepResult(ready=True, status="bwrap"),
     )
 
 
@@ -313,7 +313,7 @@ def test_chat_bottom_toolbar_contains_status_fields(monkeypatch) -> None:
 
     monkeypatch.setattr(cli_mod, "_current_branch_label", lambda _root: "main")
     toolbar = cli_mod._chat_bottom_toolbar(session=_DummySession(), pending_images=["a.png"])
-    assert "review" in toolbar
+    assert "Ask first" in toolbar
     assert "gpt-test" in toolbar
     assert "stream=on" not in toolbar
     assert "trace=compact" not in toolbar
@@ -438,7 +438,7 @@ def test_chat_bottom_toolbar_hides_default_optional_fields(monkeypatch) -> None:
         session=_DummySession(),
         pending_images=[],
     )
-    assert "auto" in toolbar
+    assert "Ask if risky" in toolbar
     assert "gpt-test" in toolbar
     assert "context left: n/a" in toolbar
     assert "subagents on" in toolbar
@@ -504,7 +504,7 @@ def test_chat_bottom_toolbar_ignores_stale_plan_item_from_saved_config() -> None
         pending_images=[],
     )
 
-    assert "review" in toolbar
+    assert "Ask first" in toolbar
     assert "plan" not in toolbar
     assert "/plan" not in toolbar
 
@@ -2798,8 +2798,8 @@ def test_chat_retries_with_warn_shell_sandbox_when_default_strict_backend_unavai
         if len(seen_cfgs) == 1:
             raise ConfigError(
                 "Shell sandbox strict mode is enabled, but no usable backend is available: "
-                "auto backend could not find bwrap or docker. Install bubblewrap (Linux) or "
-                "Docker, or set ALYSIS_SHELL_SANDBOX_MODE=off for explicit unsafe host execution."
+                "auto backend could not find a supported sandbox. Install bubblewrap (Linux), or "
+                "set ALYSIS_SHELL_SANDBOX_MODE=off for explicit unsafe host execution."
             )
         return _DummySession()
 
@@ -2838,8 +2838,8 @@ def test_chat_does_not_retry_shell_sandbox_when_strict_mode_is_explicit(
         call_count += 1
         raise ConfigError(
             "Shell sandbox strict mode is enabled, but no usable backend is available: "
-            "auto backend could not find bwrap or docker. Install bubblewrap (Linux) or "
-            "Docker, or set ALYSIS_SHELL_SANDBOX_MODE=off for explicit unsafe host execution."
+            "auto backend could not find a supported sandbox. Install bubblewrap (Linux), or "
+            "set ALYSIS_SHELL_SANDBOX_MODE=off for explicit unsafe host execution."
         )
 
     def fake_resolve_startup_workspace_binding(**_kwargs: object):
@@ -2931,7 +2931,7 @@ def test_chat_interactive_path_skips_model_session_summary_generation(
     class _DummySession:
         store = _DummyStore()
         client = _DummyClient()
-        cfg = AppConfig(model="test-model", default_mode="review")
+        cfg = AppConfig(model="test-model")
         stream = False
         mode = "review"
         subagents_enabled = False

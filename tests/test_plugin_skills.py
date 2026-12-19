@@ -2,8 +2,8 @@
 
 A skill lives in the signed, pinned descriptor (``[[components.plugin_skill]]``), is linted,
 is listed only while its plugin is bound in the session, is read with ``skill_read`` inside a
-publisher-guidance label, and a changed text is an access change (Needs review). Computer Use
-and everything else in the prompt stay byte-identical.
+publisher-guidance label, and a changed text is an access change (Needs review). Everything
+else in the prompt stays byte-identical.
 """
 
 from __future__ import annotations
@@ -330,9 +330,9 @@ def test_the_catalog_lists_the_skill_as_publisher_guidance_and_changes_nothing_e
     assert all(m["role"] == "user" for m in with_skills if m["content"] == block)
 
 
-def test_protected_computer_use_sessions_never_get_plugin_skills(skilled: Path):
+def test_sessions_with_a_trusted_prompt_override_never_get_plugin_skills(skilled: Path):
     skills = active_plugin_skills(skilled, host_mcp=GITHUB_CATALOG)
-    override = "Fixture protected Computer Use prompt."
+    override = "Fixture trusted system prompt."
     assert _prompt(skilled, trusted_system_prompt_override=override, plugin_skills=skills) == (
         _prompt(skilled, trusted_system_prompt_override=override)
     )
@@ -413,33 +413,23 @@ def test_the_explicit_choice_uses_the_same_label_and_check(skilled: Path):
         skill_context_message(session, {"name": "github:review-pull-request", "arguments": ""})
 
 
-@pytest.mark.parametrize("host", ["darwin", "win32"])
-def test_plugin_coexistence_preserves_platform_skill_availability(skilled: Path, monkeypatch, host):
-    from types import SimpleNamespace
-
-    from alysis_code import computer_use_platform_policy
-
-    monkeypatch.setattr(computer_use_platform_policy, "sys", SimpleNamespace(platform=host))
+def test_plugin_skills_beside_bundled_skills_change_neither_catalog_nor_reads(skilled: Path):
     registry = discover_skills(
         focus_path=skilled, workspace_root=skilled, cfg=AppConfig(model="fixture")
     ).skills
     skills = active_plugin_skills(skilled, host_mcp=GITHUB_CATALOG)
-    plain = _skill_tools(skilled, (), registry)["skill_read"].run({"name": "computer-use"})
-    beside = _skill_tools(skilled, skills, registry)["skill_read"].run({"name": "computer-use"})
-    if host != "darwin":
-        assert "computer-use" not in registry and "content" not in plain and "content" not in beside
-        assert plain["error"] == beside["error"] == "Unknown skill: computer-use"
-        assert set(beside["available_skills"]) == set(plain["available_skills"]) | {
-            skill.name for skill in skills
-        }
-    else:
-        assert plain == beside and "content" in plain
+    bundled = next(iter(registry))
+    plain = _skill_tools(skilled, (), registry)["skill_read"].run({"name": bundled})
+    beside = _skill_tools(skilled, skills, registry)["skill_read"].run({"name": bundled})
+    assert plain == beside and "content" in plain
+    retired = _skill_tools(skilled, skills, registry)["skill_read"].run({"name": "computer-use"})
+    assert "content" not in retired and retired["error"] == "Unknown skill: computer-use"
     catalog = [m for m in _prompt(skilled) if "<skill_context>" in str(m["content"])]
     catalog_beside = [
         m for m in _prompt(skilled, plugin_skills=skills) if "<skill_context>" in str(m["content"])
     ]
     assert catalog == catalog_beside
-    assert any("- computer-use |" in str(m["content"]) for m in catalog) == (host == "darwin")
+    assert not any("- computer-use |" in str(m["content"]) for m in catalog)
 
 
 def test_a_session_binds_the_skills_of_its_own_plugins(skilled: Path):

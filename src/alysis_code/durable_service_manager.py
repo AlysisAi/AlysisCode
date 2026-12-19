@@ -6,12 +6,10 @@ import ipaddress
 import json
 import math
 import os
-import platform
 import secrets
 import shutil
 import signal
 import socket
-import struct
 import subprocess
 import sys
 import time
@@ -28,7 +26,6 @@ import psutil
 
 from .agent.scoped_access import ExecutionDirectoryIdentity
 from .background_runner import _apply_env_overrides
-from .branding import default_sandbox_docker_image
 from .command_text import command_text
 from .config import ConfigError
 from .error_text import sanitize_optional_error_summary
@@ -41,9 +38,6 @@ from .execution_deadline import (
 )
 from .sandbox_runner import (
     _SENSITIVE_ENV_KEYS,
-    _build_bwrap_argv,
-    _build_docker_argv,
-    _supports_bwrap_unshare_cgroup,
 )
 from .sandbox_settings import ShellSandboxSettings
 
@@ -76,7 +70,6 @@ class ReadinessStatus(StrEnum):
     READY = "ready"
     NOT_READY = "not_ready"
     FAILED = "failed"
-    UNSUPPORTED = "unsupported"
 
 
 @dataclass(frozen=True)
@@ -97,114 +90,6 @@ class DurableServiceManager:
         self.state_dir = state_dir.resolve()
         self.settings = settings
         self._popens: dict[str, subprocess.Popen[bytes]] = {}
-
-    def start(
-        self,
-        *,
-        cmd: str,
-        cwd: Path,
-        readiness: dict[str, Any] | None = None,
-        replace_service_id: str | None = None,
-        execution_directory: ExecutionDirectoryIdentity | None = None,
-        execution_deadline: ExecutionDeadline | None = None,
-    ) -> DurableServiceStart:
-        cleaned_cmd = str(cmd or "").strip()
-        if not cleaned_cmd:
-            raise ValueError("cmd cannot be empty")
-        if execution_directory is not None:
-            execution_directory.check()
-            if str(cwd) != execution_directory.path:
-                raise ConfigError("The execution directory does not match its approval.")
-        cwd_abs = cwd.resolve()
-        try:
-            cwd_abs.relative_to(self.root)
-        except ValueError as exc:
-            raise ValueError(f"cwd escapes root: {cwd}") from exc
-
-        readiness_spec = normalize_readiness_spec(readiness)
-        previous = None
-        if replace_service_id is not None:
-            previous = self._read_metadata(replace_service_id)
-            if previous is None or not all(self._metadata_process_alive(previous)):
-                raise ValueError("replacement requires a live service with verified ownership")
-            if readiness_spec["type"] not in {"tcp", "unix_socket"}:
-                raise ValueError("replacement requires launch-owned endpoint readiness")
-        started = self._start_prepared(
-            cleaned_cmd=cleaned_cmd,
-            cwd_abs=cwd_abs,
-            readiness_spec=readiness_spec,
-            execution_deadline=execution_deadline,
-            execution_directory=execution_directory,
-            launch_builder=lambda service_id: self._build_launch(
-                cmd=cleaned_cmd,
-                cwd=cwd_abs,
-                service_id=service_id,
-                readiness=readiness_spec,
-            ),
-        )
-        if previous is None:
-            return started
-        # Prepare and prove the candidate while preserving the previous instance.
-        # Same-port swaps need an application-specific socket/proxy handoff; never
-        # stop the working listener just to make room for an unproven candidate.
-        payload = dict(started.payload)
-        if payload.get("failure_category") or not payload["readiness"].get("endpoint_owned"):
-            payload["handoff"] = {
-                "status": "rolled_back",
-                "previous_service_id": replace_service_id,
-            }
-            return DurableServiceStart(started.service_id, payload)
-        if execution_deadline is not None:
-            remaining = execution_deadline.remaining_seconds()
-            if remaining is not None and remaining <= _STOP_TIMEOUT_S + _KILL_TIMEOUT_S:
-                self.stop(started.service_id)
-                payload = self.status(started.service_id, timeout_s=0)
-                payload["failure_category"] = "deadline"
-                payload["handoff"] = {
-                    "status": "rolled_back",
-                    "previous_service_id": replace_service_id,
-                    "reason": "insufficient_time_to_commit_handoff",
-                }
-                return DurableServiceStart(started.service_id, payload)
-        try:
-            candidate_metadata = self._read_metadata(started.service_id)
-            if candidate_metadata is None:
-                raise RuntimeError("replacement metadata disappeared before handoff")
-            candidate_metadata["replaces_service_id"] = replace_service_id
-            self._write_metadata(candidate_metadata)
-        except BaseException:
-            self.stop(started.service_id)
-            raise
-        if execution_deadline is not None:
-            remaining = execution_deadline.remaining_seconds()
-            if remaining is not None and remaining <= _STOP_TIMEOUT_S + _KILL_TIMEOUT_S:
-                self.stop(started.service_id)
-                payload = self.status(started.service_id, timeout_s=0)
-                payload["failure_category"] = "deadline"
-                payload["handoff"] = {
-                    "status": "rolled_back",
-                    "previous_service_id": replace_service_id,
-                    "reason": "deadline_consumed_during_handoff_persistence",
-                }
-                return DurableServiceStart(started.service_id, payload)
-        try:
-            stopped = self.stop(str(replace_service_id))
-        except Exception as exc:
-            # Cleanup can fail after already stopping part of the old service.
-            # Keep the candidate that has been proven and durably published.
-            stopped = {"stopped": False, "detail": type(exc).__name__}
-        if not stopped.get("stopped"):
-            payload["failure_category"] = "handoff_cleanup_pending"
-            payload["handoff"] = {
-                "status": "cleanup_pending",
-                "previous_service_id": replace_service_id,
-                "candidate_preserved": True,
-                "previous_cleanup_verified": False,
-                "detail": "Candidate remains available; previous service cleanup is unverified.",
-            }
-            return DurableServiceStart(started.service_id, payload)
-        payload["handoff"] = {"status": "committed", "previous_service_id": replace_service_id}
-        return DurableServiceStart(started.service_id, payload)
 
     def resolve_preview_access(self, requested: object = "auto") -> str:
         return _resolve_preview_access(
@@ -365,7 +250,6 @@ class DurableServiceManager:
             "cwd": os.fspath(cwd_abs),
             "execution_directory_identity": asdict(directory),
             "backend": str(launch["backend"]),
-            "container_name": launch.get("container_name"),
             "cmd_sha256": hashlib.sha256(cleaned_cmd.encode("utf-8")).hexdigest(),
             "readiness": readiness_spec,
             "stdout_log_path": os.fspath(stdout_path),
@@ -414,9 +298,6 @@ class DurableServiceManager:
                 status_payload["startup_error"] = startup_error
             return DurableServiceStart(service_id=service_id, payload=status_payload)
         try:
-            if readiness_payload.get("container_id"):
-                metadata["container_id"] = readiness_payload["container_id"]
-                self._write_metadata(metadata)
             if metadata_from_readiness is not None:
                 metadata.update(metadata_from_readiness(readiness_payload))
                 self._write_metadata(metadata)
@@ -565,106 +446,6 @@ class DurableServiceManager:
                 services.append(payload)
         return services
 
-    def _build_launch(
-        self,
-        *,
-        cmd: str,
-        cwd: Path,
-        service_id: str,
-        readiness: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        if self.settings.mode == "off":
-            return {
-                "backend": "host",
-                "popen_args": cmd,
-                "popen_cwd": cwd,
-                "shell": True,
-                "env": _safe_parent_env(),
-            }
-
-        backend = self.settings.backend
-        if backend in {"windows-native", "windows-mxc"} or (
-            backend == "auto" and platform.system() == "Windows"
-        ):
-            raise RuntimeError(
-                "Durable services are not qualified for the experimental Windows native sandbox. "
-                "Use a session-owned background command, or an explicitly configured Docker backend. "
-                "Host fallback is disabled."
-            )
-        has_bwrap = platform.system().lower() == "linux" and shutil.which("bwrap") is not None
-        has_docker = shutil.which("docker") is not None
-        if backend in {"auto", "bwrap"} and has_bwrap:
-            argv, env = _build_bwrap_argv(
-                root=self.root,
-                cwd=cwd,
-                cmd=cmd,
-                network=self.settings.network,
-                clear_env=self.settings.clear_env,
-                profile=self.settings.bwrap_profile,
-                unshare_cgroup=_supports_bwrap_unshare_cgroup(),
-                filesystem_access=self.settings.filesystem_access,
-            )
-            argv = [item for item in argv if item != "--die-with-parent"]
-            return {
-                "backend": "bwrap",
-                "popen_args": argv,
-                "popen_cwd": self.root,
-                "shell": False,
-                "env": env,
-            }
-        if backend in {"auto", "docker"} and has_docker:
-            published_ports: tuple[tuple[str, int, int], ...] = ()
-            readiness_spec = readiness or {}
-            if str(readiness_spec.get("type") or "") == "tcp":
-                host = str(readiness_spec.get("host") or "localhost").strip()
-                port = int(readiness_spec.get("port") or 0)
-                if not _host_resolves_only_to_loopback(host):
-                    raise RuntimeError(
-                        "Docker durable-service TCP readiness must resolve to a local loopback "
-                        "interface. Use the workspace preview access policy for broader exposure."
-                    )
-                if self.settings.network == "off":
-                    raise RuntimeError(
-                        "Docker networking is disabled. Use workspace_preview_start for static "
-                        "localhost previews, or explicitly enable shell sandbox networking for "
-                        "a containerized development server."
-                    )
-                published_ports = ((_system_loopback_address(), port, port),)
-            container_name = f"alysis-svc-{service_id[-12:]}"
-            argv, env = _build_docker_argv(
-                root=self.root,
-                cwd=cwd,
-                cmd=cmd,
-                container_name=container_name,
-                network=self.settings.network,
-                docker_image=self.settings.docker_image or default_sandbox_docker_image("dev"),
-                clear_env=self.settings.clear_env,
-                pids_limit=self.settings.docker_pids_limit,
-                memory_limit=self.settings.docker_memory,
-                cpus=self.settings.docker_cpus,
-                read_only_rootfs=self.settings.docker_read_only,
-                protect_repo_meta=self.settings.protect_repo_meta,
-                env_allowlist=self.settings.docker_env_allowlist,
-                published_ports=published_ports,
-                filesystem_access=self.settings.filesystem_access,
-            )
-            argv[2:2] = ["--label", f"alysis.service_id={service_id}"]
-            return {
-                "backend": "docker",
-                "container_name": container_name,
-                "popen_args": argv,
-                "popen_cwd": self.root,
-                "shell": False,
-                "env": env,
-            }
-        if self.settings.mode == "warn":
-            raise RuntimeError(
-                "Durable service sandbox unavailable; host fallback is disabled for durable services."
-            )
-        raise RuntimeError(
-            "Shell sandbox strict mode is enabled, but no usable durable service backend is available."
-        )
-
     def _check_readiness(
         self,
         *,
@@ -673,33 +454,41 @@ class DurableServiceManager:
     ) -> dict[str, Any]:
         readiness = dict(metadata.get("readiness") or {})
         readiness_type = str(readiness.get("type") or "process_alive")
+        if readiness_type != "preview_ready":
+            # Only previews start now. A service an earlier version started keeps its
+            # stored probe, but only its process can still be checked.
+            alive, identity_valid = self._metadata_process_alive(metadata)
+            ready = alive and identity_valid
+            return {
+                "type": "process_alive",
+                "status": (ReadinessStatus.READY if ready else ReadinessStatus.FAILED).value,
+                "strength": "process_alive",
+                "endpoint_owned": False,
+                "detail": "process is alive" if ready else "process is not alive",
+            }
         deadline = time.monotonic() + max(0.0, timeout_s)
         interval_s = max(0.02, min(float(readiness.get("interval_s") or 0.1), 1.0))
+        service_id = str(metadata.get("service_id") or "")
+        ready_path = self._service_dir(service_id) / SERVICE_PREVIEW_READY
         last_detail = ""
         while True:
             alive, identity_valid = self._metadata_process_alive(metadata)
-            if readiness_type == "process_alive":
-                status = (
-                    ReadinessStatus.READY if alive and identity_valid else ReadinessStatus.FAILED
-                )
-                return {
-                    "type": readiness_type,
-                    "status": status.value,
-                    "strength": "process_alive",
-                    "endpoint_owned": False,
-                    "detail": "process is alive"
-                    if status == ReadinessStatus.READY
-                    else "process is not alive",
-                }
             if not alive or not identity_valid:
                 return {
                     "type": readiness_type,
                     "status": ReadinessStatus.FAILED.value,
                     "detail": "process is not alive",
                 }
-            if readiness_type == "tcp":
-                host = str(readiness.get("host") or "localhost")
-                port = int(readiness.get("port") or 0)
+            try:
+                ready = _read_preview_ready(
+                    ready_path,
+                    expected_access=str(metadata.get("preview_access") or ""),
+                )
+            except (OSError, ValueError) as exc:
+                last_detail = str(exc)
+            else:
+                host = str(ready["probe_host"])
+                port = int(ready["port"])
                 try:
                     with socket.create_connection(
                         (host, port), timeout=min(interval_s, 0.5)
@@ -709,134 +498,22 @@ class DurableServiceManager:
                             peer=conn.getpeername(),
                             timeout_s=max(0.01, deadline - time.monotonic()),
                         )
-                        if ownership["endpoint_owned"] and all(
-                            self._metadata_process_alive(metadata)
-                        ):
-                            return {
-                                "type": readiness_type,
-                                "status": ReadinessStatus.READY.value,
-                                "host": host,
-                                "port": port,
-                                "detail": "launched service owns the accepting TCP listener",
-                                **ownership,
-                            }
-                        last_detail = ownership["detail"]
-                except OSError as exc:
-                    last_detail = str(exc)
-            elif readiness_type == "preview_ready":
-                service_id = str(metadata.get("service_id") or "")
-                ready_path = self._service_dir(service_id) / SERVICE_PREVIEW_READY
-                try:
-                    ready = _read_preview_ready(
-                        ready_path,
-                        expected_access=str(metadata.get("preview_access") or ""),
-                    )
-                except (OSError, ValueError) as exc:
-                    last_detail = str(exc)
-                else:
-                    host = str(ready["probe_host"])
-                    port = int(ready["port"])
-                    try:
-                        with socket.create_connection(
-                            (host, port), timeout=min(interval_s, 0.5)
-                        ) as conn:
-                            ownership = _endpoint_ownership(
-                                metadata,
-                                peer=conn.getpeername(),
-                                timeout_s=max(0.01, deadline - time.monotonic()),
-                            )
-                            if not ownership["endpoint_owned"]:
-                                raise OSError(ownership["detail"])
-                            return {
-                                "type": readiness_type,
-                                "status": ReadinessStatus.READY.value,
-                                "host": host,
-                                "port": port,
-                                "preview_urls": list(ready["preview_urls"]),
-                                "access": str(ready["access"]),
-                                "runtime": str(ready["runtime"]),
-                                "authentication_required": bool(ready["authentication_required"]),
-                                "detail": "preview server reported ready and accepted TCP",
-                                **ownership,
-                            }
-                    except OSError as exc:
-                        last_detail = str(exc)
-            elif readiness_type == "unix_socket":
-                path = Path(str(readiness.get("path") or ""))
-                try:
-                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-                        conn.settimeout(min(interval_s, 0.5))
-                        conn.connect(os.fspath(path))
-                        ownership = _endpoint_ownership(metadata, unix_path=path, connection=conn)
-                        if ownership["endpoint_owned"] and all(
-                            self._metadata_process_alive(metadata)
-                        ):
-                            return {
-                                "type": readiness_type,
-                                "status": ReadinessStatus.READY.value,
-                                "path": os.fspath(path),
-                                **ownership,
-                            }
-                        last_detail = ownership["detail"]
-                except (OSError, AttributeError) as exc:
-                    last_detail = str(exc)
-            elif readiness_type == "command":
-                command = str(readiness.get("command") or "").strip()
-                if not command:
-                    return {
-                        "type": readiness_type,
-                        "status": ReadinessStatus.FAILED.value,
-                        "detail": "readiness command is empty",
-                    }
-                try:
-                    recorded = metadata.get("execution_directory_identity")
-                    if not isinstance(recorded, dict):
-                        raise ConfigError(
-                            "Readiness directory identity is unavailable; restart the service."
-                        )
-                    directory = ExecutionDirectoryIdentity(**recorded)
-                    if directory.path != metadata.get("cwd"):
-                        raise ConfigError("Readiness directory does not match its launch.")
-                    # Status probes reuse the original launch identity, never a
-                    # fresh capture of a potentially replaced directory.
-                    directory.check()
-                except (ConfigError, TypeError, ValueError):
-                    return {
-                        "type": readiness_type,
-                        "status": ReadinessStatus.FAILED.value,
-                        "detail": "readiness execution directory changed or is unbound; restart the service",
-                    }
-                try:
-                    result = subprocess.run(
-                        command,
-                        shell=True,
-                        cwd=str(metadata.get("cwd") or self.root),
-                        env=_safe_parent_env(),
-                        capture_output=True,
-                        **command_text(),
-                        timeout=min(max(0.01, deadline - time.monotonic()), 5.0),
-                        check=False,
-                    )
-                except subprocess.TimeoutExpired:
-                    last_detail = "readiness command timed out"
-                else:
-                    if result.returncode == 0:
+                        if not ownership["endpoint_owned"]:
+                            raise OSError(ownership["detail"])
                         return {
                             "type": readiness_type,
                             "status": ReadinessStatus.READY.value,
-                            "exit_code": result.returncode,
-                            "detail": "readiness command passed",
-                            "strength": "command_only",
-                            "endpoint_owned": False,
+                            "host": host,
+                            "port": port,
+                            "preview_urls": list(ready["preview_urls"]),
+                            "access": str(ready["access"]),
+                            "runtime": str(ready["runtime"]),
+                            "authentication_required": bool(ready["authentication_required"]),
+                            "detail": "preview server reported ready and accepted TCP",
+                            **ownership,
                         }
-                    last_detail = f"readiness command exited {result.returncode}"
-            else:
-                return {
-                    "type": readiness_type,
-                    "status": ReadinessStatus.UNSUPPORTED.value,
-                    "detail": f"unsupported readiness type: {readiness_type}",
-                }
-
+                except OSError as exc:
+                    last_detail = str(exc)
             if time.monotonic() >= deadline:
                 return {
                     "type": readiness_type,
@@ -875,6 +552,8 @@ class DurableServiceManager:
             return False
         popen = self._popens.get(service_id)
         cleanup_verified = True
+        # Versions before the Docker sandbox was removed could start a service in a
+        # container; stopping one left running from such a version removes its container.
         if str(metadata.get("backend") or "") == "docker" and metadata.get("container_name"):
             container = _owned_container_snapshot(metadata, timeout_s=2.0)
             cleanup_verified = False
@@ -1001,13 +680,6 @@ def normalize_readiness_spec(raw: dict[str, Any] | None) -> dict[str, Any]:
         "timeout_s": _bounded_float(raw.get("timeout_s"), default=5.0, low=0.0, high=30.0),
         "interval_s": _bounded_float(raw.get("interval_s"), default=0.1, low=0.02, high=2.0),
     }
-    if readiness_type == "tcp":
-        out["host"] = str(raw.get("host") or "localhost")
-        out["port"] = int(raw.get("port") or 0)
-    elif readiness_type == "unix_socket":
-        out["path"] = str(raw.get("path") or "")
-    elif readiness_type == "command":
-        out["command"] = str(raw.get("command") or "")
     return out
 
 
@@ -1046,28 +718,6 @@ def _host_resolves_only_to_loopback(host: str) -> bool:
         except ValueError:
             return False
     return bool(resolved) and all(address.is_loopback for address in resolved)
-
-
-def _system_loopback_address() -> str:
-    candidates = socket.getaddrinfo(
-        "localhost",
-        None,
-        family=socket.AF_UNSPEC,
-        type=socket.SOCK_STREAM,
-    )
-    # Docker Desktop and WSL consistently support IPv4 host publication even
-    # when their IPv6 bridge is disabled. We still use the address returned by
-    # the operating system rather than embedding one in the service policy.
-    candidates.sort(key=lambda candidate: candidate[0] != socket.AF_INET)
-    for candidate in candidates:
-        raw_address = str(candidate[4][0]).split("%", 1)[0]
-        try:
-            address = ipaddress.ip_address(raw_address)
-        except ValueError:
-            continue
-        if address.is_loopback:
-            return address.compressed
-    raise RuntimeError("The operating system did not provide a local loopback address")
 
 
 def _preview_metadata_from_readiness(readiness: dict[str, Any]) -> dict[str, Any]:
@@ -1266,7 +916,6 @@ def _sanitize_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
         "preview_authentication_required",
         "preview_port",
         "preview_runtime",
-        "replaces_service_id",
         "cleanup_pending",
         "cleanup_processes",
     }
@@ -1337,8 +986,6 @@ def _endpoint_ownership(
     metadata: dict[str, Any],
     *,
     peer: tuple[Any, ...] | None = None,
-    unix_path: Path | None = None,
-    connection: socket.socket | None = None,
     timeout_s: float = 2.0,
 ) -> dict[str, Any]:
     """Associate a reachable endpoint with this launch, never just a live PID.
@@ -1347,8 +994,6 @@ def _endpoint_ownership(
     descendants, so a shared/reused port with an unrelated owner is ambiguous.
     """
     rejected = {"endpoint_owned": False, "strength": "unverified"}
-    if metadata.get("backend") == "docker":
-        return _docker_endpoint_ownership(metadata, peer=peer, timeout_s=timeout_s)
     pid = int(metadata.get("pid") or 0)
     token = str(metadata.get("pid_start_token") or "")
     if not token or _pid_start_token(pid) != token:
@@ -1356,43 +1001,24 @@ def _endpoint_ownership(
     try:
         process = psutil.Process(pid)
         owned = {item.pid: item for item in [process, *process.children(recursive=True)]}
-        if unix_path is not None and connection is not None and sys.platform in {"darwin", "linux"}:
-            # Ask the kernel for this connected peer, avoiding a separate path
-            # lookup racing socket replacement or confusing accepted sockets.
-            if sys.platform == "darwin":
-                peer_pid = connection.getsockopt(0, 0x002)  # LOCAL_PEERPID, sys/un.h
-            else:
-                peer_pid = struct.unpack(
-                    "3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-                )[0]
-            connections = [
-                SimpleNamespace(type=socket.SOCK_STREAM, laddr=str(unix_path), pid=peer_pid)
-            ]
-        elif sys.platform == "darwin" and unix_path is None:
+        if sys.platform == "darwin":
             connections = _macos_tcp_listeners(timeout_s)
         else:
-            connections = psutil.net_connections(kind="unix" if unix_path is not None else "tcp")
+            connections = psutil.net_connections(kind="tcp")
         matches = []
         for connection in connections:
             if connection.type != socket.SOCK_STREAM:
                 continue
-            if unix_path is not None:
-                if (
-                    not connection.laddr
-                    or Path(str(connection.laddr)).resolve() != unix_path.resolve()
-                ):
-                    continue
-            else:
-                if connection.status != psutil.CONN_LISTEN or not connection.laddr or peer is None:
-                    continue
-                if int(connection.laddr.port) != int(peer[1]):
-                    continue
-                address = ipaddress.ip_address(str(connection.laddr.ip).split("%", 1)[0])
-                target = ipaddress.ip_address(str(peer[0]).split("%", 1)[0])
-                if address != target and not address.is_unspecified:
-                    continue
-                if address.version != target.version:
-                    continue
+            if connection.status != psutil.CONN_LISTEN or not connection.laddr or peer is None:
+                continue
+            if int(connection.laddr.port) != int(peer[1]):
+                continue
+            address = ipaddress.ip_address(str(connection.laddr.ip).split("%", 1)[0])
+            target = ipaddress.ip_address(str(peer[0]).split("%", 1)[0])
+            if address != target and not address.is_unspecified:
+                continue
+            if address.version != target.version:
+                continue
             matches.append(connection)
         if not matches:
             return {**rejected, "detail": "no owned listener was visible for the endpoint"}
@@ -1497,66 +1123,6 @@ def _parse_macos_tcp_listeners(output: str) -> list[Any]:
     if columns is None:
         raise ValueError("Missing macOS listener table")
     return listeners
-
-
-def _docker_endpoint_ownership(
-    metadata: dict[str, Any],
-    *,
-    peer: tuple[Any, ...] | None,
-    timeout_s: float = 2.0,
-) -> dict[str, Any]:
-    rejected = {"endpoint_owned": False, "strength": "unverified"}
-    deadline = time.monotonic() + max(0.01, timeout_s)
-    if peer is None:
-        return {**rejected, "detail": "container readiness requires a published TCP endpoint"}
-    docker = shutil.which("docker")
-    container_name = str(metadata.get("container_name") or "")
-    if not docker or not container_name:
-        return {**rejected, "detail": "container identity unavailable"}
-    # A published-port proxy alone can accept connections before the application
-    # binds. Prove both this launch's immutable container identity and a listener
-    # on a routable interface inside that exact container's network namespace.
-    try:
-        container = _owned_container_snapshot(metadata, timeout_s=min(timeout_s, 2.0))
-        if container is None or container.get("running") is not True:
-            return {**rejected, "detail": "container does not belong to this running service"}
-        port = int(peer[1])
-        bindings = (container.get("ports") or {}).get(f"{port}/tcp") or []
-        if not any(
-            str(item.get("HostPort")) == str(port) and str(item.get("HostIp")) == str(peer[0])
-            for item in bindings
-        ):
-            return {**rejected, "detail": "endpoint is not published by this container"}
-        container_id = str(container["id"])
-        sockets = subprocess.run(
-            [docker, "exec", container_id, "cat", "/proc/net/tcp", "/proc/net/tcp6"],
-            capture_output=True,
-            **command_text(),
-            timeout=max(0.01, min(2.0, deadline - time.monotonic())),
-            check=False,
-        )
-        if sockets.returncode != 0:
-            return {**rejected, "detail": "container listener ownership unavailable"}
-        routable = {"00000000", "0" * 32}
-        for network in (container.get("networks") or {}).values():
-            ip = str(network.get("IPAddress") or "")
-            if ip:
-                routable.add(socket.inet_aton(ip)[::-1].hex().upper())
-        for line in sockets.stdout.splitlines():
-            fields = line.split()
-            if len(fields) < 4 or fields[3] != "0A":
-                continue
-            address, port_hex = fields[1].rsplit(":", 1)
-            if int(port_hex, 16) == port and address.upper() in routable:
-                return {
-                    "endpoint_owned": True,
-                    "strength": "owned_endpoint",
-                    "container_id": container_id,
-                    "detail": "launched container owns the published endpoint and application listener",
-                }
-        return {**rejected, "detail": "launched container has no routable application listener"}
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
-        return {**rejected, "detail": "container endpoint ownership probe failed"}
 
 
 def _owned_container_snapshot(
@@ -1674,20 +1240,13 @@ def _terminate_owned_process_tree(
             process.terminate()
         except psutil.Error:
             pass  # The waits below must establish termination, not the signal.
-    try:
-        _, pending = psutil.wait_procs(processes, timeout=timeout_s)
-    except psutil.Error:
-        pending = processes
+    pending = _wait_for_processes(processes, timeout_s)
     for process in pending:
         try:
             process.kill()
         except psutil.Error:
             pass
-    try:
-        _, pending = psutil.wait_procs(pending, timeout=_KILL_TIMEOUT_S)
-    except psutil.Error:
-        pass  # Retain every identity from the preceding incomplete wait.
-    for process in pending:
+    for process in _wait_for_processes(pending, _KILL_TIMEOUT_S):
         try:
             if not process.is_running() or process.status() == psutil.STATUS_ZOMBIE:
                 continue
@@ -1699,6 +1258,22 @@ def _terminate_owned_process_tree(
         unresolved[identity] = records[identity]
     metadata["cleanup_processes"] = list(unresolved.values())
     return not unresolved
+
+
+def _wait_for_processes(processes: list[psutil.Process], timeout_s: float) -> list[psutil.Process]:
+    """The processes not known to be gone after ``timeout_s``: all of them when unsure."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            return psutil.wait_procs(processes, timeout=remaining)[1]
+        except psutil.Error:
+            return processes
+        except OSError as exc:
+            # Linux answers EINVAL about a process that ends while it is looked
+            # up, which psutil does not expect. The next look finds it gone.
+            if exc.errno != errno.EINVAL or not remaining:
+                return processes
 
 
 def _process_group_id(pid: int) -> int | None:

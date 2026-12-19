@@ -1,23 +1,12 @@
 from __future__ import annotations
 
 import threading
-from dataclasses import replace
 from email.utils import formatdate
 
 import httpx
 import pytest
 
-from alysis_code.agent.session import (
-    _protected_computer_use_failure,
-    _scrub_sensitive_exception_chain,
-)
 from alysis_code.cancellation import CooperativeCancellationError, EventCancellationToken
-from alysis_code.computer_use_diagnostics import (
-    DIAGNOSTIC_ATTRIBUTE,
-    computer_use_provider_diagnostic,
-    protected_provider_diagnostic_marker,
-)
-from alysis_code.ide.stdio_bridge import _redact_bridge_error
 from alysis_code.llm.openai_compat import OpenAICompatClient
 from alysis_code.llm.openai_responses import OpenAIResponsesClient
 from alysis_code.llm.provider_limits import ProviderRetrySettings, run_provider_limited_call
@@ -27,6 +16,7 @@ from alysis_code.llm.rate_limit_metadata import (
     retry_metadata,
 )
 from alysis_code.llm.types import LLMError
+from alysis_code.provider_failure_diagnostics import provider_failure_diagnostic
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -34,7 +24,7 @@ from alysis_code.llm.types import LLMError
 @pytest.mark.parametrize(
     "code", ["usage_limit_reached", "insufficient_quota", "billing_hard_limit_reached"]
 )
-def test_quota_rejection_makes_one_http_request_and_survives_protected_bridge(
+def test_quota_rejection_makes_one_http_request_and_keeps_closed_diagnostics(
     stream, code, client_class
 ):
     requests = []
@@ -66,16 +56,10 @@ def test_quota_rejection_makes_one_http_request_and_survives_protected_bridge(
         client.chat(messages=[{"role": "user", "content": "synthetic prompt"}], stream=stream)
     assert len(requests) == 1
     assert sleeps == []
-    original = rejected.value
-    protected = _protected_computer_use_failure(original)
-    _scrub_sensitive_exception_chain(original)
-    diagnostic = computer_use_provider_diagnostic(protected)
+    diagnostic = provider_failure_diagnostic(rejected.value)
     assert (diagnostic.status, diagnostic.code) == (429, code)
     assert diagnostic.reset_at >= 1_788_888_286
     assert diagnostic.retry_after >= 3168
-    assert f"code={code}" in _redact_bridge_error(None, protected)
-    assert f"reset_at={diagnostic.reset_at}" in _redact_bridge_error(None, protected)
-    assert "private-page-canary" not in _redact_bridge_error(None, protected)
 
 
 @pytest.mark.parametrize(
@@ -198,23 +182,3 @@ def test_cancelling_rate_limit_backoff_does_not_issue_another_request():
             on_retry=lambda *_: event.set(),
         )
     assert attempts == [1]
-
-
-@pytest.mark.parametrize(
-    "fields",
-    [
-        {"retry_after": True},
-        {"retry_after": -1},
-        {"retry_after": 2_678_401},
-        {"reset_at": "private"},
-        {"reset_at": 4_102_444_801},
-        {"reset_at": float("nan")},
-        {"status": 400, "reset_at": 1000},
-    ],
-)
-def test_forged_timing_cannot_cross_protected_bridge(fields):
-    error = OpenAIResponsesClient._llm_error_from_response(httpx.Response(429))
-    protected = _protected_computer_use_failure(error)
-    diagnostic = computer_use_provider_diagnostic(protected)
-    setattr(protected, DIAGNOSTIC_ATTRIBUTE, replace(diagnostic, **fields))
-    assert protected_provider_diagnostic_marker(protected) is None

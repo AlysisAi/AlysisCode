@@ -11,6 +11,12 @@ import pytest
 from _release_test_helpers import PACKAGE_VERSION
 
 from alysis_code.build_identity import BuildInfo, render_build_info_module
+from alysis_code.wheel_platforms import (
+    PORTABLE_WHEEL_TAG,
+    WINDOWS_PLATFORM_TAGS,
+    WINDOWS_WHEEL_TAG,
+    windows_asset_member,
+)
 from scripts.release import validate_python_distributions as distribution_checks
 from scripts.release.validate_python_distributions import (
     DistributionValidationError,
@@ -22,6 +28,10 @@ NORMALIZED = "alysis_code"
 VERSION = PACKAGE_VERSION
 ROOT = Path(__file__).resolve().parents[1]
 COMMIT = "abcdef1234567890abcdef1234567890abcdef12"
+PORTABLE = f"{NORMALIZED}-{VERSION}-{PORTABLE_WHEEL_TAG}.whl"
+WINDOWS = f"{NORMALIZED}-{VERSION}-{WINDOWS_WHEEL_TAG}.whl"
+WINDOWS_TAGS = tuple(f"py3-none-{tag}" for tag in WINDOWS_PLATFORM_TAGS)
+GIT_FILE = "alysis_code/assets/windows-git/cmd/git.exe"
 
 
 @pytest.mark.parametrize("archive", ["wheel", "sdist"])
@@ -191,20 +201,78 @@ def test_archive_identity_must_match_installed_version_output(
         assert any("smoke_first_turn.py" in str(part) for call in calls for part in call)
 
 
-def test_accepts_exact_safe_wheel_and_sdist(tmp_path: Path) -> None:
-    dist, project = _candidate(tmp_path)
+def test_accepts_exact_safe_wheels_and_sdist(tmp_path: Path) -> None:
+    dist, project = _candidate(tmp_path, wheel_extra=(GIT_FILE, b"MZ git"))
 
-    wheel, sdist = validate_distributions(dist, project_file=project, smoke=False)
+    portable, windows, sdist = validate_distributions(dist, project_file=project, smoke=False)
 
-    assert wheel.name == f"{NORMALIZED}-{VERSION}-py3-none-any.whl"
+    assert portable.name == PORTABLE
+    assert windows.name == WINDOWS
     assert sdist.name == f"{NORMALIZED}-{VERSION}.tar.gz"
+    with ZipFile(portable) as archive:
+        assert GIT_FILE not in archive.namelist()
+    with ZipFile(windows) as archive:
+        assert archive.read(GIT_FILE) == b"MZ git"
 
 
 def test_rejects_extra_release_output(tmp_path: Path) -> None:
     dist, project = _candidate(tmp_path)
     (dist / "checksums.txt").write_text("unexpected", encoding="utf-8")
 
-    with pytest.raises(DistributionValidationError, match="exactly one wheel and one sdist"):
+    with pytest.raises(DistributionValidationError, match="exactly two wheels"):
+        validate_distributions(dist, project_file=project, smoke=False)
+
+
+def test_rejects_a_single_wheel_for_every_platform(tmp_path: Path) -> None:
+    dist, project = _candidate(tmp_path)
+    (dist / WINDOWS).unlink()
+
+    with pytest.raises(DistributionValidationError, match="exactly two wheels"):
+        validate_distributions(dist, project_file=project, smoke=False)
+
+
+def test_portable_wheel_cannot_carry_windows_package_data(tmp_path: Path) -> None:
+    dist, project = _candidate(
+        tmp_path, wheel_extra=(GIT_FILE, b"MZ git"), portable_extra=(GIT_FILE, b"MZ git")
+    )
+
+    with pytest.raises(DistributionValidationError, match="portable wheel contains Windows-only"):
+        validate_distributions(dist, project_file=project, smoke=False)
+
+
+def test_windows_wheel_must_carry_every_windows_file_of_the_sdist(tmp_path: Path) -> None:
+    dist, project = _candidate(
+        tmp_path, sdist_extra=(f"{NORMALIZED}-{VERSION}/src/{GIT_FILE}", b"MZ git")
+    )
+
+    with pytest.raises(DistributionValidationError, match="portable wheel plus the sdist"):
+        validate_distributions(dist, project_file=project, smoke=False)
+
+
+def test_windows_package_data_must_match_the_sdist(tmp_path: Path) -> None:
+    dist, project = _candidate(
+        tmp_path,
+        wheel_extra=(GIT_FILE, b"MZ changed"),
+        sdist_extra=(f"{NORMALIZED}-{VERSION}/src/{GIT_FILE}", b"MZ git"),
+    )
+
+    with pytest.raises(DistributionValidationError, match="differs from the sdist"):
+        validate_distributions(dist, project_file=project, smoke=False)
+
+
+def test_wheels_must_share_every_other_file(tmp_path: Path) -> None:
+    dist, project = _candidate(tmp_path, windows_extra=("alysis_code/__init__.py", b"changed"))
+
+    with pytest.raises(DistributionValidationError, match="wheels differ"):
+        validate_distributions(dist, project_file=project, smoke=False)
+
+
+@pytest.mark.parametrize("wheel", ["portable", "windows"])
+def test_wheel_tags_must_match_their_filename(tmp_path: Path, wheel: str) -> None:
+    tags = {"portable": WINDOWS_TAGS, "windows": (PORTABLE_WHEEL_TAG,)}[wheel]
+    dist, project = _candidate(tmp_path, **{f"{wheel}_tags": tags})
+
+    with pytest.raises(DistributionValidationError, match="platform tags"):
         validate_distributions(dist, project_file=project, smoke=False)
 
 
@@ -235,7 +303,7 @@ def test_rejects_case_insensitive_duplicate_wheel_entries(tmp_path: Path) -> Non
 
 def test_rejects_wheel_symlinks(tmp_path: Path) -> None:
     dist, project = _candidate(tmp_path)
-    wheel = dist / f"{NORMALIZED}-{VERSION}-py3-none-any.whl"
+    wheel = dist / PORTABLE
     link = ZipInfo("alysis_code/link")
     link.create_system = 3
     link.external_attr = 0o120777 << 16
@@ -396,7 +464,13 @@ def _candidate(
     sdist_link: bool = False,
     sdist_extra: tuple[str, bytes] | None = None,
     metadata_name: str = NAME,
+    portable_extra: tuple[str, bytes] | None = None,
+    windows_extra: tuple[str, bytes] | None = None,
+    portable_tags: tuple[str, ...] = (PORTABLE_WHEEL_TAG,),
+    windows_tags: tuple[str, ...] = WINDOWS_TAGS,
 ) -> tuple[Path, Path]:
+    """Write the release trio. A Windows-only ``wheel_extra`` goes to the Windows wheel and,
+    unless ``sdist_extra`` says otherwise, to the sdist it is built from."""
     tmp_path.mkdir(parents=True, exist_ok=True)
     project = tmp_path / "pyproject.toml"
     project.write_text(
@@ -405,24 +479,16 @@ def _candidate(
     )
     dist = tmp_path / "dist"
     dist.mkdir()
-    wheel = dist / f"{NORMALIZED}-{VERSION}-py3-none-any.whl"
-    dist_info = f"{NORMALIZED}-{VERSION}.dist-info"
-    with ZipFile(wheel, "w", compression=ZIP_DEFLATED) as archive:
-        archive.writestr("alysis_code/__init__.py", "")
-        archive.writestr(
-            f"{dist_info}/METADATA",
-            f"Metadata-Version: 2.3\nName: {metadata_name}\nVersion: {VERSION}\n",
-        )
-        archive.writestr(f"{dist_info}/WHEEL", "Wheel-Version: 1.0\nTag: py3-none-any\n")
-        archive.writestr(
-            f"{dist_info}/entry_points.txt",
-            "[console_scripts]\nalysis = alysis_code.cli:app\n",
-        )
-        archive.writestr(f"{dist_info}/RECORD", "")
-        if wheel_extra is not None:
-            archive.writestr(*wheel_extra)
+    windows_only = wheel_extra is not None and windows_asset_member(wheel_extra[0])
+    for filename, tags, extras in (
+        (PORTABLE, portable_tags, [portable_extra, None if windows_only else wheel_extra]),
+        (WINDOWS, windows_tags, [wheel_extra, windows_extra]),
+    ):
+        _wheel(dist / filename, tags, metadata_name, [extra for extra in extras if extra])
 
     root = f"{NORMALIZED}-{VERSION}"
+    if windows_only and sdist_extra is None:
+        sdist_extra = (f"{root}/src/{wheel_extra[0]}", wheel_extra[1])
     sdist = dist / f"{root}.tar.gz"
     with tarfile.open(sdist, "w:gz") as archive:
         _tar_file(archive, f"{root}/pyproject.toml", project.read_bytes())
@@ -436,6 +502,28 @@ def _candidate(
             link.linkname = "__init__.py"
             archive.addfile(link)
     return dist, project
+
+
+def _wheel(
+    path: Path, tags: tuple[str, ...], metadata_name: str, extras: list[tuple[str, bytes]]
+) -> None:
+    dist_info = f"{NORMALIZED}-{VERSION}.dist-info"
+    entries = dict(extras)
+    with ZipFile(path, "w", compression=ZIP_DEFLATED) as archive:
+        archive.writestr("alysis_code/__init__.py", entries.pop("alysis_code/__init__.py", b""))
+        archive.writestr(
+            f"{dist_info}/METADATA",
+            f"Metadata-Version: 2.3\nName: {metadata_name}\nVersion: {VERSION}\n",
+        )
+        tag_lines = "".join(f"Tag: {tag}\n" for tag in tags)
+        archive.writestr(f"{dist_info}/WHEEL", f"Wheel-Version: 1.0\n{tag_lines}")
+        archive.writestr(
+            f"{dist_info}/entry_points.txt",
+            "[console_scripts]\nalysis = alysis_code.cli:app\n",
+        )
+        archive.writestr(f"{dist_info}/RECORD", "")
+        for entry in entries.items():
+            archive.writestr(*entry)
 
 
 def _tar_file(archive: tarfile.TarFile, name: str, data: bytes) -> None:

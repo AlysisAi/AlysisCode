@@ -286,7 +286,6 @@ def test_chat_mode_change_emits_mode_changed_event(monkeypatch) -> None:  # type
     surface = _RecordingEventSurface()
     session = SimpleNamespace(
         mode="review",
-        cfg=SimpleNamespace(default_mode="review"),
         surface=surface,
     )
 
@@ -306,9 +305,7 @@ def test_chat_mode_change_emits_mode_changed_event(monkeypatch) -> None:  # type
     chat_mod._apply_chat_effective_mode(
         session=session,
         next_mode="auto",
-        persist_default_mode=True,
     )
 
     assert session.mode == "auto"
-    assert session.cfg.default_mode == "auto"
     assert {"type": "mode_changed", "mode": "auto"} in surface.events

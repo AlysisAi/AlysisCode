@@ -128,7 +128,7 @@ def test_tui_step_operation_resolution_is_validated_without_mutation() -> None:
         text="/stream off",
     )
 
-    assert mode == ResolvedOperation("mode", "auto", "permissions: fast")
+    assert mode == ResolvedOperation("mode", "auto", "permissions: Ask if risky")
     assert stream == ResolvedOperation("stream", False, "stream: off")
     assert session.mode == "review"
     assert session.stream is True
@@ -150,7 +150,7 @@ def test_permissions_replaces_mode_in_mid_turn_policy_and_resolution() -> None:
     assert _resolve_tui_step_operation(
         session=session,
         text="/permissions fast",
-    ) == ResolvedOperation("mode", "auto", "permissions: fast")
+    ) == ResolvedOperation("mode", "auto", "permissions: Ask if risky")
     assert (
         _resolve_tui_step_operation(
             session=session,
@@ -257,31 +257,6 @@ def test_queue_bound_keeps_newest_and_counts_evictions() -> None:
     assert inbox.dropped_count() == overflow
 
 
-def test_restore_front_preserves_chronology_with_newer_arrivals() -> None:
-    inbox = SteerInbox()
-    inbox.send("older first")
-    inbox.send("older second")
-    drained = inbox.drain()
-
-    inbox.send("newer arrival")
-    inbox.restore_front(drained)
-
-    assert inbox.drain() == ["older first", "older second", "newer arrival"]
-
-
-def test_restore_front_keeps_newest_messages_when_combined_queue_is_full() -> None:
-    inbox = SteerInbox()
-    inbox.send("oldest restored")
-    drained = inbox.drain()
-    for index in range(MAX_PENDING_STEER_MESSAGES):
-        inbox.send(f"newer {index}")
-
-    inbox.restore_front(drained)
-
-    assert inbox.drain() == [f"newer {index}" for index in range(MAX_PENDING_STEER_MESSAGES)]
-    assert inbox.dropped_count() == 1
-
-
 def _exercise_concurrent_send_and_drain(total: int) -> tuple[list[str], int]:
     inbox = SteerInbox()
     collected: list[str] = []
@@ -358,7 +333,7 @@ def test_ops_inbox_is_bounded_fifo_without_silent_eviction() -> None:
 
 def test_ops_inbox_snapshot_preserves_pending_fifo_without_draining() -> None:
     inbox = OpsInbox()
-    first = ResolvedOperation("mode", "auto", "permissions: fast")
+    first = ResolvedOperation("mode", "auto", "permissions: Ask if risky")
     second = ResolvedOperation("stream", False, "stream: off")
     assert inbox.send(first)
     assert inbox.send(second)
@@ -449,11 +424,11 @@ def test_independent_config_commands_are_not_coalesced() -> None:
 
     pending: list[Any] = []
     assert _stage_pending_command(pending, "/config set model model-a")
-    assert _stage_pending_command(pending, "/config set default_mode auto")
+    assert _stage_pending_command(pending, "/config set stream false")
 
     assert [operation.text for operation in pending] == [
         "/config set model model-a",
-        "/config set default_mode auto",
+        "/config set stream false",
     ]
 
 
@@ -1054,7 +1029,7 @@ def test_status_panel_lists_both_pending_operation_tiers_in_application_order() 
 
     def resolve_step(_session: Any, text: str) -> ResolvedOperation | None:
         if text == "/permissions fast":
-            return ResolvedOperation("mode", "auto", "permissions: fast")
+            return ResolvedOperation("mode", "auto", "permissions: Ask if risky")
         return None
 
     def feed(pipe: Any) -> None:

@@ -10,6 +10,12 @@ import pytest
 from rich.console import Console
 
 import alysis_code.agent_loop as agent_loop_mod
+from alysis_code.agent.errors import ApprovalDeclinedError
+from alysis_code.agent.subagent_execution import _child_approval_stop
+from alysis_code.agent.turn.core import (
+    _approval_declined_final_text,
+    _raise_if_helper_stopped_on_approval,
+)
 from alysis_code.agent_loop import AgentRuntimeError, build_tools, create_session
 from alysis_code.config import AppConfig
 from alysis_code.llm.openai_compat import LLMResponse, ToolCall
@@ -353,9 +359,21 @@ def test_review_mode_non_interactive_can_use_host_managed_approval(
 def test_run_turn_stops_without_shell_start_or_retry_when_host_fallback_is_declined(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import shutil
+
+    import alysis_code.sandbox_runner as sandbox_runner_mod
+
     monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_MODE", "strict")
-    monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_BACKEND", "docker")
+    monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_BACKEND", "bwrap")
     monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_FALLBACK", "ask")
+    real_which = shutil.which
+    monkeypatch.setattr(
+        sandbox_runner_mod.shutil,
+        "which",
+        lambda name, *args, **kwargs: (
+            None if name == "bwrap" else real_which(name, *args, **kwargs)
+        ),
+    )
     starts: list[str] = []
 
     class RecordingFallbackRunner:
@@ -520,3 +538,237 @@ def test_hidden_approval_surface_forwards_only_approval_requests() -> None:
     assert parent_surface.approval_calls == 1
     assert parent_surface.progress_updates == 0
     assert parent_surface.errors == 0
+
+
+def test_run_turn_stops_when_nobody_answers_the_approval(tmp_path: Path) -> None:
+    """QA-005: an approval nobody answered stops the turn. The model is not asked again, so it
+    cannot look for another route to the same action or ask again through a helper."""
+    target = tmp_path / "blocked.txt"
+    target.write_text("alpha\n", encoding="utf-8")
+    sessions_dir = tmp_path / "sessions"
+
+    class UnansweredSurface(NoopSurface):
+        def __init__(self) -> None:
+            self.approvals: list[ApprovalRequest] = []
+            self.assistant_done: list[str] = []
+
+        def request_approval(self, request: ApprovalRequest) -> ApprovalDecision:
+            self.approvals.append(request)
+            return ApprovalDecision(allow=False, status="expired")
+
+        def on_assistant_message_done(self, text: str) -> None:
+            self.assistant_done.append(text)
+
+    surface = UnansweredSurface()
+    session = create_session(
+        cfg=AppConfig(model="test-model", routing_mode="code_only"),
+        root=tmp_path,
+        mode="review",
+        yes=False,
+        max_steps=5,
+        no_log=False,
+        api_key_override="override-key",
+        session_log_dir_override=sessions_dir,
+        session_id_override="approval-expiry-terminal",
+        surface=surface,
+    )
+    edit = {"op": "replace_exact", "target": "alpha", "replacement": "beta"}
+    fake_client = _FakeClient(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="tc1",
+                        name="fs_edit",
+                        arguments={"path": "blocked.txt", "edits": [edit]},
+                    )
+                ],
+                raw={},
+            ),
+            LLMResponse(content="trying another way", tool_calls=[], raw={}),
+        ]
+    )
+    session.client = fake_client  # type: ignore[assignment]
+
+    try:
+        exit_code = session.run_turn("Change alpha to beta.")
+        helper_stop = _child_approval_stop(session)
+    finally:
+        session.close()
+
+    assert exit_code == 1
+    assert fake_client.calls == 1
+    assert [request.kind for request in surface.approvals] == ["fs_edit"]
+    assert target.read_text(encoding="utf-8") == "alpha\n"
+    assert surface.assistant_done == [
+        "Nobody answered the request to edit file in time. That action did not run, and I "
+        "stopped without trying another way. Send a message when you want me to continue."
+    ]
+    events = list(read_session_events(sessions_dir / "approval-expiry-terminal.jsonl"))
+    stops = [event["payload"] for event in events if event.get("type") == "approval_declined"]
+    assert [(stop["tool_name"], stop["approval_status"]) for stop in stops] == [
+        ("fs_edit", "expired")
+    ]
+    # Run as a helper, this is what its parent reads to stop as well.
+    assert helper_stop == {"approval_kind": "fs_edit", "status": "expired"}
+
+
+@pytest.mark.parametrize("status", ["declined", "expired"])
+def test_a_helper_that_stopped_on_an_approval_stops_its_parent(status: str) -> None:
+    result = {
+        "error": "Subagent 'worker' failed.",
+        "stopped_on_approval": {"approval_kind": "shell_run", "status": status},
+    }
+    with pytest.raises(ApprovalDeclinedError) as caught:
+        _raise_if_helper_stopped_on_approval(result)
+    assert (caught.value.approval_kind, caught.value.status) == ("shell_run", status)
+    # An approval nobody answered is not a person's no, and the helper's result goes with it.
+    assert str(caught.value) == (
+        "Nobody answered the shell_run approval in time"
+        if status == "expired"
+        else "User declined: shell_run"
+    )
+    assert result.items() <= (caught.value.result_payload or {}).items()
+    _raise_if_helper_stopped_on_approval({"error": "Subagent 'worker' failed."})
+    _raise_if_helper_stopped_on_approval("not a result")
+
+
+def test_a_helpers_stop_is_named_by_what_it_asked_for() -> None:
+    assert _approval_declined_final_text(
+        tool_name="subagent_run", approval_kind="shell_run", status="expired"
+    ).startswith("Nobody answered the request to run command in time.")
+    assert _approval_declined_final_text(
+        tool_name="subagent_run", approval_kind="shell_run"
+    ).startswith("The request to run command was declined.")
+
+
+@pytest.mark.parametrize("status", ["denied", "expired"])
+def test_parent_turn_stops_when_its_helpers_approval_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    """QA-005: a helper whose approval was declined or went unanswered stops its parent too,
+    so neither the parent nor another helper asks the same person again."""
+    from alysis_code.subagents import SubagentDefinition
+
+    target = tmp_path / "blocked.txt"
+    target.write_text("alpha\n", encoding="utf-8")
+    sessions_dir = tmp_path / "sessions"
+
+    class EndingSurface(NoopSurface):
+        def __init__(self) -> None:
+            self.approvals: list[str] = []
+            self.assistant_done: list[str] = []
+
+        def request_approval(self, request: ApprovalRequest) -> ApprovalDecision:
+            self.approvals.append(request.kind)
+            return ApprovalDecision(allow=False, status=status)
+
+        def on_assistant_message_done(self, text: str) -> None:
+            self.assistant_done.append(text)
+
+    edit = {"op": "replace_exact", "target": "alpha", "replacement": "beta"}
+    child_client = _FakeClient(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="child-edit",
+                        name="fs_edit",
+                        arguments={"path": "blocked.txt", "edits": [edit]},
+                    )
+                ],
+                raw={},
+            ),
+            LLMResponse(content="trying another way", tool_calls=[], raw={}),
+        ]
+    )
+    real_create_session = agent_loop_mod.create_session
+
+    def create_with_child_client(**kwargs: Any) -> Any:
+        session = real_create_session(**kwargs)
+        if session.subagent_depth > 0:
+            session.client = child_client  # type: ignore[assignment]
+        return session
+
+    monkeypatch.setattr(agent_loop_mod, "create_session", create_with_child_client)
+    surface = EndingSurface()
+    session = create_session(
+        cfg=AppConfig(model="test-model", routing_mode="code_only"),
+        root=tmp_path,
+        mode="review",
+        yes=False,
+        max_steps=5,
+        no_log=False,
+        api_key_override="override-key",
+        session_log_dir_override=sessions_dir,
+        session_id_override=f"helper-approval-{status}",
+        surface=surface,
+        subagents_enabled=True,
+        subagent_registry={
+            "editor": SubagentDefinition(
+                name="editor",
+                description="Edit the requested file.",
+                system_prompt="Edit the requested file.",
+                mode="review",
+            )
+        },
+    )
+    parent_client = _FakeClient(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="delegate",
+                        name="subagent_run",
+                        arguments={"name": "editor", "task": "Change alpha to beta."},
+                    )
+                ],
+                raw={},
+            ),
+            LLMResponse(content="asking another helper", tool_calls=[], raw={}),
+        ]
+    )
+    session.client = parent_client  # type: ignore[assignment]
+
+    try:
+        exit_code = session.run_turn("Change alpha to beta in blocked.txt.")
+    finally:
+        session.close()
+
+    assert exit_code == 1
+    assert (parent_client.calls, child_client.calls) == (1, 1)
+    assert surface.approvals == ["fs_edit"]
+    assert target.read_text(encoding="utf-8") == "alpha\n"
+    expected_start = (
+        "Nobody answered the request to edit file in time."
+        if status == "expired"
+        else "The request to edit file was declined."
+    )
+    assert surface.assistant_done[-1].startswith(expected_start)
+    events = list(read_session_events(sessions_dir / f"helper-approval-{status}.jsonl"))
+    stops = [event["payload"] for event in events if event.get("type") == "approval_declined"]
+    assert [(stop["tool_name"], stop["approval_status"]) for stop in stops] == [
+        ("subagent_run", "expired" if status == "expired" else "declined")
+    ]
+    # What the parent records for the helper call: who stopped and why, plus the helper's own
+    # result, so a later turn does not read an unanswered approval as a person's no.
+    [delegate] = [
+        event["payload"]["result"]
+        for event in events
+        if event.get("type") == "tool_result" and event["payload"].get("tool_call_id") == "delegate"
+    ]
+    assert delegate["status"] == "approval_declined"
+    assert delegate["error_code"] == (
+        "approval_expired" if status == "expired" else "approval_denied"
+    )
+    assert delegate["message"] == (
+        "Nobody answered the fs_edit approval in time"
+        if status == "expired"
+        else "User declined: fs_edit"
+    )
+    assert delegate["subagent"] == "editor"
+    assert delegate["subagent_session_id"]
+    assert delegate["final_text"].startswith(expected_start)

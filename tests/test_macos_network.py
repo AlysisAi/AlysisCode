@@ -69,7 +69,7 @@ def test_socket_grant_tracks_canonical_target_and_rejects_replacement_or_private
     "settings",
     [
         ShellSandboxSettings(mode="off", network_domains=("example.com",)),
-        ShellSandboxSettings(backend="docker", network_domains=("example.com",)),
+        ShellSandboxSettings(backend="bwrap", network_domains=("example.com",)),
         ShellSandboxSettings(backend="windows-mxc", unix_sockets=("/socket",)),
     ],
 )

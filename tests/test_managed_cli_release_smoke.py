@@ -398,16 +398,18 @@ def test_final_target_vsix_has_verified_sbom_provenance_before_dogfood() -> None
 
 def test_only_validated_release_workflow_can_publish_python_distribution() -> None:
     repository_root = Path(__file__).resolve().parents[1]
-    legacy = (repository_root / ".github" / "workflows" / "publish.yml").read_text(encoding="utf-8")
-    release = (repository_root / ".github" / "workflows" / "release.yml").read_text(
-        encoding="utf-8"
-    )
+    workflows = repository_root / ".github" / "workflows"
+    release = (workflows / "release.yml").read_text(encoding="utf-8")
 
-    assert "workflow_dispatch:" in legacy
-    assert "push:" not in legacy
-    assert "gh-action-pypi-publish" not in legacy
-    assert "contents: write" not in legacy
-    assert "legacy workflow cannot publish" in legacy.lower()
+    publishers = sorted(
+        path.name
+        for path in workflows.glob("*.y*ml")
+        if any(
+            marker in path.read_text(encoding="utf-8")
+            for marker in ("gh-action-pypi-publish", "twine upload", "uv publish")
+        )
+    )
+    assert publishers == ["release.yml"]
 
     assert 'tags:\n      - "v*"' in release
     assert "Validate tag matches package version" in release
@@ -471,13 +473,12 @@ def test_ci_python_jobs_use_the_frozen_release_toolchain() -> None:
         for step in job["steps"]
         if step.get("uses", "").startswith("astral-sh/setup-uv@")
     ]
-    assert len(setup_steps) == 6
+    assert len(setup_steps) == 5
     assert {job_id for job_id, _ in setup_steps} == {
         "preflight",
         "test",
         "reliability-qualification",
         "macos-smoke",
-        "vscode-extension",
         "package",
     }
     for _, step in setup_steps:
@@ -495,7 +496,7 @@ def test_ci_python_jobs_use_the_frozen_release_toolchain() -> None:
         'uv sync --frozen --no-editable --python "${{ matrix.python-version }}" --extra dev'
         in workflow
     )
-    for job_id in ("reliability-qualification", "macos-smoke", "vscode-extension"):
+    for job_id in ("reliability-qualification", "macos-smoke"):
         sync_commands = [
             step["run"]
             for step in jobs[job_id]["steps"]
@@ -534,31 +535,6 @@ def test_all_external_github_actions_are_commit_pinned_with_version_comments() -
                 )
 
     assert failures == []
-
-
-def test_container_release_uses_job_scoped_github_token_instead_of_a_pat() -> None:
-    repository_root = Path(__file__).resolve().parents[1]
-    workflow = (repository_root / ".github" / "workflows" / "sandbox-image.yml").read_text(
-        encoding="utf-8"
-    )
-
-    assert "secrets.GHCR_PAT" not in workflow
-    jobs = yaml.safe_load(workflow)["jobs"]
-    expected_permissions = {
-        "build-verify-candidate": "write",
-        "qualify-runtime-boundaries": "read",
-        "promote": "write",
-    }
-    login_jobs = set()
-    for job_id, job in jobs.items():
-        for step in job["steps"]:
-            if not step.get("uses", "").startswith("docker/login-action@"):
-                continue
-            login_jobs.add(job_id)
-            assert step["with"]["password"] == "${{ secrets.GITHUB_TOKEN }}"
-            assert step["with"]["username"] == "${{ github.actor }}"
-            assert job["permissions"]["packages"] == expected_permissions[job_id]
-    assert login_jobs == set(expected_permissions)
 
 
 def test_managed_release_verifies_exact_runtime_and_vsix_sbom_predicates() -> None:

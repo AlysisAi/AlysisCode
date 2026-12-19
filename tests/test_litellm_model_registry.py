@@ -86,11 +86,10 @@ def _raise(exc: Exception) -> None:
 
 
 @pytest.mark.parametrize("provider,vision", [("openai", True), ("alysis", True)])
-def test_general_evidence_keeps_route_specific_vision_and_closed_provenance(
+def test_asset_viewer_keeps_route_specific_vision_and_its_source(
     monkeypatch, tmp_path, provider, vision, configured_hosted_api
 ):
     from alysis_code.assets.local_tools import LocalAssetViewer
-    from alysis_code.computer_use_call_diagnostics import _readiness_evidence
     from alysis_code.profile_presets import get_preset, make_profile_from_preset
 
     monkeypatch.delenv("ALYSIS_SUPPORTS_VISION", raising=False)
@@ -110,24 +109,19 @@ def test_general_evidence_keeps_route_specific_vision_and_closed_provenance(
     viewer = LocalAssetViewer(root=tmp_path, cfg=cfg)
     status = viewer.status()
     assert status["model_supports_vision"] is vision
-    closed = _readiness_evidence(viewer._computer_use_readiness)
-    assert closed["effectiveVision"] == ("available" if vision else "unavailable")
-    assert closed["capabilitySource"] == "registry"
+    registry_source = status["model_capability_source"]
+    assert registry_source
     cfg.extra_fields["model_metadata_overrides"] = {
         "models": {"gpt-6.1-sol": {"supports_vision": not vision}}
     }
-    assert viewer.status()["model_supports_vision"] is not vision
-    assert (
-        _readiness_evidence(viewer._computer_use_readiness)["capabilitySource"]
-        == "explicit_override"
-    )
+    overridden = viewer.status()
+    assert overridden["model_supports_vision"] is not vision
+    assert overridden["model_capability_source"] != registry_source
     monkeypatch.setenv("ALYSIS_SUPPORTS_VISION", "true")
-    assert viewer.status()["model_supports_vision"] is True
-    assert (
-        _readiness_evidence(viewer._computer_use_readiness)["capabilitySource"]
-        == "explicit_override"
-    )
-    assert "base_url" not in closed
+    from_env = viewer.status()
+    assert from_env["model_supports_vision"] is True
+    assert from_env["model_capability_source"] != registry_source
+    assert "base_url" not in status
 
 
 def test_litellm_static_provider_handles_missing_bundled_catalog(monkeypatch) -> None:

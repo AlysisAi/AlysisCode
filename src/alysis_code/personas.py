@@ -209,10 +209,6 @@ def _custom_persona_sources(root: Path | None) -> list[tuple[str, Path]]:
     return sources
 
 
-def custom_persona_directories(root: Path | None) -> list[Path]:
-    return [directory for _source_scope, directory in _custom_persona_sources(root)]
-
-
 def load_custom_personas(
     root: Path | None,
 ) -> tuple[dict[str, PersonaDefinition], tuple[str, ...]]:

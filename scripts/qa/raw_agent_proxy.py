@@ -35,7 +35,6 @@ _MATERIAL_TOOL_NAMES = {
     "fs_copy",
     "fs_delete",
     "fs_mkdir",
-    "shell_service_start",
 }
 
 

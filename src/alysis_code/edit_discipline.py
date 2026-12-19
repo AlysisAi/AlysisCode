@@ -73,12 +73,6 @@ def changed_line_fraction(old: str, new: str) -> float:
     return (denominator - matched) / denominator
 
 
-def changed_line_percent(old: str, new: str) -> int:
-    """``changed_line_fraction`` as a whole percent, for display."""
-
-    return int(round(changed_line_fraction(old, new) * 100))
-
-
 # ---------------------------------------------------------------------------
 # Serialization-only detection
 # ---------------------------------------------------------------------------

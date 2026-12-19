@@ -187,8 +187,6 @@ def validate_consumer_profile(raw: object) -> dict[str, Any]:
     spec["workers"] = workers
     if spec["profile"] == "service" and not str(spec.get("service_id") or "").strip():
         raise ValueError("service consumer verification requires an owned durable service_id")
-    if spec.get("service_scope", "endpoint") not in {"endpoint", "process"}:
-        raise ValueError("service_scope must be endpoint or process")
     result_checks = spec.get("result_checks", [])
     if not isinstance(result_checks, list) or len(result_checks) > 12:
         raise ValueError("result_checks must be an array with at most 12 entries")
@@ -399,10 +397,7 @@ def run_consumer_profile(
         return (
             payload.get("alive") is True
             and payload.get("identity_valid") is True
-            and (
-                spec.get("service_scope", "endpoint") == "process"
-                or ready.get("endpoint_owned") is True
-            )
+            and ready.get("endpoint_owned") is True
         )
 
     consumer_registry = _ConsumerProcessRegistry(process_group_registry)
@@ -629,10 +624,8 @@ def run_consumer_profile(
                 }
             )
         if spec["profile"] == "service":
-            report["service_scope"] = spec.get("service_scope", "endpoint")
             report["service_identity_before_and_after"] = before_service and after_service
-            if report["service_scope"] == "endpoint":
-                report["service_owned_before_and_after"] = before_service and after_service
+            report["service_owned_before_and_after"] = before_service and after_service
     report["passed"] = (
         bool(report["checks"])
         and all(item["passed"] for item in report["checks"])

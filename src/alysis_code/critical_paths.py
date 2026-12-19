@@ -1,11 +1,10 @@
 """Recursive deletes aimed at the project itself, a folder above it, or the home folder.
 
-Full access runs commands without asking. This engine still asks before ``rm -rf`` on a
-critical path in that mode: a delete whose target *is* the
-workspace root, a folder that contains it, the home folder (or a folder that contains it) or
-a filesystem root is the kind of accident no model mistake should be able to cause
-silently. ``build``, ``node_modules`` or ``src/old`` are not critical; ``.``, ``..``, ``*``
-in the workspace root, ``~`` and ``$HOME`` are.
+A delete whose target *is* the workspace root, a folder that contains it, the home folder (or
+a folder that contains it) or a filesystem root is flagged in every mode. A person confirms it,
+except in Full access, where nothing asks and only the command denylist stops a delete.
+``build``, ``node_modules`` or ``src/old`` are not critical; ``.``, ``..``, ``*`` in the
+workspace root, ``~`` and ``$HOME`` are.
 
 Detection parses the command (``shell_command_lexer``, lenient), finds recursive deletes
 (``rm -r``, ``rd /s``, ``del /s``, ``Remove-Item -Recurse``, ``find … -delete``) through shell

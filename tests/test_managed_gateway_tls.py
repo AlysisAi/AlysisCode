@@ -115,9 +115,7 @@ def test_ca_must_be_attested_regular_protected_file(ca, monkeypatch, tmp_path):
 def test_responses_selects_managed_tls_only_for_the_first_party_url(monkeypatch, ca, asynchronous):
     _, _, der = ca
     parent = (
-        cancellable_http.ProviderAsyncClient
-        if asynchronous
-        else cancellable_http.ProviderSyncClient
+        cancellable_http.EnvProxyAsyncClient if asynchronous else cancellable_http.EnvProxyClient
     )
     passed = []
 
@@ -130,7 +128,7 @@ def test_responses_selects_managed_tls_only_for_the_first_party_url(monkeypatch,
             super().__init__(*args, **kwargs)
 
     monkeypatch.setattr(
-        cancellable_http, "ProviderAsyncClient" if asynchronous else "ProviderSyncClient", Record
+        cancellable_http, "EnvProxyAsyncClient" if asynchronous else "EnvProxyClient", Record
     )
     for base in (_MANAGED_URL, "https://not-managed.example/v1"):
         client = OpenAIResponsesClient(base_url=base, api_key="fixture", model="fixture")

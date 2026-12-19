@@ -10,14 +10,11 @@ import os
 import shlex
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from PIL import Image
 from reportlab.pdfgen.canvas import Canvas
 
-from alysis_code import computer_use_platform_policy
-from alysis_code.agent.browser_start import BrowserStartHandoff
 from alysis_code.agent_loop import create_session
 from alysis_code.config import AppConfig
 from alysis_code.llm.types import LLMResponse, ToolCall
@@ -32,16 +29,6 @@ POSIX_FILES_CONTRACT = pytest.mark.skipif(
 pytestmark = POSIX_FILES_CONTRACT
 
 SKILLS = {"image-pdf-files", "office-files", "local-files"}
-INVENTORY = {
-    "version": 1,
-    "targets": [
-        {
-            "target_id": "00000000-0000-4000-8000-000000000001",
-            "name": "Preview",
-            "route": "native",
-        }
-    ],
-}
 
 
 @pytest.fixture(autouse=True)
@@ -51,9 +38,6 @@ def isolated_runtime(tmp_path, monkeypatch):
     source = str(Path(__file__).parents[1] / "src")
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join([source, *sys.path]))
     monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_MODE", "off")
-    # The protected host is inert Mac protocol data. Never change the real host
-    # platform or enable native Windows control to exercise these file contracts.
-    monkeypatch.setattr(computer_use_platform_policy, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setenv("ALYSIS_OFFICE_SOFFICE", str(tmp_path / "unavailable-soffice"))
     monkeypatch.setenv("ALYSIS_CONFIG_DIR", str(tmp_path / "config"))
     monkeypatch.setenv("ALYSIS_DATA_DIR", str(tmp_path / "data"))
@@ -130,10 +114,6 @@ def session_for(
         enable_compaction=False,
         verification_enabled=False,
         subagents_enabled=False,
-        computer_discovery=INVENTORY,
-        browser_start_host_request=lambda args: (
-            host_calls.append(args) or BrowserStartHandoff("fixture")
-        ),
     )
     client = Script(steps, final)
     session.client = client
@@ -621,40 +601,6 @@ def test_filesystem_list_move_conflict_and_verify(tmp_path):
         assert (tmp_path / "existing.txt").read_text() == "keep this"
         assert (tmp_path / "new.txt").read_text() == "move this"
         assert not (tmp_path / "source.txt").exists() and host == []
-    finally:
-        session.close()
-
-
-@pytest.mark.parametrize(
-    "prompt", ["What is on screen in Preview?", "Read the current unsaved view in Preview."]
-)
-def test_no_direct_source_uses_existing_cu_discovery_and_handoff(tmp_path, prompt):
-    session, client, host = session_for(
-        tmp_path,
-        [
-            ("skill_read", {"name": "computer-use"}),
-            ("computer_discover", {}),
-            (
-                "computer_start",
-                {
-                    "goal": prompt,
-                    "constraints": ["Do not change the document"],
-                    "operates_apps": False,
-                    "app_steps": [{"app": "Preview", "actions": []}],
-                },
-            ),
-        ],
-    )
-    try:
-        assert session.run_turn(prompt) == 0
-        assert len(host) == 1 and host[0]["target_ids"] == [INVENTORY["targets"][0]["target_id"]]
-        assert host[0]["allowed_actions"] == []
-        assert len(client.requests) == 3
-        assert not any(
-            c["function"]["name"] in {"fs_read", "asset_view", "shell_run"}
-            for m in session.messages
-            for c in m.get("tool_calls", [])
-        )
     finally:
         session.close()
 

@@ -42,7 +42,7 @@ def test_plan_clients_survive_source_replacement_and_model_changes(monkeypatch, 
         connections.append(connection)
         return connection
 
-    monkeypatch.setattr("alysis_code.llm.http_pool.ProviderSyncClient", connect)
+    monkeypatch.setattr("alysis_code.llm.http_pool.EnvProxyClient", connect)
     monkeypatch.setenv("ALYSIS_GATEWAY_URL", "https://gateway.example.invalid/functions/v1/llm/v1")
     engine = SimpleNamespace()
     for model in (first, "kimi-k3.1-pro", first):
@@ -88,7 +88,7 @@ def test_retry_on_the_same_plan_client_after_a_failed_request(monkeypatch):
         return httpx.Response(200, json={"choices": [{"message": {"content": "391"}}]})
 
     monkeypatch.setattr(
-        "alysis_code.llm.http_pool.ProviderSyncClient",
+        "alysis_code.llm.http_pool.EnvProxyClient",
         lambda **kw: httpx.Client(transport=httpx.MockTransport(respond), **kw),
     )
     monkeypatch.setenv("ALYSIS_GATEWAY_URL", "https://gateway.example.invalid/functions/v1/llm/v1")

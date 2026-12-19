@@ -11,7 +11,6 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 from uuid import uuid4
 
 from . import failures
@@ -71,6 +70,7 @@ from .scheduling import (
     upcoming_runs,
 )
 from .schema import SCHEMA_VERSION, STEER_COLUMNS, STEER_INDEX, schema
+from .store_basics import ACTIVE, Conflict, LimitReached, NotFound, encode
 from .task_events import (
     DRAFT_SETTLED_BY,
     REPLY_DRAFT,
@@ -82,7 +82,6 @@ from .task_events import (
 from .text_search import excerpt, loose_contains, loose_fold
 from .worker_events import progress as project_worker_progress
 
-ACTIVE = ("queued", "running", "waiting", "cancelling")
 # What a reserved model call was for, as its model_started event says, so a turn's time and
 # spend can be split by part: the turn's own steps, the checks around them and the work beside
 # them. Fixed tokens, never model or person text.
@@ -164,14 +163,6 @@ class ChatScope:
         )
 
 
-class NotFound(Exception):
-    pass
-
-
-class Conflict(Exception):
-    pass
-
-
 class BackgroundInstructionsPending(Conflict):
     """A read-only model step was not admitted; refresh exact user updates."""
 
@@ -191,10 +182,6 @@ class AssignmentRoutineBlocked(Conflict):
         super().__init__(PAUSE_REASONS[code])
 
 
-class LimitReached(Exception):
-    pass
-
-
 class LibraryCapacityExceeded(LimitReached):
     """A definite admission refusal: no Library file was published."""
 
@@ -208,10 +195,6 @@ FILE_TOO_LARGE = (
 
 def uid() -> str:
     return uuid4().hex
-
-
-def encode(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
 def public_task(task: dict) -> dict:

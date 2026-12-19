@@ -44,7 +44,7 @@ fix-git                          # 4.4m
 git-leak-recovery                # 5.0m
 sanitize-git-repo                # 8.8m
 
-# --- Stratum 2: services / networking (PR3 dispatch + PR4 persistence surface) ---
+# --- Stratum 2: services / networking (PR3 dispatch) ---
 nginx-request-logging            # 4.6m
 kv-store-grpc                    # 5.9m
 qemu-startup                     # 16.2m

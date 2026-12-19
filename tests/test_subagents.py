@@ -1411,12 +1411,13 @@ def test_subagent_cancel_returns_without_joining_uncooperative_child(
     spawned = tools["subagent_spawn"].run(
         {"name": "explorer", "task": "Ignore cancellation until released."}
     )
+    # A cancel that waited for the child would now outlast the child's own two-second limit, and the
+    # child would no longer be running below. The test does not depend on how fast the machine is.
+    monkeypatch.setattr(subagent_execution, "_DEFAULT_CANCEL_JOIN_TIMEOUT_S", 30.0)
     try:
         assert started.wait(timeout=2.0)
-        cancel_started = perf_counter()
         cancelled = tools["subagent_cancel"].run({"run_id": spawned["run_id"]})
 
-        assert perf_counter() - cancel_started < 0.5
         assert cancelled["cancelled_run_ids"] == []
         assert cancelled["cancellation_requested_run_ids"] == [spawned["run_id"]]
         assert cancelled["children"][0]["state"] == "running"
@@ -6648,7 +6649,7 @@ def test_built_in_subagents_allow_navigation_tools() -> None:
     assert "shell_run" not in registry["visual-designer"].allow_tools
 
 
-def test_verifier_definition_allows_managed_browser_smoke_actions() -> None:
+def test_verifier_definition_allows_browser_smoke_actions() -> None:
     verifier = built_in_subagents()["verifier"]
     browser_actions = {
         "browser_start",
@@ -6656,15 +6657,17 @@ def test_verifier_definition_allows_managed_browser_smoke_actions() -> None:
         "browser_click",
         "browser_type",
     }
-    managed_service_actions = {
+    app_run_actions = {
+        "shell_background",
+        "shell_output",
+        "shell_kill",
         "workspace_preview_start",
-        "shell_service_start",
         "shell_service_status",
         "shell_service_stop",
     }
 
     assert set(verifier.allow_tools) - set(built_in_subagents()["debugger"].allow_tools) == (
-        browser_actions | managed_service_actions
+        browser_actions | app_run_actions
     )
     assert verifier.allow_workspace_writes is False
     prompt = verifier.system_prompt
@@ -6673,7 +6676,7 @@ def test_verifier_definition_allows_managed_browser_smoke_actions() -> None:
     assert "browser smoke" in prompt
     assert "mobile-ish viewport" in prompt
     assert "Visual QA evidence" in prompt
-    assert "Start the app with managed service tools" in prompt
+    assert "Start the app with `shell_background`" in prompt
     assert "navigate to its preview URL" in prompt
     assert "stop it before handoff" in prompt
     assert "A passing build is not a browser smoke" in prompt

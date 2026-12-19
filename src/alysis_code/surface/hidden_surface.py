@@ -49,6 +49,11 @@ class HiddenApprovalSurface(NoopSurface):
         with self._approval_lock:
             return self._parent_surface.request_approval(request)
 
+    @property
+    def full_access_answers_approvals(self) -> bool:
+        # A subagent's approvals are answered wherever its parent's are.
+        return getattr(self._parent_surface, "full_access_answers_approvals", False) is True
+
     def standing_approval(self, request: ApprovalRequest) -> StandingApproval | None:
         standing = getattr(self._parent_surface, "standing_approval", None)
         return standing(request) if callable(standing) else None

@@ -293,7 +293,6 @@ def test_native_plan_refresh_keeps_the_same_host_and_rebinds_the_compactor(tmp_p
     engine = hosted_session(config(model), calls, tmp_path)
     endpoint = engine.client.base_url
     base.require_tool_calling(engine.client, ["fixture_tool"])
-    base.require_serial_tool_calls(engine.client)
     base.require_omitted_reasoning_display(engine.client)
     base.require_stateless_responses(engine.client)
     limits = DesktopPlanLimits()
@@ -317,7 +316,6 @@ def test_native_plan_refresh_keeps_the_same_host_and_rebinds_the_compactor(tmp_p
         assert engine.context_left().effective_input_budget == 100_000
         assert engine.conversation_compactor._main_client is engine.client
         assert base.required_tool_names_for_client(engine.client) == ("fixture_tool",)
-        assert base.serial_tool_calls_required(engine.client)
         assert base.omitted_reasoning_display_required(engine.client)
         assert base.stateless_responses_required(engine.client)
         assert not base.required_tool_names_for_client(

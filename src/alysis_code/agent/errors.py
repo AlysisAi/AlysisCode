@@ -10,18 +10,31 @@ class AgentRuntimeError(ToolError):
 
 
 class ApprovalDeclinedError(AgentRuntimeError):
+    """A person declined an approval, or nobody answered it in time (``status="expired"``).
+
+    Either way the turn stops: trying another route, or asking again from a helper, only puts
+    the same question to a person who said no or is not there.
+    """
+
     def __init__(
         self,
         approval_kind: str,
         *,
         message: str | None = None,
+        status: str = "declined",
         result_payload: dict[str, Any] | None = None,
     ) -> None:
         self.approval_kind = str(approval_kind or "approval").strip() or "approval"
+        self.status = "expired" if status == "expired" else "declined"
+        default_message = (
+            f"Nobody answered the {self.approval_kind} approval in time"
+            if self.status == "expired"
+            else f"User declined: {self.approval_kind}"
+        )
         super().__init__(
-            message or f"User declined: {self.approval_kind}",
+            message or default_message,
             result_payload=result_payload,
-            denial_code="approval_denied",
+            denial_code="approval_expired" if self.status == "expired" else "approval_denied",
         )
 
 

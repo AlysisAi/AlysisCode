@@ -142,6 +142,21 @@ def _latest_subagent_message_text(sub_session: Any) -> str:
     return ""
 
 
+def _child_approval_stop(sub_session: Any) -> dict[str, str] | None:
+    """How the child's turn stopped on an approval (declined, or nobody answered), if it did."""
+    snapshot = getattr(getattr(sub_session, "store", None), "events_snapshot", None)
+    if not callable(snapshot):
+        return None
+    for event in reversed(snapshot()):
+        if isinstance(event, dict) and event.get("type") == "approval_declined":
+            payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+            return {
+                "approval_kind": str(payload.get("approval_kind") or "approval"),
+                "status": "expired" if payload.get("approval_status") == "expired" else "declined",
+            }
+    return None
+
+
 def _resolve_subagent_final_text(
     *,
     sub_session: Any,
@@ -3341,6 +3356,9 @@ class SubagentLauncher:
             }
             failure_result["final_text"] = final_text
             failure_result["final_text_source"] = final_text_source
+            approval_stop = _child_approval_stop(sub_session)
+            if approval_stop is not None:
+                failure_result["stopped_on_approval"] = approval_stop
             return failure_result
 
         unexpected_mutation_paths = list(workspace_effects.get("material_touched_repo_paths") or [])
@@ -5395,17 +5413,6 @@ class SubagentCoordinator:
             result = collected["results"][run_id]
             results.append({**result, "run_id": run_id})
         return results
-
-    def submit_readonly_batch(
-        self,
-        calls: list[dict[str, Any]],
-        *,
-        parent_cancellation_token: Any | None = None,
-    ) -> list[str]:
-        return self.submit_parallel_batch(
-            calls,
-            parent_cancellation_token=parent_cancellation_token,
-        )
 
     def submit_parallel_batch(
         self,

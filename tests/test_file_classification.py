@@ -4,7 +4,6 @@ import pytest
 
 from alysis_code.file_classification import (
     derived_artifact_reason,
-    describe_path_kinds,
     is_code_implementation_path,
     is_generated_or_vendor_path,
     is_repository_metadata_path,
@@ -89,15 +88,6 @@ def test_existing_test_patterns_stay_excluded_from_implementation() -> None:
     ]:
         assert is_test_path(path)
         assert not is_code_implementation_path(path)
-
-
-def test_path_kind_descriptions_include_known_and_unknown_kinds() -> None:
-    assert describe_path_kinds(["src/test/java/com/example/ConfigLoaderTest.java"]) == (
-        "Java test files only"
-    )
-    assert describe_path_kinds(["README.md", "settings.json"]) == "docs/config only"
-    assert describe_path_kinds(["notes/data.unknownext"]) == "docs only"
-    assert describe_path_kinds(["scripts/task.weird"]) == "unknown .weird files only"
 
 
 @pytest.mark.parametrize(

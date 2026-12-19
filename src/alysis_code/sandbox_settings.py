@@ -3,16 +3,15 @@ from __future__ import annotations
 import json
 import math
 import platform
-import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from .branding import default_sandbox_docker_image, env_get
+from .branding import env_get
 from .config import AppConfig, ConfigError
 
 _VALID_MODES = {"off", "warn", "strict"}
-_VALID_BACKENDS = {"auto", "bwrap", "docker", "seatbelt", "windows-native", "windows-mxc"}
+_VALID_BACKENDS = {"auto", "bwrap", "seatbelt", "windows-native", "windows-mxc"}
 # What happens when the mode asks for a sandbox and no backend is usable on this machine:
 # "refuse" (no command runs), or "ask" (each command runs on the host only after the user
 # approves that exact command). A host sets "ask" only when it can show those approvals.
@@ -20,7 +19,6 @@ _VALID_UNAVAILABLE_FALLBACKS = {"refuse", "ask"}
 _VALID_NETWORK = {"off", "on"}
 _VALID_BWRAP_PROFILES = {"compat", "hardened"}
 _VALID_PREVIEW_ACCESS = {"auto", "local", "lan"}
-DEFAULT_SHELL_SANDBOX_DOCKER_IMAGE = default_sandbox_docker_image("dev")
 
 
 @dataclass(frozen=True)
@@ -55,15 +53,9 @@ class ShellSandboxSettings:
     github_auth: bool = False
     preview_access: str = "auto"
     bwrap_profile: str = "hardened"
-    docker_image: str = DEFAULT_SHELL_SANDBOX_DOCKER_IMAGE
     clear_env: bool = True
-    docker_pids_limit: int | None = None
-    docker_memory: str | None = None
-    docker_cpus: str | None = None
-    docker_read_only: bool = False
     protect_repo_meta: bool = True
     safe_git_writes: bool = True
-    docker_env_allowlist: tuple[str, ...] = ()
     background_max_concurrent: int = 4
     background_output_max_lines: int = 2000
     background_output_max_bytes: int = 256 * 1024
@@ -71,7 +63,71 @@ class ShellSandboxSettings:
     unavailable_fallback: str = "refuse"
 
 
-_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+@dataclass(frozen=True)
+class PermissionModeSandbox:
+    """What one permission mode means for the sandbox."""
+
+    mode: str
+    filesystem_access: str
+    unavailable_fallback: str
+
+
+# The same table as the desktop app's ``applyPermissionEnvironment``. Where the person picks
+# a permission mode, that mode is the whole answer to "what may commands touch?":
+#
+# - Read only, Ask first and Ask if risky always run commands in the sandbox. They differ in
+#   who answers approvals, not in what a command may touch. Without a usable sandbox each
+#   command needs an approval instead of every command being refused.
+# - Full access runs commands on the host. It skips approvals, so it never offers an
+#   approval in place of a sandbox the person asked to keep.
+_PERMISSION_MODE_SANDBOXES = {
+    "readonly": PermissionModeSandbox("strict", "read-only", "ask"),
+    "review": PermissionModeSandbox("strict", "workspace-write", "ask"),
+    "auto": PermissionModeSandbox("strict", "workspace-write", "ask"),
+    "fullaccess": PermissionModeSandbox("off", "workspace-write", "refuse"),
+}
+
+
+def sandbox_for_permission_mode(
+    permission_mode: str, *, strict_under_full_access: bool = False
+) -> PermissionModeSandbox:
+    try:
+        policy = _PERMISSION_MODE_SANDBOXES[permission_mode]
+    except KeyError as exc:
+        raise ConfigError(f"Unknown permission mode: {permission_mode!r}") from exc
+    if permission_mode == "fullaccess" and strict_under_full_access:
+        return replace(policy, mode="strict")
+    return policy
+
+
+def cfg_for_permission_mode(cfg: AppConfig, permission_mode: str) -> AppConfig:
+    """Return ``cfg`` with its sandbox decided by ``permission_mode``.
+
+    For sessions where a person picks the mode and can answer approvals. A saved
+    ``shell_sandbox.mode`` then no longer decides; an environment variable set for this
+    process still does. Configurations that never go through here (one-shot runs, the IDE
+    bridge, servers) resolve exactly as their config and environment say.
+    """
+    if permission_mode not in _PERMISSION_MODE_SANDBOXES:
+        raise ConfigError(f"Unknown permission mode: {permission_mode!r}")
+    bound = cfg.model_copy()
+    bound._sandbox_permission_mode = permission_mode
+    return bound
+
+
+def permission_mode_of(cfg: object) -> str | None:
+    """The permission mode that decides this configuration's sandbox, if one does."""
+    return cfg._sandbox_permission_mode if isinstance(cfg, AppConfig) else None
+
+
+def permission_mode_sandbox(cfg: AppConfig) -> PermissionModeSandbox | None:
+    permission_mode = permission_mode_of(cfg)
+    if permission_mode is None:
+        return None
+    return sandbox_for_permission_mode(
+        permission_mode, strict_under_full_access=sandbox_stays_on_in_full_access(cfg)
+    )
+
 
 ADDITIONAL_WORKSPACE_ROOTS_ENV = "ALYSIS_SHELL_SANDBOX_ADDITIONAL_WORKSPACE_ROOTS"
 
@@ -116,6 +172,16 @@ def _parse_choice(
     raise ConfigError(f"Invalid {field_name}: {raw!r}. Expected one of: {opts}")
 
 
+def _parse_backend(raw: object, *, field_name: str, default: str) -> str:
+    if raw is not None and str(raw).strip().lower() == "docker":
+        raise ConfigError(
+            f"Invalid {field_name}: the Docker sandbox was removed. Use auto: macOS and Windows "
+            "use their built-in sandbox, and Linux uses bubblewrap (install the bubblewrap "
+            "package, or run `alysis setup sandbox`)."
+        )
+    return _parse_choice(raw, field_name=field_name, allowed=_VALID_BACKENDS, default=default)
+
+
 def _parse_bool(raw: object, *, field_name: str, default: bool) -> bool:
     if raw is None:
         return default
@@ -127,15 +193,6 @@ def _parse_bool(raw: object, *, field_name: str, default: bool) -> bool:
     if value in {"0", "false", "no", "off"}:
         return False
     raise ConfigError(f"Invalid {field_name}: {raw!r}. Expected one of: 0, 1")
-
-
-def _parse_docker_image(raw: object, *, field_name: str, default: str) -> str:
-    if raw is None:
-        return default
-    value = str(raw).strip()
-    if value:
-        return value
-    raise ConfigError(f"Invalid {field_name}: value cannot be empty")
 
 
 def _parse_optional_positive_int(
@@ -186,50 +243,15 @@ def _parse_optional_string(
     return value
 
 
-def _parse_env_allowlist(
-    raw: object,
-    *,
-    field_name: str,
-    default: tuple[str, ...],
-) -> tuple[str, ...]:
-    if raw is None:
-        return default
-    if isinstance(raw, str):
-        candidates = [part.strip() for part in raw.split(",")]
-    elif isinstance(raw, (list, tuple, set)):
-        candidates = [str(item).strip() for item in raw]
-    else:
-        raise ConfigError(
-            f"Invalid {field_name}: {raw!r}. Expected comma-separated string or list."
-        )
-    cleaned: list[str] = []
-    for item in candidates:
-        if not item:
-            continue
-        if not _ENV_KEY_RE.match(item):
-            raise ConfigError(
-                f"Invalid {field_name}: {item!r}. Expected env var names like FOO_BAR."
-            )
-        cleaned.append(item.upper())
-    # Preserve order while deduplicating.
-    return tuple(dict.fromkeys(cleaned))
-
-
 def resolve_shell_sandbox_settings(cfg: AppConfig) -> ShellSandboxSettings:
     mode = "strict"
     backend = "auto"
     network = "off"
     preview_access = "auto"
     bwrap_profile = "hardened"
-    docker_image = DEFAULT_SHELL_SANDBOX_DOCKER_IMAGE
     clear_env = True
-    docker_pids_limit: int | None = None
-    docker_memory: str | None = None
-    docker_cpus: str | None = None
-    docker_read_only = False
     protect_repo_meta = True
     safe_git_writes = True
-    docker_env_allowlist: tuple[str, ...] = ()
     background_max_concurrent = 4
     background_output_max_lines = 2000
     background_output_max_bytes = 256 * 1024
@@ -241,8 +263,12 @@ def resolve_shell_sandbox_settings(cfg: AppConfig) -> ShellSandboxSettings:
         raise ConfigError("Invalid shell_sandbox config: expected object")
 
     cfg_map: dict[str, Any] = raw_cfg if isinstance(raw_cfg, dict) else {}
+    policy = permission_mode_sandbox(cfg)
+    configured_access = cfg_map.get("filesystem_access")
+    if policy is not None and policy.filesystem_access == "read-only":
+        configured_access = "read-only"
     filesystem_access = _parse_choice(
-        env_get("ALYSIS_SHELL_SANDBOX_FILESYSTEM_ACCESS") or cfg_map.get("filesystem_access"),
+        env_get("ALYSIS_SHELL_SANDBOX_FILESYSTEM_ACCESS") or configured_access,
         field_name="shell_sandbox.filesystem_access",
         allowed={"read-only", "workspace-write"},
         default="workspace-write",
@@ -260,10 +286,9 @@ def resolve_shell_sandbox_settings(cfg: AppConfig) -> ShellSandboxSettings:
         allowed=_VALID_MODES,
         default=mode,
     )
-    backend = _parse_choice(
+    backend = _parse_backend(
         cfg_map.get("backend"),
         field_name="shell_sandbox.backend",
-        allowed=_VALID_BACKENDS,
         default=backend,
     )
     network = _parse_choice(
@@ -284,35 +309,10 @@ def resolve_shell_sandbox_settings(cfg: AppConfig) -> ShellSandboxSettings:
         allowed=_VALID_BWRAP_PROFILES,
         default=bwrap_profile,
     )
-    docker_image = _parse_docker_image(
-        cfg_map.get("docker_image"),
-        field_name="shell_sandbox.docker_image",
-        default=docker_image,
-    )
     clear_env = _parse_bool(
         cfg_map.get("clear_env"),
         field_name="shell_sandbox.clear_env",
         default=clear_env,
-    )
-    docker_pids_limit = _parse_optional_positive_int(
-        cfg_map.get("docker_pids_limit"),
-        field_name="shell_sandbox.docker_pids_limit",
-        default=docker_pids_limit,
-    )
-    docker_memory = _parse_optional_string(
-        cfg_map.get("docker_memory"),
-        field_name="shell_sandbox.docker_memory",
-        default=docker_memory,
-    )
-    docker_cpus = _parse_optional_string(
-        cfg_map.get("docker_cpus"),
-        field_name="shell_sandbox.docker_cpus",
-        default=docker_cpus,
-    )
-    docker_read_only = _parse_bool(
-        cfg_map.get("docker_read_only"),
-        field_name="shell_sandbox.docker_read_only",
-        default=docker_read_only,
     )
     protect_repo_meta = _parse_bool(
         cfg_map.get("protect_repo_meta"),
@@ -323,11 +323,6 @@ def resolve_shell_sandbox_settings(cfg: AppConfig) -> ShellSandboxSettings:
         cfg_map.get("safe_git_writes"),
         field_name="shell_sandbox.safe_git_writes",
         default=safe_git_writes,
-    )
-    docker_env_allowlist = _parse_env_allowlist(
-        cfg_map.get("docker_env_allowlist"),
-        field_name="shell_sandbox.docker_env_allowlist",
-        default=docker_env_allowlist,
     )
     background_max_concurrent = _parse_optional_positive_int(
         cfg_map.get("background_max_concurrent"),
@@ -357,16 +352,21 @@ def resolve_shell_sandbox_settings(cfg: AppConfig) -> ShellSandboxSettings:
         default=unavailable_fallback,
     )
 
+    if policy is not None:
+        mode = policy.mode
+        # "refuse" saved on purpose is stricter than asking, so it stays.
+        if cfg_map.get("unavailable_fallback") is None or policy.unavailable_fallback == "refuse":
+            unavailable_fallback = policy.unavailable_fallback
+
     mode = _parse_choice(
         env_get("ALYSIS_SHELL_SANDBOX_MODE"),
         field_name="ALYSIS_SHELL_SANDBOX_MODE",
         allowed=_VALID_MODES,
         default=mode,
     )
-    backend = _parse_choice(
+    backend = _parse_backend(
         env_get("ALYSIS_SHELL_SANDBOX_BACKEND"),
         field_name="ALYSIS_SHELL_SANDBOX_BACKEND",
-        allowed=_VALID_BACKENDS,
         default=backend,
     )
     network = _parse_choice(
@@ -387,35 +387,10 @@ def resolve_shell_sandbox_settings(cfg: AppConfig) -> ShellSandboxSettings:
         allowed=_VALID_BWRAP_PROFILES,
         default=bwrap_profile,
     )
-    docker_image = _parse_docker_image(
-        env_get("ALYSIS_SHELL_SANDBOX_DOCKER_IMAGE"),
-        field_name="ALYSIS_SHELL_SANDBOX_DOCKER_IMAGE",
-        default=docker_image,
-    )
     clear_env = _parse_bool(
         env_get("ALYSIS_SHELL_SANDBOX_CLEAR_ENV"),
         field_name="ALYSIS_SHELL_SANDBOX_CLEAR_ENV",
         default=clear_env,
-    )
-    docker_pids_limit = _parse_optional_positive_int(
-        env_get("ALYSIS_SHELL_SANDBOX_DOCKER_PIDS_LIMIT"),
-        field_name="ALYSIS_SHELL_SANDBOX_DOCKER_PIDS_LIMIT",
-        default=docker_pids_limit,
-    )
-    docker_memory = _parse_optional_string(
-        env_get("ALYSIS_SHELL_SANDBOX_DOCKER_MEMORY"),
-        field_name="ALYSIS_SHELL_SANDBOX_DOCKER_MEMORY",
-        default=docker_memory,
-    )
-    docker_cpus = _parse_optional_string(
-        env_get("ALYSIS_SHELL_SANDBOX_DOCKER_CPUS"),
-        field_name="ALYSIS_SHELL_SANDBOX_DOCKER_CPUS",
-        default=docker_cpus,
-    )
-    docker_read_only = _parse_bool(
-        env_get("ALYSIS_SHELL_SANDBOX_DOCKER_READ_ONLY"),
-        field_name="ALYSIS_SHELL_SANDBOX_DOCKER_READ_ONLY",
-        default=docker_read_only,
     )
     protect_repo_meta = _parse_bool(
         env_get("ALYSIS_SHELL_SANDBOX_PROTECT_REPO_META"),
@@ -426,11 +401,6 @@ def resolve_shell_sandbox_settings(cfg: AppConfig) -> ShellSandboxSettings:
         env_get("ALYSIS_SHELL_SANDBOX_SAFE_GIT_WRITES"),
         field_name="ALYSIS_SHELL_SANDBOX_SAFE_GIT_WRITES",
         default=safe_git_writes,
-    )
-    docker_env_allowlist = _parse_env_allowlist(
-        env_get("ALYSIS_SHELL_SANDBOX_DOCKER_ENV_ALLOWLIST"),
-        field_name="ALYSIS_SHELL_SANDBOX_DOCKER_ENV_ALLOWLIST",
-        default=docker_env_allowlist,
     )
     background_max_concurrent = _parse_optional_positive_int(
         env_get("ALYSIS_SHELL_SANDBOX_BACKGROUND_MAX_CONCURRENT"),
@@ -462,7 +432,7 @@ def resolve_shell_sandbox_settings(cfg: AppConfig) -> ShellSandboxSettings:
 
     # Resolve once for all consumers, including file tools and durable services.
     # Never probe availability here: a broken Windows bundle must not select host
-    # execution or Docker as an automatic fallback.
+    # execution as an automatic fallback.
     if backend == "auto" and platform.system() == "Windows":
         backend = "windows-mxc"
     return ShellSandboxSettings(
@@ -474,15 +444,9 @@ def resolve_shell_sandbox_settings(cfg: AppConfig) -> ShellSandboxSettings:
         additional_workspace_roots=additional_workspace_roots_from_environment(),
         preview_access=preview_access,
         bwrap_profile=bwrap_profile,
-        docker_image=docker_image,
         clear_env=clear_env,
-        docker_pids_limit=docker_pids_limit,
-        docker_memory=docker_memory,
-        docker_cpus=docker_cpus,
-        docker_read_only=docker_read_only,
         protect_repo_meta=protect_repo_meta,
         safe_git_writes=safe_git_writes,
-        docker_env_allowlist=docker_env_allowlist,
         background_max_concurrent=background_max_concurrent,
         background_output_max_lines=background_output_max_lines,
         background_output_max_bytes=background_output_max_bytes,
@@ -497,18 +461,22 @@ def normalize_sandbox_mode(value: object, *, default: str = "strict") -> str:
     return text if text in _VALID_MODES else default
 
 
-def sandbox_mode_from_config(cfg: AppConfig) -> str:
-    """Read the persisted shell sandbox mode from config (``strict`` if unset).
+def sandbox_stays_on_in_full_access(cfg: AppConfig) -> bool:
+    """The person's choice to keep the sandbox when a chat has Full access."""
+    section = cfg.extra_fields.get("shell_sandbox")
+    return _parse_bool(
+        section.get("strict_under_full_access") if isinstance(section, dict) else None,
+        field_name="shell_sandbox.strict_under_full_access",
+        default=False,
+    )
 
-    This reports the configured value only; the runtime resolution in
-    :func:`resolve_shell_sandbox_settings` still lets the ``ALYSIS_SHELL_SANDBOX_MODE``
-    environment variable override it.
-    """
-    extra = cfg.extra_fields if isinstance(cfg.extra_fields, dict) else {}
-    section = extra.get("shell_sandbox")
-    if isinstance(section, dict):
-        return normalize_sandbox_mode(section.get("mode"))
-    return "strict"
+
+def keep_sandbox_on_in_full_access(cfg: AppConfig, keep: bool) -> AppConfig:
+    section = cfg.extra_fields.get("shell_sandbox")
+    section = dict(section) if isinstance(section, dict) else {}
+    section["strict_under_full_access"] = keep
+    cfg.extra_fields["shell_sandbox"] = section
+    return cfg
 
 
 def apply_sandbox_mode_to_config(cfg: AppConfig, mode: object) -> AppConfig:

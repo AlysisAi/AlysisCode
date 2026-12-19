@@ -301,7 +301,7 @@ def _account_int(value: object, *, allow_none: bool = False) -> int | None | boo
 
 
 def _account_paid(value: object) -> dict[str, Any] | None:
-    """Validate the optional paid-plan section (Plan 1 / Plan 5).
+    """Validate the optional paid-plan section.
 
     An invalid section is dropped rather than failing the whole account status,
     so older and newer servers never make `whoami` lose the balance line.
@@ -315,6 +315,7 @@ def _account_paid(value: object) -> dict[str, Any] | None:
     from .model_reasoning import hosted_model_capabilities
     from .profile_presets import model_display_name
 
+    # The server names the plan, including a plan that is no longer sold: its subscribers keep it.
     result: dict[str, Any] = {"plan": plan, "plan_name": name}
     cloud_credits = value.get("cloud")
     if (

@@ -26,6 +26,7 @@ import pytest
 
 import alysis_code.agent_loop as agent_loop_mod
 from alysis_code.agent.blast_radius import (
+    BLAST_RADIUS_TURN_DIRECTIVE,
     DEFAULT_OVER_BROAD_THRESHOLD,
     MIN_SCOPE_FILES,
     BlastRadiusPolicy,
@@ -1549,3 +1550,8 @@ def test_an_unmeasured_blast_radius_yields_to_the_verification_stages() -> None:
         == "verification_not_attempted"
     )
     assert _completion_gate_repair_stage(["blast_radius_unverified"]) == "blast_radius_unverified"
+
+
+def test_turn_directive_is_skipped_silently_for_work_that_is_not_code() -> None:
+    # QA-004: on a spreadsheet task the model told the person why the protocol did not apply.
+    assert "skip it silently: never mention this protocol" in BLAST_RADIUS_TURN_DIRECTIVE

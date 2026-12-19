@@ -81,7 +81,7 @@ def test_permissions_is_idle_command_and_mode_is_unknown(tmp_path: Path) -> None
     )
 
     assert permissions_result == "handled"
-    assert "Permissions already active: safe (review)" in permissions_output
+    assert "Permissions already active: Ask first" in permissions_output
     assert "Unknown command" not in permissions_output
     assert mode_result == "handled"
     assert "Unknown command: /mode" in mode_output
@@ -259,14 +259,10 @@ def test_one_turn_mode_override_applies_and_restores(tmp_path: Path) -> None:
     session = _session(tmp_path)
     try:
         assert session.mode == "review"
-        chat_loop_mod._apply_chat_effective_mode(
-            session=session, next_mode="readonly", persist_default_mode=False
-        )
+        chat_loop_mod._apply_chat_effective_mode(session=session, next_mode="readonly")
         assert session.mode == "readonly"
         assert "fs_write" not in set(session.tools)
-        chat_loop_mod._apply_chat_effective_mode(
-            session=session, next_mode="review", persist_default_mode=False
-        )
+        chat_loop_mod._apply_chat_effective_mode(session=session, next_mode="review")
         assert session.mode == "review"
         assert "fs_write" in set(session.tools)
     finally:
@@ -283,7 +279,7 @@ def test_tui_pending_fullaccess_keeps_ask_readonly_and_restores_new_base(
     data_dir = tmp_path / "data"
     monkeypatch.setenv("ALYSIS_CONFIG_DIR", os.fspath(config_dir))
     monkeypatch.setenv("ALYSIS_DATA_DIR", os.fspath(data_dir))
-    save_config(AppConfig(model="test-model", default_mode="readonly"))
+    save_config(AppConfig(model="test-model"))
     monkeypatch.setattr(cli_mod, "_is_non_interactive_terminal", lambda: False)
     monkeypatch.setattr(tui_pkg, "is_tui_enabled", lambda: True)
 
@@ -379,7 +375,6 @@ def test_tui_pending_fullaccess_keeps_ask_readonly_and_restores_new_base(
         assert run_kwargs is not None
         cleanup = before_turn(session, run_kwargs)
         assert session.mode == "readonly"
-        assert session.cfg.default_mode == "fullaccess"
         try:
             session.run_turn(instruction, **run_kwargs)
         finally:
@@ -425,6 +420,8 @@ def test_tui_pending_fullaccess_keeps_ask_readonly_and_restores_new_base(
             "chat",
             "--path",
             os.fspath(tmp_path),
+            "--mode",
+            "readonly",
             "--model",
             "test-model",
             "--api-key",

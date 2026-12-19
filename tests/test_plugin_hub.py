@@ -641,6 +641,119 @@ def test_a_chat_that_doesnt_ask_loads_nothing(tmp_path: Path, monkeypatch):
     assert not captured.get("connector_mcp")
 
 
+def _loads(monkeypatch, *catalogs: dict[str, Any]) -> list[dict[str, Any]]:
+    asked: list[dict[str, Any]] = []
+
+    def load(**kwargs):
+        asked.append(kwargs)
+        return [bind_hub_catalog(c) for c in catalogs], {"loaded": len(catalogs)}
+
+    monkeypatch.setattr(hub_apps, "load_hub_catalogs", load)
+    return asked
+
+
+def test_a_continuation_loads_the_account_it_names_and_says_whether_it_can_go_on(
+    tmp_path: Path, monkeypatch
+):
+    target = {"app": "mail", "account": "ca_mail"}
+    asked = _loads(monkeypatch, _catalog(tested=True))
+    captured = _create(tmp_path, monkeypatch, mode="auto", hub_apps=True, hub_app_target=target)
+    assert captured["create"]["ok"], captured["create"]
+    assert asked[-1]["target"] == ("mail", "ca_mail")
+    assert captured["create"]["result"]["hub_apps"] == {"loaded": 1, "target_ready": True}
+    assert [c["plugin_id"] for c in captured["connector_mcp"]] == [APP]
+    # Read-only mode keeps only reads: an app that only writes can't continue the request there.
+    _loads(monkeypatch, _catalog(tested=True, tools=[_tool("MAIL_SEND", {"create": True})]))
+    for mode, ready in (("auto", True), ("readonly", False)):
+        writes = _create(tmp_path, monkeypatch, mode=mode, hub_apps=True, hub_app_target=target)
+        assert writes["create"]["result"]["hub_apps"]["target_ready"] is ready, mode
+    # Another app's tools never stand in for the one the continuation names.
+    other = {"app": "calendar", "account": "ca_calendar"}
+    _loads(monkeypatch, _catalog(tested=True))
+    elsewhere = _create(tmp_path, monkeypatch, mode="auto", hub_apps=True, hub_app_target=other)
+    assert elsewhere["create"]["result"]["hub_apps"] == {"loaded": 1, "target_ready": False}
+    # Without a target the result says nothing about one.
+    plain = _create(tmp_path, monkeypatch, mode="auto", hub_apps=True)
+    assert plain["create"]["result"]["hub_apps"] == {"loaded": 1}
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "mail",
+        {"app": "mail"},
+        {"app": "mail", "account": "ca_mail", "label": "Work"},
+        {"app": "Mail", "account": "ca_mail"},
+        {"app": "mail", "account": "ca mail"},
+        {"app": "mail", "account": 7},
+    ],
+)
+def test_a_malformed_continuation_target_is_refused_before_any_app_loads(
+    tmp_path: Path, monkeypatch, target: Any
+):
+    def refuse(**_kwargs):
+        raise AssertionError("loaded with a malformed target")
+
+    monkeypatch.setattr(hub_apps, "load_hub_catalogs", refuse)
+    captured = _create(tmp_path, monkeypatch, mode="auto", hub_apps=True, hub_app_target=target)
+    assert captured["create"]["ok"] is False
+    assert captured["create"]["error"]["code"] == "invalid_field"
+    assert "connector_mcp" not in captured
+
+
+def test_run_start_takes_the_continuation_target_as_session_create_does(
+    tmp_path: Path, monkeypatch
+):
+    from alysis_code.config import AppConfig
+    from alysis_code.ide import stdio_bridge
+    from alysis_code.ide.stdio_bridge import StdioBridge
+    from tests.test_ide_host_actions import _request, _response_for, _wait_for
+
+    asked = _loads(monkeypatch, _catalog(tested=True))
+    monkeypatch.setattr(stdio_bridge, "load_config", lambda: AppConfig(model="test-model"))
+    created: list[dict[str, Any]] = []
+
+    class FakeSession:
+        store = type("S", (), {"session_artifact_root": tmp_path / "artifacts"})()
+
+        def __init__(self, **kwargs: Any) -> None:
+            created.append(kwargs)
+            self.cfg, self.mode, self.surface = kwargs["cfg"], kwargs["mode"], kwargs["surface"]
+            self.messages: list[dict[str, Any]] = []
+
+        def run_turn(self, message: str, image_paths: list[str] | None = None) -> int:
+            self.surface.emit_message_end("done")
+            return 0
+
+        def close(self) -> None:
+            return
+
+    out = io.StringIO()
+    bridge = StdioBridge(stdout=out, create_session_fn=lambda **kwargs: FakeSession(**kwargs))
+    try:
+        bridge.process_line(
+            _request(
+                "run.start",
+                {
+                    "workspace": str(tmp_path),
+                    "mode": "auto",
+                    "model": "test-model",
+                    "hub_apps": True,
+                    "hub_app_target": {"app": "mail", "account": "ca_mail"},
+                    "instruction": "Find the invoice in my mail",
+                },
+                "run",
+            )
+        )
+        response = _response_for(out, "run")
+        assert response["ok"], response
+        _wait_for(out, lambda line: line.get("type") == "message_end")
+    finally:
+        bridge.close()
+    assert asked[-1]["target"] == ("mail", "ca_mail")
+    assert [c["plugin_id"] for c in created[0]["connector_mcp"]] == [APP]
+
+
 def test_the_apps_command_adds_an_app_that_needs_no_sign_in_without_opening_a_browser(monkeypatch):
     from typer.testing import CliRunner
 
@@ -725,3 +838,26 @@ def test_a_mode_or_model_switch_keeps_the_apps_the_session_started_with(
             assert found["matched_count"] == len(started), mode
     finally:
         session.close()
+
+
+def test_continuation_needs_the_same_live_account_and_rechecks_its_tools():
+    hub_apps._tools_cache.clear()
+    rows = [
+        {"app": f"app{i}", "id": f"ca_{i}", "status": "active", "selected": True} for i in range(18)
+    ]
+    rows.append({"app": "work", "id": "ca_work", "status": "active", "selected": True})
+    client = _FakeClient(rows, {row["app"]: _listing(row["app"], tested=True) for row in rows})
+    assert capabilities_payload()["features"]["hub_app_target"]["version"] == 1
+    assert "work" not in [c["catalog_id"] for c in hub_apps.load_hub_catalogs(client)[0]]
+    account = ("work", "ca_work")
+    loaded, status = hub_apps.load_hub_catalogs(client, target=account)
+    assert status["loaded"] == 16 and loaded[0]["connection_id"] == "ca_work"
+    client._listings["work"] = hub_apps.HubAppsError("offline")
+    loaded, status = hub_apps.load_hub_catalogs(client, target=account)
+    assert status["failed"] == ["work"] and all(c["catalog_id"] != "work" for c in loaded)
+    client._listings["work"] = _listing("work", tested=True)
+    assert hub_apps.load_hub_catalogs(client, target=account)[0][0]["catalog_id"] == "work"
+    assert hub_apps.load_hub_catalogs(client, target=account, exclude=frozenset({"work"}))[0] == []
+    client._connections[-1]["id"] = "ca_other"
+    assert hub_apps.load_hub_catalogs(client, target=account)[0] == []
+    assert client.calls == []

@@ -3,7 +3,8 @@
 ## Overview
 
 `alysis server start` exposes an HTTP API for creating run workspaces and executing jobs in an
-outer worker sandbox.
+outer worker sandbox. Server mode runs on Linux only: each job runs inside Bubblewrap, so install
+the `bubblewrap` package on the server first.
 
 - Run workspace mount inside worker: `/workspace`
 - Job artifact mount inside worker: `/alysis_job`
@@ -18,7 +19,7 @@ Server endpoints expose modes as follows:
 - `POST /v1/runs/{run_id}/jobs/run`: `readonly|review|auto|fullaccess`
 
 `fullaccess` disables mode-level approval/guard prompts in the inner agent runtime, but jobs still
-execute inside the configured outer worker sandbox backend (`bwrap`/`docker`) and its policy.
+execute inside the outer Bubblewrap worker sandbox and its policy.
 
 ## Authentication And Locality Policy
 
@@ -36,7 +37,7 @@ Protected routes use `ALYSIS_SERVER_TOKEN` as follows:
 
 ## Start The Server
 
-Server mode uses the same package runtime baseline as the CLI: Python 3.11 or newer.
+Server mode uses the same package runtime baseline as the CLI: Python 3.12 or newer.
 
 Install server dependencies:
 
@@ -112,16 +113,9 @@ Jobs move through `queued -> running -> succeeded|failed|cancelled`.
 
 ## Worker Backends
 
-`ALYSIS_SERVER_WORKER_BACKEND` selects the outer worker sandbox backend:
-
-- `bwrap` on Linux by default
-- `docker` on macOS/Windows by default
-
-Worker sandbox mode default depends on backend when
-`ALYSIS_SERVER_WORKER_SANDBOX_MODE` is unset:
-
-- `strict` for `bwrap`
-- `warn` for `docker`
+Workers run inside Bubblewrap (`ALYSIS_SERVER_WORKER_BACKEND=bwrap`, the only value). The
+earlier Docker worker backend was removed, and the server refuses to start on macOS and Windows.
+`ALYSIS_SERVER_WORKER_SANDBOX_MODE` defaults to `strict`.
 
 Inside workers, nested tool sandbox defaults are hardened:
 
@@ -146,27 +140,3 @@ Security defaults are server-operator first:
   - `ALYSIS_SERVER_BASE_URL`
 
 `ALYSIS_SERVER_BASE_URL` must be an `http://` or `https://` URL.
-
-## Docker Worker Image
-
-By default, docker server workers use `ghcr.io/alysisai/alysis-sandbox:server`.
-
-Build the server worker image:
-
-```bash
-docker build --build-arg VARIANT=server -t alysis-sandbox:server -f scripts/sandbox/Dockerfile .
-```
-
-Override image tag used by server workers:
-
-```bash
-export ALYSIS_SERVER_DOCKER_IMAGE=alysis-sandbox:server
-```
-
-The image should include:
-
-- `alysis-code` installed as a Python package
-- `git`
-- `ripgrep`
-- `ca-certificates`
-- `bubblewrap` (recommended; best-effort inner sandbox support)

@@ -142,7 +142,6 @@ def plan_tool_offered(
     enabled: bool,
     subagent_depth: int,
     runtime_kind: RuntimeKind | str,
-    sensitive_media: bool,
 ) -> bool:
     """Whether this session gets the tool: a top-level conversation or run, never a subagent.
 
@@ -155,7 +154,6 @@ def plan_tool_offered(
         return False
     return (
         enabled
-        and not sensitive_media
         and subagent_depth == 0
         and kind in {RuntimeKind.INTERACTIVE_CHAT, RuntimeKind.ONE_SHOT}
     )

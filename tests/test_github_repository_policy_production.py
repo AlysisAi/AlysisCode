@@ -15,9 +15,8 @@ import uuid
 
 import httpx
 import pytest
-from test_computer_start_resolved_review import text_body
-from test_computer_start_resolved_turn import body as provider_body
-from test_computer_use_skill import isolated_paths as isolated_paths
+from _provider_wire_helpers import isolated_paths as isolated_paths
+from _provider_wire_helpers import text_body, tool_call_body
 
 from alysis_code import token_budget
 from alysis_code.config import AppConfig
@@ -33,9 +32,7 @@ pytest_plugins = ["tests.test_github_mcp_plugin"]
 
 
 def call_body(protocol, stream, name, args):
-    return provider_body(protocol, stream, args).replace(
-        b"computer_start_resolved_v1", name.encode()
-    )
+    return tool_call_body(protocol, stream, name, args)
 
 
 def sidecar(root):

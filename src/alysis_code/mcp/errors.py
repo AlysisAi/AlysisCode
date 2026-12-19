@@ -92,22 +92,3 @@ class McpResourceLimitError(McpError):
 
 class McpNotSupportedError(McpError):
     error_code = "mcp_not_supported_error"
-
-
-def is_retryable_mcp_error(error: BaseException, *, side_effect_free: bool) -> bool:
-    if not side_effect_free or not isinstance(error, McpError):
-        return False
-    if isinstance(
-        error,
-        (
-            McpConfigError,
-            McpPolicyError,
-            McpProtocolError,
-            McpAuthError,
-            McpCancellationError,
-            McpResourceLimitError,
-            McpNotSupportedError,
-        ),
-    ):
-        return False
-    return bool(getattr(error, "retryable", False))

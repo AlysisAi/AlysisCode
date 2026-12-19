@@ -386,7 +386,6 @@ def memory_turn(session: Any) -> MemoryTurn:
     if (
         str(getattr(session, "runtime_kind", "")) not in {"interactive_chat", "one_shot"}
         or getattr(session, "subagent_depth", 0)
-        or getattr(session, "sensitive_media", False)
         or getattr(session, "memory_managed_externally", False)
     ):
         return MemoryTurn({}, lambda: "")

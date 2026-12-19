@@ -6,8 +6,7 @@ from test_persona_modes import _FakeChatSession
 def loop_mod(monkeypatch):
     from alysis_code.cli_impl.chat import loop
 
-    def apply_mode(*, session, next_mode, persist_default_mode):
-        assert persist_default_mode is False
+    def apply_mode(*, session, next_mode):
         session.mode = next_mode
 
     monkeypatch.setattr(loop, "_apply_chat_effective_mode", apply_mode)

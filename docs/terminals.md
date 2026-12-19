@@ -9,9 +9,9 @@ processes where the agent needs to keep working while output accumulates in the 
 The feature is session-scoped. A background process belongs to the current chat session, can be
 listed or inspected later, and is shut down when the session closes.
 
-When a task explicitly requires a server or daemon to remain alive after the agent finalizes, use
-the durable service tools instead. Durable services are tracked by `service_id`, write detached logs
-under the runtime sessions directory, and are not reaped by `AgentSession.close`.
+Nothing started with `shell_background` outlives its session. The only process that does is a
+workspace preview (`workspace_preview_start`): it is tracked by `service_id`, writes detached logs
+under the runtime sessions directory, and is not reaped by `AgentSession.close`.
 
 ## Tools
 
@@ -19,14 +19,14 @@ The LLM can use background-terminal tools in write-capable chat modes.
 
 | Tool | Description |
 |---|---|
-| `shell_background` | Start a background process under the workspace root. |
+| `shell_background` | Start a background process under the workspace root; it stops when the session closes. |
 | `shell_output` | Read accumulated stdout and stderr from a background process. |
 | `shell_wait` | Wait briefly for new output or process exit without busy polling. |
 | `shell_kill` | Terminate a background process by `process_id`. |
 | `shell_list` | List background processes tracked by the current session. |
-| `shell_service_start` | Start an explicit durable service with a readiness probe. |
-| `shell_service_status` | Recheck durable service status and readiness by `service_id`. |
-| `shell_service_stop` | Stop a durable service by `service_id`. |
+| `workspace_preview_start` | Serve workspace files over a temporary local preview. |
+| `shell_service_status` | Recheck a workspace preview by `service_id`. |
+| `shell_service_stop` | Stop a workspace preview by `service_id`. |
 
 `shell_background` uses the same command safety checks as `shell_run`. In review mode, starting a
 background process can request approval before the process is spawned.
@@ -37,10 +37,10 @@ accepts a `since` cursor and an `until` mode of `output_available`,
 `process_exited`, or `either`; its wait time is clamped by the active run
 deadline and by the finalization window.
 
-`shell_service_start` uses the same shell safety checks, plus the same checks for command-based
-readiness probes. Supported readiness probes are process-alive, TCP host/port, Unix socket
-existence, and bounded command probes. `shell_service_status` re-runs the stored readiness probe.
-`shell_service_stop` removes runtime metadata after stopping the service.
+`shell_service_status` re-runs a preview's readiness probe. `shell_service_stop` removes runtime
+metadata after stopping the preview. Both also accept a `service_id` that an earlier Alysis version
+started as a durable background service: status then reports only whether its process is alive,
+and stop ends it with the same PID/PGID identity checks.
 
 ## Slash command
 
@@ -124,14 +124,14 @@ When a process is killed, Alysis first sends a graceful termination signal:
 
 - POSIX process-group runners receive `SIGTERM`.
 - Windows runners receive the platform control-break equivalent where supported.
-- Direct runners, such as Docker background cleanup, terminate the tracked process directly.
+- Direct runners, such as the Windows sandbox, terminate the tracked process directly.
 
 If the process does not exit within `background_kill_timeout_s`, Alysis escalates to a forced
 kill.
 
 When the chat session closes, all running background processes are terminated. Dev servers,
 watchers, and log tailers started by `shell_background` do not survive past the chat session.
-Durable services started by `shell_service_start` survive session close until stopped explicitly.
+Workspace previews survive session close until stopped explicitly.
 
 ## Sandbox compatibility
 
@@ -140,18 +140,9 @@ Background processes honor the same shell sandbox settings as `shell_run`.
 In host mode, a background command runs on the host with process isolation appropriate to the
 platform.
 
-In Docker mode, each background process gets its own container. Container names use the
-`alysis-bgsbx-` prefix so they are distinguishable from synchronous shell sandbox containers.
-Cleanup is best-effort and removes the container when the process exits or is killed.
-
 In bubblewrap mode, background commands use the same generated bubblewrap argv as synchronous shell
 runs. Bubblewrap background processes use `--die-with-parent` and `--unshare-pid` so the sandbox
 process tree is tied to the tracked parent process.
-
-Durable services reuse the sandbox backend but detach from the session parent. Bubblewrap durable
-services remove `--die-with-parent`, and Docker durable services keep a named container that
-`shell_service_stop` cleans up. Metadata records the backend, PID/PGID or container name, readiness
-configuration, and stdout/stderr log paths.
 
 The default network policy is `network=off`. With networking disabled, a background dev server
 started inside a sandbox is not reachable from the host browser. Enable shell sandbox networking
@@ -284,10 +275,9 @@ A single line larger than `background_output_max_bytes` is dropped rather than t
 buffer accounting simple and avoids storing oversized records.
 
 Background processes are not durable jobs. Closing the chat session terminates running processes.
-Use `shell_service_start` only when post-finalization service persistence is an explicit acceptance
-requirement.
+If a task asks for a server to keep running after the agent finishes, the agent says in its answer
+that the server stops when the run ends.
 
 Repeated empty `shell_output` reads on a running process include guidance to use
 `shell_wait` with the returned cursor. Use `shell_run` for commands expected to
-complete quickly, and `shell_service_start` for explicit durable-service
-requirements.
+complete quickly.

@@ -163,9 +163,7 @@ def test_project_roots_use_native_policy_and_revoke_between_calls(tmp_path, monk
     assert settings.additional_workspace_roots == ()
 
 
-def test_readonly_backends_keep_all_project_mounts_readonly(tmp_path, monkeypatch):
-    from alysis_code.sandbox_runner import _build_docker_argv
-
+def test_readonly_bwrap_keeps_all_project_mounts_readonly(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", os.defpath)
     main = tmp_path / "main"
     extra = tmp_path / ("extra, 'quoted'" if os.name == "nt" else 'extra, "quoted"')
@@ -185,33 +183,6 @@ def test_readonly_backends_keep_all_project_mounts_readonly(tmp_path, monkeypatc
         for index, value in enumerate(args):
             if value == str(extra) and index and args[index - 1].startswith("--"):
                 assert args[index - 1] in {"--ro-bind", "--chdir"}
-        docker_options = dict(
-            root=main,
-            cwd=extra,
-            cmd="pwd",
-            container_name="test",
-            network="off",
-            docker_image="test",
-            clear_env=True,
-            pids_limit=None,
-            memory_limit=None,
-            cpus=None,
-            read_only_rootfs=True,
-            protect_repo_meta=True,
-            env_allowlist=(),
-            filesystem_access="read-only",
-        )
-        if os.name == "nt":
-            from alysis_code.config import ConfigError
-
-            with pytest.raises(ConfigError, match="Additional Docker folders require POSIX paths"):
-                _build_docker_argv(**docker_options)
-            return
-        docker, _ = _build_docker_argv(**docker_options)
-        mounts = [docker[i + 1] for i, value in enumerate(docker) if value == "--mount"]
-        assert len(mounts) == 2
-        assert all("bind-recursive=readonly" in value for value in mounts)
-        assert "-v" not in docker
 
 
 @pytest.mark.parametrize("home_available", [True, False])

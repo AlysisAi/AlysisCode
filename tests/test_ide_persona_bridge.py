@@ -120,8 +120,7 @@ def _create_persona_session(
 
     applied_modes: list[str] = []
 
-    def _fake_apply_mode(*, session: Any, next_mode: str, persist_default_mode: bool) -> None:
-        assert persist_default_mode is False
+    def _fake_apply_mode(*, session: Any, next_mode: str) -> None:
         session.mode = next_mode
         applied_modes.append(next_mode)
 

@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from . import __version__
-from .computer_use_platform_policy import computer_use_blocked
 
 
 @dataclass(frozen=True)
@@ -91,11 +90,6 @@ DESKTOP_PROTOCOLS: tuple[tuple[str, int], ...] = ()
 DESKTOP_FEATURES: tuple[str, ...] = (
     "ide.bridge",
     "ide.management-bridge-v1",
-    "sensitive-host-context-v1",
-    "computer-use-host-v1",
-    "computer-discovery-v1",
-    "task-budget-host-v1",
-    "browser-start-host-v1",
     "embedded-browser-host-v1",
     "open-panels-host-v1",
     "github-host-actions-v1",
@@ -192,8 +186,6 @@ def _detected_sandbox_backends() -> list[str]:
         backends.append("bwrap")
     if platform.system().lower() == "darwin" and shutil.which("sandbox-exec"):
         backends.append("sandbox-exec")
-    if shutil.which("docker"):
-        backends.append("docker")
     return backends
 
 
@@ -210,21 +202,7 @@ def build_capabilities_payload() -> dict[str, Any]:
         "version": __version__,
         "protocols": dict(DESKTOP_PROTOCOLS),
         "chat_commands": command_rows(),
-        "features": {
-            feature: True
-            for feature in DESKTOP_FEATURES
-            if not (
-                computer_use_blocked()
-                and feature
-                in {
-                    "sensitive-host-context-v1",
-                    "computer-use-host-v1",
-                    "computer-discovery-v1",
-                    "task-budget-host-v1",
-                    "browser-start-host-v1",
-                }
-            )
-        },
+        "features": {feature: True for feature in DESKTOP_FEATURES},
         "sandbox": {
             "detected_backends": _detected_sandbox_backends(),
             "active_backend": None,

@@ -570,12 +570,11 @@ def test_sandbox_section_sets_field_and_returns_to_menu():
     flow = ConfigFlow(cfg=_cfg())
     flow.choose("sandbox")
     assert flow.stage == "sandbox"
-    # The picker pre-selects the current mode (strict by default).
-    assert [r.current for r in flow.screen().rows] == [True, False, False]
-    flow.choose("off")
+    # By default the permission mode decides, as in the desktop app.
+    assert [(r.value, r.current) for r in flow.screen().rows] == [("off", True), ("on", False)]
+    flow.choose("on")
     assert flow.stage == "menu"
-    assert flow.state.fields["sandbox_mode"] == "off"
-    assert flow.status_tone == "warn"  # "off" warns
+    assert flow.state.fields["sandbox_in_full_access"] == "on"
     assert flow.state.dirty
 
 
@@ -1338,16 +1337,16 @@ def test_save_persists_sandbox_change(monkeypatch, tmp_path):
     _config_env(tmp_path, monkeypatch)
     flow = ConfigFlow(cfg=_cfg())
     flow.choose("sandbox")
-    flow.choose("off")
+    flow.choose("on")
     assert flow.state.dirty
     flow.choose("__save__")
     assert flow.current_mode() == "busy"
     flow.run_busy()
     assert flow.stage == "done" and flow.success is True and flow.saved is True
     assert flow.changes_count >= 1
-    from alysis_code.sandbox_settings import sandbox_mode_from_config
+    from alysis_code.sandbox_settings import sandbox_stays_on_in_full_access
 
-    assert sandbox_mode_from_config(load_config()) == "off"
+    assert sandbox_stays_on_in_full_access(load_config()) is True
 
 
 def test_save_persists_profile_api_key(monkeypatch, tmp_path):
@@ -1375,7 +1374,7 @@ def test_save_validation_failure_returns_to_menu(monkeypatch, tmp_path):
 def test_cancel_when_dirty_confirms():
     flow = ConfigFlow(cfg=_cfg())
     flow.choose("sandbox")
-    flow.choose("off")  # dirty
+    flow.choose("on")  # dirty
     flow.request_cancel()
     assert flow.stage == "cancel_confirm"
     flow.confirm(False)  # keep editing
@@ -1410,7 +1409,7 @@ def test_cancel_no_resumes_to_current_subflow_stage():
     # the user was (the sub-flow), not the top menu.
     flow = ConfigFlow(cfg=_cfg())
     flow.choose("sandbox")
-    flow.choose("off")  # make it dirty, back at menu
+    flow.choose("on")  # make it dirty, back at menu
     flow.choose("default")  # enter the model sub-flow
     assert flow.stage == "model"
     flow.request_cancel()

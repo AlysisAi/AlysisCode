@@ -194,9 +194,6 @@ _TOOL_SEMANTICS: dict[str, ToolSemantic] = {
     "workspace_preview_start": ToolSemantic(
         "browser", "preview_workspace", "Start workspace preview", ("path",)
     ),
-    "shell_service_start": ToolSemantic(
-        "service", "start_service", "Start development service", ("command",)
-    ),
     "shell_service_status": ToolSemantic(
         "service", "inspect_service", "Inspect development service"
     ),
@@ -218,6 +215,7 @@ _TOOL_SEMANTICS: dict[str, ToolSemantic] = {
     "github_repositories": ToolSemantic(
         "read", "list_github_repositories", "List GitHub repositories"
     ),
+    "find_apps": ToolSemantic("read", "find_apps", "Search apps", ("query",)),
     "offer_plugin_connection": ToolSemantic(
         "plan", "offer_plugin_connection", "Show Connect card", ("plugin",)
     ),
@@ -267,6 +265,14 @@ def semantic_tool_name(name: str) -> str:
     if not safe or safe.startswith(("rs_", "internal_")):
         return "runtime_tool"
     return safe[:80]
+
+
+def tool_title(name: str) -> str:
+    """The plain title of a known step, or ``""`` for one this table does not name."""
+
+    normalized = str(name or "").strip().casefold().replace("-", "_")
+    semantic = _TOOL_SEMANTICS.get(_ALIASES.get(normalized, normalized))
+    return semantic.display_title if semantic is not None else ""
 
 
 def activity_capabilities() -> dict[str, Any]:

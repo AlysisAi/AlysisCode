@@ -25,7 +25,6 @@ def declared_contract(
     commands: list[str] | None = None,
     formats: dict[str, str] | None = None,
     only_declared_outputs: bool = False,
-    keep_running: dict[str, Any] | None = None,
     thresholds: list[dict[str, Any]] | None = None,
     **options: Any,
 ) -> AcceptanceContract:
@@ -51,8 +50,6 @@ def declared_contract(
         arguments["commands"] = list(commands)
     if only_declared_outputs:
         arguments["only_declared_outputs"] = True
-    if keep_running is not None:
-        arguments["keep_running"] = dict(keep_running)
     if thresholds:
         arguments["thresholds"] = list(thresholds)
     entry_refs: list[Any] = []

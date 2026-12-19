@@ -49,9 +49,9 @@ upgrade the Alysis Code runtime to clear them.
 
 ### Sandbox doctor failures
 
-**Alysis Code: Check Setup** runs `alysis sandbox doctor --smoke`. Common causes are a missing
-sandbox backend (bubblewrap on Linux, Docker elsewhere), Docker daemon or permission issues, or
-platform-specific sandbox limits. The Sandbox chip in Runtime Details stays separate from CLI
+**Alysis Code: Check Setup** runs `alysis sandbox doctor --smoke`. Common causes are bubblewrap
+missing on Linux (`alysis sandbox setup` installs it) or platform-specific sandbox limits; macOS
+and Windows use their built-in sandbox. The Sandbox chip in Runtime Details stays separate from CLI
 health, so a failing sandbox is visible even when the runtime itself is fine.
 
 ### Untrusted workspace

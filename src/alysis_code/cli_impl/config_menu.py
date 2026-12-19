@@ -85,9 +85,8 @@ from ..reasoning_contracts import (
     reasoning_labels_allowed_by_contract,
 )
 from ..sandbox_settings import (
-    apply_sandbox_mode_to_config,
-    normalize_sandbox_mode,
-    sandbox_mode_from_config,
+    keep_sandbox_on_in_full_access,
+    sandbox_stays_on_in_full_access,
 )
 from ..surface.console import make_console
 from ..surface.styles import STYLE_CONTENT, STYLE_DIM, STYLE_EMPHASIS
@@ -145,7 +144,7 @@ _ROLE_DESCRIPTIONS: dict[str, str] = {
     "planner": "high-level task planning",
     "review": "reviewing diffs and changes",
     "compactor": "summarizing long conversations",
-    "approval_review": "approving actions in Approve for me (empty = the chat's model)",
+    "approval_review": "approving actions in Ask if risky (empty = the chat's model)",
 }
 _FIELD_LABELS: dict[str, str] = {
     "max_steps": "Max steps per response",
@@ -340,7 +339,7 @@ class ConfigMenuState:
                 "web_search_adapter": str(getattr(cfg, "web_search_adapter", "auto") or "auto"),
                 "web_search_base_url": str(getattr(cfg, "web_search_base_url", "") or ""),
                 "web_search_model": str(getattr(cfg, "web_search_model", "") or ""),
-                "sandbox_mode": sandbox_mode_from_config(cfg),
+                "sandbox_in_full_access": ("on" if sandbox_stays_on_in_full_access(cfg) else "off"),
                 "default_persona": str(getattr(cfg, "default_persona", "code") or "code"),
             },
             thinking_label=thinking_label,
@@ -1095,10 +1094,10 @@ class ConfigMenuState:
                 set_config_value(cfg, field_name, _format_number(desired_temperature))
                 changes[field_name] = desired_temperature
 
-        desired_sandbox_mode = normalize_sandbox_mode(self.fields.get("sandbox_mode", "strict"))
-        if sandbox_mode_from_config(cfg) != desired_sandbox_mode:
-            apply_sandbox_mode_to_config(cfg, desired_sandbox_mode)
-            changes["sandbox_mode"] = desired_sandbox_mode
+        keep_sandbox = self.fields.get("sandbox_in_full_access") == "on"
+        if sandbox_stays_on_in_full_access(cfg) != keep_sandbox:
+            keep_sandbox_on_in_full_access(cfg, keep_sandbox)
+            changes["sandbox_in_full_access"] = "on" if keep_sandbox else "off"
 
         desired_persona = str(self.fields.get("default_persona") or "code").strip().lower()
         if desired_persona not in {"code", "architect", "ask", "debug"}:
@@ -1892,13 +1891,23 @@ def _run_subscription_account_section(provider_id: str, console: Console) -> Non
             console.print(f"[red]Subscription account action failed:[/red] {escape(str(exc))}")
 
 
+SANDBOX_IN_FULL_ACCESS_ROWS = (
+    (
+        "off",
+        "Follow the permission mode",
+        "Commands run in the sandbox in every mode except Full access.",
+    ),
+    (
+        "on",
+        "Always on",
+        "Full access keeps the sandbox too.",
+    ),
+)
+
+
 def _sandbox_summary_text(state: ConfigMenuState) -> str:
-    mode = normalize_sandbox_mode(state.fields.get("sandbox_mode", "strict"))
-    base = {
-        "strict": "strict · sandboxed (recommended)",
-        "warn": "warn · sandbox, fail-closed if missing",
-        "off": "off · host execution (less safe)",
-    }[mode]
+    keep = state.fields.get("sandbox_in_full_access") == "on"
+    base = "always on" if keep else "follows the permission mode"
     if _sandbox_mode_env_override() is not None:
         return f"{base} · overridden by env"
     return base
@@ -1994,43 +2003,18 @@ def _run_sandbox_section(state: ConfigMenuState, console: Console) -> None:
             f"[yellow]Note: {override} is set in your environment and overrides "
             "this config value at runtime.[/yellow]"
         )
-    current = normalize_sandbox_mode(state.fields.get("sandbox_mode", "strict"))
-    rows = [
-        (
-            "strict",
-            "Strict (recommended)",
-            "Run shell & verification commands inside a sandbox (bubblewrap/Docker).",
-        ),
-        (
-            "warn",
-            "Warn",
-            "Try the sandbox; fail closed if no backend (no host fallback).",
-        ),
-        (
-            "off",
-            "Off (less safe)",
-            "Run commands directly on the host shell. No isolation.",
-        ),
-    ]
     value = _run_config_picker(
         console=console,
         title="Sandbox",
-        subtitle="How Alysis Code isolates shell and verification commands.",
-        rows=rows,
-        current_value=current,
+        subtitle="Whether commands stay in the sandbox when a chat has Full access.",
+        rows=list(SANDBOX_IN_FULL_ACCESS_ROWS),
+        current_value=state.fields.get("sandbox_in_full_access", "off"),
     )
     if value is None:
         _print_section_cancelled(console, "Sandbox")
         return
-    normalized = normalize_sandbox_mode(value)
-    state.fields["sandbox_mode"] = normalized
-    if normalized == "off":
-        console.print(
-            "[yellow]Sandbox set to off - commands will run on the host shell. "
-            "Save to apply.[/yellow]"
-        )
-    else:
-        console.print(f"[green]Sandbox mode: {normalized}.[/green] Save to apply.")
+    state.fields["sandbox_in_full_access"] = "on" if value == "on" else "off"
+    console.print(f"[green]Sandbox: {_sandbox_summary_text(state)}.[/green] Save to apply.")
 
 
 def _summary_is_markup(summary: str) -> bool:
