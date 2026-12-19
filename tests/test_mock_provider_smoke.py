@@ -82,7 +82,6 @@ def _write_config(
     config = {
         "base_url": base_url,
         "model": QA_MODEL,
-        "default_mode": "fullaccess",
         "stream": False,
         "routing_mode": "code_only",
         "subagents_enabled": subagents_enabled,

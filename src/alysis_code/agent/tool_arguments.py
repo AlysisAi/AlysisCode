@@ -22,8 +22,8 @@ names outside its ``enum``), so this check only rejects what can never work:
 * Everything else is left to the tool: missing or unknown properties, values outside an
   ``enum``, other type mismatches and numeric bounds.
 
-Only built-in tools are checked (see ``agent/turn/core.py``); Computer Use, MCP and custom
-tools are validated by the host or server that runs them.
+Only built-in tools are checked (see ``agent/turn/core.py``); MCP and custom tools are
+validated by the host or server that runs them.
 """
 
 from __future__ import annotations

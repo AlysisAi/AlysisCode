@@ -6,7 +6,7 @@ import math
 from typing import Any
 from urllib.parse import urlsplit
 
-from .agent.computer_use_evidence import FACT_SCHEMA
+from .agent.observed_facts import FACT_SCHEMA
 
 _ID = {"type": "string", "minLength": 1, "maxLength": 128}
 _URL = {"type": "string", "maxLength": 8192}

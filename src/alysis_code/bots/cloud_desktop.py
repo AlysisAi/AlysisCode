@@ -311,6 +311,7 @@ class CloudDesktopFactory:
         persist_workspace=False,
         store=None,
         browser_state_key=None,
+        browser_states=None,
         max_computers=2,
         wait_for_capacity=False,
         computer_streams=None,
@@ -355,8 +356,14 @@ class CloudDesktopFactory:
         self._told = {}
         from .browser_state import BrowserStates
 
+        if browser_states is not None and browser_state_key is not None:
+            raise ValueError("Give saved browser storage or its key, not both.")
+        # Saved browser storage: the task store's own (by its key), or one its host keeps itself
+        # (owl_computer.browser_storage), with the same current/stage interface.
         self.browser_states = (
-            BrowserStates(store, browser_state_key) if browser_state_key is not None else None
+            BrowserStates(store, browser_state_key)
+            if browser_state_key is not None
+            else browser_states
         )
         self._instances = {}
         self._pending = []

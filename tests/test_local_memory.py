@@ -181,7 +181,7 @@ def test_policy_changes_apply_to_running_tools_and_cli_does_not_infer_project(st
     )
 
 
-def test_disabled_readonly_sensitive_and_children(store, monkeypatch):
+def test_disabled_readonly_and_children(store, monkeypatch):
     assert not store.path.exists()
     assert set(memory_turn(session()).tools) == {
         "memory_read",
@@ -204,8 +204,6 @@ def test_disabled_readonly_sensitive_and_children(store, monkeypatch):
     child.runtime_kind = RuntimeKind.SUBAGENT
     assert memory_turn(child).tools == {}
     assert memory_turn(child).context() == ""
-    assert memory_turn(session(sensitive_media=True)).tools == {}
-    assert memory_turn(session(sensitive_media=True)).context() == ""
     monkeypatch.setenv("ALYSIS_MEMORY_DISABLED", "1")
     assert memory_turn(session()).tools == {}
     monkeypatch.delenv("ALYSIS_MEMORY_DISABLED")

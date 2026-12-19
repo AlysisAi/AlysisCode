@@ -14,7 +14,6 @@ from alysis_code.config import AppConfig
 from alysis_code.sandbox_runner import HostShellRunner
 from alysis_code.verify_gate import (
     _run_verify_command_once,
-    compact_verification_payload,
     run_task_verification,
     verify_run_result_to_payload,
 )
@@ -57,10 +56,6 @@ def test_real_missing_launcher_recovers_only_when_it_was_optional(tmp_path, requ
     item = first["command_results"][0]
     assert item["host_launcher_unavailable"] is True
     assert item["real_execution"] is False
-    assert (
-        compact_verification_payload(first)["command_results"][0]["host_launcher_unavailable"]
-        is True
-    )
     assert state.last_verification_passed is False
     _run(tmp_path, state, available, [unavailable])
     assert state.last_verification_passed is (not required)

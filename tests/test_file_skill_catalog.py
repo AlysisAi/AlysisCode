@@ -2,7 +2,6 @@
 
 from pathlib import Path
 
-import pytest
 from hatchling.builders.sdist import SdistBuilder
 from hatchling.builders.wheel import WheelBuilder
 
@@ -15,7 +14,6 @@ BUNDLED = {
     "alysis-docs",
     "code-review",
     "commit",
-    "computer-use",
     "debug",
     "documents",
     "fix-ci",
@@ -54,7 +52,6 @@ def test_bundled_skills_and_references_are_selected_for_wheel_and_sdist():
         assert prefix + "alysis_code/file_staging.py" in included
 
 
-@pytest.mark.usefixtures("mac_computer_use_protocol")
 def test_crowded_skill_catalog_preserves_distinguishing_words(tmp_path):
     for number in range(4):
         folder = tmp_path / ".alysis_skills" / f"custom-{number}"
@@ -75,17 +72,6 @@ def test_crowded_skill_catalog_preserves_distinguishing_words(tmp_path):
     )
     catalog = build_skill_advertise_block(skills=found.ordered, skills_auto_invoke=True)
     assert len(catalog) <= 16000 and "...(truncated)" not in catalog
-    computer = found.skills["computer-use"]
-    assert len(computer.description) <= 140
-    line = next(line for line in catalog.splitlines() if line.startswith("- computer-use |"))
-    assert line.startswith("- computer-use | Observe/operate Mac app windows")
-    assert computer.description in line
-    for phrase in (
-        "open preview",
-        "in finder",
-        "computer_discover before assuming a project preview",
-    ):
-        assert phrase in line
     words = {
         "image-pdf-files": "image and PDF",
         "office-files": "DOCX, XLSX, and PPTX",

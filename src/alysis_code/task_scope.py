@@ -12,7 +12,7 @@ from typing import Any
 
 from .bounded_capture import run_capture
 from .file_classification import BROAD_SOURCE_EXTENSIONS, INFERRED_FILE_EXTENSIONS, classify_path
-from .git_safe import build_git_process_env, git_listing_may_apply
+from .git_safe import build_git_cmd, build_git_process_env, git_listing_may_apply
 from .runtime_artifacts import is_runtime_artifact_path
 from .sandbox_bookkeeping import command_file_signature, is_reservation_file
 
@@ -147,20 +147,6 @@ SCOPE_CLASS_IN_SCOPE = "in_scope"
 
 
 @dataclass(frozen=True)
-class ForbiddenPathHint:
-    path: str
-    reason_code: str
-    evidence: str
-
-    def to_payload(self) -> dict[str, str]:
-        return {
-            "path": self.path,
-            "reason_code": self.reason_code,
-            "evidence": self.evidence,
-        }
-
-
-@dataclass(frozen=True)
 class WorkspaceGitDiffState:
     available: bool
     tracked_diff_paths: tuple[str, ...] = ()
@@ -201,42 +187,6 @@ class WorkspaceGitDiffState:
         }
 
 
-@dataclass(frozen=True)
-class ExistingTestEdit:
-    path: str
-    added_lines: int | None = None
-    deleted_lines: int | None = None
-
-    def to_payload(self) -> dict[str, Any]:
-        return {
-            "path": self.path,
-            "added_lines": self.added_lines,
-            "deleted_lines": self.deleted_lines,
-        }
-
-
-@dataclass(frozen=True)
-class ExistingTestEditsState:
-    available: bool
-    edits: tuple[ExistingTestEdit, ...] = ()
-
-    @property
-    def paths(self) -> tuple[str, ...]:
-        return tuple(edit.path for edit in self.edits)
-
-    @property
-    def has_edits(self) -> bool:
-        return bool(self.edits)
-
-    def to_payload(self) -> dict[str, Any]:
-        return {
-            "available": self.available,
-            "has_edits": self.has_edits,
-            "paths": list(self.paths),
-            "edits": [edit.to_payload() for edit in self.edits],
-        }
-
-
 def _normalize_path(value: str) -> str:
     cleaned = value.strip().replace("\\", "/")
     while cleaned.startswith("./"):
@@ -247,9 +197,11 @@ def _normalize_path(value: str) -> str:
 def _run_git_capture(
     root: Path, args: list[str], *, text: bool = False
 ) -> subprocess.CompletedProcess[Any] | None:
+    # Diffs and checkouts write the index, which runs the project's hooks.
+    command = build_git_cmd(root, args)
     try:
         return run_capture(
-            ["git", "-C", os.fspath(root), *args],
+            command,
             text=text,
             env=build_git_process_env(),
             timeout=_READ_ONLY_GIT_TIMEOUT_S,
@@ -369,73 +321,6 @@ def _single_segment_source_hint_looks_pathlike(tail: str) -> bool:
     # source filenames must look like conventional file names; slash-qualified paths are handled
     # before this helper.
     return stem == stem.casefold() and bool(re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", stem))
-
-
-def _evidence_fragment(context: str) -> str:
-    cleaned = " ".join(str(context or "").strip().split())
-    if len(cleaned) <= 180:
-        return cleaned
-    return cleaned[:177].rstrip() + "..."
-
-
-def _forbidden_reason_for_path_context(
-    *,
-    context: str,
-    hint_start: int,
-    hint_end: int,
-) -> str | None:
-    before_hint = context[max(0, hint_start - _FORBIDDEN_PATH_MARKER_WINDOW_CHARS) : hint_start]
-    after_hint = context[hint_end : hint_end + _FORBIDDEN_PATH_MARKER_WINDOW_CHARS]
-    if _CONDITIONAL_FORBIDDEN_PATH_EXCEPTION_RE.search(after_hint) is not None:
-        return None
-    if (
-        _FORBIDDEN_PATH_DIRECT_PREFIX_RE.search(before_hint) is not None
-        or _FORBIDDEN_PATH_DIRECT_OBJECT_RE.search(before_hint) is not None
-    ):
-        return "direct_path_forbidden_instruction"
-    if _FORBIDDEN_PATH_SUFFIX_MARKER_RE.search(after_hint) is not None:
-        return "path_must_remain_unchanged"
-    return None
-
-
-def extract_forbidden_repo_path_hint_records(text: str) -> list[ForbiddenPathHint]:
-    hints = extract_repo_path_hints(text)
-    if not hints:
-        return []
-    forbidden: list[ForbiddenPathHint] = []
-    seen: set[str] = set()
-    contexts = [fragment.strip() for fragment in _PATH_HINT_CONTEXT_SPLIT_RE.split(text or "")]
-    for hint in hints:
-        hint_key = hint.casefold()
-        for context in contexts:
-            context_cf = context.casefold()
-            hint_start = context_cf.find(hint_key)
-            if hint_start < 0:
-                continue
-            hint_end = hint_start + len(hint_key)
-            reason_code = _forbidden_reason_for_path_context(
-                context=context_cf,
-                hint_start=hint_start,
-                hint_end=hint_end,
-            )
-            if reason_code is None:
-                continue
-            identity_key = _scope_pattern_identity_key(hint).casefold()
-            if identity_key in seen:
-                break
-            seen.add(identity_key)
-            forbidden.append(
-                ForbiddenPathHint(
-                    path=hint,
-                    reason_code=reason_code,
-                    evidence=_evidence_fragment(context),
-                )
-            )
-            break
-    paths = {item.path for item in forbidden}
-    if "README.md" in paths and "README" in paths:
-        forbidden = [item for item in forbidden if item.path != "README"]
-    return forbidden
 
 
 def _scope_glob_variants(pattern: str) -> tuple[str, ...]:
@@ -802,10 +687,6 @@ def _companion_patterns_for_path(path: str, *, root: Path | None = None) -> list
     return list(dict.fromkeys(companions))
 
 
-def companion_generated_paths_for(path: str, *, root: Path | None = None) -> list[str]:
-    return _companion_patterns_for_path(path, root=root)
-
-
 def _rust_entrypoint_support_patterns_for_path(*, root: Path, path: str) -> list[str]:
     normalized = normalize_repo_path_entry(path, allow_extensionless_file=True)
     if not normalized or not _is_rust_source_file_path(normalized):
@@ -956,13 +837,6 @@ def is_existing_test_layout_path(path: str) -> bool:
         or (filename.startswith("test_") and filename.endswith(".py"))
         or filename.endswith("_test.py")
     )
-
-
-def _forbidden_path_identity_keys_for_text(text: str) -> set[str]:
-    return {
-        _scope_pattern_identity_key(item.path).casefold()
-        for item in extract_forbidden_repo_path_hint_records(text)
-    }
 
 
 # Git's name for a tree with nothing in it, in each object format. Git answers
@@ -1199,125 +1073,3 @@ def inspect_workspace_git_diff(
         untracked_turn_paths=tuple(untracked_turn_paths),
         removed_turn_paths=tuple(removed_turn_paths),
     )
-
-
-def inspect_existing_test_edits(
-    root: Path,
-    *,
-    base_ref: str | None = None,
-) -> ExistingTestEditsState:
-    """Return edits to test files that existed at the requested base commit.
-
-    Added files are intentionally excluded so agents may add regression coverage without
-    rewriting the repository's existing test expectations.
-    """
-
-    if shutil.which("git") is None:
-        return ExistingTestEditsState(available=False)
-
-    inside_worktree = _run_git_capture(
-        root,
-        ["rev-parse", "--is-inside-work-tree"],
-        text=True,
-    )
-    if (
-        inside_worktree is None
-        or inside_worktree.returncode != 0
-        or inside_worktree.stdout.strip().casefold() != "true"
-    ):
-        return ExistingTestEditsState(available=False)
-
-    requested_base = str(base_ref or "").strip()
-    head = _run_git_capture(
-        root,
-        ["rev-parse", "--verify", requested_base or "HEAD"],
-        text=True,
-    )
-    if head is None or head.returncode != 0:
-        return ExistingTestEditsState(available=False)
-
-    diff = _run_git_capture(
-        root,
-        [
-            "diff",
-            "--numstat",
-            "--no-renames",
-            "--diff-filter=MDTUXB",
-            "-z",
-            requested_base or "HEAD",
-            "--",
-        ],
-    )
-    if diff is None or diff.returncode != 0:
-        return ExistingTestEditsState(available=False)
-
-    stdout = diff.stdout
-    raw_stdout = (
-        stdout.encode("utf-8", errors="surrogateescape")
-        if isinstance(stdout, str)
-        else (stdout or b"")
-    )
-    edits: list[ExistingTestEdit] = []
-    for raw_record in raw_stdout.split(b"\0"):
-        if not raw_record:
-            continue
-        parts = raw_record.split(b"\t", 2)
-        if len(parts) != 3:
-            continue
-        added_raw, deleted_raw, path_raw = parts
-        path = _normalize_path(path_raw.decode("utf-8", errors="surrogateescape").strip('"'))
-        if not is_existing_test_layout_path(path):
-            continue
-
-        def _line_count(value: bytes) -> int | None:
-            try:
-                return int(value)
-            except ValueError:
-                return None
-
-        edits.append(
-            ExistingTestEdit(
-                path=path,
-                added_lines=_line_count(added_raw),
-                deleted_lines=_line_count(deleted_raw),
-            )
-        )
-
-    return ExistingTestEditsState(
-        available=True,
-        edits=tuple(sorted(edits, key=lambda edit: edit.path)),
-    )
-
-
-def restore_existing_test_paths(
-    root: Path,
-    *,
-    base_ref: str,
-    paths: Collection[str],
-) -> bool:
-    """Restore selected tracked test paths from a verified base commit."""
-
-    normalized_paths = sorted(
-        {
-            normalized
-            for raw_path in paths
-            if (normalized := _normalize_path(str(raw_path)).rstrip("/"))
-            and is_existing_test_layout_path(normalized)
-        }
-    )
-    requested_base = str(base_ref or "").strip()
-    if not requested_base or not normalized_paths or shutil.which("git") is None:
-        return False
-    verified_base = _run_git_capture(
-        root,
-        ["rev-parse", "--verify", f"{requested_base}^{{commit}}"],
-        text=True,
-    )
-    if verified_base is None or verified_base.returncode != 0:
-        return False
-    restore = _run_git_capture(
-        root,
-        ["checkout", verified_base.stdout.strip(), "--", *normalized_paths],
-        text=True,
-    )
-    return restore is not None and restore.returncode == 0

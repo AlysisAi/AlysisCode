@@ -15,9 +15,10 @@ from alysis_code.llm.types import AssistantResponsePhase, LLMError
 from alysis_code.session_store import read_session_events
 
 _LIVE_BG_LINE_1 = (
-    "- You have 1 background process(es) started with shell_background; they are terminated "
-    "when this run ends. If the task requires a server/daemon to still be running after you "
-    "finish, start it with shell_service_start (durable) instead, and re-verify."
+    "- You have 1 background process(es) started with shell_background; they are "
+    "terminated when this run ends, and nothing keeps them running afterwards. If the "
+    "task asks for a server or daemon to stay running after you finish, say plainly in "
+    "your answer that it stops when this run ends."
 )
 
 
@@ -215,12 +216,12 @@ def test_clean_one_shot_final_does_not_get_generic_spec_advisory(tmp_path: Path)
     assert final_events[-1]["content"] == "Completed work: wrote answer.txt."
 
 
-def test_ready_durable_outcome_finishes_without_redundant_spec_advisory(
+def test_ready_preview_finishes_without_redundant_spec_advisory(
     tmp_path: Path,
 ) -> None:
     sessions_dir, session = _create_one_shot_session(
         tmp_path,
-        session_id="ready-durable-outcome-no-spec-advisory",
+        session_id="ready-preview-no-spec-advisory",
     )
     payload = {
         "service_id": "svc_ready",
@@ -229,33 +230,32 @@ def test_ready_durable_outcome_finishes_without_redundant_spec_advisory(
         "alive": True,
         "identity_valid": True,
         "readiness": {
-            "type": "tcp",
+            "type": "preview_ready",
             "status": "ready",
             "strength": "owned_endpoint",
             "endpoint_owned": True,
             "host": "127.0.0.1",
             "port": 8080,
-            "listener_pids": [123],
         },
     }
     session.durable_service_manager = _FakeDurableServiceManager(payload)  # type: ignore[assignment]
-    session.tools["shell_service_start"] = ToolDef(
-        name="shell_service_start",
-        description="Start a durable local service.",
+    session.tools["workspace_preview_start"] = ToolDef(
+        name="workspace_preview_start",
+        description="Start a workspace preview.",
         parameters={"type": "object", "properties": {}},
         run=lambda _args: dict(payload),
     )
     session.tool_list = [tool.as_openai_tool() for tool in session.tools.values()]
-    final_text = "Hosted locally at http://localhost:8080."
+    final_text = "The preview is at http://localhost:8080."
     client = _RecordingClient(
         [
             LLMResponse(
-                content="Starting the durable service.",
+                content="Starting the preview.",
                 tool_calls=[
                     ToolCall(
                         id="tc-service",
-                        name="shell_service_start",
-                        arguments={"cmd": "python -m http.server 8080"},
+                        name="workspace_preview_start",
+                        arguments={"port": 8080},
                     )
                 ],
                 raw={},
@@ -266,11 +266,11 @@ def test_ready_durable_outcome_finishes_without_redundant_spec_advisory(
     session.client = client  # type: ignore[assignment]
 
     try:
-        exit_code = session.run_turn("Keep the service running on port 8080.")
+        exit_code = session.run_turn("Preview the site on port 8080.")
     finally:
         session.close()
 
-    log_path = sessions_dir / "ready-durable-outcome-no-spec-advisory.jsonl"
+    log_path = sessions_dir / "ready-preview-no-spec-advisory.jsonl"
     assert exit_code == 0
     assert client.calls == 2
     assert "spec_faithfulness_advisory" not in _controller_details(log_path)

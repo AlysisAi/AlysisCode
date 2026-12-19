@@ -443,7 +443,6 @@ def attach_chat_messaging(session, *, owner_handle=None, defer_start=False) -> N
     if (
         messaging_enabled(session.cfg)
         and session.store.enabled
-        and not session.sensitive_media
         and session.subagent_depth == 0
         and not session.one_shot_execution
         and session.runtime_kind == RuntimeKind.INTERACTIVE_CHAT

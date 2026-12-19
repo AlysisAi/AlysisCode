@@ -643,15 +643,6 @@ def _extract_static_string_sequence(path: Path, name: str) -> set[str]:
     raise ExtractionError(f"TODO: {name} is missing from {path.relative_to(REPO_ROOT)}")
 
 
-def extract_desktop_host_response_methods() -> set[str]:
-    # These responses belong to the capability-negotiated desktop host boundary.
-    # The matrix must declare each of them desktop_host_only, so that boundary
-    # stays in sync with the production platform policy.
-    return _extract_static_string_sequence(
-        REPO_ROOT / "src" / "alysis_code" / "computer_use_platform_policy.py", "CU_METHODS"
-    )
-
-
 def desktop_host_only_methods(matrix: dict[str, Any]) -> set[str]:
     """Bridge methods the matrix declares for the desktop host alone.
 
@@ -1363,13 +1354,6 @@ def validate_parity_matrix() -> list[str]:
 
     ts_protocol_methods = extract_ts_protocol_method_features()
     desktop_only = desktop_host_only_methods(matrix)
-    undeclared_host_responses = extract_desktop_host_response_methods() - desktop_only
-    if undeclared_host_responses:
-        errors.append(
-            "computer_use_platform_policy.py CU_METHODS lists desktop host responses the "
-            "parity matrix does not declare desktop_host_only:\n"
-            + _format_commands(undeclared_host_responses)
-        )
     extension_methods = {ref for ref in health_methods if ref.name not in desktop_only}
     missing_ts_protocol_methods = extension_methods - ts_protocol_methods
     if missing_ts_protocol_methods:

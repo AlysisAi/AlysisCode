@@ -72,7 +72,6 @@ try {
         config = {
             "base_url": server.base_url,
             "model": "qa-mock-model",
-            "default_mode": "auto",
             "stream": False,
             "routing_mode": "code_only",
             "subagents_enabled": False,

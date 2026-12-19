@@ -1083,18 +1083,8 @@ def temporarily_clamp_client_timeout(
 
     client._run_deadline_limited_timeout_elapsed = _run_deadline_limited_timeout_elapsed
 
-    from .task_budget import task_budget_purpose
-
-    purpose = (
-        "compaction"
-        if "compaction" in operation
-        else "main"
-        if operation.startswith("main_llm")
-        else "auxiliary"
-    )
     try:
-        with task_budget_purpose(purpose):
-            yield
+        yield
     except Exception as exc:
         # A provider's own timeout remains a provider failure. When this host
         # narrowed the attempt and that exact allowance has elapsed, a typed

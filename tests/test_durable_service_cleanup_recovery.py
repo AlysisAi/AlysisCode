@@ -1,10 +1,6 @@
 from __future__ import annotations
 
-import os
-import shlex
-import subprocess
-import sys
-import time
+import errno
 from pathlib import Path
 
 import psutil
@@ -162,6 +158,25 @@ def test_uninspectable_retained_descendant_keeps_cleanup_pending(incomplete_clea
     ]
 
 
+@pytest.mark.parametrize("code", [errno.EINVAL, errno.EMFILE])
+def test_wait_survives_a_process_that_ends_while_it_is_looked_up(
+    incomplete_cleanup, monkeypatch, code
+):
+    _, leader, child, _ = incomplete_cleanup
+    answers = [OSError(code, "pidfd_open"), ([leader], [child])]
+
+    def wait_procs(processes, timeout):
+        answer = answers.pop(0)
+        if isinstance(answer, OSError):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(dsm.psutil, "wait_procs", wait_procs)
+    # What else goes wrong says nothing about any of them.
+    expected = [child] if code == errno.EINVAL else [leader, child]
+    assert dsm._wait_for_processes([leader, child], 5.0) == expected
+
+
 def test_failure_to_persist_cleanup_inventory_prevents_signalling(incomplete_cleanup, monkeypatch):
     manager, leader, child, _ = incomplete_cleanup
 
@@ -173,58 +188,3 @@ def test_failure_to_persist_cleanup_inventory_prevents_signalling(incomplete_cle
         manager.stop("svc_pending")
     assert leader.signals == child.signals == []
     assert leader.alive and child.alive
-
-
-def test_real_orphaned_child_is_retained_and_stopped_by_fresh_manager(tmp_path, monkeypatch):
-    manager = manager_at(tmp_path)
-    child_pid_path = tmp_path / "child.pid"
-    child_code = (
-        "import os,time; from pathlib import Path; "
-        f"ready=Path({str(child_pid_path)!r}); pending=ready.with_suffix('.pending'); "
-        "pending.write_text(str(os.getpid())); pending.replace(ready); time.sleep(15)"
-    )
-    code = (
-        "import subprocess,sys,time; "
-        f"child=subprocess.Popen([sys.executable,'-c',{child_code!r}]); time.sleep(15)"
-    )
-    # Windows virtualenv redirectors own a kill-on-close job for their Python
-    # children. Use the underlying interpreter to exercise an actual orphan.
-    argv = [getattr(sys, "_base_executable", sys.executable), "-c", code]
-    cmd = subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv)
-    started = manager.start(cmd=cmd, cwd=tmp_path)
-    child = None
-    try:
-        until = time.monotonic() + 4
-        # Publish only the complete PID; file creation alone races write_text.
-        while not child_pid_path.exists() and time.monotonic() < until:
-            time.sleep(0.02)
-        child = psutil.Process(int(child_pid_path.read_text()))
-        terminate, kill = psutil.Process.terminate, psutil.Process.kill
-        with monkeypatch.context() as patch:
-            patch.setattr(dsm, "_STOP_TIMEOUT_S", 0.1)
-            patch.setattr(dsm, "_KILL_TIMEOUT_S", 0.1)
-            patch.setattr(
-                psutil.Process,
-                "terminate",
-                lambda process: None if process.pid == child.pid else terminate(process),
-            )
-            patch.setattr(
-                psutil.Process,
-                "kill",
-                lambda process: None if process.pid == child.pid else kill(process),
-            )
-            result = manager.stop(started.service_id)
-        assert result["stopped"] is False
-        assert result["cleanup_pending"] is True
-        assert child.is_running()
-        saved = manager._read_metadata(started.service_id)
-        assert {record["pid"] for record in saved["cleanup_processes"]} == {child.pid}
-        fresh = manager_at(tmp_path)
-        assert fresh.stop(started.service_id)["stopped"] is True
-        assert not child.is_running() or child.status() == psutil.STATUS_ZOMBIE
-        assert fresh._read_metadata(started.service_id) is None
-    finally:
-        manager.stop(started.service_id)
-        if child is not None and child.is_running():
-            child.kill()
-            psutil.wait_procs([child], timeout=2)

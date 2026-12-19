@@ -4,6 +4,11 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 
+from ..permission_modes import (
+    FULL_ACCESS_WARNING,
+    PERMISSION_MODE_DETAILS,
+    permission_mode_label,
+)
 from .cli_common import *
 
 _PICKER_NARROW_OVERRIDE = ContextVar("_PICKER_NARROW_OVERRIDE", default=None)
@@ -521,27 +526,8 @@ def _resolve_startup_workspace_binding(
 
 def _chat_mode_rows() -> list[tuple[str, str, str]]:
     return [
-        (
-            "review",
-            "1) safe (review)",
-            "Ask for approval: asks before file writes and commands; read-only commands run.",
-        ),
-        (
-            "auto",
-            "2) fast (auto)",
-            "Approve for me: runs normal work; a reviewer model decides sensitive actions "
-            "and asks you when unsure.",
-        ),
-        (
-            "readonly",
-            "3) read (readonly)",
-            "Read-only analysis with inspection-only tools; no writes, shell, or verification.",
-        ),
-        (
-            "fullaccess",
-            "4) full (fullaccess)",
-            "No sandbox or prompts; still asks before deleting the project or home folder.",
-        ),
+        (mode, f"{index}) {permission_mode_label(mode)}", PERMISSION_MODE_DETAILS[mode])
+        for index, mode in enumerate(("review", "auto", "readonly", "fullaccess"), start=1)
     ]
 
 
@@ -627,23 +613,11 @@ def _select_chat_mode_interactive(
 
 
 def _chat_mode_display(mode: str) -> str:
-    normalized = mode.strip().lower()
-    if normalized == "review":
-        return "safe (review)"
-    if normalized == "auto":
-        return "fast (auto)"
-    if normalized == "readonly":
-        return "read (readonly)"
-    if normalized == "fullaccess":
-        return "full (fullaccess)"
-    return normalized or "unknown"
+    return permission_mode_label(mode)
 
 
 def _print_fullaccess_mode_warning(*, console: Console) -> None:
-    console.print(
-        "[yellow]Warning:[/yellow] full (fullaccess) disables write/shell safety guards "
-        "and approval prompts."
-    )
+    console.print(f"[yellow]Warning:[/yellow] {FULL_ACCESS_WARNING}")
 
 
 def _chat_mode_panel(

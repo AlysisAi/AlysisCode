@@ -14,7 +14,8 @@ systems or to secrets rather than to files outside the project:
 These get ``needs_confirm`` (``policy.evaluate_shell_command``): the reviewer decides in
 "Approve for me", a person in "Ask for approval" (which asks for every command anyway), and
 Full access normally runs them. The independent ``github_write_reason`` gate below
-takes precedence for remote writes and unresolved effects: those always need a person,
+takes precedence for remote writes and unresolved effects: those always need a person
+(or a host that answers for the person in Full access, see ``agent/action_approval.py``),
 unless the sandbox leaves the command no route to a remote. Then only a remote write
 the command states still does; staging, committing and branching follow the mode.
 
@@ -601,9 +602,15 @@ def github_write_reason(
 
     def inspect(text: str, shell: ShellDialect, depth: int) -> tuple[str | None, bool]:
         if depth > _MAX_DEPTH:
-            return "Nested shell parsing limit requires a separate person approval", False
+            return (
+                "This command runs others inside it, so Alysis can't tell everything it does",
+                False,
+            )
         if shell == "posix" and _active_posix_expansion_or_escape(text):
-            return "Unresolved shell expansion or escape requires a separate person approval", False
+            return (
+                "Part of this command is only known when it runs, so Alysis can't tell everything it does",
+                False,
+            )
         # PowerShell can resolve even familiar cmdlet/executable spellings to
         # session aliases/functions, and invoke code through expression/process
         # cmdlets. This gate has no trusted resolution/profile snapshot. Keep
@@ -611,18 +618,24 @@ def github_write_reason(
         # argv, including nested PowerShell payloads and literal-looking reads.
         if shell == "powershell" and text.strip():
             return (
-                "Unverified PowerShell command resolution requires a separate person approval",
+                "PowerShell can give a command another meaning, so Alysis can't tell everything it does",
                 False,
             )
         if shell == "cmd" and any(marker in text for marker in ("%", "!", "^")):
             # Percent/delayed expansion and caret continuations can change the
             # executable, verb or separators. Do not expand user environment.
-            return "Unresolved Windows shell expansion requires a separate person approval", False
+            return (
+                "Part of this command is only known when it runs, so Alysis can't tell everything it does",
+                False,
+            )
         parsed = split_simple_commands(text, dialect=shell, strict=True)
         if parsed is None:
             # Ambiguous shell syntax cannot bypass the mandatory gate even
             # without a newly requested credential capability (Auto/yes/Full).
-            return "Unresolved shell syntax requires a separate person approval", False
+            return (
+                "Parts of this command are unclear, so Alysis can't tell everything it does",
+                False,
+            )
         certain = True
         # A reason that containment answers does not end the reading: a later
         # command in the same list can still state a remote write.
@@ -653,7 +666,7 @@ def github_write_reason(
                     # their arity and accidentally certify the remainder.
                     if any(word.startswith("-") for word in words):
                         return (
-                            "Unresolved executable wrapper options require a separate person approval",
+                            "This command starts another one, so Alysis can't tell everything it does",
                             False,
                         )
                 else:
@@ -673,14 +686,17 @@ def github_write_reason(
                 certain &= readable
                 continue
             if unwrapped is False:
-                return "Unresolved shell payload requires a separate person approval", False
+                return (
+                    "This command runs others inside it, so Alysis can't tell everything it does",
+                    False,
+                )
             name = command_name(words[0])
             if shell == "cmd" and name in {"git", "gh"}:
                 # Git Credential Manager/wincred and other executable config or
                 # CLI aliases are not proven harmless by a literal read verb.
                 # This applies even without a newly requested credential grant.
                 return (
-                    "Windows Git/GitHub configuration effects require a separate person approval",
+                    "Git settings on this computer can run other programs",
                     False,
                 )
             if shell == "posix" and name in {
@@ -699,36 +715,33 @@ def github_write_reason(
                 "!",
                 "time",
             }:
-                return "Unresolved shell control flow requires a separate person approval", False
+                return (
+                    "This command has conditions or loops, so Alysis can't tell everything it does",
+                    False,
+                )
             args = (
                 _command_arguments(words[1:], _GIT_GLOBAL_WITH_VALUE | {"--config-env"})
                 if name == "git"
                 else words[1:]
             )
             if name in {"git-push", "git-send-pack", "git-http-push"}:
-                return _HeldWithoutRoute(
-                    "Git remote writes require a separate person approval"
-                ), False
+                return _HeldWithoutRoute("This sends changes to a remote Git repository"), False
             if name == "git":
                 if args and args[0] in {"push", "send-pack", "http-push"}:
-                    return _HeldWithoutRoute(
-                        "Git remote writes require a separate person approval"
-                    ), False
+                    return _HeldWithoutRoute("This sends changes to a remote Git repository"), False
                 # Even literal ls-remote consumes effective Git configuration:
                 # local/worktree/includes, helpers, URL rewrites and environment
                 # may select opaque programs. No argv-only credentialed read
                 # exception until the consumer enforces a configuration boundary.
                 # Config may execute code even without a new credential grant.
                 # Contained, it runs inside the sandbox and cannot be changed.
-                answerable = (
-                    answerable or "Git configuration effects require a separate person approval"
-                )
+                answerable = answerable or "Git settings in this project can run other programs"
                 certain = False
                 continue
             elif name == "gh":
                 if args and args[0].startswith("-"):
                     return (
-                        "Unresolved GitHub global options require a separate person approval",
+                        "This may change something on GitHub",
                         False,
                     )
                 args = _command_arguments(args, {"-R", "--repo", "--hostname"})
@@ -738,22 +751,18 @@ def github_write_reason(
                     readable = _github_api_is_read(args[1:])
                     if not readable:
                         return (
-                            _HeldWithoutRoute(
-                                "GitHub API writes or unresolved effects require a separate person approval"
-                            ),
+                            _HeldWithoutRoute("This may change something on GitHub"),
                             False,
                         )
                 else:
                     if len(args) > 1 and args[1].startswith("-"):
                         return (
-                            "Unresolved GitHub command options require a separate person approval",
+                            "This may change something on GitHub",
                             False,
                         )
                     subcommand = _command_arguments(args[1:], {"-R", "--repo", "--hostname"})
                     if subcommand and subcommand[0] in _GITHUB_MUTATIONS.get(args[0], set()):
-                        return _HeldWithoutRoute(
-                            "GitHub mutations require a separate person approval"
-                        ), False
+                        return _HeldWithoutRoute("This changes something on GitHub"), False
                     readable = bool(
                         subcommand
                         and subcommand[0] in _GH_READS.get(args[0], set())
@@ -767,7 +776,7 @@ def github_write_reason(
                 )
             if shell == "cmd" and not readable:
                 return (
-                    "Unresolved Windows command effects require a separate person approval",
+                    "Alysis can't tell everything this command does",
                     False,
                 )
             certain &= readable and not item.redirects and words[0] == name
@@ -780,7 +789,7 @@ def github_write_reason(
     if reason:
         return reason
     if not readable:
-        return "Unresolved command effects require a separate person approval"
+        return "Alysis can't tell everything this command does"
     if credential_access and opaque_authentication_inputs:
-        return "This credential-bearing command has unresolved effects and requires a separate person approval"
+        return "This command can use your sign-ins, and Alysis can't tell everything it does"
     return None

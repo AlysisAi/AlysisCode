@@ -23,7 +23,6 @@ from .protocols import (
 )
 
 if TYPE_CHECKING:
-    from ..profile_presets import ProfilePreset
     from ..profiles import ProfileSpec
 
 
@@ -516,37 +515,10 @@ def resolve_effective_cache_capability(
     )
 
 
-def profile_cache_capability_from_preset(
-    preset: ProfilePreset | None,
-) -> CacheCapabilitySpec | None:
-    if preset is None:
-        return None
-    return getattr(preset, "cache_capability", None)
-
-
 def profile_cache_capability(profile: ProfileSpec | None) -> CacheCapabilitySpec | None:
     if profile is None:
         return None
     return getattr(profile, "cache_capability", None)
-
-
-def cache_capability_diagnostic_rows(
-    capability: EffectiveCacheCapability,
-) -> tuple[tuple[str, str], ...]:
-    emitted_fields = ", ".join(capability.emitted_fields) if capability.emitted_fields else "none"
-    usage_fields = (
-        ", ".join(capability.trusted_usage_fields) if capability.trusted_usage_fields else "none"
-    )
-    warnings = "; ".join(capability.warnings) if capability.warnings else "none"
-    return (
-        ("cache_status", capability.status),
-        ("cache_strategy", capability.strategy),
-        ("cache_capability_source", capability.source),
-        ("cache_emitted_fields", emitted_fields),
-        ("cache_usage_fields", usage_fields),
-        ("cache_usage_schema", capability.usage_schema),
-        ("cache_warnings", warnings),
-    )
 
 
 def normalize_cache_strategy(

@@ -1107,7 +1107,7 @@ def test_chat_requests_reasoning_summary_without_overriding_explicit_effort() ->
     assert [item.text for item in response.reasoning] == ["Checked the constraints."]
 
 
-def test_computer_use_marker_never_requests_openai_reasoning_summaries() -> None:
+def test_omitted_reasoning_display_never_requests_openai_reasoning_summaries() -> None:
     captured: dict[str, object] = {}
     reasoning_deltas: list[str] = []
 
@@ -1116,13 +1116,13 @@ def test_computer_use_marker_never_requests_openai_reasoning_summaries() -> None
         return httpx.Response(
             200,
             json={
-                "id": "resp_computer_use_reasoning_omitted",
+                "id": "resp_reasoning_omitted",
                 "model": "gpt-5.5",
                 "output_text": "Done.",
                 "output": [
                     {
                         "type": "message",
-                        "id": "msg_computer_use_reasoning_omitted",
+                        "id": "msg_reasoning_omitted",
                         "role": "assistant",
                         "status": "completed",
                         "content": [{"type": "output_text", "text": "Done."}],
@@ -1143,7 +1143,7 @@ def test_computer_use_marker_never_requests_openai_reasoning_summaries() -> None
     require_omitted_reasoning_display(client)
 
     response = client.chat(
-        messages=[{"role": "user", "content": "Inspect the approved UI."}],
+        messages=[{"role": "user", "content": "Inspect the approved record."}],
         on_reasoning_delta=reasoning_deltas.append,
     )
 
@@ -3083,14 +3083,14 @@ def test_transcript_replay_rejects_duplicate_or_aliased_call_ids(
             "type": "function_call",
             "id": "fc_long",
             "call_id": raw_call_ids[0],
-            "name": "computer_state",
+            "name": "inspect_record",
             "arguments": "{}",
         },
         {
             "type": "function_call",
             "id": "fc_alias",
             "call_id": raw_call_ids[1],
-            "name": "computer_state",
+            "name": "inspect_record",
             "arguments": "{}",
         },
     ]

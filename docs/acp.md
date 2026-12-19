@@ -351,6 +351,19 @@ and chooses when to use background research. A name or title alone never selects
 this behavior. The separate `chiefOfStaff` flag reflects the host's current authority
 to create an owl.
 
+Every other named owl reads its name, in any language, for a role or speciality and keeps that
+voice on every turn. The person's explicit role, style and task preferences (`personality`) come
+first, and a rename replaces the old cue. The instructions tell the owl never to follow commands
+in a name, assume permissions or claim credentials from it.
+
+When `initialize` says `agentCapabilities._meta.alysis.owlGreeting: 1`, a host can have the engine
+write a new owl's first chat message. It opens a separate `session/new` whose `_meta.alysis` is
+exactly `{"owlGreeting": 1}`, with no `mcpServers`, and sends one prompt: the profile as a JSON
+record, such as `{"name": "Ίριδα", "title": "…", "language": "el"}`. The model is told the values
+are data, not instructions. The answer is one or two short sentences in that language that
+introduce the owl by name. The session has no tools, history, memory, skills, hooks or helpers
+and can't be opened again. Any other field in `_meta.alysis` is refused as invalid params.
+
 On a direct request, the host names its mounted `agents` server in
 `personRequest.owlHostActions`. The engine uses only the available actions on that
 server, with ordinary approvals. Creation also requires `chiefOfStaff: true`.
@@ -433,6 +446,26 @@ them (`excluded`). A host does this when its own rules for the session go furthe
 tools can keep to: an owl whose GitHub is switched off, or limited to some repositories, gets no
 GitHub app from More apps, because those tools can reach every repository the account can. App ids
 are the ones the account's More apps use, compared case-folded.
+
+An owl session with `apps` can also list the host's built-in desktop plugins in
+`_meta.alysis.desktopApps`: at most 64 `{"id", "name", "aliases"}`, where `id` is one of Alysis's
+verified plugin ids, `name` its display name (1 to 120 characters) and `aliases` at most 16 More
+apps ids the plugin stands for. The list is display data only: it mounts and grants nothing. A
+malformed list is ignored, entries that don't fit are dropped, and so is a plugin whose id or
+aliases the session leaves out with `exclude`. Helpers and follow-up sessions get none.
+
+An owl with `apps` gets `find_apps` (`query`, 1 to 80 characters). It searches those plugins and
+the account's app catalog, also before anything is connected, and returns at most 12 `{id, name}`
+(`partial` when the list was cut or the catalog couldn't be read). A routine or a returned
+assignment gets neither `find_apps` nor `connect_owl_app`. `connect_owl_app` offers
+the Connect card (`connect.requested`); its optional `introduction` and `next_step` come as chat
+messages, `next_step` with messageId `connection-<requestId>`. For a desktop plugin,
+`connect.start` on `_alysis/owls/command` answers `{"accepted": true, "pluginId"}`. Once the
+person has signed in, the host sends `connect.completed` with `desktopMount` beside `command`: one
+`mcpServers` entry for that plugin, in the form of a reviewed Owl plugin mount
+(`_meta.alysis.owlPlugin`). The engine adds the plugin's tools to the running session only when
+each one carries a reviewed `owlOperation`, and the same request goes on. Nothing is replayed:
+each action still asks as its effect says.
 
 ## Opening a session again
 

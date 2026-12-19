@@ -124,7 +124,6 @@ test("actual Python bridge completes a readonly agent turn against the mock prov
     JSON.stringify({
       base_url: baseUrl,
       model: "qa-mock-model",
-      default_mode: "readonly",
       stream: false,
       routing_mode: "code_only",
       skills_enabled: false,
@@ -269,7 +268,7 @@ function pythonExecutable(repoRoot: string): string {
 function isPython3(command: string): boolean {
   const result = spawnSync(command, [
     "-c",
-    "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)"
+    "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)"
   ], { stdio: "ignore" });
   return !result.error && result.status === 0;
 }

@@ -382,28 +382,15 @@ composer studies) describe the prior UI and are historical evidence, not current
 single-chat acceptance checks. The current workspace, schedule and focused
 single-conversation checks exercise the supported interface.
 
-### Coding workspace preview
-
-Add `--coding-workspace /absolute/path/to/project` and one or more
-`--coding-verify 'command'` arguments to the launcher. Select that workspace in a
-bot's **Details → Coding**. This grants edits/checks only in that directory; one
-bot owns the workspace at a time. The launcher starts a trusted host AlysisCode
-controller whose commands run in isolated Linux containers. Provider credentials
-remain in the Linux Bots controller. No-check work is allowed but cannot claim
-independent verification.
-
-Coding receives five execution model calls plus one report call, within the same
-parent/service allowance. Partial or unverified work is shown honestly; Stop and
-restart do not automatically replay it. Full cloud execution, dependencies that
-need network access, larger workspaces (over 20 MB/5,000 files), and arbitrary
-background commands are outside this development slice.
+## Managed Linux workspaces
 
 Automated tests use a separate Compose project/volume and port 7081 by default;
 `--test-id NAME` reuses only that isolated state. The user preview stays on 7080.
-Do not use the user's preview to seed integration test bots. The test-only slow
-command and crash check is `PYTHONPATH=src python scripts/qa/bots_coding_recovery.py`.
+Do not use the user's preview to seed integration test bots.
 
-## Managed Linux workspaces
+Coding receives five execution model calls plus one report call, within the same
+parent/service allowance. Partial or unverified work is shown honestly; Stop and
+restart do not automatically replay it.
 
 Use `--linux-worker --keep-service-on-close` to run the trusted coding controller
 in a separate Linux container. Every bot without an explicitly bound workspace
@@ -419,9 +406,8 @@ Closing the desktop with `--keep-service-on-close` keeps both Linux services ali
 Ctrl+C in the launcher stops them. The local Mac must remain awake. The development
 launcher still supplies session credentials; this is not cloud account auth.
 
-`--coding-workspace` remains available only for explicitly selected host fixtures
-and cannot be combined with managed workspaces. It uses the old host controller
-for regression tests. `scripts/qa/bots_linux.py` exercises the managed route with
+Add one or more `--coding-verify 'command'` arguments to run those checks inside
+Linux after each coding job. `scripts/qa/bots_linux.py` exercises the managed route with
 a fixture provider, actual bwrap commands, local Git and Electron disconnect and
 reconnect. It does not connect GitHub or spend provider calls.
 

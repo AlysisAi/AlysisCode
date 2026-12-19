@@ -761,8 +761,6 @@ def turn_reply_check(
     It uses the conversation's own model, without tools, and records each call's usage."""
     if not getattr(session, "reply_check_enabled", False):
         return None
-    if getattr(session, "sensitive_media", False):
-        return None
     store = getattr(session, "store", None)
     events_since = getattr(store, "events_since", None)
     if not callable(events_since):

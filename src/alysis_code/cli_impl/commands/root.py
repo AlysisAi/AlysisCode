@@ -638,9 +638,7 @@ def _doctor_table(cfg: AppConfig) -> Table:
     table.add_row("web_search_provider", web_search_status.provider or "(none)")
     table.add_row("web_search_setup", web_search_setup)
     try:
-        sandbox_status = _patchable("diagnose_sandbox", diagnose_sandbox)(
-            cfg, include_smoke=False, include_server_image=False
-        )
+        sandbox_status = _patchable("diagnose_sandbox", diagnose_sandbox)(cfg, include_smoke=False)
         sandbox_label = (
             "ready" if sandbox_status.ready else "not ready (run: alysis doctor sandbox)"
         )
@@ -921,7 +919,7 @@ def setup(
         if target != "sandbox":
             _console().print("[red]Unknown setup target.[/red] Use: alysis setup sandbox")
             raise typer.Exit(code=2)
-        _cli_module()._run_sandbox_setup_command(pull=True)
+        _cli_module()._run_sandbox_setup_command(install=True)
         return
 
     from ..setup_wizard import run_setup_wizard
@@ -944,7 +942,6 @@ def setup(
                 result = _patchable("diagnose_sandbox", diagnose_sandbox)(
                     configured,
                     include_smoke=False,
-                    include_server_image=False,
                 )
             except ConfigError:
                 return
@@ -953,7 +950,7 @@ def setup(
                 console.print(
                     "[yellow]Safe runner setup is not complete yet. "
                     "Run `alysis doctor sandbox` for details or `alysis setup sandbox` "
-                    "after installing/starting Docker.[/yellow]"
+                    "to install what is missing.[/yellow]"
                 )
         return
 
@@ -1554,20 +1551,16 @@ def limit_reset(
 
 @app.command()
 def upgrade(
-    plan: str = typer.Argument(
-        "plan_5", help="Plan to review: beta (plan_1), alpha (plan_5), or pro (plan_15)."
-    ),
+    plan: str = typer.Argument("plan_5", help="Plan to review: alpha (plan_5) or pro (plan_15)."),
 ) -> None:
     """Open your Alysis account page to subscribe or change plan."""
     import webbrowser
 
     from ... import account_login
 
-    plan = {"beta": "plan_1", "alpha": "plan_5", "pro": "plan_15"}.get(
-        plan.strip().lower(), plan.strip().lower()
-    )
-    if plan not in ("plan_1", "plan_5", "plan_15"):
-        raise typer.BadParameter("Choose beta (plan_1), alpha (plan_5), or pro (plan_15).")
+    plan = {"alpha": "plan_5", "pro": "plan_15"}.get(plan.strip().lower(), plan.strip().lower())
+    if plan not in ("plan_5", "plan_15"):
+        raise typer.BadParameter("Choose alpha (plan_5) or pro (plan_15).")
     url = f"{account_login.cloud.account_url()}?upgrade={plan}"
     console = _console()
     opened = False

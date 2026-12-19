@@ -46,9 +46,9 @@ opaque IDE task/debug launches) are unavailable while a persona write scope is a
 - Chat plan mode is gone: the former `/plan mode` overlay and the `/plan <task>`
   draft → review → approve → execute loop were both removed, and `/plan` is not a chat
   command any more. Architect is the planning posture.
-- The active persona survives `/resume`: the base mode is restored from the session start and
-  the last applied persona is re-applied on top, reproducing the narrowed mode, scope, and
-  model exactly.
+- The active persona survives `/resume`: the base mode is the last one chosen in the chat (never
+  `fullaccess`), and the last applied persona is re-applied on top, reproducing the narrowed
+  mode, scope, and model exactly.
 
 ## Sticky persona models
 

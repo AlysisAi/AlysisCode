@@ -14,6 +14,8 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 import certifi
 import httpx
 
+from ..http_env import EnvProxyAsyncClient
+
 
 class SafeHttpError(Exception):
     """``recoverable=True`` marks failures specific to the requested URL or host
@@ -186,7 +188,7 @@ async def safe_http_request(
                 if _transport is None:
                     route["verify"] = public_web_tls()
                 client = await clients.enter_async_context(
-                    httpx.AsyncClient(
+                    EnvProxyAsyncClient(
                         follow_redirects=False, timeout=httpx.Timeout(timeout), **route
                     )
                 )

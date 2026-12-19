@@ -87,9 +87,9 @@ irm https://raw.githubusercontent.com/AlysisAi/AlysisCode/main/scripts/install.p
 
 The installers manage Python for you. Then run `alysis login` to use your Alysis credits, and `alysis` inside a project to start. `alysis update` upgrades.
 
-Already on Python 3.11+? `uv tool install alysis-code` or `pipx install alysis-code`.
+Already on Python 3.12+? `uv tool install alysis-code` or `pipx install alysis-code`.
 
-[CLI documentation](https://alysiscode.com/docs) · [VS Code extension](https://github.com/AlysisAi/AlysisCode/blob/main/extensions/vscode-alysis/README.md) · [JetBrains preview](https://github.com/AlysisAi/AlysisCode/blob/main/extensions/jetbrains-alysis/README.md)
+[CLI documentation](https://alysiscode.com/docs) · [VS Code extension](https://github.com/AlysisAi/AlysisCode/blob/main/extensions/vscode-alysis/README.md)
 
 ## What's in this repository
 
@@ -97,7 +97,7 @@ Already on Python 3.11+? `uv tool install alysis-code` or `pipx install alysis-c
 | --- | --- |
 | [`src/alysis_code/`](https://github.com/AlysisAi/AlysisCode/tree/main/src/alysis_code) | The engine and the `alysis` CLI: agent loop, model providers, tools, MCP client, sandboxing |
 | [`src/alysis_code/bots/`](https://github.com/AlysisAi/AlysisCode/tree/main/src/alysis_code/bots) | The Owls runtime: routines, memory, approvals, and the owl's computer |
-| [`extensions/`](https://github.com/AlysisAi/AlysisCode/tree/main/extensions) | VS Code extension, JetBrains preview and their shared UI |
+| [`extensions/`](https://github.com/AlysisAi/AlysisCode/tree/main/extensions) | VS Code extension and its shared UI |
 | [`docs/`](https://github.com/AlysisAi/AlysisCode/tree/main/docs) | [Architecture](https://github.com/AlysisAi/AlysisCode/blob/main/docs/cli-architecture.md), [security model](https://github.com/AlysisAi/AlysisCode/blob/main/docs/security_model.md), [MCP](https://github.com/AlysisAi/AlysisCode/blob/main/docs/mcp.md), [skills](https://github.com/AlysisAi/AlysisCode/blob/main/docs/skills.md), [plugins](https://github.com/AlysisAi/AlysisCode/blob/main/docs/plugins.md) |
 
 ## Community

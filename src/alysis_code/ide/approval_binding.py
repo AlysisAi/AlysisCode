@@ -160,12 +160,6 @@ def normalize_approval_action(
             action["connector_context"] = normalize_connector_approval_context(
                 metadata["connector_context"]
             )
-    if kind == "computer_use":
-        action["computer_use"] = {
-            "arguments_digest": metadata.get("arguments_digest"),
-            "scope_digest": metadata.get("scope_digest"),
-            "scope": "turn",
-        }
     if command is None and not files:
         action["summary"] = _normalized_text(
             getattr(request, "preview", None) or getattr(request, "reason", None) or kind

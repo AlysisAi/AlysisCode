@@ -187,9 +187,10 @@ class HostState:
 
     @contextmanager
     def connect(self, write: bool = False):
-        """The computer layer asks whether an owl has saved browser storage to start from. This host
-        keeps none (the browser's sign-ins last while its computer runs), so the answer is always
-        that there is none."""
+        """The computer layer's view of the task store's own saved browser storage. This host keeps
+        none in it: an owl's browser keeps its sign-ins between runs of its computer in storage
+        the host keeps itself, encrypted on its disk and cleared when the owl is forgotten
+        (``browser_storage.OwlBrowserStorage``). So these tables are always empty."""
         db = sqlite3.connect(":memory:")
         db.row_factory = sqlite3.Row
         try:

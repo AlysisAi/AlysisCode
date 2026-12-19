@@ -24,9 +24,8 @@ def test_opt_in_and_desktop_exclusion(monkeypatch):
 
 
 def test_retries_and_process_restarts_keep_identity_and_deduplicate_day(monkeypatch, tmp_path):
-    import httpx
-
     import alysis_code.config as config
+    import alysis_code.http_env as http_env
 
     monkeypatch.setattr(config, "_data_dir", lambda: tmp_path)
     monkeypatch.setattr(metrics, "_enabled", lambda: True)
@@ -35,11 +34,21 @@ def test_retries_and_process_restarts_keep_identity_and_deduplicate_day(monkeypa
     events = []
     statuses = iter((503, 204))
 
-    def post(url, **kwargs):
-        events.append(kwargs["json"])
-        return SimpleNamespace(status_code=next(statuses))
+    class Client:
+        def __init__(self, **options):
+            assert options["follow_redirects"] is False
 
-    monkeypatch.setattr(httpx, "post", post)
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def post(self, url, **kwargs):
+            events.append(kwargs["json"])
+            return SimpleNamespace(status_code=next(statuses))
+
+    monkeypatch.setattr(http_env, "EnvProxyClient", Client)
     metrics._record_active_day()
     metrics._record_active_day()
     metrics._record_active_day()
@@ -56,9 +65,8 @@ def test_retries_and_process_restarts_keep_identity_and_deduplicate_day(monkeypa
 def test_discovery_is_bounded_and_rejects_wrong_destination_and_privileged_keys(monkeypatch):
     import base64
 
-    import httpx
-
     import alysis_code.alysis_cloud as cloud
+    import alysis_code.http_env as http_env
 
     monkeypatch.setattr(cloud, "public_client_key", lambda: "")
 
@@ -89,11 +97,21 @@ def test_discovery_is_bounded_and_rejects_wrong_destination_and_privileged_keys(
         def iter_bytes(self, **kwargs):
             yield json.dumps(config).encode()
 
-    def stream(*args, **kwargs):
-        calls.append((args, kwargs))
-        return Response()
+    class Client:
+        def __init__(self, **options):
+            self.options = options
 
-    monkeypatch.setattr(httpx, "stream", stream)
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def stream(self, *args, **kwargs):
+            calls.append((args, {**self.options, **kwargs}))
+            return Response()
+
+    monkeypatch.setattr(http_env, "EnvProxyClient", Client)
     assert metrics._routing_key(cloud.DEFAULT_CLOUD_API_URL) == token("anon")
     assert calls[0][1]["follow_redirects"] is False
     config["anon_key"] = token("service_role")

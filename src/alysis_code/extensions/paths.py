@@ -28,10 +28,6 @@ def extensions_state_path() -> Path:
     return extensions_data_dir() / "state.json"
 
 
-def extensions_cache_dir() -> Path:
-    return extensions_data_dir() / "cache"
-
-
 def project_extensions_path(repo_root: Path) -> Path:
     return repo_root.resolve() / ".alysis" / "extensions.json"
 

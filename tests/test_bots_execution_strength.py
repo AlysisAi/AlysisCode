@@ -155,7 +155,7 @@ def test_a_connection_that_already_thinks_hard_enough_is_used_as_it_is(monkeypat
 def test_a_coding_worker_session_sets_no_thinking_level_of_its_own(tmp_path):
     from uuid import uuid4
 
-    from alysis_code.bots.coding_worker import Broker, ScopedRunner, make_session
+    from alysis_code.bots.coding_worker import Broker, ScopedLinuxRunner, make_session
     from alysis_code.config import AppConfig
 
     workspace = (tmp_path / "έργο · 作業").resolve()
@@ -172,10 +172,9 @@ def test_a_coding_worker_session_sets_no_thinking_level_of_its_own(tmp_path):
         {
             "base_url": AppConfig.model_fields["base_url"].default,
             "model": PLAIN,
-            "image": "fixture-image",
             "verify": [],
         },
-        ScopedRunner(workspace=workspace),
+        ScopedLinuxRunner(workspace=workspace),
     )
     try:
         assert session.client.broker is broker

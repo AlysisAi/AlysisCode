@@ -11,18 +11,11 @@ import hashlib
 from ..runtime_kind import RuntimeKind
 
 
-def task_notes_enabled(
-    *, runtime_kind: RuntimeKind, subagent_depth: int, sensitive_media: bool
-) -> bool:
-    return (
-        not sensitive_media
-        and subagent_depth == 0
-        and runtime_kind
-        in {
-            RuntimeKind.INTERACTIVE_CHAT,
-            RuntimeKind.ONE_SHOT,
-        }
-    )
+def task_notes_enabled(*, runtime_kind: RuntimeKind, subagent_depth: int) -> bool:
+    return subagent_depth == 0 and runtime_kind in {
+        RuntimeKind.INTERACTIVE_CHAT,
+        RuntimeKind.ONE_SHOT,
+    }
 
 
 def task_notes_index(session_id: str) -> str:

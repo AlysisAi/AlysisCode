@@ -63,7 +63,7 @@ clearly labeled development run; it is not a clean release qualification.
 CI makes this gate blocking on Python 3.12 across Linux, Windows, and macOS, in
 addition to the complete Linux Python 3.12 suite and distribution checks.
 The manually dispatched `ci` workflow runs that full suite once by default.
-Enable **full_python_matrix** for compatibility checks on Python 3.11, 3.12,
+Enable **full_python_matrix** for compatibility checks on Python 3.12, 3.13
 and 3.14, especially when changing dependencies, interpreter-sensitive code,
 or preparing a release. Both modes retain all platform qualification, native
 macOS sandbox, extension, and package gates.
@@ -273,9 +273,8 @@ gated, and free of raw secret params/results.
 Every advertised IDE bridge method needs typed coverage in the VS Code client
 (`AlysisProtocol.ts` and `AlysisBridgeClient.ts`) unless its matrix entry says the method is for
 the desktop host alone: `"desktop_host_only": true` on an `implemented_in_bridge_only` entry, with
-its `bridge_only_rationale`. The matrix is the only place that says so. The validator also requires
-that declaration for every desktop host response in `computer_use_platform_policy.py`
-(`CU_METHODS`), and refuses it for a method the VS Code client requests.
+its `bridge_only_rationale`. The matrix is the only place that says so. The validator refuses
+that declaration for a method the VS Code client requests.
 
 ## Current limitations
 

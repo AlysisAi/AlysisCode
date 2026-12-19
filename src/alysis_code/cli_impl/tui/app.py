@@ -6,7 +6,7 @@ heading, a dim hint line, a larger bordered multi-line input box, and a pinned
 2-line footer (brand · model · context/tokens/cost; persona · execution mode ·
 user · workspace · branch). Enter submits, Ctrl+J inserts a newline,
 Tab on an empty input cycles the persona, and Shift+Tab selects the execution
-mode (read → safe → fast → full) for the next message via the
+mode (Read only → Ask first → Ask if risky → Full access) for the next message via the
 ``mode_cycle`` callback. The active mode remains the sole approval authority
 until that next-message boundary.
 
@@ -82,10 +82,12 @@ from ...branding import env_get
 from ...cancellation import InteractiveCancellationToken
 from ...clipboard import ClipboardError, copy_text_to_clipboard, paste_clipboard_image
 from ...host_browser import open_url
+from ...ide.protocol import redact_secrets
 from ...llm.types import LLMError
 from ...llm_error_display import friendly_llm_error_message, is_network_or_model_error
 from ...review_service import ReviewController
 from ...subagent_labels import subagent_identity
+from ...surface.approval_text import approval_title
 from ...surface.styles import TerminalTheme
 from ...surface.theme import detect_terminal_theme
 from ...surface.types import ApprovalDecision, SubagentStartEvent
@@ -99,6 +101,7 @@ from ..chat.mid_turn_policy import (
     deferred_display_label,
     is_command,
 )
+from ..permission_modes import approval_reason_text
 from . import content as _content
 from .actions import MODEL_DESCRIPTION
 from .attachments import (
@@ -132,6 +135,7 @@ from .planning_chooser import PlanningController
 from .prompt_history import PromptEntry, PromptHistory
 from .review import ReviewModal
 from .review_client import dispose_review_engine
+from .screen_guard import terminal_reserved_for_screen
 from .selection_bindings import selection_editing_bindings
 from .state import TuiState
 from .subagent_panel import (
@@ -144,6 +148,8 @@ from .tips import working_tip
 from .transcript import TuiTranscript
 
 _EXIT_WORDS = EXIT_WORDS
+# Two keys closer together than this belong to the same run of typing.
+_TYPING_PAUSE_SECONDS = 0.4
 _SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 _MAX_PENDING_COMMANDS = MAX_PENDING_STEER_MESSAGES
 _INLINE_PASTE_MAX_LINES = 8
@@ -1895,13 +1901,6 @@ def _render_picker_rows(
 
 
 # ------------------------------------------------------------- approval modal
-_APPROVE_ACTION_LABELS = {
-    "shell_run": "Run command",
-    "fs_write": "Write files",
-    "fs_delete": "Delete files",
-}
-
-
 # Rows the approval modal always spends on chrome: a leading blank, the headline,
 # a blank, [body], a blank, the key legend, a trailing blank.
 _APPROVAL_FIXED_ROWS = 6
@@ -1937,12 +1936,6 @@ def _elide_middle(lines: list[str], budget: int) -> list[str]:
     return [*lines[:head], f"… {hidden} more lines hidden …", *kept_tail]
 
 
-def _approval_action_label(kind: str) -> str:
-    if kind.startswith("custom_tool_run:"):
-        return "Run custom tool"
-    return _APPROVE_ACTION_LABELS.get(kind, f"Approve {kind}")
-
-
 def _approval_is_destructive(kind: str, command: str) -> bool:
     if kind == "fs_delete":
         return True
@@ -1950,22 +1943,34 @@ def _approval_is_destructive(kind: str, command: str) -> bool:
     return any(token in lowered for token in (" rm ", "rm -", "force", "delete"))
 
 
+def _approval_can_be_remembered(request: Any) -> bool:
+    """Whether "always" can hold for this request; some actions are asked about every time."""
+    from ...approval_scope import approval_session_scope_for_request
+
+    return approval_session_scope_for_request(request).supported
+
+
 def _render_approval_rows(
-    request: Any, width: int, *, max_body_lines: int | None = None
+    request: Any, width: int, *, max_body_lines: int | None = None, folder: str = ""
 ) -> list[list[tuple[str, str]]]:
     """Render the approval modal body: a headline (amber, red if destructive), the
     target command/files (bright), the reason (dim), and the colour-coded keys.
 
     ``max_body_lines`` bounds the target/reason block so the key legend below it
     stays inside the (unscrollable) modal; see :func:`_approval_body_budget`.
-    ``None`` leaves the body unbounded.
+    ``None`` leaves the body unbounded. ``folder`` is the project the chat works in, so a
+    card says where the action happens.
     """
     width = max(20, int(width))
     kind = str(getattr(request, "kind", "") or "")
     command = str(getattr(request, "command", "") or "")
     files = list(getattr(request, "files", []) or [])
-    reason = str(getattr(request, "reason", "") or "")
-    target = command or (", ".join(files) if files else kind)
+    reason = approval_reason_text(getattr(request, "reason", ""))
+    preview = str(getattr(request, "preview", "") or "")
+    title = approval_title(kind, files=files, preview=preview)
+    # Without a command or files the preview is the only exact description there is.
+    target = command or ", ".join(files)
+    target_rows = [target] if target else redact_secrets(preview).splitlines() or [title]
     danger = _approval_is_destructive(kind, command)
 
     base = "class:tui.approve"
@@ -1977,11 +1982,15 @@ def _render_approval_rows(
         return [*fragments, (base, " " * max(0, width - used))]
 
     out: list[list[tuple[str, str]]] = [[(base, " " * width)]]
-    head = f"⚠ {_approval_action_label(kind)}"
+    head = f"⚠ {title}"
     out.append(_pad([(base, " " * indent), (head_style, head)], indent + len(head)))
     out.append([(base, " " * width)])
-    target_lines = _wrap_line(target, inner)
+    target_lines = [line for row in target_rows for line in _wrap_line(row, inner)]
     reason_lines = _wrap_line(reason, inner) if reason else []
+    if folder:
+        # The end of a path is what tells two projects apart.
+        place = f"in {folder}"
+        reason_lines.insert(0, place if len(place) <= inner else f"…{place[-(inner - 1) :]}")
     if max_body_lines is not None:
         # The target is what is being consented to, so it keeps the lion's share;
         # the reason is capped at a third and elided first.
@@ -2006,10 +2015,16 @@ def _render_approval_rows(
         (base, " " * indent),
         ("class:tui.approve.key.yes", "[y]"),
         ("class:tui.approve.optlabel", " yes   "),
-        ("class:tui.approve.key.always", "[a]"),
-        ("class:tui.approve.optlabel", " always   "),
     ]
-    used_text = "[y] yes   [a] always   "
+    used_text = "[y] yes   "
+    if _approval_can_be_remembered(request):
+        opts.extend(
+            [
+                ("class:tui.approve.key.always", "[a]"),
+                ("class:tui.approve.optlabel", " always   "),
+            ]
+        )
+        used_text += "[a] always   "
     if dir_candidate is not None:
         opts.extend(
             [
@@ -2027,7 +2042,7 @@ def _render_approval_rows(
     used_text += "[n] no"
     out.append(_pad(opts, indent + len(used_text)))
     if dir_candidate is not None:
-        hint = f"d = always allow {kind} under {dir_candidate}"[: max(10, width - indent)]
+        hint = f"d = don't ask again in {dir_candidate}"[: max(10, width - indent)]
         out.append(
             _pad(
                 [(base, " " * indent), ("class:tui.approve.reason", hint)],
@@ -2167,6 +2182,7 @@ def _status_line_fragments(
     queued_count: int = 0,
     step_staged_count: int = 0,
     turn_end_staged_count: int = 0,
+    approval_open: bool = False,
     vim: bool = False,
 ) -> FormattedText:
     composer_hints = [hint.strip() for hint in (attachment_hint, paste_hint) if hint.strip()]
@@ -2177,6 +2193,8 @@ def _status_line_fragments(
     if notice.strip():
         return FormattedText([("class:tui.status", f"  {notice.strip()}")])
     if running:
+        if approval_open:
+            return FormattedText([("class:tui.status", "  Esc to say no - Ctrl+C to interrupt")])
         if input_pending:
             return FormattedText(
                 [
@@ -2399,6 +2417,9 @@ def run_tui(
     cancel_box: dict[str, _Cancellation | None] = {"token": None}
     turn_cleanup_box: dict[str, Callable[[], None] | None] = {"callback": None}
     approval_box: dict[str, Any] = {"event": None, "decision": None, "request": None}
+    # A decision key pressed on the approval card but not acted on yet, and when the person
+    # last typed into the message box. See ``_press_decision_key``.
+    decision_key: dict[str, Any] = {"held": None, "timer": None, "typed_at": float("-inf")}
     worker_box: dict[str, threading.Thread | None] = {"thread": None}
     # Scroll state: ``follow`` pins to the latest line; once the user scrolls up
     # it sticks at ``offset`` (top visible row) until they return to the bottom
@@ -2581,8 +2602,8 @@ def run_tui(
 
     def _resolve_approval(*, allow: bool, always: bool = False, always_dir: bool = False) -> None:
         event = approval_box.get("event")
-        if event is None:
-            return
+        if event is None or event.is_set():
+            return  # nothing is asked, or it is answered already (by stopping the turn, say)
         approval_box["decision"] = ApprovalDecision(
             allow=allow, allow_for_session=always, allow_for_session_dir=always_dir
         )
@@ -2592,6 +2613,42 @@ def run_tui(
         _safe_invalidate()
 
     _approval_pending = Condition(lambda: approval_box.get("event") is not None)
+
+    def _release_decision_key() -> tuple[str, Callable[[], None], Any] | None:
+        held, timer = decision_key["held"], decision_key["timer"]
+        decision_key.update(held=None, timer=None)
+        if timer is not None:
+            timer.cancel()
+        return held
+
+    def _act_on_decision_key() -> None:
+        held = _release_decision_key()
+        # Only for the card the key was pressed on, never the next one.
+        if held is not None and approval_box.get("event") is held[2]:
+            held[1]()
+
+    def _type_past_approval(text: str) -> None:
+        """Put typed text in the message box, with the key that turned out to start it."""
+        held = _release_decision_key()
+        decision_key["typed_at"] = time.monotonic()
+        input_area.buffer.insert_text((held[0] if held else "") + text)
+
+    def _press_decision_key(event: Any, decide: Callable[[], None]) -> None:
+        """Decide only when the key stands alone.
+
+        The card's keys are ordinary letters, and the card can open while the person is in
+        the middle of a sentence or still be open when they start one. A letter with other
+        typing right before or after it is part of that sentence: it goes to the message
+        box and decides nothing. Otherwise the "a" of "and" would mean "always allow".
+        """
+        typing = time.monotonic() - decision_key["typed_at"] < _TYPING_PAUSE_SECONDS
+        if typing or decision_key["held"] is not None:
+            _type_past_approval(event.data)
+            return
+        decision_key["held"] = (event.data, decide, approval_box.get("event"))
+        decision_key["timer"] = event.app.loop.call_later(
+            _TYPING_PAUSE_SECONDS, _act_on_decision_key
+        )
 
     # ---- build the agent surface + session (eager; failure → caller falls back) ----
     surface: TuiSurface | None = None
@@ -3325,6 +3382,7 @@ def run_tui(
             paste_hint=_paste_hint_text(),
             attachment_hint=_attachment_hint_text(),
             selection_available=bool(_current_transcript_selection()),
+            approval_open=approval_box.get("event") is not None,
             input_pending=bool(input_area.buffer.text.strip()),
             queued_count=len(pending_turns),
             step_staged_count=(
@@ -3492,6 +3550,11 @@ def run_tui(
         completion_request["task"] = None
 
     input_area.buffer.on_text_changed += invalidate_completion_request
+
+    def _note_typing(_buffer: Any) -> None:
+        decision_key["typed_at"] = time.monotonic()
+
+    input_area.buffer.on_text_changed += _note_typing
     input_area.buffer.on_cursor_position_changed += invalidate_completion_request
     original_cancel_completion = input_area.buffer.cancel_completion
 
@@ -4729,7 +4792,7 @@ def run_tui(
                 # spec is None → not a panel for this argument; fall through below.
 
         # Picker commands (e.g. bare /permissions) open the selectable popup. Only the
-        # no-arg form opens the picker; "/permissions fast" falls through to the command
+        # no-arg form opens the picker; "/permissions auto" falls through to the command
         # runner so an explicit choice still applies inline.
         if picker_providers:
             parts = stripped.split()
@@ -5877,6 +5940,13 @@ def run_tui(
         _safe_invalidate()
 
     # ---- approval modal (centered Float; shown while an approval is pending) ----
+    def _approval_folder() -> str:
+        folder = Path(workdir_provider()) if workdir_provider else attachment_root
+        try:
+            return (Path("~") / folder.relative_to(Path.home())).as_posix()
+        except (RuntimeError, ValueError):
+            return os.fspath(folder)
+
     def _approval_fragments() -> FormattedText:
         request = approval_box.get("request")
         if request is None:
@@ -5885,6 +5955,7 @@ def run_tui(
             request,
             _approval_content_width_for(_current_width()),
             max_body_lines=_approval_body_budget(_current_rows()),
+            folder=_approval_folder(),
         )
         fragments: list[tuple[str, str]] = []
         for index, row in enumerate(rows):
@@ -5906,6 +5977,7 @@ def run_tui(
                 request,
                 _approval_content_width_for(_current_width()),
                 max_body_lines=_approval_body_budget(rows),
+                folder=_approval_folder(),
             )
         )
         return max(6, min(content + _FRAME_COLS, rows - 4))
@@ -6689,8 +6761,8 @@ def run_tui(
         eager=True,
     )
     def _cycle_exec_mode(event: Any) -> None:
-        # Shift+Tab advances the next-message selection (read → safe → fast →
-        # full → read), the same primitive as the /permissions picker. The
+        # Shift+Tab advances the next-message selection (Read only → Ask first →
+        # Ask if risky → Full access), the same primitive as the /permissions picker. The
         # callback stages the selection and returns rows to echo — including the
         # fullaccess warning, so selecting the unguarded mode is never silent.
         # Without a callback (Phase 1 shell, tests) the key is inert rather than
@@ -6709,26 +6781,57 @@ def run_tui(
 
     @kb.add("y", filter=_approval_pending, eager=True)
     def _approve_yes(event: Any) -> None:
-        _resolve_approval(allow=True)
+        _press_decision_key(event, lambda: _resolve_approval(allow=True))
 
     @kb.add("a", filter=_approval_pending, eager=True)
     def _approve_always(event: Any) -> None:
-        _resolve_approval(allow=True, always=True)
+        if not _approval_can_be_remembered(approval_box.get("request")):
+            _type_past_approval(event.data)
+            return
+        _press_decision_key(event, lambda: _resolve_approval(allow=True, always=True))
+
+    @kb.add("enter", filter=_approval_pending, eager=True)
+    def _approval_enter(event: Any) -> None:
+        # "y" then Enter confirms at once. On its own Enter decides nothing, and it must not
+        # edit the message behind the card either.
+        _act_on_decision_key()
+
+    @kb.add(Keys.Any, filter=_approval_pending & _input_focused)
+    def _type_while_approval_is_open(event: Any) -> None:
+        if event.data and event.data.isprintable():
+            _type_past_approval(event.data)
 
     @kb.add("d", filter=_approval_pending, eager=True)
     def _approve_always_dir(event: Any) -> None:
         # Folder-wide session grant: only meaningful when the pending
-        # request has a coverable directory; otherwise the key is inert so a
+        # request has a coverable directory; otherwise it is only a letter, so a
         # stray "d" cannot silently allow anything.
         from ...approval_scope import approval_dir_grant_candidate
 
         request = approval_box.get("request")
         if request is None or approval_dir_grant_candidate(request) is None:
+            _type_past_approval(event.data)
             return
-        _resolve_approval(allow=True, always_dir=True)
+        _press_decision_key(event, lambda: _resolve_approval(allow=True, always_dir=True))
 
     @kb.add("n", filter=_approval_pending, eager=True)
     def _approve_no(event: Any) -> None:
+        _press_decision_key(event, lambda: _resolve_approval(allow=False))
+
+    # As in the desktop app, Esc refuses. It is never part of a sentence, so typed text does
+    # not keep it from deciding. Not eager, so that Alt+letter and arrow keys still parse. A
+    # panel, menu or editor in front of the card closes first.
+    @kb.add(
+        "escape",
+        filter=_approval_pending
+        & ~_help_open
+        & ~_picker_open
+        & ~_editor_open
+        & ~_completing
+        & ~_config_open,
+        eager=False,
+    )
+    def _approve_no_escape(event: Any) -> None:
         _resolve_approval(allow=False)
 
     def _toggle_reasoning(event: Any) -> None:
@@ -6870,7 +6973,8 @@ def run_tui(
         threading.Thread(target=_spin, daemon=True).start()
 
     try:
-        result = app.run(pre_run=_pre_run)
+        with terminal_reserved_for_screen():
+            result = app.run(pre_run=_pre_run)
     finally:
         if surface is not None:
             surface.user_questions.reset()

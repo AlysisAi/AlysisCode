@@ -1074,45 +1074,6 @@ class ConversationCompactor:
             payload["internal_message"] = deepcopy(message)
         return payload
 
-    def _write_history_chunk(
-        self,
-        *,
-        chunk_messages: list[dict[str, Any]],
-        first_idx: int,
-    ) -> Path | None:
-        chunk_idx = self.state.history_chunk_index + 1
-        history_path = self._history_path(chunk_idx)
-        try:
-            history_path.parent.mkdir(parents=True, exist_ok=True)
-            with history_path.open("w", encoding="utf-8") as fh:
-                for offset, msg in enumerate(self._archived_messages(chunk_messages)):
-                    payload = self._history_chunk_payload(idx=first_idx + offset, message=msg)
-                    fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        except OSError as exc:
-            self._store.append(
-                "compaction_warning",
-                {
-                    "warning": "history_chunk_write_failed",
-                    "error": str(exc),
-                    "first_idx": first_idx,
-                    "count": len(chunk_messages),
-                },
-            )
-            return None
-
-        self.state.history_chunk_index = chunk_idx
-        self._store.append(
-            "history_chunk_written",
-            {
-                "path": self.artifact_display_reference(history_path),
-                "count": len(chunk_messages),
-                "first_idx": first_idx,
-                "last_idx": first_idx + max(0, len(chunk_messages) - 1),
-                "history_chunk_index": chunk_idx,
-            },
-        )
-        return history_path
-
     def _serialize_history_chunk(
         self,
         *,
@@ -1400,41 +1361,6 @@ class ConversationCompactor:
             history_path=history_path,
             history_chunk_index=next_chunk_index,
         )
-
-    def _write_summary_file(self, summary: dict[str, Any]) -> None:
-        try:
-            self._memory_dir.mkdir(parents=True, exist_ok=True)
-            self._summary_path.write_text(
-                json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
-        except OSError as exc:
-            self._store.append(
-                "compaction_warning",
-                {
-                    "warning": "summary_write_failed",
-                    "error": str(exc),
-                    "path": self.artifact_display_reference(self._summary_path),
-                },
-            )
-
-    def _write_pins_file(self, pins: list[dict[str, Any]]) -> None:
-        payload = {"pins": [self._public_pin(pin) for pin in pins]}
-        try:
-            self._memory_dir.mkdir(parents=True, exist_ok=True)
-            self._pins_path.write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
-        except OSError as exc:
-            self._store.append(
-                "compaction_warning",
-                {
-                    "warning": "pins_write_failed",
-                    "error": str(exc),
-                    "path": self.artifact_display_reference(self._pins_path),
-                },
-            )
 
     def _build_compactor_messages(
         self,

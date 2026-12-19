@@ -1,6 +1,22 @@
+import shutil
+from pathlib import Path
+
 import pytest
+from _windows_package_data import add_windows_package_data
 
 import hatch_build
+
+REPOSITORY = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def tmp_path(tmp_path):
+    """A source root with what the build hook reads: which wheel to make and its Windows files."""
+    module = tmp_path / "src/alysis_code/wheel_platforms.py"
+    module.parent.mkdir(parents=True)
+    shutil.copy2(REPOSITORY / "src/alysis_code/wheel_platforms.py", module)
+    add_windows_package_data(tmp_path, helper_bundle=True)
+    return tmp_path
 
 
 def test_local_mac_wheel_cannot_claim_windows_or_release_qualification(tmp_path, monkeypatch):

@@ -35,7 +35,6 @@ def task_outcome_record(
     task_id: str = "",
     state: dict[str, Any] | None = None,
     terminal: bool = True,
-    trusted_entry_blocked: bool = False,
 ) -> dict[str, Any]:
     """Classify host state; model claims and exit zero are never verification."""
     state = state or {}
@@ -112,21 +111,13 @@ def task_outcome_record(
         outcome = TaskOutcome.CANCELLED
     elif reason in {"provider_failure", "provider_failure_salvaged", "provider_unavailable"}:
         outcome = TaskOutcome.PROVIDER_FAILURE
-    elif (
-        trusted_entry_blocked
-        or blocked
-        or reason
-        in {
-            "blocked",
-            "computer_use_goal_blocked",
-            "computer_use_site_permission_required",
-            "approval_declined",
-            "prompt_blocked",
-        }
-    ):
+    elif blocked or reason in {
+        "blocked",
+        "approval_declined",
+        "prompt_blocked",
+    }:
         outcome = TaskOutcome.BLOCKED
     elif exit_code != 0 or reason in {
-        "computer_use_goal_incomplete",
         "max_steps_exhausted",
         "max_steps_exceeded",
         "output_token_limit",

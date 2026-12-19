@@ -11,8 +11,8 @@ Bring your own model. Review mode asks before important changes. You control com
 
 ## Why this one
 
-- **Check your execution sandbox.** The Alysis Code runtime executes shell work under bubblewrap or
-  Docker. Run **Alysis Code: Check Setup** before relying on commands or tests. It checks the
+- **Check your execution sandbox.** The Alysis Code runtime executes shell work under Seatbelt on
+  macOS, its native sandbox on Windows, and bubblewrap on Linux. Run **Alysis Code: Check Setup** before relying on commands or tests. It checks the
   selected sandbox policy, and the Sandbox chip in Runtime Details
   stays separate from CLI health, so a broken sandbox is visible rather than assumed.
 - **Keys stored in SecretStorage.** Your API key is stored through VS Code SecretStorage,
@@ -33,8 +33,8 @@ Bring your own model. Review mode asks before important changes. You control com
 - Release packages include the Alysis Code runtime for Windows, macOS, and Linux, on x64 and
   ARM64. No Python or separate CLI installation is required. The extension verifies the runtime,
   installs it outside your workspace, and health-checks it before use.
-- Sandboxed shell execution requires a supported bubblewrap or Docker installation. The bundled
-  runtime does not install an OS sandbox; **Check Setup** reports availability on your machine.
+- Sandboxed shell execution on Linux requires bubblewrap; macOS and Windows use their built-in
+  sandbox. The bundled runtime does not install an OS sandbox; **Check Setup** reports availability on your machine.
   Native VS Code Tasks and Debug configurations execute through VS Code with separate approvals.
 
 ## Install

@@ -162,8 +162,8 @@ Execution modes define the default approval posture:
 - `auto`: allow routine edits with fewer prompts
 - `fullaccess`: remove mode-level prompts for trusted workspaces
 
-Shell and verification commands can run through sandbox backends such as Docker
-or Bubblewrap when configured. Network and URL handling use host-side safety
+Shell and verification commands run through the system's sandbox: Seatbelt on
+macOS, the native sandbox on Windows, and Bubblewrap on Linux. Network and URL handling use host-side safety
 checks before requests are made.
 
 ### Verification
@@ -206,7 +206,7 @@ shapes. The only trusted shell expression accepted by default is a safely
 analyzed wrapper such as `cd <path> && <single assertive command>` or
 `bash -lc '<single assertive command>'`. Pipelines are rejected as authoritative
 verification unless a controlled pipefail-capable runner can prove upstream
-failure propagation consistently across host, bwrap, and Docker. Interpreter
+failure propagation consistently across host and bwrap. Interpreter
 snippets are accepted only when the prompt identifies executable validation and
 the language/syntax can be preflighted. Invalid inferred fragments remain
 diagnostic and cannot become hard executable requirements.
@@ -254,14 +254,13 @@ also carry confidence and enforcement. Host-authoritative and exact explicit
 requirements are hard; weak references, broad residual context, and
 extension-only format guesses are advisory.
 
-Persistent-service criteria are grounded in explicit process ownership. Ordinary
-`shell_background` processes are session-owned and are terminated by
-`AgentSession.close`; they can help inspect behavior but cannot prove service
-persistence. `shell_service_start` creates a durable service with detached
-stdout/stderr logs and sanitized metadata under the runtime sessions directory.
-The acceptance contract records the resulting `service_id`, requires a live
-ready status, and rechecks readiness during finalization before the completion
-gate can pass.
+Process ownership is explicit. `shell_background` processes are session-owned
+and are terminated by `AgentSession.close`; they help inspect behavior during a
+run, and nothing keeps them running after it. When a task asks for a server to
+stay up after the run, the finalization advisory tells the agent to say plainly
+that it stops when the run ends. A workspace preview the turn starts is the one
+durable process: finalization rechecks its stored `service_id`, and tells the
+agent once when the preview is not ready.
 
 ### One-Shot Completion Gate
 
@@ -473,7 +472,7 @@ and the rules that apply to them.
 - [Quickstart](quickstart.md): install and run the first session.
 - [Reference](reference.md): detailed runtime behavior and configuration.
 - [Security model](security_model.md): trust boundaries and sandboxing.
-- [Shell sandbox](shell_sandbox.md): Docker and Bubblewrap setup.
+- [Shell sandbox](shell_sandbox.md): sandbox setup per system.
 - [MCP](mcp.md): external server integration.
 - [Skills](skills.md): reusable instruction bundles.
 - [Plugins](plugins.md): extension packaging.

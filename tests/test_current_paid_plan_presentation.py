@@ -148,8 +148,33 @@ def test_terminal_and_json_whoami_close_model_availability_after_gateway_denial(
     result = CliRunner().invoke(app, ["whoami", "--json"])
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
+    assert payload["billing"]["tier"] == current.plan
+    assert payload["billing"]["paid"]["plan"] == current.plan
     assert not any(model["available"] for model in payload["billing"]["paid"]["models"])
     assert payload["billing"]["balance_microusd"] == current.billing["balance_microusd"]
+
+
+def test_a_plan_no_longer_sold_keeps_its_name_access_and_upgrade_from_the_server():
+    # Beta (plan_1) is no longer sold, but its subscribers keep it: the client shows what the server sends and
+    # keeps no list of retired plan names of its own.
+    raw = billing(0)
+    assert (raw["paid"]["plan"], raw["paid"]["plan_name"]) == ("plan_1", "Beta")
+    raw["paid"]["upgrade_to"] = "plan_5"
+    parsed = account_login._account_billing(raw)
+    paid = parsed["paid"]
+    assert (paid["plan"], paid["plan_name"], paid["upgrade_to"]) == ("plan_1", "Beta", "plan_5")
+    assert len(paid["models"]) == 7
+    assert paid["monthly_credits_microusd"] == raw["paid"]["monthly_credits_microusd"]
+    current = account_login.TrialStatus(
+        plan=parsed["tier"],
+        email=None,
+        trial_ends_at=None,
+        tokens_total=None,
+        tokens_used=None,
+        tokens_remaining=None,
+        billing=parsed,
+    )
+    assert "Beta" in unstyle(account_login.format_trial_status_line(current))
 
 
 def test_empty_or_unknown_catalog_names_never_invent_or_break_a_route():

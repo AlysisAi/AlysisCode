@@ -38,6 +38,9 @@ _MAX_RECORD_BYTES = 8192
 _MAX_RECORDS = 256
 _TERMINATION_CONFIRM_TIMEOUT_S = 1.0
 _TERMINATION_CONFIRM_INTERVAL_S = 0.02
+# Versions before the Docker sandbox was removed recorded background containers
+# under this name. Their records are still honoured, so an upgrade removes a
+# container left running by the old version instead of leaking it.
 _DOCKER_CONTAINER_PATTERN = re.compile(r"^alysis-bgsbx-[0-9a-f]{12}$")
 _ProcessState = Literal["matching", "dead", "reused", "unknown"]
 

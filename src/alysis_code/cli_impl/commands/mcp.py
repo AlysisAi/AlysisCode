@@ -24,7 +24,7 @@ from ...mcp.oauth_store import (
     delete_oauth_token_record,
     load_oauth_token_record,
 )
-from ...mcp.person_approval import exempt_from_rule, marked_read_tools, tool_server_approval
+from ...mcp.person_approval import marked_read_tools, tool_server_approval
 from ...runtime_kind import RuntimeKind, normalize_runtime_kind
 from ._shared import _console, _resolve_tool_workspace_root, _Table
 
@@ -385,11 +385,7 @@ def _mcp_status_payload(
                 "operator_action": actions,
                 "prompt_error": prompt_errors.get(server.id),
                 "startup_error": startup_error,
-                "call_approval": (
-                    "every_call"
-                    if approval is not None and not exempt_from_rule(approval, server)
-                    else "permission_mode"
-                ),
+                "call_approval": "every_call" if approval is not None else "permission_mode",
                 "tools": _mcp_status_tools(
                     bindings_by_server.get(server.id, []),
                     marked=marked_read_tools(approval, server),

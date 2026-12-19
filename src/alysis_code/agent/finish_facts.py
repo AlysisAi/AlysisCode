@@ -78,7 +78,7 @@ class FinishFacts:
             )
         if self.services_not_ready:
             lines.append(
-                "- Started in this turn as a durable service, not stopped by you, and not "
+                "- Started in this turn as a workspace preview, not stopped by you, and not "
                 "ready now: " + "; ".join(self.services_not_ready) + "."
             )
         if not lines:
@@ -252,7 +252,7 @@ def collect_finish_facts(
     already enforces. `observed_commands` are (command, passed, exit code) in
     the order they ran this turn. `created_paths` are files the turn created and
     `written_paths` are workspace paths the user wrote as paths and the model
-    did not declare. `services_not_ready` describes durable services the turn
+    did not declare. `services_not_ready` describes workspace previews the turn
     started, did not stop itself, and that are not ready now.
     """
     observed = [item for item in observed_commands if item[0]]

@@ -18,12 +18,11 @@ from alysis_code.ide.health import SUPPORTED_METHODS, capabilities_payload
 from alysis_code.ide.prompt_queue import DurablePromptQueue
 from alysis_code.ide.stdio_bridge import (
     MAX_PREPARED_FEEDBACK,
-    SENSITIVE_MEDIA_ALLOWED_SESSION_METHODS,
     StdioBridge,
 )
 
 SIGNED_IN = {"alysis": "slk_feedback_local_fixture_only"}
-REAL_CLIENT = httpx.Client
+REAL_CLIENT = delivery.EnvProxyClient
 
 
 def _request(method: str, params: dict[str, Any], request_id: str) -> str:
@@ -110,8 +109,8 @@ def _server(monkeypatch: pytest.MonkeyPatch, sent: list[httpx.Request], status: 
         )
 
     monkeypatch.setattr(
-        delivery.httpx,
-        "Client",
+        delivery,
+        "EnvProxyClient",
         lambda **kwargs: REAL_CLIENT(transport=httpx.MockTransport(handle), **kwargs),
     )
 
@@ -122,8 +121,6 @@ def test_feedback_methods_are_advertised() -> None:
     assert feature["methods"] == ["feedback.prepare", "feedback.send"]
     assert feature["anonymous_without_sign_in"] is True
     assert feature["diagnostics_opt_in"] is True
-    # Computer Use sessions cannot hand their conversation to a report.
-    assert "feedback.prepare" not in SENSITIVE_MEDIA_ALLOWED_SESSION_METHODS
 
 
 def test_prepare_with_logs_previews_the_exact_bytes_and_send_delivers_them_anonymously(

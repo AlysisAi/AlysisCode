@@ -30,6 +30,7 @@ from typing import Any
 
 from .app import _ACCENT, _render_picker_rows, _wrap_line
 from .app import _STYLE as _CHAT_STYLE
+from .screen_guard import terminal_reserved_for_screen
 from .selection_bindings import selection_editing_bindings
 
 # The shared row builders prefix labels with "N) " for the classic numbered
@@ -316,7 +317,8 @@ def _run_option_picker(
         output=output,
     )
     try:
-        app.run(pre_run=_mark_started)
+        with terminal_reserved_for_screen():
+            app.run(pre_run=_mark_started)
     except Exception:
         return None, False
     return state["result"], True
@@ -478,7 +480,8 @@ def workspace_guard_prompt_text(
         input=input,
         output=output,
     )
-    app.run(pre_run=_mark_started)
+    with terminal_reserved_for_screen():
+        app.run(pre_run=_mark_started)
     if result["cancelled"]:
         raise KeyboardInterrupt
     entered = str(result["text"] or "").strip()

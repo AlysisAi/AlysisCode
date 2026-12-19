@@ -18,20 +18,17 @@ _sent_day: str | None = None
 
 def _routing_key(api: str) -> str:
     """Discover public routing configuration without bundling deployment keys."""
-    import httpx
-
     from .alysis_cloud import DEFAULT_CLOUD_API_URL, public_client_key, site_url
+    from .http_env import EnvProxyClient
 
     key = public_client_key()
     if not key:
         if api != DEFAULT_CLOUD_API_URL:
             return ""  # Custom deployments must supply their own routing configuration.
-        with httpx.stream(
-            "GET",
-            site_url() + "/.well-known/alysis-client.json",
-            timeout=3.0,
-            follow_redirects=False,
-        ) as response:
+        with (
+            EnvProxyClient(timeout=3.0, follow_redirects=False) as client,
+            client.stream("GET", site_url() + "/.well-known/alysis-client.json") as response,
+        ):
             if response.status_code != 200 or "application/json" not in response.headers.get(
                 "content-type", ""
             ):
@@ -69,11 +66,10 @@ def _record_active_day() -> None:
     if not _enabled() or not _lock.acquire(blocking=False):
         return
     try:
-        import httpx
-
         from . import __version__
         from .alysis_cloud import cloud_api_url
         from .config import _data_dir
+        from .http_env import EnvProxyClient
 
         api = cloud_api_url()
         day = datetime.now(timezone.utc).date().isoformat()
@@ -98,23 +94,22 @@ def _record_active_day() -> None:
         # Persist identity before sending. Network failures/retries keep the same ID.
         _write_state(path, state, create_only=True)
         state = json.loads(path.read_text(encoding="utf-8"))
-        response = httpx.post(
-            api + "/client-measurement",
-            headers={
-                "apikey": key,
-                "Authorization": "Bearer " + key,
-                "Content-Type": "application/json",
-            },
-            json={
-                "kind": "cli",
-                "installation_id": state["id"],
-                "fresh_install": False,
-                "platform": {"Darwin": "macOS"}.get(platform.system(), platform.system()),
-                "version": __version__,
-            },
-            timeout=3.0,
-            follow_redirects=False,
-        )
+        with EnvProxyClient(timeout=3.0, follow_redirects=False) as client:
+            response = client.post(
+                api + "/client-measurement",
+                headers={
+                    "apikey": key,
+                    "Authorization": "Bearer " + key,
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "kind": "cli",
+                    "installation_id": state["id"],
+                    "fresh_install": False,
+                    "platform": {"Darwin": "macOS"}.get(platform.system(), platform.system()),
+                    "version": __version__,
+                },
+            )
         if response.status_code == 204:
             _sent_day = day
             _write_state(path, {**state, "sent_day": day})

@@ -381,7 +381,7 @@ def _handle_chat_command(
         console.print(message)
         if resumed:
             pending_images.clear()
-            # session_start restored the base mode; the persona (and with it
+            # The resumed log restored the base mode; the persona (and with it
             # the narrowed mode, write scope, and model role) rides on top.
             _reapply_resumed_persona(session=session, console=console)
             # A next-message choice belongs to the live UI interaction, not the
@@ -990,7 +990,7 @@ def _handle_chat_command(
             console.print(
                 "[red]Invalid mode.[/red] Try: /permissions 1, /permissions 2, "
                 "/permissions 3, /permissions 4 "
-                "(or safe, fast, read, full)."
+                "(or: ask first, ask if risky, read only, full access)."
             )
             return "handled"
         persona_is_narrowing = getattr(session, "persona_restore_mode", None) is not None
@@ -1059,8 +1059,7 @@ def _handle_chat_command(
             return "handled"
         # A persona is a convention layered on the gate: the clamp inside
         # _apply_chat_persona can only keep or lower the execution mode, so
-        # this path needs no fullaccess warning and never persists
-        # default_mode.
+        # this path needs no fullaccess warning.
         persona_name = normalize_persona(persona_selection, persona_registry)
         if persona_name == current_persona:
             console.print(f"Persona already set: {persona_name}")

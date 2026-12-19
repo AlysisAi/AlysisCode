@@ -766,6 +766,7 @@ def run_in_tracked_process_group(
     cancel_check: Callable[[], bool] | None = None,
     track_descendants: bool = False,
     process_owner: MacSandboxOwner | None = None,
+    pass_fds: tuple[int, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
     """``subprocess.run``-equivalent that starts the command in its own group.
 
@@ -802,6 +803,8 @@ def run_in_tracked_process_group(
         popen_kwargs["cwd"] = cwd
     if env is not None:
         popen_kwargs["env"] = env
+    if pass_fds:
+        popen_kwargs["pass_fds"] = pass_fds
     local_registry = registry is None and track_descendants
     if registry is None:
         if cancel_check is None and not track_descendants:

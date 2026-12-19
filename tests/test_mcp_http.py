@@ -16,6 +16,7 @@ import pytest
 
 from alysis_code.agent_loop import create_session
 from alysis_code.config import AppConfig
+from alysis_code.mcp import transport_http
 from alysis_code.mcp.client import (
     MCP_HTTP_PREFERRED_PROTOCOL_VERSION,
     McpClientError,
@@ -508,6 +509,42 @@ def test_http_initialized_notification_waits_for_slow_acknowledgement(
         ]
     finally:
         runtime.close()
+        server.close()
+
+
+@pytest.mark.parametrize("loopback", ["::1,[::1]", "[::1]", "[::1]:8787"])
+def test_http_server_tools_load_with_a_bracketed_ipv6_no_proxy_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, loopback: str
+) -> None:
+    def handler(_server: _ThreadedMcpHttpServer, request: _RecordedRequest) -> _ResponseSpec:
+        method = str(request.json().get("method") or "")
+        if method == "initialize":
+            return _json_response(_jsonrpc_response(request, _initialize_result()))
+        if method == "notifications/initialized":
+            return _empty_response()
+        if method == "tools/list":
+            return _json_response(_jsonrpc_response(request, {"tools": _tools_payload()}))
+        raise AssertionError(f"unexpected method: {method}")
+
+    no_proxy = f"127.0.0.1,localhost,{loopback}"
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        # Nothing listens there: a request the bypass misses fails instead of passing.
+        monkeypatch.setenv(name, "http://127.0.0.1:9")
+        monkeypatch.setenv(name.lower(), "http://127.0.0.1:9")
+    monkeypatch.setenv("NO_PROXY", no_proxy)
+    monkeypatch.setenv("no_proxy", no_proxy)
+    server = _ThreadedMcpHttpServer(handler=handler)
+    _resolved_http_server(tmp_path, monkeypatch, server.base_url)
+    manager = McpManager(
+        resolved_config=load_resolved_mcp_config(workspace_root=tmp_path),
+        workspace_root=tmp_path,
+        runtime_kind=RuntimeKind.INTERACTIVE_CHAT,
+    )
+    try:
+        assert manager.server_startup_errors() == {}
+        assert len(manager.tool_bindings) == 1
+    finally:
+        manager.close()
         server.close()
 
 
@@ -1340,10 +1377,15 @@ def test_http_client_observes_fragmented_open_ended_post_sse_notification_follow
         server.close()
 
 
-def test_http_client_observes_near_boundary_open_ended_post_sse_notification_follow_up(
+def test_http_client_observes_late_open_ended_post_sse_notification_inside_quiet_window(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     session_id = "sse-session-open-ended-boundary-notify"
+    # The notification comes halfway through the quiet window that follows the response. The
+    # window is widened so that scheduling delays on a busy machine do not push the notification
+    # past it.
+    quiet_window_s = 0.5
+    monkeypatch.setattr(transport_http, "_OPEN_ENDED_SSE_FOLLOW_UP_QUIET_WINDOW_S", quiet_window_s)
 
     def handler(_server: _ThreadedMcpHttpServer, request: _RecordedRequest) -> _ResponseSpec:
         payload = request.json() if request.method == "POST" else {}
@@ -1362,7 +1404,7 @@ def test_http_client_observes_near_boundary_open_ended_post_sse_notification_fol
                 [
                     (
                         _sse_event(data=_jsonrpc_response(request, {"tools": _tools_payload()})),
-                        0.09,
+                        quiet_window_s / 2,
                     ),
                     (
                         _sse_event(
@@ -1711,6 +1753,15 @@ def test_http_client_open_ended_post_sse_follow_up_timeout_stays_within_request_
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     session_id = "sse-session-open-ended-hard-timeout"
+    # After the response, a notification comes inside the quiet window and so extends the
+    # follow-up past the request timeout. The request must still end at its timeout, without
+    # following the stream to its end. The times leave wide margins for a busy machine:
+    # notification < quiet window < request timeout < notification + quiet window < stream end.
+    quiet_window_s = 0.5
+    notification_after_s = 0.25
+    call_timeout_s = 0.7
+    linger_s = 5.0
+    monkeypatch.setattr(transport_http, "_OPEN_ENDED_SSE_FOLLOW_UP_QUIET_WINDOW_S", quiet_window_s)
 
     def handler(_server: _ThreadedMcpHttpServer, request: _RecordedRequest) -> _ResponseSpec:
         payload = request.json() if request.method == "POST" else {}
@@ -1729,7 +1780,7 @@ def test_http_client_open_ended_post_sse_follow_up_timeout_stays_within_request_
                 [
                     (
                         _sse_event(data=_jsonrpc_response(request, {"tools": _tools_payload()})),
-                        0.08,
+                        notification_after_s,
                     ),
                     (
                         _sse_event(
@@ -1738,7 +1789,7 @@ def test_http_client_open_ended_post_sse_follow_up_timeout_stays_within_request_
                         0.0,
                     ),
                 ],
-                linger_after_body_s=0.2,
+                linger_after_body_s=linger_s,
             )
         raise AssertionError(f"unexpected method: {method}")
 
@@ -1747,7 +1798,7 @@ def test_http_client_open_ended_post_sse_follow_up_timeout_stays_within_request_
         tmp_path,
         monkeypatch,
         server,
-        server_overrides={"call_timeout_s": 0.15},
+        server_overrides={"call_timeout_s": call_timeout_s},
     )
     try:
         client.ensure_initialized()
@@ -1755,7 +1806,7 @@ def test_http_client_open_ended_post_sse_follow_up_timeout_stays_within_request_
         with pytest.raises(McpHttpTransportTimeoutError):
             client.list_tools()
         elapsed = time.monotonic() - started
-        assert elapsed < 0.3
+        assert elapsed < linger_s
         assert client.tools_list_changed is False
     finally:
         client.close()

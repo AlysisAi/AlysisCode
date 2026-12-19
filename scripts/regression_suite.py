@@ -41,9 +41,6 @@ WHAT EACH TASK PROVES (task -> PR)
 * compile-compcert (PR2/PR3): no ``NonZeroAgentExitCodeError``; a budget stop is
   a clean stop (``stop_reason`` present, no errored terminal status);
   ``dispatch_overhead_seconds`` telemetry present.
-* hf-model-inference / configure-git-webserver / qemu-alpine-ssh (PR4): if a
-  persist-mode service was started, its liveness was recorded (or the
-  dead-service notice fired) -- asserted on events, never on reward.
 * filter-js-from-html (PR5): a full-file rewrite warning fired (proxy for the
   guard being wired) OR the task's clean-file check passed.
 * gcode-to-text (PR5): the run reached a terminal state without thrashing
@@ -98,8 +95,6 @@ DISPATCH_OVERHEAD_KEY = "dispatch_overhead_seconds"
 REWRITE_WARNING_MARKER = "full-file rewrite of"
 #: A substring of edit_discipline.THRASH_NOTICE_TEMPLATE (PR5).
 THRASH_NOTICE_MARKER = "similar attempts on"
-#: A substring of service_persistence.SERVICE_CHECK_NOTICE_TEMPLATE (PR4).
-DEAD_SERVICE_NOTICE_MARKER = "process started as a persistent service is no longer running"
 #: The Harbor-side error the budget/exit-code fix (PR2) exists to eliminate.
 NONZERO_AGENT_EXIT_MARKER = "NonZeroAgentExitCodeError"
 #: run_provenance.MASKED_VALUE / the redaction placeholder prefix (PR1/PR6).
@@ -110,9 +105,6 @@ CANARY_ENV_VAR = "ALYSIS_API_KEY"
 #: Documented default the operator is told to set as the canary key value when
 #: they cannot pass the real one. Chosen to be unmistakable and non-secret.
 DEFAULT_CANARY_VALUE = "sk-alysis-canary-DO-NOT-USE-000000000000"
-
-#: Tasks whose primary assertion is service persistence (PR4).
-SERVICE_TASKS = frozenset({"hf-model-inference", "configure-git-webserver", "qemu-alpine-ssh"})
 
 # ---------------------------------------------------------------------------
 # Check + report vocabulary
@@ -257,15 +249,6 @@ class ArtifactBundle:
             if isinstance(build, dict):
                 return build
         return None
-
-    def persist_service_starts(self) -> list[dict]:
-        """``service_start`` events that were persist-mode."""
-        out: list[dict] = []
-        for event in self.events_of_type("service_start"):
-            payload = _event_payload(event)
-            if bool(payload.get("persist")):
-                out.append(payload)
-        return out
 
 
 def _iter_files(root: Path) -> Iterator[Path]:
@@ -419,54 +402,6 @@ def evaluate_compile_compcert(bundle: ArtifactBundle) -> TaskReport:
     return report
 
 
-def evaluate_service_task(bundle: ArtifactBundle, task: str) -> TaskReport:
-    report = TaskReport(task, "PR4")
-    persist_starts = bundle.persist_service_starts()
-    dead_notice = bundle.text_contains(DEAD_SERVICE_NOTICE_MARKER)
-
-    if not persist_starts and not dead_notice:
-        report.add(
-            "pr4_service_persistence_signal",
-            SKIP,
-            "no persist-mode service_start and no dead-service notice; "
-            "agent did not exercise persist mode this run",
-        )
-        return report
-
-    if persist_starts:
-        # Liveness was recorded at start time (pid_alive / liveness keys).
-        recorded = [
-            p
-            for p in persist_starts
-            if ("pid_alive" in p or "liveness" in p or "port_listening" in p)
-        ]
-        if recorded:
-            report.add(
-                "pr4_service_liveness_recorded",
-                PASS,
-                f"{len(recorded)} persist-mode service_start event(s) carry a liveness record",
-            )
-        else:
-            report.add(
-                "pr4_service_liveness_recorded",
-                WARN,
-                f"{len(persist_starts)} persist-mode start(s) but no liveness fields captured",
-            )
-    if dead_notice:
-        report.add(
-            "pr4_dead_service_notice_or_alive",
-            PASS,
-            "dead-service finalize notice fired (persistence re-check ran)",
-        )
-    elif persist_starts:
-        report.add(
-            "pr4_dead_service_notice_or_alive",
-            PASS,
-            "persist service started and no dead-service notice (service stayed alive)",
-        )
-    return report
-
-
 def evaluate_filter_js(bundle: ArtifactBundle, *, reward: float | None = None) -> TaskReport:
     report = TaskReport("filter-js-from-html", "PR5")
     if bundle.text_contains(REWRITE_WARNING_MARKER):
@@ -552,8 +487,6 @@ def evaluate_task(
     """Run one task's defect assertions plus the two cross-cutting checks."""
     if task == "compile-compcert":
         report = evaluate_compile_compcert(bundle)
-    elif task in SERVICE_TASKS:
-        report = evaluate_service_task(bundle, task)
     elif task == "filter-js-from-html":
         report = evaluate_filter_js(bundle, reward=reward)
     elif task == "gcode-to-text":

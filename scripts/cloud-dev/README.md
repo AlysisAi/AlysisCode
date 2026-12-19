@@ -172,9 +172,8 @@ The production runtime needs its own tenant isolation and approved outbound acce
 The Python and uv base images are digest-pinned and Python dependencies use
 `uv.lock`. Debian desktop packages follow the signed Debian repositories at build
 time, so OS packages are not a bit-for-bit reproducible closure. Record and scan
-the final image digest before a cloud pilot. This Debian desktop image is separate
-from the existing pinned Wolfi coding sandbox in `scripts/sandbox/`; these checks
-do not validate that production image or an Azure deployment.
+the final image digest before a cloud pilot. These checks do not validate a
+production image or an Azure deployment.
 
 If sandbox startup fails on another Linux host, inspect its user-namespace/AppArmor
 policy. Do not resolve it by adding `--privileged`, `SYS_ADMIN`, `--no-sandbox`, or

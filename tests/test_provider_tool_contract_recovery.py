@@ -7,7 +7,7 @@ import threading
 import pytest
 
 from alysis_code.agent.errors import AgentRuntimeError
-from alysis_code.agent.sensitive_output import canonicalize_computer_use_response_for_dispatch
+from alysis_code.agent.sensitive_output import canonicalize_ephemeral_response_for_dispatch
 from alysis_code.agent_loop import ToolDef
 from alysis_code.cancellation import CooperativeCancellationError, EventCancellationToken
 from alysis_code.execution_deadline import ExecutionDeadline
@@ -16,12 +16,10 @@ from alysis_code.llm.metadata import OPENAI_RESPONSES_PROVIDER_METADATA_KEY
 from alysis_code.llm.types import LLMError, LLMResponse, ToolCall
 from tests.test_execution_deadline import _FakeClock
 from tests.test_sensitive_tool_output_boundary import (
-    _computer_use_durable_boundary_bundle,
-    _make_computer_use_session,
+    _durable_boundary_bundle,
+    _make_tool_session,
     _ScriptedClient,
 )
-
-pytestmark = pytest.mark.usefixtures("mac_computer_use_protocol")
 
 NAME = "mcp__private_contract__inspect"
 WRITE = "mcp__private_contract__change"
@@ -64,14 +62,14 @@ def test_rejected_batch_is_transactional_for_seen_ids(fault):
     elif fault == "reused":
         calls.append(ToolCall(id="completed", name=NAME, arguments={}))
     with pytest.raises(ValueError):
-        canonicalize_computer_use_response_for_dispatch(
+        canonicalize_ephemeral_response_for_dispatch(
             response(calls, mismatch=fault == "metadata"),
             used_protocol_ids=seen,
             allowed_tool_names=[NAME],
         )
     assert seen == {"completed"}
     good = response([ToolCall(id="fresh", name=NAME, arguments={})])
-    accepted = canonicalize_computer_use_response_for_dispatch(
+    accepted = canonicalize_ephemeral_response_for_dispatch(
         good, used_protocol_ids=seen, allowed_tool_names=[NAME]
     )
     assert "fresh" in seen and accepted.tool_calls[0].id in seen
@@ -79,16 +77,7 @@ def test_rejected_batch_is_transactional_for_seen_ids(fault):
 
 def session_for(tmp_path, responses, *, client=None, max_steps=5, uncertain=False):
     dispatched = []
-    session, captures = _make_computer_use_session(
-        tmp_path,
-        responses=responses,
-        host_request=lambda *_: pytest.fail("No Computer Use host"),
-        client=client,
-        max_steps=max_steps,
-    )
-    session.sensitive_media = False
-    session.mode = "fullaccess"
-    session.tools = {
+    tools = {
         name: ToolDef(
             name=name,
             description="Controlled ephemeral capability",
@@ -105,14 +94,21 @@ def session_for(tmp_path, responses, *, client=None, max_steps=5, uncertain=Fals
         )
         for name in (NAME, WRITE)
     }
-    session.tool_list = [t.as_openai_tool() for t in session.tools.values()]
+    session, captures = _make_tool_session(
+        tmp_path,
+        tools=tools,
+        responses=responses,
+        client=client,
+        max_steps=max_steps,
+        mode="fullaccess",
+    )
     return session, captures, dispatched
 
 
 @pytest.mark.parametrize(
     "fault,expected",
     [
-        ("unknown", "unknown_computer_use_tool"),
+        ("unknown", "unknown_tool"),
         ("missing", "missing_tool_call_id"),
         ("duplicate", "reused_tool_call_id"),
         ("metadata", "provider_tool_metadata_mismatch"),
@@ -143,13 +139,11 @@ def test_real_ephemeral_turn_recovers_before_dispatch_and_persists_only_safe_dia
         session.close()
     assert dispatched == [(NAME, {})]
     assert client.calls == 3
-    events = [
-        e for e in diagnostics.events if e["event_type"] == "computer_use_provider_contract_failure"
-    ]
+    events = [e for e in diagnostics.events if e["event_type"] == "provider_tool_contract_failure"]
     assert events[0]["payload"]["reason"] == expected
     assert events[0]["payload"]["scope"] == "ephemeral_tools"
     assert events[0]["payload"]["retry"] is True
-    bundle = _computer_use_durable_boundary_bundle(
+    bundle = _durable_boundary_bundle(
         client=client,
         surface=surface,
         hooks=hooks,
@@ -190,7 +184,7 @@ def test_repeated_invalid_response_stops_after_one_regeneration_without_dispatch
     assert captures[0].calls == 2
     assert dispatched == []
     failures = [
-        e for e in captures[3].events if e["event_type"] == "computer_use_provider_contract_failure"
+        e for e in captures[3].events if e["event_type"] == "provider_tool_contract_failure"
     ]
     assert [e["payload"]["retry"] for e in failures] == [True, False]
     assert SECRET not in json.dumps(failures)
@@ -320,29 +314,6 @@ def test_new_distinct_write_and_repeated_bound_read_remain_available(tmp_path):
     assert captures[0].calls == 5
 
 
-def test_repeated_computer_observation_is_available_after_recovery(tmp_path):
-    dispatched = []
-    session, captures = _make_computer_use_session(
-        tmp_path,
-        responses=[
-            response([ToolCall(id="first-observation", name="computer_state", arguments={})]),
-            response([ToolCall(id="bad", name="unavailable", arguments={})]),
-            response([ToolCall(id="fresh-observation", name="computer_state", arguments={})]),
-            LLMResponse(content="Observation complete.", tool_calls=[], raw={}),
-        ],
-        host_request=lambda name, args: (
-            dispatched.append((name, copy.deepcopy(args)))
-            or {"snapshot_id": "controlled-snapshot", "elements": []}
-        ),
-    )
-    try:
-        assert session.run_turn("Observe the approved surface again to confirm its state.") == 0
-    finally:
-        session.close()
-    assert dispatched == [("computer_state", {}), ("computer_state", {})]
-    assert captures[0].calls == 4
-
-
 def test_duplicate_operations_in_a_regenerated_batch_never_start(tmp_path):
     session, captures, dispatched = session_for(
         tmp_path,
@@ -427,9 +398,9 @@ def test_response_construction_failure_never_commits_protocol_ids(monkeypatch):
         raise RuntimeError("Controlled construction failure")
 
     with monkeypatch.context() as patch:
-        patch.setattr(sensitive_output, "_replace_computer_use_response", fail)
+        patch.setattr(sensitive_output, "_replace_response", fail)
         with pytest.raises(RuntimeError, match="Controlled construction failure"):
-            canonicalize_computer_use_response_for_dispatch(
+            canonicalize_ephemeral_response_for_dispatch(
                 good, used_protocol_ids=seen, allowed_tool_names=[NAME]
             )
     assert seen == {"already-accepted"}
@@ -452,61 +423,23 @@ def test_builtin_coercion_and_declared_default_do_not_hide_recovery_repeat(tmp_p
     assert dispatched == [(WRITE, {"value": "once"})]
 
 
-def test_computer_use_uses_the_same_safe_pre_dispatch_recovery(tmp_path):
-    dispatched = []
-    invalid = response([ToolCall(id=SECRET, name=SECRET, arguments={"private": SECRET})])
-    valid = response([ToolCall(id="fresh-observation", name="computer_state", arguments={})])
-    session, captures = _make_computer_use_session(
-        tmp_path,
-        responses=[
-            invalid,
-            valid,
-            LLMResponse(content="Observation complete.", tool_calls=[], raw={}),
-        ],
-        host_request=lambda name, args: (
-            dispatched.append((name, copy.deepcopy(args)))
-            or {"snapshot_id": "controlled-snapshot", "elements": []}
-        ),
-    )
-    try:
-        assert session.run_turn("Observe the approved surface safely.") == 0
-        messages = copy.deepcopy(session.messages)
-    finally:
-        session.close()
-    assert dispatched == [("computer_state", {})]
-    assert captures[0].calls == 3
-    failures = [
-        e for e in captures[3].events if e["event_type"] == "computer_use_provider_contract_failure"
-    ]
-    assert failures[0]["payload"]["scope"] == "computer_use"
-    bundle = _computer_use_durable_boundary_bundle(
-        client=captures[0],
-        surface=captures[1],
-        hooks=captures[2],
-        diagnostics=captures[3],
-        messages=messages,
-        log_path=captures[4].path,
-    )
-    assert SECRET not in bundle
-
-
 def test_untrusted_error_code_and_prose_are_not_diagnostics_or_regeneration_context(
     tmp_path, monkeypatch
 ):
     from alysis_code.agent.turn import core
 
-    validate = core.canonicalize_computer_use_response_for_dispatch
+    validate = core.canonicalize_ephemeral_response_for_dispatch
     attempts = []
 
     def reject_once(*args, **kwargs):
         attempts.append(1)
         if len(attempts) == 1:
             error = ValueError(SECRET)
-            error.computer_use_error_code = SECRET
+            error.tool_contract_error_code = SECRET
             raise error
         return validate(*args, **kwargs)
 
-    monkeypatch.setattr(core, "canonicalize_computer_use_response_for_dispatch", reject_once)
+    monkeypatch.setattr(core, "canonicalize_ephemeral_response_for_dispatch", reject_once)
     good = response([ToolCall(id="fresh-valid", name=NAME, arguments={})])
     session, captures, dispatched = session_for(
         tmp_path, [good, good, LLMResponse(content="Inspection complete.", tool_calls=[], raw={})]
@@ -518,10 +451,10 @@ def test_untrusted_error_code_and_prose_are_not_diagnostics_or_regeneration_cont
         session.close()
     assert dispatched == [(NAME, {})]
     failures = [
-        e for e in captures[3].events if e["event_type"] == "computer_use_provider_contract_failure"
+        e for e in captures[3].events if e["event_type"] == "provider_tool_contract_failure"
     ]
     assert failures[0]["payload"]["reason"] == "invalid_tool_linkage"
-    bundle = _computer_use_durable_boundary_bundle(
+    bundle = _durable_boundary_bundle(
         client=captures[0],
         surface=captures[1],
         hooks=captures[2],
@@ -569,7 +502,7 @@ def test_cancellation_or_deadline_during_validation_prevents_regeneration(
         session.execution_deadline = ExecutionDeadline.from_duration(60, clock=clock)
     from alysis_code.agent.turn import core
 
-    validate = core.canonicalize_computer_use_response_for_dispatch
+    validate = core.canonicalize_ephemeral_response_for_dispatch
 
     def reject(*args, **kwargs):
         if stop == "cancel":
@@ -578,7 +511,7 @@ def test_cancellation_or_deadline_during_validation_prevents_regeneration(
             clock.advance(61)
         return validate(*args, **kwargs)
 
-    monkeypatch.setattr(core, "canonicalize_computer_use_response_for_dispatch", reject)
+    monkeypatch.setattr(core, "canonicalize_ephemeral_response_for_dispatch", reject)
     try:
         if stop == "cancel":
             with pytest.raises(CooperativeCancellationError):

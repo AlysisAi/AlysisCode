@@ -13,6 +13,7 @@ from urllib.parse import SplitResult, urlsplit, urlunsplit
 import httpx
 
 from .. import __version__
+from ..http_env import EnvProxyClient
 from .errors import (
     McpAuthError,
     McpProtocolError,
@@ -328,7 +329,7 @@ class McpHttpTransport:
         self._server_request_handler = server_request_handler
         self._id_generator = JsonRpcIdGenerator()
         self._notifications: queue.Queue[JsonRpcNotification] = queue.Queue()
-        self._client = client or httpx.Client(follow_redirects=False)
+        self._client = client or EnvProxyClient(follow_redirects=False)
         self._owns_client = client is None
         self._closed = False
         self._session_id: str | None = None

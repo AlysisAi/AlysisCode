@@ -150,25 +150,6 @@ ROOM_TURN_LEFT_OUT = frozenset(
     }
 )
 
-# Their own cards speak for these calls, so a status line beside them would repeat the card.
-NO_PROGRESS_NOTE_TOOLS = frozenset(
-    {
-        "ask_clarification",
-        "ask_owl_question",
-        "connect_owl_app",
-        "need_app",
-        "propose_action",
-        "withdraw_action",
-        "suggest_about_me",
-        "propose_setup",
-        "propose_schedule",
-        # The chat shows a waiting check-back with Cancel (check_backs.py).
-        "check_back",
-        "propose_new_owl",
-        "request_screen_context",
-    }
-)
-
 # The built-in Alysis Assistant plans and hands work to owls; it is offered only these tools.
 MANAGED_ASSISTANT_TOOLS = frozenset(
     {

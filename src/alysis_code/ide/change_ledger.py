@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from ..branding import canonical_user_data_dir, env_get
-from ..git_safe import build_git_process_env
+from ..git_safe import build_git_cmd, build_git_process_env
 from ..tools.fs import classify_sensitive_path
 
 _SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -1508,7 +1508,9 @@ class ChangeLedger:
     ) -> subprocess.CompletedProcess[bytes]:
         process_env = dict(env or build_git_process_env())
         command = [
-            "git",
+            # Index and reference updates run hooks. A relative core.hooksPath in the
+            # user's own configuration finds them in the work tree: the project.
+            *build_git_cmd(self.storage_dir, [], env=process_env),
             *(["-c", "core.longpaths=true"] if os.name == "nt" else []),
             "--git-dir=objects.git",
             f"--work-tree={os.fspath(self.workspace_root)}",

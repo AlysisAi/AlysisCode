@@ -367,6 +367,34 @@ def excluded_hub_apps(value: Any) -> frozenset[str]:
     return frozenset(apps)
 
 
+def hub_app_target(value: Any) -> tuple[str, str] | None:
+    """The account a Work continuation asks for (``hub_app_target``), or ValueError.
+
+    ``{"app": <catalog id>, "account": <connection id>}`` names the account the person just
+    selected: ``load_hub_catalogs`` loads that app first, and only with that account."""
+    if value is None:
+        return None
+    if (
+        not isinstance(value, dict)
+        or set(value) != {"app", "account"}
+        or not isinstance(value["app"], str)
+        or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,127}", value["app"])
+        or not is_hub_connection_id(value["account"])
+    ):
+        raise ValueError("hub_app_target must name one app and one of its connections.")
+    return value["app"], value["account"]
+
+
+def hub_app_target_ready(catalogs: list[dict[str, Any]], app: str) -> bool:
+    """Whether a session's bound catalogs hold a tool of the target app (``target_ready``).
+
+    Pass the catalogs as the session gets them, after read-only mode drops tools that write."""
+    return any(
+        is_hub_plugin(catalog["plugin_id"]) and catalog["catalog_id"] == app and catalog["tools"]
+        for catalog in catalogs
+    )
+
+
 def selected_hub_account(app: str, rows: list[dict[str, Any]]) -> dict[str, Any] | None:
     """Only the broker can choose the identity. An added public app has no identity."""
     chosen = [
@@ -385,6 +413,7 @@ def load_hub_catalogs(
     now: Callable[[], float] = time.monotonic,
     exclude: frozenset[str] = frozenset(),
     refresh_bindings: Mapping[str, str] | None = None,
+    target: tuple[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """The signed-in account's connected apps, bound with each tool's effect, and a status the
     session reports (``hub_apps``). Failing to load never fails the session: it has no apps.
@@ -409,15 +438,21 @@ def load_hub_catalogs(
             selected = selected_hub_account(app, rows)
             if selected:
                 chosen[app] = selected
+        excluded = {"excluded": len(left_out)} if left_out else {}
         if refresh_bindings is None:
-            apps = sorted(chosen)[:MAX_HUB_APPS]
+            # A Work continuation prefers the exact account the person just selected.
+            # A different selection must never silently replace it, even at capacity.
+            if target and chosen.get(target[0], {}).get("id") != target[1]:
+                return [], {"loaded": 0, "error": "not_connected", **excluded}
+            apps = sorted(chosen, key=lambda app: (bool(target and target[0] != app), app))[
+                :MAX_HUB_APPS
+            ]
         else:
             apps = [
                 app
                 for app, expected in refresh_bindings.items()
                 if app in chosen and chosen[app]["id"] == expected
             ]
-        excluded = {"excluded": len(left_out)} if left_out else {}
         if not apps:
             return [], {"loaded": 0, **excluded, "allowance": listed.get("allowance")}
         key = client._key  # noqa: SLF001 - the cache belongs to one account.
@@ -436,7 +471,12 @@ def load_hub_catalogs(
             cache_key = (key, app, id_, scope, revision)
             with _cache_lock:
                 hit = _tools_cache.get(cache_key)
-            if hit and now() - hit[0] < _TOOLS_TTL_S:
+            # A deliberate recovery for one account must see schema and permission changes.
+            # Keep unrelated entries warm; an old schema never authorizes a call.
+            requested = (target and app == target[0]) or (
+                refresh_bindings and app == next(iter(refresh_bindings))
+            )
+            if hit and not requested and now() - hit[0] < _TOOLS_TTL_S:
                 catalog = hit[1]
             else:
                 listing = client.tools(app, connection_id=bound_id, timeout_s=_LOAD_TIMEOUT_S)

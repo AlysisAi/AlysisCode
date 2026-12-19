@@ -298,19 +298,6 @@ class HookDispatcher:
             payload=payload,
         )
 
-    def fire_stop(
-        self,
-        *,
-        cwd: Path,
-        active_workdir_relpath: str,
-        payload: dict[str, Any],
-    ) -> HookDispatchResult:
-        return self.fire_turn_complete(
-            cwd=cwd,
-            active_workdir_relpath=active_workdir_relpath,
-            payload=payload,
-        )
-
     def fire_notification(
         self,
         *,

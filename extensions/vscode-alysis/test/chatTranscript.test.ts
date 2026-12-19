@@ -16,7 +16,7 @@ test("unverified task completion remains terminal and does not become success", 
 
 test("repeated runner failures retain tool rows and show one setup action per job", () => {
   const transcript = new ChatTranscript();
-  const failure = "failed to connect to the docker API at npipe:////./pipe/docker_engine";
+  const failure = "Shell sandbox strict mode is enabled, but no usable backend is available";
   for (let sequence = 1; sequence <= 3; sequence++) {
     transcript.applyEvent(event({ sequence, job_id: "job-1", type: "tool_call_completed", payload: {
       call_id: `tool-${sequence}`, success: false, result_preview: failure
@@ -52,7 +52,7 @@ test("ordinary test failures and successful output do not show command setup rec
     call_id: "test-1", success: false, result_preview: "AssertionError: expected 2, got 3"
   } }));
   transcript.applyEvent(event({ sequence: 2, type: "tool_call_completed", payload: {
-    call_id: "read-1", success: true, result_preview: "failed to connect to the docker API"
+    call_id: "read-1", success: true, result_preview: "no usable backend is available"
   } }));
   assert.equal(transcript.state().items.filter((item) => item.kind === "error").length, 0);
 });
@@ -203,7 +203,7 @@ test("ChatTranscript keeps a legacy tool row when semantic activity is advertise
   transcript.applyEvent(event({
     sequence: 3,
     type: "tool_call_completed",
-    payload: { call_id: "verify-1", success: false, result_preview: "{\"exit_code\":1,\"error\":\"docker unavailable\"}" }
+    payload: { call_id: "verify-1", success: false, result_preview: "{\"exit_code\":1,\"error\":\"sandbox unavailable\"}" }
   }));
 
   const state = transcript.state();
@@ -212,7 +212,7 @@ test("ChatTranscript keeps a legacy tool row when semantic activity is advertise
   assert.equal(state.items[0].title, "verify_run");
   assert.equal(state.items[0].status, "failed");
   assert.equal(state.items[0].metadata?.tool_name, "verify_run");
-  assert.match(String(state.items[0].text), /docker unavailable/);
+  assert.match(String(state.items[0].text), /sandbox unavailable/);
 });
 
 test("ChatTranscript ignores late legacy events for a call a semantic activity already owns", () => {

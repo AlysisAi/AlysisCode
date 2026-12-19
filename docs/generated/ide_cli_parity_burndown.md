@@ -10,18 +10,18 @@ This report is generated from `docs/generated/ide_cli_parity_matrix.json` and th
 | --- | ---: |
 | `blocked_until_security_model` | 10 |
 | `experimental_with_gate` | 0 |
-| `implemented_in_bridge_only` | 48 |
-| `implemented_in_extension` | 309 |
+| `implemented_in_bridge_only` | 44 |
+| `implemented_in_extension` | 307 |
 | `intentionally_cli_only` | 52 |
 | `not_applicable_to_ide` | 28 |
 | `planned_for_protocol` | 0 |
 
 ## Source Inventory
 
-- Backend action metadata entries: 104
+- Backend action metadata entries: 103
 - CLI chat slash commands: 34
-- CLI commands and groups: 138
-- IDE bridge methods: 182
+- CLI commands and groups: 137
+- IDE bridge methods: 177
 - VS Code package/chat commands: 45
 - VS Code slash commands and aliases: 38
 
@@ -80,7 +80,7 @@ _No entries._
 
 - Surface: `ide_bridge_method`
 - Features: `chat.steer`, `chat.steer.take`
-- Rationale: Hosts add a user message to the running turn through the same steering inbox the TUI uses; the turn reads it at its next step and logs steer_message_delivered with the text. chat.steer.take returns messages a finished turn did not read so the host can send them next. Refused without a running turn and on sensitive (Computer Use) sessions.
+- Rationale: Hosts add a user message to the running turn through the same steering inbox the TUI uses; the turn reads it at its next step and logs steer_message_delivered with the text. chat.steer.take returns messages a finished turn did not read so the host can send them next. Refused without a running turn.
 - Bridge-only rationale: The backend and typed client are complete; the Alysis Code desktop app is the first host to use them. A VS Code steering control belongs to a later frontend wave.
 
 ### ide.methods.feedback_delivery
@@ -103,13 +103,6 @@ _No entries._
 - Features: `stdio-jsonl`
 - Rationale: IDE Protocol v1 transport is newline-delimited JSON over stdio; the extension consumes this protocol and must not scrape terminal output.
 - Bridge-only rationale: Transport selection is an internal extension/backend contract and is not exposed as a VS Code command, slash route, tree route, or Cockpit action.
-
-### ide.methods.desktop_host_responses
-
-- Surface: `ide_bridge_method`
-- Features: `browser_start.respond`, `computer.respond`, `computer_start_resolved.respond`, `task_budget.respond`
-- Rationale: Capability-negotiated responses from the trusted Alysis Code desktop host for browser start, Computer Use, resolved application start and per-turn task budgets.
-- Bridge-only rationale: The desktop owns these private media, approval and budget boundaries. VS Code does not negotiate or implement the desktop host capability; these methods are intentionally excluded from its typed client coverage, while bridge dispatch and protocol documentation remain required.
 
 ### ide.methods.composer_catalog
 
@@ -201,7 +194,7 @@ _No entries._
 ### cli.commands.extension_workflows
 
 - Surface: `cli_command`
-- Features: `chat`, `config show`, `config set`, `conventions list`, `conventions render`, `doctor`, `ext disable`, `ext enable`, `ext info`, `ext install`, `ext list`, `ext search`, `ext uninstall`, `hooks disable`, `hooks doctor`, `hooks effective`, `hooks enable`, `hooks init`, `hooks list`, `hooks test`, `hooks trace`, `hooks trust`, `hooks untrust`, `ide-bridge health`, `mcp auth logout`, `mcp auth status`, `mcp prompts get`, `mcp prompts list`, `mcp status`, `profile add`, `profile convert`, `profile list`, `profile preset`, `profile presets`, `profile remove`, `profile rename`, `profile show`, `profile use`, `report create`, `run`, `sandbox doctor`, `sandbox pull`, `sandbox setup`, `sessions list`, `sessions score`, `sessions show`, `sessions usage`, `skill create`, `skill disable`, `skill enable`, `skill info`, `skill init`, `skill install`, `skill list`, `skill remove`, `skill uninstall`, `skill validate`, `tool info`, `tool list`, `tool trust`, `tool untrust`, `tools`, `update check`
+- Features: `chat`, `config show`, `config set`, `conventions list`, `conventions render`, `doctor`, `ext disable`, `ext enable`, `ext info`, `ext install`, `ext list`, `ext search`, `ext uninstall`, `hooks disable`, `hooks doctor`, `hooks effective`, `hooks enable`, `hooks init`, `hooks list`, `hooks test`, `hooks trace`, `hooks trust`, `hooks untrust`, `ide-bridge health`, `mcp auth logout`, `mcp auth status`, `mcp prompts get`, `mcp prompts list`, `mcp status`, `profile add`, `profile convert`, `profile list`, `profile preset`, `profile presets`, `profile remove`, `profile rename`, `profile show`, `profile use`, `report create`, `run`, `sandbox doctor`, `sandbox setup`, `sessions list`, `sessions score`, `sessions show`, `sessions usage`, `skill create`, `skill disable`, `skill enable`, `skill info`, `skill init`, `skill install`, `skill list`, `skill remove`, `skill uninstall`, `skill validate`, `tool info`, `tool list`, `tool trust`, `tool untrust`, `tools`, `update check`
 - Rationale: These CLI workflows have typed VS Code command, Cockpit, slash, grouped backend-action, health, session, sandbox doctor, or management equivalents and do not require terminal-output scraping.
 
 ### cli.command.mcp_auth_login
@@ -219,7 +212,7 @@ _No entries._
 ### ide.methods.extension_backed
 
 - Surface: `ide_bridge_method`
-- Features: `approval.respond`, `artifact.list`, `artifact.read`, `chat.send`, `getCapabilities`, `health`, `initialize`, `job.status`, `config.get`, `config.set`, `config.schema`, `config.validate`, `doctor.summary`, `doctor.providers`, `doctor.providers.live`, `doctor.bundle`, `profile.list`, `profile.show`, `profile.add`, `profile.remove`, `profile.use`, `profile.rename`, `profile.presets`, `profile.preset`, `profile.convert`, `session.show`, `session.score`, `tools.catalog`, `tool.list`, `tool.info`, `tool.trust`, `tool.untrust`, `skill.list`, `skill.info`, `skill.init`, `skill.validate`, `skill.install`, `skill.enable`, `skill.disable`, `skill.remove`, `report.create`, `mcp.status`, `mcp.prompts.list`, `mcp.prompts.get`, `mcp.auth.status`, `mcp.auth.logout`, `hooks.list`, `hooks.doctor`, `hooks.trace`, `hooks.test`, `hooks.trust`, `hooks.untrust`, `hooks.init`, `hooks.effective`, `hooks.enable`, `hooks.disable`, `conventions.list`, `conventions.render`, `ext.search`, `ext.list`, `ext.info`, `ext.install`, `ext.uninstall`, `ext.enable`, `ext.disable`, `run.start`, `session.cancel`, `session.clear`, `session.compact`, `session.context`, `session.create`, `session.getEvents`, `session.history`, `session.images.list`, `session.images.add`, `session.images.clear`, `session.list`, `session.resume`, `session.setActiveWorkdir`, `session.setMode`, `session.setModel`, `session.setProfile`, `session.setStream`, `session.status`, `session.usage`, `sandbox.doctor`, `sandbox.setup`, `sandbox.pull`, `update.check`, `session.modelInfo`, `session.subagents.setEnabled`, `session.subagents.status`, `session.trace.status`, `session.trace.setLevel`, `session.trace.listEvents`, `session.trace.readArtifact`, `session.trace.clear`, `session.terminals.list`, `session.terminals.show`, `session.terminals.kill`, `session.terminals.clear`, `session.fork`
+- Features: `approval.respond`, `artifact.list`, `artifact.read`, `chat.send`, `getCapabilities`, `health`, `initialize`, `job.status`, `config.get`, `config.set`, `config.schema`, `config.validate`, `doctor.summary`, `doctor.providers`, `doctor.providers.live`, `doctor.bundle`, `profile.list`, `profile.show`, `profile.add`, `profile.remove`, `profile.use`, `profile.rename`, `profile.presets`, `profile.preset`, `profile.convert`, `session.show`, `session.score`, `tools.catalog`, `tool.list`, `tool.info`, `tool.trust`, `tool.untrust`, `skill.list`, `skill.info`, `skill.init`, `skill.validate`, `skill.install`, `skill.enable`, `skill.disable`, `skill.remove`, `report.create`, `mcp.status`, `mcp.prompts.list`, `mcp.prompts.get`, `mcp.auth.status`, `mcp.auth.logout`, `hooks.list`, `hooks.doctor`, `hooks.trace`, `hooks.test`, `hooks.trust`, `hooks.untrust`, `hooks.init`, `hooks.effective`, `hooks.enable`, `hooks.disable`, `conventions.list`, `conventions.render`, `ext.search`, `ext.list`, `ext.info`, `ext.install`, `ext.uninstall`, `ext.enable`, `ext.disable`, `run.start`, `session.cancel`, `session.clear`, `session.compact`, `session.context`, `session.create`, `session.getEvents`, `session.history`, `session.images.list`, `session.images.add`, `session.images.clear`, `session.list`, `session.resume`, `session.setActiveWorkdir`, `session.setMode`, `session.setModel`, `session.setProfile`, `session.setStream`, `session.status`, `session.usage`, `sandbox.doctor`, `sandbox.setup`, `update.check`, `session.modelInfo`, `session.subagents.setEnabled`, `session.subagents.status`, `session.trace.status`, `session.trace.setLevel`, `session.trace.listEvents`, `session.trace.readArtifact`, `session.trace.clear`, `session.terminals.list`, `session.terminals.show`, `session.terminals.kill`, `session.terminals.clear`, `session.fork`
 - Rationale: These IDE Protocol v1 methods are documented, advertised by health.py, and consumed by VS Code feature gates, controllers, or typed bridge-client methods.
 
 ### ide.method.host_action_respond

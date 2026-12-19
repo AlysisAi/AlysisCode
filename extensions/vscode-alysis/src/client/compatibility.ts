@@ -14,7 +14,7 @@ export const SUPPORTED_IDE_PROTOCOL_VERSIONS = [PROTOCOL_VERSION] as const;
  * upgrade hint, while hard feature availability is decided per method by capability negotiation.
  * Bump it together with the extension release, and keep `docs/architecture.md` in step.
  */
-export const MIN_RECOMMENDED_ALYSIS_CLI_VERSION = "0.18.7";
+export const MIN_RECOMMENDED_ALYSIS_CLI_VERSION = "0.18.8";
 export const CLI_INSTALL_COMMAND = "pipx install alysis-code";
 export const CLI_UPGRADE_COMMAND = "pipx upgrade alysis-code";
 export const SETUP_GUIDE_URL = "https://github.com/AlysisAi/AlysisCode#install";
@@ -93,7 +93,7 @@ export const MANAGE_CONFIG_METHODS = ["config.get", "config.set", "config.schema
 export const MANAGE_PROFILES_METHODS = ["profile.list", "profile.show", "profile.use"] as const;
 export const MANAGE_SESSIONS_METHODS = ["session.show", "session.usage", "session.score"] as const;
 export const DOCTOR_METHODS = ["doctor.summary", "doctor.providers", "doctor.bundle"] as const;
-export const SANDBOX_METHODS = ["sandbox.doctor", "sandbox.setup", "sandbox.pull"] as const;
+export const SANDBOX_METHODS = ["sandbox.doctor", "sandbox.setup"] as const;
 export const TOOLS_METHODS = ["tools.catalog", "tool.list", "tool.info"] as const;
 export const SKILLS_METHODS = ["skill.list", "skill.info"] as const;
 export const HOOKS_METHODS = ["hooks.list", "hooks.effective"] as const;

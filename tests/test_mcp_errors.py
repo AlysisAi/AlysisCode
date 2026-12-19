@@ -22,8 +22,6 @@ from alysis_code.mcp.errors import (
     McpTimeoutError,
     McpTokenStoreError,
     McpTokenStoreUnavailableError,
-    McpTransportError,
-    is_retryable_mcp_error,
 )
 from alysis_code.mcp.jsonrpc import JsonRpcProtocolError
 from alysis_code.mcp.oauth import (
@@ -201,28 +199,4 @@ def test_concrete_error_codes_match_specific_failure_class() -> None:
     )
     assert (
         McpOAuthConfigError("bad config", server_id="alpha").error_code == "mcp_oauth_config_error"
-    )
-
-
-def test_is_retryable_mcp_error_honors_category_and_side_effect_safety() -> None:
-    assert is_retryable_mcp_error(RuntimeError("plain"), side_effect_free=True) is False
-    assert is_retryable_mcp_error(McpTransportError("timeout"), side_effect_free=False) is False
-    assert is_retryable_mcp_error(McpTransportError("timeout"), side_effect_free=True) is True
-    assert is_retryable_mcp_error(McpHttpTransportTimeoutError("timeout"), side_effect_free=True)
-    assert is_retryable_mcp_error(McpConfigError("bad config"), side_effect_free=True) is False
-    assert is_retryable_mcp_error(McpPolicyError("blocked"), side_effect_free=True) is False
-    assert is_retryable_mcp_error(McpProtocolError("bad json"), side_effect_free=True) is False
-    assert is_retryable_mcp_error(McpAuthError("login required"), side_effect_free=True) is False
-    assert is_retryable_mcp_error(McpCancellationError("cancelled"), side_effect_free=True) is False
-    assert (
-        is_retryable_mcp_error(McpResourceLimitError("too large"), side_effect_free=True) is False
-    )
-    assert (
-        is_retryable_mcp_error(McpNotSupportedError("unsupported"), side_effect_free=True) is False
-    )
-    assert (
-        is_retryable_mcp_error(
-            McpHttpTransportSessionExpiredError("expired"), side_effect_free=True
-        )
-        is False
     )

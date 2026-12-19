@@ -701,14 +701,19 @@ def _suggest_chat_command(raw_command: str) -> str | None:
 
 
 def _rebuild_session_tools_for_mode(*, session: Any, mode: str) -> None:
-    if getattr(session, "has_exclusive_tool_surface", False) or getattr(
-        session, "sensitive_media", False
-    ):
+    if getattr(session, "has_exclusive_tool_surface", False):
         return
     coordinator_holder: dict[str, Any] = {}
     scheduler_holder: dict[str, Any] = {}
     availability_holder: dict[str, Any] = {}
+    from ...agent.session import prepare_session_execution
+
+    # Where commands run changes with the mode, together with the tools that start them.
+    execution = prepare_session_execution(session, mode)
     build_kwargs = _session_build_tools_kwargs(session=session, mode=mode)
+    build_kwargs["cfg"] = execution.cfg
+    build_kwargs["shell_runner"] = execution.shell_runner
+    build_kwargs["shell_environment"] = execution.shell_environment
     build_kwargs["subagent_coordinator_sink"] = lambda coordinator: coordinator_holder.__setitem__(
         "coordinator", coordinator
     )
@@ -750,6 +755,7 @@ def _rebuild_session_tools_for_mode(*, session: Any, mode: str) -> None:
     )
     replacement_scheduler = scheduler_holder.get("scheduler", previous_scheduler)
     replacement_availability = availability_holder["snapshot"]
+    execution.adopt(session)
     session.tools = tools
     session.tool_list = tool_list
     session.tool_availability_snapshot = replacement_availability
@@ -808,16 +814,13 @@ def _session_build_tools_kwargs(*, session: Any, mode: str) -> dict[str, Any]:
         "shell_runner": getattr(session, "shell_runner", None),
         "shell_environment": getattr(session, "shell_environment", None),
         "terminal_manager": getattr(session, "terminal_manager", None),
+        # Without it every background service call fails after the first rebuild.
+        "durable_service_manager": getattr(session, "durable_service_manager", None),
         # Carried across tool rebuilds for the same reason as the process-group
         # registry: the rewrite guard is per-run and fires once per file, so
         # dropping it here would silently stop warning for the rest of the
         # session and would forget which files it had already warned about.
         "edit_discipline": getattr(session, "edit_discipline", None),
-        # Carried for the same reason again: the registry is what remembers
-        # which durable services this run started, so dropping it would leave
-        # the finalization liveness check blind to every service started before
-        # the rebuild and silently stop reporting a dead one.
-        "persistent_service_registry": getattr(session, "persistent_service_registry", None),
         "verification_enabled": bool(getattr(session, "verification_enabled", True)),
         "authoritative_verification_commands": (
             list(authoritative_verification_commands)

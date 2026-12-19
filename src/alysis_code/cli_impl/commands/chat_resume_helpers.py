@@ -9,6 +9,7 @@ from ...agent.steering import build_steer_messages
 from ...internal_artifacts import mark_message_internal
 from ...safety.subagent_report import sanitize_subagent_report
 from ...llm.metadata import RESUME_CONTEXT_MESSAGE_KEY
+from ..permission_modes import DEFAULT_PERMISSION_MODE, PERMISSION_MODE_LABELS
 from .cli_common import *
 
 _RECORD_ONLY_EVENT_TYPES = frozenset({"finish_evidence"})
@@ -101,13 +102,6 @@ def _restore_compacted_subagent_completion(message: dict[str, Any]) -> dict[str,
             "runs are unavailable; check current source and workspace state for the needed evidence."
         ),
     }
-
-
-def _format_session_mtime(mtime: float) -> str:
-    try:
-        return datetime.fromtimestamp(float(mtime)).strftime("%Y-%m-%d %H:%M")
-    except Exception:  # noqa: BLE001
-        return "-"
 
 
 def _utc_now_iso() -> str:
@@ -227,18 +221,6 @@ def _resolve_session_summary_model(*, session: Any, cfg: AppConfig) -> str:
     if current_model:
         return current_model
     return str(getattr(cfg, "model", "") or "").strip()
-
-
-def _resolve_session_summary_base_url(cfg: AppConfig) -> str:
-    env_base_url = str(env_get("ALYSIS_SESSION_SUMMARY_BASE_URL") or "").strip()
-    if env_base_url:
-        return env_base_url.rstrip("/")
-    raw_cfg_base_url = cfg.extra_fields.get("session_summary_base_url")
-    if isinstance(raw_cfg_base_url, str):
-        normalized_cfg_base_url = raw_cfg_base_url.strip()
-        if normalized_cfg_base_url:
-            return normalized_cfg_base_url.rstrip("/")
-    return cfg.base_url.rstrip("/")
 
 
 def _normalize_generated_session_summary(raw_value: Any) -> str:
@@ -603,19 +585,6 @@ def _chat_resume_display_rows(*, sessions: list[SessionInfo]) -> list[_ResumeSes
                 when_label=_resume_when_label(dt=dt, now=now),
                 group_label=_resume_group_label(dt=dt, now=now),
                 recency_style=_resume_recency_style(dt=dt, now=now),
-            )
-        )
-    return rows
-
-
-def _chat_resume_rows(*, sessions: list[SessionInfo]) -> list[tuple[str, str, str]]:
-    rows: list[tuple[str, str, str]] = []
-    for item in _chat_resume_display_rows(sessions=sessions):
-        rows.append(
-            (
-                item.session_id,
-                f"{item.index})",
-                item.preview,
             )
         )
     return rows
@@ -1579,7 +1548,6 @@ def _build_chat_resume_context_message(path: Path) -> str | None:
         lines.extend(
             [
                 "session:",
-                f"- mode: {_compact_chat_resume_context_text(session_meta.get('mode'), max_chars=80)}",
                 f"- model: {_compact_chat_resume_context_text(session_meta.get('model'), max_chars=120)}",
                 "- workspace_root: "
                 + _compact_chat_resume_context_text(
@@ -1737,6 +1705,33 @@ def _load_chat_resume_runtime_settings(path: Path) -> dict[str, Any]:
             if normalized in {"off", "compact", "full"}:
                 trace_level = normalized
     return {"stream": stream, "trace_level": trace_level}
+
+
+def _load_chat_resume_permission_mode(path: Path) -> str:
+    """The mode a reopened chat starts in: the last one chosen in it, as in the desktop app.
+
+    Full access is granted to a running chat and never kept, so a chat that had it comes back
+    in the mode it had before.
+    """
+
+    mode = DEFAULT_PERMISSION_MODE
+    for event in read_session_events(path):
+        payload = event.get("payload") if isinstance(event, dict) else None
+        if not isinstance(payload, dict):
+            continue
+        if event.get("type") == "session_start":
+            chosen = payload.get("mode")
+        elif (
+            event.get("type") == "session_setting_changed"
+            and payload.get("setting") == "permission_mode"
+        ):
+            chosen = payload.get("value")
+        else:
+            continue
+        normalized = str(chosen or "").strip().lower()
+        if normalized in PERMISSION_MODE_LABELS and normalized != "fullaccess":
+            mode = normalized
+    return mode
 
 
 def _load_chat_resume_active_workdir_relpath(path: Path) -> str | None:

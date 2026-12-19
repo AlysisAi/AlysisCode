@@ -17,8 +17,8 @@ environment, and makes `alysis` available in the current terminal. Other open te
 may need a restart. It needs no administrator access or existing Python/pipx.
 Read [install.ps1](../scripts/install.ps1) before running it if you prefer.
 
-Native Windows needs a running Docker Desktop backend for sandboxed commands.
-WSL can use Linux Bubblewrap or Docker integration. Keep their installations separate.
+Native Windows uses the bundled native sandbox for commands; WSL uses Linux Bubblewrap.
+Keep their installations separate.
 
 ### Linux, macOS, and WSL
 
@@ -41,7 +41,7 @@ Run either installer again to upgrade. Optional environment variables:
   still updates the current process so you can use the CLI immediately.
 
 Native Windows x64 releases include the signed native sandbox and select it by
-default. Neither Docker nor the Desktop app is required. Install a release
+default. The Desktop app is not required. Install a release
 containing this change with `uv tool install --python 3.12 --link-mode copy
 alysis-code`, or use pipx or the standalone executable. The copy option avoids
 shared package-cache hardlinks in the contained Python worker. See
@@ -49,14 +49,16 @@ shared package-cache hardlinks in the contained Python worker. See
 `alysis sandbox doctor --smoke` in the installed environment.
 
 The native sandbox runs PowerShell commands. Explicit Full access uses the
-Windows host runner with `cmd.exe` semantics. WSL uses Linux Bubblewrap or a
-configured Docker integration; keep Windows and Linux environments separate.
+Windows host runner with `cmd.exe` semantics. WSL uses Linux Bubblewrap; keep
+Windows and Linux environments separate.
 Provider login and clipboard adapters use the environment where Alysis runs.
 
 ### Existing pipx users and manual installation
 
-Python 3.11 or newer is required for manual installation. If pipx already manages
-Alysis, use `pipx upgrade alysis-code` or `alysis update`. The installers
+Python 3.12 or newer is required for manual installation. With an older Python, such as
+Debian 12's 3.11, pip finds only the last release that supported it; use the installer
+above instead, which brings its own Python. If pipx already manages Alysis, use
+`pipx upgrade alysis-code` or `alysis update`. The installers
 report conflicting executables instead of overwriting a different installation.
 
 On native Windows with Python installed:
@@ -78,7 +80,7 @@ pipx install alysis-code
 
 On macOS, install pipx with `brew install pipx`, then run `pipx ensurepath`
 and `pipx install alysis-code`. Open a new terminal after `ensurepath`.
-If your default Python is older than 3.11, select a newer interpreter:
+If your default Python is older than 3.12, select a newer interpreter:
 
 ```bash
 brew install pipx
@@ -254,28 +256,23 @@ different workspace mid-session.
 
 ## Sandbox Setup
 
-Shell and verification commands run inside a sandbox by default, through Bubblewrap or Docker.
+Shell and verification commands run inside a sandbox by default: Seatbelt on macOS, the native
+sandbox on Windows, and Bubblewrap on Linux and WSL. macOS and Windows need nothing installed.
 
-On Linux and WSL, install Bubblewrap. Setup offers to run this for you when no sandbox is found:
+On Linux and WSL, install Bubblewrap. `alysis sandbox setup` runs this for you when no sandbox is
+found:
 
 ```bash
 sudo apt update && sudo apt install -y bubblewrap
 ```
 
-On macOS, or on Windows without WSL, install Docker Desktop, then prepare the image:
-
-```bash
-alysis sandbox setup
-alysis sandbox pull
-```
-
-Check either backend with:
+Check the sandbox with:
 
 ```bash
 alysis sandbox doctor --smoke
 ```
 
-See [Shell sandbox](shell_sandbox.md) for backend selection, production image pinning, and troubleshooting.
+See [Shell sandbox](shell_sandbox.md) for backend selection, production settings, and troubleshooting.
 
 ## Images And Tools
 

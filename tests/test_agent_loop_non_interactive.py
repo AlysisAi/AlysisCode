@@ -72,9 +72,7 @@ def test_non_interactive_auto_blocks_sensitive_shell_confirmation(tmp_path: Path
         yes=False,
         non_interactive=True,
     )
-    with pytest.raises(
-        AgentRuntimeError, match="Git remote writes require a separate person approval"
-    ):
+    with pytest.raises(AgentRuntimeError, match="This sends changes to a remote Git repository"):
         tools["shell_run"].run({"cmd": "git push origin main"})
 
 
@@ -93,9 +91,7 @@ def test_fullaccess_mode_still_requires_person_approval_for_unknown_effects(tmp_
         shell_runner=_Runner(),
     )
 
-    with pytest.raises(
-        AgentRuntimeError, match="Unresolved command effects require a separate person approval"
-    ):
+    with pytest.raises(AgentRuntimeError, match="Alysis can't tell everything this command does"):
         tools["shell_run"].run({"cmd": "rm -rf /definitely-not-a-real-path-for-tests"})
 
 

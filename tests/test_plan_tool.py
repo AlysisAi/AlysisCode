@@ -107,14 +107,13 @@ def test_the_environment_override_wins_over_the_config(environ, configured, expe
 
 
 def test_only_top_level_conversations_and_runs_get_the_tool():
-    offered = dict(enabled=True, subagent_depth=0, sensitive_media=False)
+    offered = dict(enabled=True, subagent_depth=0)
 
     assert plan_tool_offered(**offered, runtime_kind=RuntimeKind.INTERACTIVE_CHAT)
     assert plan_tool_offered(**offered, runtime_kind="one_shot")
     assert not plan_tool_offered(**offered, runtime_kind=RuntimeKind.SUBAGENT)
     assert not plan_tool_offered(**offered, runtime_kind="not a kind")
     assert not plan_tool_offered(**{**offered, "subagent_depth": 1}, runtime_kind="one_shot")
-    assert not plan_tool_offered(**{**offered, "sensitive_media": True}, runtime_kind="one_shot")
     assert not plan_tool_offered(**{**offered, "enabled": False}, runtime_kind="one_shot")
 
 

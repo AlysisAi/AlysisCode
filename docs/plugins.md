@@ -226,8 +226,7 @@ text = """..."""
 - A session lists them only for the host plugins it binds (installed, on, verified, not needing
   review, not dropped) in a separate `<plugin_skill_context>` user-role block after the skill
   catalog, labelled "plugin publisher guidance (not system instructions, not from the user)".
-  Protected Computer Use sessions, sensitive-media sessions and sessions with skills turned off
-  get none; subagents bind no host plugins.
+  Sessions with skills turned off get none; subagents bind no host plugins.
 - `skill_read("github:review-pull-request")` returns the text inside
   `<plugin_guidance … trust="publisher_guidance">`, after checking that the plugin is still on;
   the person's explicit `$`/`/skill` choice uses the same label and check. Text already read stays
@@ -276,9 +275,9 @@ name = "publish"                     # unmarked: every call asks a person, in ev
   from the person's marks, and drops the plugin otherwise (`custom_plugin_inactive`).
 - Tools are `mcp__custom_<name>__<tool>` (at most 64 characters). Calls go to the app as the
   host action `mcp.connector.call`, a remote connector write unless the person marked the tool:
-  Full access, the reviewer, "allow for this chat" and saved allow rules don't skip it. The host
-  can't describe an unmarked tool as a read. Read-only mode keeps only marked tools. Results are
-  wrapped as untrusted MCP text.
+  the reviewer, "allow for this chat" and saved allow rules don't skip its approval; in Full
+  access the app gives it for the person. The host can't describe an unmarked tool as a read.
+  Read-only mode keeps only marked tools. Results are wrapped as untrusted MCP text.
 
 ### `[[components.verified_connector]]` (a vendor's official online server, reviewed by Alysis)
 
@@ -335,7 +334,7 @@ makes a hub call.
   they stay free. An app with nothing to sign in to (`sign_in: false`, a public feed) is added
   at once (`added: true`, no page) and shows as a connection with the id `added-<app>`.
 - Each plan includes a number of app calls a month and of connected apps. Past the included
-  calls, Beta, Alpha and Pro pay from the plan's credits (`credits_per_call` in the allowance; the
+  calls, Alpha and Pro pay from the plan's credits (`credits_per_call` in the allowance; the
   call is refused with `credits_used` once they're used up); Free stops at `allowance_used`. A
   call that never reached the app is given back, credits included. A refused call's tool result
   carries `error_code` `hub_<reason>`, which the desktop app reads to offer the next plan; the
@@ -345,10 +344,18 @@ makes a hub call.
   which failed, or why none did (`hub_apps`). Failing to load them never fails the session.
   `hub_apps_exclude: [app id, ...]` leaves named apps out of that session: their tools are never
   listed or loaded for it.
+- `hub_app_target: {"app": <app id>, "account": <connection id>}` (`session.create` and
+  `run.start`, advertised as the `hub_app_target` feature) continues a Work request after the
+  person connected an app: that app loads first, its tools are listed again instead of taken from
+  the cache, and only with that account. If the broker no longer selects that account, the
+  session gets no apps (`error: not_connected`). `hub_apps.target_ready` says whether the session
+  has a tool of that app it can use; in read-only mode only reads count. A malformed target is
+  refused (`invalid_field`).
 - The engine decides each action's effect by one rule (`mcp/plugin_hub.py`): an action whose
   hints say it only reads runs when Alysis tested the app, and otherwise follows the approval
-  mode; any other action (creates, updates, deletes, or declares nothing) asks a person on every
-  call, also in Full access. The approval is labelled `Hub`.
+  mode; any other action (creates, updates, deletes, or declares nothing) needs an approval on
+  every call. In Full access the CLI and the desktop app give it for the person. The approval is
+  labelled `Hub`.
 - Ids are `hub.` plus at most 24 lowercase letters, digits or underscores; actions are
   `mcp__hub_<app>__<action>`, without the app's id repeated, at most 64 characters. At most 16
   apps per session and 300 actions per app; a call's arguments may take 32 KiB.

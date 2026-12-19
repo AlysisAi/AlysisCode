@@ -62,13 +62,11 @@ _FAILED_EDIT_STAGNATION_TOOL_NAMES = {"fs_edit", "git_apply_patch", "fs_write"}
 _SHELL_TOOL_NAMES = {
     "shell_run",
     "shell_background",
-    "shell_service_start",
     "shell_service_status",
     "workspace_preview_start",
 }
 _SHELL_SERVICE_PROGRESS_TOOL_NAMES = {
     "shell_background",
-    "shell_service_start",
     "workspace_preview_start",
 }
 _UNEXECUTED_TOOL_CALL_MARKUP_MARKERS = (

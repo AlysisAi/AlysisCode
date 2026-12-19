@@ -13,8 +13,8 @@ The owl's tools are its computer's: the desktop tools (`computer_*`) and its bro
 (`browser_*`). The browser runs on the computer's own display, so a person watching sees the
 owl's browsing; no browser for an owl runs on the person's device. The person's own request
 permits the owl's input on the sites it leads to; the owl's engine reviews each step, and asks the
-person where it should, before the step reaches the computer. Websites' sign-ins last while the
-computer runs.
+person where it should, before the step reaches the computer. The owl's browser stays signed in
+to websites from one run of its computer to the next (see below).
 
 ## Starting the host
 
@@ -54,6 +54,13 @@ owner forces it. A computer nobody has used for `idle_seconds` is stopped.
 Stopping saves the computer's workspace (`/workspace`); it is restored the next time. If the host
 ends unexpectedly, work since the last save is not kept: the owl starts from its last save.
 
+A stop that saves also keeps the browser's website storage: its sign-ins, cookies, a site's
+"remember this device" and its record of a passed human check. The owl's next browser starts from
+it, so the owl stays signed in, also to sites a person signed in to in the owl's browser, and can
+use those sign-ins later without the person there. The host keeps it on the device, encrypted, in
+its own folder, never in the workspace or on the shelf. Deleting the owl (`DELETE /v1/owls/{owl}`)
+clears it. Storage that can't be read never stops the owl from browsing: its browser starts empty.
+
 ## The loopback API
 
 Every request carries `Authorization: Bearer <token>`. The host token allows everything. A
@@ -70,7 +77,7 @@ The id is the grant's id, as a turn's `grant` names it.
 | `GET /v1/owls/{owl}` | host | `state` (`off`, `waiting`, `starting`, `running`, `stopping`, `failed`), `held`, `control`. |
 | `POST /v1/owls/{owl}/start` | host | Start the computer now (for a person who opens it). |
 | `POST /v1/owls/{owl}/stop` `{"force": false}` | host | Stop it, saving its workspace. |
-| `DELETE /v1/owls/{owl}` | host | The owl is gone: stop without saving; remove its workspace and shelf. |
+| `DELETE /v1/owls/{owl}` | host | The owl is gone: stop without saving; remove its workspace, shelf and website storage. |
 | `POST /v1/owls/{owl}/grants` | host | `{"grant", "token"}` for one conversation. `DELETE /v1/grants/{grant}` revokes it. |
 | `POST /v1/owls/{owl}/turns` `{"grant": "<id>"}` | host | Begin a turn (`{"turn"}`); `grant` names the conversation whose MCP calls it makes. |
 | `DELETE /v1/turns/{turn}?cancelled=1` | host | End the turn; `cancelled` also stops its tool call still running. |

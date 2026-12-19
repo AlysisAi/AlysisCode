@@ -448,10 +448,13 @@ def resolve_model_protocol(
 
 
 def _finish_client(model_meta: ModelMeta, client: ChatClient, capability: object) -> ChatClient:
-    """Attach the trace dialect and the output limit the route declares for the model."""
+    """Attach the trace dialect, the output limit the route declares for the model, and
+    whether the model is declared to read text only."""
+    from .image_input import bind_image_input
     from .output_limit import bind_request_context, declared_output_limit
 
     bind_request_context(client, model_meta)
+    bind_image_input(client, model_meta)
     if getattr(client, "provider_key", None) == "alysis" and model_meta.plan_output_ceiling:
         client._plan_output_limit = client.model, model_meta.effective_max_output_tokens
     set_limit = getattr(client, "set_declared_output_limit", None)

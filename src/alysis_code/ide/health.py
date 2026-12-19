@@ -4,16 +4,6 @@ from typing import Any
 
 from .. import __version__
 from ..agent.steering import MAX_PENDING_STEER_MESSAGES, MAX_STEER_MESSAGE_CHARS
-from ..computer_use_platform_policy import (
-    CU_EVENTS,
-    CU_FEATURES,
-    CU_METHODS,
-    W11_EVENTS,
-    W11_FEATURES,
-    W11_METHODS,
-    computer_use_blocked,
-    mac_w7_computer_use_available,
-)
 from ..feedback_delivery import MAX_DESCRIPTION_CHARS, MAX_REQUEST_BYTES
 from ..host_actions import (
     HOST_ACTION_MAX_ARGUMENT_BYTES,
@@ -36,10 +26,6 @@ from .management_protocol import MANAGEMENT_FEATURES
 from .protocol import EXPLICIT_SKILL_INVOCATION, PROTOCOL_VERSION
 
 DEFAULT_APPROVAL_TIMEOUT_SECONDS = 300
-
-# Historical source switch retained for compatibility; LR-42 uses the actual
-# Mac W7 predicate at both advertisement and admission, never this cached flag.
-COMPUTER_USE_START_RESOLVED_ENABLED = False
 
 SUPPORTED_METHODS = (
     "initialize",
@@ -117,10 +103,6 @@ SUPPORTED_METHODS = (
     "permission.session.revoke",
     "code.review.start",
     "code.review.result",
-    "browser_start.respond",
-    "computer_start_resolved.respond",
-    "computer.respond",
-    "task_budget.respond",
     "job.status",
     "session.list",
     "session.getEvents",
@@ -189,7 +171,6 @@ SUPPORTED_METHODS = (
     "doctor.bundle",
     "sandbox.doctor",
     "sandbox.setup",
-    "sandbox.pull",
     "update.check",
     "report.create",
     "mcp.status",
@@ -237,12 +218,6 @@ def capabilities_payload() -> dict[str, Any]:
         "events": sorted(
             {
                 *EVENT_REGISTRY,
-                "computer_use_request",
-                "computer_use_evidence",
-                "computer_use_attribution",
-                "task_budget_request",
-                "browser_start_request",
-                "computer_start_resolved_request",
                 "host_action_requested",
                 "host_action_cancelled",
                 "provider_request_phase",
@@ -251,8 +226,6 @@ def capabilities_payload() -> dict[str, Any]:
         "modes": list(SUPPORTED_MODES),
         "transport": "stdio-jsonl",
         "features": {
-            "computer_use_evidence": {"version": 1},
-            "computer_use_attribution_v1": {"supported": True, "version": 1},
             "project_folders": {"version": 1, "field": "project_folders", "scope": "turn"},
             "local_memory": {"version": 1, "field": "memory_scope", "scope": "turn"},
             "explicit_skill_invocation": dict(EXPLICIT_SKILL_INVOCATION),
@@ -275,20 +248,15 @@ def capabilities_payload() -> dict[str, Any]:
                 "events": ["reasoning_started", "reasoning_delta", "reasoning_ended"],
                 "gated_by_trace_level": True,
                 "disabled_at_trace_level": "off",
-                "sensitive_sessions": False,
             },
             "typed_ide_context": context_capabilities(),
             "embedded_browser": {"version": 1, "interactions_version": 1},
             "open_panels": {"version": 1, "workspace_files": 1},
             "desktop_terminal": {"version": 1, "mutation_mode": "fullaccess"},
-            "user_questions": {
-                "version": 1,
-                "opt_in": "session.create.user_questions",
-                "sensitive_sessions": False,
-            },
+            "user_questions": {"version": 1, "opt_in": "session.create.user_questions"},
             "next_steps": {"version": 1, "opt_in": "session.create.next_steps"},
             # plan_updated events, when the engine's plan tool setting is on.
-            "plan": {"version": 1, "opt_in": "session.create.plan", "sensitive_sessions": False},
+            "plan": {"version": 1, "opt_in": "session.create.plan"},
             "desktop_session_controls": {
                 "version": 1,
                 "persistent_compaction": True,
@@ -329,6 +297,7 @@ def capabilities_payload() -> dict[str, Any]:
             # Apps of the catalog Alysis's server brokers (hub.<app>): a session that asks for
             # them (hub_apps) gets the signed-in account's connected apps, loaded and called by
             # the engine with the account's own key; `alysis apps --json` lists and connects them.
+            "hub_app_target": {"version": 1, "session_param": "hub_app_target"},
             "hub_apps": {
                 "version": 1,
                 "session_param": "hub_apps",
@@ -548,57 +517,6 @@ def capabilities_payload() -> dict[str, Any]:
             "workspace_fail_closed": True,
             "secret_redaction": True,
             "artifacts": True,
-            "task_budget": {
-                "supported": True,
-                "protocol_version": 1,
-                "request_event": "task_budget_request",
-                "response_method": "task_budget.respond",
-                "every_provider_attempt": True,
-                "absolute_deadline": True,
-                "transient_payloads": True,
-                "autonomous_steps_unchanged": True,
-                "scope": "sensitive_computer_use_builtin_provider_clients",
-                "custom_transports": False,
-                "auth_refresh": False,
-            },
-            "computer_interaction_v2": {"supported": True, "version": 2},
-            "computer_application_lifecycle_v1": {"supported": True, "version": 1},
-            "computer_window_selection_v1": {"supported": True, "version": 1},
-            "computer_observation_v1": {"supported": True, "version": 1, "ephemeral_images": True},
-            "computer_discovery_v1": {"supported": True, "version": 1, "host_issued_targets": True},
-            **(
-                {"computer_use_start_resolved_v1": {"supported": True, "version": 1}}
-                if mac_w7_computer_use_available()
-                else {}
-            ),
-            "browser_start_v1": {
-                "supported": True,
-                "protocol_version": 1,
-                "request_event": "browser_start_request",
-                "response_method": "browser_start.respond",
-                "tool": "browser_start",
-                "transient_payloads": True,
-            },
-            "computer_use_host": {
-                "supported": True,
-                "protocol_version": 1,
-                "request_event": "computer_use_request",
-                "response_method": "computer.respond",
-                "tools": ["computer_state", "computer_action", "computer_wait"],
-                "verification_tools": ["computer_verify"],
-                "file_tools": ["computer_download", "computer_file_status"],
-                "upload_tools": ["computer_upload", "computer_upload_status"],
-                "upload_remote_evidence_version": 1,
-                "upload_objective_evidence_version": 1,
-                "generic_tools_enabled": False,
-                "transient_payloads": True,
-                "vision_required": False,
-                "initial_image_required": False,
-                "host_images_optional": True,
-                "action_approval_preflight": 1,
-                "host_image_consumption_ack": True,
-                "response_modes": ["status_only", "host_sanitized_text"],
-            },
             "run_chat_options": {
                 "temperature": True,
                 "stream": True,
@@ -836,16 +754,6 @@ def capabilities_payload() -> dict[str, Any]:
             },
         },
     }
-    if not mac_w7_computer_use_available():
-        payload["methods"] = [m for m in payload["methods"] if m not in W11_METHODS]
-        payload["events"] = [e for e in payload["events"] if e not in W11_EVENTS]
-        for feature in W11_FEATURES:
-            payload["features"].pop(feature, None)
-    if computer_use_blocked():
-        payload["methods"] = [method for method in payload["methods"] if method not in CU_METHODS]
-        payload["events"] = [event for event in payload["events"] if event not in CU_EVENTS]
-        for feature in CU_FEATURES:
-            payload["features"].pop(feature, None)
     return payload
 
 

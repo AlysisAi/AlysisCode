@@ -12,13 +12,25 @@ from test_agent_loop_event_emission import (
     _ScriptedClient,
 )
 
-from alysis_code.agent.errors import AgentRuntimeError
+from alysis_code.agent import finish_evidence as finish_evidence_module
 from alysis_code.agent.finish_evidence import FinishEvidence
 from alysis_code.artifact_checks import ArtifactChecks
 from alysis_code.cli_impl.commands.chat_resume_helpers import (
     _build_chat_resume_context_message,
     _load_chat_resume_messages,
 )
+
+
+@pytest.fixture(autouse=True)
+def _snapshot_budget_independent_of_machine_speed(monkeypatch):
+    # Each snapshot runs git, whose speed depends on how busy the machine is. These tests check what
+    # the evidence says, so the budget is set far beyond any real snapshot; the budget tests below
+    # spend it explicitly instead of relying on how long git took.
+    monkeypatch.setattr(finish_evidence_module, "_BUDGET", 60.0)
+
+
+def _budget():
+    return finish_evidence_module._BUDGET
 
 
 @pytest.fixture
@@ -142,7 +154,7 @@ def test_current_xlsx(recorder):
 def test_nested_and_budget(recorder):
     recorder.note_turn_entry([], active_workdir_relpath="nested")
     check(recorder)
-    recorder.spent = 1
+    recorder.spent = _budget()
     record = finish(recorder)
     assert record["finish_facts"]["missing_named_paths"] is None
     assert record["snapshot_skipped"] and record["snapshot_ms"] is not None
@@ -187,25 +199,6 @@ def test_resume_excludes_record(tmp_path):
     for result in (_load_chat_resume_messages(p), _build_chat_resume_context_message(p)):
         assert result
         assert "finish_evidence" not in str(result) and "private-marker" not in str(result)
-
-
-def test_poisoned_start_records_exception_code(tmp_path):
-    session = _make_session(
-        root=tmp_path, client=_ScriptedClient([]), surface=_RecordingEventSurface()
-    )
-    session.sensitive_media = True
-    session.sensitive_session_poisoned = True
-    with closing(session), pytest.raises(AgentRuntimeError):
-        session.run_turn("unused")
-    events = [
-        e["payload"] for e in session.store.events_snapshot() if e["type"] == "finish_evidence"
-    ]
-    assert len(events) == 1
-    assert events[0]["finish"] == {
-        "status": "exception",
-        "exception_type": "AgentRuntimeError",
-        "error_code": "poisoned_session",
-    }
 
 
 def test_file_counts_before_cap_and_parse_fact(recorder):
@@ -284,7 +277,9 @@ def test_many_checks_reuse_and_finish_reservation(recorder):
     )
     assert result == 42 and touched == []
     (post,) = snapshots
-    recorder.spent = 0.68
+    # The check-time half of the budget is used up, so checks can only use the snapshots the tool
+    # supplied; the finish still has its reserved share.
+    recorder.spent = _budget() * 0.75
     for i in range(30):
         recorder.note_tool_effect(
             tool_name="verify_run",
@@ -339,7 +334,7 @@ def test_project_applies_to_observed_changes_without_gate(tmp_path):
 
 
 def test_reserved_finish_after_intermediate_budget_is_exhausted(recorder):
-    recorder.spent = 0.5
+    recorder.spent = _budget() * 0.55
     check(recorder)
     assert recorder.last_check is None
     result = finish(recorder)

@@ -37,8 +37,6 @@ from alysis_code.agent.turn_contract import (
     assess_expectations,
     build_advisory_completion_summary,
     build_unconfirmed_expectations_marker,
-    coerce_advisory_reason,
-    coerce_expectation_disposition,
     match_expectation_evidence,
     resolve_advisory_completion,
 )
@@ -666,20 +664,6 @@ def test_advisory_summary_surfaces_reason_and_explanation() -> None:
     # The agent's own explanation, in plain words; the machine reason label is not shown.
     assert summary == "\n\n---\nNo files were changed: the bug does not reproduce locally."
     assert "cannot_reproduce" not in summary
-
-
-def test_coerce_advisory_reason_valid_and_invalid() -> None:
-    assert (
-        coerce_advisory_reason("out_of_scope_request")
-        == AdvisoryCompletionReason.OUT_OF_SCOPE_REQUEST
-    )
-    assert coerce_advisory_reason("not_a_reason") is None
-    assert coerce_advisory_reason(None) is None
-
-
-def test_coerce_expectation_disposition_valid_and_invalid() -> None:
-    assert coerce_expectation_disposition("superseded") == ExpectationDisposition.SUPERSEDED
-    assert coerce_expectation_disposition("bogus") is None
 
 
 # ---------------------------------------------------------------------------

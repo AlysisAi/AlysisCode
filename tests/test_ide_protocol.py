@@ -6,12 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from alysis_code.approval_scope import (
-    exact_command_scope,
-    exact_file_set_scope,
-)
 from alysis_code.ide import management_protocol
-from alysis_code.ide.approvals import ApprovalBroker
 from alysis_code.ide.artifacts import ArtifactRoot, ArtifactStore
 from alysis_code.ide.event_stream import (
     EventContext,
@@ -28,8 +23,6 @@ from alysis_code.ide.protocol import (
 )
 from alysis_code.surface.events import MessageDelta, ToolCallStarted
 from alysis_code.surface.types import (
-    ApprovalDecision,
-    ApprovalRequest,
     SubagentEndEvent,
     SubagentStartEvent,
     ToolEndEvent,
@@ -140,7 +133,6 @@ def test_capabilities_advertise_management_methods_and_trust_flags() -> None:
         "tool.trust",
         "skill.install",
         "doctor.bundle",
-        "sandbox.pull",
         "update.check",
         "report.create",
         "mcp.status",
@@ -155,6 +147,7 @@ def test_capabilities_advertise_management_methods_and_trust_flags() -> None:
     ):
         assert method in methods
     assert "hooks.watch" not in methods
+    assert "sandbox.pull" not in methods
 
     management = capabilities["features"]["management"]
     assert management["methods"]["config.get"]["mutates"] is False
@@ -719,263 +712,3 @@ def test_artifact_store_list_is_bounded(tmp_path) -> None:
 
     assert listed["truncated"] is True
     assert len(listed["artifacts"]) == 2
-
-
-def test_approval_broker_downgrades_unscoped_shell_session_allowance() -> None:
-    broker = ApprovalBroker(timeout_seconds=1)
-    emitted: list[object] = []
-
-    thread, decisions, first_event = _start_approval_request(
-        broker,
-        ApprovalRequest(kind="shell_run", reason="run", preview="echo hi", command="echo hi"),
-        emitted,
-    )
-    response = broker.resolve(
-        session_id="session-1",
-        approval_id=first_event.approval_id or first_event.prompt_id,
-        allow=True,
-        allow_for_session=True,
-    )
-    thread.join(timeout=1.0)
-
-    assert decisions == [ApprovalDecision(allow=True, allow_for_session=False)]
-    assert response["allow_for_session"] is False
-    assert response["allow_for_session_supported"] is False
-    assert "exact safe scope" in str(response["allow_for_session_warning"])
-
-    thread, decisions, second_event = _start_approval_request(
-        broker,
-        ApprovalRequest(kind="shell_run", reason="run again", preview="echo hi", command="echo hi"),
-        emitted,
-        start_index=len(emitted),
-    )
-    assert second_event.approval_id != first_event.approval_id
-    broker.resolve(
-        session_id="session-1",
-        approval_id=second_event.approval_id or second_event.prompt_id,
-        allow=False,
-        allow_for_session=False,
-    )
-    thread.join(timeout=1.0)
-    assert decisions == [ApprovalDecision(allow=False, allow_for_session=False)]
-
-
-def test_approval_broker_fs_write_session_allowance_requires_exact_file_scope() -> None:
-    broker = ApprovalBroker(timeout_seconds=1)
-    emitted: list[object] = []
-    request = ApprovalRequest(
-        kind="fs_write",
-        reason="write",
-        preview="write a.txt",
-        files=["a.txt"],
-    )
-    thread, decisions, event = _start_approval_request(broker, request, emitted)
-
-    response = broker.resolve(
-        session_id="session-1",
-        approval_id=event.approval_id or event.prompt_id,
-        allow=True,
-        allow_for_session=True,
-    )
-    thread.join(timeout=1.0)
-
-    assert decisions == [ApprovalDecision(allow=True, allow_for_session=False)]
-    assert response["allow_for_session"] is False
-    assert event.allow_for_session_supported is False
-
-
-def test_approval_broker_exact_command_hash_allows_only_same_command() -> None:
-    broker = ApprovalBroker(timeout_seconds=1)
-    emitted: list[object] = []
-    request = ApprovalRequest(
-        kind="shell_run",
-        reason="run",
-        preview="echo hi",
-        command="echo hi",
-        allow_for_session_scope=exact_command_scope("echo hi", kind="shell_run"),
-    )
-    thread, decisions, event = _start_approval_request(broker, request, emitted)
-    assert event.allow_for_session_supported is True
-    broker.resolve(
-        session_id="session-1",
-        approval_id=event.approval_id or event.prompt_id,
-        allow=True,
-        allow_for_session=True,
-    )
-    thread.join(timeout=1.0)
-    assert decisions == [ApprovalDecision(allow=True, allow_for_session=True)]
-
-    emitted_before = len(emitted)
-    auto_decision = broker.request(
-        session_id="session-1",
-        request=request,
-        emit_event=emitted.append,
-    )
-    assert auto_decision == ApprovalDecision(allow=True, allow_for_session=True)
-    assert len(emitted) == emitted_before
-
-    different = ApprovalRequest(
-        kind="shell_run",
-        reason="run",
-        preview="echo bye",
-        command="echo bye",
-        allow_for_session_scope=exact_command_scope("echo bye", kind="shell_run"),
-    )
-    thread, decisions, different_event = _start_approval_request(
-        broker,
-        different,
-        emitted,
-        start_index=len(emitted),
-    )
-    assert different_event.approval_id != event.approval_id
-    broker.resolve(
-        session_id="session-1",
-        approval_id=different_event.approval_id or different_event.prompt_id,
-        allow=False,
-        allow_for_session=False,
-    )
-    thread.join(timeout=1.0)
-    assert decisions == [ApprovalDecision(allow=False, allow_for_session=False)]
-
-
-def test_approval_broker_exact_file_set_allows_only_same_file_set() -> None:
-    broker = ApprovalBroker(timeout_seconds=1)
-    emitted: list[object] = []
-    request = ApprovalRequest(
-        kind="fs_write",
-        reason="write",
-        preview="write a",
-        files=["a.txt"],
-        allow_for_session_scope=exact_file_set_scope(["a.txt"], operation="fs_write"),
-    )
-    thread, decisions, event = _start_approval_request(broker, request, emitted)
-    broker.resolve(
-        session_id="session-1",
-        approval_id=event.approval_id or event.prompt_id,
-        allow=True,
-        allow_for_session=True,
-    )
-    thread.join(timeout=1.0)
-    assert decisions == [ApprovalDecision(allow=True, allow_for_session=True)]
-
-    emitted_before = len(emitted)
-    auto_decision = broker.request(
-        session_id="session-1",
-        request=request,
-        emit_event=emitted.append,
-    )
-    assert auto_decision == ApprovalDecision(allow=True, allow_for_session=True)
-    assert len(emitted) == emitted_before
-
-    different = ApprovalRequest(
-        kind="fs_write",
-        reason="write",
-        preview="write b",
-        files=["b.txt"],
-        allow_for_session_scope=exact_file_set_scope(["b.txt"], operation="fs_write"),
-    )
-    thread, decisions, different_event = _start_approval_request(
-        broker,
-        different,
-        emitted,
-        start_index=len(emitted),
-    )
-    broker.resolve(
-        session_id="session-1",
-        approval_id=different_event.approval_id or different_event.prompt_id,
-        allow=False,
-        allow_for_session=False,
-    )
-    thread.join(timeout=1.0)
-    assert decisions == [ApprovalDecision(allow=False, allow_for_session=False)]
-
-
-def test_approval_broker_clear_session_removes_all_retained_approvals() -> None:
-    broker = ApprovalBroker(timeout_seconds=1)
-    emitted: list[object] = []
-    request = ApprovalRequest(
-        kind="fs_write",
-        reason="write",
-        preview="write a",
-        files=["a.txt"],
-        allow_for_session_scope=exact_file_set_scope(["a.txt"], operation="fs_write"),
-    )
-    thread, _, event = _start_approval_request(broker, request, emitted)
-    broker.resolve(
-        session_id="session-1",
-        approval_id=event.approval_id or event.prompt_id,
-        allow=True,
-        allow_for_session=True,
-    )
-    thread.join(timeout=1.0)
-    assert broker._approvals
-    assert broker._session_allowances
-
-    broker.clear_session("session-1")
-
-    assert broker._approvals == {}
-    assert broker._session_allowances == set()
-
-
-def test_approval_scope_events_redact_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("ALYSIS_API_KEY", "scope-secret-value")
-    broker = ApprovalBroker(timeout_seconds=1)
-    emitted: list[object] = []
-    request = ApprovalRequest(
-        kind="fs_write",
-        reason="write scope-secret-value",
-        preview="write Bearer abcdefghijklmnop",
-        files=["scope-secret-value.txt"],
-        command="echo Authorization: Bearer abcdefghijklmnop",
-        metadata={"api_key": "scope-secret-value"},
-        allow_for_session_scope=exact_file_set_scope(
-            ["scope-secret-value.txt"],
-            operation="fs_write",
-        ),
-    )
-    thread, _, event = _start_approval_request(broker, request, emitted)
-    broker.resolve(
-        session_id="session-1",
-        approval_id=event.approval_id or event.prompt_id,
-        allow=True,
-        allow_for_session=True,
-    )
-    thread.join(timeout=1.0)
-
-    rendered = repr([item.to_dict() for item in emitted])
-    assert "scope-secret-value" not in rendered
-    assert "abcdefghijklmnop" not in rendered
-    assert "<redacted>" in rendered
-
-
-def _start_approval_request(
-    broker: ApprovalBroker,
-    request: ApprovalRequest,
-    emitted: list[object],
-    *,
-    start_index: int = 0,
-) -> tuple[threading.Thread, list[ApprovalDecision], object]:
-    decisions: list[ApprovalDecision] = []
-
-    def run() -> None:
-        decisions.append(
-            broker.request(
-                session_id="session-1",
-                request=request,
-                emit_event=emitted.append,
-            )
-        )
-
-    thread = threading.Thread(target=run)
-    thread.start()
-    event = _wait_for_approval_event(emitted, start_index=start_index)
-    return thread, decisions, event
-
-
-def _wait_for_approval_event(emitted: list[object], *, start_index: int = 0) -> object:
-    for _ in range(100):
-        for event in emitted[start_index:]:
-            if getattr(event, "kind", None) == "approval":
-                return event
-        threading.Event().wait(0.01)
-    raise AssertionError("timed out waiting for approval event")

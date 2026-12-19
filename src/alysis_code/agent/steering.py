@@ -155,18 +155,6 @@ class SteerInbox:
             self._signal_locked(reason="parent_steer")
         return normalized
 
-    def restore_front(self, messages: list[str]) -> None:
-        """Restore older drained messages ahead of any newer arrivals atomically."""
-        normalized = [clean for message in messages if (clean := _normalize_steer_message(message))]
-        if not normalized:
-            return
-        with self._lock:
-            self._messages.extendleft(reversed(normalized))
-            while len(self._messages) > MAX_PENDING_STEER_MESSAGES:
-                self._messages.popleft()
-                self._dropped += 1
-            self._signal_locked(reason="parent_steer")
-
     def snapshot(self) -> list[str]:
         """Read the pending batch without consuming any notes during a fit check."""
         with self._lock:

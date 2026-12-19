@@ -152,19 +152,11 @@ class ProtocolEventSurface(NoopSurface):
         semantic_activity_events: bool = False,
         stream_reset: bool = False,
         reasoning_trace_events: bool = False,
-        emit_transient: Callable[[dict[str, Any]], None] | None = None,
-        computer_use_evidence_version: int | None = None,
         emit_provider_request_phase: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self._base_context = context
         self._emit_message = emit
-        self._emit_transient = emit_transient
         self._emit_provider_request_phase = emit_provider_request_phase
-        self.computer_use_evidence_version = (
-            1
-            if type(computer_use_evidence_version) is int and computer_use_evidence_version == 1
-            else None
-        )
         self._sequencer = sequencer or EventSequencer()
         self._approval_handler = approval_handler
         self._standing_approval_handler = standing_approval_handler
@@ -277,9 +269,9 @@ class ProtocolEventSurface(NoopSurface):
     ) -> dict[str, Any]:
         """Build a sequenced event without sending it through the replay sink.
 
-        Computer Use requests can contain typed text or target labels. They must travel to the
-        trusted host but must never enter session.getEvents, trace artifacts, or normal event
-        listeners. The owning bridge writes this envelope directly to its authenticated pipe.
+        Transient events (such as provider request phases) travel to the host but never enter
+        session.getEvents, trace artifacts, or normal event listeners. The owning bridge writes
+        this envelope directly to its pipe.
         """
 
         return self._sequencer.envelope(
@@ -320,37 +312,6 @@ class ProtocolEventSurface(NoopSurface):
                 )
 
         return publish
-
-    def bind_computer_use_evidence_emitter(self) -> Callable[[dict[str, object]], None]:
-        # Capture on the owning thread. Provider transport runs in a joined worker;
-        # looking up self.context there would lose the thread-local job/run binding.
-        context = self.context
-        if self.computer_use_evidence_version != 1 or self._emit_transient is None:
-            return lambda payload: None
-
-        def emit(payload: dict[str, object]) -> None:
-            try:
-                from ..computer_use_call_diagnostics import sanitize_computer_use_evidence
-
-                safe = sanitize_computer_use_evidence(payload)
-                if safe is not None and self._emit_transient is not None:
-                    self._emit_transient(
-                        self.transient_envelope(
-                            ProtocolPayloadEvent("computer_use_evidence", safe),
-                            context=context,
-                        )
-                    )
-            except Exception:
-                # Optional diagnostics must never change execution or log raw data.
-                pass
-
-        return emit
-
-    def emit_computer_use_evidence(self, payload: Mapping[str, object]) -> None:
-        try:
-            self.bind_computer_use_evidence_emitter()(dict(payload))
-        except Exception:
-            pass
 
     def emit(self, event: Event) -> None:
         self._emit_event(event)
@@ -420,21 +381,6 @@ class ProtocolEventSurface(NoopSurface):
             with self._activity_tool_names_lock:
                 self._activity_tool_names[call_id] = (name, activity)
             self.emit_activity(activity)
-
-    def emit_computer_use_call_diagnostic(self, payload: dict[str, Any]) -> None:
-        from ..computer_use_call_diagnostics import sanitize_call_diagnostic
-
-        safe = sanitize_call_diagnostic(payload)
-        # Bind to the current local call. The ID travels only for the app's in-memory
-        # correlation; its stage ledger must never retain it.
-        call_id = self.current_tool_call_id()
-        if safe is not None and safe["callPhase"] == "turn_failure":
-            call_id = getattr(self._thread_context, "last_computer_use_diagnostic_call", None)
-        if safe is not None and call_id and payload.get("call_id") == call_id:
-            self._thread_context.last_computer_use_diagnostic_call = call_id
-            self._emit_event(
-                ProtocolPayloadEvent("computer_use_call_diagnostic", {**safe, "call_id": call_id})
-            )
 
     def observe_committed_edits(self, root: Path) -> AbstractContextManager[None]:
         from ..committed_edits import observe

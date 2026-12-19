@@ -59,31 +59,6 @@ def _step_description_property() -> dict[str, Any]:
     }
 
 
-def _service_readiness_property() -> dict[str, Any]:
-    return {
-        "type": "object",
-        "description": (
-            "Optional bounded readiness probe. type=process_alive, tcp, unix_socket, or command. "
-            "tcp uses host+port; unix_socket uses path; command uses a policy-checked command."
-            " Endpoint probes verify launch ownership; process_alive/command alone do not "
-            "prove that this service serves an endpoint."
-        ),
-        "properties": {
-            "type": {
-                "type": "string",
-                "enum": ["process_alive", "tcp", "unix_socket", "command"],
-                "default": "process_alive",
-            },
-            "host": {"type": "string", "default": "localhost"},
-            "port": {"type": "integer", "minimum": 1, "maximum": 65535},
-            "path": {"type": "string"},
-            "command": {"type": "string"},
-            "timeout_s": {"type": "number", "default": 5.0, "minimum": 0, "maximum": 30},
-            "interval_s": {"type": "number", "default": 0.1, "minimum": 0.02, "maximum": 2},
-        },
-    }
-
-
 def _truncate_inline(text: str, *, max_chars: int = 96) -> str:
     normalized = " ".join(str(text).split())
     if len(normalized) <= max_chars:
@@ -2446,11 +2421,9 @@ _BUILTIN_TOOL_METADATA: tuple[BuiltinToolMetadata, ...] = (
                             "items": {"type": "string"},
                             "description": "Library import directories inside staging, such as a freshly installed --target directory.",
                         },
-                        "service_id": {"type": "string"},
-                        "service_scope": {
+                        "service_id": {
                             "type": "string",
-                            "enum": ["endpoint", "process"],
-                            "description": "Default endpoint requires owned listener. Process scope checks durable PID identity plus the proposed non-network operational client; it does not prove endpoint readiness.",
+                            "description": "Service profile: a running workspace preview's service_id; its listener must stay owned before and after the checks.",
                         },
                         "workers": {
                             "type": "integer",
@@ -2621,17 +2594,6 @@ _BUILTIN_TOOL_METADATA: tuple[BuiltinToolMetadata, ...] = (
                 "cwd": {"type": "string"},
                 "cwd_base": _cwd_base_property(),
                 "description": _step_description_property(),
-                "persist": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "Keep the process running after the session ends, as a durable service.",
-                },
-                "probe_port": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 65535,
-                    "description": "TCP port to probe for liveness; inferred from cmd when omitted.",
-                },
             },
             "required": ["cmd"],
         },
@@ -2755,7 +2717,7 @@ _BUILTIN_TOOL_METADATA: tuple[BuiltinToolMetadata, ...] = (
             "Start Alysis Code's constrained static-file preview for a workspace directory. "
             "The model chooses semantic access (auto, local, or lan); the runtime discovers a "
             "suitable interface and allocates a free port when none is requested. LAN previews "
-            "require approval and temporary authentication. The server does not require Docker, "
+            "require approval and temporary authentication. The server runs no commands, "
             "disables directory listing, blocks hidden files, and rejects symlink escapes."
         ),
         parameters={
@@ -2788,50 +2750,8 @@ _BUILTIN_TOOL_METADATA: tuple[BuiltinToolMetadata, ...] = (
         ),
     ),
     BuiltinToolMetadata(
-        name="shell_service_start",
-        description=(
-            "Start an explicit durable service under the working root. Unlike shell_background, "
-            "this service keeps running after the session ends and must be stopped with "
-            "shell_service_stop when no longer needed. For static HTML/CSS/JS previews, use "
-            "workspace_preview_start instead. Provide readiness when another server or daemon "
-            "must remain available after finalization."
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "cmd": {"type": "string"},
-                "cwd": {"type": "string"},
-                "cwd_base": _cwd_base_property(),
-                "readiness": _service_readiness_property(),
-                "replace_service_id": {
-                    "type": "string",
-                    "description": (
-                        "Replace this owned durable service only after the new instance proves "
-                        "endpoint readiness. Use a distinct endpoint; occupied ports are preserved."
-                    ),
-                },
-            },
-            "required": ["cmd"],
-        },
-        categories=("shell", "background", "service"),
-        rich=RichToolMetadata(
-            display_name="Start Durable Service",
-            reasoning_hint="Use only when the task explicitly requires service persistence.",
-            action_hint="Start the service and check the returned readiness/status fields.",
-            fallback_hint=(
-                "Use workspace_preview_start for static sites, or shell_background for temporary "
-                "non-preview processes that should be reaped when the session closes."
-            ),
-            input_preview_formatter=_preview_shell_run,
-            output_summary_formatter=_summary_shell_service,
-        ),
-    ),
-    BuiltinToolMetadata(
         name="shell_service_status",
-        description=(
-            "Check a durable service by service_id and re-run its readiness probe. Use before "
-            "finalization for tasks that require a persistent server or daemon."
-        ),
+        description="Check a workspace preview by service_id and re-run its readiness probe.",
         parameters={
             "type": "object",
             "properties": {
@@ -2841,10 +2761,12 @@ _BUILTIN_TOOL_METADATA: tuple[BuiltinToolMetadata, ...] = (
         },
         categories=("shell", "background", "service", "read"),
         rich=RichToolMetadata(
-            display_name="Check Durable Service",
-            reasoning_hint="Verify a durable service is still alive and ready.",
-            action_hint="Re-check status/readiness for a previously started durable service.",
-            fallback_hint="If the service is stale or unknown, start it explicitly with readiness.",
+            display_name="Check Workspace Preview",
+            reasoning_hint="Verify a workspace preview is still alive and ready.",
+            action_hint="Re-check status/readiness for a previously started service.",
+            fallback_hint=(
+                "If the preview is stale or unknown, start it again with workspace_preview_start."
+            ),
             input_preview_formatter=_preview_shell_service_id,
             output_summary_formatter=_summary_shell_service,
         ),
@@ -2852,8 +2774,8 @@ _BUILTIN_TOOL_METADATA: tuple[BuiltinToolMetadata, ...] = (
     BuiltinToolMetadata(
         name="shell_service_stop",
         description=(
-            "Stop a durable service by service_id. Uses stored PID/PGID identity metadata to avoid "
-            "killing unrelated processes if the PID has been reused."
+            "Stop a workspace preview by service_id. Uses stored PID/PGID identity metadata to "
+            "avoid killing unrelated processes if the PID has been reused."
         ),
         parameters={
             "type": "object",
@@ -2864,9 +2786,9 @@ _BUILTIN_TOOL_METADATA: tuple[BuiltinToolMetadata, ...] = (
         },
         categories=("shell", "background", "service"),
         rich=RichToolMetadata(
-            display_name="Stop Durable Service",
-            reasoning_hint="Clean up a durable service once persistence is no longer required.",
-            action_hint="Terminate the durable service and remove its runtime metadata.",
+            display_name="Stop Workspace Preview",
+            reasoning_hint="Clean up a preview once it is no longer required.",
+            action_hint="Terminate the service and remove its runtime metadata.",
             fallback_hint="If the service is unknown, inspect status or runtime logs first.",
             input_preview_formatter=_preview_shell_service_id,
             output_summary_formatter=_summary_shell_service,
@@ -3460,7 +3382,9 @@ def built_in_subagent_tool_names(*, exposure: str = "readonly") -> tuple[str, ..
 def tool_display_name(tool_name: str) -> str:
     spec = get_builtin_tool_metadata(tool_name)
     if spec is None:
-        return tool_name
+        from ..ide.activity_events import tool_title
+
+        return tool_title(tool_name) or tool_name
     return spec.rich.display_name
 
 

@@ -380,7 +380,7 @@ def test_scoped_install_reviews_effects_and_turn_folder_grant_expires(scope, mon
     assert result["exit_code"] == 0, result
     assert len(client.calls) == 1
     assert [request.kind for request in surface.requests] == ["shell_run"]
-    assert "Unresolved command effects" in surface.requests[0].reason
+    assert "can't tell everything this command does" in surface.requests[0].reason
     command = python_command(f"print(open({str(scope['extra'] / 'canary.txt')!r}).read())")
     assert (
         tools["shell_run"].run(
@@ -826,14 +826,10 @@ def test_node_discovery_and_failure_are_real_exit_statuses(scope):
     assert test.read_bytes() == before
 
 
-def test_native_doctor_smoke_reports_seatbelt_without_docker(scope, monkeypatch):
-    import alysis_code.sandbox_doctor as doctor
+def test_native_doctor_smoke_reports_seatbelt(scope):
     from alysis_code.config import AppConfig
     from alysis_code.sandbox_doctor import diagnose_sandbox
 
-    monkeypatch.setattr(
-        doctor, "_run_docker_info", lambda: pytest.fail("Seatbelt must not depend on Docker")
-    )
     cfg = AppConfig(model="offline-test")
     cfg.extra_fields = {"shell_sandbox": {"mode": "strict", "backend": "auto"}}
     result = diagnose_sandbox(cfg, include_smoke=True)

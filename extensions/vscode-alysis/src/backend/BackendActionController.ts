@@ -600,11 +600,9 @@ export class BackendActionController implements vscode.Disposable {
       case "doctor.bundle":
         return {};
       case "sandbox.doctor":
-        return { smoke: true, include_server: false };
+        return { smoke: true };
       case "sandbox.setup":
-        return { workspace_trusted: trusted, pull: false };
-      case "sandbox.pull":
-        return sandboxPullParams(raw, trusted);
+        return { workspace_trusted: trusted };
       case "update.check":
         return updateCheckParams(raw);
 
@@ -952,8 +950,6 @@ export class BackendActionController implements vscode.Disposable {
         return bridge.sandboxDoctor(params);
       case "sandbox.setup":
         return bridge.sandboxSetup(params as never);
-      case "sandbox.pull":
-        return bridge.sandboxPull(params as never);
       case "update.check":
         return bridge.updateCheck(params);
       default:
@@ -2211,18 +2207,6 @@ function parseConfigValue(value: string): unknown {
     }
   }
   return value;
-}
-
-function sandboxPullParams(raw: string, trusted: boolean): Record<string, unknown> {
-  const images = raw
-    .split(",")
-    .map((item) => item.trim())
-    .filter(Boolean);
-  return {
-    workspace_trusted: trusted,
-    images: images.length > 0 ? images : undefined,
-    include_server: false
-  };
 }
 
 async function updateCheckParams(raw: string): Promise<Record<string, unknown>> {

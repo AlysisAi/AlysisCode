@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 from ..internal_artifacts import provider_history_messages
 from ..language_policy import DEFAULT_REPLY_LANGUAGE, DEFAULT_REPLY_SCRIPT
 from ..llm.base import effective_tools_for_client
+from ..llm.image_input import reads_text_only
 from ..llm.types import LLMError
 from .prompt_context import _INLINE_CODE_SPAN_RE
 from .turn_path import (
@@ -175,6 +176,43 @@ def _registered_tool_schema_list(
     return ordered
 
 
+# Sent in place of an image when the client's model is declared to read text only.
+IMAGE_INPUT_UNSUPPORTED_CONTENT = (
+    "[Image not sent: the selected model can't view images. If the image matters, tell the user "
+    "to switch to a model that can view images, or to describe the image in text.]"
+)
+_IMAGE_PART_TYPES = frozenset({"image_url", "input_image", "image"})
+
+
+def _without_image_parts(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Replace image parts with one text note per message, for the request only.
+
+    A provider rejects the whole request when a text-only model receives an image, and the image
+    stays in the history, so every later turn of that chat failed too. The session keeps its
+    messages: a later switch to a model with vision still sends the image. A history without
+    images comes back unchanged.
+    """
+    projected: list[dict[str, Any]] = []
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list) or not any(
+            isinstance(part, dict) and part.get("type") in _IMAGE_PART_TYPES for part in content
+        ):
+            projected.append(message)
+            continue
+        parts: list[Any] = []
+        noted = False
+        for part in content:
+            if isinstance(part, dict) and part.get("type") in _IMAGE_PART_TYPES:
+                if not noted:
+                    parts.append({"type": "text", "text": IMAGE_INPUT_UNSUPPORTED_CONTENT})
+                    noted = True
+                continue
+            parts.append(part)
+        projected.append({**message, "content": parts})
+    return projected
+
+
 def _main_agent_chat(
     *,
     client: Any,
@@ -190,6 +228,8 @@ def _main_agent_chat(
     on_request_phase: Callable[[str], None] | None = None,
     request_phase_failures: RequestPhaseFailures | None = None,
 ) -> Any:
+    if reads_text_only(client):
+        messages = _without_image_parts(messages)
     tools = effective_tools_for_client(client, tools)
     if tools is None:
         tool_choice = None
@@ -498,6 +538,8 @@ def _non_repo_chat(
     on_text_delta: Callable[[str], None] | None = None,
     on_reasoning_delta: Callable[[str], None] | None = None,
 ) -> Any:
+    if reads_text_only(client):
+        messages = _without_image_parts(messages)
     tools = effective_tools_for_client(client, tools)
     base: dict[str, Any] = {"messages": messages, "tools": tools, "stream": stream}
     try:

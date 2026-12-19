@@ -38,16 +38,6 @@ from ..custom_tools.trust import (
 )
 from ..hooks.config import project_hooks_config_path, user_hooks_config_path
 from ..hooks.models import HookConfigFile
-from ..hooks.trust import (
-    ProjectHooksTrustKey,
-    ProjectHooksTrustState,
-)
-from ..hooks.trust import (
-    load_trust_state as load_hooks_trust_state,
-)
-from ..hooks.trust import (
-    save_trust_state as save_hooks_trust_state,
-)
 from ..installer_git import run_installer_git
 from ..mcp.config import _load_user_mcp_config, user_mcp_config_path
 from ..mcp.models import UserMcpConfigFile
@@ -1596,29 +1586,6 @@ def _hook_command(path: Path) -> str:
 
 def _hook_config_id(plugin_id: str, hook_id: str) -> str:
     return f"{plugin_slug_from_id(plugin_id)}.{_safe_component_slug(hook_id)}"
-
-
-def _trust_project_hooks_config(
-    *,
-    workspace_root: Path,
-    config_path: Path,
-    user_config_dir: Path | None,
-) -> None:
-    state = load_hooks_trust_state(user_config_dir=user_config_dir)
-    key = ProjectHooksTrustKey(
-        workspace_root=os.fspath(workspace_root.resolve()),
-        relative_config_path=config_path.resolve().relative_to(workspace_root.resolve()).as_posix(),
-        file_hash=_sha256_file(config_path),
-    )
-    updated = ProjectHooksTrustState(
-        trusted_configs=tuple(
-            sorted(
-                {*(state.trusted_configs), key},
-                key=lambda item: (item.workspace_root, item.relative_config_path, item.file_hash),
-            )
-        )
-    )
-    save_hooks_trust_state(updated, user_config_dir=user_config_dir)
 
 
 def _safe_component_slug(value: str) -> str:

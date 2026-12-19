@@ -33,6 +33,8 @@ class AzureWire:
         self.exec_raw = None
         self.drop = False
         self.list_reply = {"value": []}
+        # As Azure answers for a computer made before inspection was turned off.
+        self.egress = {"defaultAction": "Allow", "trafficInspection": "Full", "hostRules": []}
         self.provider = AzureComputers(
             subscription=str(uuid4()),
             resource_group="test-rg",
@@ -44,7 +46,12 @@ class AzureWire:
         self.ref = ComputerRef("azure-sandboxes", self.provider.scope, self.id, self.identity)
 
     def detail(self):
-        return {"id": self.id, "state": self.state, "labels": self.labels}
+        return {
+            "id": self.id,
+            "state": self.state,
+            "labels": self.labels,
+            "egressPolicy": self.egress,
+        }
 
     def handle(self, request):
         self.requests.append(request)
@@ -60,6 +67,12 @@ class AzureWire:
         if request.url.path.endswith("/stop"):
             self.state = "Stopping"
             return httpx.Response(204)
+        if request.url.path.endswith("/egresspolicy"):
+            import json
+
+            # Azure keeps the http section in step with the top-level fields.
+            self.egress = {**self.egress, **json.loads(request.content)}
+            return httpx.Response(200, json=self.egress)
         if request.url.path.endswith("/resume"):
             self.state = "Resuming"
             return httpx.Response(204)
@@ -465,13 +478,44 @@ def test_docker_cli_transport_receives_the_largest_page_reply(monkeypatch, tmp_p
     assert result.stdout.decode("utf-8") == stdout
 
 
+def test_a_computer_made_under_inspection_moves_over_in_place_once():
+    import json
+
+    wire = AzureWire()
+    assert wire.provider.keep_current_egress(wire.ref) is True
+    (change,) = [r for r in wire.requests if r.method == "POST"]
+    assert change.url.path == f"{wire.provider._path}/{wire.id}/egresspolicy"
+    assert json.loads(change.content) == {"defaultAction": "Allow", "trafficInspection": "None"}
+    assert wire.state == "Running" and not any(r.method in ("PUT", "DELETE") for r in wire.requests)
+
+    wire.requests.clear()
+    assert wire.provider.keep_current_egress(wire.ref) is False
+    assert [r.method for r in wire.requests] == ["GET"]
+
+
+def test_a_computer_without_internet_keeps_its_closed_egress():
+    wire = AzureWire()
+    wire.egress = {"defaultAction": "Deny", "trafficInspection": "Full"}
+    assert wire.provider.keep_current_egress(wire.ref) is False
+    assert [r.method for r in wire.requests] == ["GET"]
+
+
+def test_an_egress_policy_azure_does_not_state_is_never_guessed():
+    wire = AzureWire()
+    wire.egress = None
+    with pytest.raises(ComputeError, match="reaches the internet"):
+        wire.provider.keep_current_egress(wire.ref)
+    assert [r.method for r in wire.requests] == ["GET"]
+
+
 def test_operator_can_allow_cloud_egress_without_opening_ingress():
     import json
 
     wire = AzureWire()
     wire.provider.create(wire.identity, ComputerSpec(str(uuid4()), internet=True))
     body = json.loads(next(r for r in wire.requests if r.method == "PUT").content)
-    assert body["egressPolicy"] == {"defaultAction": "Allow"}
+    # Uninspected: sites see the computer's own browser, not Azure's TLS-terminating proxy.
+    assert body["egressPolicy"] == {"defaultAction": "Allow", "trafficInspection": "None"}
     assert body["ports"] == []
     assert body["connections"] == []
     assert body["environment"] == {}

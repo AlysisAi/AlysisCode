@@ -155,7 +155,6 @@ configure_alysis() {
   # forwards from the host into the run environment. Set them on the host to
   # match the harness allowance; unset, a run is capped at the built-in 3600s.
   alysis config set web_search_mode "${ALYSIS_TBENCH_WEB_SEARCH_MODE:-off}" || true
-  alysis config set default_mode fullaccess || true
   alysis config set stream false || true
   python - <<'PY'
 from alysis_code.config import load_config, save_config
@@ -176,7 +175,6 @@ profile = ProfileSpec(
 add_profile(cfg, profile)
 set_active_profile(cfg, "tbench")
 cfg.web_search_mode = os.environ.get("ALYSIS_TBENCH_WEB_SEARCH_MODE", "off").strip() or "off"
-cfg.default_mode = "fullaccess"
 cfg.stream = False
 verify_cmd = os.environ.get("ALYSIS_VERIFY_CMD")
 if verify_cmd is not None and verify_cmd.strip():

@@ -349,42 +349,6 @@ def build_verification_command_spec(
     )
 
 
-def trusted_shell_expression_commands(
-    commands: tuple[str, ...] | list[str],
-    *,
-    source: str,
-    contract_type: str = "",
-) -> set[str]:
-    return {
-        _normalize_exact_command(spec.original_text)
-        for spec in build_verification_command_specs(
-            commands,
-            source=source,
-            contract_type=contract_type,
-        )
-        if spec.execution_mode == VerificationCommandExecutionMode.TRUSTED_SHELL_EXPRESSION
-        and spec.validation_status == VerificationCommandValidationStatus.VALID
-    }
-
-
-def command_matches_trusted_shell_expression(
-    observed_command: str,
-    known_commands: tuple[str, ...] | list[str],
-    *,
-    source: str,
-    contract_type: str = "",
-) -> set[str]:
-    observed = _normalize_exact_command(observed_command)
-    if not observed:
-        return set()
-    trusted = trusted_shell_expression_commands(
-        known_commands,
-        source=source,
-        contract_type=contract_type,
-    )
-    return {command for command in trusted if observed == command}
-
-
 def command_specs_payload(specs: tuple[VerificationCommandSpec, ...]) -> list[dict[str, Any]]:
     return [spec.as_payload() for spec in specs]
 
@@ -480,51 +444,6 @@ def _shell_tokens(raw: str) -> list[str] | None:
         return list(lexer)
     except ValueError:
         return None
-
-
-def _semantic_verification_rejection_reason(
-    raw: str,
-    parsed_parts: tuple[str, ...],
-) -> str:
-    tokens = _shell_tokens(raw)
-    if tokens and _has_failure_masking_control_flow(tokens):
-        return "failure_masking_control_flow"
-
-    unwrapped = _normalize_and_unwrap_shell_command(raw)
-    try:
-        parts = tuple(shlex.split(unwrapped, posix=True))
-    except ValueError:
-        parts = parsed_parts
-    if _is_vacuous_success_command(parts):
-        return "vacuous_verifier"
-    if _is_non_assertive_observation_command(parts):
-        return "non_assertive_observation"
-    if _is_non_assertive_python_snippet(parts):
-        return "vacuous_verifier"
-    if _is_compile_only_python_command(parts):
-        return "non_assertive_observation"
-    return ""
-
-
-def _has_failure_masking_control_flow(tokens: list[str]) -> bool:
-    for index, token in enumerate(tokens[:-1]):
-        if token not in {"||", ";", "|"}:
-            continue
-        right = _next_simple_command_tokens(tokens[index + 1 :])
-        if _is_vacuous_success_command(tuple(right)):
-            return True
-        if token != "|" and _is_non_assertive_observation_command(tuple(right)):
-            return True
-    return False
-
-
-def _next_simple_command_tokens(tokens: list[str]) -> list[str]:
-    out: list[str] = []
-    for token in tokens:
-        if token in _DISALLOWED_VERIFICATION_SHELL_TOKENS:
-            break
-        out.append(token)
-    return out
 
 
 def _command_head(parts: tuple[str, ...]) -> str:

@@ -1326,28 +1326,12 @@
     "sandbox.doctor": {
       "optional_params": [
         "smoke",
-        "include_server",
         "env"
       ]
     },
     "sandbox.setup": {
       "required_params": [
         "workspace_trusted"
-      ],
-      "optional_params": [
-        "pull"
-      ],
-      "mutates": true,
-      "workspace_trust_required": true
-    },
-    "sandbox.pull": {
-      "required_params": [
-        "workspace_trusted"
-      ],
-      "optional_params": [
-        "images",
-        "include_server",
-        "timeout_s"
       ],
       "mutates": true,
       "workspace_trust_required": true
@@ -1904,75 +1888,6 @@
         "bounded": true,
         "secret_values_included": false
       }
-    },
-    "computer.respond": {
-      "required_params": [
-        "session_id",
-        "request_id",
-        "response_nonce",
-        "operation_id",
-        "job_id",
-        "tool_call_id",
-        "tool_name",
-        "arguments_fingerprint",
-        "expires_at",
-        "ok"
-      ],
-      "optional_params": [
-        "result",
-        "error"
-      ],
-      "mutates": true
-    },
-    "task_budget.respond": {
-      "required_params": [
-        "session_id",
-        "operation_id",
-        "job_id",
-        "request_id",
-        "response_nonce",
-        "lease_id",
-        "ok"
-      ],
-      "optional_params": [
-        "code",
-        "task_budget"
-      ],
-      "mutates": true
-    },
-    "browser_start.respond": {
-      "required_params": [
-        "session_id",
-        "job_id",
-        "tool_call_id",
-        "operation_id",
-        "host_nonce",
-        "request_id",
-        "allow"
-      ],
-      "optional_params": [
-        "code"
-      ],
-      "mutates": true
-    },
-    "computer_start_resolved.respond": {
-      "required_params": [
-        "version",
-        "session_id",
-        "job_id",
-        "tool_call_id",
-        "operation_id",
-        "host_nonce",
-        "generation_nonce",
-        "inventory_nonce",
-        "request_id",
-        "allow"
-      ],
-      "optional_params": [
-        "code",
-        "unverified_target_ids"
-      ],
-      "mutates": true
     },
     "commands.list": {
       "optional_params": [

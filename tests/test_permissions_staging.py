@@ -35,7 +35,7 @@ def _session(*, mode: str = "review") -> SimpleNamespace:
     return SimpleNamespace(
         mode=mode,
         pending_permissions_mode=None,
-        cfg=SimpleNamespace(default_mode=mode, toolbar_items=["mode"]),
+        cfg=SimpleNamespace(toolbar_items=["mode"]),
         surface=_Surface(),
         store=_Store(),
         allow_write_globs=None,
@@ -58,7 +58,6 @@ def test_permissions_selection_is_latest_wins_and_does_not_activate() -> None:
 
     assert chat_loop._stage_chat_permissions(session=session, next_mode="auto") == "auto"
     assert session.mode == "review"
-    assert session.cfg.default_mode == "review"
     assert session.surface.events == []
 
     assert (
@@ -75,25 +74,21 @@ def test_selecting_persona_narrowed_mode_still_redefines_base_permissions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     session = _session(mode="readonly")
-    session.cfg.default_mode = "review"
     session.persona_restore_mode = "review"
     session.persona_restore_write_globs = ["src/**"]
     session.persona_allow_write_globs = ["docs/**"]
-    applied: list[tuple[str, bool]] = []
+    applied: list[str] = []
 
-    def apply_mode(*, session: Any, next_mode: str, persist_default_mode: bool) -> None:
-        applied.append((next_mode, persist_default_mode))
+    def apply_mode(*, session: Any, next_mode: str) -> None:
+        applied.append(next_mode)
         session.mode = next_mode
-        if persist_default_mode:
-            session.cfg.default_mode = next_mode
 
     monkeypatch.setattr(chat_loop, "_apply_chat_effective_mode", apply_mode)
 
     assert chat_loop._stage_chat_permissions(session=session, next_mode="readonly") == "readonly"
     assert chat_loop._activate_pending_chat_permissions(session=session) == "readonly"
 
-    assert applied == [("readonly", True)]
-    assert session.cfg.default_mode == "readonly"
+    assert applied == ["readonly"]
     assert session.pending_permissions_mode is None
     assert session.allow_write_globs == ["src/**"]
     assert session.persona_allow_write_globs is None
@@ -111,7 +106,6 @@ def test_tui_permission_operation_updates_only_pending_state() -> None:
     )
 
     assert session.mode == "review"
-    assert session.cfg.default_mode == "review"
     assert session.pending_permissions_mode == "auto"
     assert state.exec_mode == "review"
     assert state.pending_exec_mode == "auto"
@@ -122,13 +116,11 @@ def test_permissions_activation_uses_normal_mode_path_and_emits_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     session = _session()
-    applied: list[tuple[str, bool]] = []
+    applied: list[str] = []
 
-    def apply_mode(*, session: Any, next_mode: str, persist_default_mode: bool) -> None:
-        applied.append((next_mode, persist_default_mode))
+    def apply_mode(*, session: Any, next_mode: str) -> None:
+        applied.append(next_mode)
         session.mode = next_mode
-        if persist_default_mode:
-            session.cfg.default_mode = next_mode
         session.surface.emit_mode_changed(next_mode)
 
     monkeypatch.setattr(chat_loop, "_apply_chat_effective_mode", apply_mode)
@@ -139,12 +131,15 @@ def test_permissions_activation_uses_normal_mode_path_and_emits_once(
     assert chat_loop._activate_pending_chat_permissions(session=session) == "auto"
     assert session.mode == "auto"
     assert session.pending_permissions_mode is None
-    assert session.cfg.default_mode == "auto"
-    assert applied == [("auto", True)]
+    assert applied == ["auto"]
     assert session.surface.events == ["auto"]
 
     assert chat_loop._activate_pending_chat_permissions(session=session) is None
     assert session.surface.events == ["auto"]
+    # Written once, when the mode takes effect: this is what reopening the chat reads.
+    assert session.store.events == [
+        ("session_setting_changed", {"setting": "permission_mode", "value": "auto"})
+    ]
 
 
 def test_context_projection_failure_does_not_rollback_committed_permissions(
@@ -177,7 +172,6 @@ def test_context_projection_failure_does_not_rollback_committed_permissions(
     assert chat_loop._activate_pending_chat_permissions(session=session) == "auto"
 
     assert session.mode == "auto"
-    assert session.cfg.default_mode == "auto"
     assert set(session.tools) == {"new"}
     assert session.pending_permissions_mode is None
     assert session.surface.events == ["auto"]
@@ -207,7 +201,6 @@ def test_surface_projection_failure_does_not_rollback_committed_permissions(
     assert chat_loop._activate_pending_chat_permissions(session=session) == "auto"
 
     assert session.mode == "auto"
-    assert session.cfg.default_mode == "auto"
     assert session.pending_permissions_mode is None
     assert session.store.events[0][1]["warning"] == "mode_surface_emit_failed"
 
@@ -237,7 +230,6 @@ def test_permissions_activation_failure_retains_selection_and_persona_scope(
 
     assert session.mode == "review"
     assert session.pending_permissions_mode == "auto"
-    assert session.cfg.default_mode == "review"
     assert session.allow_write_globs == ["*.md"]
     assert session.persona_allow_write_globs == ["docs/**"]
     assert session.persona_restore_mode == "review"
@@ -253,8 +245,8 @@ def test_pending_permissions_are_distinct_in_tui_and_classic_status() -> None:
 
     assert state.exec_mode == "review"
     assert state.pending_exec_mode == "auto"
-    assert "safe→fast next" in _plain(footer_fragments(state, width=120))
-    assert "review→auto next" in cli_mod._chat_bottom_toolbar(
+    assert "Ask first→Ask if risky next" in _plain(footer_fragments(state, width=120))
+    assert "Ask first→Ask if risky next" in cli_mod._chat_bottom_toolbar(
         session=session,
         pending_images=[],
     )
@@ -266,8 +258,8 @@ def test_pending_permissions_are_distinct_in_tui_and_classic_status() -> None:
         if title == "Session"
         for name, value, _tone in section_rows
     )
-    assert "safe (review)" in rows["mode"]
-    assert "fast (auto) next" in rows["mode"]
+    assert "Ask first" in rows["mode"]
+    assert "Ask if risky next" in rows["mode"]
 
 
 def test_persona_base_redefinition_is_visible_when_pending_matches_active() -> None:
@@ -279,8 +271,8 @@ def test_persona_base_redefinition_is_visible_when_pending_matches_active() -> N
 
     chat_loop._sync_tui_session_state(state, session, include_exec_mode=True)
 
-    assert "ask · read (next base)" in _plain(footer_fragments(state, width=120))
-    assert "readonly (next base)" in cli_mod._chat_bottom_toolbar(
+    assert "ask · Read only (next base)" in _plain(footer_fragments(state, width=120))
+    assert "Read only (next base)" in cli_mod._chat_bottom_toolbar(
         session=session,
         pending_images=[],
     )
@@ -292,4 +284,4 @@ def test_persona_base_redefinition_is_visible_when_pending_matches_active() -> N
         if title == "Session"
         for name, value, _tone in section_rows
     )
-    assert rows["mode"] == "read (readonly) (selected as next base)"
+    assert rows["mode"] == "Read only (selected as next base)"

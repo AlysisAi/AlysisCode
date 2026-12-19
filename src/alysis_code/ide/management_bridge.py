@@ -7,8 +7,6 @@ from contextlib import redirect_stdout
 from typing import Any, TextIO
 
 from .. import __version__
-from .. import computer_use_attribution as attribution
-from ..computer_use_platform_policy import computer_use_blocked
 from .management_common import dispatch_management_handler
 from .management_settings import SETTINGS_HANDLERS
 from .parent_watchdog import start_parent_watchdog
@@ -55,11 +53,6 @@ class ManagementBridge(JsonLineBridge):
                 "modes": [],
                 "features": {"explicit_skill_invocation": dict(EXPLICIT_SKILL_INVOCATION)},
             }
-            if not computer_use_blocked():
-                capabilities["features"]["computer_use_attribution_v1"] = {
-                    "version": 1,
-                    "supported": True,
-                }
             return (
                 capabilities
                 if request.method == "getCapabilities"
@@ -84,14 +77,11 @@ class ManagementBridge(JsonLineBridge):
 
     def process_line(self, line: str) -> None:
         request_id = None
-        collector = None
         try:
             request = parse_request_line(line)
             request_id = request.id
             reject_inline_secrets(request.params, request_id=request_id)
-            collector = attribution.management_rpc_collector(request)
-            with attribution.bind_collector(collector):
-                result = self._dispatch(request)
+            result = self._dispatch(request)
             reply = response_message(request_id, result)
         except ProtocolError as exc:
             reply = error_message(
@@ -103,7 +93,7 @@ class ManagementBridge(JsonLineBridge):
                 "internal_error",
                 "The IDE bridge encountered an unexpected internal error.",
             )
-        self._write(attribution.rpc_reply(collector, reply) or reply)
+        self._write(reply)
 
 
 def run_management_bridge() -> int:

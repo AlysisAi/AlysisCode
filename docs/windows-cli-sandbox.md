@@ -1,11 +1,10 @@
 # Standalone Windows CLI sandbox (beta)
 
 The native Windows x64 CLI includes the signed Windows sandbox helper. The
-Desktop app, Docker, a separate helper download, an administrator account and
+Desktop app, a separate helper download, an administrator account and
 manual sandbox environment variables are not required. With the normal default
 `mode=strict, backend=auto`, Windows selects `windows-mxc`. A missing, damaged or
-unsupported helper stops command execution; it never silently selects the host
-or Docker. Explicit Full access / `mode=off` and explicitly selected backends
+unsupported helper stops command execution; it never silently selects the host. Explicit Full access / `mode=off` and explicitly selected backends
 remain user choices. WSL continues to use the Linux backend.
 
 ## Install and check
@@ -60,8 +59,7 @@ the fallback cannot modify its installation. Frozen executables do not provide
 this general-purpose interpreter. The folders on the person's PATH are readable to a
 command (see "The person's programs" below). A tool installed anywhere else
 needs `windows_read_roots` or a folder request. Nothing of the home directory
-is granted. Durable services remain unavailable with this backend; use
-session-owned background commands.
+is granted.
 
 ## What a command finds around it
 
@@ -934,8 +932,7 @@ Measured in the sandbox, without the permission:
   write-protect**: one that is an approved folder, that contains an approved
   folder (its `hooks`, say), or that is the project folder itself.
 - **Everything that is not this sandbox**: the host fallback, the legacy
-  `windows-native` helper, another backend, a subclass of the runner, a
-  durable service (started by another manager with its own settings), and a
+  `windows-native` helper, another backend, a subclass of the runner, and a
   helper whose security revision was not probed.
 
 A literal Git command that only inspects (`git status`, `git diff`,

@@ -349,9 +349,9 @@ echoes the effective value as `reasoning_trace`, and `session.trace.status` repo
 
 Optional `plan` (boolean, default `false`) asks for `plan_updated` events, so a host can show the
 agent's plan as a checklist. Health advertises it as `features.plan`
-(`{"version": 1, "opt_in": "session.create.plan", "sensitive_sessions": false}`). Events come
+(`{"version": 1, "opt_in": "session.create.plan"}`). Events come
 only while the engine's plan tool is on (`plan_tool_enabled`, or `ALYSIS_PLAN_TOOL=on`; off by
-default), and never for a sensitive session or a subagent; otherwise the flag is accepted and
+default), and never for a subagent; otherwise the flag is accepted and
 nothing is sent. One event is sent each time the model changes the plan (`"source": "model"`)
 and once after a `session.resume` that brings a plan back (`"source": "resumed"`). The events are
 in the `session.getEvents` replay like any other. Each payload is the whole current plan, so a
@@ -437,7 +437,7 @@ nothing is written to it; that needs `workspace` and, when the host keeps logs e
 `session_dir` (as in `session.create`). Without `session_id` it needs `workspace` and includes no
 conversation. The result has `report_id`,
 `report` (the payload as an object for the user to review, after the bridge's redaction; the bytes
-`feedback.send` sends are redacted the same way), `include_diagnostics` and `signed_in`. Sensitive (Computer Use) sessions refuse it.
+`feedback.send` sends are redacted the same way), `include_diagnostics` and `signed_in`.
 Invalid text fails with `feedback_invalid` and the engine's message.
 
 `feedback.send` (`report_id`) sends exactly the reviewed bytes. Signed in to Alysis
@@ -1083,7 +1083,6 @@ Doctor, sandbox, update, and report:
 - `doctor.bundle`
 - `sandbox.doctor`
 - `sandbox.setup`
-- `sandbox.pull`
 - `update.check`
 - `report.create`
 
@@ -1215,8 +1214,7 @@ Examples:
 {"protocol_version":"1","id":"mcp-live","method":"mcp.server.status","params":{"session_id":"<session_id>","server_id":"tickets"}}
 {"protocol_version":"1","id":"mcp-restart","method":"mcp.server.restart","params":{"session_id":"<session_id>","server_id":"tickets","workspace_trusted":true}}
 {"protocol_version":"1","id":"hooks","method":"hooks.test","params":{"workspace":"/path/to/project","event":"PreToolUse","tool":"shell_run"}}
-{"protocol_version":"1","id":"sandbox-setup","method":"sandbox.setup","params":{"workspace_trusted":true,"pull":false}}
-{"protocol_version":"1","id":"sandbox-pull","method":"sandbox.pull","params":{"workspace_trusted":true,"images":["alysis-sandbox:latest"]}}
+{"protocol_version":"1","id":"sandbox-setup","method":"sandbox.setup","params":{"workspace_trusted":true}}
 {"protocol_version":"1","id":"update","method":"update.check","params":{"allow_network":true}}
 {"protocol_version":"1","id":"ext-review","method":"ext.install","params":{"workspace":"/path/to/project","workspace_trusted":true,"source":"publisher.plugin"}}
 {"protocol_version":"1","id":"ext-install","method":"ext.install","params":{"workspace":"/path/to/project","workspace_trusted":true,"source":"publisher.plugin","yes":true,"trust_approval":{"approved":true,"plugin_id":"publisher.plugin","commit":"<reviewed commit>","manifest_sha256":"<reviewed manifest sha256>","approval_fingerprint":"<review fingerprint>"}}}
@@ -1406,44 +1404,18 @@ The default approval timeout is 300 seconds. Timeout is fail-closed: the agent r
 The bridge remains terminal-non-interactive. It does not call Rich/Typer prompt APIs for IDE
 approvals.
 
-### Desktop host responses: computer.respond, task_budget.respond, browser_start.respond
+### Removed Computer Use methods
 
-These methods answer host requests that the bridge emits only to the Alysis desktop
-app, and only for sessions created with the matching negotiated `host_capabilities`
-(`sensitive-host-context-v1` / `computer-use-host-v1`, task budgets, and the browser start
-handoff; see the `computer_use_host`, `task_budget` and `browser_start_v1` capability
-features). Editor integrations that do not negotiate these capabilities never receive the
-corresponding `computer_use_request`, `task_budget_request` or `browser_start_request`
-events.
-
-- `computer.respond` resolves one pending Computer Use request. The response must repeat the
-  request's exact binding: `session_id`, `request_id`, `response_nonce`, `operation_id`,
-  `job_id`, `tool_call_id`, `tool_name`, `arguments_fingerprint` and `expires_at`, plus `ok`
-  and either `result` or `error` (`code`, `message`).
-- `task_budget.respond` acknowledges or refuses one private task-budget request with
-  `session_id`, `operation_id`, `job_id`, `request_id`, `response_nonce`, `lease_id`, `ok`,
-  and a refusal `code` or a renewed `task_budget` lease.
-- `browser_start.respond` answers the owner-bound browser start handoff with `session_id`,
-  `job_id`, `tool_call_id`, `operation_id`, `host_nonce`, `request_id`, `allow`, and an
-  optional refusal `code`.
-
-Each response is single use: a mismatched binding, an expired request or a second answer
-fails closed (`duplicate_response`, `unknown_computer_request`, `task_budget_refused`), and no
-response value is echoed into errors. Because the host response binding is checked first,
-these three methods apply their credential-field guard after the binding match instead of
-before dispatch; they still refuse a request that carries credential fields.
-
-Prepared Computer Use actions carry `approval_preflight.expires_at`, a UTC deadline
-at most 30 seconds ahead. Transport and review time count toward that deadline.
-The engine checks wall-clock and monotonic time before execution; expiry or
-cancellation does not replay an action or create a replacement approval.
-
-Hosts can negotiate `computer_use_host.upload_objective_evidence_version: 1` and
-supply an `upload_objective` binding with `version: 1`, `objective_digest` and
-`task_scope_digest`. This requires the upload and verification tool families.
-Only a matching `computer_verify` evaluation for an upload initiated in this
-session can satisfy that objective. Upload status, model text and restored
-history cannot supply completion evidence or recreate that binding.
+Computer Use, its task budgets and its browser start handoff were removed from the engine.
+`computer.respond`, `task_budget.respond`, `browser_start.respond` and
+`computer_start_resolved.respond` are no longer methods, and `health` advertises none of
+their features (`sensitive-host-context-v1`, `computer-use-host-v1`, `computer-discovery-v1`,
+`task-budget-host-v1`, `browser-start-host-v1`). `session.create` and `run.start` refuse the session options
+`sensitive_media`, `computer_use_host`, `computer_use_destination`,
+`computer_use_evidence_version`, `browser_start_host` and `computer_start_resolved_host` with
+`unsupported_session_option` when they are set; `false` or `null` values are ignored. The
+protocol version stays `1`. The managed browser (`browser.*` methods and the `browser_*`
+tools) is unchanged.
 
 ### Turn-scoped user questions
 
@@ -1463,40 +1435,6 @@ request with matching active job and fences is required. It marks the dispatch b
 once and returns `{status: "dispatched", host_action_id}`. Duplicate or stale receipts
 fail; the receipt grants no new execution authority. The existing VS Code host does not
 yet negotiate this protocol; its typed client method alone does not enable it.
-### Resolved Computer Use entry (withdrawn)
-
-The global rollback keeps `computer_use_start_resolved_v1` unadvertised and rejects
-production descriptors. The following describes the dormant contract for retained
-fixtures; W11 lifecycle negotiation does not re-release it. In that contract,
-`features.computer_use_start_resolved_v1 = {"supported":true,"version":1}` would advertise
-an optional request-owned route. An eligible ordinary `session.create` would carry
-`computer_start_resolved_host`; its immutable descriptor is echoed exactly only in the
-owning private reply. The model receives `computer_start_resolved_v1`, with no initial
-inventory and no requirement to discover first. Legacy entry remains unchanged.
-
-The private `computer_start_resolved_request` event carries the full plan, derived
-selection, and exact capture/request binding. `computer_start_resolved.respond` repeats
-`version`, `session_id`, `job_id`, `tool_call_id`, `operation_id`, `host_nonce`,
-`generation_nonce`, `inventory_nonce`, `request_id` and Boolean `allow`. A denial adds
-its closed `code`; only `computer_use_target_unverified` also requires
-`unverified_target_ids`. Success acknowledges `status: "accepted"` and `request_id`.
-
-V lexical bounds and duplicate/integer-token checks precede generic frame decoding.
-Responses match the pending binding before content validation. Foreign or late replies
-cannot consume it; a malformed owned reply poisons it. Stop, retirement and the original
-bounded exchange deadline cannot be extended by a response. Descriptor, plan, selectors
-and transport values remain private and excluded from durable/display diagnostics.
-This route does not change protected consent, authority or observation controls.
-
-### W11 shared-engine integration status
-
-This U1 source composition is unqualified. The existing `session.close` method and
-its legacy receipt do not prove worker settlement or permit shared-engine CU.
-`computer_use_session_isolation_v1` is not advertised until the complete W11-F1 N
-wire/state/owner contract is implemented and qualified together with O provenance.
-Sensitive session creation is refused in this intermediate composition. Ordinary
-chat remains independent; no legacy separate protected-engine fallback qualifies CU.
-
 ### Capability-negotiated VS Code host actions
 
 `session.create` and session-creating `run.start` requests may include:
@@ -1630,9 +1568,7 @@ the session's volatile authority, events and job ids. Successful response:
 
 Clients must verify that exact session and both completion fields before pooling the
 process. A timeout, cleanup failure or ambiguous response requires process retirement.
-Sensitive computer-use sessions support this method, but remain single-operation
-sessions: a subsequent operation must create a new session and obtain fresh host
-authority. Runtimes without the method retain the process-per-operation fallback.
+Runtimes without the method retain the process-per-operation fallback.
 
 ### session.cancel
 
@@ -1992,9 +1928,6 @@ presence does not mean that every editor exposes a control for them.
 - `agents.list` returns the effective subagent and role model settings.
 - `feedback.prepare` builds a redacted report for review. `feedback.send` sends
   the reviewed report ID; diagnostics are optional.
-- `browser_start.respond`, `computer.respond`, and `task_budget.respond` return
-  host decisions for the matching active operation. Nonces and expiry checks
-  bind responses to their session and job.
 - `host.action.dispatched` records dispatch using the host action ID, workspace
   fence, and capability fingerprint. Stale or duplicate receipts are rejected.
 - `session.userQuestions.get` reads questions for a session and job.
@@ -2003,8 +1936,8 @@ presence does not mean that every editor exposes a control for them.
   Responses for an ended or cancelled job are rejected.
 
 The VS Code typed client supports subagent settings queries and feedback calls.
-Computer Use, browser-start consent, task budgets, dispatch receipts, and the
-structured user-question UI require a host that implements those interfaces.
+Dispatch receipts and the structured user-question UI require a host that implements
+those interfaces.
 
 
 ### Active-turn questions and host dispatch receipts

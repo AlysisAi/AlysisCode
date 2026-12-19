@@ -121,7 +121,7 @@ def test_footer_mode_badge_is_the_approval_indicator():
             width=100,
         )
     )
-    assert "fast" in text
+    assert "Ask if risky" in text
     assert "sensitive:" not in text
 
 
@@ -134,7 +134,7 @@ def test_footer_distinguishes_active_and_next_message_permissions():
 
     text = _plain(footer_fragments(state, width=100))
 
-    assert "safe→fast next" in text
+    assert "Ask first→Ask if risky next" in text
 
 
 def test_footer_shows_workspace_and_branch():

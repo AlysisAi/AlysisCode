@@ -16,7 +16,7 @@ from alysis_code.config import AppConfig
 from alysis_code.ide import stdio_bridge
 from alysis_code.ide.health import SUPPORTED_METHODS, capabilities_payload
 from alysis_code.ide.prompt_queue import DurablePromptQueue
-from alysis_code.ide.stdio_bridge import SENSITIVE_MEDIA_ALLOWED_SESSION_METHODS, StdioBridge
+from alysis_code.ide.stdio_bridge import StdioBridge
 
 
 def _request(method: str, params: dict[str, Any], request_id: str) -> str:
@@ -213,15 +213,12 @@ def test_chat_steer_rejects_an_empty_message(configured_workspace: Path, tmp_pat
         bridge.close()
 
 
-def test_steering_is_advertised_and_closed_to_computer_use_sessions() -> None:
+def test_steering_is_advertised() -> None:
     assert {"chat.steer", "chat.steer.take"} <= set(SUPPORTED_METHODS)
     steering = capabilities_payload()["features"]["steering"]
     assert steering["supported"] is True
     assert steering["methods"] == ["chat.steer", "chat.steer.take"]
     assert steering["max_pending"] == 16
-    # Sensitive (Computer Use) sessions accept only an allowlist; steering is not on it.
-    assert "chat.steer" not in SENSITIVE_MEDIA_ALLOWED_SESSION_METHODS
-    assert "chat.steer.take" not in SENSITIVE_MEDIA_ALLOWED_SESSION_METHODS
 
 
 class _QueuedTurnsSession(_BlockingSession):

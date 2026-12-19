@@ -79,7 +79,6 @@ extensions/vscode-alysis/.qa-ui-verify-*/
 extensions/vscode-alysis/.qa-ui-*.log
 extensions/vscode-alysis/.qa-npm-cache/
 extensions/vscode-alysis/*.vsix
-extensions/jetbrains-alysis/build/
 
 # Local agent notes.
 /.agent-notes/

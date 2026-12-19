@@ -163,6 +163,89 @@ def test_broad_and_private_runtime_scopes_refuse(scopes, monkeypatch, kind):
         argv(workspace)
 
 
+@pytest.fixture
+def shared_prefix(scopes, monkeypatch):
+    """A program and its library in a prefix whose ``share`` holds private state too."""
+    workspace, runtime, _ = scopes
+    tool = runtime / "bin" / ("工具-" + uuid.uuid4().hex)
+    library, shared = runtime / "lib", runtime / "share"
+    state, neighbor = shared / "private-state", shared / "another-application"
+    for path in (tool.parent, library, neighbor):
+        path.mkdir(parents=True)
+    tool.write_text("#!/bin/sh\ncat " + shlex.quote(str(library / "payload")) + "\n")
+    tool.chmod(0o755)
+    (library / "payload").write_text("library-ok")
+    (neighbor / "session").write_text("neighbor-unchanged")
+    monkeypatch.setenv("PATH", str(tool.parent) + os.pathsep + os.defpath)
+    return workspace, tool, library, shared, state
+
+
+def mounts(args):
+    """The names under which a command sees something from the host."""
+    options = {"--ro-bind", "--bind", "--symlink"}
+    return {args[i + 2] for i, value in enumerate(args) if value in options}
+
+
+@pytest.mark.parametrize("source", ["configuration", "data", "memory", "desktop-control"])
+@pytest.mark.parametrize("exists", [True, False])
+def test_shared_data_folder_beside_a_program_is_left_out(
+    shared_prefix, monkeypatch, source, exists
+):
+    workspace, tool, library, shared, state = shared_prefix
+    if source == "desktop-control":
+        monkeypatch.setenv("ALYSIS_DESKTOP_CONTROL_PATHS", json.dumps([str(state)]))
+    else:
+        name = {"configuration": "CONFIG_DIR", "data": "DATA_DIR", "memory": "MEMORY_HOME"}
+        monkeypatch.setenv("ALYSIS_" + name[source], str(state))
+    if exists:
+        state.mkdir()
+    visible = mounts(argv(workspace))
+    assert {str(tool), str(library)} <= visible
+    # Neither the private state nor what other applications keep beside it.
+    assert not any(Path(path).is_relative_to(shared) for path in visible)
+    assert not any(shared.is_relative_to(path) for path in visible)
+    # Only discovery leaves it out. A folder the launcher names is still refused.
+    authorize(monkeypatch, shared)
+    with pytest.raises(ConfigError, match="private host state"):
+        argv(workspace)
+
+
+def test_program_folder_that_holds_the_home_folder_is_left_out(shared_prefix, monkeypatch):
+    workspace, tool, library, shared, _ = shared_prefix
+    home = shared / "person"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    visible = mounts(argv(workspace))
+    assert {str(tool), str(library)} <= visible
+    assert str(shared) not in visible
+    authorize(monkeypatch, shared)
+    with pytest.raises(ConfigError, match="narrow installation directory"):
+        argv(workspace)
+
+
+@pytest.mark.parametrize("kind", ["program", "code-directory"])
+def test_discovered_link_into_private_state_is_left_out(
+    scopes, monkeypatch, require_symlinks, kind
+):
+    workspace, runtime, private = scopes
+    binaries = runtime / "bin"
+    binaries.mkdir()
+    for program in (binaries / "ordinary", private / "program"):
+        program.write_text("#!/bin/sh\nexit 0\n")
+        program.chmod(0o755)
+    if kind == "program":
+        link = binaries / "linked"
+        link.symlink_to(private / "program")
+    else:
+        link = runtime / "lib"
+        link.symlink_to(private, target_is_directory=True)
+    monkeypatch.setenv("PATH", str(binaries))
+    visible = mounts(argv(workspace))
+    assert str(binaries / "ordinary") in visible
+    assert str(link) not in visible
+    assert not any(Path(path).is_relative_to(private) for path in visible)
+
+
 def test_runtime_root_retargeted_to_alias_refuses(scopes, monkeypatch, require_symlinks):
     workspace, runtime, private = scopes
     authorize(monkeypatch, runtime)
@@ -451,6 +534,37 @@ def test_native_unknown_tool_loads_adjacent_code_without_reading_installation_si
         timeout_s=15,
     )
     assert denied.returncode != 0
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or os.environ.get("ALYSIS_RUN_BWRAP_RUNTIME_TESTS") != "1",
+    reason="requires explicitly enabled native Linux Bubblewrap execution",
+)
+def test_native_private_state_beside_a_program_stays_unreadable(shared_prefix, monkeypatch):
+    workspace, tool, library, shared, state = shared_prefix
+    monkeypatch.setenv("ALYSIS_DATA_DIR", str(state))
+    state.mkdir()
+    canary = state / "canary"
+    canary.write_text("private-unchanged")
+    neighbor = shared / "another-application" / "session"
+    support = shared / "support"
+    support.mkdir()
+    (support / "data").write_text("support-ok")
+    runner = sandbox_runner.BwrapShellRunner()
+
+    def run(command):
+        return runner.run(root=workspace, cwd=workspace, cmd=command, timeout_s=15)
+
+    result = run(tool.name)
+    assert result.returncode == 0 and result.stdout == "library-ok", result.stderr
+    for denied in (canary, neighbor, support / "data"):
+        assert run("cat " + shlex.quote(str(denied))).returncode != 0
+    # Support data in the shared folder has the documented narrow grant.
+    authorize(monkeypatch, support)
+    assert run("cat " + shlex.quote(str(support / "data"))).stdout == "support-ok"
+    for denied in (canary, neighbor):
+        assert run("cat " + shlex.quote(str(denied))).returncode != 0
+    assert canary.read_text() == "private-unchanged"
 
 
 @pytest.mark.skipif(

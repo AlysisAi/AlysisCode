@@ -49,6 +49,12 @@ class Guest:
         # A newer image's stream reads and writes at once; the published one answers each
         # request (``exchange``) with what it has.
         self.duplex_stream = True
+        # Each computer's browser: its website storage (site -> what the site left), as the
+        # computer image keeps it in the browser's profile; the arguments it was started with;
+        # and storage handed in before it starts (browser_restore).
+        self.browser_storage = {}
+        self.browser_starts = {}
+        self.browser_restores = {}
 
     def find(self, identity):
         return next(
@@ -168,8 +174,43 @@ class Guest:
             result = {"done": True}
         elif operation == "rfb":
             result = self._rfb(arguments)
+        elif operation == "browser_start":
+            self.browser_starts[ref.resource_id] = arguments
+            self.browser_storage[ref.resource_id] = self.browser_restores.pop(ref.resource_id, {})
+            result = {"ready": True, "features": []}
+        elif operation == "browser_snapshot":
+            # As the image packs the profile once its browser has shut down cleanly.
+            storage = self.browser_storage[ref.resource_id]
+            result = self._stage(ref, json.dumps(storage, sort_keys=True).encode(), "export")
+        elif operation == "browser_restore_prepare":
+            transfer = uuid4().hex
+            path = root + "transfer-" + uuid4().hex
+            self.transfers[transfer] = path
+            result = {"path": path, "transfer_id": transfer}
+        elif operation == "browser_restore":
+            archive = self.staged.pop(self.transfers.pop(arguments["transfer_id"]))
+            self.browser_restores[ref.resource_id] = json.loads(archive)
+            result = {"ready": True}
         reply = {"id": request["id"], "session": session, "result": result}
         return CommandReceipt(0, json.dumps(reply), "")
+
+    def visit(self, owl, site, value="signed in"):
+        """A site the owl's running browser opened leaves its storage there."""
+        (ref,) = [
+            ref
+            for ref, state in self.allocations.values()
+            if ref.identity.bot_id == owl and state == "running"
+        ]
+        self.browser_storage[ref.resource_id][site] = value
+
+    def browser_of(self, owl):
+        """The website storage of the owl's running browser."""
+        (ref,) = [
+            ref
+            for ref, state in self.allocations.values()
+            if ref.identity.bot_id == owl and state == "running"
+        ]
+        return self.browser_storage[ref.resource_id]
 
     def _rfb(self, arguments):
         """A view-only RFB server (x11vnc -viewonly): version, no security, a 1280x800 screen."""

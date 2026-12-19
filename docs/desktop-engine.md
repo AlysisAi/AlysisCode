@@ -13,8 +13,9 @@ with the app. Do not reuse an existing feature name for incompatible behavior.
 
 The desktop validates `alysis capabilities`. The engine must report the expected
 contract version and required features, including the engine interface and execution
-contracts and runtime status v1. The IDE bridge negotiates the sensitive-host and Computer Use handshakes and implements
-`computer.respond`, `browser_start.respond` and `task_budget.respond`.
+contracts and runtime status v1. Computer Use was removed: the engine advertises none of
+its features or methods, and `session.create` refuses its session options with
+`unsupported_session_option`.
 
 Windows advertises `ide.private-utf8-stdio-v1`. Its JSONL protocol uses private,
 non-inheritable descriptors. Child processes receive null-device standard input
@@ -50,16 +51,15 @@ must update it before accepting the host-authoritative profile.
 
 ## Contract checks
 
-The `desktop-contracts` workflow tests Python 3.12 on native macOS and Windows with
-frozen dependencies and no provider credentials. It checks the capabilities CLI,
-bridge, stdio and host contracts.
-
-Run these checks locally with:
+These checks cover the capabilities CLI, bridge, stdio and host contracts with
+frozen dependencies and no provider credentials. CI runs them on Linux with the
+full suite, and the Windows native sandbox workflow runs the desktop run contract
+on Windows. Run them on native macOS and Windows with:
 
 ```sh
 uv sync --frozen --no-editable --python 3.12 --extra dev
 uv run --frozen --no-sync alysis capabilities
-uv run --frozen --no-sync pytest -q tests/test_capabilities_cli.py tests/test_desktop_run_contract.py tests/test_ide_protocol_contract.py tests/test_ide_stdio_bridge.py tests/test_ide_protocol_stream_isolation.py tests/test_ide_computer_use_host.py tests/test_task_budget_channel.py
+uv run --frozen --no-sync pytest -q tests/test_capabilities_cli.py tests/test_desktop_run_contract.py tests/test_ide_protocol_contract.py tests/test_ide_stdio_bridge.py tests/test_ide_protocol_stream_isolation.py
 ```
 
 Run the full engine suite on macOS before handing off the branch. AL verifies the native Windows job and any attended Windows workflow; a macOS pass with forced cp1252 is a regression check, not a substitute for an actual Windows result. Retain the commit, operating system, Python version, test command and result. Report skips and incomplete runs explicitly.
@@ -74,4 +74,4 @@ ALYSIS_MANAGED_CLI_SOURCE=/absolute/path/to/engine ALYSIS_LOCAL_CANDIDATE=1 pnpm
 
 Local-candidate mode derives version and commit from that checkout, without changing `electron/runtime/managedCliRuntimeSource.json`. The builder still requires `scripts/managed-cli-runtime-constraints.txt` to contain the engine's exact candidate version and compatible pinned dependencies. Retain a candidate-only copy of that recipe for validation and restore the committed recipe afterward; permanently changing the app's engine pin/recipe happens after review. Use the app's exported capability validator against the actual CLI output, then package through its ordinary local candidate flow.
 
-Validate the actual installed Alysis app with one completed chat, one completed owl task, and one successful Computer Use turn. Record the installed artifact and runtime identities. A source test, a wheel build or a passing capabilities payload alone does not establish those live workflows. Preserve existing user state and use the app repository's single-bundle installation/rollback instructions. The separate Computer Use MCP completion-gate policy decision is outside this port.
+Validate the actual installed Alysis app with one completed chat and one completed owl task. Record the installed artifact and runtime identities. A source test, a wheel build or a passing capabilities payload alone does not establish those live workflows. Preserve existing user state and use the app repository's single-bundle installation/rollback instructions.

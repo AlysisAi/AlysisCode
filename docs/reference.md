@@ -83,21 +83,26 @@ See [Account Runtimes](account-runtimes.md) for the payload contract.
 
 Execution mode controls the default approval posture.
 
-- `readonly`: inspect-only mode. Write tools, shell commands, and verification
+- `readonly` (Read only): inspect-only mode. Write tools, shell commands, and verification
   are not available.
-- `review`: preview or ask before writes and shell commands.
-- `auto`: allow routine edits with fewer prompts while still blocking dangerous
+- `review` (Ask first): preview or ask before writes and shell commands.
+- `auto` (Ask if risky): allow routine edits with fewer prompts while still blocking dangerous
   operations.
-- `fullaccess`: remove mode-level write and shell prompts for trusted
-  workspaces.
+- `fullaccess` (Full access): act without asking, changes to other services and deletions
+  included, for trusted workspaces. Deny rules and the command denylist still apply.
 
-Set the default mode:
+In an interactive chat the mode also sets the sandbox; see
+[Permission modes decide the sandbox in a chat](shell_sandbox.md#permission-modes-decide-the-sandbox-in-a-chat).
 
-```bash
-alysis config set default_mode review
-```
+A new `alysis chat` and every `alysis run` start in `auto`. No mode is saved as a default: `--mode`
+applies to one command, and `/permissions` to the chat it is used in. A chat reopened with
+`/resume` keeps the mode it last had, except that `fullaccess` and `--yes` are never brought back:
+it returns to the mode it had before. With nobody to ask, as in a scripted `alysis run`, an action
+that needs approval is refused instead. `--mode fullaccess` never asks, so there it runs: such a
+script can push, publish and delete with nobody watching. The sandbox of a run follows the saved
+settings, not the mode; see [Turning the sandbox off](shell_sandbox.md#turning-the-sandbox-off).
 
-Override per command:
+Start in another mode:
 
 ```bash
 alysis run --mode readonly "Explain this repository."
@@ -214,6 +219,7 @@ the text as a separate follow-up turn. With an empty input, Shift+Left recalls
 only the newest queued follow-up for editing; it never retracts a submitted
 mid-turn message. Enter returns the edited follow-up to the queue. Esc interrupts
 the active turn and preserves undelivered messages as ordered follow-up turns.
+While an approval card is open, Esc answers no, like `n`, and Ctrl+C interrupts.
 Staged operations survive the interrupt and apply when the session becomes idle.
 
 Read-only commands remain available during a running turn: `/help` (and `/`),
@@ -328,7 +334,6 @@ Common keys:
 
 - `base_url`
 - `model`
-- `default_mode`
 
 ### Autonomous execution and optional limits
 
@@ -655,7 +660,7 @@ command is fully analyzable. `cd <path> && true`, arbitrary `&&`, `||`, `;`,
 and pipelines are rejected. Pipelines are not authoritative verification under
 the default `/bin/sh` runners because upstream failures can be masked by
 `cat`, `tail`, or `tee`; they can only be reintroduced through a controlled
-pipefail-capable backend with identical policy across host, bwrap, and Docker.
+pipefail-capable backend with identical policy across host and bwrap.
 Explicit Python or similar validation snippets are converted to an interpreter
 invocation when the language and syntax are clear; malformed backtick prose
 remains invalid or advisory and is never sent to `/bin/sh`.
@@ -755,12 +760,12 @@ agent-created test file is not enough. Exact successful trusted commands run
 through `shell_run` can cover the contract directly; if they mutate material
 source or requested outputs, a later clean rerun is still required.
 
-For persistent-service tasks, the gate accepts only explicit durable-service
-evidence. `shell_background` is session-owned and cannot satisfy persistence;
-the agent must use `shell_service_start` with a readiness probe, then finalization
-rechecks the stored `service_id` with `shell_service_status` semantics. If the
-criterion names a port, the durable service must be ready through a matching TCP
-readiness probe.
+Background commands are session-owned: a `shell_background` process stops
+when the run ends, and nothing keeps it running afterwards. When a task asks
+for a server to stay up after the run, the agent says plainly in its answer
+that it stops when the run ends. A workspace preview started in the turn is
+rechecked at finalization with `shell_service_status` semantics; one that is
+not ready is stated to the agent once before it finishes.
 
 `alysis run --deadline-seconds N` sets an invocation-wide monotonic deadline
 for one-shot execution. It is distinct from `llm_timeout_s`: the run deadline
@@ -1065,7 +1070,7 @@ running it.
 - [Quickstart](quickstart.md): first setup and first run.
 - [Credentials](credentials.md): API key precedence and storage.
 - [Security model](security_model.md): trust boundaries and sandboxing.
-- [Shell sandbox](shell_sandbox.md): Docker and Bubblewrap setup.
+- [Shell sandbox](shell_sandbox.md): sandbox setup per system.
 - [Server mode](server.md): HTTP API operation.
 - [MCP](mcp.md): external server integration.
 - [Skills](skills.md): reusable instruction bundles.

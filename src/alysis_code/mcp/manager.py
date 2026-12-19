@@ -26,7 +26,6 @@ from .catalog import McpListedTool
 from .config import load_resolved_mcp_config
 from .errors import McpConfigError as ConfigError
 from .models import ResolvedMcpConfig, ResolvedMcpServer
-from .native_relay_guard import legacy_windows_description_max_chars, legacy_windows_tool_guidance
 from .prompts import McpListedPrompt, prompts_mode_enabled
 from .resources import McpListedResource, resources_mode_enabled
 from .retention import ephemeral_tool_io, requested_result_summary
@@ -843,6 +842,7 @@ class McpManager:
         self.runtime_kind = normalize_runtime_kind(runtime_kind)
         self.session_id = str(session_id or "").strip() or None
         self._resolved_servers = tuple(resolved_config.servers)
+        self._owl_mounts: dict[str, McpManager] = {}
         self._active_servers = resolved_config.active_servers_for(self.runtime_kind)
         self._resolved_servers_by_id = {server.id: server for server in self._resolved_servers}
         self._active_servers_by_id = {server.id: server for server in self._active_servers}
@@ -917,12 +917,53 @@ class McpManager:
 
     @property
     def active_servers(self) -> tuple[ResolvedMcpServer, ...]:
-        return self._active_servers
+        return self._active_servers + tuple(
+            server for mount in self._owl_mounts.values() for server in mount.active_servers
+        )
+
+    def attach_owl_plugin(self, server: ResolvedMcpServer) -> bool:
+        """Add one attested desktop snapshot without refreshing unrelated clients or grants.
+
+        Raises the server's own error when it could not start or list its tools."""
+        with self._lifecycle_lock:
+            if (
+                self._closed
+                or not server.owl_plugin_id
+                or server.id in self._resolved_servers_by_id
+                or server.id in self._owl_mounts
+                or len(self.active_servers) >= 64
+            ):
+                return False
+            existing = {binding.tool_alias for binding in self.tool_bindings}
+            mount = McpManager(
+                resolved_config=replace(self.resolved_config, servers=(server,)),
+                workspace_root=self.workspace_root,
+                runtime_kind=self.runtime_kind,
+                session_id=self.session_id,
+            )
+            try:
+                tools = mount.tool_bindings
+                if server.id in mount._server_startup_errors:
+                    raise mount._server_startup_errors[server.id]
+                if not tools or any(
+                    not isinstance(tool, McpToolBinding)
+                    or tool.owl_operation is None
+                    or tool.tool_alias in existing
+                    for tool in tools
+                ):
+                    return False
+                self._owl_mounts[server.id] = mount
+                return True
+            finally:
+                if server.id not in self._owl_mounts:
+                    mount.close()
 
     @property
     def tool_bindings(self) -> tuple[_McpManagerToolBinding, ...]:
         self._ensure_tool_snapshot()
-        return self._tool_bindings
+        return self._tool_bindings + tuple(
+            tool for mount in self._owl_mounts.values() for tool in mount.tool_bindings
+        )
 
     def server_instructions_context(self) -> str | None:
         """Describe connected servers without treating their prose as authorization."""
@@ -1077,10 +1118,6 @@ class McpManager:
                     server_id=server.id,
                     tool_name=tool.name,
                     server_description=tool.description,
-                    host_guidance=legacy_windows_tool_guidance(server.id, tool.name),
-                    description_max_chars=legacy_windows_description_max_chars(
-                        server.id, tool.name
-                    ),
                 ),
                 _validate_function_tool_schema(server=server, tool=tool),
             )
@@ -1461,14 +1498,6 @@ class McpManager:
                 f"prompt list limit must be between 1 and {_MAX_MCP_PROMPT_LIST_LIMIT}."
             )
         return value
-
-    def _close_prompt_clients(self) -> None:
-        clients = list(self._prompt_clients_by_server_id.values())
-        self._prompt_clients_by_server_id = {}
-        for client in clients:
-            if client in self._clients_by_server_id.values():
-                continue
-            client.close()
 
     def _initial_prompt_server_catalog(self, server: ResolvedMcpServer) -> dict[str, Any]:
         return {
@@ -1915,14 +1944,6 @@ class McpManager:
                                 server_id=catalog.server.id,
                                 tool_name=record.tool.name,
                                 server_description=record.tool.description,
-                                host_guidance=legacy_windows_tool_guidance(
-                                    catalog.server.id, record.tool.name
-                                ),
-                                description_max_chars=(
-                                    legacy_windows_description_max_chars(
-                                        catalog.server.id, record.tool.name
-                                    )
-                                ),
                             ),
                             parameters=copy.deepcopy(record.parameters),
                             client=catalog.client,
@@ -2201,21 +2222,9 @@ class McpManager:
             raise
 
     def _build_live_client(self, server: ResolvedMcpServer) -> _McpLiveClient:
-        from .native_relay_guard import REFUSAL, is_reserved_relay_name, legacy_windows_launch
-
         # Settings that could not be resolved (a missing ${VAR}) fail this server alone.
         if server.settings_error:
             raise ConfigError(server.settings_error)
-        # LR-41 permits only the selected legacy Windows interactive tuple.
-        # This is availability, not W11 admission. The old standalone Mac socket
-        # relay remains denied; a task-owned Mac launch needs its actual owner.
-        # Arbitrary args are data. The transport inspects the exact selected
-        # executable and supported execution positions immediately before launch.
-        if server.id.rsplit("/", 1)[-1] == "alysis-computer" or (
-            server.transport == "stdio" and is_reserved_relay_name(server.command or "")
-        ):
-            if legacy_windows_launch(server, self.runtime_kind) is None:
-                raise ConfigError(REFUSAL)
         if server.transport == "stdio":
             return _client_factory("McpStdioClient")(
                 server=server,
@@ -2276,11 +2285,6 @@ class McpManager:
         denied_keys = {_normalize_tool_name_key(name) for name in server.denied_tools}
         filtered: list[McpListedTool] = []
         for tool in raw_tools:
-            if server.id == "alysis-computer":
-                from .native_relay_guard import LEGACY_WINDOWS_TOOLS
-
-                if tool.name not in LEGACY_WINDOWS_TOOLS:
-                    continue
             tool_key = _normalize_tool_name_key(tool.name)
             if allowed_keys and tool_key not in allowed_keys:
                 continue
@@ -2332,6 +2336,9 @@ class McpManager:
             if self._closed:
                 return
             self._closed = True
+            for mount in self._owl_mounts.values():
+                mount.close()
+            self._owl_mounts.clear()
             clients = list(self._clients_by_server_id.values())
             clients.extend(
                 client

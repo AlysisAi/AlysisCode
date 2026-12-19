@@ -65,7 +65,7 @@ def test_retired_forge_command_is_unknown_and_the_next_message_runs_normally(
         client = _DummyClient()
         stream = False
         mode = "review"
-        cfg = AppConfig(model="test-model", default_mode="review")
+        cfg = AppConfig(model="test-model")
 
         def run_turn(self, instruction: str, **_kwargs: Any) -> int:
             captured["run_turn_calls"] += 1

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import ipaddress
 import json
 import logging
 import ntpath
@@ -16,28 +15,25 @@ import subprocess
 import sys
 import tempfile
 import time
-import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Protocol
 
-from .branding import default_sandbox_docker_image
 from .bwrap_etc import ensure_minimal_etc_dir
 from .command_text import command_text
 from .config import AppConfig, ConfigError
 from .macos_sandbox import seatbelt_profile
+from .process_basics import apply_non_interactive_defaults
 from .process_reaping import (
     CommandCancelledError,
     CommandCleanupError,
     ProcessGroupRegistry,
-    communicate_until_cancelled,
     run_in_tracked_process_group,
 )
 from .project_folders import allowed_roots, containing_root
 from .sandbox_settings import ShellSandboxSettings, resolve_shell_sandbox_settings
-from .service_persistence import apply_non_interactive_defaults
 
 _SENSITIVE_ENV_KEYS = {"ALYSIS_API_KEY", "OPENAI_API_KEY", "ALYSIS_BOTS_TOKEN"}
 _LOGGER = logging.getLogger("alysis_code.sandbox_runner")
@@ -332,22 +328,94 @@ def _executable_symlink_parent_roots(executable: Path) -> tuple[Path, ...]:
     return tuple(roots)
 
 
-def _python_runtime_ro_bind_roots() -> tuple[Path, ...]:
+def _python_runtime_layout() -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+    """The folders and files a command is shown of the engine's Python, and their names."""
+    from .host_file_policy import HostFilePolicy
+
+    kept_out = (Path.home().resolve(), *HostFilePolicy.capture().private_roots)
+
+    def shared(path: Path) -> bool:
+        folder = path.resolve()
+        return any(private.is_relative_to(folder) for private in kept_out)
+
     executable = Path(sys.executable)
-    candidates = _dedupe_existing_paths(
-        [
-            Path(sys.prefix),
-            Path(sys.exec_prefix),
-            Path(sys.base_prefix),
-            Path(sys.base_exec_prefix),
-            executable.resolve().parent,
-            # Editable installs keep engine code outside the interpreter prefix.
-            # Bind only the trusted package, not its checkout or neighboring files.
-            Path(__file__).resolve().parent,
-            *_executable_symlink_parent_roots(executable),
-        ]
+    prefixes = tuple(
+        dict.fromkeys(
+            map(Path, (sys.prefix, sys.exec_prefix, sys.base_prefix, sys.base_exec_prefix))
+        )
     )
-    return candidates
+    shared_prefixes = tuple(prefix.resolve() for prefix in prefixes if shared(prefix))
+
+    def only_python(folder: Path) -> bool:
+        return not shared(folder) and not _path_is_under_any(folder, shared_prefixes)
+
+    # An installation is shown whole when its folder is its own. Python can also
+    # be installed into a folder that holds the home folder or private state
+    # (``~/.local``, for one). Show only its code there: masking the private part
+    # instead would expose what other applications keep beside it, and private
+    # folders created after the mount.
+    names = [executable]
+    for prefix in prefixes:
+        if shared(prefix):
+            names.extend(prefix / part for part in ("lib", sys.platlibdir, "pyvenv.cfg"))
+        else:
+            names.append(prefix)
+    beside = executable.resolve().parent
+    candidates = [
+        *names[1:],
+        beside if only_python(beside) else executable,
+        # Editable installs keep engine code outside the interpreter prefix.
+        # Bind only the trusted package, not its checkout or neighboring files.
+        Path(__file__).resolve().parent,
+        # The folder of a link on the way to Python, for what its neighbors lead
+        # to. ``_python_runtime_links`` gives the link alone where this does not.
+        *filter(only_python, _executable_symlink_parent_roots(executable)),
+    ]
+    roots = _dedupe_existing_paths(candidates)
+    if any(shared(root) for root in roots):
+        raise ConfigError(
+            "The library folder of the Python that runs Alysis also holds Alysis's private data "
+            "or your home folder, so a sandboxed command could read it. Install Alysis in its "
+            "own virtual environment, or keep its data elsewhere."
+        )
+    return roots, tuple(dict.fromkeys(names))
+
+
+def _python_runtime_ro_bind_roots() -> tuple[Path, ...]:
+    return _python_runtime_layout()[0]
+
+
+def _python_runtime_links(roots: tuple[Path, ...]) -> dict[Path, str]:
+    """Links that lead from Python's names to ``roots``, where no mount shows them.
+
+    Each is given again as a link, so the folder it is in stays out of the sandbox
+    and the program keeps the name it is started by.
+    """
+    links: dict[Path, str] = {}
+    for name in _python_runtime_layout()[1]:
+        place, pending = Path(name.anchor), list(reversed(name.parts[1:]))
+        followed = 0
+        while pending and followed < 40:  # as many links as Linux follows in one name
+            part = pending.pop()
+            if part == os.pardir:
+                place = place.parent
+                continue
+            step = place / part
+            try:
+                target = os.readlink(step) if step.is_symlink() else None
+            except OSError:
+                break
+            if target is None:
+                place = step
+                continue
+            followed += 1
+            if not _path_is_lexically_under_any(step, (*_BWRAP_SYSTEM_BIND_ROOTS, *roots)):
+                links[step] = target
+            leads_to = Path(target)
+            if leads_to.is_absolute():
+                place = Path(leads_to.anchor)
+            pending.extend(reversed(leads_to.parts[1 if leads_to.is_absolute() else 0 :]))
+    return links
 
 
 def _add_bwrap_dir(
@@ -385,9 +453,13 @@ def _add_bwrap_ro_bind(
     bound_dests.add(dest_s)
 
 
-def _add_python_runtime_bindings(args: list[str], *, created_dirs: set[str]) -> None:
+def _add_python_runtime_bindings(
+    args: list[str], *, created_dirs: set[str]
+) -> tuple[tuple[Path, ...], dict[Path, str]]:
+    """Show the engine's Python; return what was mounted and the links added for it."""
     bound_dests: set[str] = set()
-    for root in _python_runtime_ro_bind_roots():
+    roots = _python_runtime_ro_bind_roots()
+    for root in roots:
         _add_bwrap_ro_bind(
             args,
             root,
@@ -395,6 +467,11 @@ def _add_python_runtime_bindings(args: list[str], *, created_dirs: set[str]) -> 
             created_dirs=created_dirs,
             bound_dests=bound_dests,
         )
+    links = _python_runtime_links(roots)
+    for link, target in links.items():
+        _add_bwrap_dir(args, PurePosixPath(link.parent.as_posix()), created_dirs=created_dirs)
+        args.extend(["--symlink", target, link.as_posix()])
+    return roots, links
 
 
 def _add_host_runtime_bindings(
@@ -402,6 +479,8 @@ def _add_host_runtime_bindings(
     *,
     path_value: str | None,
     workspace_roots: tuple[Path, ...],
+    python_roots: tuple[Path, ...],
+    python_links: Mapping[Path, str],
     created_dirs: set[str],
     check_preparation: Callable[[], None],
 ) -> tuple[Path, ...]:
@@ -414,27 +493,37 @@ def _add_host_runtime_bindings(
     home = Path.home().resolve()
     bound_dests: set[str] = set()
     mounted_directories: set[Path] = set()
-    available_roots = (*_BWRAP_SYSTEM_BIND_ROOTS, *_python_runtime_ro_bind_roots())
+    available_roots = (*_BWRAP_SYSTEM_BIND_ROOTS, *python_roots)
     discovered = path_runtime_paths(
         path_value,
         workspace_roots=workspace_roots,
         system_paths=available_roots,
         check_preparation=check_preparation,
     )
-    paths = tuple(dict.fromkeys((*desktop_runtime_roots(), *discovered)))
+    requested = desktop_runtime_roots()
+    admitted: list[Path] = []
     inspected_roots: set[Path] = set()
-    for path in paths:
+    for path in dict.fromkeys((*requested, *discovered)):
         check_preparation()
         root = path.resolve()
-        if home.is_relative_to(root):
-            raise ConfigError("Runtime access requires a narrow installation directory.")
-        if any(
+        holds_home = home.is_relative_to(root)
+        if holds_home or any(
             root.is_relative_to(private) or private.is_relative_to(root)
             for private in policy.private_roots
         ):
+            # Discovery only infers that a folder beside a program is its code.
+            # One that holds the home folder or private state is a shared data
+            # folder: leave all of it out, its other contents included, and
+            # keep the command. Masking the private part instead would expose
+            # those contents, and private folders created after the mount.
+            if path not in requested:
+                continue
+            if holds_home:
+                raise ConfigError("Runtime access requires a narrow installation directory.")
             raise ConfigError("A sandbox runtime scope cannot overlap private host state.")
         if any(root.is_relative_to(p) or p.is_relative_to(root) for p in workspace_roots):
             raise ConfigError("A sandbox workspace cannot overlap a trusted runtime.")
+        admitted.append(root)
         # A hardlink can expose an unapproved file under a runtime's otherwise
         # ordinary name. Do not follow symlinks: their targets still need their
         # own namespace mount. Trusted runtime trees must use copied files.
@@ -471,9 +560,17 @@ def _add_host_runtime_bindings(
                             )
         except OSError as exc:
             raise ConfigError("Cannot inspect the sandbox runtime scope.") from exc
-        if any(path.is_relative_to(directory) for directory in mounted_directories):
+        if any(link in path.parents for link in python_links):
+            # A link given for Python leads there too, so the folder it names
+            # cannot be made again. Show the program where that link leads.
+            path = path.parent.resolve() / path.name
+        if path in python_links or any(
+            path.is_relative_to(directory) for directory in mounted_directories
+        ):
             continue
         if path != root:
+            if _path_is_lexically_under_any(path, available_roots):
+                continue
             # Preserve executable identity and self-relative library lookup.
             # Mounting the target file at its alias would turn the symlink into
             # a different executable path (for example Node's process.execPath).
@@ -493,7 +590,7 @@ def _add_host_runtime_bindings(
         )
         if root.is_dir():
             mounted_directories.add(path)
-    return tuple(dict.fromkeys(path.resolve() for path in paths))
+    return tuple(dict.fromkeys(admitted))
 
 
 def _hardened_java_config_ro_bind_paths(*, etc_root: Path = Path("/etc")) -> tuple[Path, ...]:
@@ -719,8 +816,14 @@ def _build_bwrap_argv(
     additional_workspace_roots: tuple[str, ...] = (),
     check_preparation: Callable[[], None] | None = None,
     system_path_only: bool = False,
+    confinement: tuple[int, int] | None = None,
 ) -> tuple[list[str], dict[str, str]]:
-    """Build bwrap argv + parent-process env without starting subprocesses."""
+    """Build bwrap argv + parent-process env without starting subprocesses.
+
+    ``confinement`` holds the descriptors of the system call filter and of the
+    report about the sandbox, for a command in a closed scope
+    (``bwrap_scope_is_closed``).
+    """
 
     if check_preparation is None:
         deadline = time.monotonic() + 30
@@ -786,7 +889,11 @@ def _build_bwrap_argv(
         for sys_dir in ("/usr", "/bin", "/lib", "/lib64"):
             if Path(sys_dir).exists():
                 args.extend(["--ro-bind", sys_dir, sys_dir])
-        etc_dir = ensure_minimal_etc_dir(network=network)
+        # Bubblewrap mounts these files by name. Inside a granted folder, this
+        # or another command could replace one with a link to any host file.
+        etc_dir = ensure_minimal_etc_dir(
+            network=network, sandbox_folders=(root_abs, *additional_workspace_roots)
+        )
         args.extend(
             [
                 "--dir",
@@ -830,11 +937,19 @@ def _build_bwrap_argv(
         ]
     )
     created_dirs.update({"/proc", "/dev", "/tmp", "/tmp/home"})
-    _add_python_runtime_bindings(args, created_dirs=created_dirs)
+    if not system_path_only:
+        from .linux_containment import root_limits
+
+        # The fixed file operations keep root's rights to the project's files.
+        # They are not commands: the engine chooses the program they run.
+        args.extend(root_limits())
+    python_roots, python_links = _add_python_runtime_bindings(args, created_dirs=created_dirs)
     runtime_roots = _add_host_runtime_bindings(
         args,
         path_value=path_value,
         workspace_roots=(root_abs, *(Path(p) for p in additional_workspace_roots)),
+        python_roots=python_roots,
+        python_links=python_links,
         created_dirs=created_dirs,
         check_preparation=check_preparation,
     )
@@ -860,6 +975,17 @@ def _build_bwrap_argv(
 
         validate_workspace_tree(root_abs, check_preparation=check_preparation)
 
+    if confinement is not None:
+        from .linux_containment import outside_channels
+
+        for channel in outside_channels(
+            (*python_roots, *runtime_roots),
+            system_roots=_BWRAP_SYSTEM_BIND_ROOTS,
+            check_preparation=check_preparation,
+        ):
+            args.extend(["--ro-bind", "/dev/null", os.fspath(channel)])
+        command_filter, report = confinement
+        args.extend(["--seccomp", str(command_filter), "--info-fd", str(report)])
     args.extend(
         [
             "--chdir",
@@ -879,6 +1005,22 @@ def _build_bwrap_argv(
     args.extend(["sh", "-lc", cmd])
     check_preparation()
     return args, run_env
+
+
+def _preparation_check(
+    cmd: str, timeout_s: float, deadline: float, cancel_check: Callable[[], bool] | None
+) -> Callable[[], None]:
+    """What a runner asks between the steps before it launches ``cmd``."""
+
+    def check_preparation() -> None:
+        if cancel_check is not None and cancel_check():
+            raise CommandCancelledError(cmd)
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired(
+                cmd, timeout_s, stderr="Sandbox preparation timed out before launch."
+            )
+
+    return check_preparation
 
 
 @dataclass(frozen=True)
@@ -904,44 +1046,147 @@ class BwrapShellRunner:
         system_path_only: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         deadline = time.monotonic() + timeout_s
-
-        def check_preparation() -> None:
-            if cancel_check is not None and cancel_check():
-                raise CommandCancelledError(cmd)
-            if time.monotonic() >= deadline:
-                raise subprocess.TimeoutExpired(
-                    cmd, timeout_s, stderr="Sandbox preparation timed out before launch."
-                )
-
+        check_preparation = _preparation_check(cmd, timeout_s, deadline, cancel_check)
         allow_repo_meta_writes = bool(
             self.protect_repo_meta and self.safe_git_writes and is_safe_repo_meta_git_command(cmd)
         )
-        args, run_env = _build_bwrap_argv(
-            root=root,
-            cwd=cwd,
-            cmd=cmd,
-            network=self.network,
-            clear_env=self.clear_env,
-            profile=self.profile,
-            unshare_cgroup=_supports_bwrap_unshare_cgroup(),
-            protect_repo_meta=self.protect_repo_meta,
-            allow_repo_meta_writes=allow_repo_meta_writes,
-            filesystem_access=self.filesystem_access,
-            additional_workspace_roots=self.additional_workspace_roots,
-            check_preparation=check_preparation,
-            system_path_only=system_path_only,
+        with ExitStack() as lifetime:
+            confinement = None
+            # A subclass runs for a controller of its own, with its own rules
+            # about what a command may create. It was not measured with these.
+            if (
+                type(self) is BwrapShellRunner
+                and not system_path_only
+                and bwrap_scope_is_closed(
+                    network=self.network,
+                    clear_env=self.clear_env,
+                    protect_repo_meta=self.protect_repo_meta,
+                    profile=self.profile,
+                )
+            ):
+                confinement = lifetime.enter_context(
+                    bwrap_confinement(
+                        root,
+                        cmd,
+                        additional_workspace_roots=self.additional_workspace_roots,
+                        filesystem_access=self.filesystem_access,
+                        check_preparation=check_preparation,
+                    )
+                )
+            args, run_env = _build_bwrap_argv(
+                root=root,
+                cwd=cwd,
+                cmd=cmd,
+                network=self.network,
+                clear_env=self.clear_env,
+                profile=self.profile,
+                unshare_cgroup=_supports_bwrap_unshare_cgroup(),
+                protect_repo_meta=self.protect_repo_meta,
+                allow_repo_meta_writes=allow_repo_meta_writes,
+                filesystem_access=self.filesystem_access,
+                additional_workspace_roots=self.additional_workspace_roots,
+                check_preparation=check_preparation,
+                system_path_only=system_path_only,
+                confinement=confinement.launch if confinement is not None else None,
+            )
+            return run_in_tracked_process_group(
+                args,
+                cwd=os.fspath(root.resolve()),
+                env=run_env,
+                timeout=max(0, deadline - time.monotonic()),
+                registry=self.process_group_registry,
+                origin="shell_run:bwrap",
+                command_label=cmd,
+                stdin=subprocess.DEVNULL if self.close_stdin else None,
+                cancel_check=cancel_check,
+                **({"pass_fds": confinement.launch} if confinement is not None else {}),
+            )
+
+
+def bwrap_scope_is_closed(
+    *, network: str, clear_env: bool, protect_repo_meta: bool, profile: str
+) -> bool:
+    """Whether Bubblewrap also closes what Linux namespaces leave open for this scope.
+
+    The shell's launches ask this: foreground and background, whoever runs
+    them. Whether a command may skip the person is another question
+    with more conditions (``linux_scope_has_no_remote_route``).
+    """
+    from .host_browser import is_wsl
+    from .linux_containment import command_filter
+
+    return bool(
+        network == "off"
+        and clear_env
+        and protect_repo_meta
+        and profile == "hardened"
+        and not is_wsl()
+        and command_filter() is not None
+    )
+
+
+@dataclass
+class BwrapConfinement:
+    """The limits of one launch in a closed scope, held until its sandbox is gone.
+
+    bwrap inherits ``launch``: the filter it reads and the report it writes.
+    """
+
+    launch: tuple[int, int]
+    report: int
+    reserved: tuple[tuple[Path, int], ...]
+    handed_over: bool = False  # another process holds them now and gives them back
+
+
+@contextmanager
+def bwrap_confinement(
+    root: Path,
+    cmd: str,
+    *,
+    additional_workspace_roots: tuple[str, ...] = (),
+    filesystem_access: str,
+    check_preparation: Callable[[], None],
+) -> Iterator[BwrapConfinement]:
+    """Prepare the limits of one command and reserve the names it must not create."""
+    from .bubblewrap_owner import sandbox_ended
+    from .linux_containment import command_filter, filter_descriptor, program_folders_reserved
+
+    program = command_filter()
+    if program is None:
+        raise ConfigError("This command needs a system call filter that is not available here.")
+    report, reported = os.pipe()
+    with ExitStack() as lifetime:
+        lifetime.callback(os.close, report)
+        # bwrap writes to its own copy. The report ends only when this one is
+        # closed too, which has to happen before the reservation asks for it.
+        written = lifetime.enter_context(os.fdopen(reported, "wb", buffering=0))
+        confinement: BwrapConfinement | None = None
+        roots = (*allowed_roots(root), *additional_workspace_roots)
+        reserved = lifetime.enter_context(
+            program_folders_reserved(
+                roots if filesystem_access != "read-only" else (),
+                names=_reserved_names(cmd),
+                ended=lambda: (
+                    not (confinement is not None and confinement.handed_over)
+                    and sandbox_ended(report)
+                ),
+                check_preparation=check_preparation,
+            )
         )
-        return run_in_tracked_process_group(
-            args,
-            cwd=os.fspath(root.resolve()),
-            env=run_env,
-            timeout=max(0, deadline - time.monotonic()),
-            registry=self.process_group_registry,
-            origin="shell_run:bwrap",
-            command_label=cmd,
-            stdin=subprocess.DEVNULL if self.close_stdin else None,
-            cancel_check=cancel_check,
-        )
+        lifetime.callback(written.close)
+        launch = (lifetime.enter_context(filter_descriptor(program)), reported)
+        confinement = BwrapConfinement(launch=launch, report=report, reserved=reserved)
+        yield confinement
+
+
+def _reserved_names(cmd: str) -> tuple[str, ...]:
+    """What is reserved while ``cmd`` runs: not ``.git`` for the command that creates it."""
+    from .linux_containment import PROGRAM_FOLDERS
+    from .macos_git import git_creates_repository
+
+    if git_creates_repository(cmd):
+        return tuple(name for name in PROGRAM_FOLDERS if name != ".git")
+    return PROGRAM_FOLDERS
 
 
 def _supports_bwrap_unshare_cgroup() -> bool:
@@ -977,280 +1222,6 @@ def _add_hardened_tls_bindings(args: list[str]) -> None:
         args.extend(["--ro-bind", "/etc/ca-certificates", "/etc/ca-certificates"])
 
 
-def _docker_policy_env(env: dict[str, str], filesystem_access: str) -> dict[str, str]:
-    if filesystem_access != "read-only":
-        return env
-    # ReadOnlyForceRecursive first appeared in API 1.44. Negotiating an older
-    # API can silently ignore the field, so require this known protocol version
-    # for every read-only launch. An incompatible daemon must reject it.
-    # Remove case aliases too: Windows environment keys are case-insensitive.
-    return {
-        **{key: value for key, value in env.items() if key.upper() != "DOCKER_API_VERSION"},
-        "DOCKER_API_VERSION": "1.44",
-    }
-
-
-def _build_docker_argv(
-    *,
-    root: Path,
-    cwd: Path,
-    cmd: str,
-    container_name: str,
-    network: str,
-    docker_image: str,
-    clear_env: bool,
-    pids_limit: int | None,
-    memory_limit: str | None,
-    cpus: str | None,
-    read_only_rootfs: bool,
-    protect_repo_meta: bool,
-    env_allowlist: tuple[str, ...],
-    published_ports: tuple[tuple[str, int, int], ...] = (),
-    allow_repo_meta_writes: bool = False,
-    filesystem_access: str = "workspace-write",
-) -> tuple[list[str], dict[str, str]]:
-    """Build docker run argv + parent-process env. Pure function."""
-
-    root_abs = root.resolve()
-    workdir = _workspace_cwd(root=root_abs, cwd=cwd)
-    run_env = _docker_policy_env(_sanitized_env(clear_env=clear_env), filesystem_access)
-    container_env = _container_env(clear_env, allowlist=env_allowlist)
-
-    _validate_filesystem_access(filesystem_access)
-    args: list[str] = [
-        "docker",
-        "run",
-        "--rm",
-        "--init",
-        "--name",
-        container_name,
-    ]
-    mounts = [
-        (root_abs, "/workspace"),
-        *[(path, os.fspath(path)) for path in allowed_roots(root)[1:]],
-    ]
-    for source_path, destination in mounts:
-        if not destination.startswith("/"):
-            raise ConfigError(
-                "Additional Docker folders require POSIX paths; use the native Windows sandbox."
-            )
-        if filesystem_access == "read-only":
-            # Require recursive read-only support for every attached root.
-            source = os.fspath(source_path)
-            if any(char in source + destination for char in ("\r", "\n", "\0")):
-                raise ConfigError(
-                    "Read-only Docker workspace path contains unsupported control characters."
-                )
-            source_field = '"source=' + source.replace('"', '""') + '"'
-            target_field = '"target=' + destination.replace('"', '""') + '"'
-            if not any(char in destination for char in (",", '"')):
-                target_field = "target=" + destination
-            args.extend(
-                [
-                    "--mount",
-                    f"type=bind,{source_field},{target_field},readonly,"
-                    "bind-recursive=readonly,bind-propagation=rprivate",
-                ]
-            )
-        else:
-            args.extend(["-v", f"{os.fspath(source_path)}:{destination}:rw"])
-        if filesystem_access != "read-only" and (
-            (protect_repo_meta and not allow_repo_meta_writes) or read_only_rootfs
-        ):
-            for host_path, rel_posix_path in _protected_repo_paths(source_path):
-                args.extend(["-v", f"{os.fspath(host_path)}:{destination}/{rel_posix_path}:ro"])
-    args.extend(["-w", workdir])
-    if pids_limit is not None:
-        args.extend(["--pids-limit", str(pids_limit)])
-    if memory_limit is not None:
-        args.extend(["--memory", memory_limit])
-    if cpus is not None:
-        args.extend(["--cpus", cpus])
-    if read_only_rootfs:
-        args.extend(["--read-only", "--tmpfs", "/tmp:rw,exec,nosuid,nodev"])
-    for host, host_port, container_port in published_ports:
-        try:
-            publish_address = ipaddress.ip_address(host)
-        except ValueError as exc:
-            raise ValueError("Docker published-port host must be an IP address") from exc
-        if not publish_address.is_loopback:
-            raise ValueError("Docker published ports must bind to a loopback address")
-        if not (0 < host_port <= 65535 and 0 < container_port <= 65535):
-            raise ValueError("Docker published ports must be between 1 and 65535")
-        formatted_host = f"[{host}]" if ":" in host else host
-        args.extend(["--publish", f"{formatted_host}:{host_port}:{container_port}/tcp"])
-    if network == "off":
-        args.extend(["--network", "none"])
-    if os.name == "posix" and hasattr(os, "getuid") and hasattr(os, "getgid"):
-        args.extend(["--user", f"{os.getuid()}:{os.getgid()}"])
-    args.extend(["--cap-drop=ALL", "--security-opt", "no-new-privileges"])
-    for key, value in container_env.items():
-        args.extend(["-e", f"{key}={value}"])
-    args.extend([docker_image, "sh", "-lc", f"mkdir -p /tmp/home && {cmd}"])
-    return args, run_env
-
-
-def _docker_cleanup_container(
-    container_name: str,
-    *,
-    cwd: str,
-    env: dict[str, str],
-    warning_callback: Callable[[str], None] | None,
-    reason: str,
-    quiet: bool = False,
-) -> None:
-    """Best-effort forced cleanup of a docker container by name."""
-
-    if not quiet:
-        _emit_warning(
-            (f"Docker shell sandbox {container_name} cleanup after {reason}; killing container."),
-            warning_callback=warning_callback,
-        )
-    for cleanup_args in (
-        ["docker", "kill", "--signal=KILL", container_name],
-        ["docker", "rm", "-f", container_name],
-    ):
-        try:
-            subprocess.run(
-                cleanup_args,
-                check=False,
-                capture_output=True,
-                **command_text(),
-                timeout=5,
-                cwd=cwd,
-                env=env,
-            )
-        except Exception:  # noqa: BLE001
-            # Docker cleanup is best-effort; callers must not fail while unwinding.
-            _LOGGER.exception("Docker cleanup command failed for container %s", container_name)
-
-
-@dataclass(frozen=True)
-class DockerShellRunner:
-    network: str = "off"
-    docker_image: str = default_sandbox_docker_image("dev")
-    clear_env: bool = True
-    pids_limit: int | None = None
-    memory_limit: str | None = None
-    cpus: str | None = None
-    read_only_rootfs: bool = False
-    protect_repo_meta: bool = True
-    safe_git_writes: bool = True
-    env_allowlist: tuple[str, ...] = ()
-    warning_callback: Callable[[str], None] | None = None
-    close_stdin: bool = False
-    filesystem_access: str = "workspace-write"
-    # Trusted host identity permits orphan cleanup without touching other sessions.
-    container_scope: str | None = None
-
-    def run(
-        self,
-        *,
-        root: Path,
-        cwd: Path,
-        cmd: str,
-        timeout_s: int,
-        cancel_check: Callable[[], bool] | None = None,
-    ) -> subprocess.CompletedProcess[str]:
-        root_abs = root.resolve()
-        if self.container_scope is not None and not re.fullmatch(
-            r"[a-f0-9]{32}", self.container_scope
-        ):
-            raise ValueError("Invalid Docker container scope")
-        prefix = f"alysis-sbx-{self.container_scope}-" if self.container_scope else "alysis-sbx-"
-        container_name = prefix + uuid.uuid4().hex[:12]
-        allow_repo_meta_writes = bool(
-            self.protect_repo_meta
-            and self.safe_git_writes
-            and not self.read_only_rootfs
-            and is_safe_repo_meta_git_command(cmd)
-        )
-        args, run_env = _build_docker_argv(
-            root=root_abs,
-            cwd=cwd,
-            cmd=cmd,
-            allow_repo_meta_writes=allow_repo_meta_writes,
-            container_name=container_name,
-            network=self.network,
-            docker_image=self.docker_image,
-            clear_env=self.clear_env,
-            pids_limit=self.pids_limit,
-            memory_limit=self.memory_limit,
-            cpus=self.cpus,
-            read_only_rootfs=self.read_only_rootfs,
-            protect_repo_meta=self.protect_repo_meta,
-            env_allowlist=self.env_allowlist,
-            filesystem_access=self.filesystem_access,
-        )
-        proc: subprocess.Popen[str] | None = None
-        container_killed = False
-
-        def cleanup_container(reason: str) -> None:
-            nonlocal container_killed
-            if container_killed:
-                return
-            container_killed = True
-            _docker_cleanup_container(
-                container_name,
-                cwd=os.fspath(root_abs),
-                env=run_env,
-                warning_callback=self.warning_callback,
-                reason=reason,
-            )
-
-        def kill_docker_cli() -> None:
-            if proc is None or proc.poll() is not None:
-                return
-            try:
-                proc.kill()
-            except OSError:
-                pass
-            try:
-                proc.wait(timeout=5)
-            except Exception:  # noqa: BLE001
-                pass
-
-        try:
-            proc = subprocess.Popen(
-                args,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                **command_text(),
-                cwd=os.fspath(root_abs),
-                env=run_env,
-                **({"stdin": subprocess.DEVNULL} if self.close_stdin else {}),
-            )
-            if cancel_check is None:
-                stdout, stderr = proc.communicate(timeout=timeout_s)
-            else:
-                stdout, stderr = communicate_until_cancelled(
-                    proc, timeout=timeout_s, cancel_check=cancel_check
-                )
-            return subprocess.CompletedProcess(
-                args=args,
-                returncode=proc.returncode if proc.returncode is not None else 1,
-                stdout=stdout,
-                stderr=stderr,
-            )
-        except subprocess.TimeoutExpired:
-            cleanup_container("timeout")
-            kill_docker_cli()
-            raise
-        except CommandCancelledError:
-            cleanup_container("cancel")
-            kill_docker_cli()
-            raise
-        except BaseException:
-            if proc is not None:
-                cleanup_container("exception")
-                kill_docker_cli()
-            raise
-        finally:
-            if proc is not None and proc.poll() is None:
-                cleanup_container("unfinished process")
-                kill_docker_cli()
-
-
 SEATBELT_EXECUTABLE = "/usr/bin/sandbox-exec"
 
 
@@ -1263,7 +1234,7 @@ def _validate_filesystem_access(value: str) -> None:
 class SandboxBackendChoice:
     """Where shell commands run under some sandbox settings, decided in one place.
 
-    ``backend`` is "host", "bwrap", "docker", "seatbelt", "windows-native", "windows-mxc", or None
+    ``backend`` is "host", "bwrap", "seatbelt", "windows-native", "windows-mxc", or None
     when the settings ask for a sandbox that this machine cannot provide. The native
     backend validates its helper in the runner builders and always fails closed.
     """
@@ -1283,7 +1254,7 @@ def select_shell_sandbox_backend(
     """Pick the backend for ``settings``; the shell and background builders and the shell
     guards all use this, so they cannot disagree.
 
-    ``auto`` prefers native Seatbelt on macOS and bubblewrap, then Docker, on Linux. When no
+    ``auto`` prefers native Seatbelt on macOS and bubblewrap on Linux. When no
     backend is usable and ``unavailable_fallback`` is "ask", commands run on the host and
     each one needs the user's approval; with "refuse" nothing runs.
     Explicit Windows backends never fall back; their builders validate platform and helper.
@@ -1385,24 +1356,17 @@ def select_shell_sandbox_backend(
         return SandboxBackendChoice("windows-mxc")
     available = {
         "bwrap": current == "linux" and which("bwrap") is not None,
-        "docker": which("docker") is not None,
         "seatbelt": current == "darwin" and path_exists(SEATBELT_EXECUTABLE),
     }
     if settings.backend == "auto":
-        backend = next(
-            (
-                b
-                for b in (("seatbelt", "docker") if current == "darwin" else ("bwrap", "docker"))
-                if available[b]
-            ),
-            None,
-        )
+        backend = "seatbelt" if current == "darwin" else "bwrap"
+        if not available[backend]:
+            backend = None
         reason = "auto backend could not find a supported sandbox" if backend is None else ""
     else:
         backend = settings.backend if available.get(settings.backend) else None
         reason = {
             "bwrap": "bwrap backend selected, but bubblewrap is not available",
-            "docker": "docker backend selected, but docker is not available",
             "seatbelt": "seatbelt backend selected, but sandbox-exec is not available (macOS only)",
         }.get(settings.backend, f"unsupported shell sandbox backend: {settings.backend}")
     if backend is not None:
@@ -1441,9 +1405,8 @@ def describe_shell_backend(
     """Name the shell that runs a command under ``choice``, for the model's prompt.
 
     It follows the runners built from the same choice: HostShellRunner passes the command
-    with ``shell=True`` (%COMSPEC% on Windows, /bin/sh elsewhere), BwrapShellRunner and
-    DockerShellRunner run ``sh -lc``, and SeatbeltShellRunner runs ``/bin/sh -c`` inside
-    sandbox-exec.
+    with ``shell=True`` (%COMSPEC% on Windows, /bin/sh elsewhere), BwrapShellRunner runs
+    ``sh -lc``, and SeatbeltShellRunner runs ``/bin/sh -c`` inside sandbox-exec.
     """
     if choice.backend == "host":
         current = (system if system is not None else platform.system()).lower()
@@ -1457,8 +1420,6 @@ def describe_shell_backend(
         return f"{shell} (host)"
     if choice.backend == "bwrap":
         return "sh (bwrap sandbox)"
-    if choice.backend == "docker":
-        return "sh (Docker sandbox)"
     if choice.backend == "seatbelt":
         return "sh (Seatbelt sandbox)"
     if choice.backend in {"windows-mxc", "windows-native"}:
@@ -1983,20 +1944,83 @@ def seatbelt_scope_has_no_remote_route(scope: object) -> bool:
     )
 
 
+def linux_scope_has_no_remote_route(scope: object) -> str | None:
+    """The Linux sandbox that leaves a command under ``scope`` no route to a remote.
+
+    ``scope`` is launcher settings or the runner that executes the command.
+    The conditions are those of ``seatbelt_scope_has_no_remote_route``, as far
+    as these backends have the access in question, and one more each. Network
+    and mount namespaces do not cover everything a command can reach, so
+    Bubblewrap needs the hardened profile, a system call filter for this
+    machine and a user other than root. Background runners are never certified,
+    although Bubblewrap gives them the same limits (``bwrap_scope_is_closed``).
+    What the project folder holds and what the command is are separate
+    questions (``linux_containment``). WSL can start Windows programs, and the
+    sandbox was not measured there.
+    Subclasses, the host and unknown objects are never certified.
+    """
+    if isinstance(scope, ShellSandboxSettings):
+        try:
+            choice = select_shell_sandbox_backend(scope)
+        except ConfigError:
+            return None
+        backend = getattr(choice, "backend", None)
+        if (
+            scope.mode != "strict"
+            or getattr(choice, "requires_command_approval", False)
+            or scope.network_domains is not None
+            or scope.private_network_endpoints
+            or scope.unix_sockets
+            or scope.additional_read_roots
+            or scope.additional_read_files
+            or scope.forward_env
+            or scope.ssh_agent_socket is not None
+            or scope.github_auth
+            or scope.git_metadata_access
+            or scope.preview_access != "auto"
+        ):
+            return None
+        profile = scope.bwrap_profile
+    elif type(scope) is BwrapShellRunner:
+        backend, profile = "bwrap", scope.profile
+    else:
+        return None
+    if scope.network != "off" or not scope.clear_env or not scope.protect_repo_meta:
+        return None
+    from .linux_containment import bubblewrap_confines_commands
+
+    if backend != "bwrap":
+        return None
+    closed = bwrap_scope_is_closed(
+        network=scope.network,
+        clear_env=scope.clear_env,
+        protect_repo_meta=scope.protect_repo_meta,
+        profile=profile,
+    )
+    return backend if closed and bubblewrap_confines_commands() else None
+
+
+# The sandboxes that bound a command by leaving it no route to a remote.
+NO_ROUTE_BACKENDS = frozenset({"seatbelt", "bwrap"})
+
+
 def contained_backend(scope: object, *, reviewed_access: bool = False) -> str | None:
     """The sandbox that bounds a command run under ``scope``, if a proven one does.
 
     One question for every platform, answered per backend from what that
-    backend was measured to enforce. Seatbelt on macOS: nothing in ``scope``
-    reopens a route to a remote. MXC on Windows: nothing in ``scope`` hands
-    the command credentials, and its network is off unless ``reviewed_access``
-    says a grant that went through the access review opened it. Returns the backend's
-    name so the caller can ask that platform's question about Git metadata.
-    Bubblewrap, Docker, the legacy Windows helper, the host and unknown objects
-    return None.
+    backend was measured to enforce. Seatbelt on macOS and Bubblewrap on
+    Linux: nothing in ``scope`` reopens a route to a remote. MXC on Windows:
+    nothing in ``scope`` hands the command credentials, and its network is off
+    unless ``reviewed_access`` says a grant that went through the access review
+    opened it. Returns the backend's name so the caller can ask that platform's
+    question about Git metadata.
+    The legacy Windows helper, the host and unknown objects return None.
     """
-    if not reviewed_access and seatbelt_scope_has_no_remote_route(scope):
-        return "seatbelt"
+    if not reviewed_access:
+        if seatbelt_scope_has_no_remote_route(scope):
+            return "seatbelt"
+        if backend := linux_scope_has_no_remote_route(scope):
+            return backend
     from .windows_mxc import mxc_scope_bounds_command
 
     if mxc_scope_bounds_command(scope, reviewed_access=reviewed_access):
@@ -2033,7 +2057,6 @@ def execution_scope_fingerprint(runner: object) -> str | None:
     if type(runner) not in {
         HostShellRunner,
         BwrapShellRunner,
-        DockerShellRunner,
         SeatbeltShellRunner,
         WindowsNativeRunner,
         WindowsMxcRunner,
@@ -2064,11 +2087,6 @@ def build_shell_runner_from_settings(
 ) -> ShellRunner:
     _ = root.resolve()
 
-    # The Docker backend is deliberately not given the registry: `killpg` on the
-    # `docker run` CLI does not stop the container, so teardown must go through
-    # `_docker_cleanup_container` (which this runner already does on timeout and
-    # on exception). This mirrors DockerBackgroundRunner's "direct" termination
-    # mode.
     choice = select_shell_sandbox_backend(settings)
     if choice.backend == "host":
         return HostShellRunner(
@@ -2096,21 +2114,6 @@ def build_shell_runner_from_settings(
             protect_repo_meta=settings.protect_repo_meta,
             safe_git_writes=settings.safe_git_writes,
             process_group_registry=process_group_registry,
-        )
-    if choice.backend == "docker":
-        return DockerShellRunner(
-            filesystem_access=settings.filesystem_access,
-            network=settings.network,
-            docker_image=settings.docker_image,
-            clear_env=settings.clear_env,
-            pids_limit=settings.docker_pids_limit,
-            memory_limit=settings.docker_memory,
-            cpus=settings.docker_cpus,
-            read_only_rootfs=settings.docker_read_only,
-            protect_repo_meta=settings.protect_repo_meta,
-            safe_git_writes=settings.safe_git_writes,
-            env_allowlist=settings.docker_env_allowlist,
-            warning_callback=warning_callback,
         )
     if choice.backend == "seatbelt":
         return SeatbeltShellRunner(
@@ -2140,11 +2143,11 @@ def build_shell_runner_from_settings(
         return DisabledShellRunner(reason=disabled_reason)
     raise ConfigError(
         "Shell sandbox strict mode is enabled, but no usable backend is available: "
-        f"{choice.unavailable_reason}. Install bubblewrap (Linux) or Docker, or set "
+        f"{choice.unavailable_reason}. Install bubblewrap (Linux), or set "
         "ALYSIS_SHELL_SANDBOX_MODE=off for explicit unsafe host execution, or "
         "ALYSIS_SHELL_SANDBOX_FALLBACK=ask to approve each command. "
         "Run `alysis doctor sandbox` for a guided diagnosis or "
-        "`alysis setup sandbox` after installing/starting Docker."
+        "`alysis setup sandbox` to install bubblewrap."
     )
 
 

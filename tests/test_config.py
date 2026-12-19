@@ -1007,16 +1007,6 @@ class TestScalarConfigSettings(unittest.TestCase):
 
         cases = (
             ("stream", (("true", True), ("false", False)), ("maybe",)),
-            (
-                "default_mode",
-                (
-                    ("review", "review"),
-                    ("auto", "auto"),
-                    ("readonly", "readonly"),
-                    ("fullaccess", "fullaccess"),
-                ),
-                ("safe",),
-            ),
             ("routing_mode", (("auto", "auto"), ("code_only", "code_only")), ("maybe",)),
             (
                 "step_budget_policy",

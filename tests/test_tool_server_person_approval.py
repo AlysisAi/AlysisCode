@@ -2,8 +2,8 @@
 
 The desktop app turns it on with ALYSIS_DESKTOP_TOOL_SERVER_APPROVAL. A server's own
 read-only claim grants nothing; only a tool the person marked "only reads" (stored by the
-app, tied to the server's identity) runs without asking. The app-registered Computer Use
-server and resource reads keep the permission-mode rules, call for call.
+app, tied to the server's identity) runs without asking. Resource reads keep the
+permission-mode rules, call for call.
 """
 
 from __future__ import annotations
@@ -27,7 +27,8 @@ from alysis_code.mcp.models import ResolvedMcpServer
 from alysis_code.surface import StandingApproval
 
 ENV = "ALYSIS_DESKTOP_TOOL_SERVER_APPROVAL"
-RELAY = "/Applications/Alysis Code.app/Contents/Resources/computer-use/alysis-computer-mcp"
+# Older apps sent an exemption for the Computer Use relay they registered; it grants nothing now.
+RETIRED_RELAY = "/Applications/Alysis Code.app/Contents/Resources/computer-use/alysis-computer-mcp"
 MODES = ["review", "auto", "fullaccess"]
 
 
@@ -121,13 +122,7 @@ def desktop_rule(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     marks = tmp_path / "tool-server-read-marks.json"
     monkeypatch.setenv(
         ENV,
-        json.dumps(
-            {
-                "version": 1,
-                "read_marks": str(marks),
-                "exempt": [{"server_id": "alysis-computer", "command": RELAY}],
-            }
-        ),
+        json.dumps({"version": 1, "read_marks": str(marks)}),
     )
     return marks
 
@@ -296,7 +291,7 @@ def test_nobody_to_ask_means_the_call_is_not_dispatched(
     [
         _server("acme.tools/search"),  # owned by a plugin installed from the CLI
         _server("alysis-computer", command="/tmp/not-the-app-relay"),
-        _server("alysis-computer", url="https://relay.example/mcp"),  # the exemption is stdio only
+        _server("alysis-computer", url="https://relay.example/mcp"),
     ],
 )
 def test_other_servers_ask_too(tmp_path: Path, desktop_rule: Path, server: ResolvedMcpServer):
@@ -361,44 +356,33 @@ def _resource_manager():
 
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("allow", [True, False])
-@pytest.mark.parametrize(
-    "factory",
-    [
-        pytest.param(
-            lambda: _manager(_server("alysis-computer", command=RELAY, args=("/tmp/s.sock",))),
-            id="computer-use",
-        ),
-        pytest.param(
-            lambda: _manager(
-                _server("alysis-computer", command=RELAY, args=("/tmp/s.sock",)), read_only=True
-            ),
-            id="computer-use-read",
-        ),
-        pytest.param(
-            lambda: _manager(
-                _server("alysis-computer", command=RELAY, args=("/tmp/s.sock",)), destructive=True
-            ),
-            id="computer-use-destructive",
-        ),
-        pytest.param(_resource_manager, id="resource-read"),
-    ],
-)
-def test_computer_use_and_resource_reads_keep_todays_rules_call_for_call(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, allow: bool, factory
+def test_resource_reads_keep_todays_rules_call_for_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, allow: bool
 ):
     monkeypatch.delenv(ENV, raising=False)
-    before = _outcome(tmp_path, factory, mode=mode, allow=allow)
+    before = _outcome(tmp_path, _resource_manager, mode=mode, allow=allow)
+    monkeypatch.setenv(ENV, json.dumps({"version": 1, "read_marks": str(tmp_path / "marks.json")}))
+    assert _outcome(tmp_path, _resource_manager, mode=mode, allow=allow) == before
+
+
+def test_an_exemption_from_an_older_app_grants_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     monkeypatch.setenv(
         ENV,
         json.dumps(
             {
                 "version": 1,
                 "read_marks": str(tmp_path / "marks.json"),
-                "exempt": [{"server_id": "alysis-computer", "command": RELAY}],
+                "exempt": [{"server_id": "alysis-computer", "command": RETIRED_RELAY}],
             }
         ),
     )
-    assert _outcome(tmp_path, factory, mode=mode, allow=allow) == before
+    manager, binding, client = _manager(
+        _server("alysis-computer", command=RETIRED_RELAY, args=("/tmp/s.sock",)), read_only=True
+    )
+    surface = _run(tmp_path, manager, binding, mode="fullaccess", allow=False)
+    assert len(surface.requests) == 1 and client.calls == []
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -434,7 +418,7 @@ def _binding(server: ResolvedMcpServer, tool: str, **hints: bool) -> McpToolBind
 
 def test_mcp_status_reports_what_the_engine_will_do(desktop_rule: Path):
     docs = _server()
-    computer = _server("alysis-computer", command=RELAY, args=("/tmp/s.sock",))
+    retired = _server("alysis-computer", command=RETIRED_RELAY, args=("/tmp/s.sock",))
     _mark(desktop_rule, docs, "search")
     payload = _mcp_status_payload(
         manager=_StatusManager(
@@ -445,7 +429,7 @@ def test_mcp_status_reports_what_the_engine_will_do(desktop_rule: Path):
                     _binding(docs, "drop", destructive=True),
                 ],
             ),
-            (computer, [_binding(computer, "computer_action")]),
+            (retired, [_binding(retired, "inspect")]),
         ),
         bootstrap_errors=[],
         prompt_errors={},
@@ -467,7 +451,7 @@ def test_mcp_status_reports_what_the_engine_will_do(desktop_rule: Path):
             "marked_read_by_you": True,
         },
     ]
-    assert rows["alysis-computer"]["call_approval"] == "permission_mode"
+    assert rows["alysis-computer"]["call_approval"] == "every_call"
 
 
 def test_mcp_status_without_the_desktop_rule(monkeypatch: pytest.MonkeyPatch):

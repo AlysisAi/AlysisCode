@@ -10,7 +10,6 @@ import unicodedata
 from collections import Counter
 from typing import Any
 
-from ..computer_use_platform_policy import computer_use_tool_blocked
 from ..context.tool_schema_budgeter import tool_schema_token_total
 
 _EAGER_BUILTIN_TOOLS = frozenset(
@@ -24,14 +23,14 @@ _EAGER_BUILTIN_TOOLS = frozenset(
         "verify_run",
         "ask_user_question",
         "request_user_input",
+        "find_apps",
+        "offer_plugin_connection",
     }
 )
 
 
 def model_visible(tool: Any) -> bool:
     metadata = getattr(tool, "metadata", {}) or {}
-    if computer_use_tool_blocked(getattr(tool, "name", ""), metadata):
-        return False
     return not metadata.get("deferred_schema") or bool(metadata.get("schema_loaded"))
 
 
@@ -431,9 +430,6 @@ def install_tool_discovery(
 ) -> list[dict[str, Any]]:
     """Put connected tools behind tool_search, except the servers a host mounted for this session
     that fit the up-front budget. Returns, per such server, how many of its tools went up front."""
-    for name, tool in list(tools.items()):
-        if computer_use_tool_blocked(name, getattr(tool, "metadata", {}) or {}):
-            del tools[name]
     if compact_owl_catalog:
         defer_builtin_schemas = True
         eager_builtin_tool_names |= {

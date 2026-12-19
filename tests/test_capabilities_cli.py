@@ -3,12 +3,10 @@ from __future__ import annotations
 import json
 import tomllib
 from pathlib import Path
-from types import SimpleNamespace
 
-import pytest
 from typer.testing import CliRunner
 
-from alysis_code import __version__, computer_use_platform_policy
+from alysis_code import __version__
 from alysis_code.capabilities import (
     DESKTOP_FEATURES,
     DESKTOP_PROTOCOLS,
@@ -38,27 +36,25 @@ def test_engine_reports_one_version_everywhere_it_is_written() -> None:
     assert payload["version"] == __version__ == declared_version()
 
 
-@pytest.mark.parametrize("host", ["darwin", "win32"])
-def test_capabilities_advertise_desktop_features_without_retired_planner_protocols(
-    monkeypatch, host
-) -> None:
-    monkeypatch.setattr(computer_use_platform_policy, "sys", SimpleNamespace(platform=host))
+RETIRED_COMPUTER_USE_FEATURES = {
+    "sensitive-host-context-v1",
+    "computer-use-host-v1",
+    "computer-discovery-v1",
+    "task-budget-host-v1",
+    "browser-start-host-v1",
+}
+
+
+def test_capabilities_advertise_desktop_features_without_retired_protocols() -> None:
     payload = build_capabilities_payload()
 
     assert payload["protocols"] == dict(DESKTOP_PROTOCOLS) == {}
-    cu = {
-        "sensitive-host-context-v1",
-        "computer-use-host-v1",
-        "computer-discovery-v1",
-        "task-budget-host-v1",
-        "browser-start-host-v1",
-    }
-    expected = set(DESKTOP_FEATURES) - (cu if host != "darwin" else set())
-    assert payload["features"] == {feature: True for feature in expected}
-    assert all((feature in payload["features"]) == (host == "darwin") for feature in cu)
+    assert payload["features"] == {feature: True for feature in DESKTOP_FEATURES}
     assert payload["features"]["ide.bridge"] is True
     assert payload["features"]["ide.private-utf8-stdio-v1"] is True
     assert not [feature for feature in payload["features"] if feature.startswith("forge.")]
+    # Computer Use was removed: an App that gates on these features must see none.
+    assert not RETIRED_COMPUTER_USE_FEATURES & set(payload["features"])
 
 
 def test_capabilities_command_emits_machine_readable_json() -> None:

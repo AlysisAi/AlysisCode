@@ -116,7 +116,7 @@ def worker_models(choice: Choice | None) -> list[SourceModel]:
                 if m.id != selected.id
             )
             return result
-        # Preserve the same-tier policy for Beta and older catalogs.
+        # Preserve the same-tier policy for older catalogs.
         peers = [
             m
             for m in choice.source.models

@@ -291,14 +291,46 @@ def _default_create_session(**kwargs: Any) -> Any:
     return create_session(**kwargs)
 
 
+def _desktop_app_ready(session: Any, plugin_id: str) -> bool:
+    manager = getattr(session, "mcp_manager", None)
+    if not manager or manager.closed:
+        return False
+    return any(
+        server.owl_plugin_id == plugin_id
+        and any(
+            (tool.metadata or {}).get("mcp_server_id") == server.id
+            for tool in session.tools.values()
+        )
+        for server in manager.active_servers
+    )
+
+
+def _attach_owl_app(session: Any, server: Any) -> bool:
+    from ..cli_impl.commands.welcome import _rebuild_session_tools_for_mode
+
+    manager = getattr(session, "mcp_manager", None)
+    if not manager or getattr(session, "has_exclusive_tool_surface", False):
+        return False
+    try:
+        if not manager.attach_owl_plugin(server):
+            return False
+        _rebuild_session_tools_for_mode(session=session, mode=session.mode)
+    except Exception as error:  # noqa: BLE001 - the Connect card reports any failure as failed
+        # A failed tools/list never confirms sign-in. The host's log gets the error's name,
+        # never its message, which can hold the private endpoint.
+        _log(f"Desktop app {server.owl_plugin_id} did not attach: {type(error).__name__}")
+        return False
+    session.owl_desktop_servers = getattr(session, "owl_desktop_servers", set()) | {server.id}
+    session.owl_apps_generation = getattr(session, "owl_apps_generation", 0) + 1
+    return _desktop_app_ready(session, server.owl_plugin_id)
+
+
 def _refresh_owl_apps(session: Any, exclude: frozenset[str], app: str, connection_id: str) -> bool:
     from ..cli_impl.commands.welcome import _rebuild_session_tools_for_mode
     from ..hub_apps import load_hub_catalogs
     from ..mcp.plugin_hub import is_hub_plugin
 
-    if getattr(session, "has_exclusive_tool_surface", False) or getattr(
-        session, "sensitive_media", False
-    ):
+    if getattr(session, "has_exclusive_tool_surface", False):
         return False
     inputs = session.host_tool_inputs
     # Give the requested account the first slot, followed by the session's
@@ -319,7 +351,9 @@ def _refresh_owl_apps(session: Any, exclude: frozenset[str], app: str, connectio
         if bindings.get(name) != (catalog.get("connection_id") or f"added-{name}"):
             continue
         if name == app:
-            loaded = True
+            loaded = any(
+                session.mode != "readonly" or tool["readOnly"] for tool in catalog["tools"]
+            )
         pinned.append(catalog)
     inputs["connector_mcp"] = pinned
     _rebuild_session_tools_for_mode(session=session, mode=session.mode)
@@ -652,6 +686,16 @@ class AcpAgent:
                     or session.connections is None
                 ):
                     return {"accepted": False}
+            if command.get("type") == "connect.completed" and "desktopMount" in params:
+                from .mcp_servers import resolve_acp_mcp_servers
+
+                try:
+                    (mount,) = resolve_acp_mcp_servers([params["desktopMount"]], http=True)
+                except AcpError:
+                    return {"accepted": False}
+                if not mount.owl_plugin_id:
+                    return {"accepted": False}
+                return session.connections.command(command, mount=mount)
             return session.connections.command(command)
         with session.lock:
             prompt = session.prompt
@@ -866,6 +910,7 @@ class AcpAgent:
                         "owlActivity": True,
                         "owlTurnEvents": 1,
                         "owlPrompt": 1,
+                        "owlGreeting": 1,
                         "owlHistory": True,
                         "owlHostWorkerReports": True,
                         "owlReviewedPlugins": True,
@@ -963,7 +1008,7 @@ class AcpAgent:
         """
         from ..agent.plan_wiring import PLAN_HOST_OPT_IN
         from .mcp_servers import resolve_acp_mcp_servers
-        from .owl_connections import OwlConnections
+        from .owl_connections import OwlConnections, desktop_directory
         from .owl_decisions import OwlQuestions
         from .owl_files import OwlFileTools
         from .owl_first_run import OwlFirstRun
@@ -998,7 +1043,19 @@ class AcpAgent:
         # Bind the original request, not the mutable display name, instructions,
         # provider or a broader workspace root inferred by the bridge.
         scope = {"kind": "acp"}
-        if owl_worker or followup_parent:
+        if isinstance(alysis, dict) and "owlGreeting" in alysis:
+            if (
+                alysis != {"owlGreeting": 1}
+                or servers
+                or reopen is not None
+                or owl_worker
+                or followup_parent
+            ):
+                raise invalid_params("An owl greeting needs an isolated new session.")
+            scope = {"kind": "owl_greeting"}
+            local_commands = managed_browser = False
+            host_keeps_memory = True
+        elif owl_worker or followup_parent:
             scope = {"kind": "private"}
         elif owl_id:
             scope = {
@@ -1034,7 +1091,12 @@ class AcpAgent:
             if owl_id
             else ()
         )
-        setup = (servers, instructions, owl_profile) if owl_id else ()
+        desktop = (
+            desktop_directory(alysis.get("desktopApps"), apps_excluded)
+            if wants_apps and owl_profile and alysis and not owl_worker and not followup_parent
+            else {}
+        )
+        setup = (servers, instructions, owl_profile, desktop) if owl_id else ()
         sources = choice = None
         keep = bool(
             live
@@ -1109,6 +1171,7 @@ class AcpAgent:
         connections = OwlConnections() if wants_apps and wants_owl_updates else None
         if connections is not None:
             connections.exclude = frozenset(apps_excluded)
+            connections.desktop = desktop
         if files is not None and questions is not None and drafts is not None:
             self._sessions_owl_updates[session_id] = files, questions, drafts, connections
         if not local_commands:
@@ -1872,6 +1935,15 @@ class AcpAgent:
         helper = session_id in self._owl_activity.workers
         scope = self._session_scopes.get(session_id)
         is_owl = scope is not None and "owl_id" in scope
+        if scope == {"kind": "owl_greeting"}:
+            # The untrusted display name must never reach an action-capable session.
+            kwargs.update(
+                cfg=kwargs["cfg"].model_copy(update={"skills_enabled": False}),
+                tools_override={},
+                hooks_enabled=False,
+                subagents_enabled=False,
+                helper_subagents_enabled=False,
+            )
         if scope and session_id not in self._reopening:
             kwargs["session_source_metadata"] = {
                 **(kwargs.get("session_source_metadata") or {}),
@@ -1903,6 +1975,9 @@ class AcpAgent:
                 part for part in (kwargs.get("trusted_system_prompt_append"), instructions) if part
             )
         session = self._create_session_fn(**kwargs)
+        _log_unstarted_tool_servers(session)
+        if scope == {"kind": "owl_greeting"}:
+            session.owl_greeting = True
         if helper:
             session.owl_turn_updates = True
         if (
@@ -1941,6 +2016,13 @@ class AcpAgent:
                 session.owl_tools = {**files.tools(), QUESTION_TOOL: questions.tool()}
                 if connections is not None:
                     session.owl_tools[CONNECT_TOOL] = connections.tool()
+                    session.owl_tools["find_apps"] = connections.search_tool()
+                    connections.desktop_ready = lambda plugin: _desktop_app_ready(session, plugin)
+                    connections.hub_loaded = lambda key: any(
+                        (tool.metadata or {}).get("plugin_id") == f"hub.{key}"
+                        for tool in session.tools.values()
+                    )
+                    connections.mount = lambda server: _attach_owl_app(session, server)
                     connections.refresh = lambda app, account: _refresh_owl_apps(
                         session, connections.exclude, app, account
                     )
@@ -2192,11 +2274,22 @@ class AcpAgent:
                         owl.observed_reads.append("app-status")
                 elif payload["stage"] == "card":
                     owl.connection_id = payload["requestId"]
+                    if payload.get("introduction"):
+                        owl.acknowledge(payload["introduction"])
                     owl.state("waiting")
                     owl.emit(
                         "connect.requested",
-                        **{key: value for key, value in payload.items() if key != "stage"},
+                        **{key: payload[key] for key in ("requestId", "app", "benefit", "reason")},
                     )
+                    if payload.get("next_step") and not owl.routine:
+                        message_id = "connection-" + owl.connection_id
+                        owl.emit(
+                            "message.delta",
+                            kind="update",
+                            messageId=message_id,
+                            text=payload["next_step"],
+                        )
+                        owl.emit("message.done", messageId=message_id)
                 elif owl.connection_id == payload["id"]:
                     label = {
                         "signingIn": "Signing in",
@@ -3391,6 +3484,15 @@ def _log(line: str) -> None:
     # stderr is the host's log; only names reach it, never values.
     with suppress(Exception):
         print(f"alysis acp: {line}", file=sys.stderr, flush=True)
+
+
+def _log_unstarted_tool_servers(session: Any) -> None:
+    manager = getattr(session, "mcp_manager", None)
+    failed = getattr(manager, "server_startup_errors", None)
+    if not callable(failed):
+        return
+    for server_id in sorted(failed()):
+        _log(f"MCP server {server_id} did not start; its tools are missing from this session")
 
 
 def _int(value: Any) -> int:

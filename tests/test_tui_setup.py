@@ -28,6 +28,7 @@ from alysis_code.config import (
     save_config,
 )
 from alysis_code.provider_auth import ProviderAccountStatus, ProviderModel
+from alysis_code.sandbox_settings import resolve_shell_sandbox_settings
 
 # --------------------------------------------------------------------------- helpers
 
@@ -45,13 +46,11 @@ def _config_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(var, raising=False)
 
 
-def _fake_diag(*, ready: bool, can_pull: bool = False, backend: str = "docker") -> SimpleNamespace:
+def _fake_diag(*, ready: bool, backend: str = "bwrap") -> SimpleNamespace:
     return SimpleNamespace(
         ready=ready,
         status="ready" if ready else "not_ready",
         selected_backend=backend if ready else None,
-        docker_image="img:dev",
-        can_pull=can_pull,
     )
 
 
@@ -685,47 +684,25 @@ def _to_sandbox(flow: SetupFlow, tmp_path: Path) -> None:
     _drive_busy(flow)  # commit -> diagnose (-> next sandbox screen)
 
 
-def test_flow_sandbox_pull_confirm_yes(monkeypatch, tmp_path):
-    _config_env(tmp_path, monkeypatch)
-    _patch_validate(monkeypatch)
-    seq = [_fake_diag(ready=False, can_pull=True), _fake_diag(ready=True)]
-    monkeypatch.setattr(sandbox_doctor, "diagnose_sandbox", lambda _cfg, **_k: seq.pop(0))
-    monkeypatch.setattr(
-        sandbox_doctor,
-        "pull_sandbox_images",
-        lambda **_k: SimpleNamespace(ok=True, error=None, results=[]),
-    )
-
-    _to_sandbox(flow := SetupFlow(), tmp_path)
-    assert flow.stage == "sandbox_pull_confirm"
-    flow.confirm(True)
-    _drive_busy(flow)  # pull -> recheck -> complete
-    assert flow.stage == "complete"
-    assert flow.sandbox_result.ready is True
-
-
-def test_flow_sandbox_no_backend_disable(monkeypatch, tmp_path):
+def test_flow_sandbox_no_backend_goes_on_without_switching_it_off(monkeypatch, tmp_path):
     _config_env(tmp_path, monkeypatch)
     _patch_validate(monkeypatch)
     monkeypatch.setattr(
         sandbox_doctor,
         "diagnose_sandbox",
-        lambda _cfg, **_k: _fake_diag(ready=False, can_pull=False),
+        lambda _cfg, **_k: _fake_diag(ready=False),
     )
     monkeypatch.setattr(sandbox_doctor, "detect_bubblewrap_install_plan", lambda: None)
 
     _to_sandbox(flow := SetupFlow(), tmp_path)
     assert flow.stage == "sandbox_choice"
-    # With no install plan, only disable / later are offered.
-    values = [r.value for r in flow.screen().rows]
-    assert values == ["disable", "later"]
-    flow.choose("disable")
+    # With no install plan there is nothing to install, and nothing to switch off either.
+    assert [r.value for r in flow.screen().rows] == ["later"]
+    flow.choose("later")
     _drive_busy(flow)
     assert flow.stage == "complete"
-    assert flow.sandbox_result.status == "disabled"
-    # Both sandbox keys were written off (strict invariant) — config reloads clean.
-    cfg = load_config()
-    assert cfg is not None
+    # A sandbox added later is used at once: setup saved no "off".
+    assert resolve_shell_sandbox_settings(load_config()).mode == "strict"
 
 
 # --------------------------------------------------------------------------- flow: hosted Alysis Code login
@@ -973,7 +950,7 @@ def test_flow_sandbox_diagnose_raises_is_contained(monkeypatch, tmp_path):
     _patch_validate(monkeypatch)
 
     def _raise(*_a: Any, **_k: Any):
-        raise RuntimeError("docker daemon down")
+        raise RuntimeError("sandbox probe crashed")
 
     monkeypatch.setattr(sandbox_doctor, "diagnose_sandbox", _raise)
 
@@ -983,33 +960,10 @@ def test_flow_sandbox_diagnose_raises_is_contained(monkeypatch, tmp_path):
     assert flow.status_tone == "warn"
 
 
-def test_flow_sandbox_pull_raises_is_contained(monkeypatch, tmp_path):
-    _config_env(tmp_path, monkeypatch)
-    _patch_validate(monkeypatch)
-    monkeypatch.setattr(
-        sandbox_doctor,
-        "diagnose_sandbox",
-        lambda _cfg, **_k: _fake_diag(ready=False, can_pull=True),
-    )
-
-    def _raise(**_k: Any):
-        raise RuntimeError("registry unreachable")
-
-    monkeypatch.setattr(sandbox_doctor, "pull_sandbox_images", _raise)
-
-    _to_sandbox(flow := SetupFlow(), tmp_path)
-    assert flow.stage == "sandbox_pull_confirm"
-    flow.confirm(True)
-    _drive_busy(flow)  # pull raises internally -> contained, not fatal
-    assert flow.stage == "complete"
-    assert flow.sandbox_result.status == "pull failed"
-    assert flow.status_tone == "warn"
-
-
 def test_flow_sandbox_install_branch(monkeypatch, tmp_path):
     _config_env(tmp_path, monkeypatch)
     _patch_validate(monkeypatch)
-    seq = [_fake_diag(ready=False, can_pull=False), _fake_diag(ready=True)]
+    seq = [_fake_diag(ready=False), _fake_diag(ready=True)]
     monkeypatch.setattr(sandbox_doctor, "diagnose_sandbox", lambda _cfg, **_k: seq.pop(0))
     monkeypatch.setattr(
         sandbox_doctor,
@@ -1022,7 +976,7 @@ def test_flow_sandbox_install_branch(monkeypatch, tmp_path):
 
     _to_sandbox(flow := SetupFlow(), tmp_path)
     assert flow.stage == "sandbox_choice"
-    assert [r.value for r in flow.screen().rows] == ["install_bwrap", "disable", "later"]
+    assert [r.value for r in flow.screen().rows] == ["install_bwrap", "later"]
     flow.choose("install_bwrap")
     assert flow.stage == "installing_sandbox"
     assert flow.busy_kind() == "terminal"  # runs via run_in_terminal, not a worker
@@ -1037,7 +991,7 @@ def test_flow_sandbox_install_failure_maps_to_not_ready(monkeypatch, tmp_path):
     monkeypatch.setattr(
         sandbox_doctor,
         "diagnose_sandbox",
-        lambda _cfg, **_k: _fake_diag(ready=False, can_pull=False),
+        lambda _cfg, **_k: _fake_diag(ready=False),
     )
     monkeypatch.setattr(
         sandbox_doctor, "detect_bubblewrap_install_plan", lambda: SimpleNamespace(display="apt ...")

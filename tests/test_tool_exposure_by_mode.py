@@ -538,7 +538,7 @@ def test_auto_mode_fs_delete_requires_approval_when_not_yes(tmp_path: Path) -> N
     assert result["deleted"] is True
     assert target.exists() is False
     assert [request.kind for request in surface.requests] == ["fs_delete"]
-    assert "file deletion" in surface.requests[0].reason
+    assert "before it deletes files" in surface.requests[0].reason
     assert surface.requests[0].files == ["old.txt"]
 
 

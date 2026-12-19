@@ -53,7 +53,6 @@ def _container_config(model: str) -> None:
     )
     set_active_profile(cfg, "tbench")
     cfg.web_search_mode = "off"
-    cfg.default_mode = "fullaccess"
     cfg.stream = False
     save_config(cfg)
 

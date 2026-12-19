@@ -78,6 +78,19 @@ def _error_code(response, deadline):
     return code if isinstance(code, str) and _ERROR_CODE.fullmatch(code) else None
 
 
+def egress_policy(internet: bool) -> dict:
+    """A computer's way out to the internet. With it, its traffic goes out uninspected: Azure's
+    inspection opens each TLS connection and makes it again as itself, so every site saw Azure's
+    proxy (its TLS and HTTP/2 handshakes, its certificate in the browser) instead of the owl's
+    Chrome, and anti-bot systems answered that with human checks and blocks. Nothing in a
+    computer uses inspection: no egress rule, rewrite or injected header. What the owl's
+    browser may reach is decided inside the computer, by its own egress proxy
+    (ide/browser_egress_proxy.py), as on every other computer."""
+    if not internet:
+        return {"defaultAction": "Deny"}
+    return {"defaultAction": "Allow", "trafficInspection": "None"}
+
+
 class AzureComputers:
     name = "azure-sandboxes"
     supports_memory_sleep = True
@@ -380,7 +393,7 @@ class AzureComputers:
                         "deleteIntervalInSeconds": lifetime,
                     },
                 },
-                "egressPolicy": {"defaultAction": "Allow" if spec.internet else "Deny"},
+                "egressPolicy": egress_policy(spec.internet),
                 "ports": [],
                 "connections": [],
                 "environment": {},
@@ -437,6 +450,25 @@ class AzureComputers:
 
     def start(self, ref):
         return self._change(ref, "resume", "running", "stopped")
+
+    def keep_current_egress(self, ref) -> bool:
+        """Brings a computer made under an older egress policy to today's (``egress_policy``), in
+        place. Azure applies a running sandbox's new policy to its next connections, so the
+        computer keeps its memory, its running browser and its files: computers made while
+        Azure still inspected their traffic move over at their next wake instead of being
+        replaced. Whether the computer may reach the internet stays as it is. Says whether the
+        policy changed."""
+        detail = self._get(ref)
+        if detail is None:
+            return False
+        current = detail.get("egressPolicy")
+        if not isinstance(current, dict) or current.get("defaultAction") not in ("Allow", "Deny"):
+            raise ComputeError("Azure did not say how this computer reaches the internet.")
+        wanted = egress_policy(current["defaultAction"] == "Allow")
+        if all(current.get(key) == value for key, value in wanted.items()):
+            return False
+        self._request("POST", self._resource_path(ref) + "/egresspolicy", body=wanted)
+        return True
 
     def stop(self, ref):
         return self._change(ref, "stop", "stopped", "running")

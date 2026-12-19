@@ -76,15 +76,11 @@ def test_present_invalid_refuses_before_queue_or_effect(tmp_path, value):
         b.close()
 
 
-@pytest.mark.parametrize(
-    "scope", ["sensitive", "one_shot", "pinned", "delegated", "unsupported", "kwargs_only"]
-)
+@pytest.mark.parametrize("scope", ["one_shot", "pinned", "delegated", "unsupported", "kwargs_only"])
 def test_unsupported_scope_refuses_before_admission(tmp_path, scope):
     b, s, _, _, _ = harness(tmp_path)
     calls = []
     supported(s, calls)
-    if scope == "sensitive":
-        s.sensitive_media = True
     if scope == "one_shot":
         s.agent_session.runtime_kind = RuntimeKind.ONE_SHOT
     if scope == "pinned":
@@ -100,7 +96,6 @@ def test_unsupported_scope_refuses_before_admission(tmp_path, scope):
             b._chat_send(request(s, "new_task"))
         assert b._prompt_queue.list(session_id=s.session_id) == [] and calls == []
     finally:
-        s.sensitive_media = False
         b.close()
 
 

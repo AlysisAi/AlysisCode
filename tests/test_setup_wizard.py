@@ -36,9 +36,9 @@ from alysis_code.sandbox_doctor import (
     BubblewrapInstallResult,
     SandboxCheck,
     SandboxDiagnostic,
-    SandboxImagePullResult,
-    SandboxPullResult,
 )
+from alysis_code.sandbox_settings import resolve_shell_sandbox_settings
+from alysis_code.verify_gate import resolve_verify_sandbox_mode
 
 _ORIGINAL_VALIDATE_API_KEY = setup_wizard_mod._validate_api_key
 
@@ -156,7 +156,6 @@ def _config_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 def _sandbox_diagnostic(
     *,
     ready: bool,
-    can_pull: bool = False,
     next_steps: tuple[str, ...] = ("Sandbox is ready.",),
 ) -> SandboxDiagnostic:
     return SandboxDiagnostic(
@@ -164,20 +163,15 @@ def _sandbox_diagnostic(
         status="ready" if ready else "not_ready",
         configured_mode="strict",
         configured_backend="auto",
-        selected_backend="docker",
-        docker_image="ghcr.io/alysisai/alysis-sandbox:dev",
-        server_image="ghcr.io/alysisai/alysis-sandbox:server",
+        selected_backend="bwrap" if ready else None,
         checks=(
-            SandboxCheck("Docker CLI", "ok", "/usr/bin/docker"),
-            SandboxCheck("Docker daemon", "ok", "running"),
             SandboxCheck(
-                "sandbox image",
+                "bubblewrap",
                 "ok" if ready else "missing",
-                "ghcr.io/alysisai/alysis-sandbox:dev",
+                "/usr/bin/bwrap" if ready else "bubblewrap (`bwrap`) is not installed.",
             ),
         ),
         next_steps=next_steps,
-        can_pull=can_pull,
     )
 
 
@@ -190,8 +184,8 @@ def _setup_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     monkeypatch.setattr(
         setup_wizard_mod,
-        "pull_sandbox_images",
-        Mock(side_effect=AssertionError("pull should not be called")),
+        "install_bubblewrap",
+        Mock(side_effect=AssertionError("install should not be called")),
     )
     monkeypatch.setattr(
         setup_wizard_mod,
@@ -540,7 +534,7 @@ def test_setup_wizard_has_no_router_step_and_profile_switch_drops_legacy_key(
     assert all(call.get("title") != "Router Model" for call in picker.calls)
 
 
-def test_setup_wizard_no_backend_disable_writes_off_to_both_gates(
+def test_setup_wizard_no_backend_goes_on_without_switching_the_sandbox_off(
     monkeypatch, tmp_path: Path
 ) -> None:
     _config_env(tmp_path, monkeypatch)
@@ -548,10 +542,10 @@ def test_setup_wizard_no_backend_disable_writes_off_to_both_gates(
     monkeypatch.setattr(
         setup_wizard_mod,
         "diagnose_sandbox",
-        lambda _cfg, *, include_smoke=False: _sandbox_diagnostic(ready=False, can_pull=False),
+        lambda _cfg, *, include_smoke=False: _sandbox_diagnostic(ready=False),
     )
     monkeypatch.setattr(setup_wizard_mod, "detect_bubblewrap_install_plan", lambda: None)
-    picker = PickerScript(["openai", "gpt-5", "disable"])
+    picker = PickerScript(["openai", "gpt-5", "later"])
     monkeypatch.setattr(setup_wizard_mod, "_run_wizard_picker", picker)
     monkeypatch.setattr(
         setup_wizard_mod.typer, "prompt", PromptScript(["", "sk-test-1234", os.fspath(tmp_path)])
@@ -559,9 +553,9 @@ def test_setup_wizard_no_backend_disable_writes_off_to_both_gates(
 
     assert setup_wizard_mod.run_setup_wizard() is True
     cfg = load_config()
-    assert cfg.extra_fields["shell_sandbox"]["mode"] == "off"
-    assert cfg.extra_fields["verify_sandbox"]["mode"] == "off"
-    assert "Sandbox disabled" in output.getvalue()
+    assert resolve_shell_sandbox_settings(cfg).mode == "strict"
+    assert resolve_verify_sandbox_mode(cfg) == "strict"
+    assert "alysis sandbox setup" in output.getvalue()
 
 
 def test_setup_wizard_no_backend_install_bwrap_then_ready(monkeypatch, tmp_path: Path) -> None:
@@ -572,7 +566,7 @@ def test_setup_wizard_no_backend_install_bwrap_then_ready(monkeypatch, tmp_path:
     def fake_diagnose(_cfg, *, include_smoke=False):
         diagnose_calls["count"] += 1
         if diagnose_calls["count"] == 1:
-            return _sandbox_diagnostic(ready=False, can_pull=False)
+            return _sandbox_diagnostic(ready=False)
         return _sandbox_diagnostic(ready=True)
 
     plan = BubblewrapInstallPlan(
@@ -1347,7 +1341,7 @@ def test_setup_summary_renders_api_key_validation_status(
         ),
         model_result=setup_wizard_mod._ModelStepResult(model="example-model"),
         workspace_result=setup_wizard_mod._WorkspaceStepResult(workspace="C:\\repo"),
-        sandbox_result=setup_wizard_mod._SandboxStepResult(ready=True, status="docker"),
+        sandbox_result=setup_wizard_mod._SandboxStepResult(ready=True, status="bwrap"),
     )
 
     assert expected in output.getvalue()
@@ -1505,93 +1499,15 @@ def test_setup_wizard_invalid_workspace_reprompts(monkeypatch, tmp_path: Path) -
     assert load_config().extra_fields["default_workspace_path"] == os.fspath(tmp_path.resolve())
 
 
-def test_setup_wizard_skips_sandbox_pull_when_ready(monkeypatch, tmp_path: Path) -> None:
-    pull = Mock(side_effect=AssertionError("pull should not be called"))
-    monkeypatch.setattr(setup_wizard_mod, "pull_sandbox_images", pull)
+def test_setup_wizard_skips_sandbox_install_when_ready(monkeypatch, tmp_path: Path) -> None:
+    install = Mock(side_effect=AssertionError("install should not be called"))
+    monkeypatch.setattr(setup_wizard_mod, "install_bubblewrap", install)
 
     result, output, _picker, _prompt = _run_basic_wizard(monkeypatch, tmp_path)
 
     assert result is True
-    pull.assert_not_called()
+    install.assert_not_called()
     assert "Sandbox ready" in output
-
-
-def test_setup_wizard_offers_pull_when_image_missing(monkeypatch, tmp_path: Path) -> None:
-    diagnose_calls: list[bool] = []
-
-    def fake_diagnose(_cfg: AppConfig, *, include_smoke: bool = False) -> SandboxDiagnostic:
-        diagnose_calls.append(include_smoke)
-        if include_smoke:
-            return _sandbox_diagnostic(ready=True)
-        return _sandbox_diagnostic(
-            ready=False,
-            can_pull=True,
-            next_steps=("Run `alysis sandbox pull`.",),
-        )
-
-    pull = Mock(return_value=SandboxPullResult(ok=True, results=()))
-    monkeypatch.setattr(setup_wizard_mod, "diagnose_sandbox", fake_diagnose)
-    monkeypatch.setattr(setup_wizard_mod, "pull_sandbox_images", pull)
-    _config_env(tmp_path, monkeypatch)
-    _patch_console(monkeypatch)
-    monkeypatch.setattr(setup_wizard_mod, "_run_wizard_picker", PickerScript(["openai", "gpt-5"]))
-    monkeypatch.setattr(
-        setup_wizard_mod.typer,
-        "prompt",
-        PromptScript(["", "sk-test-1234", os.fspath(tmp_path), "y"]),
-    )
-
-    assert setup_wizard_mod.run_setup_wizard() is True
-    pull.assert_called_once_with(timeout_s=900)
-    assert diagnose_calls == [False, True]
-
-
-def test_setup_wizard_pull_failure_logs_raw_output_without_printing_it(
-    monkeypatch,
-    tmp_path: Path,
-) -> None:
-    monkeypatch.setattr(
-        setup_wizard_mod,
-        "diagnose_sandbox",
-        lambda _cfg, *, include_smoke=False: _sandbox_diagnostic(
-            ready=False,
-            can_pull=True,
-            next_steps=("Run `alysis sandbox pull`.",),
-        ),
-    )
-    monkeypatch.setattr(
-        setup_wizard_mod,
-        "pull_sandbox_images",
-        Mock(
-            return_value=SandboxPullResult(
-                ok=False,
-                error="docker pull failed",
-                results=(
-                    SandboxImagePullResult(
-                        image="ghcr.io/alysisai/alysis-sandbox:dev",
-                        ok=False,
-                        output="RAW SUBPROCESS OUTPUT",
-                    ),
-                ),
-            )
-        ),
-    )
-    _config_env(tmp_path, monkeypatch)
-    output = _patch_console(monkeypatch)
-    monkeypatch.setattr(setup_wizard_mod, "_run_wizard_picker", PickerScript(["openai", "gpt-5"]))
-    monkeypatch.setattr(
-        setup_wizard_mod.typer,
-        "prompt",
-        PromptScript(["", "sk-test-1234", os.fspath(tmp_path), "y"]),
-    )
-
-    assert setup_wizard_mod.run_setup_wizard() is True
-    rendered = output.getvalue()
-    assert "RAW SUBPROCESS OUTPUT" not in rendered
-    assert "Raw pull output saved to:" in rendered
-    logs = list((tmp_path / "data" / "logs").glob("sandbox_pull_*.log"))
-    assert len(logs) == 1
-    assert "RAW SUBPROCESS OUTPUT" in logs[0].read_text(encoding="utf-8")
 
 
 def test_setup_wizard_unexpected_sandbox_exception_does_not_print_traceback(

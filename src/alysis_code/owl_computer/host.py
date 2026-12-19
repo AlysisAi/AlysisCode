@@ -40,6 +40,8 @@ from ..bots.desktop import DEFINITIONS, DesktopComputers
 from ..bots.desktop_linux import DesktopError, DesktopNotSent
 from ..bots.local_resources import CPU_PER_COMPUTER, MEMORY_PER_COMPUTER
 from ..cancellation import CooperativeCancellationError, EventCancellationToken
+from .browser_storage import OwlBrowserStorage
+from .browser_storage import remove as remove_browser_storage
 from .sending import owl_step_sends
 from .state import HostState, owl_key
 
@@ -130,8 +132,8 @@ BROWSER_SLEEPS = (
 )
 BROWSER_STOPS = (
     "This browser is a window on your computer's desktop. It stays open after your reply until "
-    "the computer is stopped after a while unused, which closes its tabs and clears its sign-ins "
-    "and website storage."
+    "the computer is stopped after a while unused, which closes its tabs. Its sign-ins and website "
+    "storage are kept for its next start when the computer stops normally."
 )
 
 
@@ -315,6 +317,9 @@ class OwlComputers:
             directory, language=language, time_zone=time_zone, sleeps=self.sleeps
         )
         self.views = ComputerViews()
+        # The owl's website storage (sign-ins, cookies, passed human checks) from its last
+        # completed session, so its browser is not a stranger to every site each time.
+        self.browser_storage = OwlBrowserStorage(directory, self.state) if browser else None
         self.factory = CloudDesktopFactory(
             owner,
             provider,
@@ -330,6 +335,7 @@ class OwlComputers:
             # it; a page waiting for the person's answer is kept.
             browser_enabled=browser,
             retain_browser_while_waiting=browser,
+            browser_states=self.browser_storage,
             keep_computers=self.sleeps,
         )
         self.factory.lifecycle = lambda owl, phase: self.views.set_lifecycle(owner, owl, phase)
@@ -670,6 +676,12 @@ class OwlComputers:
             folder = Path(lease.name).parent
             lease.cleanup()
             _remove_tree(folder)
+            if self.browser_storage is not None:
+                self.browser_storage.clear(self.owner, owl)
+            else:
+                # A host without the browser keeps no storage, but an earlier one on this folder
+                # may have kept the owl's sign-ins: they go with the owl all the same.
+                remove_browser_storage(self.state.directory, owl)
             self.state.forget(owl)
             with self._guard:
                 self._owls.pop(owl, None)

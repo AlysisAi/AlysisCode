@@ -159,7 +159,6 @@ import {
   SandboxDoctorParams,
   SandboxDoctorResult,
   SandboxMutationResult,
-  SandboxPullParams,
   SandboxSetupParams,
   SessionClearResult,
   SessionCompactResult,
@@ -2246,10 +2245,6 @@ export class AlysisBridgeClient extends EventEmitter {
 
   public async sandboxSetup(params: SandboxSetupParams): Promise<SandboxMutationResult> {
     return this.managementRequest("sandbox.setup", params);
-  }
-
-  public async sandboxPull(params: SandboxPullParams): Promise<SandboxMutationResult> {
-    return this.managementRequest("sandbox.pull", params);
   }
 
   public async updateCheck(params: UpdateCheckParams = {}): Promise<UpdateCheckResult> {

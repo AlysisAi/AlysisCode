@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import inspect
 import os
-from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -422,27 +420,6 @@ from .tools.availability import (  # noqa: F401
 from .tools.fs import fs_list, fs_read  # noqa: F401
 
 # isort: on
-
-
-def _run_turn_accepts_keyword(run_turn: Callable[..., Any], keyword: str) -> bool:
-    """Whether a session's ``run_turn`` takes ``keyword`` (legacy embedders may not)."""
-
-    try:
-        signature = inspect.signature(run_turn)
-    except (TypeError, ValueError):
-        # Opaque callables (C wrappers, mocks without signatures) get the
-        # capable path, matching the runtime session they normally wrap.
-        return True
-    for parameter in signature.parameters.values():
-        if parameter.kind is inspect.Parameter.VAR_KEYWORD:
-            return True
-        if (
-            parameter.kind
-            in {inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY}
-            and parameter.name == keyword
-        ):
-            return True
-    return False
 
 
 def _emit_required_run_deadline_missing(

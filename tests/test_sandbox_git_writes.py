@@ -24,7 +24,6 @@ from alysis_code.config import AppConfig
 from alysis_code.sandbox_runner import (
     BwrapShellRunner,
     _build_bwrap_argv,
-    _build_docker_argv,
     is_safe_repo_meta_git_command,
 )
 from alysis_code.sandbox_settings import resolve_shell_sandbox_settings
@@ -123,32 +122,6 @@ def test_bwrap_honors_protect_repo_meta_setting(
     assert "/workspace/.git" not in _bwrap_ro_binds(args)
 
 
-def test_docker_safe_git_write_skips_protection(tmp_path: Path) -> None:
-    (tmp_path / ".git").mkdir()
-
-    def build(allow: bool) -> list[str]:
-        args, _env = _build_docker_argv(
-            root=tmp_path,
-            cwd=tmp_path,
-            cmd="git commit -m x",
-            container_name="t",
-            network="off",
-            docker_image="img",
-            clear_env=True,
-            pids_limit=None,
-            memory_limit=None,
-            cpus=None,
-            read_only_rootfs=False,
-            protect_repo_meta=True,
-            env_allowlist=(),
-            allow_repo_meta_writes=allow,
-        )
-        return args
-
-    assert any(":ro" in item and "/.git" in item for item in build(False))
-    assert not any(":ro" in item and "/.git" in item for item in build(True))
-
-
 def test_settings_parse_safe_git_writes(monkeypatch) -> None:
     monkeypatch.delenv("ALYSIS_SHELL_SANDBOX_SAFE_GIT_WRITES", raising=False)
     cfg = AppConfig(model="test-model")
@@ -162,12 +135,12 @@ def test_settings_parse_safe_git_writes(monkeypatch) -> None:
 def test_git_policy_line_states_the_allowance(monkeypatch) -> None:
     from types import SimpleNamespace
 
-    # This assertion describes the other backends' restricted Git allowance.
+    # This assertion describes bubblewrap's restricted Git allowance.
     # The native Mac policy permits real Git, including literal command lists.
-    monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_BACKEND", "docker")
+    monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_BACKEND", "bwrap")
     monkeypatch.setattr(
         "alysis_code.sandbox_runner.select_shell_sandbox_backend",
-        lambda _: SimpleNamespace(backend="docker"),
+        lambda _: SimpleNamespace(backend="bwrap"),
     )
     monkeypatch.delenv("ALYSIS_SHELL_SANDBOX_SAFE_GIT_WRITES", raising=False)
     monkeypatch.delenv("ALYSIS_SHELL_SANDBOX_PROTECT_REPO_META", raising=False)

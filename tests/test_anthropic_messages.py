@@ -27,11 +27,13 @@ from alysis_code.provider_telemetry import (
 
 
 def _client(transport: httpx.BaseTransport) -> AnthropicMessagesClient:
+    # Retries still happen; the backoff between them just doesn't wait real time.
     return AnthropicMessagesClient(
         base_url="https://api.anthropic.com/v1",
         api_key="test-key",
         model="claude-sonnet-4-6",
         transport=transport,
+        provider_sleep_fn=lambda _seconds: None,
     )
 
 
@@ -2076,7 +2078,7 @@ def test_thinking_without_trace_requests_omitted_display() -> None:
     }
 
 
-def test_computer_use_marker_forces_omitted_display_in_default_thinking_mode() -> None:
+def test_omitted_reasoning_display_forces_omitted_display_in_default_thinking_mode() -> None:
     captured: dict[str, object] = {}
     reasoning_deltas: list[str] = []
 
@@ -2085,7 +2087,7 @@ def test_computer_use_marker_forces_omitted_display_in_default_thinking_mode() -
         return httpx.Response(
             200,
             json={
-                "id": "msg_default_computer_use_thinking",
+                "id": "msg_default_omitted_thinking",
                 "model": "claude-sonnet-5",
                 "role": "assistant",
                 "type": "message",
@@ -2093,7 +2095,7 @@ def test_computer_use_marker_forces_omitted_display_in_default_thinking_mode() -
                     {
                         "type": "thinking",
                         "thinking": "",
-                        "signature": "sig-default-computer-use",
+                        "signature": "sig-default-omitted",
                     },
                     {"type": "text", "text": "Done."},
                 ],
@@ -2119,7 +2121,7 @@ def test_computer_use_marker_forces_omitted_display_in_default_thinking_mode() -
     assert response.reasoning == ()
 
 
-def test_computer_use_anthropic_tool_loop_replays_empty_signed_thinking_exactly() -> None:
+def test_omitted_display_tool_loop_replays_empty_signed_thinking_exactly() -> None:
     requests: list[dict[str, object]] = []
     empty_thinking_block = {
         "type": "thinking",
@@ -2128,8 +2130,8 @@ def test_computer_use_anthropic_tool_loop_replays_empty_signed_thinking_exactly(
     }
     native_tool_block = {
         "type": "tool_use",
-        "id": "toolu_computer_state_strict",
-        "name": "computer_state",
+        "id": "toolu_inspect_record_strict",
+        "name": "inspect_record",
         "input": {},
     }
 
@@ -2141,7 +2143,7 @@ def test_computer_use_anthropic_tool_loop_replays_empty_signed_thinking_exactly(
             return httpx.Response(
                 200,
                 json={
-                    "id": "msg_computer_use_observe",
+                    "id": "msg_omitted_observe",
                     "model": "claude-sonnet-5",
                     "role": "assistant",
                     "type": "message",
@@ -2169,7 +2171,7 @@ def test_computer_use_anthropic_tool_loop_replays_empty_signed_thinking_exactly(
             "content": [
                 {
                     "type": "tool_result",
-                    "tool_use_id": "toolu_computer_state_strict",
+                    "tool_use_id": "toolu_inspect_record_strict",
                     "content": '{"snapshot_id":"snapshot-strict","elements":[]}',
                 }
             ],
@@ -2177,7 +2179,7 @@ def test_computer_use_anthropic_tool_loop_replays_empty_signed_thinking_exactly(
         return httpx.Response(
             200,
             json={
-                "id": "msg_computer_use_done",
+                "id": "msg_omitted_done",
                 "model": "claude-sonnet-5",
                 "role": "assistant",
                 "type": "message",
@@ -2198,7 +2200,7 @@ def test_computer_use_anthropic_tool_loop_replays_empty_signed_thinking_exactly(
         {
             "type": "function",
             "function": {
-                "name": "computer_state",
+                "name": "inspect_record",
                 "description": "Observe the approved UI.",
                 "parameters": {
                     "type": "object",
@@ -2211,7 +2213,7 @@ def test_computer_use_anthropic_tool_loop_replays_empty_signed_thinking_exactly(
 
     observed = client.chat(messages=messages, tools=tools)
     assert len(observed.tool_calls) == 1
-    assert observed.tool_calls[0].id == "toolu_computer_state_strict"
+    assert observed.tool_calls[0].id == "toolu_inspect_record_strict"
     messages.extend(
         [
             assistant_message_from_response(observed),
@@ -2229,7 +2231,7 @@ def test_computer_use_anthropic_tool_loop_replays_empty_signed_thinking_exactly(
     assert len(requests) == 2
 
 
-def test_computer_use_anthropic_rejects_nonempty_thinking_under_omitted_contract() -> None:
+def test_omitted_display_rejects_nonempty_thinking_under_omitted_contract() -> None:
     captured: dict[str, object] = {}
     private_summary = "PRIVATE_DESKTOP_SUMMARY_MUST_NOT_ESCAPE"
 
@@ -2238,7 +2240,7 @@ def test_computer_use_anthropic_rejects_nonempty_thinking_under_omitted_contract
         return httpx.Response(
             200,
             json={
-                "id": "msg_computer_use_violated_omission",
+                "id": "msg_violated_omission",
                 "model": "claude-sonnet-5",
                 "role": "assistant",
                 "type": "message",
@@ -2251,7 +2253,7 @@ def test_computer_use_anthropic_rejects_nonempty_thinking_under_omitted_contract
                     {
                         "type": "tool_use",
                         "id": "toolu_violated_omission",
-                        "name": "computer_state",
+                        "name": "inspect_record",
                         "input": {},
                     },
                 ],
@@ -2274,7 +2276,7 @@ def test_computer_use_anthropic_rejects_nonempty_thinking_under_omitted_contract
                 {
                     "type": "function",
                     "function": {
-                        "name": "computer_state",
+                        "name": "inspect_record",
                         "parameters": {"type": "object", "properties": {}},
                     },
                 }

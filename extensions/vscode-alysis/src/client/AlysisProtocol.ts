@@ -53,7 +53,6 @@ export const MANAGEMENT_BRIDGE_METHODS = [
   "doctor.bundle",
   "sandbox.doctor",
   "sandbox.setup",
-  "sandbox.pull",
   "update.check",
   "report.create",
   "mcp.status",
@@ -1036,7 +1035,6 @@ export interface DoctorProvidersLiveResult extends ManagementResult {
 
 export interface SandboxDoctorParams {
   smoke?: boolean;
-  include_server?: boolean;
   env?: boolean;
 }
 
@@ -1045,23 +1043,14 @@ export interface SandboxDoctorResult extends ManagementResult {
   message: string;
 }
 
-export interface SandboxPullParams extends WorkspaceTrustParams {
-  workspace_trusted: boolean;
-  images?: string[];
-  include_server?: boolean;
-  timeout_s?: number;
-}
-
 export interface SandboxSetupParams extends WorkspaceTrustParams {
   workspace_trusted: boolean;
-  pull?: boolean;
 }
 
 export interface SandboxMutationResult extends ManagementResult {
   changed?: boolean;
   result?: Record<string, unknown>;
   diagnostic?: Record<string, unknown>;
-  pull_result?: Record<string, unknown> | null;
   message?: string;
 }
 

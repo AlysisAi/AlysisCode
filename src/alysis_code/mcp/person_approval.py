@@ -3,8 +3,7 @@
 The desktop app turns the rule on for its chat engines with
 ``ALYSIS_DESKTOP_TOOL_SERVER_APPROVAL``, a JSON object with:
 
-- ``read_marks``: the file where the app records tools the *person* marked "only reads";
-- ``exempt``: servers the app registers itself (Computer Use), by id and exact command.
+- ``read_marks``: the file where the app records tools the *person* marked "only reads".
 
 A server's own ``readOnlyHint`` grants nothing under this rule. Other hosts (CLI, IDE
 extensions) don't set the variable and keep the permission-mode rules.
@@ -31,7 +30,6 @@ CallApproval = Literal["permission_mode", "every_call", "marked_read"]
 
 @dataclass(frozen=True)
 class ToolServerApproval:
-    exempt: frozenset[tuple[str, str]]
     read_marks: Path | None
 
 
@@ -44,20 +42,12 @@ def tool_server_approval(environ: Any = None) -> ToolServerApproval | None:
         value = json.loads(raw)
     except ValueError:
         value = None
-    # A value the engine can't read keeps the rule on, without exemptions or marks.
+    # A value the engine can't read keeps the rule on, without marks.
     if not isinstance(value, dict) or value.get("version") != 1:
-        return ToolServerApproval(frozenset(), None)
-    exempt = frozenset(
-        (entry["server_id"], entry["command"])
-        for entry in value.get("exempt") or []
-        if isinstance(entry, dict)
-        and isinstance(entry.get("server_id"), str)
-        and isinstance(entry.get("command"), str)
-        and entry["command"]
-    )
+        return ToolServerApproval(None)
     marks = value.get("read_marks")
     return ToolServerApproval(
-        exempt, Path(marks) if isinstance(marks, str) and os.path.isabs(marks) else None
+        Path(marks) if isinstance(marks, str) and os.path.isabs(marks) else None
     )
 
 
@@ -119,11 +109,6 @@ def marked_read_tools(
     return frozenset(tool for tool in tools if isinstance(tool, str))
 
 
-def exempt_from_rule(policy: ToolServerApproval, server: ResolvedMcpServer) -> bool:
-    """The app's own Computer Use server, matched by id and the exact command it registered."""
-    return server.transport == "stdio" and (server.id, server.command or "") in policy.exempt
-
-
 def call_approval(
     policy: ToolServerApproval | None, server: ResolvedMcpServer | None, tool_name: str
 ) -> CallApproval:
@@ -131,6 +116,4 @@ def call_approval(
         return "permission_mode"
     if server is None:
         return "every_call"
-    if exempt_from_rule(policy, server):
-        return "permission_mode"
     return "marked_read" if tool_name in marked_read_tools(policy, server) else "every_call"

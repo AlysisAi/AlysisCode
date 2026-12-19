@@ -43,7 +43,7 @@ configuration, operation, extension points, and security in more detail.
 ## Project information
 
 - [Contributing](../.github/CONTRIBUTING.md): local development and pull request guidance.
-- [Release process](RELEASING.md): package and sandbox-image release steps.
+- [Release process](RELEASING.md): package release steps.
 - [Release checklist](release_checklist.md): focused runtime reliability checks for maintainers.
 - [Security policy](../.github/SECURITY.md): private vulnerability reporting.
 - [Code of Conduct](../.github/CODE_OF_CONDUCT.md): community participation expectations.
@@ -68,11 +68,6 @@ configuration, operation, extension points, and security in more detail.
 
 - [Provider tool-contract recovery](provider-tool-contract-recovery.md)
 - [Connector result references and completion evidence](connector-result-evidence.md)
-- [Durable task budget for editor callers](task-budget-ide.md)
-- [Computer Use approval expiry](computer-use-approval-expiry.md)
-- [Computer Use completion evidence for local output files](computer-use-output-completion.md)
-- [Computer Use selected-file upload evidence](computer-use-upload-objective-evidence.md)
-- [Computer Use verification grammar and failure codes](computer-use-local-verification-diagnostics.md)
-- [Computer Use protected call diagnostics](computer-use-call-diagnostics.md)
+- [Completion evidence for local output files](local-output-completion.md)
 - [Plugin mutation primitives](plugin_mutation_primitives.md)
 - [CLI and TUI platform qualification](tui-platform-qualification.md)

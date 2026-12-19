@@ -47,7 +47,7 @@ def test_auth_cannot_be_attached_to_other_commands(command):
     [
         ({"mode": "off"}, "Windows"),
         ({"network": "off"}, "Windows"),
-        ({"backend": "docker"}, "Windows"),
+        ({"backend": "bwrap"}, "Windows"),
         ({}, "Darwin"),
         ({"clear_env": False}, "Windows"),
         ({"protect_repo_meta": False}, "Windows"),

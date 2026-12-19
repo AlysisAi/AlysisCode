@@ -16,7 +16,6 @@ update the desktop app before bundling this engine into an installed application
 | Plugin manifest / compatibility key | `alysis-plugin.toml` / `compatibility.alysis` |
 | VS Code configuration | `alysis.*` |
 | Capability contract | `alysis.capabilities`, version 1 |
-| Computer Use workflow metadata | `alysis_workflow` |
 | Release signature domain / key ID | `sylliptor-managed-cli-release-v3`, frozen for schema v3 / `alysis-release-2026-01`; `sylliptor-release-2026-01` is still accepted |
 | MCP OAuth authenticated-data tag / keyring service | `alysis-mcp-oauth-store` / `alysis-code` |
 | Product site / gateway hostname | `https://alysiscode.com` / `api.alysiscode.com` |
@@ -30,7 +29,6 @@ update the desktop app before bundling this engine into an installed application
 | Per-repo directory | `.sylliptor/` | `.alysis/` |
 | Plugin manifest | `sylliptor-plugin.toml` | `alysis-plugin.toml` |
 | Repository | `AlysisAi/Sylliptor` | `AlysisAi/AlysisCode` |
-| Sandbox image | `ghcr.io/alysisai/sylliptor-sandbox` | `ghcr.io/alysisai/alysis-sandbox` |
 
 ## Updating existing installations
 
@@ -50,7 +48,7 @@ stores sealed under a different authenticated-data tag require reauthentication;
 renaming the file cannot change its cryptographic domain.
 
 Run the engine contract tests and the app's admission validator before an app
-runtime pin update. Then validate a packaged app with chat, owls, and Computer Use.
+runtime pin update. Then validate a packaged app with chat and owls.
 
 ## Repository audit scope
 

@@ -497,17 +497,10 @@ def _resume_chat_session(
     runtime_settings = _load_chat_resume_runtime_settings(target_path)
     active_workdir_relpath = _load_chat_resume_active_workdir_relpath(target_path)
 
-    current_mode = str(getattr(session, "mode", "review") or "review").strip().lower()
-    start_mode = str(start_payload.get("mode") or "").strip().lower()
-    mode = start_mode if start_mode in _CHAT_MODES else current_mode
-    if mode not in _CHAT_MODES:
-        mode = "review"
-
-    raw_yes = start_payload.get("yes")
-    if isinstance(raw_yes, bool):
-        yes = raw_yes
-    else:
-        yes = bool(getattr(session, "yes", False))
+    mode = _load_chat_resume_permission_mode(target_path)
+    # --yes skips approvals for the command it was given to. Reopening a chat that once ran
+    # with it must not skip them again.
+    yes = bool(getattr(session, "yes", False)) and start_payload.get("yes") is not False
 
     resume_cfg = clone_cfg(cfg)
 

@@ -67,22 +67,10 @@ def test_config_and_doctor_do_not_confuse_mxc_with_installed_backend(monkeypatch
     )
     result = diagnose_sandbox(config, include_smoke=False)
     assert result.selected_backend == "windows-mxc"
-    assert result.ready and not result.can_pull
+    assert result.ready
     assert any(
         check.name == "native capability" and check.status == "ok" for check in result.checks
     )
-
-
-def test_durable_service_cannot_escape_mxc_to_host(tmp_path):
-    from alysis_code.durable_service_manager import DurableServiceManager
-
-    manager = DurableServiceManager(
-        root=tmp_path,
-        state_dir=tmp_path / "state",
-        settings=ShellSandboxSettings(backend="windows-mxc", unavailable_fallback="ask"),
-    )
-    with pytest.raises(RuntimeError, match="Host fallback is disabled"):
-        manager._build_launch(cmd="never run", cwd=tmp_path, service_id="probe")
 
 
 @pytest.fixture

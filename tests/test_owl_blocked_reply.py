@@ -103,7 +103,6 @@ def test_blocked_acp_turn_cannot_claim_a_write(host_for, operation):
         ("completed", "approval_declined", 0),
         ("completed", "prompt_blocked", 0),
         ("completed", "blocked", 1),
-        ("completed", "computer_use_goal_blocked", 0),
         ("completed", "output_token_limit", 0),
         ("completed", "cancelled", 0),
         ("cancelled", "blocked", 0),

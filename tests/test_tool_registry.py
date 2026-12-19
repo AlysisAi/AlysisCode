@@ -238,35 +238,33 @@ def test_builtin_tool_category_contracts() -> None:
 
 def test_process_lifetime_is_visible_in_model_and_registry_descriptions() -> None:
     background = _BUILTIN_MODEL_DESCRIPTIONS["shell_background"]
-    service = _BUILTIN_MODEL_DESCRIPTIONS["shell_service_start"]
     preview = _BUILTIN_MODEL_DESCRIPTIONS["workspace_preview_start"]
 
     assert "session lifetime" in background[:140]
     assert "killed when this session ends" in background[:140]
-    assert "durable lifetime" in service[:140]
-    assert "durable service" in service[:140]
-    assert "keeps running after this session ends" in service[:140]
-    assert "keeps running after this session ends" not in background
-    assert "killed when this session ends" not in service
     assert "semantic access" in preview
     assert "free port" in preview
-    assert "without Docker" in preview
+    assert "shell_service_start" not in _BUILTIN_MODEL_DESCRIPTIONS
 
     status = _BUILTIN_MODEL_DESCRIPTIONS["shell_service_status"]
     stop = _BUILTIN_MODEL_DESCRIPTIONS["shell_service_stop"]
-    assert "outlives the session" in status[:140]
-    assert "keep running after the session ends" in stop[:140]
+    assert "workspace preview" in status[:140]
+    assert "workspace preview" in stop[:140]
 
     registry_background = get_builtin_tool_metadata("shell_background").description
-    registry_service = get_builtin_tool_metadata("shell_service_start").description
     registry_preview = get_builtin_tool_metadata("workspace_preview_start").description
+    background_schema = get_builtin_tool_metadata("shell_background").parameters
     assert "terminated when the session closes" in registry_background
     assert "dev servers you only need while this session is running" in registry_background
-    assert "keeps running after the session ends" in registry_service
-    assert "AgentSession.close" not in registry_service
+    # Nothing keeps a background command running after its session: only previews outlive one.
+    assert not {"persist", "probe_port"} & set(background_schema["properties"])
+    for name in ("shell_service_status", "shell_service_stop"):
+        registry_service = get_builtin_tool_metadata(name).description
+        assert "workspace preview" in registry_service
+        assert "persistent" not in registry_service
     assert "auto, local, or lan" in registry_preview
     assert "allocates a free port" in registry_preview
-    assert "does not require Docker" in registry_preview
+    assert "runs no commands" in registry_preview
 
 
 def test_build_tools_registers_all_non_optional_catalogued_builtin_tools(tmp_path: Path) -> None:

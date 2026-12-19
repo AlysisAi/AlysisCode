@@ -9,6 +9,12 @@ from alysis_code.config import ConfigError
 from alysis_code.server.settings import resolve_server_settings
 
 
+@pytest.fixture(autouse=True)
+def _linux_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server_settings_mod.platform, "system", lambda: "Linux")
+    monkeypatch.delenv("ALYSIS_SERVER_WORKER_BACKEND", raising=False)
+
+
 def test_resolve_server_settings_defaults(tmp_path: Path) -> None:
     settings = resolve_server_settings(host="127.0.0.1", port=7070, data_dir=tmp_path)
     assert settings.default_model is None
@@ -51,27 +57,36 @@ def test_resolve_server_settings_invalid_bool_raises(
         resolve_server_settings(host="127.0.0.1", port=7070, data_dir=tmp_path)
 
 
-def test_resolve_server_settings_non_linux_bwrap_rejected(
+@pytest.mark.parametrize("system", ["Darwin", "Windows"])
+def test_resolve_server_settings_rejects_non_linux_hosts(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    system: str,
 ) -> None:
-    monkeypatch.setenv("ALYSIS_SERVER_WORKER_BACKEND", "bwrap")
-    monkeypatch.setattr(server_settings_mod.platform, "system", lambda: "Darwin")
-    with pytest.raises(ConfigError, match="requires Linux"):
+    monkeypatch.setattr(server_settings_mod.platform, "system", lambda: system)
+    with pytest.raises(ConfigError, match="runs only on Linux"):
         resolve_server_settings(host="127.0.0.1", port=7070, data_dir=tmp_path)
 
 
-def test_resolve_server_settings_default_worker_sandbox_mode_is_strict_for_all_backends(
+def test_resolve_server_settings_rejects_removed_docker_worker_backend(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("ALYSIS_SERVER_WORKER_BACKEND", "docker")
+    with pytest.raises(ConfigError, match="Docker worker backend was removed"):
+        resolve_server_settings(host="127.0.0.1", port=7070, data_dir=tmp_path)
+
+
+def test_resolve_server_settings_default_worker_is_strict_bwrap(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     monkeypatch.delenv("ALYSIS_SERVER_WORKER_SANDBOX_MODE", raising=False)
-    monkeypatch.setenv("ALYSIS_SERVER_WORKER_BACKEND", "docker")
     settings = resolve_server_settings(host="127.0.0.1", port=7070, data_dir=tmp_path)
+    assert settings.worker_backend == "bwrap"
     assert settings.worker_sandbox_mode == "strict"
 
-    monkeypatch.delenv("ALYSIS_SERVER_WORKER_BACKEND")
     monkeypatch.setenv("ALYSIS_SERVER_WORKER_BACKEND", "bwrap")
-    monkeypatch.setattr(server_settings_mod.platform, "system", lambda: "Linux")
     settings = resolve_server_settings(host="127.0.0.1", port=7070, data_dir=tmp_path)
+    assert settings.worker_backend == "bwrap"
     assert settings.worker_sandbox_mode == "strict"

@@ -160,10 +160,10 @@ from ...request_estimation import estimate_request_token_breakdown
 from ...runtime_kind import RuntimeKind, normalize_runtime_kind
 from ...sandbox_doctor import (
     SandboxDiagnostic,
-    configured_sandbox_images,
+    detect_bubblewrap_install_plan,
     diagnose_sandbox,
     format_sandbox_problem_message,
-    pull_sandbox_images,
+    install_bubblewrap,
     sandbox_env_summary,
 )
 from ...session_metrics import score_session_log
@@ -341,11 +341,9 @@ from .root import (
 from .sandbox import (
     _print_sandbox_diagnostic,
     _run_sandbox_doctor_command,
-    _run_sandbox_pull_command,
     _run_sandbox_setup_command,
     _sandbox_doctor_table,
     sandbox_doctor,
-    sandbox_pull,
     sandbox_setup,
 )
 from .server import server_start
@@ -436,7 +434,15 @@ def build_tools(*args: Any, **kwargs: Any) -> Any:
 
 def create_session(*args: Any, **kwargs: Any) -> Any:
     from ...plan_limits import DesktopPlanLimits
+    from ...sandbox_settings import cfg_for_permission_mode
 
+    if kwargs.get("runtime_kind") == RuntimeKind.INTERACTIVE_CHAT and not kwargs.get(
+        "non_interactive", False
+    ):
+        # As in the desktop app, the permission mode a person picks is the whole answer to
+        # what commands may touch. Where nobody can answer an approval (piped input, one-shot
+        # runs), the configured sandbox keeps deciding.
+        kwargs["cfg"] = cfg_for_permission_mode(kwargs["cfg"], kwargs["mode"])
     session = _agent_loop_module().create_session(*args, **kwargs)
     try:
         # Bind before resume checks the provider identity of saved tool results.
@@ -538,23 +544,6 @@ _SESSION_SUMMARY_MIN_MESSAGES = 4
 _SESSION_SUMMARY_MAX_MESSAGES = 12
 _SESSION_SUMMARY_MAX_TRANSCRIPT_CHARS = 2400
 _SESSION_SUMMARY_MAX_TITLE_WORDS = 6
-_CHAT_MODE_ALIASES = {
-    "1": "review",
-    "safe": "review",
-    "review": "review",
-    "2": "auto",
-    "fast": "auto",
-    "auto": "auto",
-    "3": "readonly",
-    "read": "readonly",
-    "readonly": "readonly",
-    "ro": "readonly",
-    "4": "fullaccess",
-    "full": "fullaccess",
-    "fullaccess": "fullaccess",
-    "full-access": "fullaccess",
-    "full_access": "fullaccess",
-}
 _HOME_ACTION_ALIASES = {
     "1": "chat",
     "2": "run",

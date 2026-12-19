@@ -68,8 +68,7 @@ TOOL_DESCRIPTION = (
     "the request states it, in whatever language it is written: commands for the "
     "command lines the user wrote and wants run successfully; format on an output "
     "whose format the request states; only_declared_outputs when no other file may "
-    "change; keep_running (with port when given) when a server or process must "
-    "still run after you finish, which needs shell_service_start; thresholds for a "
+    "change; thresholds for a "
     "numeric target on a measured result. The host checks these against what "
     "actually happened before the turn ends. Leave out any the request does not state."
 )
@@ -127,12 +126,6 @@ TOOL_PARAMETERS: dict[str, Any] = {
         "only_declared_outputs": {
             "type": "boolean",
             "description": "True when the request allows changing no file other than the declared outputs.",
-        },
-        "keep_running": {
-            "type": "object",
-            "additionalProperties": False,
-            "properties": {"port": {"type": "integer", "minimum": 1, "maximum": 65535}},
-            "description": "A server or process the request requires to still be running after the turn; port when the request gives one.",
         },
         "thresholds": {
             "type": "array",
@@ -496,18 +489,6 @@ def bind_declared_requirements(
         raise ValueError("only_declared_outputs is true or false")
     if only and not outputs:
         raise ValueError("only_declared_outputs needs at least one required_output")
-    keep = arguments.get("keep_running")
-    ports: tuple[int, ...] = ()
-    if keep is not None:
-        if not isinstance(keep, dict) or set(keep) - {"port"}:
-            raise ValueError("keep_running takes an optional port")
-        port = keep.get("port")
-        if port is not None:
-            if type(port) is not int or not 0 < port <= 65535:
-                raise ValueError("port is a number from 1 to 65535")
-            if not _number_is_written(float(port), instruction):
-                raise ValueError(f"port {port} is not written in the request")
-            ports = (port,)
     thresholds: list[AcceptanceThreshold] = []
     for item in arguments.get("thresholds") or ():
         if (
@@ -534,8 +515,6 @@ def bind_declared_requirements(
         commands=tuple(commands),
         formats=tuple(formats),
         only_declared_outputs=only,
-        keep_running=keep is not None,
-        ports=ports,
         thresholds=tuple(thresholds),
     )
 
@@ -578,16 +557,12 @@ def bind_path_interpretation(
     entries = arguments.get("paths", [])
     others = set(arguments) - {"paths"}
     if (
-        others - {"commands", "only_declared_outputs", "keep_running", "thresholds"}
+        others - {"commands", "only_declared_outputs", "thresholds"}
         or not isinstance(entries, list)
         or len(entries) > 40
     ):
         raise ValueError("Provide between one and forty path bindings")
-    if not entries and not (
-        arguments.get("commands")
-        or arguments.get("keep_running") is not None
-        or arguments.get("thresholds")
-    ):
+    if not entries and not (arguments.get("commands") or arguments.get("thresholds")):
         raise ValueError("Nothing was declared: give a path, a command or another requirement")
     refs: list[AcceptancePathRef] = []
     identities: dict[str, set[AcceptancePathRole]] = {}

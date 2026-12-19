@@ -18,7 +18,7 @@ from pathlib import Path
 import alysis_code.server.worker_runner as worker_module
 from alysis_code.server.settings import ServerSettings
 from alysis_code.server.store import ServerStore, ServerStoreError
-from alysis_code.server.worker_runner import BwrapProcessRunner, DockerProcessRunner, JobRunner
+from alysis_code.server.worker_runner import BwrapProcessRunner, JobRunner
 
 
 def settled(runner: JobRunner, job_id: str):
@@ -97,10 +97,7 @@ def audit() -> dict:
             restarted.close()
         placeholder = "SYNTHETIC-NOT-A-CREDENTIAL"
         argv_contains_placeholder = {}
-        for name, backend in (
-            ("docker", DockerProcessRunner(network="off")),
-            ("bwrap", BwrapProcessRunner(network="off")),
-        ):
+        for name, backend in (("bwrap", BwrapProcessRunner(network="off")),):
             argv = backend.build_argv(
                 workspace=paths.workspace_dir,
                 job_dir=paths.jobs_dir / first,

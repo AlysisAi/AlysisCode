@@ -8,7 +8,7 @@ import time
 from uuid import uuid4
 
 from .object_storage import ObjectRef, ObjectStorageError
-from .store import ACTIVE, Conflict
+from .store_basics import ACTIVE, Conflict
 
 
 class WorkspaceObjects:

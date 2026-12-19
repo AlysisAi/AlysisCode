@@ -55,7 +55,6 @@ from ...reasoning_contracts import (
     reasoning_contract_for,
     reasoning_labels_allowed_by_contract,
 )
-from ...sandbox_settings import normalize_sandbox_mode
 from ...web_search_adapters import normalize_web_search_adapter
 from ...web_search_policy import normalize_web_search_policy
 from ...workspace_binding import (
@@ -72,6 +71,7 @@ from ..config_menu import (
     ANTHROPIC_PROMPT_CACHE_TTLS,
     PROMPT_CACHE_MODES,
     ROLE_ORDER,
+    SANDBOX_IN_FULL_ACCESS_ROWS,
     ConfigMenuResult,
     ConfigMenuState,
     _active_alysis_profile,
@@ -100,6 +100,7 @@ from ..config_menu import (
     _role_label,
     _runtime_setup_rows,
     _sandbox_mode_env_override,
+    _sandbox_summary_text,
     _temperature_controls_available,
     _thinking_labels_for_state,
     _web_search_mode_rows,
@@ -678,15 +679,7 @@ class ConfigFlow:
         return "not set"
 
     def _short_sandbox(self) -> str:
-        mode = normalize_sandbox_mode(self.state.fields.get("sandbox_mode", "strict"))
-        base = {
-            "strict": "strict — sandboxed",
-            "warn": "warn — fail-closed",
-            "off": "off — host execution",
-        }[mode]
-        if _sandbox_mode_env_override() is not None:
-            return f"{base} · env override"
-        return base
+        return _sandbox_summary_text(self.state)
 
     def _short_execution(self) -> tuple[str, str]:
         st = self.state
@@ -1129,28 +1122,8 @@ class ConfigFlow:
         self._set_status(f"Default persona: {persona}. Save to apply.", "ok")
 
     def _screen_sandbox(self) -> Screen:
-        current = normalize_sandbox_mode(self.state.fields.get("sandbox_mode", "strict"))
-        rows = [
-            Row(
-                label="Strict (recommended)",
-                description="Run shell & verification commands in a sandbox (bubblewrap/Docker).",
-                value="strict",
-                current=current == "strict",
-            ),
-            Row(
-                label="Warn",
-                description="Try the sandbox; fail closed if no backend (no host fallback).",
-                value="warn",
-                current=current == "warn",
-            ),
-            Row(
-                label="Off (less safe)",
-                description="Run commands directly on the host shell. No isolation.",
-                value="off",
-                current=current == "off",
-            ),
-        ]
-        subtitle = "How Alysis Code isolates shell and verification commands."
+        current = self.state.fields.get("sandbox_in_full_access", "off")
+        subtitle = "Whether commands stay in the sandbox when a chat has Full access."
         override = _sandbox_mode_env_override()
         if override:
             subtitle += f"  ·  Note: {override} overrides this at runtime."
@@ -1159,7 +1132,10 @@ class ConfigFlow:
             mode="list",
             title="Sandbox",
             subtitle=subtitle,
-            rows=rows,
+            rows=[
+                Row(label=label, description=description, value=value, current=current == value)
+                for value, label, description in SANDBOX_IN_FULL_ACCESS_ROWS
+            ],
             hint="",
         )
 
@@ -2065,20 +2041,15 @@ class ConfigFlow:
             self._goto("switching")
 
     def _sandbox_index(self) -> int:
-        order = ("strict", "warn", "off")
-        current = normalize_sandbox_mode(self.state.fields.get("sandbox_mode", "strict"))
-        return order.index(current) if current in order else 0
+        order = [value for value, _label, _description in SANDBOX_IN_FULL_ACCESS_ROWS]
+        return order.index(self.state.fields.get("sandbox_in_full_access", "off"))
 
     # ----------------------------------------------------------- sandbox
 
     def _choose_sandbox(self, value: str) -> None:
-        normalized = normalize_sandbox_mode(value)
-        self.state.fields["sandbox_mode"] = normalized
+        self.state.fields["sandbox_in_full_access"] = value
         self._goto("menu")
-        if normalized == "off":
-            self._set_status("Sandbox off — commands run on the host shell. Save to apply.", "warn")
-        else:
-            self._set_status(f"Sandbox mode: {normalized}. Save to apply.", "ok")
+        self._set_status(f"Sandbox: {_sandbox_summary_text(self.state)}. Save to apply.", "ok")
 
     # ----------------------------------------------------------- default model
 

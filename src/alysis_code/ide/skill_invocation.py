@@ -14,11 +14,11 @@ from .protocol import ProtocolError
 
 
 def validate_skill_invocation(
-    session: Any, value: Any, *, sensitive_media: bool = False, request_id: Any = None
+    session: Any, value: Any, *, request_id: Any = None
 ) -> dict[str, str] | None:
     if value is None:
         return None
-    if sensitive_media or not getattr(session, "skills_enabled", False):
+    if not getattr(session, "skills_enabled", False):
         raise ProtocolError(
             "skills_unavailable", "Skills are unavailable in this session.", request_id=request_id
         )

@@ -20,7 +20,6 @@ from .base import (
     input_token_count_request,
     omitted_reasoning_display_required,
     scoped_input_token_counter,
-    serial_tool_calls_required,
 )
 from .cache_capabilities import CACHE_CONTROL_FIELD
 from .cache_control_blocks import (
@@ -1969,9 +1968,8 @@ class AnthropicMessagesClient:
                 removed_alysis_web_search=tool_mapping.removed_alysis_web_search,
                 added_builtin_web_search=tool_mapping.added_builtin_web_search,
             )
-            serial_calls = serial_tool_calls_required(self)
-            if mapped_tool_choice is not None or serial_calls:
-                effective_tool_choice = copy.deepcopy(mapped_tool_choice or {"type": "auto"})
+            if mapped_tool_choice is not None:
+                effective_tool_choice = copy.deepcopy(mapped_tool_choice)
                 if (
                     thinking_plan.active
                     and _claude_model_version(self.model) != _ClaudeModelVersion("haiku", 5, 5)
@@ -1981,14 +1979,7 @@ class AnthropicMessagesClient:
                     # is active. Leaving the choice unset preserves automatic
                     # tool selection without failing the entire turn.
                     forced_tool_choice_omitted = True
-                    if serial_calls:
-                        payload["tool_choice"] = {
-                            "type": "auto",
-                            "disable_parallel_tool_use": True,
-                        }
                 else:
-                    if serial_calls:
-                        effective_tool_choice["disable_parallel_tool_use"] = True
                     payload["tool_choice"] = effective_tool_choice
         elif tool_choice is not None:
             raise LLMError("Anthropic Messages tool_choice requires at least one available tool")

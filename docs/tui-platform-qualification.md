@@ -145,7 +145,7 @@ explicitly. The tested repository-install pattern is:
 ```powershell
 # Run from the checkout. Choose a new directory outside it; uv must already exist.
 $qualRoot = Join-Path $env:LOCALAPPDATA 'alysis-qualification\example'
-uv venv --python 3.11 "$qualRoot\venv"
+uv venv --python 3.12 "$qualRoot\venv"
 uv pip install --python "$qualRoot\venv\Scripts\python.exe" '.[dev]'
 & "$qualRoot\venv\Scripts\alysis.exe" --version
 & "$qualRoot\venv\Scripts\alysis.exe" sandbox doctor --smoke
@@ -165,8 +165,8 @@ These are repository qualification templates, not a claim that a current PyPI
 release includes this branch's changes. The WSL environment creation above was
 not repeated during this pass; its local-wheel reinstall was tested.
 
-Native Windows sandbox selection uses Docker; Bubblewrap is Linux-only. Install
-and start an appropriate backend separately, then re-run the doctor and follow
+Native Windows now uses its bundled native sandbox; Bubblewrap is Linux-only, and
+the Docker backend this pass looked for has been removed. Follow
 [the sandbox guide](shell_sandbox.md). In this pass, Docker CLI 29.5.3 existed on
 Windows but its daemon did not respond. The early WSL pass missed Bubblewrap
 and discovered a Windows Docker shim without usable integration. During the final

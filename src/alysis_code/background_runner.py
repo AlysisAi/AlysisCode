@@ -3,30 +3,29 @@ from __future__ import annotations
 import os
 import subprocess
 import threading
-import uuid
+import time
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
 
-from .branding import default_sandbox_docker_image
 from .config import AppConfig, ConfigError
 from .macos_process_tree import MacProcessTree
 from .macos_sandbox_owner import MacSandboxOwner
+from .process_basics import apply_non_interactive_defaults
 from .sandbox_runner import (
     _SENSITIVE_ENV_KEYS,
     _build_bwrap_argv,
-    _build_docker_argv,
-    _docker_cleanup_container,
-    _docker_policy_env,
     _emit_warning,
+    _preparation_check,
     _supports_bwrap_unshare_cgroup,
+    bwrap_confinement,
+    bwrap_scope_is_closed,
     seatbelt_execution,
     select_shell_sandbox_backend,
 )
 from .sandbox_settings import ShellSandboxSettings, resolve_shell_sandbox_settings
-from .service_persistence import apply_non_interactive_defaults
 
 BackgroundTerminationMode = Literal["process_group", "direct"]
 
@@ -297,57 +296,9 @@ class BwrapBackgroundRunner:
     profile: str = "hardened"
     filesystem_access: str = "workspace-write"
     additional_workspace_roots: tuple[str, ...] = ()
-
-    def start(
-        self,
-        *,
-        root: Path,
-        cwd: Path,
-        cmd: str,
-        env_overrides: dict[str, str] | None = None,
-    ) -> BackgroundProcessSpawn:
-        root_abs = root.resolve()
-        argv, run_env = _build_bwrap_argv(
-            root=root_abs,
-            cwd=cwd,
-            cmd=cmd,
-            network=self.network,
-            clear_env=self.clear_env,
-            profile=self.profile,
-            unshare_cgroup=_supports_bwrap_unshare_cgroup(),
-            filesystem_access=self.filesystem_access,
-            additional_workspace_roots=self.additional_workspace_roots,
-        )
-        popen = subprocess.Popen(
-            argv,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=str(root_abs),
-            env=_apply_env_overrides(run_env, env_overrides),
-            bufsize=0,
-            start_new_session=True,
-        )
-        return BackgroundProcessSpawn(
-            popen=popen,
-            cleanup=_noop_cleanup,
-            started_argv=tuple(argv),
-        )
-
-
-@dataclass(frozen=True)
-class DockerBackgroundRunner:
-    network: str = "off"
-    docker_image: str = default_sandbox_docker_image("dev")
-    clear_env: bool = True
-    pids_limit: int | None = None
-    memory_limit: str | None = None
-    cpus: str | None = None
-    read_only_rootfs: bool = False
+    # Existing metadata is always read-only here. Switching the protection off
+    # leaves the command without the limits that go beyond that.
     protect_repo_meta: bool = True
-    env_allowlist: tuple[str, ...] = ()
-    warning_callback: Callable[[str], None] | None = None
-    filesystem_access: str = "workspace-write"
 
     def start(
         self,
@@ -358,53 +309,55 @@ class DockerBackgroundRunner:
         env_overrides: dict[str, str] | None = None,
     ) -> BackgroundProcessSpawn:
         root_abs = root.resolve()
-        container_name = f"alysis-bgsbx-{uuid.uuid4().hex[:12]}"
-        argv, run_env = _build_docker_argv(
-            root=root_abs,
-            cwd=cwd,
-            cmd=cmd,
-            container_name=container_name,
-            network=self.network,
-            docker_image=self.docker_image,
-            clear_env=self.clear_env,
-            pids_limit=self.pids_limit,
-            memory_limit=self.memory_limit,
-            cpus=self.cpus,
-            read_only_rootfs=self.read_only_rootfs,
-            protect_repo_meta=self.protect_repo_meta,
-            env_allowlist=self.env_allowlist,
-            filesystem_access=self.filesystem_access,
-        )
-        run_env = _docker_policy_env(
-            _apply_env_overrides(run_env, env_overrides), self.filesystem_access
-        )
-
-        def cleanup() -> None:
-            _docker_cleanup_container(
-                container_name,
-                cwd=str(root_abs),
-                env=run_env,
-                warning_callback=self.warning_callback,
-                reason="background process cleanup",
-                quiet=True,
+        check_preparation = _preparation_check(cmd, 30, time.monotonic() + 30, None)
+        with ExitStack() as lifetime:
+            confinement = None
+            if bwrap_scope_is_closed(
+                network=self.network,
+                clear_env=self.clear_env,
+                protect_repo_meta=self.protect_repo_meta,
+                profile=self.profile,
+            ):
+                confinement = lifetime.enter_context(
+                    bwrap_confinement(
+                        root_abs,
+                        cmd,
+                        additional_workspace_roots=self.additional_workspace_roots,
+                        filesystem_access=self.filesystem_access,
+                        check_preparation=check_preparation,
+                    )
+                )
+            argv, run_env = _build_bwrap_argv(
+                root=root_abs,
+                cwd=cwd,
+                cmd=cmd,
+                network=self.network,
+                clear_env=self.clear_env,
+                profile=self.profile,
+                unshare_cgroup=_supports_bwrap_unshare_cgroup(),
+                filesystem_access=self.filesystem_access,
+                additional_workspace_roots=self.additional_workspace_roots,
+                check_preparation=check_preparation,
+                confinement=confinement.launch if confinement is not None else None,
             )
-
-        popen = subprocess.Popen(
-            argv,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=str(root_abs),
-            env=run_env,
-            bufsize=0,
-        )
+            popen = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=str(root_abs),
+                env=_apply_env_overrides(run_env, env_overrides),
+                bufsize=0,
+                start_new_session=True,
+                **({"pass_fds": confinement.launch} if confinement is not None else {}),
+            )
+            # This process holds the limits until the command has ended. If it is
+            # killed first, the sandbox goes with it (--die-with-parent).
+            cleanup = lifetime.pop_all().close if confinement is not None else _noop_cleanup
         return BackgroundProcessSpawn(
             popen=popen,
             cleanup=cleanup,
             started_argv=tuple(argv),
-            termination_mode="direct",
-            orphan_cleanup_kind="docker-container",
-            orphan_cleanup_id=container_name,
         )
 
 
@@ -436,11 +389,7 @@ def build_background_shell_runner_from_settings(
             network=settings.network,
             clear_env=settings.clear_env,
             profile=settings.bwrap_profile,
-        )
-    if choice.backend == "docker":
-        return _docker_background_runner_from_settings(
-            settings,
-            warning_callback=warning_callback,
+            protect_repo_meta=settings.protect_repo_meta,
         )
     if choice.backend == "seatbelt":
         return SeatbeltBackgroundRunner(
@@ -469,29 +418,9 @@ def build_background_shell_runner_from_settings(
         return DisabledBackgroundRunner(reason=disabled_reason)
     raise ConfigError(
         "Shell sandbox strict mode is enabled, but no usable backend is available "
-        f"for background processes: {choice.unavailable_reason}. Install bubblewrap (Linux) "
-        "or Docker, or set ALYSIS_SHELL_SANDBOX_MODE=off for explicit unsafe host execution, "
+        f"for background processes: {choice.unavailable_reason}. Install bubblewrap (Linux), "
+        "or set ALYSIS_SHELL_SANDBOX_MODE=off for explicit unsafe host execution, "
         "or ALYSIS_SHELL_SANDBOX_FALLBACK=ask to approve each command."
-    )
-
-
-def _docker_background_runner_from_settings(
-    settings: ShellSandboxSettings,
-    *,
-    warning_callback: Callable[[str], None] | None,
-) -> DockerBackgroundRunner:
-    return DockerBackgroundRunner(
-        filesystem_access=settings.filesystem_access,
-        network=settings.network,
-        docker_image=settings.docker_image,
-        clear_env=settings.clear_env,
-        pids_limit=settings.docker_pids_limit,
-        memory_limit=settings.docker_memory,
-        cpus=settings.docker_cpus,
-        read_only_rootfs=settings.docker_read_only,
-        protect_repo_meta=settings.protect_repo_meta,
-        env_allowlist=settings.docker_env_allowlist,
-        warning_callback=warning_callback,
     )
 
 

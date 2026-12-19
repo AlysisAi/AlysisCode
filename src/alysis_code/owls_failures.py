@@ -14,7 +14,6 @@ from typing import Any
 
 import regex
 
-from .computer_use_diagnostics import computer_use_provider_diagnostic
 from .failure_category import (
     extract_status_code,
     is_context_window_exceeded_error,
@@ -24,6 +23,7 @@ from .failure_category import (
 from .ide.protocol import redact_secrets
 from .llm.error_metadata import DECLARED_ERROR_CODES
 from .llm.rate_limit_metadata import HARD_QUOTA_CODES
+from .provider_failure_diagnostics import provider_failure_diagnostic
 
 COPY = json.loads(Path(__file__).with_name("owls_failure_copy.json").read_text(encoding="utf-8"))
 _DISPLAY_NAME = re.compile(r"[^\W\d][\w .&+’'-]{0,47}")
@@ -138,7 +138,7 @@ def exception_facts(error: BaseException, *, structured: bool = False) -> dict[s
     from .execution_deadline import DeadlineExhausted
     from .provider_auth.base import ProviderLoginRequiredError
 
-    diagnostic = computer_use_provider_diagnostic(error)
+    diagnostic = provider_failure_diagnostic(error)
     declared_code = None
     transport_error = False
     unreachable = False
@@ -294,7 +294,6 @@ _UNAVAILABLE = {
 _USER_APPROVAL_ENDED = {
     "approval_declined",
     "approval_denied",
-    "computer_use_approval_expired",
     "approval_expired",
 }
 _FILE_TOOLS = {

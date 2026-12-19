@@ -212,7 +212,7 @@ def test_scoped_json_refuses_raw_ambiguity(raw):
 
     with argument_scope(True):
         assert arguments(raw, "github_call") == {"_invalid_github_arguments": True}
-        assert arguments(raw, "computer_state") is None
+        assert arguments(raw, "fs_read") is None
     assert arguments(raw, "github_call") is None
 
 

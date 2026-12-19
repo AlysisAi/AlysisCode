@@ -123,6 +123,36 @@ def _said(request: list[dict[str, Any]], role: str) -> list[str]:
     return [str(m.get("content") or "") for m in request if m.get("role") == role]
 
 
+def test_owl_opening_is_one_isolated_tool_free_model_turn(workspace, monkeypatch):
+    from contextlib import closing
+
+    from alysis_code.bots.owl_system import OWL_GREETING
+
+    class Writer(_Model):
+        def chat(self, *, messages, **kwargs):
+            self.offered = [t["function"]["name"] for t in kwargs.get("tools") or []]
+            return super().chat(messages=messages, **kwargs)
+
+    answer = "Είμαι η Ίριδα! Τι θέλεις να φτιάξουμε;"
+    model = Writer(answer)
+    with closing(_Engine(workspace, monkeypatch, model)) as engine:
+        setup = {**engine.setup(""), "_meta": {"alysis": {"owlGreeting": 1}}}
+        sid = engine.call("session/new", setup)["sessionId"]
+        session = engine.agent._bridge._sessions[sid].agent_session
+        assert not session.tools and session.memory_managed_externally
+        data = json.dumps({"name": "Ίριδα", "language": "el"}, ensure_ascii=False)
+        assert engine.ask(sid, data)["stopReason"] == "end_turn"
+        (request,) = model.requests
+        assert not model.offered
+        assert OWL_GREETING in "\n".join(_said(request, "system"))
+        assert _said(request, "user") == [data]
+        assert any(u.get("content", {}).get("text") == answer for u in engine.updates(sid))
+        invalid = {**setup, "_meta": {"alysis": {"owlGreeting": 1, "apps": True}}}
+        assert engine.answer(engine.request("session/new", invalid))["error"]["code"] == -32602
+        load = {**engine.setup(""), "sessionId": sid}
+        assert "error" in engine.answer(engine.request("session/load", load))
+
+
 @pytest.mark.parametrize("legacy_request", [True, False])
 def test_owned_owl_uses_one_model_call_on_new_and_resumed_chats(
     workspace, monkeypatch, legacy_request

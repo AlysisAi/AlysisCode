@@ -42,7 +42,7 @@ existing protected signing environment and publisher-verification contract.
 ## Desktop release gates
 
 - Confirm the supported Windows versions, architectures, and execution backends.
-  Exercise the actual native sandbox or Docker/WSL onboarding required by the
+  Exercise the actual native sandbox or WSL Bubblewrap onboarding required by the
   candidate; do not infer native Windows results from macOS checks.
 - Validate the packaged runtime's identity, capabilities, bridge protocol, and
   engine pin against the app's admission requirements.
@@ -50,7 +50,7 @@ existing protected signing environment and publisher-verification contract.
   desktop executable, and installer through the maintained signing procedure.
 - Install on a clean supported machine without a preinstalled development Python
   or VS Code. Exercise account/provider setup, workspace trust, approvals, sandbox
-  readiness, and the app's supported chat, coding, and Computer Use flows.
+  readiness, and the app's supported chat and coding flows.
 - Verify upgrades, interrupted-update recovery, rollback, uninstall behavior, and
   process cleanup while preserving user state and credentials.
 - Record the exact candidate/artifact identities and results in the release PR.

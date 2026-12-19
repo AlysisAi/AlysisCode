@@ -3,7 +3,6 @@
 import socket
 import tempfile
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import test_lr49_github_credential_gate as owner
@@ -164,48 +163,6 @@ def test_repository_configuration_never_proves_credentialed_git_read(
 )
 def test_git_configuration_variants_need_separate_decision(command):
     assert github_write_reason(command, credential_access=True, dialect="posix")
-
-
-@pytest.mark.parametrize("readiness", [False, True])
-@pytest.mark.parametrize("swap", ["symlink", "inode"])
-def test_service_and_readiness_cwd_swap_denies_before_manager(
-    harness, monkeypatch, readiness, swap
-):
-    build, _, _, root = harness
-    child = root / "child"
-    child.mkdir()
-    replacement = root / "replacement"
-    replacement.mkdir()
-    calls = []
-
-    class Manager:
-        def start(self, **kwargs):
-            calls.append(kwargs)
-            return SimpleNamespace(payload={"status": "started"})
-
-    original = owner.build_tools
-    monkeypatch.setattr(
-        owner, "build_tools", lambda **kw: original(**kw, durable_service_manager=Manager())
-    )
-
-    class Surface(_Surface):
-        def request_approval(self, request):
-            self.requests.append(request)
-            if request.metadata.get("always_ask_person"):
-                assert request.metadata["cwd"] == str(child)
-                child.rename(root / "retired")
-                if swap == "symlink":
-                    child.symlink_to(replacement, target_is_directory=True)
-                else:
-                    child.mkdir()
-            return ApprovalDecision(True)
-
-    args = {"cmd": "echo inert" if readiness else "git push origin main", "cwd": "child"}
-    if readiness:
-        args["readiness"] = {"type": "command", "command": "git push origin main"}
-    with pytest.raises((ConfigError, AgentRuntimeError)):
-        build(Surface(), "fullaccess", True)["shell_service_start"].run(args)
-    assert not calls
 
 
 @pytest.mark.parametrize("late", [False, True])

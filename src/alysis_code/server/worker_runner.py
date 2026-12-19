@@ -13,7 +13,7 @@ from typing import Protocol
 from uuid import uuid4
 
 from ..atomic_io import atomic_write_json
-from ..branding import default_sandbox_docker_image, env_get
+from ..branding import env_get
 from ..bwrap_etc import ensure_minimal_etc_dir
 from ..command_text import command_text
 from ..logging_redaction import redact_log_text
@@ -133,7 +133,10 @@ class BwrapProcessRunner:
             if Path(sys_dir).exists():
                 args.extend(["--ro-bind", sys_dir, sys_dir])
 
-        etc_dir = ensure_minimal_etc_dir(network=self.network)
+        # Bubblewrap mounts these files by name: never from a folder the job can change.
+        etc_dir = ensure_minimal_etc_dir(
+            network=self.network, sandbox_folders=(workspace_abs, job_dir_abs)
+        )
         args.extend(
             [
                 "--dir",
@@ -208,71 +211,6 @@ class BwrapProcessRunner:
             raise WorkerRunnerError(
                 "bwrap worker backend requested but bubblewrap is not available."
             )
-        workspace_abs = workspace.resolve()
-        args = self.build_argv(workspace=workspace, job_dir=job_dir, argv=argv, env=env)
-        return subprocess.Popen(
-            args,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            **command_text(),
-            cwd=os.fspath(workspace_abs),
-            bufsize=1,
-            start_new_session=True,
-        )
-
-
-@dataclass(frozen=True)
-class DockerProcessRunner:
-    image: str = default_sandbox_docker_image("server")
-    network: str = "on"
-
-    def build_argv(
-        self,
-        *,
-        workspace: Path,
-        job_dir: Path,
-        argv: list[str],
-        env: dict[str, str],
-    ) -> list[str]:
-        workspace_abs = workspace.resolve()
-        job_dir_abs = job_dir.resolve()
-        args: list[str] = [
-            "docker",
-            "run",
-            "--rm",
-            "--cap-drop=ALL",
-            "--security-opt",
-            "no-new-privileges",
-            "--read-only",
-            "--tmpfs",
-            "/tmp:rw,exec,nosuid,nodev",
-            "-v",
-            f"{os.fspath(workspace_abs)}:/workspace:rw",
-            "-v",
-            f"{os.fspath(job_dir_abs)}:/alysis_job:rw",
-            "-w",
-            "/workspace",
-        ]
-        if self.network == "off":
-            args.extend(["--network", "none"])
-        if os.name == "posix" and hasattr(os, "getuid") and hasattr(os, "getgid"):
-            args.extend(["--user", f"{os.getuid()}:{os.getgid()}"])
-        for key, value in sorted(env.items()):
-            args.extend(["-e", f"{key}={value}"])
-        args.append(self.image)
-        args.extend(argv)
-        return args
-
-    def spawn(
-        self,
-        *,
-        workspace: Path,
-        job_dir: Path,
-        argv: list[str],
-        env: dict[str, str],
-    ) -> subprocess.Popen[str]:
-        if not shutil_which("docker"):
-            raise WorkerRunnerError("docker worker backend requested but docker is not available.")
         workspace_abs = workspace.resolve()
         args = self.build_argv(workspace=workspace, job_dir=job_dir, argv=argv, env=env)
         return subprocess.Popen(
@@ -364,13 +302,6 @@ class JobRunner:
         self._job_queue: queue.Queue[JobWorkItem | None] = queue.Queue()
         self._worker_threads: list[threading.Thread] = []
         self._closed = False
-        self._docker_image = env_get(
-            "ALYSIS_SERVER_DOCKER_IMAGE",
-            default=env_get(
-                "ALYSIS_SHELL_SANDBOX_DOCKER_IMAGE",
-                default=default_sandbox_docker_image("server"),
-            ),
-        )
         self._start_workers()
 
     def _start_workers(self) -> None:
@@ -481,10 +412,7 @@ class JobRunner:
         return path.read_text(encoding="utf-8", errors="replace")
 
     def _build_worker_env(self) -> dict[str, str]:
-        if self._settings.worker_backend == "docker":
-            path_value = _DEFAULT_PATH
-        else:
-            path_value = os.environ.get("PATH") or _DEFAULT_PATH
+        path_value = os.environ.get("PATH") or _DEFAULT_PATH
         env: dict[str, str] = {
             "PATH": path_value,
             "HOME": "/tmp",
@@ -509,9 +437,7 @@ class JobRunner:
         return env
 
     def _outer_runner(self) -> OuterProcessRunner:
-        if self._settings.worker_backend == "bwrap":
-            return BwrapProcessRunner(network=self._settings.worker_network)
-        return DockerProcessRunner(image=self._docker_image, network=self._settings.worker_network)
+        return BwrapProcessRunner(network=self._settings.worker_network)
 
     def _worker_loop(self) -> None:
         while True:

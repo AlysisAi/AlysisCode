@@ -29,7 +29,6 @@ from alysis_code.sandbox_runner import (
     SEATBELT_EXECUTABLE,
     BwrapShellRunner,
     DisabledShellRunner,
-    DockerShellRunner,
     HostShellRunner,
     SeatbeltShellRunner,
     build_shell_runner_from_settings,
@@ -115,11 +114,12 @@ RUNNER_CHOICES = [
         id="host-after-approval",
     ),
     pytest.param(
+        # An installed Docker is no sandbox: without bubblewrap the command asks first.
         dict(system="Linux", tools=("docker",)),
-        dict(mode="strict"),
-        "sh (Docker sandbox)",
-        DockerShellRunner,
-        id="docker",
+        dict(mode="strict", unavailable_fallback="ask"),
+        "sh (host, each command needs approval)",
+        HostShellRunner,
+        id="docker-is-not-a-sandbox",
     ),
     pytest.param(
         dict(system="Linux", tools=("bwrap", "docker")),

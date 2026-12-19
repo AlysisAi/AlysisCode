@@ -199,11 +199,10 @@ def test_owl_work_follows_what_each_skill_declares(approved_work, tmp_path, monk
     assert document["error"] == "Unknown skill: document-steps"
 
 
-@pytest.mark.usefixtures("mac_computer_use_protocol")
 def test_coding_work_offers_engine_and_workspace_skills_it_has_tools_for(tmp_path):
     from uuid import uuid4
 
-    from alysis_code.bots.coding_worker import Broker, ScopedRunner, make_session
+    from alysis_code.bots.coding_worker import Broker, ScopedLinuxRunner, make_session
     from alysis_code.config import AppConfig
 
     workspace = (tmp_path / "έργο · 作業").resolve()
@@ -212,7 +211,6 @@ def test_coding_work_offers_engine_and_workspace_skills_it_has_tools_for(tmp_pat
         "---\nname: release-steps\ndescription: Τα βήματα έκδοσης · リリース手順\n---\n\nSteps.\n",
         encoding="utf-8",
     )
-    assert "computer-use" in discover_skills(focus_path=workspace, workspace_root=workspace).skills
     state = tmp_path / "state"
     state.mkdir()
     # A loopback address nothing listens on: building the session makes no request.
@@ -225,10 +223,9 @@ def test_coding_work_offers_engine_and_workspace_skills_it_has_tools_for(tmp_pat
         {
             "base_url": AppConfig.model_fields["base_url"].default,
             "model": "owl-fixture-model",
-            "image": "fixture-image",
             "verify": [],
         },
-        ScopedRunner(workspace=workspace),
+        ScopedLinuxRunner(workspace=workspace),
     )
     try:
         offered = {skill.name: skill for skill in session.skills_ordered}

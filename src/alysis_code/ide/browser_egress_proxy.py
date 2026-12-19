@@ -66,6 +66,11 @@ _NAT64_NETWORKS = (
     ipaddress.ip_network("64:ff9b::/96"),
     ipaddress.ip_network("64:ff9b:1::/48"),
 )
+# Cloud platform services that answer on an address Python counts as global, but only from the
+# provider's own machines: Azure's host service (WireServer), which gives a machine its agent
+# configuration and takes its health reports. No website lives there, so it is refused in every
+# mode, as metadata services on link-local addresses already are.
+_PLATFORM_SERVICE_NETWORKS = (ipaddress.ip_network("168.63.129.16/32"),)
 _RELAY_CHUNK_BYTES = 64 * 1024
 # A TLS ClientHello, post-quantum key shares included, is a few KiB; refuse anything far larger.
 _MAX_CLIENT_HELLO_BYTES = 64 * 1024
@@ -1245,7 +1250,7 @@ def _normalize_host_port(host: str | None, port: int) -> tuple[str, int]:
 
 def _is_public_address(value: str) -> bool:
     address = ipaddress.ip_address(value)
-    if _is_transition_address(address):
+    if _is_transition_address(address) or _is_platform_service_address(address):
         return False
     return bool(address.is_global) and not any(
         (
@@ -1261,7 +1266,7 @@ def _is_public_address(value: str) -> bool:
 
 def _is_allowed_local_address(value: str) -> bool:
     address = ipaddress.ip_address(value)
-    if _is_transition_address(address):
+    if _is_transition_address(address) or _is_platform_service_address(address):
         return False
     return not any(
         (
@@ -1274,9 +1279,13 @@ def _is_allowed_local_address(value: str) -> bool:
 
 def _is_public_or_loopback_address(value: str) -> bool:
     address = ipaddress.ip_address(value)
-    if _is_transition_address(address):
+    if _is_transition_address(address) or _is_platform_service_address(address):
         return False
     return bool(address.is_loopback or _is_public_address(value))
+
+
+def _is_platform_service_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return any(address in network for network in _PLATFORM_SERVICE_NETWORKS)
 
 
 def _is_transition_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:

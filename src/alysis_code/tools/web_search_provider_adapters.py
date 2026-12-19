@@ -8,7 +8,6 @@ import httpx
 
 from ..llm.provider_limits import (
     ProviderRetrySettings,
-    best_effort_provider_key,
     mark_provider_call_non_retryable,
     run_provider_limited_call,
 )
@@ -1448,7 +1447,3 @@ def normalize_provider_base_url(base_url: str) -> str:
         return str(base_url or "").strip().rstrip("/")
     path = split.path.rstrip("/")
     return urlunsplit((split.scheme, split.netloc, path, "", "")).rstrip("/")
-
-
-def best_effort_search_provider_key(base_url: str, model: str) -> str:
-    return best_effort_provider_key(base_url=base_url, model=model)

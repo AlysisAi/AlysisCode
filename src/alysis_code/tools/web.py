@@ -533,24 +533,6 @@ def _validate_fetch_target(
         )
 
 
-def _read_limited_response_bytes(response: httpx.Response, *, limit: int) -> tuple[bytes, bool]:
-    buf = bytearray()
-    truncated = False
-    for chunk in response.iter_bytes():
-        if not chunk:
-            continue
-        remaining = limit - len(buf)
-        if remaining <= 0:
-            truncated = True
-            break
-        if len(chunk) > remaining:
-            buf.extend(chunk[:remaining])
-            truncated = True
-            break
-        buf.extend(chunk)
-    return bytes(buf), truncated
-
-
 _REMOTE_BLOCK_GUIDANCE = (
     " The block is the site's own policy, not a fetch failure; do not retry "
     "this host — use a different source."

@@ -28,7 +28,7 @@ TESTS=(
   "tests/test_logging_redaction.py"      # PR1: write-path secret redaction
   "tests/test_budget_policy.py"          # PR2: run budget / stop reason / exit code
   "tests/test_dispatch_timing.py"        # PR3: budget-preemptible waits + dispatch telemetry
-  "tests/test_service_persistence.py"    # PR4: persistent services + probes
+  "tests/test_process_basics.py"         # PR4: non-interactive defaults + pid liveness
   "tests/test_edit_discipline.py"        # PR5: rewrite / thrash / scratch guards
   "tests/test_build_identity.py"         # PR6: non-fakeable build identity
   "tests/test_sampling_config.py"        # PR6: sampling determinism + fingerprints

@@ -53,11 +53,7 @@ def _restore_owned_chat(session_id, sessions_dir, handle, create_session_fn):
             context = event.get("payload", {})
     if not saved:
         raise ChatMessagingError("Recipient has no saved engine configuration.")
-    if (
-        saved.get("sensitive_media")
-        or saved.get("one_shot_execution")
-        or saved.get("subagent_depth", 0)
-    ):
+    if saved.get("one_shot_execution") or saved.get("subagent_depth", 0):
         raise ChatMessagingError("This saved session does not accept peer-chat activation.")
     cfg = load_config().model_copy(deep=True)
     profile_name = saved.get("profile_name")

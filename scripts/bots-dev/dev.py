@@ -97,11 +97,6 @@ def main() -> int:
         help="Run schedule UI checks with provider calls disabled; requires --app",
     )
     parser.add_argument(
-        "--coding-workspace",
-        type=Path,
-        help="Explicit editable workspace for the isolated AlysisCode worker",
-    )
-    parser.add_argument(
         "--coding-calls",
         type=int,
         default=8,
@@ -128,12 +123,8 @@ def main() -> int:
         args.browser_computer = args.desktop_computer = True
     if not 1 <= args.coding_calls <= 30:
         parser.error("Use a coding execution allowance between 1 and 30 calls.")
-    if args.linux_worker and args.coding_workspace:
-        parser.error("Choose managed Linux workspaces or an explicit host fixture, not both.")
-    if args.coding_workspace and not args.coding_workspace.resolve().is_dir():
-        parser.error("The coding workspace must be an existing directory.")
-    if args.coding_verify and not (args.coding_workspace or args.linux_worker):
-        parser.error("Verification commands require --coding-workspace.")
+    if args.coding_verify and not args.linux_worker:
+        parser.error("Verification commands require --linux-worker.")
     if (args.test_live or args.test_schedules) and not args.app:
         parser.error("Desktop checks require --app.")
     if args.test_live and args.test_schedules:
@@ -182,7 +173,7 @@ def main() -> int:
     if args.build:
         subprocess.run([*command, "build", "bots"], check=True, env=compose_env)
     token = secrets.token_urlsafe(36)
-    coding_token = secrets.token_urlsafe(36) if args.coding_workspace or args.linux_worker else None
+    coding_token = secrets.token_urlsafe(36) if args.linux_worker else None
     payload = {
         "token": token,
         "coding_token": coding_token,
@@ -273,25 +264,6 @@ def main() -> int:
                     "model": args.model or profile.default_model,
                     "base_url": profile.base_url,
                     "verify": args.coding_verify,
-                }
-                worker.stdin.write((json.dumps(worker_payload) + "\n").encode())
-                worker.stdin.close()
-                worker_payload.clear()
-            if args.coding_workspace:
-                worker = subprocess.Popen(
-                    [sys.executable, "-m", "alysis_code.bots.coding_worker"],
-                    stdin=subprocess.PIPE,
-                    env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
-                )
-                worker_payload = {
-                    "url": f"http://127.0.0.1:{port}",
-                    "token": coding_token,
-                    "workspace": str(args.coding_workspace.resolve()),
-                    "state": str(ROOT / ".dev" / "coding-workers"),
-                    "model": args.model or profile.default_model,
-                    "base_url": profile.base_url,
-                    "verify": args.coding_verify,
-                    "image": compose_env.get("ALYSIS_BOTS_IMAGE", "alysis-bots-dev:local"),
                 }
                 worker.stdin.write((json.dumps(worker_payload) + "\n").encode())
                 worker.stdin.close()

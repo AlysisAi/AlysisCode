@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from _windows_package_data import add_windows_package_data
 
 from alysis_code.windows_mxc_candidate_builder import source_inventory
 from alysis_code.windows_mxc_contract import helper_contract
@@ -32,12 +33,14 @@ def candidate(tmp_path, monkeypatch):
         "src/alysis_code/windows_mxc_candidate_builder.py",
         "src/alysis_code/windows_mxc_bundle.py",
         "src/alysis_code/windows_mxc_contract.py",
+        "src/alysis_code/wheel_platforms.py",
         "native/windows-sandbox/LICENSE.mxc",
     ):
         target = root / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(REPO / relative, target)
     (root / "src/alysis_code/__init__.py").write_text("", encoding="utf-8")
+    add_windows_package_data(root)
     (root / "pyproject.toml").write_text("# synthetic candidate source\n", encoding="utf-8")
     (root / "uv.lock").write_text("# synthetic lock\n", encoding="utf-8")
     for arguments in (

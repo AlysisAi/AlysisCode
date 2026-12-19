@@ -4,7 +4,6 @@ import json
 import os
 import shlex
 import shutil
-import socket
 import subprocess
 import sys
 import threading
@@ -501,29 +500,26 @@ def test_fresh_wheel_install_and_import_uses_published_distribution(tmp_path):
     ]
 
 
-def test_service_profile_runs_a_fresh_real_client_and_rechecks_ownership(tmp_path):
-    (tmp_path / "index.html").write_bytes(b"public-response")
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+def test_service_profile_runs_a_fresh_real_client_against_a_preview_and_rechecks_ownership(
+    tmp_path,
+):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (root / "index.html").write_bytes(b"public-response")
     manager = DurableServiceManager(
-        root=tmp_path, state_dir=tmp_path / "services", settings=ShellSandboxSettings(mode="off")
+        root=root, state_dir=tmp_path / "services", settings=ShellSandboxSettings(mode="off")
     )
-    args = [sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1"]
-    started = manager.start(
-        cmd=subprocess.list2cmdline(args) if os.name == "nt" else shlex.join(args),
-        cwd=tmp_path,
-        readiness={"type": "tcp", "host": "127.0.0.1", "port": port, "timeout_s": 3},
-    )
+    started = manager.start_preview(cwd=root, access="local")
     try:
-        (tmp_path / "client.py").write_text(
-            f"import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:{port}/', timeout=1).read() == b'public-response'; print('client consumed')",
+        url = str(started.payload["preview_url"]) + "/"
+        (root / "client.py").write_text(
+            f"import urllib.request; assert urllib.request.urlopen({url!r}, timeout=1).read() == b'public-response'; print('client consumed')",
             encoding="utf-8",
         )
         cfg = AppConfig(model="test")
         cfg.extra_fields["verify_sandbox"] = {"mode": "off"}
         result = run_consumer_profile(
-            root=tmp_path,
+            root=root,
             spec={
                 "profile": "service",
                 "artifacts": ["client.py"],
@@ -539,6 +535,49 @@ def test_service_profile_runs_a_fresh_real_client_and_rechecks_ownership(tmp_pat
         assert result["consumer_profile_report"]["service_owned_before_and_after"]
     finally:
         manager.stop(started.service_id)
+
+
+@pytest.mark.parametrize("requested_scope", [None, "process"])
+def test_service_profile_fails_when_the_service_does_not_own_its_endpoint(
+    tmp_path, requested_scope
+):
+    (tmp_path / "client.py").write_text("print('client consumed')", encoding="utf-8")
+    observed = []
+
+    def service_status(service_id, *, timeout_s):
+        observed.append(service_id)
+        return {
+            "service_id": service_id,
+            "alive": True,
+            "identity_valid": True,
+            "readiness": {"status": "ready", "endpoint_owned": False},
+        }
+
+    spec = {
+        "profile": "service",
+        "artifacts": ["client.py"],
+        "service_id": "svc_unowned",
+        "checks": [{"command": py("client.py"), "stdout_contains": ["client consumed"]}],
+    }
+    if requested_scope is not None:
+        # Older callers could ask for a process-only check; a live process alone
+        # no longer proves a service, so the request changes nothing.
+        spec["service_scope"] = requested_scope
+    cfg = AppConfig(model="test")
+    cfg.extra_fields["verify_sandbox"] = {"mode": "off"}
+    result = run_consumer_profile(
+        root=tmp_path,
+        spec=spec,
+        cfg=cfg,
+        artifact_path=tmp_path / "receipts" / "result.json",
+        timeout_s=5,
+        service_status=service_status,
+    )
+    assert observed and set(observed) == {"svc_unowned"}
+    assert not result["profile_passed"]
+    report = result["consumer_profile_report"]
+    assert report["service_owned_before_and_after"] is False
+    assert "service_scope" not in report
 
 
 def test_strict_sandbox_unavailable_never_runs_host_consumer(tmp_path, monkeypatch):
@@ -647,119 +686,6 @@ def test_real_verify_run_profile_tool_keeps_mandatory_commands_separate(tmp_path
             )
     finally:
         session.close()
-
-
-@pytest.mark.parametrize(
-    "publication_lock",
-    [
-        False,
-        pytest.param(
-            True,
-            marks=pytest.mark.skipif(os.name != "nt", reason="Windows file sharing denial"),
-        ),
-    ],
-)
-def test_non_network_daemon_checks_real_operation_without_claiming_endpoint_readiness(
-    tmp_path, publication_lock
-):
-    queue = tmp_path / "queue"
-    queue.mkdir()
-    (tmp_path / "worker.py").write_text(
-        f"""import time
-from pathlib import Path
-queue = Path({str(queue)!r})
-while True:
-    request = queue / 'request'
-    try:
-        data = request.read_text()
-    except FileNotFoundError:
-        pass
-    except PermissionError:
-        # Publication can be visible before its Windows sharing handle closes.
-        (queue / 'request-blocked').write_text('read denied')
-    else:
-        pending = queue / 'response.pending'
-        pending.write_text(data.upper())
-        pending.replace(queue / 'response')
-        request.unlink()
-    time.sleep(0.02)
-""",
-        encoding="utf-8",
-    )
-    manager = DurableServiceManager(
-        root=tmp_path, state_dir=tmp_path / "services", settings=ShellSandboxSettings(mode="off")
-    )
-    started = manager.start(cmd=py("worker.py"), cwd=tmp_path)
-    try:
-        (tmp_path / "client.py").write_text(
-            f"""import time
-from pathlib import Path
-queue = Path({str(queue)!r})
-pending = queue / 'request.pending'
-pending.write_text('public operation')
-handle = None
-if {publication_lock!r}:
-    import ctypes
-    from ctypes import wintypes
-    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
-    create = kernel32.CreateFileW
-    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
-                      wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
-    create.restype = wintypes.HANDLE
-    close = kernel32.CloseHandle
-    close.argtypes = [wintypes.HANDLE]
-    close.restype = wintypes.BOOL
-    # Permit rename but deny readers until the service observes the sharing violation.
-    handle = create(str(pending), 0x80000000, 0x4, None, 3, 0x80, None)
-    if handle == ctypes.c_void_p(-1).value:
-        raise ctypes.WinError(ctypes.get_last_error())
-try:
-    pending.replace(queue / 'request')
-    deadline = time.monotonic() + 2
-    if handle is not None:
-        while not (queue / 'request-blocked').exists():
-            assert time.monotonic() < deadline, 'service never observed sharing denial'
-            time.sleep(0.02)
-finally:
-    if handle is not None:
-        assert close(handle), 'owned publication handle did not close'
-while True:
-    assert time.monotonic() < deadline
-    try:
-        response = (queue / 'response').read_text()
-    except (FileNotFoundError, PermissionError):
-        time.sleep(0.02)
-    else:
-        break
-assert response == 'PUBLIC OPERATION'
-""",
-            encoding="utf-8",
-        )
-        cfg = AppConfig(model="test")
-        cfg.extra_fields["verify_sandbox"] = {"mode": "off"}
-        result = run_consumer_profile(
-            root=tmp_path,
-            spec={
-                "profile": "service",
-                "service_scope": "process",
-                "artifacts": ["client.py"],
-                "service_id": started.service_id,
-                "checks": [{"command": py("client.py")}],
-            },
-            cfg=cfg,
-            artifact_path=tmp_path / "receipt.json",
-            timeout_s=5,
-            service_status=manager.status,
-        )
-        assert result["profile_passed"], result
-        report = result["consumer_profile_report"]
-        assert report["service_scope"] == "process"
-        assert report["service_identity_before_and_after"]
-        assert "service_owned_before_and_after" not in report
-        assert report["service"]["readiness"]["endpoint_owned"] is False
-        assert result["verification_evidence_allowed"] is False
-    finally:
-        manager.stop(started.service_id)
 
 
 def test_missing_published_input_is_exposed_by_fresh_directory(tmp_path):

@@ -7,14 +7,9 @@ receives the provider credential, and no worker capability enters the workspace.
 from __future__ import annotations
 
 import difflib
-import hashlib
 import json
 import math
 import os
-import shlex
-import signal
-import subprocess
-import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -25,7 +20,6 @@ import httpx
 
 from ..atomic_io import atomic_write_json
 from ..cancellation import EventCancellationToken
-from ..command_text import command_text
 from ..llm.types import (
     LLMError,
     LLMOutputLimitError,
@@ -36,24 +30,9 @@ from ..llm.types import (
     UsageContract,
     UsageSource,
 )
-from ..sandbox_runner import BwrapShellRunner, DockerShellRunner
+from ..sandbox_runner import BwrapShellRunner
 from ..surface import NoopSurface
 from .coding import EXECUTION_CALLS, REPORT_CALLS, WORKER_TIMEOUT
-
-
-@dataclass(frozen=True)
-class ScopedRunner(DockerShellRunner):
-    workspace: Path | None = None
-
-    def run(self, *, root, cwd, cmd, timeout_s, cancel_check=None):
-        if self.workspace is None or root.resolve() != self.workspace.resolve():
-            raise ValueError("Coding execution tried to leave the registered workspace.")
-        # An in-container deadline also bounds orphan work if this controller dies.
-        duration = max(1, min(float(timeout_s), 60))
-        command = f"timeout --signal=KILL {duration:g}s sh -lc " + shlex.quote(cmd)
-        return super().run(
-            root=root, cwd=cwd, cmd=command, timeout_s=duration + 5, cancel_check=cancel_check
-        )
 
 
 @dataclass(frozen=True)
@@ -313,25 +292,6 @@ def review_changes(before: dict[str, bytes], after: dict[str, bytes]) -> tuple[l
     return changed[:200], diff
 
 
-def cleanup_scope(scope: str) -> None:
-    """Only this workspace's owned transient containers, before accepting work."""
-    if len(scope) != 32 or any(c not in "0123456789abcdef" for c in scope):
-        raise ValueError("Invalid coding workspace identity")
-    prefix = "alysis-sbx-" + scope + "-"
-    result = subprocess.run(
-        ["docker", "ps", "-a", "--format", "{{.Names}}", "--filter", "name=^/" + prefix],
-        capture_output=True,
-        **command_text(),
-        check=True,
-        timeout=15,
-    )
-    for name in result.stdout.splitlines():
-        if name.startswith(prefix) and len(name) == len(prefix) + 12:
-            subprocess.run(
-                ["docker", "rm", "-f", name], check=True, capture_output=True, timeout=15
-            )
-
-
 def make_session(workspace: Path, state: Path, job: dict, broker: Broker, settings: dict, runner):
     from ..agent.session import create_session
     from ..config import AppConfig
@@ -374,20 +334,10 @@ def make_session(workspace: Path, state: Path, job: dict, broker: Broker, settin
         },
         "shell_sandbox": {
             "mode": "strict",
-            "backend": "bwrap" if isinstance(runner, BwrapShellRunner) else "docker",
+            "backend": "bwrap",
             "network": "off",
             "unavailable_fallback": "refuse",
-            **(
-                {"bwrap_profile": "hardened"}
-                if isinstance(runner, BwrapShellRunner)
-                else {
-                    "docker_image": settings["image"],
-                    "docker_memory": "512m",
-                    "docker_cpus": "1",
-                    "docker_pids_limit": 64,
-                    "docker_read_only": True,
-                }
-            ),
+            "bwrap_profile": "hardened",
         },
     }
     manager = McpManager(
@@ -558,21 +508,9 @@ def execute(
     broker: Broker,
     settings: dict,
     stop: threading.Event,
-    runner=None,
+    runner: BwrapShellRunner,
 ) -> dict:
     cancel, done = threading.Event(), threading.Event()
-    runner = runner or ScopedRunner(
-        workspace=workspace,
-        container_scope=job["workspace_id"],
-        network="off",
-        docker_image=settings["image"],
-        clear_env=True,
-        pids_limit=64,
-        memory_limit="512m",
-        cpus="1",
-        read_only_rootfs=True,
-        close_stdin=True,
-    )
     token = EventCancellationToken(cancel)
 
     def monitor():
@@ -739,58 +677,3 @@ def execute(
         done.set()
         thread.join(timeout=3)
     return result
-
-
-def main():
-    settings = json.loads(sys.stdin.buffer.readline(16385))
-    workspace, state = Path(settings["workspace"]).resolve(), Path(settings["state"]).resolve()
-    state.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if not workspace.is_dir() or state.is_relative_to(workspace):
-        raise SystemExit("Coding state must be outside the registered workspace.")
-    scope = hashlib.sha256(str(workspace).encode()).hexdigest()[:32]
-    worker_id = uuid4().hex
-    broker = Broker(settings["url"], settings.pop("token"), worker_id)
-    stop = threading.Event()
-    signal.signal(signal.SIGTERM, lambda *_: stop.set())
-    signal.signal(signal.SIGINT, lambda *_: stop.set())
-    # A filesystem lock prevents two controllers for the same local workspace,
-    # even across separate preview/test services.
-    import fcntl
-
-    with (state / (scope + ".lock")).open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        cleanup_scope(scope)
-        broker.register_workspace(scope, workspace.name, stop)
-
-        def heartbeat():
-            while not stop.wait(3):
-                try:
-                    broker.post(f"workspaces/{scope}/heartbeat")
-                except Exception:
-                    stop.set()
-
-        heartbeat_thread = threading.Thread(target=heartbeat, daemon=True)
-        heartbeat_thread.start()
-        print("AlysisCode worker ready; Linux shell sandbox, network disabled.", flush=True)
-        try:
-            while not stop.is_set():
-                job = broker.post(f"workspaces/{scope}/claim")
-                if job:
-                    result = execute(
-                        job,
-                        workspace=workspace,
-                        state=state,
-                        broker=broker,
-                        settings=settings,
-                        stop=stop,
-                    )
-                    broker.post(f"jobs/{job['id']}/result", **result)
-                stop.wait(0.5)
-        finally:
-            stop.set()
-            cleanup_scope(scope)
-            broker.client.close()
-
-
-if __name__ == "__main__":
-    main()

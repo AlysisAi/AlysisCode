@@ -102,7 +102,6 @@ def test_acceptance_contract_extracts_core_criteria(tmp_path: Path) -> None:
         roles={"out/result.json": "required_output", "README.md": "preservation_target"},
         commands=["diff expected.json out/result.json"],
         only_declared_outputs=True,
-        keep_running={"port": 8080},
         thresholds=[{"metric": "accuracy", "operator": ">=", "value": 95, "unit": "%"}],
         authoritative_verification_commands=["python host_check.py"],
         effective_verification_commands=["pytest -q"],
@@ -113,7 +112,6 @@ def test_acceptance_contract_extracts_core_criteria(tmp_path: Path) -> None:
     assert AcceptanceCriterionKind.REQUIRED_ARTIFACT_PATH in kinds
     assert AcceptanceCriterionKind.CONTENT_FORMAT_SCHEMA in kinds
     assert AcceptanceCriterionKind.EXPLICIT_COMMAND_IO in kinds
-    assert AcceptanceCriterionKind.PERSISTENT_SERVICE in kinds
     assert AcceptanceCriterionKind.PRESERVATION_UNCHANGED_PATH in kinds
     assert AcceptanceCriterionKind.THRESHOLD in kinds
     assert AcceptanceCriterionKind.EXPLICIT_HOST_USER_VERIFICATION_COMMAND in kinds
@@ -972,183 +970,6 @@ def test_path_like_natural_language_categories_are_not_required_artifacts(
     assert "docs/tests" not in paths
     assert "docs/tests." not in paths
     assert "docs/tests" not in contract.allowed_output_paths
-
-
-def test_same_session_service_evidence_does_not_satisfy_persistence(tmp_path: Path) -> None:
-    contract = declared_contract(
-        root=tmp_path,
-        instruction="Keep the service running on port 8080.",
-        roles={},
-        keep_running={"port": 8080},
-    )
-
-    record_acceptance_tool_effect(
-        contract=contract,
-        root=tmp_path,
-        tool_name="shell_run",
-        arguments={"cmd": "curl http://localhost:8080/health"},
-        status="ok",
-        result={
-            "effective_cmd": "curl http://localhost:8080/health",
-            "exit_code": 0,
-            "stdout": "ok\n",
-        },
-        touched_paths=set(),
-    )
-    finalize_acceptance_contract(contract=contract, root=tmp_path, touched_paths=set())
-
-    criterion = _first_criterion(contract, AcceptanceCriterionKind.PERSISTENT_SERVICE)
-    assert criterion.status == AcceptanceCriterionStatus.BLOCKED
-    assert "durable" in criterion.failure_summary
-
-
-def test_shell_background_does_not_satisfy_persistent_service(tmp_path: Path) -> None:
-    contract = declared_contract(
-        root=tmp_path,
-        instruction="Keep the service running on port 8080.",
-        roles={},
-        keep_running={"port": 8080},
-    )
-
-    record_acceptance_tool_effect(
-        contract=contract,
-        root=tmp_path,
-        tool_name="shell_background",
-        arguments={"cmd": "python -m http.server 8080"},
-        status="ok",
-        result={"process_id": "bg_1", "status": "running"},
-        touched_paths=set(),
-    )
-
-    criterion = _first_criterion(contract, AcceptanceCriterionKind.PERSISTENT_SERVICE)
-    assert criterion.status == AcceptanceCriterionStatus.BLOCKED
-    assert "session-owned" in criterion.failure_summary
-
-
-def test_durable_service_evidence_satisfies_persistent_service_after_recheck(
-    tmp_path: Path,
-) -> None:
-    contract = declared_contract(
-        root=tmp_path,
-        instruction="Keep the service running on port 8080.",
-        roles={},
-        keep_running={"port": 8080},
-    )
-    ready_payload = {
-        "service_id": "svc_ready",
-        "ownership": "DURABLE_SERVICE",
-        "status": "running",
-        "alive": True,
-        "identity_valid": True,
-        "readiness": {
-            "type": "tcp",
-            "status": "ready",
-            "port": 8080,
-            "endpoint_owned": True,
-            "strength": "owned_endpoint",
-        },
-    }
-
-    record_acceptance_tool_effect(
-        contract=contract,
-        root=tmp_path,
-        tool_name="shell_service_start",
-        arguments={"cmd": "python -m http.server 8080"},
-        status="ok",
-        result=ready_payload,
-        touched_paths=set(),
-    )
-    finalize_acceptance_contract(
-        contract=contract,
-        root=tmp_path,
-        touched_paths=set(),
-        durable_service_status=lambda _service_id: ready_payload,
-    )
-
-    criterion = _first_criterion(contract, AcceptanceCriterionKind.PERSISTENT_SERVICE)
-    protocol = _first_criterion(contract, AcceptanceCriterionKind.FUNCTIONAL_API_PROTOCOL)
-    assert criterion.status == AcceptanceCriterionStatus.PASSED
-    assert protocol.status == AcceptanceCriterionStatus.PASSED
-    assert criterion.service_ids == ["svc_ready"]
-
-
-def test_durable_service_wrong_port_remains_blocked(tmp_path: Path) -> None:
-    contract = declared_contract(
-        root=tmp_path,
-        instruction="Keep the service running on port 8080.",
-        roles={},
-        keep_running={"port": 8080},
-    )
-    payload = {
-        "service_id": "svc_wrong",
-        "ownership": "DURABLE_SERVICE",
-        "status": "running",
-        "alive": True,
-        "readiness": {"type": "tcp", "status": "ready", "port": 9090},
-    }
-
-    record_acceptance_tool_effect(
-        contract=contract,
-        root=tmp_path,
-        tool_name="shell_service_start",
-        arguments={"cmd": "python -m http.server 9090"},
-        status="ok",
-        result=payload,
-        touched_paths=set(),
-    )
-    finalize_acceptance_contract(
-        contract=contract,
-        root=tmp_path,
-        touched_paths=set(),
-        durable_service_status=lambda _service_id: payload,
-    )
-
-    criterion = _first_criterion(contract, AcceptanceCriterionKind.PERSISTENT_SERVICE)
-    assert criterion.status == AcceptanceCriterionStatus.BLOCKED
-    assert "readiness=tcp/ready" in criterion.failure_summary
-
-
-def test_durable_service_finalization_recheck_must_still_be_ready(tmp_path: Path) -> None:
-    contract = declared_contract(
-        root=tmp_path,
-        instruction="Keep the service running on port 8080.",
-        roles={},
-        keep_running={"port": 8080},
-    )
-    initial_payload = {
-        "service_id": "svc_flaky",
-        "ownership": "DURABLE_SERVICE",
-        "status": "running",
-        "alive": True,
-        "readiness": {"type": "tcp", "status": "ready", "port": 8080},
-    }
-    final_payload = {
-        "service_id": "svc_flaky",
-        "ownership": "DURABLE_SERVICE",
-        "status": "exited",
-        "alive": False,
-        "readiness": {"type": "tcp", "status": "failed", "port": 8080},
-    }
-
-    record_acceptance_tool_effect(
-        contract=contract,
-        root=tmp_path,
-        tool_name="shell_service_start",
-        arguments={"cmd": "python -m http.server 8080"},
-        status="ok",
-        result=initial_payload,
-        touched_paths=set(),
-    )
-    finalize_acceptance_contract(
-        contract=contract,
-        root=tmp_path,
-        touched_paths=set(),
-        durable_service_status=lambda _service_id: final_payload,
-    )
-
-    criterion = _first_criterion(contract, AcceptanceCriterionKind.PERSISTENT_SERVICE)
-    assert criterion.status == AcceptanceCriterionStatus.BLOCKED
-    assert "recheck failed" in criterion.failure_summary
 
 
 def test_created_checker_path_is_classified_self_authored(tmp_path: Path) -> None:

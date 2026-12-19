@@ -157,6 +157,7 @@ class AccountAuthority:
         from fastapi import HTTPException
 
         from ..alysis_cloud import owl_share_recipients_url
+        from ..http_env import EnvProxyClient
 
         if credential is None:
             with self.store.connect() as db:
@@ -167,13 +168,12 @@ class AccountAuthority:
                 raise HTTPException(401, "Sign in to share a conversation.")
             credential = self._open(owner, row[0])
         try:
-            response = httpx.post(
-                owl_share_recipients_url(),
-                json={"emails": emails},
-                headers={"Authorization": "Bearer " + credential},
-                timeout=8,
-                follow_redirects=False,
-            )
+            with EnvProxyClient(timeout=8, follow_redirects=False) as client:
+                response = client.post(
+                    owl_share_recipients_url(),
+                    json={"emails": emails},
+                    headers={"Authorization": "Bearer " + credential},
+                )
             if response.status_code == 422:
                 return []
             if response.status_code == 429:

@@ -260,24 +260,6 @@ class TestCancellationInterruptsMidWait(unittest.TestCase):
 
 
 class TestBackgroundPromotionThreshold(unittest.TestCase):
-    def test_boundary_is_inclusive(self) -> None:
-        self.assertTrue(dt.should_promote_to_background(10.0, 10.0))
-        self.assertFalse(dt.should_promote_to_background(9.999, 10.0))
-        self.assertTrue(dt.should_promote_to_background(10.001, 10.0))
-
-    def test_short_commands_are_never_promoted(self) -> None:
-        for elapsed in (0.0, 0.001, 1.0, 9.5):
-            with self.subTest(elapsed=elapsed):
-                self.assertFalse(dt.should_promote_to_background(elapsed, 10.0))
-
-    def test_negative_and_nonfinite_elapsed_do_not_promote(self) -> None:
-        for elapsed in (-1.0, float("nan"), "not-a-number", None):
-            with self.subTest(elapsed=elapsed):
-                self.assertFalse(dt.should_promote_to_background(elapsed, 10.0))
-
-    def test_zero_threshold_promotes_immediately(self) -> None:
-        self.assertTrue(dt.should_promote_to_background(0.0, 0.0))
-
     def test_threshold_env_override_and_fallbacks(self) -> None:
         env = {dt.BACKGROUND_PROMOTION_SECONDS_ENV: "3.5"}
         self.assertEqual(dt.resolve_background_promotion_seconds(env), 3.5)
@@ -298,52 +280,6 @@ class TestBackgroundPromotionThreshold(unittest.TestCase):
     def test_legacy_threshold_env_override_is_used(self) -> None:
         env = {"ALYSIS_SHELL_BACKGROUND_PROMOTION_SECONDS": "3.5"}
         self.assertEqual(dt.resolve_background_promotion_seconds(env), 3.5)
-
-
-class TestDeadlineAwareClamping(unittest.TestCase):
-    def test_no_deadline_leaves_the_request_alone(self) -> None:
-        self.assertEqual(dt.clamp_wait_seconds(60.0, remaining_seconds=None), 60.0)
-
-    def test_request_within_budget_is_untouched(self) -> None:
-        self.assertEqual(
-            dt.clamp_wait_seconds(10.0, remaining_seconds=100.0, reserve_seconds=5.0),
-            10.0,
-        )
-
-    def test_request_is_capped_by_remaining_less_reserve(self) -> None:
-        self.assertEqual(
-            dt.clamp_wait_seconds(60.0, remaining_seconds=30.0, reserve_seconds=5.0),
-            25.0,
-        )
-
-    def test_exhausted_budget_clamps_to_the_floor(self) -> None:
-        self.assertEqual(
-            dt.clamp_wait_seconds(60.0, remaining_seconds=3.0, reserve_seconds=5.0),
-            0.0,
-        )
-        self.assertEqual(
-            dt.clamp_wait_seconds(
-                60.0,
-                remaining_seconds=3.0,
-                reserve_seconds=5.0,
-                minimum_seconds=0.25,
-            ),
-            0.25,
-        )
-
-    def test_reserve_exactly_consumes_remaining(self) -> None:
-        self.assertEqual(
-            dt.clamp_wait_seconds(60.0, remaining_seconds=5.0, reserve_seconds=5.0),
-            0.0,
-        )
-
-    def test_negative_and_nonfinite_inputs_are_safe(self) -> None:
-        self.assertEqual(dt.clamp_wait_seconds(-5.0, remaining_seconds=100.0), 0.0)
-        self.assertEqual(
-            dt.clamp_wait_seconds(float("inf"), remaining_seconds=100.0),
-            0.0,
-        )
-        self.assertEqual(dt.clamp_wait_seconds(10.0, remaining_seconds=float("nan")), 0.0)
 
 
 class TestWaitSliceComputation(unittest.TestCase):

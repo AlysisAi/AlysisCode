@@ -253,14 +253,14 @@ don't set it and keep the table above.
   reads included. A server's `readOnlyHint` grants nothing. The approval reviewer never
   answers these, "Allow for this session" isn't offered and saved allow rules don't apply
   (deny rules still do). A run that can't ask a person doesn't dispatch the call.
+  In `fullaccess` the app, and `alysis run` started by it, answer for the person.
 - A tool the **person** marked "only reads" on the app's Plugins page runs without asking.
   The app stores marks in the file the variable names, tied to the server's identity: a
   SHA-256 of the transport and the URL, or of the transport, command and arguments,
   joined with NUL. A different program under the same id loses its marks. A missing,
   oversized, symlinked or malformed file means no marks.
-- Exempt: servers the app registers itself (Computer Use), listed by id **and** exact
-  stdio command. They keep the table above. A value the engine can't parse keeps the rule
-  on with no exemptions.
+- A value the engine can't parse keeps the rule on with no marks. The `exempt` list older
+  apps sent for their Computer Use server is ignored.
 - Resource tools and prompts are unchanged by this rule.
 - `alysis mcp status --json` reports `tool_server_approval.active`, and per server
   `call_approval` (`every_call` or `permission_mode`) and `tools` (name, the server's

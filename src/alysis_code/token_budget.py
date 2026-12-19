@@ -8,8 +8,6 @@ from collections import OrderedDict
 from collections.abc import Hashable
 from functools import lru_cache
 
-from .computer_use_attribution import encoder_acquisition
-
 _TOKEN_ENCODING_NAME = "cl100k_base"
 _TOKEN_LIKE_RE = re.compile(r"\w+|[^\w\s]", re.UNICODE)
 _WORD_RE = re.compile(r"\w+", re.UNICODE)
@@ -17,18 +15,12 @@ _WORD_RE = re.compile(r"\w+", re.UNICODE)
 
 @lru_cache(maxsize=1)
 def _token_encoder() -> object | None:
-    with encoder_acquisition() as span:
-        try:
-            import tiktoken  # type: ignore[import-not-found]
+    try:
+        import tiktoken  # type: ignore[import-not-found]
 
-            encoder = tiktoken.get_encoding(_TOKEN_ENCODING_NAME)
-            if span is not None:
-                span.acquisition = "acquired" if encoder is not None else "unknown"
-            return encoder
-        except Exception:
-            if span is not None:
-                span.acquisition = "fallback"
-            return None
+        return tiktoken.get_encoding(_TOKEN_ENCODING_NAME)
+    except Exception:
+        return None
 
 
 _warming = threading.Event()

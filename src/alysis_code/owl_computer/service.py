@@ -21,6 +21,7 @@ from ..bots.computer_locale import time_zone_name
 from .api import PROTOCOL, ComputerHostServer
 from .cloud import CloudComputers, CloudService, cloud_spec
 from .host import DEFAULT_IDLE_SECONDS, OwlComputers
+from .start_failure import start_failure_code
 
 MAX_BOOTSTRAP_BYTES = 16 * 1024
 # The person's time zone, as an IANA name, from the owner's environment rather than the bootstrap:
@@ -146,8 +147,6 @@ def serve(
             pass
     except Exception as error:
         if not announced:
-            from ..bots.local_service import start_failure_code
-
             try:
                 announce({"type": "error", "protocol": PROTOCOL, "code": start_failure_code(error)})
             except OSError:

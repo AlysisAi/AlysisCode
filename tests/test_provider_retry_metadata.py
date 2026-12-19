@@ -9,9 +9,7 @@ from email.utils import formatdate
 import httpx
 import pytest
 
-from alysis_code.agent.session import _protected_computer_use_failure
 from alysis_code.cancellation import CooperativeCancellationError, EventCancellationToken
-from alysis_code.computer_use_diagnostics import computer_use_provider_diagnostic
 from alysis_code.failure_category import FailureCategory, classify_failure_category
 from alysis_code.ide.stdio_bridge import _redact_bridge_error
 from alysis_code.llm import rate_limit_metadata
@@ -23,6 +21,7 @@ from alysis_code.llm.openai_responses import OpenAIResponsesClient
 from alysis_code.llm.provider_limits import ProviderRetrySettings
 from alysis_code.llm.types import LLMError
 from alysis_code.llm_error_display import friendly_llm_error_message
+from alysis_code.provider_failure_diagnostics import provider_failure_diagnostic
 
 
 @pytest.fixture(params=[OpenAICompatClient, OpenAIResponsesClient])
@@ -142,7 +141,7 @@ def test_billing_rejection_stops_first_request_across_adapters(adapter, status, 
     assert caught.value.provider_error_code == "billing_hard_limit_reached"
     assert classify_failure_category(caught.value) == FailureCategory.PROVIDER_ERROR
     assert "subscription" in friendly_llm_error_message(caught.value)
-    assert "configured key" in _redact_bridge_error(None, caught.value)
+    assert "configured key" in _redact_bridge_error(caught.value)
 
 
 def test_temporary_quota_recovers_even_with_billing_terms_elsewhere(client_class):
@@ -333,11 +332,9 @@ def test_wait_longer_than_retry_budget_is_returned_without_another_request(
         close_client(client)
     assert len(requests) == 1
     assert sleeps == []
-    protected = _protected_computer_use_failure(caught.value)
-    diagnostic = computer_use_provider_diagnostic(protected)
+    diagnostic = provider_failure_diagnostic(caught.value)
     assert diagnostic.retry_after == 121
     assert diagnostic.status == status
-    assert "private-page-canary" not in repr(vars(protected))
 
 
 @pytest.mark.parametrize("code", ["rate_limit_exceeded", "overloaded_error"])

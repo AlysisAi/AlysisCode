@@ -77,6 +77,25 @@ PROGRESS_NOTE_GUIDANCE = (
     "to the person, so do not narrate your steps.\n"
 )
 
+# Their own cards speak for these calls, so a status line beside them would repeat the card.
+NO_PROGRESS_NOTE_TOOLS = frozenset(
+    {
+        "ask_clarification",
+        "ask_owl_question",
+        "connect_owl_app",
+        "need_app",
+        "propose_action",
+        "withdraw_action",
+        "suggest_about_me",
+        "propose_setup",
+        "propose_schedule",
+        # The chat shows a waiting check-back with Cancel (check_backs.py).
+        "check_back",
+        "propose_new_owl",
+        "request_screen_context",
+    }
+)
+
 # Each update is asked for only beside the call where it is due: in a long system prompt the
 # guidance above is easy to miss, and a line asked for at the moment reads like a person's.
 ACK_REMINDER = (

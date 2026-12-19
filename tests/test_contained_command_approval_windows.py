@@ -237,7 +237,6 @@ def harness(tmp_path, monkeypatch):
         mode="auto",
         tool="shell_run",
         permissions=None,
-        persist=None,
         runner=None,
         manager=None,
         settings=None,
@@ -266,8 +265,6 @@ def harness(tmp_path, monkeypatch):
         params = {"cmd": command}
         if permissions is not None:
             params["permissions"] = permissions
-        if persist is not None:
-            params["persist"] = persist
         try:
             tools[tool].run(params)
         except (ApprovalDeclinedError, AgentRuntimeError) as caught:
@@ -590,7 +587,7 @@ def test_launcher_settings_nobody_reviewed_keep_the_person(harness, settings, mo
 # ---- what executes decides, not the configuration ---------------------------
 
 
-@pytest.mark.parametrize("backend", ["host", "bwrap", "docker", "windows-native", "seatbelt", None])
+@pytest.mark.parametrize("backend", ["host", "bwrap", "windows-native", "seatbelt", None])
 def test_only_mxc_settings_bound_a_command(harness, backend):
     assert isinstance(harness.run("pytest -q", backend=backend), ApprovalDeclinedError)
     assert not harness.dispatched
@@ -955,14 +952,6 @@ def test_background_runner_that_is_not_this_sandbox_keeps_the_person(harness, ru
     assert not manager.started
     (card,) = _person_cards(harness.surface, "shell_background")
     assert card.metadata["always_ask_person"]
-
-
-def test_durable_service_keeps_the_person(harness):
-    """A durable service is started by another manager with its own settings."""
-    manager = _Manager(WindowsMxcRunner(CLOSED))
-    caught = _background(harness, "python server.py", manager, persist=True)
-    assert isinstance(caught, ApprovalDeclinedError)
-    assert not manager.started
 
 
 def test_lazy_background_runner_reports_without_loading():

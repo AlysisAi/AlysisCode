@@ -477,7 +477,7 @@ class ScopedAccess:
             self.validate_reuse(
                 SandboxAccessApproval(
                     kind="sandbox_access",
-                    reason="Use previously approved sandbox access",
+                    reason="Uses the access you already approved",
                     command=command,
                     files=[item.path for item in grant.directories],
                     preview=json.dumps(
@@ -885,45 +885,42 @@ class ScopedAccess:
                 "The access request is too large to review exactly. Request fewer folders."
             )
         summary = [
-            "Approve additional sandbox access for "
-            + (
-                "file-tool reads until the next user message"
-                if file_reads_for_turn
-                else {
-                    "operation": "this operation",
-                    "turn": "this user turn",
-                    "session": "this chat until revoked",
-                }[scope]
-            )
+            "Lets Alysis read files until your next message"
+            if file_reads_for_turn
+            else {
+                "operation": "Extra access for this step only",
+                "turn": "Extra access until this reply ends",
+                "session": "Extra access for this chat until you take it back",
+            }[scope]
         ]
         for label, values in (
-            ("public destinations", domains or ()),
-            ("private endpoints", private_endpoints),
-            ("read folders", reads),
-            ("write folders", writes),
-            ("read files", tuple(item.path for item in read_files)),
-            ("environment variable names", environment),
-            ("daemon sockets", tuple(socket_values)),
-            ("SSH agent", (ssh_socket.path,) if ssh_socket else ()),
+            ("reach on the internet", domains or ()),
+            ("reach on your private network", private_endpoints),
+            ("read files in", reads),
+            ("change files in", writes),
+            ("read these files", tuple(item.path for item in read_files)),
+            ("use these environment variables", environment),
+            ("use these services on this computer", tuple(socket_values)),
+            ("use your SSH keys through", (ssh_socket.path,) if ssh_socket else ()),
         ):
             if values:
                 summary.append(label + ": " + ", ".join(values))
         if proposal.get("network") and domains is None:
-            summary.append("broad outbound network access")
+            summary.append("reach any address on the internet")
         if proposal.get("local_preview"):
-            summary.append("host loopback access")
+            summary.append("reach servers running on this computer")
         if system_trust:
-            summary.append("system certificate validation, including daemon network fetches")
-        if proposal.get("git_metadata"):
-            summary.append("Git metadata writes for the whole command")
-        if proposal.get("github_auth"):
             summary.append(
-                "GitHub account authentication over HTTPS for this command and its children"
+                "check certificates with this computer's own service, which can use the internet"
             )
+        if proposal.get("git_metadata"):
+            summary.append("change this project's Git data during the whole command")
+        if proposal.get("github_auth"):
+            summary.append("sign in to GitHub as you, for this command and everything it starts")
         if save_as:
-            summary.append(f"also save workspace profile {save_as!r} for reuse")
+            summary.append(f"also save this access for this project as {save_as!r}")
         if current.settings != self.settings:
-            summary.append("includes the previously approved access shown below")
+            summary.append("includes the access you approved earlier")
         authentication = bool(
             read_files or environment or ssh_socket or proposal.get("github_auth")
         )
@@ -1111,7 +1108,7 @@ class ScopedAccess:
                 self.validate_reuse(
                     SandboxAccessApproval(
                         kind="sandbox_access",
-                        reason="Use the file-read access approved earlier in this user turn",
+                        reason="Uses the file access you already approved",
                         command=command,
                         files=[str(candidate)],
                         preview=json.dumps({"tool": name, "read_folders": [str(candidate)]}),

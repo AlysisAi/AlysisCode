@@ -1,20 +1,18 @@
-"""Cancellation-aware HTTPX requests for protected provider turns.
+"""Cancellation-aware HTTPX requests for provider calls that carry a cancellation token.
 
 The main agent API is synchronous, while HTTPX's synchronous transport cannot
-reliably interrupt a blocking socket read from another thread.  Protected
-Computer Use turns therefore run their non-public-stream provider request on
-an async transport in a short-lived, joined thread.  Cancelling the request
-cancels the async task and closes its client before the synchronous caller is
-released.
+reliably interrupt a blocking socket read from another thread.  A provider
+request that is not a public stream and carries a cancellation token therefore
+runs on an async transport in a short-lived, joined thread.  Cancelling the
+request cancels the async task and closes its client before the synchronous
+caller is released.
 
-Ordinary provider calls do not use this module and retain their existing
-synchronous connection behavior.
+Calls without a cancellation token keep their synchronous connection behaviour.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import queue
 import threading
 from collections.abc import Iterator
@@ -26,16 +24,7 @@ from typing import Any
 import httpx
 
 from ..cancellation import CooperativeCancellationError
-from ..computer_use_attribution import transport_attempt
-from ..computer_use_call_diagnostics import (
-    _begin_provider_transport_evidence,
-    _count_provider_images,
-    _provider_evidence_active,
-    note_computer_use_provider_evidence,
-)
-from ..task_budget import current_task_budget
-from ..task_budget import need as budget_need
-from .httpx_proxy_compat import ProviderAsyncClient, ProviderSyncClient
+from ..http_env import EnvProxyAsyncClient, EnvProxyClient
 from .managed_gateway_tls import managed_gateway_trust
 
 _CANCELLATION_POLL_SECONDS = 0.025
@@ -137,86 +126,6 @@ class _RequestOutcome:
     error: BaseException | None = None
 
 
-def _transport_entry(request: httpx.Request) -> int | None:
-    transport_attempt()
-    ordinal = _begin_provider_transport_evidence()
-    if ordinal is None:
-        return None
-    evidence: dict[str, object] = {"phase": "transport_attempted", "attemptOrdinal": ordinal}
-    # The body has already passed the request's existing admission/cancellation
-    # gates. Never read a stream or expose the Request to an external callback.
-    try:
-        body = request.content
-        if len(body) <= 16 * 1024 * 1024:
-            count = _count_provider_images(json.loads(body))
-            if count is not None:
-                evidence["transportImageCount"] = count
-    except Exception:
-        pass
-    note_computer_use_provider_evidence(evidence)
-    return ordinal
-
-
-class _EvidenceAsyncTransport(httpx.AsyncBaseTransport):
-    """Observe only an already selected transport; preserve its lifetime/behavior."""
-
-    def __init__(self, transport: httpx.AsyncBaseTransport) -> None:
-        self._transport = transport
-        self._closed = False
-
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        ordinal = _transport_entry(request)
-        response = await self._transport.handle_async_request(request)
-        if ordinal is not None:
-            note_computer_use_provider_evidence(
-                {"phase": "response_received", "attemptOrdinal": ordinal}
-            )
-        return response
-
-    async def aclose(self) -> None:
-        if not self._closed:
-            self._closed = True
-            await self._transport.aclose()
-
-    async def __aenter__(self) -> _EvidenceAsyncTransport:
-        await self._transport.__aenter__()
-        return self
-
-    async def __aexit__(self, *args: Any) -> None:
-        if not self._closed:
-            self._closed = True
-            await self._transport.__aexit__(*args)
-
-
-class _EvidenceSyncTransport(httpx.BaseTransport):
-    def __init__(self, transport: httpx.BaseTransport) -> None:
-        self._transport = transport
-        self._closed = False
-
-    def handle_request(self, request: httpx.Request) -> httpx.Response:
-        ordinal = _transport_entry(request)
-        response = self._transport.handle_request(request)
-        if ordinal is not None:
-            note_computer_use_provider_evidence(
-                {"phase": "response_received", "attemptOrdinal": ordinal}
-            )
-        return response
-
-    def close(self) -> None:
-        if not self._closed:
-            self._closed = True
-            self._transport.close()
-
-    def __enter__(self) -> _EvidenceSyncTransport:
-        self._transport.__enter__()
-        return self
-
-    def __exit__(self, *args: Any) -> None:
-        if not self._closed:
-            self._closed = True
-            self._transport.__exit__(*args)
-
-
 async def _perform_request(
     *,
     timeout_s: float | httpx.Timeout,
@@ -227,49 +136,23 @@ async def _perform_request(
     request_kwargs: dict[str, Any],
 ) -> object:
     captured_requests: list[httpx.Request] = []
-    budget = current_task_budget()
     trust = managed_gateway_trust(url) if transport is None else None
     tls = {"verify": trust.context} if trust is not None else {}
-    selected_transport = transport or (
-        httpx.AsyncHTTPTransport(retries=0, **tls) if budget else None
-    )
-    if selected_transport is not None and _provider_evidence_active():
-        selected_transport = _EvidenceAsyncTransport(selected_transport)
 
     async def _capture_request(request: httpx.Request) -> None:
         captured_requests.append(request)
 
     try:
-        async with ProviderAsyncClient(
+        async with EnvProxyAsyncClient(
             timeout=timeout_s,
-            transport=selected_transport,
+            transport=transport,
             follow_redirects=False,
-            **({"trust_env": False} if budget else {}),
             **tls,
             event_hooks={"request": [_capture_request]},
         ) as client:
 
             async def send() -> httpx.Response:
-                if budget is None:
-                    return await client.request(method, url, **request_kwargs)
-                request = client.build_request(method, url, **request_kwargs)
-                budget_need(not request.url.username and not request.url.password)
-                body = await request.aread()
-                attempt = budget.begin(
-                    method=request.method,
-                    url=str(request.url),
-                    headers=list(request.headers.raw),
-                    body=bytes(body),
-                )
-                try:
-                    budget.check(lease=True)
-                    if _is_cancelled(cancellation_token):
-                        _raise_cancelled(cancellation_token)
-                    # No callbacks, redirects, auth handlers or connection retries
-                    # may substitute a request after this exact durable ACK.
-                    return await client.send(request, auth=httpx.Auth(), follow_redirects=False)
-                finally:
-                    budget.settled(attempt)
+                return await client.request(method, url, **request_kwargs)
 
             request_task = asyncio.create_task(
                 send(),
@@ -431,30 +314,6 @@ def cancellation_aware_httpx_client(
 ) -> CancellationAwareHTTPXClient:
     """Build a client that cannot silently fall back to blocking sync I/O."""
 
-    budget = current_task_budget()
-    if budget is not None:
-        budget.check()
-        original_token = cancellation_token
-
-        class BudgetCancellation:
-            @property
-            def is_cancelled(self) -> bool:
-                return budget.is_cancelled or _is_cancelled(original_token)
-
-            def throw_if_cancelled(self, reason: str) -> None:
-                budget.check()
-                if _is_cancelled(original_token):
-                    _raise_cancelled(original_token)
-
-        cancellation_token = BudgetCancellation()
-        timeout = httpx.Timeout(timeout_s)
-        remaining = budget.remaining()
-        timeout_s = httpx.Timeout(
-            **{
-                key: min(value, remaining) if value is not None else remaining
-                for key, value in timeout.as_dict().items()
-            }
-        )
     if _is_cancelled(cancellation_token):
         _raise_cancelled(cancellation_token)
     if transport is not None and not isinstance(transport, httpx.AsyncBaseTransport):
@@ -471,21 +330,10 @@ def cancellation_aware_httpx_client(
 
 
 def provider_httpx_client(*, timeout: Any, transport: Any = None, url: str = "") -> Any:
-    """All builtin provider HTTP paths, including count/cache/inner fallbacks.
-
-    Legacy calls retain HTTPX behavior. Protected envelope calls have the same
-    cancellable prepared-request gate even when an auxiliary API has no token.
-    """
-    budget = current_task_budget()
-    if budget is None:
-        if isinstance(transport, httpx.BaseTransport) and _provider_evidence_active():
-            transport = _EvidenceSyncTransport(transport)
-        trust = managed_gateway_trust(url) if transport is None else None
-        return ProviderSyncClient(
-            timeout=timeout,
-            transport=transport,
-            **({"verify": trust.context} if trust is not None else {}),
-        )
-    return cancellation_aware_httpx_client(
-        timeout_s=timeout, transport=transport, cancellation_token=budget
+    """All builtin provider HTTP paths, including count/cache/inner fallbacks."""
+    trust = managed_gateway_trust(url) if transport is None else None
+    return EnvProxyClient(
+        timeout=timeout,
+        transport=transport,
+        **({"verify": trust.context} if trust is not None else {}),
     )

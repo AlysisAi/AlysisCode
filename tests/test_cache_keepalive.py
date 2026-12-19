@@ -406,10 +406,11 @@ def test_keepalive_failure_telemetry_and_two_strike_self_disable() -> None:
         tools=None,
     )
 
-    started = time.monotonic()
     with controller.synchronous_child_wait():
-        assert client.second_failure.wait(0.5)
-    child_wait_exit_s = time.monotonic() - started
+        assert client.second_failure.wait(5.0)
+        # Only leaving the wait is timed: how long the two failing pings took depends on the machine.
+        exit_started = time.monotonic()
+    child_wait_exit_s = time.monotonic() - exit_started
     calls_after_disable = client.calls
     time.sleep(0.04)
 

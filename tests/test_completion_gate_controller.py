@@ -12,9 +12,10 @@ from alysis_code.agent_loop import (
 )
 
 _LIVE_BG_LINE_2 = (
-    "- You have 2 background process(es) started with shell_background; they are terminated "
-    "when this run ends. If the task requires a server/daemon to still be running after you "
-    "finish, start it with shell_service_start (durable) instead, and re-verify."
+    "- You have 2 background process(es) started with shell_background; they are "
+    "terminated when this run ends, and nothing keeps them running afterwards. If the "
+    "task asks for a server or daemon to stay running after you finish, say plainly in "
+    "your answer that it stops when this run ends."
 )
 
 

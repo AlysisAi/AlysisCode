@@ -35,6 +35,8 @@ from ...profiles import apply_runtime_base_url_override
 from ...runtime_kind import RuntimeKind
 from ..commands import _materialize_cli_globals
 from ..commands._shared import Mode
+from ..commands.startup import _record_chat_session_setting
+from ..permission_modes import DEFAULT_PERMISSION_MODE
 from ..run import (
     _apply_raw_benchmark_profile as _apply_raw_benchmark_profile,
 )
@@ -288,7 +290,6 @@ def _apply_chat_effective_mode(
     *,
     session: Any,
     next_mode: str,
-    persist_default_mode: bool,
 ) -> None:
     def _record_projection_failure(warning: str, exc: Exception) -> None:
         append = getattr(getattr(session, "store", None), "append", None)
@@ -307,9 +308,7 @@ def _apply_chat_effective_mode(
 
     _rebuild_session_tools_for_mode(session=session, mode=next_mode)
     session.mode = next_mode
-    if persist_default_mode and hasattr(session, "cfg"):
-        session.cfg.default_mode = next_mode
-    # Tool publication + mode/default assignment above are the authority
+    # Tool publication + mode assignment above are the authority
     # commit. Prompt and surface updates are projections of that committed
     # state; a projection fault must not make callers retry an already-active
     # permission change.
@@ -343,7 +342,7 @@ def _stage_chat_permissions(*, session: Any, next_mode: str) -> str | None:
     The latest selection replaces the previous one. Selecting the active base
     mode cancels a pending change; selecting a persona-narrowed effective mode
     remains meaningful because it redefines the base at activation. No tools,
-    defaults, personas, or surface events are changed here.
+    personas, or surface events are changed here.
     """
     normalized = str(next_mode or "").strip().lower()
     if normalized not in _CHAT_PERMISSION_MODES:
@@ -385,7 +384,6 @@ def _activate_pending_chat_permissions(*, session: Any) -> str | None:
         _apply_chat_effective_mode(
             session=session,
             next_mode=pending,
-            persist_default_mode=True,
         )
     except Exception:
         # _clear_persona_restore runs before the rebuild. Restore that user-visible
@@ -394,6 +392,8 @@ def _activate_pending_chat_permissions(*, session: Any) -> str | None:
             setattr(session, name, value)
         raise
     session.pending_permissions_mode = None
+    # The chat's own choice, so reopening it later does not go back to the mode it started in.
+    _record_chat_session_setting(session=session, setting="permission_mode", value=pending)
     return pending
 
 
@@ -424,10 +424,9 @@ def _resolve_tui_step_operation(
             raise ValueError(
                 "Invalid mode. Try: /permissions 1, /permissions 2, "
                 "/permissions 3, /permissions 4 "
-                "(or safe, fast, read, full)."
+                "(or: ask first, ask if risky, read only, full access)."
             )
-        display_value = _chat_mode_display(value).split(maxsplit=1)[0]
-        return ResolvedOperation("mode", value, f"permissions: {display_value}")
+        return ResolvedOperation("mode", value, f"permissions: {_chat_mode_display(value)}")
     if command == "/stream":
         normalized = argument.lower()
         if normalized not in {"on", "off"}:
@@ -570,7 +569,6 @@ def _apply_chat_persona(
         _apply_chat_effective_mode(
             session=session,
             next_mode=target_mode,
-            persist_default_mode=False,
         )
     else:
         refresh_session_environment_context_message(session)
@@ -751,7 +749,7 @@ def _prepare_session_client_for_persona(
 def _load_resumed_persona(session: Any, log_path: Path | None = None) -> str | None:
     """Last applied persona from the resumed session's log, or None.
 
-    Resume restores the *base* execution mode from ``session_start`` and
+    Resume restores the *base* execution mode from the chat's own log and
     leaves the persona at the config default; the ``persona_switch_applied``
     events (user switches, Tab cycles, approved switch_mode proposals, and
     the startup application) carry the rest. Last-wins scan, same pattern as
@@ -791,7 +789,7 @@ def _reapply_resumed_persona(
 ) -> None:
     """Re-apply the resumed session's last persona after the state swap.
 
-    ``session_start`` restores the user's base mode; re-applying the persona
+    The resumed log restores the user's base mode; re-applying the persona
     on top reproduces the narrowed mode, write scope, restore point, and
     model role exactly as the clamp would have left them. The no-op Code
     persona needs no application — the restored base state already is the
@@ -1055,6 +1053,7 @@ def _apply_config_menu_changes_to_session_mutating(*, session: Any, cfg: AppConf
         make_llm_client,
         resolve_model_protocol,
     )
+    from ...llm.image_input import bind_image_input
     from ...llm.metadata import (
         build_provider_route_identity,
         credential_scope_fingerprint,
@@ -1082,8 +1081,13 @@ def _apply_config_menu_changes_to_session_mutating(*, session: Any, cfg: AppConf
     from ...profile_presets import find_preset_for_profile
     from ...profiles import get_active_profile, resolve_effective_base_url
     from ...provider_auth import create_provider_auth
+    from ...sandbox_settings import cfg_for_permission_mode, permission_mode_of
 
+    permission_mode = permission_mode_of(getattr(session, "cfg", None))
     session.cfg = clone_cfg(cfg)
+    if permission_mode is not None:
+        # Reloaded settings say nothing about the mode this chat is in.
+        session.cfg = cfg_for_permission_mode(session.cfg, permission_mode)
     # Deprecated no-op field: kept in step with config for observability only.
     session.routing_mode = str(getattr(cfg, "routing_mode", "auto") or "auto")
     fixed_step_override = getattr(session, "chat_turn_fixed_override", None)
@@ -1329,6 +1333,7 @@ def _apply_config_menu_changes_to_session_mutating(*, session: Any, cfg: AppConf
             client.reasoning_trace_adapter = active_profile.reasoning_trace_adapter
         model_meta = model_registry.get(model, include_provider_auth=False)
         bind_request_context(client, model_meta)
+        bind_image_input(client, model_meta)
         if protocol == ANTHROPIC_MESSAGES_PROTOCOL:
             client.default_max_tokens = model_meta.max_output_tokens
         set_output_token_ceiling = getattr(client, "set_output_token_ceiling", None)
@@ -1718,7 +1723,7 @@ def chat(
     if subagents is not None:
         effective.subagents_enabled = subagents
 
-    effective_mode = (mode.value if mode else effective.default_mode) or "review"
+    effective_mode = mode.value if mode else DEFAULT_PERMISSION_MODE
     delegated_execution = effective.execution.backend == "delegated"
 
     # The interactive shell is useful even before a selected subscription can
@@ -1783,7 +1788,7 @@ def chat(
                 effective.max_steps = max_steps
             if subagents is not None:
                 effective.subagents_enabled = subagents
-            effective_mode = (mode.value if mode else effective.default_mode) or "review"
+            effective_mode = mode.value if mode else DEFAULT_PERMISSION_MODE
             delegated_execution = effective.execution.backend == "delegated"
             subscription_availability = _read_subscription_availability()
             subscription_blocked = bool(
@@ -1798,12 +1803,6 @@ def chat(
         style = "red" if subscription_availability.is_error else "yellow"
         console.print(f"[{style}]{subscription_availability.message}[/{style}]")
         raise typer.Exit(code=1)
-    if delegated_execution and mode is None and str(effective_mode).strip().lower() == "fullaccess":
-        effective_mode = "review"
-        console.print(
-            "[yellow]Delegated runtimes do not inherit the native fullaccess default; "
-            "using review (read-only). Pass --mode auto to allow workspace writes.[/yellow]"
-        )
     binding_source = _path_binding_source(path_source, requested_path)
 
     try:
@@ -1909,7 +1908,7 @@ def chat(
                     # only authority. ``--yes`` keeps its gate-level meaning (it skips
                     # the fs_delete / needs_confirm confirmations inside `auto` mode,
                     # see agent/tools_assembly.py) and deliberately does NOT blanket
-                    # auto-allow `review` prompts — that is what `/permissions full` is for.
+                    # auto-allow `review` prompts — that is what Full access is for.
                 )
                 _tui_box: dict[str, Any] = {"session": None}
 
@@ -2427,10 +2426,9 @@ def chat(
                     _chat_trace_level,
                     _set_chat_trace_level,
                 )
+                from ..permission_modes import FULL_ACCESS_WARNING
 
-                _FULLACCESS_WARNING = (
-                    "full (fullaccess) disables write/shell safety guards and approval prompts."
-                )
+                _FULLACCESS_WARNING = FULL_ACCESS_WARNING
 
                 def _tui_step_operation_resolver(built: Any, text: str) -> ResolvedOperation | None:
                     return _resolve_tui_step_operation(
@@ -2572,7 +2570,7 @@ def chat(
                 def _tui_mode_cycle() -> list[tuple[str, str]] | None:
                     # Shift+Tab shortcut: advance the pending-or-active selection
                     # one notch
-                    # (read -> safe -> fast -> full -> read). Routed through
+                    # (Read only -> Ask first -> Ask if risky -> Full access). Routed through
                     # _tui_mode_select so it shares the /permissions picker's
                     # staging and fullaccess warning. Selection never changes the
                     # active turn's tool surface. Unlike the persona cycle this is
@@ -2635,7 +2633,6 @@ def chat(
                         _apply_chat_effective_mode(
                             session=built,
                             next_mode=temporary_mode,
-                            persist_default_mode=False,
                         )
                     _sync_tui_session_state(
                         _tui_state,
@@ -2649,7 +2646,6 @@ def chat(
                         _apply_chat_effective_mode(
                             session=built,
                             next_mode=restore_mode,
-                            persist_default_mode=False,
                         )
                         _sync_tui_session_state(
                             _tui_state,
@@ -3263,7 +3259,6 @@ def chat(
                     _apply_chat_effective_mode(
                         session=session,
                         next_mode=temporary_mode_override,
-                        persist_default_mode=False,
                     )
                 except Exception as e:  # noqa: BLE001
                     console.print(f"[red]Failed to prepare approved execution:[/red] {e}")
@@ -3312,7 +3307,6 @@ def chat(
                         _apply_chat_effective_mode(
                             session=session,
                             next_mode=restore_mode_after,
-                            persist_default_mode=False,
                         )
                         restored_mode_after_turn = True
                     except Exception as e:  # noqa: BLE001

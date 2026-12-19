@@ -9,7 +9,6 @@ import pytest
 from alysis_code.runtime_artifacts import is_runtime_artifact_path
 from alysis_code.task_scope import (
     extract_repo_path_hints,
-    inspect_existing_test_edits,
     inspect_workspace_git_diff,
     is_existing_test_layout_path,
     is_non_material_untracked_path,
@@ -17,7 +16,6 @@ from alysis_code.task_scope import (
     list_untracked_entries,
     normalize_repo_path_entry,
     resolve_workspace_git_base,
-    restore_existing_test_paths,
     scope_path_matches_pattern,
 )
 
@@ -182,71 +180,6 @@ def test_existing_test_layout_path_matches_supported_repo_conventions() -> None:
     assert is_existing_test_layout_path("pkg/parser_test.py") is True
     assert is_existing_test_layout_path("pkg/parser.py") is False
     assert is_existing_test_layout_path("docs/test_notes.rst") is False
-
-
-def test_inspect_existing_test_edits_excludes_new_tests_and_source_edits(
-    tmp_path: Path,
-) -> None:
-    subprocess.run(["git", "-C", str(tmp_path), "init", "-q"], check=True)
-    subprocess.run(
-        ["git", "-C", str(tmp_path), "config", "user.name", "Test User"],
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(tmp_path), "config", "user.email", "test@example.com"],
-        check=True,
-    )
-    source = tmp_path / "src" / "app.py"
-    existing_test = tmp_path / "tests" / "test_app.py"
-    source.parent.mkdir(parents=True)
-    existing_test.parent.mkdir(parents=True)
-    source.write_text("VALUE = 1\n", encoding="utf-8")
-    existing_test.write_text("def test_app():\n    assert VALUE == 1\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True)
-    subprocess.run(
-        ["git", "-C", str(tmp_path), "commit", "-qm", "initial"],
-        check=True,
-    )
-    base_ref = subprocess.run(
-        ["git", "-C", str(tmp_path), "rev-parse", "HEAD"],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-
-    source.write_text("VALUE = 2\n", encoding="utf-8")
-    existing_test.write_text("def test_app():\n    assert VALUE == 2\n", encoding="utf-8")
-    new_test = tmp_path / "tests" / "test_regression.py"
-    new_test.write_text("def test_regression():\n    assert True\n", encoding="utf-8")
-    subprocess.run(
-        ["git", "-C", str(tmp_path), "add", "tests/test_regression.py"],
-        check=True,
-    )
-
-    state = inspect_existing_test_edits(tmp_path)
-
-    assert state.available is True
-    assert state.paths == ("tests/test_app.py",)
-    assert state.edits[0].added_lines == 1
-    assert state.edits[0].deleted_lines == 1
-
-    subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True)
-    subprocess.run(
-        ["git", "-C", str(tmp_path), "commit", "-qm", "agent work"],
-        check=True,
-    )
-    assert inspect_existing_test_edits(tmp_path).has_edits is False
-    assert inspect_existing_test_edits(tmp_path, base_ref=base_ref).paths == ("tests/test_app.py",)
-    assert (
-        restore_existing_test_paths(
-            tmp_path,
-            base_ref=base_ref,
-            paths=["tests/test_app.py"],
-        )
-        is True
-    )
-    assert inspect_existing_test_edits(tmp_path, base_ref=base_ref).has_edits is False
-    assert existing_test.read_text(encoding="utf-8") == ("def test_app():\n    assert VALUE == 1\n")
 
 
 def _git_repo_with_readme(tmp_path: Path) -> Path:

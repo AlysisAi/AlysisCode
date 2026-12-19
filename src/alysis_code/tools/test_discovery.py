@@ -6,7 +6,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ..command_text import command_text
-from ..git_safe import build_git_process_env
+from ..git_safe import build_git_cmd, build_git_process_env
 from ..repo_scan import scan_workspace
 from ..verification_command_analysis import analyze_verification_command
 from ..workspace_context import resolve_workspace_context
@@ -178,9 +178,11 @@ def _path_from_normalized_pytest_nodeid(nodeid: str) -> str:
 
 
 def _git_changed_paths(root: Path) -> list[str]:
+    # A diff can rewrite the index, which runs the project's hooks.
+    command = build_git_cmd(root, ["diff", "--name-only", "HEAD", "--"])
     try:
         cp = subprocess.run(
-            ["git", "diff", "--name-only", "HEAD", "--"],
+            command,
             cwd=root,
             capture_output=True,
             env=build_git_process_env(),

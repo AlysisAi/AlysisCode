@@ -10,8 +10,8 @@ from contextlib import contextmanager
 
 import httpx
 
+from ..http_env import EnvProxyClient
 from .http_cancellation import _arm_client_network_backends
-from .httpx_proxy_compat import ProviderSyncClient
 
 
 def _close_clients(clients: list[httpx.Client]) -> None:
@@ -58,7 +58,7 @@ class ProviderHTTPPool:
             client = self._idle.pop() if self._idle else None
         _close_clients(stale)
         if client is None:
-            client = ProviderSyncClient(
+            client = EnvProxyClient(
                 http2=True,
                 timeout=timeout,
                 **({"verify": verify} if verify is not None else {}),

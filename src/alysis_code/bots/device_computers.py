@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
-from ..service_persistence import pid_alive
+from ..process_basics import pid_alive
 
 ENV = "ALYSIS_DEVICE_COMPUTERS"
 MAX_HOSTS = 64

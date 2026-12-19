@@ -17,7 +17,47 @@ import pytest
 # Tests never read or write the real one; a test of the keyring brings its own.
 os.environ.setdefault("PYTHON_KEYRING_BACKEND", "keyring.backends.null.Keyring")
 
+from _test_shards import assign_shards, parse_shard  # noqa: E402
+
 from alysis_code.mcp.oauth import build_pkce_challenge  # noqa: E402
+
+_TEST_SHARD = pytest.StashKey[tuple[int, int]]()
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--test-shard",
+        metavar="K/N",
+        help="run shard K of N; every test file belongs to exactly one shard",
+    )
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    value = config.getoption("--test-shard")
+    if value is None:
+        return
+    try:
+        config.stash[_TEST_SHARD] = parse_shard(value)
+    except ValueError as error:
+        raise pytest.UsageError(f"--test-shard: {error}") from None
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    if _TEST_SHARD not in config.stash:
+        return
+    index, count = config.stash[_TEST_SHARD]
+    # Every xdist worker collects the same tests, so each one computes the same split.
+    shards = assign_shards((_test_file(item) for item in items), count)
+    selected = [item for item in items if shards[_test_file(item)] == index]
+    deselected = [item for item in items if shards[_test_file(item)] != index]
+    if deselected:
+        config.hook.pytest_deselected(items=deselected)
+        items[:] = selected
+
+
+def _test_file(item: pytest.Item) -> str:
+    return item.nodeid.split("::", 1)[0]
 
 
 @pytest.fixture
@@ -53,16 +93,6 @@ def require_symlinks(tmp_path: Path) -> None:
         if getattr(exc, "winerror", None) == 1314:
             pytest.skip("Windows symlink creation requires Developer Mode or elevated privilege")
         raise
-
-
-@pytest.fixture
-def mac_computer_use_protocol(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Exercise inert Mac protocol fixtures without changing the native host."""
-    from types import SimpleNamespace
-
-    from alysis_code import computer_use_platform_policy
-
-    monkeypatch.setattr(computer_use_platform_policy, "sys", SimpleNamespace(platform="darwin"))
 
 
 @pytest.fixture

@@ -164,14 +164,14 @@ def test_extra_folder_cannot_make_future_desktop_repair_generations_writable(fol
     assert not (runtime / "future").exists()
 
 
-@pytest.mark.parametrize("backend", ["docker"])
-def test_unsupported_backend_does_not_drop_roots_or_fall_back(tmp_path, backend):
+def test_unsupported_backend_does_not_drop_roots_or_fall_back(tmp_path):
+    # Bubblewrap is Linux-only, so on macOS an explicit bwrap backend is unsupported.
     settings = ShellSandboxSettings(
-        backend=backend, unavailable_fallback="ask", additional_workspace_roots=(str(tmp_path),)
+        backend="bwrap", unavailable_fallback="ask", additional_workspace_roots=(str(tmp_path),)
     )
     with pytest.raises(ConfigError, match="Additional|additional"):
         select_shell_sandbox_backend(
-            settings, system="Darwin", which=lambda _: "/bin/docker", path_exists=lambda _: True
+            settings, system="Darwin", which=lambda _: "/bin/bwrap", path_exists=lambda _: True
         )
 
 

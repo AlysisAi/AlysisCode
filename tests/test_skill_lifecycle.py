@@ -27,14 +27,10 @@ from alysis_code.subagents import load_subagent_registry
 
 
 def _bundled_skill_names() -> set[str]:
-    """Every shipped bundle that discovery serves on this platform."""
-    from alysis_code.computer_use_platform_policy import computer_use_blocked
+    """Every shipped bundle that discovery serves."""
     from alysis_code.skills.paths import bundled_skill_root
 
-    names = {p.name for p in bundled_skill_root().iterdir() if (p / "SKILL.md").is_file()}
-    if computer_use_blocked():
-        names.discard("computer-use")
-    return names
+    return {p.name for p in bundled_skill_root().iterdir() if (p / "SKILL.md").is_file()}
 
 
 def _write_skill_bundle(

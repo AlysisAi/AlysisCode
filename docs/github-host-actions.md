@@ -112,6 +112,13 @@ Unknown state remains unknown. Missing or disabled plugins cannot list repositor
 Repository discovery is bounded to 100 entries per page and the selected account;
 arguments cannot select an account, repository scope or arbitrary endpoint.
 
+A host can also negotiate `connectors.plugins.search` (`find_apps`): the host looks apps up by
+name in the desktop and account catalogs, also apps not connected yet. Its one argument is `query`
+(1 to 80 characters). The host answers `{"apps": [{"id", "name", "status"}], "partial"}` with at
+most 12 apps; `status` is `connected`, `available`, `unavailable` or `unknown`, and `partial` says
+the list is incomplete. It only searches: `connectors.plugins.offer` (`offer_plugin_connection`)
+shows the Connect card, and the person connects.
+
 These tools expose no credentials, do not connect accounts or install plugins,
 and cannot clone, commit, push or create PRs. Existing local Git and scoped MCP
 operations retain their separate requirements. The host must revalidate the

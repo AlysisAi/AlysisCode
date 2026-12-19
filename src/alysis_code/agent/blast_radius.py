@@ -1640,6 +1640,9 @@ def blast_radius_blocks_finalization(
 
 BLAST_RADIUS_TURN_DIRECTIVE = (
     "Blast-radius protocol (a correct fix that breaks other tests is a failed task):\n"
+    "- It applies when you change existing code that tests cover. When you do not (for "
+    "example the task makes a document, a spreadsheet or other files that are not code), "
+    "skip it silently: never mention this protocol, a baseline, or why it does not apply.\n"
     "- BEFORE you change any existing file, run the tests that cover the area you are "
     "about to touch (the module's own test file, and the tests around it) once, and keep "
     "their result. That run is your baseline: whatever already fails there is not yours, "

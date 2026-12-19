@@ -18,7 +18,7 @@ from __future__ import annotations
 from typing import Any
 
 from .models import AssignmentAccess
-from .store import Conflict, NotFound, encode
+from .store_basics import Conflict, NotFound, encode
 
 REPORT_STEP_TOOL = "report_step"
 SELECT_OUTPUTS_TOOL = "select_assignment_outputs"

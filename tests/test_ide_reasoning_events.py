@@ -17,7 +17,6 @@ from alysis_code.config import AppConfig
 from alysis_code.ide import stdio_bridge
 from alysis_code.ide.event_stream import EventContext, ProtocolEventSurface
 from alysis_code.ide.health import capabilities_payload
-from alysis_code.ide.protocol import ProtocolError
 from alysis_code.ide.stdio_bridge import StdioBridge
 from alysis_code.llm.openai_compat import LLMResponse
 from alysis_code.llm.protocols import ReasoningTraceCapability
@@ -171,23 +170,10 @@ def test_capabilities_advertise_the_opt_in_reasoning_events() -> None:
         "events": list(REASONING_EVENTS),
         "gated_by_trace_level": True,
         "disabled_at_trace_level": "off",
-        "sensitive_sessions": False,
     }
 
 
 # --- session.create opt-in ---------------------------------------------------------------------
-
-
-def test_opt_in_helper_never_enables_computer_use_sessions() -> None:
-    helper = stdio_bridge._session_reasoning_trace_events  # noqa: SLF001
-
-    assert helper({}, sensitive_media=False, request_id="r") is False
-    assert helper({"reasoning_trace": False}, sensitive_media=False, request_id="r") is False
-    assert helper({"reasoning_trace": True}, sensitive_media=False, request_id="r") is True
-    assert helper({"reasoning_trace": True}, sensitive_media=True, request_id="r") is False
-    with pytest.raises(ProtocolError) as error:
-        helper({"reasoning_trace": "yes"}, sensitive_media=False, request_id="r")
-    assert error.value.code == "invalid_field"
 
 
 def _request(method: str, params: dict[str, Any], request_id: str) -> str:

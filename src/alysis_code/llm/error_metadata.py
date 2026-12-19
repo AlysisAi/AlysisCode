@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, TypeVar
 
-from ..computer_use_diagnostics import DIAGNOSTIC_CODES, set_safe_provider_error_fields
+from ..provider_failure_diagnostics import DIAGNOSTIC_CODES, set_safe_provider_error_fields
 from .rate_limit_metadata import (
     BILLING_ERROR_CODE,
     HARD_QUOTA_CODES,

@@ -143,7 +143,7 @@ def test_private_protocol_preserves_unicode_with_cp1252_parent_stdio(tmp_path: P
     ide_response = json.loads(lines[0])
     assert ide_response["id"] == text
     for method in ("computer.respond", "browser_start.respond", "task_budget.respond"):
-        assert (method in ide_response["result"]["methods"]) is (sys.platform == "darwin")
+        assert method not in ide_response["result"]["methods"]
 
 
 def test_private_protocol_rejects_invalid_utf8_instead_of_creating_surrogates() -> None:

@@ -928,7 +928,6 @@ def test_doctor_does_not_claim_ready_from_setup_presence(monkeypatch, present):
     result = diagnose_sandbox(cfg, include_smoke=False)
     assert not result.ready
     assert result.selected_backend == "windows-native"
-    assert not result.can_pull
 
 
 def test_auto_on_wsl_stays_on_linux(workspace, monkeypatch):

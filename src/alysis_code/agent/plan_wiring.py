@@ -160,15 +160,11 @@ def new_plan_wiring(
     record: Any,
     subagent_depth: int,
     runtime_kind: Any,
-    sensitive_media: bool,
     host_supplies_tools: bool,
 ) -> PlanWiring | None:
     """The plan for a new session, or None when this session gets no plan tool."""
     if host_supplies_tools or not plan_tool_offered(
-        enabled=plan_tool_enabled(cfg),
-        subagent_depth=subagent_depth,
-        runtime_kind=runtime_kind,
-        sensitive_media=sensitive_media,
+        enabled=plan_tool_enabled(cfg), subagent_depth=subagent_depth, runtime_kind=runtime_kind
     ):
         return None
     return PlanWiring(record=record)

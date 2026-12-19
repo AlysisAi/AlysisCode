@@ -94,9 +94,9 @@ def test_rejects_local_assistant_working_files(path: str) -> None:
 
 def test_only_reviewed_editor_packages_are_public() -> None:
     assert path_violation("extensions/vscode-alysis/package.json") is None
-    assert path_violation("extensions/jetbrains-alysis/README.md") is None
     assert path_violation("extensions/shared-ui/README.md") is None
     assert path_violation("extensions/unreleased/package.json") == "unreleased editor package"
+    assert path_violation("extensions/jetbrains-alysis/README.md") == "unreleased editor package"
     assert path_violation("supabase/migrations/setup.sql") == "hosted-service implementation"
 
 

@@ -22,10 +22,10 @@ confusion, but they are not a substitute for reviewing changes before running th
 
 - `readonly` exposes inspection tools plus top-level read-only delegation controls; it never
   exposes writes, candidate apply/discard, or nested delegation.
-- `review` ("Ask for approval") asks before writes and shell commands. Commands that only
+- `review` ("Ask first") asks before writes and shell commands. Commands that only
   look (`ls`, `git status`, `rg`, `Get-ChildItem`, …; see `read_only_commands.py`) run
   without asking.
-- `auto` ("Approve for me") runs normal work without asking: reads, edits inside the
+- `auto` ("Ask if risky") runs normal work without asking: reads, edits inside the
   workspace, read-only commands and sandboxed commands. The approvals that remain (a command
   without a sandbox, `git push`, package installs, file deletion, discarding work, publishing
   or deploying, credential files; see `command_review_rules.py`) are answered by a reviewer
@@ -33,19 +33,24 @@ confusion, but they are not a substitute for reviewing changes before running th
   messages and the exact action, not the agent's own messages or tool output. If it declines,
   the agent gets the reason as a tool error and can try another route. If it cannot decide,
   or after 3 declines in a row or 20 in one turn, the person is asked. Approvals that always
-  need a person (credential files, folders outside the project, IDE tasks, browser actions,
-  Computer Use) never go to the reviewer, and the user's permission rules and session grants
+  need a person (credential files, folders outside the project, IDE tasks, browser actions)
+  never go to the reviewer, and the user's permission rules and session grants
   are applied first. The reviewer is the chat's model unless `role_models.approval_review`
   (or `ALYSIS_MODEL_APPROVAL_REVIEW`) names another.
 - `fullaccess` removes Alysis action approval prompts, including mandatory-person prompts,
-  and the shell sandbox. The shared authority in `agent/action_approval.py` still honors
-  explicit deny rules. Tool admission, provider and operating-system constraints remain
+  and the shell sandbox. That covers remote writes (a push, a pull request, a change through a
+  connected tool) and commands whose effects the engine can't work out: the CLI and the desktop
+  app answer those themselves, also in a scripted `alysis run --mode fullaccess` with nobody
+  there. Other hosts still receive a request for them. The shared authority in
+  `agent/action_approval.py` still honors explicit deny rules, and the command denylist still
+  blocks what it names. Tool admission, provider and operating-system constraints remain
   separate. Do not rely on a final confirmation for critical deletes in this mode.
 
-The execution mode is the only approval authority: if the footer badge says `safe`, writes
-and shell commands stop and ask a person, and only `fast` lets the reviewer answer. In the TUI, Shift+Tab cycles
-the next-message selection (`read → safe → fast → full`) and `/permissions`
-selects one directly. The footer shows active → selected Permissions until the next
+The execution mode is the only approval authority: if the footer badge says `Ask first`, writes
+and shell commands stop and ask a person, and only `Ask if risky` lets the reviewer answer. In the
+TUI, Shift+Tab cycles the next-message selection (`Read only → Ask first → Ask if risky → Full
+access`) and `/permissions` selects one directly. The mode also sets the sandbox; see
+[Permission modes decide the sandbox in a chat](shell_sandbox.md#permission-modes-decide-the-sandbox-in-a-chat). The footer shows active → selected Permissions until the next
 real user message activates the choice. Selecting `fullaccess` prints a warning immediately;
 it does not widen a turn already in progress.
 
@@ -58,13 +63,35 @@ untrusted repositories, unknown prompts, or commands you would not run directly.
 
 ## Shell And Verification Sandboxing
 
-Shell and verification commands can run through Docker, Linux Bubblewrap, or macOS Seatbelt.
-Production-style usage should keep sandbox mode strict, network disabled unless needed, and Docker
-images pinned by digest. The Seatbelt profile restricts writes and outbound network access while
+Shell and verification commands run through Linux Bubblewrap, macOS Seatbelt, or the native
+Windows sandbox. Production-style usage should keep sandbox mode strict and network disabled unless
+needed. The Seatbelt profile restricts writes and outbound network access while
 allowing host file reads and localhost connections; see the backend differences in the sandbox guide.
+
+A command whose effects cannot be read from its text needs a person, unless the sandbox it runs in
+was shown to leave it no route to a remote, no credentials and no way to stage a remote write. On
+Linux that covers foreground commands with the default access in Bubblewrap (hardened profile, not
+run by root) and in Docker (Docker Engine 25 or newer on the same kernel, with its built-in seccomp
+profile). WSL is not covered.
+A push, `git commit`, network access, credentials and any other grant still ask. So does every
+such command in a project whose Git metadata the sandbox cannot write-protect as a whole, and in a
+folder that ignores case in names. See
+[the conditions](shell_sandbox.md#commands-that-need-no-person-decision).
 
 The sandbox reduces the blast radius of local command execution. It does not make arbitrary code
 safe, and it does not replace source review, dependency review, or operating-system permissions.
+
+Git commands that Alysis runs itself, such as status, diffs, `git_apply_patch`, checkpoints and
+worktree setup, run no hooks from a hooks folder: not the project's `.git/hooks`, not a folder the
+project's `core.hooksPath` names (such as `.husky`), and not the user's own. This holds on the host
+and in the sandboxed file worker. Git looks for hooks in `/dev/null`, where none can exist, so no
+other user of the computer can add one; on Windows it is a folder in Alysis's data folder, inside
+the user's profile, which Alysis does not create. `ALYSIS_GIT_HOOKS=1` turns hooks back on for the
+commands on the host (the file worker never sees it), and `ALYSIS_GIT_HOOKS_PATH` names the folder
+to use. Two limits remain. Git 2.54 and later also run hooks defined in Git configuration
+(`hook.<name>.command` with `hook.<name>.event`), including the repository's own `.git/config`;
+`core.hooksPath` does not stop those, and Alysis does not turn them off. Git commands the agent
+runs as shell commands are ordinary commands: their hooks run, inside the sandbox when it is on.
 
 Verification and acceptance evidence also has a provenance boundary. Host
 verification commands, explicit user checks, pre-existing repo-native tests,
@@ -99,13 +126,13 @@ Threshold checks remain failed when measured output misses the requested
 target; performance-style thresholds require repeated samples before they are
 treated as conclusive.
 
-Persistent service evidence has an additional ownership boundary. A
-`shell_background` process is owned by the session and is terminated by
-`AgentSession.close`, so it is not durable evidence. A `shell_service_start`
-process is explicitly durable, stores only sanitized identity/readiness/log
-metadata in the runtime sessions directory, detaches stdin/stdout/stderr from
-the agent process, and uses PID/container identity checks before `shell_service_stop`
-signals anything.
+Process lifetime has an ownership boundary. A `shell_background` process is
+owned by the session and is terminated by `AgentSession.close`; nothing an
+agent starts as a command outlives its session. The one durable process is a
+workspace preview, which runs no commands, stores only sanitized
+identity/readiness/log metadata in the runtime sessions directory, detaches
+stdin/stdout/stderr from the agent process, and is stopped through PID/PGID
+identity checks before `shell_service_stop` signals anything.
 
 See [Shell sandbox](shell_sandbox.md) for setup, image pinning, signatures, provenance, and troubleshooting.
 

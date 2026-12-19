@@ -13,7 +13,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from test_computer_use_skill import isolated_paths as isolated_paths
+from _provider_wire_helpers import isolated_paths as isolated_paths
 
 from tests.test_github_repository_policy import CORPUS
 from tests.test_github_repository_policy_production import ENGINE_CASES, run_case, sidecar
