@@ -156,7 +156,10 @@ try {
             if message.get("role") == "tool"
         ]
     assert result.exit_code == 0, result.output
-    assert "Unverified PowerShell command resolution" in result.output
+    assert (
+        "PowerShell can give a command another meaning, so Alysis can't tell everything it does."
+        in result.output
+    )
     # The serialized result also echoes cmd/effective_cmd, which contain the
     # marker even when execution fails. Only successful child stdout is proof.
     parsed_results = []

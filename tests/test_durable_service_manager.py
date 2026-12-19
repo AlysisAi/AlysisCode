@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import http.cookiejar
 import json
 import os
@@ -10,6 +11,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from contextlib import ExitStack
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -253,12 +255,33 @@ def test_preview_that_cannot_bind_stops_without_leak(tmp_path: Path) -> None:
     root.mkdir()
     manager = _manager(root, state_dir)
 
-    with socket.socket() as occupied:
-        occupied.bind(("127.0.0.1", 0))
-        occupied.listen(1)
-        started = manager.start_preview(
-            cwd=root, access="local", port=int(occupied.getsockname()[1])
-        )
+    # The preview tries every localhost address. Reserving only IPv4 leaves
+    # the same port available on IPv6, and vice versa.
+    with ExitStack() as listeners:
+        port = 0
+        seen = set()
+        for family, kind, proto, _, address in socket.getaddrinfo(
+            "localhost", 0, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP
+        ):
+            if family not in (socket.AF_INET, socket.AF_INET6) or (family, address) in seen:
+                continue
+            seen.add((family, address))
+            try:
+                listener = listeners.enter_context(socket.socket(family, kind, proto))
+                listener.bind((address[0], port, *address[2:]))
+                listener.listen(1)
+            except OSError as exc:
+                # The resolver can list IPv6 even when the host has disabled it.
+                if exc.errno not in (
+                    errno.EAFNOSUPPORT,
+                    errno.EADDRNOTAVAIL,
+                    errno.EPROTONOSUPPORT,
+                ):
+                    raise
+                continue
+            port = listener.getsockname()[1]
+        assert port > 0, "Expected at least one usable localhost address"
+        started = manager.start_preview(cwd=root, access="local", port=port)
         try:
             assert started.payload["failure_category"] == "readiness_failed"
             assert started.payload["alive"] is False

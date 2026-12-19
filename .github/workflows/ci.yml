@@ -113,8 +113,19 @@ jobs:
           fi
           bwrap --unshare-all --ro-bind / / --proc /proc --dev /dev true
 
+      # An offline test can run first on any worker. Cache the vocabulary before
+      # tests block sockets so a failed first lookup cannot pin the fallback.
+      - name: Cache the token vocabulary for offline tests
+        env:
+          TIKTOKEN_CACHE_DIR: ${{ runner.temp }}/tiktoken
+        run: >-
+          uv run --frozen --no-sync python -c
+          "import tiktoken; from alysis_code.token_budget import _TOKEN_ENCODING_NAME;
+          tiktoken.get_encoding(_TOKEN_ENCODING_NAME)"
+
       - name: Test
         env:
+          TIKTOKEN_CACHE_DIR: ${{ runner.temp }}/tiktoken
           ALYSIS_TEST_OFFICE_SOFFICE: /usr/bin/soffice
           ALYSIS_RUN_BWRAP_RUNTIME_TESTS: "1"
         # Four worker processes, one test file per worker so module fixtures share a
