@@ -125,6 +125,22 @@ def test_governance_and_packaging_metadata_are_public_ready() -> None:
     assert pyproject["project"]["urls"]["Documentation"] == f"{site_url()}/docs"
 
 
+def test_readme_images_exist_and_banners_match_the_generator() -> None:
+    from scripts.brand.make_team_banners import readme_banner
+
+    readme = _read("README.md")
+    raw = "https://raw.githubusercontent.com/AlysisAi/AlysisCode/main/"
+    images = re.findall(r'(?:src|srcset)="([^"]+)"', readme)
+    for url in images:
+        if url.startswith(raw):
+            assert (_repo_root() / url.removeprefix(raw)).is_file(), url
+
+    for theme in ("light", "dark"):
+        path = f"docs/assets/brand/alysis-banner-{theme}.svg"
+        assert raw + path in images
+        assert _read(path) == readme_banner(theme)
+
+
 def test_docs_index_links_only_existing_public_docs() -> None:
     repo_root = _repo_root()
     docs_index = _read("docs/README.md")

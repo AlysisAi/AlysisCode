@@ -291,75 +291,106 @@ def x_banner():
     )
 
 
-THEMES = {
-    "light": dict(
+def _sky(dark):
+    """Sunrise and moonlight share the same 400 by 112 pixel grid."""
+    top, horizon, disc = (
+        ("#0b1930", "#418c85", "#fff3c8") if dark else ("#9bdddb", "#fff2c7", "#ffb159")
+    )
+    sky = f"""
+    <defs>
+      <linearGradient id="sky" x2="0" y2="1">
+        <stop stop-color="{top}"/>
+        <stop offset=".8" stop-color="{horizon}"/>
+      </linearGradient>
+    </defs>
+    <rect width="400" height="112" fill="url(#sky)"/>
+    <g fill="{disc}">
+      <circle cx="298" cy="50" r="44" opacity=".09"/>
+      <circle cx="298" cy="50" r="38" opacity=".15"/>
+      <circle cx="298" cy="50" r="32"/>
+    </g>"""
+    if dark:
+        glints = [(9, 21), (58, 12), (111, 63), (189, 14), (218, 38), (253, 16), (360, 28)]
+        sky += '<g fill="#fff6ca">'
+        for x, y in glints:
+            sky += f'<path d="M{x} {y}h2v-2h1v2h2v1h-2v2h-1v-2h-2z"/>'
+        sky += """
+          <path d="M15 52h1v1h-1zM31 9h1v1h-1zM50 63h1v1h-1zM78 20h1v1h-1z
+            M90 8h1v1h-1zM105 16h1v1h-1zM145 19h1v1h-1zM168 10h1v1h-1z
+            M201 26h1v1h-1zM212 8h1v1h-1zM213 59h1v1h-1zM238 33h1v1h-1z
+            M265 7h1v1h-1zM259 43h1v1h-1zM329 10h1v1h-1zM344 38h1v1h-1z
+            M370 8h1v1h-1zM385 24h1v1h-1zM393 52h1v1h-1z"/>
+        </g>"""
+    else:
+        sky += """
+        <path fill="#31685e" d="M214 32h3v2h2v-2h3v-1h3v1h-2v2h-3v2h-4v-2h-2z
+          M227 24h3v1h1v-1h2v-1h2v2h-3v2h-3v-1h-2zM236 34h2v1h2v-1h2v1h-2v1h-2v-1h-2z"/>"""
+    opacity = ".13" if dark else ".68"
+    sky += f"""
+    <path fill="#fffce1" opacity="{opacity}" d="M0 16h9v-3h12v3h5v2h14v2H0zM43 18h6v2h-6z
+      M120 11h10V9h12V6h15v3h6v3h10v2h-53zM110 12h7v2h-7z
+      M198 54h9v-2h13v-3h6v-3h17v3h8v3h19v2zM251 39h26v2h-26z
+      M311 32h13v-3h16v-3h9v4h6v2h-4v2h-40zM354 46h13v-4h10v-4h8v-3h15v13h-46z
+      M0 62h7v-2h12v3h15v2H0zM62 68h24v2H62z"/>"""
+    return sky
+
+
+def _athens(dark):
+    """Layer the hills, the Acropolis and the rooftops behind the owls."""
+    hills, rock, stone, wall, roof, window = (
+        ("#346578", "#245363", "#f7cd8a", "#183c49", "#102736", "#ffd987")
+        if dark
+        else ("#92c4b5", "#55978c", "#fff0bc", "#337a71", "#164e4b", "#ffdb95")
+    )
+    columns = "".join(f"M{x} 73h2v7h-2z" for x in range(120, 157, 4))
+    return f"""
+    <path fill="{hills}" d="M0 67h12v3h10v3h7v3h16v4h12v3h18v-3h14v-3h11v-3h12v5h55v4h9v-3h12v-5h10v-4h9v-3h16v5h15v4h118v-9h15v-4h12v-3h17v51H0z"/>
+    <path fill="{rock}" d="M0 79h27v4h17v4h23v4h18v-3h12v-3h9v-3h10V71h44v8h6v3h8v5h12v3h17v-2h28v-5h139v-4h30v33H0z"/>
+    <path fill="{stone}" d="M116 70h5v-1h6v-2h7v-1h8v1h7v2h6v1h5v2h-44z
+      M117 73h42v1h-42z{columns}M116 79h44v2h-44zM102 84h9v1h-9zM111 82h16v1h-16zM158 82h9v1h-9z"/>
+    <path fill="{wall}" d="M0 84h19v4h8v-5h8v5h3v3h13v-2h9v4h11v3h15v-4h6v3h5v-5h14v4h11v-6h11v3h8v-6h12v3h11v6h6v-3h7v5h16v-7h10v4h5v-7h7v6h10v-3h28v2h120v-6h27v27H0z"/>
+    <path fill="{roof}" d="M0 95h42v3h5v-3h8v3h6v5h16v-4h6v-2h7v6h11v-5h8v-2h5v4h10v3h13v-9h10v-3h4v3h6v2h5v4h10v-2h14v5h6v-5h23v-3h8v3h22v-3h53v-5h34v3h30v-9h38v28H0z"/>
+    <path fill="{window}" d="M29 87h2v2h-2zM38 94h2v2h-2zM44 100h2v2h-2zM51 92h3v1h-3zM65 95h2v2h-2zM70 97h2v2h-2z
+      M80 102h2v2h-2zM85 102h2v2h-2zM99 92h2v2h-2zM104 92h2v2h-2zM113 103h3v2h-3z
+      M125 91h3v1h-3zM143 97h2v3h-2zM149 97h2v3h-2zM155 103h2v2h-2zM164 95h2v2h-2z
+      M106 106h5v1h-5zM134 96h2v2h-2zM151 108h2v1h-2zM179 100h2v2h-2zM196 93h3v2h-3zM209 102h3v3h-3zM242 100h2v2h-2zM259 103h2v2h-2zM265 103h2v2h-2zM285 99h2v2h-2zM318 106h2v2h-2zM324 96h3v2h-3z"/>"""
+
+
+def readme_banner(theme):
+    dark = theme == "dark"
+    ink, dot, shade, leaf = (
+        ("#fff7dd", "#60e6ae", "#091928", "#28716b")
+        if dark
+        else ("#103f3b", "#098560", "#103e39", "#3b8c68")
+    )
+    scene = _sky(dark) + _athens(dark)
+    scene += wordmark(24, 27, 4.5, ink, dot)[0]
+    # The branch extends from the foreground tree on the right.
+    scene += f"""
+    <path fill="{shade}" d="M0 77h4v-9h3v-9h3v9h3v8h2v9h2v10h5v-8h2v-9h2v-5h2v5h2v9h2v8h3v6h5v4h18v4h15v3H0z
+      M400 50h-4v10h-5v7h-5v4h-5v4h-8v4H210v4h8v2h15v4h4v-4h46v2h27v3h21v3h9v3h12v5h9v5h6v6h33z"/>
+    <path fill="{leaf}" d="M207 78h162v2H207zM224 83h11v1h-11zM253 82h28v1h-28zM312 85h25v2h-25z
+      M392 62h-5v-2h-5v-6h5v2h3v3h2zM393 54v-5h3v-4h4v6h-3v3zM373 80h7v-3h5v-3h3v5h-4v3h-11zM392 87h3v-5h5v11h-8z
+      M210 78h-6v-3h-4v-5h8v3h2zM214 85h-5v3h-6v-5h3v-2h8zM219 76h-5v-6h-3v-5h6v3h2z
+      M363 108h-7v-4h-8v-5h-8v-3h10v3h8v4h5zM30 112v-5h8v-3h-5v-5h9v6h4v4h7v3z"/>
+    <path fill="{dot}" d="M204 72h3v2h-3zM211 83h-4v2h4zM344 98h5v2h-5zM383 54h4v2h-4zM389 72h3v3h-3zM34 99h5v2h-5z"/>"""
+    for i, name in enumerate(ORDER):
+        x = 225 + 37 * i
+        scene += owl(name, x, 47, 1.5, dark=dark)
+    label = "Alysis. Bit, Aly, Luna and Quill above the rooftops of Athens."
+    return svg(1200, 336, label, f'<g transform="scale(3)">{scene}</g>')
+
+
+def og_image():
+    t = dict(
         bg="#F7F7F2",
-        border="#E2E0D6",
         disc="#E8E5DA",
         bead="#CFCABB",
         word="#0E0F0E",
         claim="#3F423D",
         accent="#0C8050",
-        star=None,
         twig="#B9B4A4",
-        dark=False,
-    ),
-    "dark": dict(
-        bg="#111311",
-        border="#232622",
-        disc="#E9E6DA",
-        bead="#3A3E39",
-        word="#F2F0E8",
-        claim="#BDBBB2",
-        accent="#3CCB7F",
-        star="#E9E6DA",
-        twig="#6B6455",
-        dark=True,
-    ),
-}
-
-
-def readme_banner(theme):
-    t = THEMES[theme]
-    W, H = 960, 320
-    b = f'<rect x="1" y="1" width="{W - 2}" height="{H - 2}" rx="20" fill="{t["bg"]}" stroke="{t["border"]}" stroke-width="2"/>'
-    if t["star"]:
-        b += stars(
-            [
-                (40, 40, 4, 0.9),
-                (380, 30, 4, 0.5),
-                (900, 40, 6, 0.9),
-                (920, 270, 4, 0.6),
-                (44, 276, 4, 0.6),
-                (600, 290, 4, 0.5),
-            ],
-            t["star"],
-        )
-    size = 4
-    ow = 21 * size
-    gap = 8
-    total = 4 * ow + 3 * gap
-    ox = 50
-    base = 222
-    b += moon(ox + total / 2, 150, 104, t["disc"], t["bead"], beads=44)
-    b += branch(ox - 20, base, total + 40, size, t["twig"])
-    for i, n in enumerate(ORDER):
-        b += owl(n, ox + i * (ow + gap), base - ow + size, size, dark=t["dark"])
-    x0 = 450
-    wm, _ = wordmark(x0, 64, 11, t["word"], t["accent"])
-    b += wm
-    b += text("A TEAM OF OWLS", x0, 178, 5, t["word"])
-    b += text("FOR ALL YOUR WORK.", x0, 224, 5, t["word"])
-    return svg(
-        W,
-        H,
-        "Alysis: four pixel owls on a branch in front of the moon, next to the words: A team of owls for all your work.",
-        b,
     )
-
-
-def og_image():
-    t = THEMES["light"]
     W, H = 1200, 630
     b = f'<rect width="{W}" height="{H}" fill="{t["bg"]}"/>'
     wm, wmw = wordmark(0, 0, 10, t["word"], t["accent"])
@@ -407,7 +438,7 @@ def main():
         "owl-cast.svg": cast_sheet(),
     }
     for name, contents in files.items():
-        (out / name).write_text(contents, encoding="utf-8")
+        (out / name).write_text(contents, encoding="utf-8", newline="\n")
 
 
 if __name__ == "__main__":
