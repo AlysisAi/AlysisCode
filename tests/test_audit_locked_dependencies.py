@@ -66,3 +66,65 @@ def test_rejects_inconsistent_summary() -> None:
 
     with pytest.raises(LockedDependencyAuditError, match="inconsistent"):
         validate_audit_report(report)
+
+
+def _pillow_finding(
+    *, advisory: str = "GHSA-rr9w-vmjp-9cg9", version: str = "13.0.0"
+) -> dict[str, object]:
+    return {
+        "dependency": {"name": "pillow", "version": version},
+        "id": advisory,
+        "display_id": advisory,
+        "aliases": ["CVE-2026-137940"],
+    }
+
+
+def test_allows_only_the_reviewed_pillow_advisory_on_the_locked_version() -> None:
+    report = _report(vulnerabilities=[_pillow_finding()], adverse=[])
+
+    assert validate_audit_report(report, today=date(2027, 1, 31)) == (
+        ("pillow", "GHSA-rr9w-vmjp-9cg9"),
+    )
+
+
+def test_rejects_the_pillow_waiver_after_its_review_date() -> None:
+    report = _report(vulnerabilities=[_pillow_finding()], adverse=[])
+
+    with pytest.raises(LockedDependencyAuditError, match="re-review"):
+        validate_audit_report(report, today=date(2027, 2, 1))
+
+
+@pytest.mark.parametrize(
+    "finding",
+    [
+        _pillow_finding(version="13.0.1"),
+        _pillow_finding(advisory="GHSA-0000-0000-0000"),
+        {"id": "GHSA-rr9w-vmjp-9cg9", "display_id": "GHSA-rr9w-vmjp-9cg9"},
+        {"dependency": {"name": "pillow-simd", "version": "13.0.0"}, "id": "GHSA-rr9w-vmjp-9cg9"},
+    ],
+)
+def test_the_pillow_waiver_covers_no_other_advisory_package_or_version(
+    finding: dict[str, object],
+) -> None:
+    report = _report(vulnerabilities=[finding], adverse=[])
+
+    with pytest.raises(LockedDependencyAuditError, match="known vulnerabilities"):
+        validate_audit_report(report, today=date(2027, 1, 1))
+
+
+def test_a_waived_finding_does_not_hide_another() -> None:
+    other = {"dependency": {"name": "urllib3", "version": "2.8.0"}, "id": "GHSA-TEST"}
+    report = _report(vulnerabilities=[_pillow_finding(), other], adverse=[])
+
+    with pytest.raises(LockedDependencyAuditError, match="GHSA-TEST"):
+        validate_audit_report(report, today=date(2027, 1, 1))
+
+
+def test_rejects_inconsistent_vulnerability_summary() -> None:
+    report = _report(vulnerabilities=[_pillow_finding()], adverse=[])
+    summary = report["summary"]
+    assert isinstance(summary, dict)
+    summary["vulnerabilities"] = 0
+
+    with pytest.raises(LockedDependencyAuditError, match="inconsistent"):
+        validate_audit_report(report, today=date(2027, 1, 1))

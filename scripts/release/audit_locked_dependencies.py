@@ -16,6 +16,14 @@ class LockedDependencyAuditError(RuntimeError):
 # blocks the release.
 _ALLOWED_ADVERSE_STATUSES = {("socksio", "archived"): date(2026, 10, 31)}
 
+# GHSA-rr9w-vmjp-9cg9 (CVE-2026-137940): Pillow's ImageMath integer divide and modulo crash on
+# INT32_MIN / -1. It covers every Pillow release through 13.0.0, the newest when it was published
+# on 2026-12-22, so no fixed version can be locked. Alysis Code and its locked dependencies never
+# call ImageMath, so the crash cannot be reached through them. The waiver names the advisory and
+# the exact locked package version; any other advisory, another version or passing the review
+# date still blocks the release.
+_REVIEWED_VULNERABILITIES = {("GHSA-rr9w-vmjp-9cg9", "pillow", "13.0.0"): date(2027, 1, 31)}
+
 
 def validate_audit_report(
     payload: object,
@@ -33,15 +41,32 @@ def validate_audit_report(
         or not isinstance(summary, dict)
     ):
         raise LockedDependencyAuditError("uv audit JSON schema is unsupported.")
-    if vulnerabilities or summary.get("vulnerabilities") != 0:
-        identifiers = sorted(
-            str(item.get("display_id") or item.get("id") or "unknown")
-            for item in vulnerabilities
-            if isinstance(item, dict)
-        )
+    if summary.get("vulnerabilities") != len(vulnerabilities):
+        raise LockedDependencyAuditError("uv audit vulnerability summary is inconsistent.")
+    review_date = today or datetime.now(timezone.utc).date()
+    waived: set[tuple[str, str]] = set()
+    unreviewed: list[str] = []
+    expired_waivers: list[tuple[str, str, str]] = []
+    for item in vulnerabilities:
+        identity = _vulnerability_identity(item)
+        expiry = _REVIEWED_VULNERABILITIES.get(identity) if identity else None
+        if identity is None or expiry is None:
+            label = item.get("display_id") or item.get("id") if isinstance(item, dict) else None
+            unreviewed.append(str(label or "unknown"))
+        elif review_date > expiry:
+            expired_waivers.append((identity[1], identity[0], expiry.isoformat()))
+        else:
+            waived.add((identity[1], identity[0]))
+    if unreviewed:
         raise LockedDependencyAuditError(
-            f"Frozen dependencies contain known vulnerabilities: {identifiers or ['unknown']}"
+            f"Frozen dependencies contain known vulnerabilities: {sorted(unreviewed)}"
         )
+    if expired_waivers:
+        raise LockedDependencyAuditError(
+            f"Frozen dependency vulnerability waivers require re-review: {sorted(expired_waivers)}"
+        )
+    if len(waived) != len(vulnerabilities):
+        raise LockedDependencyAuditError("uv audit returned duplicate vulnerabilities.")
 
     observed: set[tuple[str, str]] = set()
     for item in adverse_statuses:
@@ -61,7 +86,6 @@ def validate_audit_report(
         )
     if summary.get("adverse_statuses") != len(observed):
         raise LockedDependencyAuditError("uv audit adverse-status summary is inconsistent.")
-    review_date = today or datetime.now(timezone.utc).date()
     expired = sorted(
         (name, status, expiry.isoformat())
         for (name, status), expiry in _ALLOWED_ADVERSE_STATUSES.items()
@@ -71,7 +95,20 @@ def validate_audit_report(
         raise LockedDependencyAuditError(
             f"Frozen dependency adverse-status waivers require re-review: {expired}"
         )
-    return tuple(sorted(observed))
+    return tuple(sorted(observed | waived))
+
+
+def _vulnerability_identity(item: object) -> tuple[str, str, str] | None:
+    """The advisory id and the exact package version one uv audit finding names."""
+    if not isinstance(item, dict):
+        return None
+    dependency = item.get("dependency")
+    if not isinstance(dependency, dict):
+        return None
+    advisory, name, version = item.get("id"), dependency.get("name"), dependency.get("version")
+    if not all(isinstance(value, str) and value for value in (advisory, name, version)):
+        return None
+    return advisory, name, version
 
 
 def audit_locked_dependencies() -> tuple[tuple[str, str], ...]:
@@ -106,7 +143,7 @@ def main() -> int:
     allowlisted = audit_locked_dependencies()
     if allowlisted:
         print(
-            "Dependency audit passed with the reviewed maintenance-status allowlist: "
+            "Dependency audit passed with the reviewed allowlist: "
             + ", ".join(f"{name} ({status})" for name, status in allowlisted)
         )
     else:
