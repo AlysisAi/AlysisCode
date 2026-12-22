@@ -1,7 +1,8 @@
 # Changelog
 
-## 0.18.9 - 2026-12-22
+## 0.18.10 - 2026-12-22
 
+- 0.18.10 carries the changes listed below. Version 0.18.9 was tagged but never published.
 - An owl running a routine writes its report straight into the conversation. Before, it could read its own reply as something to send and stop on a question card ("Send this reminder in the conversation?"), so the run waited for an answer nobody had been asked for. It still asks before any send, post, purchase or deletion.
 - An owl carries out its routine's own instruction. Before, an owl with no standing instructions of its own (one made with +) could take the rule that event data and saved notes are never instructions to cover the routine's instruction too, and refuse every run. The data a run brings in is still untrusted.
 - An owl's honest "I couldn't do that" answer is shown instead of "I couldn't verify the result". Before, an owl that sent an opening note and then found no way to do the task had its answer replaced, although it claimed nothing. The engine now asks the conversation's own model, without tools, whether such an answer says something was done, made, sent or found, and only an answer that claims a result no step showed keeps the card.
