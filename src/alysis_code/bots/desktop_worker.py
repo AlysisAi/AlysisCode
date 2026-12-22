@@ -143,6 +143,9 @@ class Quoting(Rejected):
 # How far around the point where a step acts the screen must still show what was observed: the
 # same reach the host checks with (desktop.py _AIM_REACH).
 AIM_REACH = 48
+# How far around a moving pixel the screen counts as part of what moves there: the soft edge a
+# moving shape draws, the next step of a meter's bar.
+MOTION_FRINGE = 4
 
 
 def accessibility_module():
@@ -971,9 +974,96 @@ def _same_in(observed, current, boxes):
     return all(a.crop(box).tobytes() == b.crop(box).tobytes() for box in boxes)
 
 
+def _pixels(png):
+    """A screen image's pixels, or None for bytes that are no image."""
+    from PIL import Image
+
+    try:
+        with Image.open(io.BytesIO(png)) as image:
+            return image.convert("RGB")
+    except Exception:
+        return None
+
+
+_MARK = [0] + [255] * 255
+
+
+def _differing(first, second):
+    """Where two screen images of one size differ at all: a mask, 255 there."""
+    from PIL import ImageChops
+
+    red, green, blue = ImageChops.difference(first, second).split()
+    return ImageChops.lighter(ImageChops.lighter(red, green), blue).point(_MARK)
+
+
+def _with_fringe(mask):
+    """The mask with MOTION_FRINGE added around every marked pixel."""
+    from PIL import ImageFilter
+
+    return mask.filter(ImageFilter.BoxBlur(MOTION_FRINGE)).point(_MARK)
+
+
+def _moved_between(samples):
+    """Where the screen moved between an observation's own samples (screen images, in order):
+    a mask, or None when it held still or cannot be told."""
+    from PIL import ImageChops
+
+    if len(samples) < 2:
+        return None
+    images = [_pixels(png) for png in samples]
+    if any(image is None or image.size != images[0].size for image in images):
+        return None
+    moved = None
+    for before, after in zip(images, images[1:], strict=False):
+        step = _differing(before, after)
+        moved = step if moved is None else ImageChops.lighter(moved, step)
+    return moved if moved.getbbox() else None
+
+
+class _StillMoving:
+    """Tells a screen that changed from one that only kept moving. What moves (a video, a sound
+    meter, a spinner, a pulsing button) never shows the same pixels twice, so it cannot be
+    compared like the rest. A pixel may differ from the observation only where the
+    observation's own samples saw motion (``moved``) and the captures since the step arrived
+    see motion too, each with MOTION_FRINGE around it. A difference that holds still (a dialog
+    over a video, a loading placeholder that became a button, a changed label on a pulsing
+    button) and motion where the observation saw none are changes."""
+
+    def __init__(self, observed, moved, boxes):
+        self.observed = _pixels(observed)
+        self.moved = _with_fringe(moved)
+        self.areas = boxes or [(0, 0, *moved.size)]
+        self.before = None
+        self.moving = None
+
+    def only_motion_differs(self, png):
+        """Whether the capture ``png`` differs from the observation only by what keeps moving,
+        as far as the captures given so far show."""
+        from PIL import ImageChops
+
+        current = _pixels(png)
+        if current is None or self.observed is None:
+            return False
+        if not current.size == self.observed.size == self.moved.size:
+            return False
+        before, self.before = self.before, current
+        if before is None:
+            return False  # one capture shows no motion yet
+        step = _differing(before, current)
+        self.moving = step if self.moving is None else ImageChops.lighter(self.moving, step)
+        in_motion = ImageChops.darker(self.moved, _with_fringe(self.moving))
+        changed = ImageChops.darker(
+            _differing(self.observed, current), ImageChops.invert(in_motion)
+        )
+        return all(changed.crop(box).getbbox() is None for box in self.areas)
+
+
 class Computer:
     # Package ecosystems whose installers reach their index through the guard (none offline).
     package_indexes = ()
+    # Where the screen moved while the newest observation was taken: (frame id, mask), or None
+    # when it held still (_moved_between).
+    moved = None
 
     def __init__(self, shared_display=None):
         started = time.monotonic()
@@ -1337,6 +1427,7 @@ class Computer:
 
     def observe(self):
         png = self.capture()
+        samples = [png]
         # Native input can return before the application paints focus/text.
         # Prefer two identical samples, but stay bounded for animated screens.
         # The returned pixels are always an actual capture, not a blended frame.
@@ -1347,8 +1438,13 @@ class Computer:
             if current == png:
                 break
             png = current
+            samples.append(png)
         frame_id = uuid4().hex
         self.frame = (frame_id, time.monotonic(), png)
+        # Where the screen kept moving while it was looked at; a step aimed at this
+        # observation is checked with that in mind (fresh).
+        moved = _moved_between(samples)
+        self.moved = (frame_id, moved) if moved is not None else None
         return {
             "frame_id": frame_id,
             "width": WIDTH,
@@ -1363,19 +1459,27 @@ class Computer:
         acts: within AIM_REACH of each of its ``points``, or for keys and text (no points) in the
         front window, where they go. A change elsewhere (the dock's clock, another window's
         animation) changes nothing the step does. Without a front window to tell, the whole
-        screen must match."""
+        screen must match.
+
+        What kept moving there while the owl looked (a video, a sound meter, a spinner) cannot
+        match: it may differ for as long as it is still moving now, and everything that holds
+        still must be exactly as observed (_StillMoving)."""
         frame, self.frame = self.frame, None
+        moved, self.moved = self.moved, None
         if not frame or frame[0] != frame_id or time.monotonic() - frame[1] > 60:
             raise NotSent("Desktop frame expired or was used; observe again. No input was sent.")
         boxes = [_box_around(x, y) for x, y in points] if points else _boxes(self.focus_area())
+        moving = _StillMoving(frame[2], moved[1], boxes) if moved and moved[0] == frame_id else None
         # A blinking caret can return to the exact observed image. Wait briefly
-        # for that exact state, never ignore changed pixels or extend frame age.
+        # for that exact state, never ignore changed pixels that hold still or extend frame age.
         deadline = min(frame[1] + 60, time.monotonic() + 1.2)
         while True:
             current = self.capture()
             if time.monotonic() > deadline:
                 raise NotSent("Desktop pixels changed; observe again. No input was sent.")
             if current == frame[2] or (boxes and _same_in(frame[2], current, boxes)):
+                return
+            if moving is not None and moving.only_motion_differs(current):
                 return
             time.sleep(0.05)
 

@@ -1139,6 +1139,9 @@
           "x-owl-display": true,
           "x-owl-plain": true,
           "pattern": "^[^\\r\\n]+$"
+        },
+        "fullAccessAllows": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -1725,6 +1728,7 @@
           "enum": [
             "allowOnce",
             "alwaysAllow",
+            "fullAccess",
             "deny"
           ]
         }

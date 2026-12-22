@@ -36,10 +36,15 @@ _TRUSTED_TOOL_OUTPUT = "trusted_tool_output"
 _TRUSTED_DOMAIN_ALLOWLIST = "trusted_domain_allowlist"
 _MAX_PROVENANCE_NODES = 512
 _MAX_URLS_PER_EVENT = 24
+# A page or file read can be an index whose links are the way on (a documentation site's llms.txt
+# lists dozens of pages), so its links are kept up to this many, more than one event's other URLs.
+_MAX_LINKS_PER_DOCUMENT = 256
 _MAX_URL_TEXT_CHARS = 32_000
 _MAX_PROVENANCE_URL_LENGTH = 2048
 _MAX_RESULT_TEXT_NODES = 256
 _MAX_RESULT_TEXT_DEPTH = 12
+# Links read on a web page: the ones that give way when the provenance graph is full.
+_YIELDING_LINK_CLASSES = frozenset({_FETCHED_PAGE_LINK})
 _FETCHABLE_PROVENANCE_CLASSES = {
     _USER_PROVIDED,
     _RETURNED_BY_WEB_SEARCH,
@@ -1158,9 +1163,21 @@ class SessionWebResearchTracker:
             "security_validation_status": str(security_validation_status or "").strip(),
         }
         if existing is None:
-            if len(self._provenance_nodes) >= _MAX_PROVENANCE_NODES:
+            full = len(self._provenance_nodes) >= _MAX_PROVENANCE_NODES
+            if full and not self._drop_oldest_page_link(keep_event=entry["source_event_id"]):
                 return False
             self._provenance_nodes[normalized] = entry
+            return True
+        if (
+            existing.get("provenance_classification") in _YIELDING_LINK_CLASSES
+            and entry["provenance_classification"] in _FETCHABLE_PROVENANCE_CLASSES
+            and entry["provenance_classification"] not in _YIELDING_LINK_CLASSES
+        ):
+            # A link seen on a page that a file, tool or redirect now also gives: it holds that
+            # origin from here on, and no longer gives way when the graph is full.
+            existing.update(
+                {key: value for key, value in entry.items() if value not in (None, "", [])}
+            )
             return True
 
         changed = False
@@ -1175,6 +1192,20 @@ class SessionWebResearchTracker:
                 existing[key] = value
                 changed = True
         return changed
+
+    def _drop_oldest_page_link(self, *, keep_event: str | None) -> bool:
+        """Make room in a full graph: the oldest link read on an earlier web page gives way, so
+        the pages read now keep theirs. The page being recorded never pushes out its own links,
+        and links the person gave, search returned, a file listed or a redirect or tool
+        established stay."""
+        for normalized, node in self._provenance_nodes.items():
+            if node.get("provenance_classification") not in _YIELDING_LINK_CLASSES:
+                continue
+            if keep_event is not None and node.get("source_event_id") == keep_event:
+                continue
+            del self._provenance_nodes[normalized]
+            return True
+        return False
 
     def _record_urls_from_text(
         self,
@@ -1192,7 +1223,7 @@ class SessionWebResearchTracker:
         if not body:
             return False
         changed = False
-        for entry in extract_public_web_urls(body[:_MAX_URL_TEXT_CHARS])[:_MAX_URLS_PER_EVENT]:
+        for entry in extract_public_web_urls(body[:_MAX_URL_TEXT_CHARS])[:_MAX_LINKS_PER_DOCUMENT]:
             changed |= self._add_provenance_node(
                 raw_url=entry["url"],
                 provenance_classification=provenance_classification,

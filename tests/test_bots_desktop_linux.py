@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import subprocess
@@ -283,6 +284,7 @@ class _FakeX11:
         self.XStringToKeysym = lambda _name: 1
 
 
+@functools.cache
 def _screen(*marks):
     """A desktop-sized screen image with small squares painted at ``marks``."""
     import io
@@ -338,6 +340,127 @@ def test_without_a_front_window_to_tell_the_whole_screen_must_match(worker, monk
     worker.capture = lambda: _screen((1240, 780))
     with pytest.raises(Rejected, match="pixels changed"):
         worker.dispatch("key", {"frame_id": "frame", "keys": ["Return"]})
+    assert worker.calls == []
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """Time that passes only while the worker waits."""
+    now = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
+    return now
+
+
+def _showing(worker, *screens):
+    """The worker's screen shows ``screens`` one capture after another, over and over."""
+    import itertools
+
+    frames = itertools.cycle(screens)
+    worker.capture = lambda: next(frames)
+
+
+def _meter(place, *still):
+    """A screen with something that keeps moving just above (300, 200): a mark that sits at
+    another ``place`` (0 to 12) at every moment; and marks that hold still at ``still``."""
+    return _screen((292 + place, 176), *still)
+
+
+# Where the moving thing was while the owl looked, and where it is at later moments: never
+# in a place the look caught, as with anything that really moves.
+LOOKED, LATER = (0, 3, 6, 9, 12), (5, 10, 2, 8)
+
+
+def test_a_look_notes_where_the_screen_kept_moving(worker, clock):
+    _showing(worker, *(_meter(place) for place in LOOKED))
+    look = Computer.observe(worker)
+    frame_id, moved = worker.moved
+    assert frame_id == look["frame_id"] == worker.frame[0]
+    left, top, right, bottom = moved.getbbox()
+    # Only where the mark was in its samples: nothing of the still screen around it.
+    assert 292 <= left and right <= 292 + 12 + 6 and (top, bottom) == (176, 182)
+    # A screen that held still while it was looked at has nothing to note.
+    _showing(worker, _screen((640, 400)))
+    Computer.observe(worker)
+    assert worker.moved is None
+
+
+@pytest.mark.parametrize("operation", ["click", "key", "type"])
+def test_a_step_beside_what_keeps_moving_goes(worker, clock, monkeypatch, operation):
+    """A video, a sound meter or a spinner never shows the same pixels twice. A step where one
+    keeps moving is not held for that: everything that holds still is as the owl saw it."""
+    monkeypatch.setattr("ctypes.CDLL", lambda _name: _FakeX11())
+    worker.focus_area = lambda: (0, 0, 1280, 760)
+    arguments = {
+        "click": {"x": 300, "y": 200},
+        "key": {"keys": ["Return"]},
+        "type": {"text": "Καλημέρα σε όλους"},
+    }[operation]
+    _showing(worker, *(_meter(place) for place in LOOKED))
+    look = Computer.observe(worker)
+    # The owl thought for a while; the thing is somewhere else in its movement now.
+    _showing(worker, *(_meter(place) for place in LATER))
+    began = clock[0]
+    result = worker.dispatch(operation, {"frame_id": look["frame_id"], **arguments})
+    assert result["dispatched"] and worker.calls
+    assert clock[0] - began < 0.11  # two captures tell that it moves: no long wait
+
+
+@pytest.mark.parametrize(
+    ("later", "changed"),
+    [
+        # Beside the moving thing, where the click acts: a label that changed.
+        (LATER, (310, 205)),
+        # In the place that moved at the look, where the thing no longer moves.
+        ((1, 4), (310, 176)),
+    ],
+)
+def test_a_change_that_holds_still_stops_a_step_also_beside_what_moves(
+    worker, clock, later, changed
+):
+    _showing(worker, *(_meter(place) for place in LOOKED))
+    look = Computer.observe(worker)
+    # The thing still moves, and something else there is no longer what the owl saw.
+    _showing(worker, *(_meter(place, changed) for place in later))
+    with pytest.raises(Rejected, match="pixels changed"):
+        worker.dispatch("click", {"frame_id": look["frame_id"], "x": 300, "y": 200})
+    assert worker.calls == []
+
+
+def test_what_moved_at_the_look_and_now_holds_still_changed_stops_the_step(worker, clock):
+    """A loading placeholder that became a button, a video a dialog now covers: it moved when
+    the owl looked, and what is there now holds still and is something else."""
+    _showing(worker, *(_meter(place) for place in LOOKED))
+    look = Computer.observe(worker)
+    _showing(worker, _screen((290, 174), (296, 174), (302, 178)))
+    with pytest.raises(Rejected, match="pixels changed"):
+        worker.dispatch("click", {"frame_id": look["frame_id"], "x": 300, "y": 200})
+    assert worker.calls == []
+
+
+def test_motion_the_look_did_not_see_stops_the_step_and_a_new_look_lets_it_go(worker, clock):
+    # The screen held still while the owl looked; then something there started to move.
+    _showing(worker, _meter(0))
+    look = Computer.observe(worker)
+    _showing(worker, *(_meter(place) for place in LATER))
+    with pytest.raises(Rejected, match="pixels changed"):
+        worker.dispatch("click", {"frame_id": look["frame_id"], "x": 300, "y": 200})
+    assert worker.calls == []
+    # The owl looks again, as the refusal says: now the movement is part of what it saw.
+    _showing(worker, *(_meter(place) for place in LOOKED))
+    look = Computer.observe(worker)
+    _showing(worker, *(_meter(place) for place in LATER))
+    result = worker.dispatch("click", {"frame_id": look["frame_id"], "x": 300, "y": 200})
+    assert result["dispatched"] and ("move", 300, 200) in worker.calls
+
+
+def test_movement_away_from_where_the_look_saw_it_stops_the_step(worker, clock):
+    _showing(worker, *(_meter(place) for place in LOOKED))
+    look = Computer.observe(worker)
+    # Something else moves now, in another part of what the click acts on.
+    _showing(worker, *(_meter(place, (318 + place, 222)) for place in LATER))
+    with pytest.raises(Rejected, match="pixels changed"):
+        worker.dispatch("click", {"frame_id": look["frame_id"], "x": 300, "y": 200})
     assert worker.calls == []
 
 

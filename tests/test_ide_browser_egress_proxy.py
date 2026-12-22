@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from alysis_code.ide import browser_egress_proxy as egress_proxy
 from alysis_code.ide.browser_egress_proxy import (
     BrowserEgressProxy,
     BrowserEgressProxyCleanupError,
@@ -547,6 +548,428 @@ def test_byte_limit_closes_connect_tunnel_without_forwarding_oversized_chunk() -
         client.close()
 
 
+def _open_tunnel(
+    proxy: BrowserEgressProxy, dialer: RecordingDialer
+) -> tuple[socket.socket, socket.socket]:
+    client = _connect(proxy)
+    client.sendall(b"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n")
+    assert _receive_until(client, b"\r\n\r\n").startswith(b"HTTP/1.1 200")
+    assert dialer.called.wait(1.0)
+    return client, dialer.peers[-1]
+
+
+def _carry_for(client: socket.socket, peer: socket.socket, seconds: float) -> float:
+    """Keep the tunnel busy both ways; how long it carried data before it was closed."""
+    started = time.monotonic()
+    while time.monotonic() - started < seconds:
+        try:
+            client.sendall(b"u")
+            if peer.recv(1) != b"u":
+                break
+            peer.sendall(b"d")
+            if client.recv(1) != b"d":
+                break
+        except OSError:
+            break
+        time.sleep(0.05)
+    return time.monotonic() - started
+
+
+def test_a_tunnel_with_no_lifetime_allowance_lives_while_it_carries_data() -> None:
+    # A counted lifetime cuts a tunnel that is still in use, as a call's media would be.
+    counted = BrowserEgressProxyLimits(connection_lifetime_seconds=0.4, idle_timeout_seconds=0.3)
+    dialer = RecordingDialer()
+    with BrowserEgressProxy(limits=counted, resolver=_public_resolver, dialer=dialer) as proxy:
+        client, peer = _open_tunnel(proxy, dialer)
+        assert _carry_for(client, peer, 1.5) < 1.0
+        client.close()
+
+    open_ended = BrowserEgressProxyLimits(
+        connection_lifetime_seconds=None, idle_timeout_seconds=0.3
+    )
+    dialer = RecordingDialer()
+    with BrowserEgressProxy(limits=open_ended, resolver=_public_resolver, dialer=dialer) as proxy:
+        client, peer = _open_tunnel(proxy, dialer)
+        assert _carry_for(client, peer, 1.5) >= 1.5
+        # Still open after several idle allowances' worth of use; a quiet tunnel still goes.
+        client.sendall(b"last")
+        assert peer.recv(4) == b"last"
+        client.settimeout(2.0)
+        assert client.recv(1) == b""
+        client.close()
+
+
+def test_a_tunnel_with_no_byte_allowance_carries_what_a_counted_one_refuses() -> None:
+    payload = b"m" * (64 * 1024)
+
+    def carried(limits: BrowserEgressProxyLimits) -> int:
+        """Bytes that reach the far end of a tunnel offered eight payloads."""
+        dialer = RecordingDialer()
+        received = 0
+        with BrowserEgressProxy(limits=limits, resolver=_public_resolver, dialer=dialer) as proxy:
+            client, peer = _open_tunnel(proxy, dialer)
+            try:
+                for _ in range(8):
+                    client.sendall(payload)
+                    wanted = received + len(payload)
+                    while received < wanted:
+                        chunk = peer.recv(len(payload))
+                        if not chunk:
+                            return received
+                        received += len(chunk)
+            except OSError:
+                return received
+            finally:
+                client.close()
+        return received
+
+    counted = BrowserEgressProxyLimits(
+        max_bytes_per_connection=128 * 1024, max_bytes_total=128 * 1024
+    )
+    assert carried(counted) <= 128 * 1024
+    uncounted = BrowserEgressProxyLimits(max_bytes_per_connection=None, max_bytes_total=None)
+    assert carried(uncounted) == 8 * len(payload)
+    # A session allowance alone still holds when single connections are not counted.
+    session_only = BrowserEgressProxyLimits(
+        max_bytes_per_connection=None, max_bytes_total=128 * 1024
+    )
+    assert carried(session_only) <= 128 * 1024
+
+
+def test_requests_for_more_hosts_than_may_be_looked_up_at_once_wait_their_turn() -> None:
+    looking = threading.Semaphore(0)
+    together: list[int] = []
+    active = 0
+    guard = threading.Lock()
+
+    def slow_resolver(_host: str, _port: int) -> Iterable[str]:
+        nonlocal active
+        with guard:
+            active += 1
+            together.append(active)
+        looking.release()
+        time.sleep(0.05)
+        with guard:
+            active -= 1
+        return (_PUBLIC_V4,)
+
+    limits = BrowserEgressProxyLimits(max_resolutions=2, dns_timeout_seconds=5.0)
+    dialer = RecordingDialer()
+    answers: list[bytes] = []
+
+    def ask(index: int) -> None:
+        # Names in several scripts: each is its own host to look up.
+        host = ("παράδειγμα", "例え", "example")[index % 3].encode("idna").decode("ascii")
+        answers.append(
+            _request(
+                proxy,
+                f"CONNECT {host}{index}.test:443 HTTP/1.1\r\nHost: {host}{index}.test:443\r\n\r\n".encode(),
+            )
+        )
+
+    with BrowserEgressProxy(limits=limits, resolver=slow_resolver, dialer=dialer) as proxy:
+        askers = [threading.Thread(target=ask, args=(index,)) for index in range(12)]
+        for asker in askers:
+            asker.start()
+        for asker in askers:
+            asker.join(timeout=10)
+    # Every request was served, and never more lookups ran together than allowed.
+    assert len(answers) == 12
+    assert all(answer.startswith(b"HTTP/1.1 200") for answer in answers)
+    assert max(together) == 2
+
+
+def test_a_request_that_cannot_get_a_lookup_turn_in_time_is_refused_plainly() -> None:
+    release = threading.Event()
+
+    def stuck_resolver(_host: str, _port: int) -> Iterable[str]:
+        release.wait(5.0)
+        return (_PUBLIC_V4,)
+
+    limits = BrowserEgressProxyLimits(max_resolutions=1, dns_timeout_seconds=0.3)
+    with BrowserEgressProxy(
+        limits=limits, resolver=stuck_resolver, dialer=RecordingDialer()
+    ) as proxy:
+        first = _connect(proxy)
+        first.sendall(b"CONNECT one.test:443 HTTP/1.1\r\nHost: one.test:443\r\n\r\n")
+        time.sleep(0.05)
+        started = time.monotonic()
+        second = _request(proxy, b"CONNECT two.test:443 HTTP/1.1\r\nHost: two.test:443\r\n\r\n")
+        waited = time.monotonic() - started
+        release.set()
+        first.close()
+    assert second.startswith(b"HTTP/1.1 503")
+    assert 0.2 <= waited < 2.0
+
+
+def test_a_quiet_tunnel_rests_and_still_carries_data_and_closes_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from alysis_code.ide import browser_egress_proxy as proxy_module
+
+    waits: list[float] = []
+    real_select = proxy_module.select.select
+
+    def counting_select(readable, writable, exceptional, timeout=None):
+        waits.append(timeout)
+        return real_select(readable, writable, exceptional, timeout)
+
+    monkeypatch.setattr(proxy_module.select, "select", counting_select)
+    dialer = RecordingDialer()
+    proxy = BrowserEgressProxy(resolver=_public_resolver, dialer=dialer).start()
+    client, peer = _open_tunnel(proxy, dialer)
+    waits.clear()
+    time.sleep(1.2)
+    # A browser holds hundreds of quiet connections: each relay rests instead of spinning.
+    assert len(waits) <= 3
+    # Rest costs nothing when there is something to carry...
+    started = time.monotonic()
+    client.sendall(b"ping")
+    assert peer.recv(4) == b"ping"
+    peer.sendall(b"pong")
+    assert client.recv(4) == b"pong"
+    assert time.monotonic() - started < 0.5
+    # ...or when the proxy shuts down.
+    started = time.monotonic()
+    proxy.close(timeout=1.0)
+    assert time.monotonic() - started < 0.5
+    assert client.recv(1) == b""
+    client.close()
+    with proxy._lock:  # noqa: SLF001
+        assert not proxy._workers  # noqa: SLF001
+
+
+def test_only_the_lifetime_and_byte_allowances_can_be_absent() -> None:
+    from alysis_code.ide.browser_egress_proxy import BrowserEgressProxyLimitError
+
+    BrowserEgressProxyLimits(
+        connection_lifetime_seconds=None, max_bytes_per_connection=None, max_bytes_total=None
+    )
+    for absent in ("idle_timeout_seconds", "connect_timeout_seconds", "max_connections"):
+        with pytest.raises(BrowserEgressProxyLimitError):
+            BrowserEgressProxyLimits(**{absent: None})
+    with pytest.raises(BrowserEgressProxyLimitError):
+        BrowserEgressProxyLimits(max_bytes_per_connection=4096, max_bytes_total=2048)
+    with pytest.raises(BrowserEgressProxyLimitError):
+        BrowserEgressProxyLimits(max_connections=1025)
+
+
+_OTHER_V6 = ("2606:4700:4700::1111", "2001:4860:4860::8888")
+
+
+class PacedDialer:
+    """Addresses that connect after a set time, refuse at once (``OSError``), or never answer
+    (``None``: the dial waits for its own allowance or for ``release``)."""
+
+    def __init__(self, behaviour: dict[str, float | type[OSError] | None]) -> None:
+        self._behaviour = behaviour
+        self._started = time.monotonic()
+        self.calls: list[tuple[str, float]] = []
+        self.peers: dict[str, socket.socket] = {}
+        self.release = threading.Event()
+
+    def __call__(self, address: str, _port: int, timeout: float) -> socket.socket:
+        self.calls.append((address, time.monotonic() - self._started))
+        answer = self._behaviour[address]
+        if answer is None:
+            self.release.wait(timeout)
+            raise TimeoutError
+        if isinstance(answer, type):
+            raise answer("refused")
+        self.release.wait(answer)
+        local, peer = socket.socketpair()
+        peer.settimeout(1.0)
+        self.peers[address] = peer
+        return local
+
+    @property
+    def addresses(self) -> list[str]:
+        return [address for address, _ in self.calls]
+
+
+def _tunnel_through(
+    answers: tuple[str, ...],
+    dialer: PacedDialer,
+    *,
+    limits: BrowserEgressProxyLimits | None = None,
+) -> tuple[bytes, float]:
+    """Ask for one tunnel to a host with these addresses: the answer and how long it took."""
+    options = {} if limits is None else {"limits": limits}
+    with BrowserEgressProxy(
+        resolver=lambda _host, _port: answers, dialer=dialer, **options
+    ) as proxy:
+        try:
+            with socket.create_connection((proxy.host, proxy.port), timeout=10.0) as client:
+                client.settimeout(10.0)
+                started = time.monotonic()
+                client.sendall(
+                    b"CONNECT two-homes.test:443 HTTP/1.1\r\nHost: two-homes.test:443\r\n\r\n"
+                )
+                answer = _receive_until(client, b"\r\n\r\n")
+                return answer, time.monotonic() - started
+        finally:
+            dialer.release.set()
+
+
+@pytest.mark.parametrize(
+    ("silent", "working"),
+    [(_PUBLIC_V6, _PUBLIC_V4), (_PUBLIC_V4, _PUBLIC_V6)],
+    ids=["ipv6-never-answers", "ipv4-never-answers"],
+)
+def test_a_host_is_reached_at_its_next_address_when_the_first_never_answers(
+    silent: str, working: str
+) -> None:
+    dialer = PacedDialer({silent: None, working: 0.0})
+
+    answer, seconds = _tunnel_through((silent, working), dialer)
+
+    assert answer.startswith(b"HTTP/1.1 200")
+    assert dialer.addresses == [silent, working]
+    # A fraction of the five seconds a connection may take, not all of them.
+    assert seconds < 2.0
+
+
+def test_an_address_that_refuses_is_followed_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(egress_proxy, "_CONNECT_ATTEMPT_DELAY_SECONDS", 4.0)
+    dialer = PacedDialer({_PUBLIC_V6: ConnectionRefusedError, _PUBLIC_V4: 0.0})
+
+    answer, seconds = _tunnel_through((_PUBLIC_V6, _PUBLIC_V4), dialer)
+
+    assert answer.startswith(b"HTTP/1.1 200")
+    assert dialer.addresses == [_PUBLIC_V6, _PUBLIC_V4]
+    assert seconds < 2.0
+
+
+def test_an_address_that_answers_in_time_is_the_only_one_tried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(egress_proxy, "_CONNECT_ATTEMPT_DELAY_SECONDS", 4.0)
+    dialer = PacedDialer({_PUBLIC_V4: 0.0, _PUBLIC_V6: 0.0})
+
+    answer, _seconds = _tunnel_through((_PUBLIC_V4, _PUBLIC_V6), dialer)
+
+    assert answer.startswith(b"HTTP/1.1 200")
+    assert dialer.addresses == [_PUBLIC_V4]
+
+
+def test_only_the_first_connection_is_kept_when_two_addresses_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(egress_proxy, "_CONNECT_ATTEMPT_DELAY_SECONDS", 0.05)
+    dialer = PacedDialer({_PUBLIC_V6: 0.6, _PUBLIC_V4: 0.0})
+    with BrowserEgressProxy(
+        resolver=lambda _host, _port: (_PUBLIC_V6, _PUBLIC_V4), dialer=dialer
+    ) as proxy:
+        with _connect(proxy) as client:
+            client.sendall(
+                b"CONNECT two-homes.test:443 HTTP/1.1\r\nHost: two-homes.test:443\r\n\r\n"
+            )
+            assert _receive_until(client, b"\r\n\r\n").startswith(b"HTTP/1.1 200")
+            client.sendall(b"hello")
+            assert dialer.peers[_PUBLIC_V4].recv(5) == b"hello"
+            # The slower address connects after all; nothing may be left open to it.
+            deadline = time.monotonic() + 2.0
+            while _PUBLIC_V6 not in dialer.peers and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert dialer.peers[_PUBLIC_V6].recv(1) == b""
+            # The tunnel that was kept still carries data.
+            dialer.peers[_PUBLIC_V4].sendall(b"world")
+            assert client.recv(5) == b"world"
+    assert dialer.addresses == [_PUBLIC_V6, _PUBLIC_V4]
+
+
+def test_a_host_none_of_whose_addresses_answer_is_refused_when_the_allowance_ends() -> None:
+    limits = BrowserEgressProxyLimits(connect_timeout_seconds=0.4)
+    dialer = PacedDialer({_PUBLIC_V6: None, _PUBLIC_V4: None})
+
+    answer, seconds = _tunnel_through((_PUBLIC_V6, _PUBLIC_V4), dialer, limits=limits)
+
+    assert answer.startswith(b"HTTP/1.1 502")
+    assert dialer.addresses == [_PUBLIC_V6, _PUBLIC_V4]
+    assert 0.35 <= seconds < 2.0
+
+
+def test_a_host_all_of_whose_addresses_refuse_is_refused_without_waiting() -> None:
+    dialer = PacedDialer({_PUBLIC_V6: ConnectionRefusedError, _PUBLIC_V4: OSError})
+
+    answer, seconds = _tunnel_through((_PUBLIC_V6, _PUBLIC_V4), dialer)
+
+    assert answer.startswith(b"HTTP/1.1 502")
+    assert dialer.addresses == [_PUBLIC_V6, _PUBLIC_V4]
+    assert seconds < 2.0
+
+
+@pytest.mark.parametrize("silent_family_first", [True, False])
+def test_address_families_take_turns_so_one_silent_family_costs_one_step(
+    monkeypatch: pytest.MonkeyPatch, silent_family_first: bool
+) -> None:
+    monkeypatch.setattr(egress_proxy, "_CONNECT_ATTEMPT_DELAY_SECONDS", 0.05)
+    silent = (_PUBLIC_V6, *_OTHER_V6)
+    answers = (*silent, _PUBLIC_V4) if silent_family_first else (_PUBLIC_V4, *silent)
+    dialer = PacedDialer({**dict.fromkeys(silent), _PUBLIC_V4: 0.0})
+
+    answer, _seconds = _tunnel_through(answers, dialer)
+
+    assert answer.startswith(b"HTTP/1.1 200")
+    expected = [_PUBLIC_V6, _PUBLIC_V4] if silent_family_first else [_PUBLIC_V4]
+    assert dialer.addresses == expected
+
+
+@pytest.mark.parametrize("system_order", [(_PUBLIC_V6, _PUBLIC_V4), (_PUBLIC_V4, _PUBLIC_V6)])
+def test_a_hosts_addresses_are_tried_in_the_order_the_system_prefers(
+    monkeypatch: pytest.MonkeyPatch, system_order: tuple[str, str]
+) -> None:
+    real_getaddrinfo = socket.getaddrinfo
+
+    def getaddrinfo(host, port, *args, **kwargs):
+        if host != "two-homes.test":
+            return real_getaddrinfo(host, port, *args, **kwargs)
+        answers = []
+        for address in system_order:
+            v6 = ":" in address
+            family = socket.AF_INET6 if v6 else socket.AF_INET
+            target = (address, port, 0, 0) if v6 else (address, port)
+            # The system lists an address once per kind of socket.
+            answers += [(family, socket.SOCK_STREAM, 6, "", target)] * 2
+        return answers
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(egress_proxy, "_CONNECT_ATTEMPT_DELAY_SECONDS", 4.0)
+    dialer = PacedDialer({_PUBLIC_V6: 0.0, _PUBLIC_V4: 0.0})
+    with BrowserEgressProxy(dialer=dialer) as proxy:
+        answer = _request(
+            proxy, b"CONNECT two-homes.test:443 HTTP/1.1\r\nHost: two-homes.test:443\r\n\r\n"
+        )
+
+    assert answer.startswith(b"HTTP/1.1 200")
+    assert dialer.addresses == [system_order[0]]
+
+
+def test_a_real_connection_follows_an_address_that_refuses() -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(2.0)
+        port = listener.getsockname()[1]
+        # Nothing listens on this port over IPv6, so that address fails and IPv4 follows.
+        with BrowserEgressProxy(
+            allow_local_destinations=True,
+            local_destinations_loopback_only=True,
+            resolver=lambda _host, _port: ("::1", "127.0.0.1"),
+        ) as proxy:
+            with _connect(proxy) as client:
+                request = f"CONNECT near.test:{port} HTTP/1.1\r\nHost: near.test:{port}\r\n\r\n"
+                client.sendall(request.encode())
+                assert _receive_until(client, b"\r\n\r\n").startswith(b"HTTP/1.1 200")
+                upstream, _peer = listener.accept()
+                with upstream:
+                    upstream.settimeout(2.0)
+                    client.sendall(b"hello")
+                    assert upstream.recv(5) == b"hello"
+                    upstream.sendall(b"world")
+                    assert client.recv(5) == b"world"
+
+
 def test_shutdown_abandons_blocked_injected_dial_and_closes_late_socket() -> None:
     entered = threading.Event()
     release = threading.Event()
@@ -571,7 +994,7 @@ def test_shutdown_abandons_blocked_injected_dial_and_closes_late_socket() -> Non
         proxy.close(timeout=0.05)
     assert not proxy.healthy
     with proxy._lock:  # noqa: SLF001 - verifies the late helper remains owned
-        assert proxy._workers  # noqa: SLF001
+        # The request itself ends as soon as it sees the shutdown; its dial is what lingers.
         assert all(item.fileno() < 0 for item in proxy._active_sockets)  # noqa: SLF001
         assert proxy._helpers  # noqa: SLF001
     release.set()

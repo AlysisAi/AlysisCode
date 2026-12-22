@@ -55,7 +55,7 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 
 from ..branding import canonical_user_data_dir, env_get
 from ..command_text import command_text
-from .browser_egress_proxy import BrowserEgressProxy
+from .browser_egress_proxy import BrowserEgressProxy, BrowserEgressProxyLimits
 from .browser_observation import _entry_form, _fold, _fold_marks, redact_form_secrets
 from .browser_profiles import BrowserProfileLease
 from .protocol import redact_secrets
@@ -145,6 +145,30 @@ _DOM_SNAPSHOT_PARAMS: Mapping[str, Any] = {
     "includeDOMRects": False,
     "includeBlendedBackgroundColors": False,
     "includeTextColorOpacities": False,
+}
+# Elements whose text is program or style source (or, with scripting on, markup the page set
+# aside): HTML and SVG never show it unless a style sheet lays the element out.
+_UNSHOWN_TEXT_ELEMENTS = frozenset({"script", "style", "noscript"})
+# DOM snapshot fields that hold only numbers (node and document indexes, node types, the
+# browser's node ids, geometry), never indexes into the snapshot's string table. In every other
+# field a number may name a string (_string_indexes), so a field a later browser adds keeps
+# its strings.
+_DOM_NUMBER_FIELDS: Mapping[str, frozenset[str]] = {
+    "document": frozenset(
+        {"scrollOffsetX", "scrollOffsetY", "contentWidth", "contentHeight", "textBoxes"}
+    ),
+    "nodes": frozenset({"parentIndex", "nodeType", "backendNodeId", "contentDocumentIndex"}),
+    "layout": frozenset(
+        {
+            "nodeIndex",
+            "bounds",
+            "paintOrders",
+            "offsetRects",
+            "scrollRects",
+            "clientRects",
+            "textColorOpacities",
+        }
+    ),
 }
 _ISOLATED_WORLD = "alysis-actions"
 _CHANGED_ELEMENT = "Observed browser element changed; take a fresh snapshot."
@@ -328,6 +352,10 @@ AddressResolver: TypeAlias = Callable[[str, int], Iterable[str]]
 EgressProxyFactory: TypeAlias = Callable[..., BrowserEgressProxy]
 PreviewUrlProvider: TypeAlias = Callable[[], Iterable[str]]
 OwnedPreviewOriginAllowed: TypeAlias = Callable[[str, str, int], bool]
+# Chooses the loopback port a desktop browser serves DevTools on.
+DevToolsPortChooser: TypeAlias = Callable[[], int]
+# The browser-level DevTools path the launched browser serves on that port; None until it is up.
+DevToolsEndpointProbe: TypeAlias = Callable[[int, "ProcessHandle"], str | None]
 
 _OWNER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$")
 _SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{20,64}$")
@@ -335,7 +363,22 @@ _DEVTOOLS_PATH_RE = re.compile(r"^/devtools/browser/[A-Za-z0-9._-]{1,160}$")
 _SELECTOR_MAX_CHARS = 2_000
 _TYPE_MAX_CHARS = 100_000
 _URL_MAX_CHARS = 8_192
+# A desktop browser stays open for days and is used the way a person uses one: calls that
+# last hours, streams, long downloads. Its connections live while they carry data and its
+# bytes are not counted; every connection is still checked for where it goes. The idle
+# allowance is the one a cloud network path itself commonly gives a quiet connection, and
+# the connection count covers Chromium's page and WebSocket socket pools at their own caps.
+# A page's hosts are looked up side by side, as a browser on its own would.
+_DESKTOP_EGRESS_LIMITS = BrowserEgressProxyLimits(
+    max_connections=512,
+    max_resolutions=16,
+    idle_timeout_seconds=240.0,
+    connection_lifetime_seconds=None,
+    max_bytes_per_connection=None,
+    max_bytes_total=None,
+)
 _ACTIVE_PORT_MAX_BYTES = 1_024
+_DEVTOOLS_VERSION_MAX_BYTES = 8_192
 _MAX_SITE_COOKIES = 10_000
 _MAX_SITE_ORIGINS = 1_000
 _MAX_JSON_BYTES_HARD = 8 * 1024 * 1024
@@ -422,6 +465,11 @@ class BrowserControlError(BrowserError):
 
 class BrowserStaleFrameError(BrowserControlError):
     """No input was sent because the observed visual frame is no longer current."""
+
+
+class BrowserPointInFrameError(BrowserControlError):
+    """No click was sent because its point lies in another website's frame or a plugin, not in
+    a document of the page's own."""
 
 
 class BrowserTargetNotReadyError(BrowserControlError):
@@ -526,6 +574,11 @@ class CdpTransport(Protocol):
     navigation.  This is stronger than validating only the initial URL and
     prevents redirect-based access to loopback/private services.
 
+    With ``pause_requests=False`` (``ManagedBrowserConfig.pause_requests``) it must
+    pause no request or response: it validates the address it is given, tracks
+    pages, frames and popups as before, and leaves every later destination to the
+    session's egress proxy, which refuses the same destinations per connection.
+
     Implementations must also cap every inbound WebSocket frame and decoded
     command/event payload at 8 MiB, reject duplicate/unknown response ids, and
     interrupt pending calls on cancellation or timeout.  The service applies
@@ -556,6 +609,7 @@ class CdpTransport(Protocol):
         timeout: float,
         cancel: CancelCheck = None,
         root_target_id: str | None = None,
+        pause_requests: bool = True,
     ) -> Mapping[str, Any]: ...
 
     def drain_events(
@@ -655,8 +709,17 @@ class ManagedBrowserConfig:
     # How long input waits for its element to show, stop moving and be uncovered (for example
     # while a menu opens or a loading overlay fades) before it is refused with the reason.
     actionable_wait_seconds: float = 5.0
+    # Whether every request and response of a page is paused over CDP until the URL policy
+    # accepts its address. Trusted host option, never a model argument. The session's egress
+    # proxy refuses the same destinations for every connection the browser makes, so this is a
+    # second check of each address; it also keeps a page from non-web addresses. A browser inside
+    # a computer of its own, which holds nothing but that browser's own work, turns it off: its
+    # requests then leave unpaused, in the order and at the pace the browser itself gives them.
+    pause_requests: bool = True
 
     def __post_init__(self) -> None:
+        if not isinstance(self.pause_requests, bool):
+            raise BrowserValidationError("Browser request guard choice must be a boolean.")
         if self.linux_display is not None and (
             not isinstance(self.linux_display, str)
             or not re.fullmatch(r":[0-9]{1,5}(?:\.[0-9]{1,3})?", self.linux_display)
@@ -1107,6 +1170,8 @@ class ManagedBrowserService:
         clock: Callable[[], float] = time.time,
         monotonic: Callable[[], float] = time.monotonic,
         sleeper: Callable[[float], None] = time.sleep,
+        devtools_port: DevToolsPortChooser | None = None,
+        devtools_endpoint: DevToolsEndpointProbe | None = None,
     ) -> None:
         self._config = config or ManagedBrowserConfig()
         self._data_root = _prepare_data_root(
@@ -1123,6 +1188,8 @@ class ManagedBrowserService:
         self._transport_factory = transport_factory
         self._resolver = resolver
         self._egress_proxy_factory = egress_proxy_factory or BrowserEgressProxy
+        self._devtools_port = devtools_port or _free_loopback_port
+        self._devtools_endpoint = devtools_endpoint or _named_port_devtools_path
         self._clock = clock
         self._monotonic = monotonic
         self._sleep = sleeper
@@ -1188,10 +1255,20 @@ class ManagedBrowserService:
                 allow_local_destinations=bool(allow_local_destinations),
                 local_destinations_loopback_only=bool(local_destinations_loopback_only),
                 owned_preview_origin_allowed=owned_preview_origin_allowed,
+                **(
+                    {"limits": _DESKTOP_EGRESS_LIMITS}
+                    if self._config.linux_display is not None
+                    else {}
+                ),
             )
             egress_proxy.start()
             proxy_host, proxy_port = _validated_egress_proxy_endpoint(egress_proxy)
             egress_proxy.deny_endpoint(proxy_host, proxy_port)
+            # A browser on a desktop is an ordinary desktop browser: the person drives it by
+            # hand too. It serves DevTools on a port named here. Port 0 is for a browser that
+            # only a program drives, and Chromium marks every page of such a browser as
+            # automation-controlled.
+            devtools_port = self._devtools_port() if self._config.linux_display is not None else 0
             spec = BrowserLaunchSpec(
                 executable=executable.path,
                 arguments=_browser_arguments(
@@ -1199,6 +1276,7 @@ class ManagedBrowserService:
                     proxy_host,
                     proxy_port,
                     visible=self._config.linux_display is not None,
+                    devtools_port=devtools_port,
                     # A lasting profile keeps website storage, not Chromium's caches: they
                     # live with this session's own files and go when it closes.
                     cache_dir=artifact_dir / "browser-cache" if profile_lease is not None else None,
@@ -1221,7 +1299,9 @@ class ManagedBrowserService:
                 session_id=session_id,
                 process=process,
             )
-            websocket_url = self._wait_for_devtools_endpoint(profile_dir, process, cancel=cancel)
+            websocket_url = self._wait_for_devtools_endpoint(
+                profile_dir, process, cancel=cancel, port=devtools_port
+            )
             egress_proxy.deny_endpoint("127.0.0.1", _trusted_devtools_endpoint_port(websocket_url))
             transport = self._transport_factory.connect(
                 websocket_url,
@@ -1289,6 +1369,7 @@ class ManagedBrowserService:
                     timeout=self._config.operation_timeout_seconds,
                     cancel=cancel,
                     root_target_id=target_id,
+                    pause_requests=self._config.pause_requests,
                 )
             session = _BrowserSession(
                 session_id=session_id,
@@ -1392,6 +1473,7 @@ class ManagedBrowserService:
                 timeout=deadline,
                 cancel=cancel,
                 root_target_id=session.root_target_id,
+                pause_requests=self._config.pause_requests,
             )
             session.active_url = normalized
             return {
@@ -1861,7 +1943,7 @@ class ManagedBrowserService:
         return {
             "session_id": session.session_id,
             "kind": normalized_kind,
-            **_bounded_payload(raw, self._config.max_snapshot_bytes),
+            **_bounded_dom_snapshot(raw, self._config.max_snapshot_bytes),
         }
 
     def _frame_snapshots(
@@ -1913,7 +1995,7 @@ class ManagedBrowserService:
                     raise
                 omitted += 1
                 continue
-            bounded = _bounded_payload(raw, budget)
+            bounded = _bounded_dom_snapshot(raw, budget)
             if bounded["truncated"]:
                 omitted += 1
                 continue
@@ -1949,7 +2031,15 @@ class ManagedBrowserService:
         to another site's process when it navigates). A frame that is gone by the time its tree
         is asked for (:func:`_frame_gone`) is described with ``"unavailable": true`` and read no
         further; the main frame's tree and every other frame still come back. It is not counted
-        in ``omitted_frames``, which counts frames left out for the byte limit."""
+        in ``omitted_frames``, which counts frames left out for the byte limit.
+
+        A frame is a document of its own, so its tree says nothing about how the page around it
+        shows it. Chromium leaves an element a page hides out of that page's tree (not rendered,
+        made invisible, or hidden from assistive technology), and with it everything inside;
+        a frame's own tree stays whole all the same. So a frame is read only where the tree of
+        the frame around it holds the element it sits in. A frame the page hides, and every
+        frame inside it, is described with ``"shown": false`` and not read: the nodes hold what
+        the page presents, in every frame alike. It is not counted in ``omitted_frames``."""
         page = session.cdp_session_id
         limit = self._config.max_snapshot_bytes
 
@@ -2012,11 +2102,48 @@ class ManagedBrowserService:
         omitted = 0
         read: set[str] = set()
         departed: dict[str, dict[str, Any]] = {}  # frame id -> its description, marked gone
-        for cdp_session, frame in pending:
-            if frame["id"] in read:
+        # Each read frame: the session its document was read in, and the elements its tree
+        # holds. A frame is judged by the frame around it, so the outer ones are read first.
+        read_in = {frames[0]["id"]: page}
+        presented = {frames[0]["id"]: _presented_elements(whole.get("nodes"))}
+        hidden: dict[str, dict[str, Any]] = {}  # frame id -> its description, marked not shown
+        around = {frames[0]["id"]: None}
+        for _, frame in pending:
+            around.setdefault(frame["id"], frame["parent"])
+
+        def depth(item: tuple[str, Mapping[str, Any]]) -> int:
+            hops, outer = 0, item[1]["parent"]
+            while outer is not None and hops <= len(around):
+                hops, outer = hops + 1, around.get(outer)
+            return hops
+
+        def sits_hidden(frame: Mapping[str, Any]) -> bool:
+            """Whether the page hides ``frame``: the frame around it is hidden, or that frame's
+            tree does not hold the element this one sits in. A frame whose surroundings were
+            not read, or whose element can no longer be named, is read as before."""
+            outer = frame["parent"]
+            if outer in hidden:
+                return True
+            if outer not in read_in:
+                return False
+            try:
+                owner = call("DOM.getFrameOwner", {"frameId": frame["id"]}, read_in[outer])
+            except BrowserError as exc:
+                if not _frame_gone(exc):
+                    raise
+                return False  # gone or moved since it was listed: its own read says so
+            element = owner.get("backendNodeId")
+            return type(element) is int and element not in presented[outer]
+
+        for cdp_session, frame in sorted(pending, key=depth):
+            if frame["id"] in read or frame["id"] in hidden:
                 continue  # listed in two processes while it moved: read once, where it is now
             if used > limit or len(added) >= _MAX_FRAMES:
                 omitted += 1
+                continue
+            if sits_hidden(frame):
+                hidden[frame["id"]] = {**describe(frame), "shown": False}
+                departed.pop(frame["id"], None)
                 continue
             try:
                 raw = call("Accessibility.getFullAXTree", {"frameId": frame["id"]}, cdp_session)
@@ -2046,9 +2173,11 @@ class ManagedBrowserService:
             described.extend(description)
             added.append(len(frame_nodes))
             read.add(frame["id"])
+            read_in[frame["id"]] = cdp_session
+            presented[frame["id"]] = _presented_elements(raw.get("nodes"))
             departed.pop(frame["id"], None)
             used += size
-        for item in [*departed.values(), *unreached]:
+        for item in [*hidden.values(), *departed.values(), *unreached]:
             known = next(
                 (index for index, d in enumerate(described) if d["id"] == item["id"]), None
             )
@@ -2341,12 +2470,19 @@ class ManagedBrowserService:
         dialog_text: str | None = None,
         button: str = "left",
         click_count: int = 1,
+        own_page: bool = False,
     ) -> dict[str, Any]:
         """Click a point of the frame, once it still shows exactly what that frame showed.
 
         ``button`` ("left" or "right") and ``click_count`` (1 to 3) say how, as for
         :meth:`click`; the browser's own menu is kept closed. A middle click needs an element
-        (:meth:`click` checks that it is a link)."""
+        (:meth:`click` checks that it is a link).
+
+        ``own_page``: the click is sent only when Chromium's hit test puts the point in a
+        document of the page's own (the page, its same-origin frames and the blank or srcdoc
+        frames it made). A point in another website's frame or on a plugin raises
+        :class:`BrowserPointInFrameError` with nothing sent; an element there is reached by its
+        identity (:meth:`click`), where its frame is known."""
         session = self._owned_session(owner_id, session_id)
         if frame.owner_id != owner_id or frame.session_id != session_id:
             raise BrowserOwnershipError("Visual frame belongs to another browser.")
@@ -2361,6 +2497,8 @@ class ManagedBrowserService:
             raise BrowserValidationError(
                 "A middle click needs an observed link element; nothing was clicked."
             )
+        if type(own_page) is not bool:
+            raise BrowserValidationError("own_page is true or false.")
         answer = _dialog_answer(dialog, dialog_text)
         with self._operation(
             session, cancel=cancel, mutation=True, expected_generation=frame.command_generation
@@ -2390,6 +2528,10 @@ class ManagedBrowserService:
             with _Actions(
                 session, timeout=call_timeout, cancel=cancel, dialog=answer, report=True
             ) as act:
+                if own_page and not self._point_in_own_page(act, point_x, point_y):
+                    raise BrowserPointInFrameError(
+                        "That point is in another website's frame or a plugin; no click was sent."
+                    )
                 act.hold_file_choosers(act.page)
                 # Functions run on the page's main document (no element of it is addressed).
                 page = _Element(act.page, None, 0)
@@ -3053,6 +3195,42 @@ class ManagedBrowserService:
                     pending.append(node["contentDocument"])
         # The control's own label: the browser forwards the click to the control.
         return hit in labels
+
+    @staticmethod
+    def _point_in_own_page(act: _Actions, x: float, y: float) -> bool:
+        """Whether a click at this viewport point of the page lands in a document of the page's
+        own: the page itself, a frame of its origin, or a blank or srcdoc frame it made, with
+        every frame around it one of those too. Chromium's hit test decides, as for an element
+        (:meth:`_reaches`): page JavaScript cannot override it, and it fences only the instant
+        before dispatch. A frame in another process is seen as its iframe element; a frame of
+        another origin in this process as a node of that frame."""
+        viewport = act.call("Page.getLayoutMetrics", {}).get("cssVisualViewport")
+        hit = act.call(
+            "DOM.getNodeForLocation",
+            {
+                "x": round(x) + _page_offset(viewport, "pageX"),
+                "y": round(y) + _page_offset(viewport, "pageY"),
+                "includeUserAgentShadowDOM": False,
+                "ignorePointerEventsNone": False,
+            },
+        )
+        backend, frame_id = hit.get("backendNodeId"), hit.get("frameId")
+        if type(backend) is not int or backend <= 0 or not isinstance(frame_id, str):
+            return False
+        node = act.call("DOM.describeNode", {"backendNodeId": backend}).get("node")
+        name = node.get("nodeName") if isinstance(node, Mapping) else None
+        if not isinstance(name, str) or name.upper() in _EMBEDDING_ELEMENTS:
+            return False
+        frames = _frames_of(act.call("Page.getFrameTree", {}))
+        by_id = {frame["id"]: frame for frame in frames}
+        page, frame = frames[0], by_id.get(frame_id[:256])
+        for _ in frames:
+            if frame is None or frame is page:
+                break
+            if frame["origin"] != page["origin"] and frame["url"] not in _OWN_FRAME_URLS:
+                return False
+            frame = by_id.get(frame["parent"])
+        return frame is page
 
     @staticmethod
     def _hit(act: _Actions, cdp_session: str, x: int, y: int) -> object:
@@ -4621,8 +4799,11 @@ class ManagedBrowserService:
                 self._starting_by_owner[owner] = remaining
 
     def _wait_for_devtools_endpoint(
-        self, profile_dir: Path, process: ProcessHandle, *, cancel: CancelCheck
+        self, profile_dir: Path, process: ProcessHandle, *, cancel: CancelCheck, port: int = 0
     ) -> str:
+        """The browser's DevTools address. ``port`` 0: Chromium chose the port and wrote it
+        into the profile. A named ``port``: Chromium writes nothing, so the browser is asked
+        on that port once its own listener is up."""
         deadline = self._monotonic() + self._config.startup_timeout_seconds
         active_port = profile_dir / "DevToolsActivePort"
         while self._monotonic() < deadline:
@@ -4630,10 +4811,19 @@ class ManagedBrowserService:
             exit_code = process.poll()
             if exit_code is not None:
                 raise BrowserLaunchError("The managed browser exited before DevTools was ready.")
-            parsed = _read_active_port(active_port, profile_dir)
-            if parsed is not None:
-                port, browser_path = parsed
-                return f"ws://127.0.0.1:{port}{browser_path}"
+            if port:
+                browser_path = self._devtools_endpoint(port, process)
+                if browser_path is not None:
+                    if not _DEVTOOLS_PATH_RE.fullmatch(browser_path):
+                        raise BrowserSecurityError(
+                            "Managed browser DevTools endpoint is not trusted."
+                        )
+                    return f"ws://127.0.0.1:{port}{browser_path}"
+            else:
+                parsed = _read_active_port(active_port, profile_dir)
+                if parsed is not None:
+                    active, browser_path = parsed
+                    return f"ws://127.0.0.1:{active}{browser_path}"
             self._sleep(min(0.05, max(0.0, deadline - self._monotonic())))
         raise BrowserTimeoutError("The managed browser did not become ready in time.")
 
@@ -5366,6 +5556,13 @@ def cdp_frame_url(frame: Mapping[str, Any]) -> str | None:
     if fragment and not fragment.startswith("#"):
         return None
     return url + fragment
+
+
+# Elements that show a document or program of their own in the page: a point on one is not in
+# the page's document (its content is another process's frame, or a plugin).
+_EMBEDDING_ELEMENTS = frozenset({"IFRAME", "FRAME", "OBJECT", "EMBED", "FENCEDFRAME", "PORTAL"})
+# Frames a page makes for itself: they load nothing from elsewhere and have its origin.
+_OWN_FRAME_URLS = frozenset({"about:blank", "about:srcdoc"})
 
 
 def _frames_of(tree: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -6214,17 +6411,23 @@ def _browser_arguments(
     *,
     visible: bool = False,
     cache_dir: Path | None = None,
+    devtools_port: int = 0,
 ) -> tuple[str, ...]:
     """Chromium's command line. ``cache_dir``: where its disk caches (HTTP and code cache) go
     instead of the profile, for a profile that outlives the session: Chromium otherwise keeps
     them inside a ``--user-data-dir`` outside the usual config folder, where they would grow the
-    saved storage with every site visited."""
+    saved storage with every site visited. ``devtools_port``: the loopback port DevTools is
+    served on. 0 lets Chromium choose one and record it in the profile, which is the launch of
+    a browser only a program drives: Chromium then reports every page as automation-controlled
+    (``navigator.webdriver``). A named port is how an ordinary desktop browser is debugged."""
     if proxy_host != "127.0.0.1" or not 1 <= proxy_port <= 65_535:
         raise BrowserSecurityError("Managed browser egress proxy endpoint is not trusted.")
+    if isinstance(devtools_port, bool) or not 0 <= devtools_port <= 65_535:
+        raise BrowserSecurityError("Managed browser DevTools port is not valid.")
     return (
         *(("--ozone-platform=x11", "--start-maximized") if visible else ("--headless=new",)),
         "--remote-debugging-address=127.0.0.1",
-        "--remote-debugging-port=0",
+        f"--remote-debugging-port={devtools_port}",
         f"--user-data-dir={profile_dir}",
         *((f"--disk-cache-dir={cache_dir}",) if cache_dir is not None else ()),
         "--no-first-run",
@@ -6268,6 +6471,94 @@ def _sanitized_browser_environment(
         if not output.get("LC_ALL"):
             output["LC_CTYPE"] = "C.UTF-8"
     return output
+
+
+def _free_loopback_port() -> int:
+    """A loopback port nothing listens on right now, for a browser to serve DevTools on."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+def _named_port_devtools_path(port: int, process: ProcessHandle) -> str | None:
+    """The browser-level DevTools path the launched browser serves on its named loopback port.
+
+    None until that browser's own listener is up. Another program could take a named port
+    between choosing it and the browser binding it, so the listener must belong to the
+    launched browser's process tree before anything it says is believed.
+    """
+    if not _process_tree_listens_on_loopback(process.pid, port):
+        return None
+    try:
+        version = _read_devtools_version(port)
+    except (OSError, ValueError):
+        return None
+    try:
+        parsed = urlsplit(str(version.get("webSocketDebuggerUrl") or ""))
+        named = parsed.port
+    except ValueError as exc:
+        raise BrowserSecurityError("Managed browser DevTools endpoint is not trusted.") from exc
+    if (
+        parsed.scheme != "ws"
+        or parsed.hostname != "127.0.0.1"
+        or named != port
+        or not _DEVTOOLS_PATH_RE.fullmatch(parsed.path)
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise BrowserSecurityError("Managed browser DevTools endpoint is not trusted.")
+    return parsed.path
+
+
+def _process_tree_listens_on_loopback(process_id: int, port: int) -> bool:
+    """Whether the process, or one it started, holds the listening socket on 127.0.0.1:port."""
+    import psutil
+
+    try:
+        root = psutil.Process(process_id)
+        members = [root, *root.children(recursive=True)]
+    except psutil.Error:
+        return False
+    for member in members:
+        try:
+            connections = member.net_connections(kind="tcp")
+        except psutil.Error:
+            continue
+        for connection in connections:
+            local = connection.laddr
+            if (
+                connection.status == psutil.CONN_LISTEN
+                and local
+                and local.port == port
+                and local.ip == "127.0.0.1"
+            ):
+                return True
+    return False
+
+
+def _read_devtools_version(port: int) -> Mapping[str, Any]:
+    """What the DevTools listener on 127.0.0.1:port says about its browser (bounded, direct)."""
+    import http.client
+
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=1.0)
+    try:
+        connection.request("GET", "/json/version", headers={"Host": f"127.0.0.1:{port}"})
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ValueError("DevTools listener did not describe its browser.")
+        payload = response.read(_DEVTOOLS_VERSION_MAX_BYTES + 1)
+    except http.client.HTTPException as exc:
+        raise ValueError("DevTools listener did not describe its browser.") from exc
+    finally:
+        connection.close()
+    if len(payload) > _DEVTOOLS_VERSION_MAX_BYTES:
+        raise ValueError("DevTools listener said too much.")
+    version = json.loads(payload.decode("utf-8"))
+    if not isinstance(version, dict):
+        raise ValueError("DevTools listener did not describe its browser.")
+    return version
 
 
 def _read_active_port(path: Path, profile_dir: Path) -> tuple[int, str] | None:
@@ -6566,6 +6857,21 @@ def _trimmed_accessibility(nodes: Any) -> list[dict[str, Any]]:
     return trimmed
 
 
+def _presented_elements(nodes: Any) -> frozenset[int]:
+    """The elements a frame's accessibility tree holds, by ``backendDOMNodeId``: what its page
+    presents. Chromium keeps an element the page hides, and what is inside it, out of the tree
+    or marks it ignored."""
+    if not isinstance(nodes, list):
+        return frozenset()
+    return frozenset(
+        node["backendDOMNodeId"]
+        for node in nodes
+        if isinstance(node, Mapping)
+        and node.get("ignored") is not True
+        and type(node.get("backendDOMNodeId")) is int
+    )
+
+
 def _frame_gone(exc: BrowserError) -> bool:
     """Whether a command about one frame failed because that frame is no longer there to read:
     its target detached, or the browser refused the command with a numbered protocol error
@@ -6617,6 +6923,125 @@ def _bounded_payload(value: Any, max_bytes: int) -> dict[str, Any]:
         "truncated": True,
         "size_bytes": len(encoded),
     }
+
+
+def _bounded_dom_snapshot(value: Any, max_bytes: int) -> dict[str, Any]:
+    """A DOM snapshot within ``max_bytes``: whole when it fits. A page's snapshot carries all
+    of its program and style source, which can be most of it (megabytes on a page that shows a
+    few controls), so one that does not fit is given without the text its page never shows
+    (``_without_unshown_text``): every element, attribute, value and shown text stays, and
+    ``unshown_text_left_out`` counts the nodes whose text was left out. Only a page too large
+    even so is cut, as before."""
+    bounded = _bounded_payload(value, max_bytes)
+    if not bounded["truncated"]:
+        return bounded
+    lighter = _without_unshown_text(value)
+    if lighter is None:
+        return bounded
+    snapshot, left_out = lighter
+    fitted = _bounded_payload(snapshot, max_bytes)
+    if fitted["truncated"]:
+        return bounded
+    return {**fitted, "unshown_text_left_out": left_out}
+
+
+def _without_unshown_text(snapshot: Any) -> tuple[dict[str, Any], int] | None:
+    """``snapshot`` (DOMSnapshot.captureSnapshot's answer) without the text its page never
+    shows, and how many nodes that was; None when there is none, or the snapshot is not of
+    that shape.
+
+    That text is a comment's, and the text inside a script, style or noscript element that has
+    no layout box (a page that lays such an element out shows its text, which stays). The
+    nodes themselves stay, with no value, so every node index and every other field is as the
+    browser gave it; a string of the table that nothing refers to any more is emptied in
+    place, so every other index into the table still holds."""
+    if not isinstance(snapshot, Mapping):
+        return None
+    strings, documents = snapshot.get("strings"), snapshot.get("documents")
+    if not isinstance(strings, list) or not isinstance(documents, list):
+        return None
+    lighter_documents: list[Any] = []
+    left_out = 0
+    for document in documents:
+        nodes = document.get("nodes") if isinstance(document, Mapping) else None
+        layout = document.get("layout") if isinstance(document, Mapping) else None
+        if not isinstance(nodes, Mapping):
+            return None
+        columns = [nodes.get(key) for key in ("parentIndex", "nodeType", "nodeName", "nodeValue")]
+        if not all(
+            isinstance(column, list) and len(column) == len(columns[0]) for column in columns
+        ):
+            return None
+        parents, types, names, values = columns
+        laid_out = layout.get("nodeIndex") if isinstance(layout, Mapping) else None
+        shown = set(laid_out) if isinstance(laid_out, list) else set()
+
+        # The elements of this document whose text is source, by their place among its nodes.
+        sources = {
+            index
+            for index, name in enumerate(names)
+            if type(name) is int
+            and 0 <= name < len(strings)
+            and isinstance(strings[name], str)
+            and strings[name].lower() in _UNSHOWN_TEXT_ELEMENTS
+        }
+        kept = list(values)
+        for index, kind in enumerate(types):
+            if values[index] == -1 or index in shown:
+                continue
+            # 8: a comment. 3 and 4: text and a CDATA section.
+            if kind == 8 or (kind in (3, 4) and parents[index] in sources):
+                kept[index] = -1
+                left_out += 1
+        lighter_documents.append({**document, "nodes": {**nodes, "nodeValue": kept}})
+    if not left_out:
+        return None
+    used = _string_indexes(lighter_documents)
+    return (
+        {
+            **snapshot,
+            "documents": lighter_documents,
+            "strings": [value if index in used else "" for index, value in enumerate(strings)],
+        },
+        left_out,
+    )
+
+
+def _string_indexes(documents: list[Any]) -> set[int]:
+    """Every number in DOM snapshot ``documents`` that may be an index into the string table:
+    all of them, except in the fields that hold only numbers (``_DOM_NUMBER_FIELDS``) and in
+    the ``index`` list of a sparse field, which names nodes (its ``value`` list holds what
+    they have)."""
+    used: set[int] = set()
+
+    def collect(value: Any) -> None:
+        if type(value) is int:
+            used.add(value)
+        elif isinstance(value, list):
+            for item in value:
+                if type(item) is int:
+                    used.add(item)
+                else:
+                    collect(item)
+        elif isinstance(value, Mapping):
+            for item in value.values():
+                collect(item)
+
+    for document in documents:
+        for key, value in document.items():
+            if key in _DOM_NUMBER_FIELDS["document"]:
+                continue
+            if key not in ("nodes", "layout") or not isinstance(value, Mapping):
+                collect(value)
+                continue
+            for name, column in value.items():
+                if name in _DOM_NUMBER_FIELDS[key]:
+                    continue
+                if isinstance(column, Mapping):
+                    collect([item for part, item in column.items() if part != "index"])
+                else:
+                    collect(column)
+    return used
 
 
 def _sanitize_diagnostic_params(method: str, value: Any) -> dict[str, Any]:

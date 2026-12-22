@@ -59,7 +59,12 @@ from ..owls_failures import (
     exception_facts,
     model_cause,
 )
-from ..person_request import PersonRequestError, own_computer_grant
+from ..person_request import (
+    OWL_HOST_ACTION_SERVERS,
+    PersonRequestError,
+    every_turn_grant,
+    own_computer_grant,
+)
 from ..run_outcome import TaskOutcome
 from . import owl_routes
 from .errors import (
@@ -742,9 +747,14 @@ class AcpAgent:
                 return {"accepted": False}
             with self._permissions_lock:
                 request = self._permissions.get(identifier)
-            if request is None or choice not in ("allowOnce", "alwaysAllow", "deny"):
+            if request is None or choice not in ("allowOnce", "alwaysAllow", "fullAccess", "deny"):
                 return {"accepted": False}
             if choice == "alwaysAllow" and not request.consent_key:
+                return {"accepted": False}
+            if choice == "fullAccess" and (
+                not owl.full_access_choice
+                or (request.payload.get("metadata") or {}).get("always_ask_person") is True
+            ):
                 return {"accepted": False}
             if choice == "deny":
                 # Cancellation takes ownership before releasing the approval waiter. No next
@@ -766,6 +776,9 @@ class AcpAgent:
                 owl.resolve(
                     identifier, "saved" if saved else "allowed", "Saved" if saved else "Allowed"
                 )
+                if choice == "fullAccess":
+                    # The host switched the owl to Full access before sending this.
+                    owl.full_access = True
                 call_id = request.payload.get("tool_call_id")
                 if isinstance(call_id, str):
                     owl.approved_calls[call_id] = identifier
@@ -873,6 +886,17 @@ class AcpAgent:
                 # person's own request started this prompt, and names the tools of the owl's own
                 # computer it permits ({"ownComputer": {server: true | [tool, ...]}}); those
                 # calls run without a review or a card (person_request.py).
+                # ownComputerEveryTurn: session/prompt also takes _meta.alysis.ownComputer, in the
+                # same shape, on every prompt whoever started it: the owl's own computer and the
+                # host's own steps that go with it, which never wait for a person.
+                # hostServersEveryTurn: session/prompt also takes _meta.alysis.hostServers on every
+                # prompt, the built-in servers the host runs itself (from owlHostActionServers):
+                # their tools follow the approval level, whoever started the turn.
+                # owlFullAccess: session/prompt takes _meta.alysis.approvalLevel "full" when the
+                # owl's turn runs at Full access: a step that would ask runs without a card unless
+                # it asks every time. With owlTurn.fullAccess 1 the host shows Full access on a
+                # card: approval.requested says fullAccessAllows, and approval.decide "fullAccess"
+                # allows the step and the rest of the turn as Full access would.
                 # session/load reopens a saved session by its id with the setup the load sends
                 # (as session/new takes it) and the conversation the engine kept, summaries
                 # included; _meta.alysis.replay false skips replaying it. contextUsage: after each model call the host gets usage_update with
@@ -905,7 +929,10 @@ class AcpAgent:
                         "owlRetention": 1,
                         "owlWorkerFiles": 1,
                         "ownComputerByRequest": True,
+                        "ownComputerEveryTurn": True,
+                        "hostServersEveryTurn": True,
                         "owlHostActionsByRequest": True,
+                        "owlHostActionServers": list(OWL_HOST_ACTION_SERVERS),
                         "contextUsage": True,
                         "owlActivity": True,
                         "owlTurnEvents": 1,
@@ -922,6 +949,7 @@ class AcpAgent:
                         "owlInvestigation": 1,
                         "owlLinkNotice": 1,
                         "owlHeldDrafts": 1,
+                        "owlFullAccess": 1,
                         "aiSources": True,
                     }
                 },
@@ -1485,6 +1513,8 @@ class AcpAgent:
             )
             turn_meta = params["_meta"]["alysis"]["owlTurn"]
             owl.decisions = turn_meta.get("decisionCards") == 1
+            owl.full_access_choice = owl.decisions and turn_meta.get("fullAccess") == 1
+            owl.full_access = params["_meta"]["alysis"].get("approvalLevel") == "full"
             page_version = turn_meta.get("pageFailure")
             owl.page_failure = type(page_version) is int and page_version == 1
             status_version = turn_meta.get("foregroundStatus")
@@ -1567,6 +1597,12 @@ class AcpAgent:
                 )
                 return
         person_request = _person_request(params.get("_meta"))
+        # The owl's own computer, as the host names it on every prompt: kept whoever started the
+        # turn, since nothing there waits for a person (person_request.py).
+        own_computer = _own_computer(params.get("_meta"))
+        # The built-in servers the host runs itself, named on every prompt: whose they are, so
+        # their tools follow the approval level whoever started the turn (person_request.py).
+        host_servers = _host_servers(params.get("_meta"))
         coordination = bool(
             owl
             and owl.guarded
@@ -1751,6 +1787,10 @@ class AcpAgent:
                     ]
             if person_request is not None:
                 send["person_request"] = person_request
+            if own_computer is not None:
+                send["own_computer"] = own_computer
+            if host_servers is not None:
+                send["host_servers"] = host_servers
             saved = []
             if prompt.images:
                 saved = _save_prompt_images(session.workspace, prompt.images)
@@ -2427,7 +2467,12 @@ class AcpAgent:
         typed = owl is not None and owl.decisions
         grant = consent_key(owl.identity[1], payload) if typed else None
         request = _PermissionRequest(session.session_id, dict(payload), typed, grant)
-        if grant and _owl_consent().contains(grant):
+        asks_every_time = metadata.get("always_ask_person") is True
+        if (typed and owl.full_access and not asks_every_time) or (
+            grant and _owl_consent().contains(grant)
+        ):
+            # Full access answers what would ask, as the person chose; a step that asks every
+            # time still asks.
             with suppress(BridgeError):
                 result = self._respond_permission(request, allow=True, for_session=False)
                 if result.get("status") == "applied" and result.get("allow") is True:
@@ -2453,6 +2498,11 @@ class AcpAgent:
                 "approval.requested",
                 approvalId=request_id,
                 canAlwaysAllow=bool(grant and fields["intent"] != "destructive"),
+                **(
+                    {"fullAccessAllows": typed and not asks_every_time}
+                    if owl.full_access_choice
+                    else {}
+                ),
                 expiresAt=payload.get("expires_at")
                 or datetime.fromtimestamp(time.time() + APPROVAL_TIMEOUT_S, UTC).isoformat(),
                 **fields,
@@ -2626,12 +2676,16 @@ class AcpAgent:
                 ):
                     # A turn that ended repeating the same step leaves no trail for the next one
                     # to copy: its steps are rolled back, as a stopped turn's are, and a note says
-                    # how it ended (the request itself stays in the conversation the host sends).
+                    # how it ended. The request stays, as a failed turn's does: the host counts it
+                    # received once the owl has acted on it, and never sends it again.
+                    from ..agent.owl_source_content import owl_loop_note, owl_turn_request
+
+                    request = owl_turn_request(engine.messages, owl.identity[0])
                     if prompt.restore_fold is not None:
                         prompt.restore_fold()
-                    from ..agent.owl_source_content import owl_loop_note
-
                     del engine.messages[prompt.history_start :]
+                    if request is not None:
+                        engine.messages.append(request)
                     engine.messages.append(owl_loop_note())
                     if hasattr(engine.store, "append"):
                         engine.store.append("owl_turn_looped", {"turn": owl.identity[0]})
@@ -2651,9 +2705,25 @@ class AcpAgent:
                     engine.messages.append(owl_failed_note())
                     if hasattr(engine.store, "append"):
                         engine.store.append("owl_turn_failed", {"turn": owl.identity[0]})
-                elif owl.terminal_event == "turn.done" and prompt.attachment_history:
-                    engine = self._owl_activity.engine_sessions.get(session.session_id)
-                    if engine is not None:
+                elif (
+                    owl.terminal_event == "turn.done"
+                    and (engine := self._owl_activity.engine_sessions.get(session.session_id))
+                    is not None
+                ):
+                    if owl.answered_alone or getattr(engine, "owl_searched_in_vain", None) is True:
+                        # Its answer stood on its own words after steps that all failed before
+                        # doing anything, or that only searched for tools and loaded none: the
+                        # steps leave the history, so the next turn doesn't copy them; the person
+                        # still sees what happened.
+                        from ..agent.owl_source_content import leave_out_turn_steps
+
+                        if leave_out_turn_steps(
+                            engine.messages, prompt.history_start, owl.identity[0]
+                        ) and hasattr(engine.store, "append"):
+                            engine.store.append(
+                                "owl_turn_answered_alone", {"turn": owl.identity[0]}
+                            )
+                    if prompt.attachment_history:
                         if hasattr(engine.store, "append"):
                             try:
                                 engine.store.append(
@@ -3286,6 +3356,34 @@ def _person_request(meta: Any) -> dict[str, Any] | None:
     except PersonRequestError as error:
         raise invalid_params(f"_meta.alysis.{error}") from None
     return dict(value) if grant is not None else None
+
+
+def _own_computer(meta: Any) -> dict[str, Any] | None:
+    """session/prompt's _meta.alysis.ownComputer: the owl's own computer and the host's own steps
+    that go with it, as the host names them on every prompt. None when the host sends none."""
+    alysis = meta.get("alysis") if isinstance(meta, Mapping) else None
+    value = alysis.get("ownComputer") if isinstance(alysis, Mapping) else None
+    if value is None:
+        return None
+    try:
+        grant = every_turn_grant(value)
+    except PersonRequestError as error:
+        raise invalid_params(f"_meta.alysis.{error}") from None
+    return dict(value) if grant is not None else None
+
+
+def _host_servers(meta: Any) -> list[str] | None:
+    """session/prompt's _meta.alysis.hostServers: the built-in servers the host runs itself, as it
+    names them on every prompt. None when the host sends none."""
+    alysis = meta.get("alysis") if isinstance(meta, Mapping) else None
+    value = alysis.get("hostServers") if isinstance(alysis, Mapping) else None
+    if value is None:
+        return None
+    try:
+        grant = every_turn_grant(None, value)
+    except PersonRequestError as error:
+        raise invalid_params(f"_meta.alysis.{error}") from None
+    return list(value) if grant is not None else None
 
 
 def _local_commands(meta: Any) -> bool:

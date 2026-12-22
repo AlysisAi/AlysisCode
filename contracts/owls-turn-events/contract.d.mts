@@ -171,6 +171,7 @@ export type ApprovalRequested = EventEnvelope & {
   readonly warning?: "irreversible" | "security" | "sharesData";
   readonly raw?: ApprovalRaw;
   readonly action?: string;
+  readonly fullAccessAllows?: boolean;
 };
 
 export type DraftCreated = EventEnvelope & {
@@ -251,7 +252,7 @@ export type QuestionAnswer = {
 export type ApprovalDecide = {
   readonly type: "approval.decide";
   readonly approvalId: string;
-  readonly decision: "allowOnce" | "alwaysAllow" | "deny";
+  readonly decision: "allowOnce" | "alwaysAllow" | "fullAccess" | "deny";
 };
 
 export type DraftSend = {

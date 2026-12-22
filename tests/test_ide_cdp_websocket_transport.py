@@ -573,6 +573,131 @@ def test_a_ready_page_does_not_wait_for_its_load_event_forever(monkeypatch) -> N
         transport.close(timeout=0.2)
 
 
+def _emit_lifecycle(
+    connection: FakeWebSocket, name: str, loader_id: str, *, frame_id: str = "frame-1"
+) -> None:
+    connection.receive_json(
+        {
+            "method": "Page.lifecycleEvent",
+            "params": {"frameId": frame_id, "loaderId": loader_id, "name": name},
+            "sessionId": "session-1",
+        }
+    )
+
+
+def _navigation_that_started(
+    connection: FakeWebSocket, *, before_answer: tuple[tuple[str, str], ...] = ()
+) -> None:
+    """Page.navigate commits loader-1 in frame-1; ``before_answer`` are documents (frame,
+    loader) the browser reports as started before that answer arrives."""
+    _enable_persistent_guard(connection)
+    navigate = connection.next_command("Page.navigate")
+    _pause(connection, "initial-request", "https://example.com/")
+    connection.respond(connection.next_command("Fetch.continueRequest"))
+    for frame_id, loader_id in before_answer:
+        _emit_lifecycle(connection, "init", loader_id, frame_id=frame_id)
+    connection.respond(navigate, {"frameId": "frame-1", "loaderId": "loader-1"})
+
+
+@pytest.mark.parametrize("replacements", [1, 3])
+@pytest.mark.parametrize("first_reported_before_answer", [True, False])
+def test_a_page_that_replaces_itself_is_returned_when_its_replacement_has_loaded(
+    replacements: int, first_reported_before_answer: bool
+) -> None:
+    # A redirect written in the page: the committed document is replaced before it becomes
+    # ready, so its own load never comes. The page is done when the last replacement loads.
+    connection = FakeWebSocket()
+    transport = WebSocketCdpTransport(connection)
+    outcome: dict[str, Any] = {}
+    try:
+        thread = _run_guarded_navigation(transport, lambda url: url, outcome)
+        first = (("frame-1", "loader-1"),)
+        _navigation_that_started(
+            connection, before_answer=first if first_reported_before_answer else ()
+        )
+        started = time.monotonic()
+        if not first_reported_before_answer:
+            _emit_lifecycle(connection, "init", "loader-1")
+        for index in range(replacements):
+            _emit_lifecycle(connection, "init", f"loader-{index + 2}")
+        last = f"loader-{replacements + 1}"
+        _emit_lifecycle(connection, "DOMContentLoaded", last)
+        _emit_lifecycle(connection, "load", last)
+        thread.join(timeout=3)
+        assert not thread.is_alive()
+        assert time.monotonic() - started < 1.0  # not the 2 s the navigation may take
+        assert outcome["result"]["loaderId"] == last
+        assert "loadEventPending" not in outcome["result"]
+        assert transport.healthy and not connection.closed.is_set()
+    finally:
+        transport.close(timeout=0.2)
+
+
+def test_a_replacement_that_is_ready_but_slow_to_load_is_returned_still_loading(
+    monkeypatch,
+) -> None:
+    from alysis_code.ide import cdp_websocket_transport as module
+
+    monkeypatch.setattr(module, "_LOAD_GRACE_AFTER_READY_SECONDS", 0.2)
+    connection = FakeWebSocket()
+    transport = WebSocketCdpTransport(connection)
+    outcome: dict[str, Any] = {}
+    try:
+        thread = _run_guarded_navigation(transport, lambda url: url, outcome)
+        _navigation_that_started(connection)
+        started = time.monotonic()
+        _emit_lifecycle(connection, "init", "loader-1")
+        _emit_lifecycle(connection, "DOMContentLoaded", "loader-1")
+        _emit_lifecycle(connection, "init", "loader-2")
+        time.sleep(0.4)  # the first document's readiness no longer counts
+        assert thread.is_alive()
+        _emit_lifecycle(connection, "DOMContentLoaded", "loader-2")
+        thread.join(timeout=3)
+        assert not thread.is_alive()
+        assert time.monotonic() - started < 1.5
+        assert outcome["result"]["loaderId"] == "loader-2"
+        assert outcome["result"]["loadEventPending"] is True
+        assert transport.healthy
+    finally:
+        transport.close(timeout=0.2)
+
+
+@pytest.mark.parametrize(
+    ("other_frame", "other_loader", "before_answer"),
+    [
+        # A frame inside the page finishes: that is not the page.
+        ("frame-2", "loader-9", False),
+        # A document the navigated frame started before the committed one belongs to the
+        # page this navigation left.
+        ("frame-1", "loader-0", True),
+    ],
+    ids=["a-frame-inside-the-page", "the-page-that-was-left"],
+)
+def test_only_a_document_that_replaced_the_committed_one_stands_for_the_page(
+    other_frame: str, other_loader: str, before_answer: bool
+) -> None:
+    connection = FakeWebSocket()
+    transport = WebSocketCdpTransport(connection)
+    outcome: dict[str, Any] = {}
+    try:
+        thread = _run_guarded_navigation(transport, lambda url: url, outcome)
+        other = ((other_frame, other_loader),)
+        _navigation_that_started(connection, before_answer=other if before_answer else ())
+        _emit_lifecycle(connection, "init", "loader-1")
+        if not before_answer:
+            _emit_lifecycle(connection, "init", other_loader, frame_id=other_frame)
+        _emit_lifecycle(connection, "load", other_loader, frame_id=other_frame)
+        time.sleep(0.3)
+        assert thread.is_alive()
+        _emit_lifecycle(connection, "load", "loader-1")
+        thread.join(timeout=3)
+        assert not thread.is_alive()
+        assert outcome["result"]["loaderId"] == "loader-1"
+        assert "loadEventPending" not in outcome["result"]
+    finally:
+        transport.close(timeout=0.2)
+
+
 def test_a_page_that_shows_a_dialog_while_loading_is_returned_at_once() -> None:
     # A dialog blocks the page, so its load event waits for an answer: navigation hands the
     # page back as still loading right away instead of waiting out the grace or the deadline.
@@ -1015,6 +1140,139 @@ def test_persistent_guard_pauses_and_guards_popup_before_resuming_it() -> None:
         transport.call("Runtime.evaluate", timeout=0.2)
 
 
+class _RecordingWebSocket(FakeWebSocket):
+    """Remembers the method of every command the transport sent."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.sent: list[str] = []
+
+    def send(self, message: str | bytes) -> None:
+        self.sent.append(json.loads(message).get("method"))
+        super().send(message)
+
+
+def _navigate_without_pausing(transport, connection, url: str) -> dict[str, Any]:
+    outcome: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            outcome["result"] = transport.guarded_navigate(
+                url,
+                session_id="session-1",
+                authorize_url=lambda candidate: candidate,
+                timeout=2,
+                pause_requests=False,
+            )
+        except BaseException as exc:  # noqa: BLE001 - asserted by tests
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    connection.respond(connection.next_command("Target.setAutoAttach"))
+    connection.respond(connection.next_command("Page.setLifecycleEventsEnabled"))
+    # The page's requests leave on their own: the navigation is answered without any of them
+    # having been paused or continued.
+    connection.respond(
+        connection.next_command("Page.navigate"), {"frameId": "frame-1", "loaderId": "loader-1"}
+    )
+    _emit_document_load(connection, "loader-1")
+    thread.join(timeout=1)
+    assert thread.is_alive() is False
+    assert "error" not in outcome
+    return outcome["result"]
+
+
+@pytest.mark.parametrize(
+    "url",
+    (
+        "https://example.com/",
+        # A page in another script and an internationalized host load the same way.
+        "https://xn--mxahbxey0c.example/%CE%B1%CE%BD%CE%B1%CE%B6%CE%AE%CF%84%CE%B7%CF%83%CE%B7?q=%E5%A4%A9%E6%B0%94",
+    ),
+)
+def test_a_browser_behind_a_validating_proxy_navigates_without_pausing_any_request(url) -> None:
+    connection = _RecordingWebSocket()
+    transport = WebSocketCdpTransport(connection)
+    try:
+        result = _navigate_without_pausing(transport, connection, url)
+        assert result["loaderId"] == "loader-1"
+        assert transport.healthy
+        assert not [method for method in connection.sent if method.startswith("Fetch.")]
+    finally:
+        transport.close(timeout=1)
+
+
+@pytest.mark.parametrize("target_type", ("iframe", "page", "worker"))
+def test_frames_popups_and_workers_are_still_tracked_and_resumed_without_a_request_pause(
+    target_type: str,
+) -> None:
+    connection = _RecordingWebSocket()
+    transport = WebSocketCdpTransport(connection)
+    try:
+        _navigate_without_pausing(transport, connection, "https://example.com/")
+        _attach_child(connection, "child-session", target_type, "https://other.example/")
+        if target_type == "iframe":
+            # A frame from another site still reports its dialogs before it runs.
+            enable = connection.next_command("Page.enable")
+            assert enable["sessionId"] == "child-session"
+            connection.respond(enable)
+        resume = connection.next_command("Runtime.runIfWaitingForDebugger")
+        assert resume["sessionId"] == "child-session"
+        connection.respond(resume)
+        if target_type == "iframe":
+            _until(lambda: transport.guarded_frame_sessions(session_id="session-1"))
+            assert transport.guarded_frame_sessions(session_id="session-1") == {
+                "child-session-target": "child-session"
+            }
+        if target_type == "page":
+            _until(lambda: transport.guarded_page_sessions(session_id="session-1"))
+            assert transport.guarded_page_sessions(session_id="session-1") == {
+                "child-session-target": "child-session"
+            }
+        assert transport.healthy and not connection.closed.is_set()
+        assert not [method for method in connection.sent if method.startswith("Fetch.")]
+    finally:
+        transport.close(timeout=1)
+
+
+def test_the_address_given_is_still_checked_when_requests_are_not_paused() -> None:
+    connection = _RecordingWebSocket()
+    transport = WebSocketCdpTransport(connection)
+
+    def authorize(url: str) -> str:
+        raise BrowserSecurityError("private destination")
+
+    try:
+        with pytest.raises(BrowserSecurityError, match="private destination"):
+            transport.guarded_navigate(
+                "http://169.254.169.254/latest/meta-data",
+                session_id="session-1",
+                authorize_url=authorize,
+                timeout=1,
+                pause_requests=False,
+            )
+        assert "Page.navigate" not in connection.sent
+    finally:
+        transport.close(timeout=0.2)
+
+
+def test_the_request_pause_choice_is_a_plain_yes_or_no() -> None:
+    connection = FakeWebSocket()
+    transport = WebSocketCdpTransport(connection)
+    try:
+        with pytest.raises(BrowserError):
+            transport.guarded_navigate(
+                "https://example.com/",
+                session_id="session-1",
+                authorize_url=lambda url: url,
+                timeout=1,
+                pause_requests="no",  # type: ignore[arg-type]
+            )
+    finally:
+        transport.close(timeout=0.2)
+
+
 def _attach_child(connection, session_id: str, target_type: str, url: str) -> None:
     connection.receive_json(
         {
@@ -1084,6 +1342,313 @@ def test_other_children_without_a_guard_still_fail_closed(target_type: str, code
         assert not transport.healthy
     finally:
         transport.close(timeout=0.2)
+
+
+def _open_page(transport, connection, pause: bool) -> None:
+    """A page opened under the guard, with or without every request paused for a check."""
+    if pause:
+        _complete_public_navigation(transport, connection, lambda url: url)
+    else:
+        _navigate_without_pausing(transport, connection, "https://example.com/")
+
+
+def _announce(
+    connection,
+    session_id: str,
+    target_type: str,
+    *,
+    under: str = "session-1",
+    waiting: bool = True,
+    url: str = "https://other.example/",
+) -> None:
+    """The browser announces a frame, popup or worker attached under ``under``."""
+    connection.receive_json(
+        {
+            "method": "Target.attachedToTarget",
+            "params": {
+                "sessionId": session_id,
+                "waitingForDebugger": waiting,
+                "targetInfo": {"targetId": session_id + "-target", "type": target_type, "url": url},
+            },
+            "sessionId": under,
+        }
+    )
+
+
+def _went_away(connection, session_id: str, *, under: str = "session-1") -> None:
+    connection.receive_json(
+        {
+            "method": "Target.detachedFromTarget",
+            "params": {"sessionId": session_id},
+            "sessionId": under,
+        }
+    )
+
+
+def _answer(connection, method: str, session_id: str) -> None:
+    command = connection.next_command(method)
+    assert command["sessionId"] == session_id
+    connection.respond(command)
+
+
+def _refuse(connection, method: str, session_id: str, code: int) -> None:
+    command = connection.next_command(method)
+    assert command["sessionId"] == session_id
+    connection.receive_json({"id": command["id"], "error": {"code": code, "message": "no"}})
+
+
+def _guard_child(
+    connection, session_id: str, target_type: str, *, under: str = "session-1", pause: bool = False
+) -> None:
+    """A child announced paused gets its guard and is resumed."""
+    _announce(connection, session_id, target_type, under=under)
+    _answer(connection, "Target.setAutoAttach", session_id)
+    if pause:
+        _answer(connection, "Fetch.enable", session_id)
+    if target_type == "iframe":
+        _answer(connection, "Page.enable", session_id)
+    _answer(connection, "Runtime.runIfWaitingForDebugger", session_id)
+
+
+@pytest.mark.parametrize("pause", (False, True))
+def test_a_worklet_runs_although_it_has_no_children_or_requests_to_guard(pause: bool) -> None:
+    """A page's audio processing runs in a worklet. Chromium has neither a Target nor a Fetch
+    domain on it ("method not found"): it starts no frames or workers and makes no requests."""
+    connection = _RecordingWebSocket()
+    transport = WebSocketCdpTransport(connection)
+    try:
+        _open_page(transport, connection, pause)
+        _announce(connection, "worklet-session", "worklet", url="https://example.com/call")
+        _refuse(connection, "Target.setAutoAttach", "worklet-session", -32601)
+        if pause:
+            _refuse(connection, "Fetch.enable", "worklet-session", -32601)
+        _answer(connection, "Runtime.runIfWaitingForDebugger", "worklet-session")
+        # The browser and the page go on: the next worker is guarded as usual.
+        _guard_child(connection, "worker-session", "worker", pause=pause)
+        assert transport.healthy and not connection.closed.is_set()
+    finally:
+        transport.close(timeout=1)
+
+
+@pytest.mark.parametrize("pause", (False, True))
+def test_a_child_that_fails_to_take_its_guard_for_another_reason_still_fails_closed(
+    pause: bool,
+) -> None:
+    connection = _RecordingWebSocket()
+    transport = WebSocketCdpTransport(connection)
+    try:
+        _open_page(transport, connection, pause)
+        _announce(connection, "worklet-session", "worklet", url="https://example.com/call")
+        _refuse(connection, "Target.setAutoAttach", "worklet-session", -32000)
+        assert connection.closed.wait(timeout=1)
+        assert not transport.healthy
+    finally:
+        transport.close(timeout=0.2)
+
+
+@pytest.mark.parametrize("target_type", ("service_worker", "shared_worker", "worker", "iframe"))
+def test_a_target_already_running_is_followed_where_requests_are_not_paused(
+    target_type: str,
+) -> None:
+    """A service worker a site left running is announced unpaused when the site is opened
+    again (in another tab, after another site, or from a saved profile)."""
+    connection = _RecordingWebSocket()
+    transport = WebSocketCdpTransport(connection)
+    try:
+        _open_page(transport, connection, pause=False)
+        _announce(connection, "running-session", target_type, waiting=False)
+        _answer(connection, "Target.setAutoAttach", "running-session")
+        if target_type == "iframe":
+            _answer(connection, "Page.enable", "running-session")
+            _until(lambda: transport.guarded_frame_sessions(session_id="session-1"))
+        # It never paused, so it is not resumed; the next paused child still is.
+        _guard_child(connection, "paused-session", "worker")
+        assert connection.sent.count("Runtime.runIfWaitingForDebugger") == 1
+        assert transport.healthy and not connection.closed.is_set()
+    finally:
+        transport.close(timeout=1)
+
+
+@pytest.mark.parametrize("pause", (False, True))
+def test_frames_and_workers_that_start_in_the_same_moment_wait_their_turn(pause: bool) -> None:
+    connection = _RecordingWebSocket()
+    transport = WebSocketCdpTransport(connection)
+    count = 40
+    try:
+        _open_page(transport, connection, pause)
+        for index in range(count):
+            _announce(connection, f"child-{index}", "iframe" if index % 2 else "worker")
+        # Only a few are given their guard side by side; the others wait, still paused.
+        _until(lambda: connection.sent.count("Target.setAutoAttach") == 1 + 8)
+        time.sleep(0.05)
+        assert connection.sent.count("Target.setAutoAttach") == 1 + 8
+        assert transport.healthy and not connection.closed.is_set()
+        resumed: set[str] = set()
+        deadline = time.monotonic() + 5
+        while len(resumed) < count and time.monotonic() < deadline:
+            try:
+                command = connection.outbound.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if command["method"] == "Runtime.runIfWaitingForDebugger":
+                resumed.add(command["sessionId"])
+            connection.respond(command)
+        assert resumed == {f"child-{index}" for index in range(count)}
+        _until(lambda: len(transport.guarded_frame_sessions(session_id="session-1")) == count // 2)
+        assert transport.healthy and not connection.closed.is_set()
+    finally:
+        transport.close(timeout=1)
+
+
+def test_a_target_that_ends_while_it_waits_its_turn_is_never_commanded() -> None:
+    connection = _RecordingWebSocket()
+    transport = WebSocketCdpTransport(connection)
+    try:
+        _open_page(transport, connection, pause=False)
+        for index in range(8):
+            _announce(connection, f"busy-{index}", "worker")
+        _until(lambda: connection.sent.count("Target.setAutoAttach") == 1 + 8)
+        # Every worker is busy: this one waits, and ends before its turn comes.
+        _announce(connection, "short-lived", "worker")
+        _went_away(connection, "short-lived")
+        _announce(connection, "after-it", "worker")
+        commanded: set[str] = set()
+        deadline = time.monotonic() + 5
+        resumed: set[str] = set()
+        while len(resumed) < 9 and time.monotonic() < deadline:
+            try:
+                command = connection.outbound.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            commanded.add(command["sessionId"])
+            if command["method"] == "Runtime.runIfWaitingForDebugger":
+                resumed.add(command["sessionId"])
+            connection.respond(command)
+        assert resumed == {f"busy-{index}" for index in range(8)} | {"after-it"}
+        assert "short-lived" not in commanded
+        assert transport.healthy and not connection.closed.is_set()
+    finally:
+        transport.close(timeout=1)
+
+
+@pytest.mark.parametrize("pause", (False, True))
+def test_what_a_frame_started_is_forgotten_when_the_frame_goes_away(pause: bool) -> None:
+    """The browser reports only the frame that went away, not the workers and frames inside
+    it. Page after page they once added up until the browser was closed for having too many."""
+    from alysis_code.ide.managed_browser import BrowserPageUnavailableError
+
+    connection = _RecordingWebSocket()
+    transport = WebSocketCdpTransport(connection)
+    try:
+        _open_page(transport, connection, pause)
+        for visit in range(40):
+            frame, inner, worker = f"frame-{visit}", f"inner-{visit}", f"worker-{visit}"
+            _guard_child(connection, frame, "iframe", pause=pause)
+            _guard_child(connection, inner, "iframe", under=frame, pause=pause)
+            _guard_child(connection, worker, "worker", under=inner, pause=pause)
+            _until(lambda: len(transport.guarded_frame_sessions(session_id="session-1")) == 2)
+            _went_away(connection, frame)
+            _until(lambda: not transport.guarded_frame_sessions(session_id="session-1"))
+            # What was inside it is gone with it: nothing is sent there any more.
+            for gone in (frame, inner, worker):
+                with pytest.raises(BrowserPageUnavailableError):
+                    transport.call("Runtime.evaluate", session_id=gone, timeout=0.2)
+        assert transport.healthy and not connection.closed.is_set()
+    finally:
+        transport.close(timeout=1)
+
+
+def test_a_frame_that_goes_away_while_its_worker_takes_its_guard_leaves_the_browser_open() -> None:
+    connection = _RecordingWebSocket()
+    transport = WebSocketCdpTransport(connection)
+    try:
+        _open_page(transport, connection, pause=False)
+        _guard_child(connection, "frame", "iframe")
+        _announce(connection, "worker", "worker", under="frame")
+        pending = connection.next_command("Target.setAutoAttach")
+        assert pending["sessionId"] == "worker"
+        # The frame goes away with the worker's first command unanswered; the browser then
+        # answers that command as sent to a session it no longer has.
+        _went_away(connection, "frame")
+        connection.receive_json(
+            {"id": pending["id"], "error": {"code": -32001, "message": "Session not found"}}
+        )
+        _guard_child(connection, "next-frame", "iframe")
+        _until(lambda: transport.guarded_frame_sessions(session_id="session-1"))
+        assert transport.guarded_frame_sessions(session_id="session-1") == {
+            "next-frame-target": "next-frame"
+        }
+        assert transport.healthy and not connection.closed.is_set()
+    finally:
+        transport.close(timeout=1)
+
+
+def test_a_new_tab_outlives_the_tab_that_was_open_first() -> None:
+    """A new tab is announced by the browser itself, under no page: closing the first tab
+    takes that tab's frames with it and leaves the new tab under guard."""
+    connection = _RecordingWebSocket()
+    transport = WebSocketCdpTransport(connection)
+    outcome: dict[str, Any] = {}
+
+    def navigate() -> None:
+        try:
+            outcome["result"] = transport.guarded_navigate(
+                "https://example.com/",
+                session_id="session-1",
+                root_target_id="first-tab",
+                authorize_url=lambda url: url,
+                timeout=3,
+                pause_requests=False,
+            )
+        except BaseException as exc:  # noqa: BLE001 - asserted below
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=navigate)
+    thread.start()
+    try:
+        connection.respond(connection.next_command("Target.setAutoAttach"))
+        connection.respond(connection.next_command("Page.setLifecycleEventsEnabled"))
+        connection.respond(
+            connection.next_command("Target.getTargets"),
+            {"targetInfos": [{"targetId": "first-tab", "type": "page", "url": "about:blank"}]},
+        )
+        connection.respond(connection.next_command("Target.setAutoAttach"))
+        connection.respond(
+            connection.next_command("Page.navigate"), {"frameId": "frame-1", "loaderId": "loader-1"}
+        )
+        _emit_document_load(connection, "loader-1")
+        thread.join(timeout=1)
+        assert "error" not in outcome and not thread.is_alive()
+        _guard_child(connection, "first-tabs-frame", "iframe")
+        # The browser's own announcement of a new tab carries no session.
+        connection.receive_json(
+            {
+                "method": "Target.attachedToTarget",
+                "params": {
+                    "sessionId": "new-tab",
+                    "waitingForDebugger": True,
+                    "targetInfo": {"targetId": "new-tab-target", "type": "page", "url": ""},
+                },
+            }
+        )
+        _answer(connection, "Target.setAutoAttach", "new-tab")
+        _answer(connection, "Runtime.runIfWaitingForDebugger", "new-tab")
+        _until(lambda: transport.guarded_page_sessions(session_id="session-1"))
+        connection.receive_json(
+            {"method": "Target.detachedFromTarget", "params": {"sessionId": "session-1"}}
+        )
+        _guard_child(connection, "new-tabs-frame", "iframe", under="new-tab")
+        _until(lambda: transport.guarded_frame_sessions(session_id="new-tab"))
+        assert transport.guarded_page_sessions(session_id="session-1") == {
+            "new-tab-target": "new-tab"
+        }
+        assert transport.guarded_frame_sessions(session_id="new-tab") == {
+            "new-tabs-frame-target": "new-tabs-frame"
+        }
+        assert transport.healthy and not connection.closed.is_set()
+    finally:
+        transport.close(timeout=1)
+        thread.join(timeout=1)
 
 
 def test_persistent_guard_fails_closed_for_unpaused_child_target() -> None:

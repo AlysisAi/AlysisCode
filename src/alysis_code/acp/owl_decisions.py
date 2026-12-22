@@ -165,23 +165,22 @@ def approval_card(
         title = _public_text(str(payload.get("preview") or "Replace the file?")).rstrip(" ?") + "?"
         action = "replace the file"
     else:
-        action = (
-            "delete them" if destructive else "run the command" if computer else "take that action"
-        )
+        # A destructive mark says the action can't be undone (sending, publishing, moving money,
+        # deleting), never which of these it is: the card names the tool's own title and the
+        # warning, and claims no deletion the tool didn't declare.
+        action = "run the command" if computer else "take that action"
         title = operation.rstrip(" .?") if operation and len(operation.splitlines()) == 1 else ""
         if not title:
             title = (
-                "Delete this data"
+                "Allow an action that can't be undone"
                 if destructive
                 else "Run this command on your computer"
                 if computer
                 else "Allow this change"
             )
         if destructive and selected_count:
-            subject = f"{selected_count} selected item{'s' if selected_count != 1 else ''}"
-            title = f"Delete {subject}" + (f" in {app}" if app else "")
-            scope.insert(0, subject)
-        elif scope:
+            scope.insert(0, f"{selected_count} selected item{'s' if selected_count != 1 else ''}")
+        if scope:
             title += " (" + ", ".join(scope) + ")"
         elif app:
             title += f" in {app}"

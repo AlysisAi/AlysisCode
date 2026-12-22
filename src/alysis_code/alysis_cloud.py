@@ -244,6 +244,16 @@ def images_base_url() -> str:
     return f"{_function_url('images')}/v1"
 
 
+# Owl mail: each owl's own address and mailbox, a service of the Alysis account.
+DEFAULT_OWL_MAIL_URL = "https://mail.owls.alysis.ai/v1"
+
+
+def owl_mail_url() -> str:
+    """The owls' mail service. A Cloud server is told its own (the Cloud service's relay, which signs its requests
+    with the account's key); anywhere else it is Alysis's, unless ALYSIS_OWL_MAIL_URL names another."""
+    return _checked(_clean(env_get("ALYSIS_OWL_MAIL_URL")) or DEFAULT_OWL_MAIL_URL)
+
+
 def models_url() -> str:
     """The gateway's OpenAI-shaped model listing."""
     base = gateway_base_url()

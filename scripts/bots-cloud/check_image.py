@@ -103,7 +103,11 @@ class Page(BaseHTTPRequestHandler):
         body = (
             '<!doctype html><meta charset="utf-8"><title>Cloud image check</title>'
             '<body style="background:#e6f3ef;color:#132b24;font:28px sans-serif;padding:48px">'
-            "<h1>Cloud browser is working</h1><p>Αθήνα · 東京</p></body>"
+            "<h1>Cloud browser is working</h1><p>Αθήνα · 東京</p>"
+            # What a page's own script is told about the browser showing it.
+            '<p id="presents"></p><script>document.getElementById("presents").textContent='
+            'navigator.webdriver?"Pages see a program-driven browser":'
+            '"Pages see an ordinary browser"</script></body>'
         ).encode()
         if "image-check=retained" in self.headers.get("Cookie", ""):
             body += b"<p>Fixture cookie retained</p>"
@@ -257,10 +261,17 @@ def shared_desktop_check(output, url):
                 page["page_id"],
                 expected_generation=inventory["command_generation"],
             )
-            if "Cloud browser is working" not in json.dumps(
+            shown = json.dumps(
                 browser.browser.snapshot(browser.owner, browser.session_id, kind="text")
-            ):
+            )
+            if "Cloud browser is working" not in shown:
                 raise RuntimeError("Managed Chrome did not render the fixture.")
+            # The desktop's Chrome is an ordinary browser to the pages it opens, for the person
+            # typing in it and for the Owl alike.
+            if "Pages see an ordinary browser" not in shown:
+                raise RuntimeError(
+                    "The desktop's Chrome presents itself to pages as program-driven."
+                )
             # Exercise the shared dock through the same human-input adapter as the viewer.
             for app, window_class in (("files", "Pcmanfm"), ("terminal", "XTerm")):
                 click_launcher(desktop, "shared-check", app)

@@ -12,6 +12,7 @@ private Unix socket and admit only TLS tunnels whose server name is the admitted
 from __future__ import annotations
 
 import base64
+import errno
 import hmac
 import ipaddress
 import os
@@ -76,6 +77,15 @@ _RELAY_CHUNK_BYTES = 64 * 1024
 _MAX_CLIENT_HELLO_BYTES = 64 * 1024
 _MAX_TLS_RECORD_BYTES = 16 * 1024
 _POLL_SECONDS = 0.1
+# How long a relay sleeps when neither side has anything to send. Data wakes it at once, and
+# so does shutdown, which closes both of its sockets; this only bounds a wake that was missed.
+# An open browser holds hundreds of quiet connections, each with its own relay.
+_RELAY_WAKE_SECONDS = 1.0
+# How long one address of a destination is given before the next is tried beside it (RFC 8305's
+# connection attempt delay). An address that refuses is followed at once.
+_CONNECT_ATTEMPT_DELAY_SECONDS = 0.25
+# What a connection that has started but not finished reports.
+_CONNECT_PENDING = frozenset({errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY, errno.EINTR})
 
 
 class BrowserEgressProxyError(RuntimeError):
@@ -98,6 +108,20 @@ class BrowserEgressProxyProtocolError(BrowserEgressProxyError):
     pass
 
 
+class _ConnectRace:
+    """The attempts to reach one destination at its addresses. Guarded by ``changed``."""
+
+    def __init__(self) -> None:
+        self.changed = threading.Condition()
+        self.winner: ConnectedSocket | None = None
+        self.settled = False
+        self.finished = 0
+
+    def is_settled(self) -> bool:
+        with self.changed:
+            return self.settled
+
+
 @dataclass(frozen=True, slots=True)
 class BrowserEgressProxyLimits:
     max_header_bytes: int = 64 * 1024
@@ -113,22 +137,28 @@ class BrowserEgressProxyLimits:
     connect_timeout_seconds: float = 5.0
     header_timeout_seconds: float = 5.0
     idle_timeout_seconds: float = 30.0
-    connection_lifetime_seconds: float = 300.0
-    max_bytes_per_connection: int = 128 * 1024 * 1024
-    max_bytes_total: int = 1024 * 1024 * 1024
+    # The three allowances below fit a browser a program opens for a short job. None gives no
+    # allowance: a connection then lives for as long as it carries data (a quiet one still
+    # goes after idle_timeout_seconds), and its bytes are not counted. That is what a call,
+    # a stream or a long download needs from a browser that stays open for days.
+    connection_lifetime_seconds: float | None = 300.0
+    max_bytes_per_connection: int | None = 128 * 1024 * 1024
+    max_bytes_total: int | None = 1024 * 1024 * 1024
 
     def __post_init__(self) -> None:
         integer_limits = (
             (self.max_header_bytes, 1024, 1024 * 1024, "header byte"),
             (self.max_header_line_bytes, 256, self.max_header_bytes, "header line"),
             (self.max_header_count, 1, 1000, "header count"),
-            (self.max_connections, 1, 256, "connection"),
+            (self.max_connections, 1, 1024, "connection"),
             (self.max_resolutions, 1, 32, "resolution"),
             (self.max_resolved_addresses, 1, 128, "resolved address"),
             (self.max_bytes_per_connection, 1024, 2**40, "connection byte"),
-            (self.max_bytes_total, self.max_bytes_per_connection, 2**44, "total byte"),
+            (self.max_bytes_total, self.max_bytes_per_connection or 1024, 2**44, "total byte"),
         )
         for value, minimum, maximum, label in integer_limits:
+            if value is None and label in {"connection byte", "total byte"}:
+                continue
             if (
                 isinstance(value, bool)
                 or not isinstance(value, int)
@@ -145,6 +175,8 @@ class BrowserEgressProxyLimits:
             (self.connection_lifetime_seconds, 0.05, 3600.0, "lifetime"),
         )
         for value, minimum, maximum, label in time_limits:
+            if value is None and label == "lifetime":
+                continue
             if (
                 isinstance(value, bool)
                 or not isinstance(value, int | float)
@@ -678,8 +710,7 @@ class BrowserEgressProxy:
         if literal is not None:
             values = (str(literal),)
         else:
-            if not self._resolution_slots.acquire(blocking=False):
-                raise _RequestFailure(503)
+            self._await_resolution_slot()
             completed = threading.Event()
             outcome: dict[str, Any] = {}
 
@@ -764,74 +795,93 @@ class BrowserEgressProxy:
             raise _RequestFailure(403)
         return values
 
-    def _connect(self, addresses: tuple[str, ...], port: int) -> ConnectedSocket:
-        deadline = time.monotonic() + self._limits.connect_timeout_seconds
-        for address in addresses:
-            if self._stop.is_set():
-                raise _RequestFailure(503)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            try:
-                if self._dialer is not None:
-                    connected = self._dial_injected_bounded(address, port, remaining)
-                else:
-                    connected = self._dial_numeric(address, port, remaining)
-            except (OSError, TimeoutError):
-                continue
-            if connected is None:
-                continue
-            return connected
-        raise _RequestFailure(502)
-
-    def _dial_injected_bounded(self, address: str, port: int, timeout: float) -> ConnectedSocket:
-        """Bound an injected dialer and close any socket returned after abandonment."""
-
-        if self._dialer is None:
-            raise OSError("dialer unavailable")
-        completed = threading.Event()
-        abandoned = threading.Event()
-        outcome: dict[str, Any] = {}
-        outcome_lock = threading.Lock()
-
-        def dial() -> None:
-            connected: ConnectedSocket | None = None
-            try:
-                connected = self._dialer(address, port, timeout)
-                if connected is None:
-                    raise OSError("dialer returned no socket")
-                with outcome_lock:
-                    should_close = abandoned.is_set() or self._stop.is_set()
-                    if not should_close:
-                        outcome["connected"] = connected
-                if should_close:
-                    _close_socket(connected)
-            except BaseException as exc:  # noqa: BLE001 - normalized by caller
-                with outcome_lock:
-                    outcome["error"] = exc
-            finally:
-                completed.set()
-
-        self._start_helper(dial, name="alysis-browser-proxy-dial")
-        deadline = time.monotonic() + timeout
-        while not completed.wait(_POLL_SECONDS):
+    def _await_resolution_slot(self) -> None:
+        """A turn at name lookup. A page asks for many hosts at once, more than may be looked
+        up together; each request waits its turn, for as long as a lookup itself may take,
+        instead of being refused."""
+        deadline = time.monotonic() + self._limits.dns_timeout_seconds
+        while not self._resolution_slots.acquire(timeout=_POLL_SECONDS):
             if self._stop.is_set() or time.monotonic() >= deadline:
-                with outcome_lock:
-                    abandoned.set()
-                    late_socket = outcome.pop("connected", None)
-                if late_socket is not None:
-                    _close_socket(late_socket)
-                raise TimeoutError
-        with outcome_lock:
-            connected = outcome.get("connected")
-            error = outcome.get("error")
-        if connected is not None:
-            return connected
-        if isinstance(error, BaseException):
-            raise OSError("numeric dial failed") from error
-        raise OSError("numeric dial failed")
+                raise _RequestFailure(503)
 
-    def _dial_numeric(self, address: str, port: int, timeout: float) -> socket.socket:
+    def _connect(self, addresses: tuple[str, ...], port: int) -> ConnectedSocket:
+        """Reach the destination at whichever of its addresses connects first.
+
+        The addresses are tried in the resolver's order, taking turns between IPv6 and IPv4.
+        The next one starts beside the others when those before it have not connected after a
+        short delay, and at once when they were refused, so an address that never answers
+        costs that delay instead of the whole connection."""
+        deadline = time.monotonic() + self._limits.connect_timeout_seconds
+        waiting = list(_alternating_families(addresses))
+        race = _ConnectRace()
+        started = 0
+        next_start = 0.0
+        kept: ConnectedSocket | None = None
+        try:
+            while True:
+                if self._stop.is_set():
+                    raise _RequestFailure(503)
+                now = time.monotonic()
+                with race.changed:
+                    if race.winner is not None:
+                        kept = race.winner
+                        return kept
+                    running = started - race.finished
+                    if not waiting or (running and now < next_start):
+                        if now >= deadline or not (waiting or running):
+                            raise _RequestFailure(502)
+                        limit = min(deadline, next_start) if waiting else deadline
+                        race.changed.wait(timeout=min(_POLL_SECONDS, max(0.0, limit - now)))
+                        continue
+                remaining = deadline - now
+                if remaining <= 0:
+                    raise _RequestFailure(502)
+                address = waiting.pop(0)
+                self._start_helper(
+                    lambda address=address, remaining=remaining: self._attempt_connect(
+                        race, address, port, remaining
+                    ),
+                    name="alysis-browser-proxy-dial",
+                )
+                started += 1
+                next_start = now + _CONNECT_ATTEMPT_DELAY_SECONDS
+        finally:
+            # Whatever the outcome, no other attempt may keep a connection: one still waiting
+            # for its address stops on seeing this, and one that connects late closes it.
+            with race.changed:
+                race.settled = True
+                late = race.winner if race.winner is not kept else None
+            if late is not None:
+                self._discard_connection(late)
+
+    def _attempt_connect(self, race: _ConnectRace, address: str, port: int, timeout: float) -> None:
+        """One address of a destination. Its connection is kept only when it is the first."""
+        connected: ConnectedSocket | None = None
+        try:
+            if self._dialer is not None:
+                connected = self._dialer(address, port, timeout)
+            else:
+                connected = self._dial_numeric(address, port, timeout, race=race)
+        except BaseException:  # noqa: BLE001 - this address cannot be reached
+            connected = None
+        with race.changed:
+            first = connected is not None and not race.settled and race.winner is None
+            if first:
+                race.winner = connected
+            race.finished += 1
+            race.changed.notify_all()
+        if connected is not None and not first:
+            self._discard_connection(connected)
+
+    def _discard_connection(self, connected: ConnectedSocket) -> None:
+        with self._lock:
+            self._active_sockets.discard(connected)
+        _close_socket(connected)
+
+    def _dial_numeric(
+        self, address: str, port: int, timeout: float, *, race: _ConnectRace
+    ) -> socket.socket:
+        """Connect to one numeric address, giving up once the race no longer wants it."""
         parsed = ipaddress.ip_address(address)
         family = socket.AF_INET6 if isinstance(parsed, ipaddress.IPv6Address) else socket.AF_INET
         connected = socket.socket(family, socket.SOCK_STREAM)
@@ -841,11 +891,26 @@ class BrowserEgressProxy:
                 raise OSError("proxy stopping")
             self._active_sockets.add(connected)
         try:
+            deadline = time.monotonic() + timeout
+            connected.setblocking(False)
+            target = (str(parsed), port, 0, 0) if family == socket.AF_INET6 else (str(parsed), port)
+            status = connected.connect_ex(target)
+            while status != 0:
+                if status not in _CONNECT_PENDING:
+                    raise OSError(status, os.strerror(status))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                if self._stop.is_set() or race.is_settled():
+                    raise OSError("this connection is no longer wanted")
+                _, writable, failed = select.select(
+                    (), (connected,), (connected,), min(_POLL_SECONDS, remaining)
+                )
+                if writable or failed:
+                    status = connected.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                    if status != 0:
+                        raise OSError(status, os.strerror(status))
             connected.settimeout(timeout)
-            if family == socket.AF_INET6:
-                connected.connect((str(parsed), port, 0, 0))
-            else:
-                connected.connect((str(parsed), port))
             return connected
         except BaseException:
             with self._lock:
@@ -863,10 +928,12 @@ class BrowserEgressProxy:
 
     def _consume_bytes(self, transferred: int, amount: int) -> int:
         updated = transferred + amount
-        if updated > self._limits.max_bytes_per_connection:
+        per_connection = self._limits.max_bytes_per_connection
+        if per_connection is not None and updated > per_connection:
             raise _RequestFailure(509)
+        total = self._limits.max_bytes_total
         with self._lock:
-            if self._total_bytes + amount > self._limits.max_bytes_total:
+            if total is not None and self._total_bytes + amount > total:
                 raise _RequestFailure(509)
             self._total_bytes += amount
         return updated
@@ -876,17 +943,18 @@ class BrowserEgressProxy:
     ) -> None:
         started = time.monotonic()
         last_activity = started
+        lifetime = self._limits.connection_lifetime_seconds
         readable: list[ConnectedSocket] = [client, upstream]
         while readable and not self._stop.is_set():
             now = time.monotonic()
-            if now - started >= self._limits.connection_lifetime_seconds:
+            if lifetime is not None and now - started >= lifetime:
                 raise _RequestFailure(504)
             if now - last_activity >= self._limits.idle_timeout_seconds:
                 raise _RequestFailure(504)
             wait = min(
-                _POLL_SECONDS,
-                self._limits.connection_lifetime_seconds - (now - started),
+                _RELAY_WAKE_SECONDS,
                 self._limits.idle_timeout_seconds - (now - last_activity),
+                *(() if lifetime is None else (lifetime - (now - started),)),
             )
             try:
                 ready, _, _ = select.select(readable, [], [], max(0.0, wait))
@@ -1298,15 +1366,24 @@ def _is_transition_address(address: ipaddress.IPv4Address | ipaddress.IPv6Addres
 
 
 def _default_resolver(host: str, port: int) -> Iterable[str]:
-    return {
-        item[4][0]
-        for item in socket.getaddrinfo(
-            host,
-            port,
-            family=socket.AF_UNSPEC,
-            type=socket.SOCK_STREAM,
-        )
-    }
+    """The host's addresses, each once, in the order the system prefers them."""
+    answers = socket.getaddrinfo(host, port, family=socket.AF_UNSPEC, type=socket.SOCK_STREAM)
+    return tuple(dict.fromkeys(str(item[4][0]) for item in answers))
+
+
+def _alternating_families(addresses: tuple[str, ...]) -> tuple[str, ...]:
+    """The addresses in their given order, taking turns between IPv6 and IPv4, starting with
+    the family of the first. One family that cannot be reached then delays the other by one
+    attempt, however many addresses it has."""
+    if not addresses:
+        return ()
+    leading_is_v6 = ":" in addresses[0]
+    leading = [item for item in addresses if (":" in item) == leading_is_v6]
+    other = [item for item in addresses if (":" in item) != leading_is_v6]
+    ordered: list[str] = []
+    for index in range(max(len(leading), len(other))):
+        ordered.extend(group[index] for group in (leading, other) if index < len(group))
+    return tuple(ordered)
 
 
 def _send_error(client: ConnectedSocket, status: int) -> None:

@@ -258,3 +258,37 @@ def test_local_file_review_shows_one_exact_target_and_keeps_the_request(kind):
         approval_card({**payload, "metadata": {"connector_risk": "public"}}, request)["warning"]
         == "sharesData"
     )
+
+
+def test_an_action_that_cant_be_undone_is_not_called_a_deletion():
+    import json
+
+    from alysis_code.acp.owl_decisions import unverified_connector_review
+
+    risk, approved = unverified_connector_review(
+        {"to": ["μαρία@example.org"], "subject": "Re: Συνάντηση", "text": "Hi"}, True
+    )
+    send = approval_card(
+        {
+            "metadata": {
+                "mcp_tool_id": "EMAIL_SEND_MESSAGE",
+                "mcp_server_id": "email",
+                "unverified_connector": True,
+                "connector_risk": risk,
+            },
+            "preview": "Run MCP tool\nargs:\n" + json.dumps(approved),
+        },
+        {},
+    )
+    assert send["intent"] == "destructive" and send["warning"] == "irreversible"
+    assert "EMAIL_SEND_MESSAGE" in send["title"]
+    assert "delete" not in (send["title"] + send["action"]).casefold()
+    # Items picked by id are named in the scope; the tool's own title stays the title.
+    archive = approval_card(
+        {"metadata": {"destructive": True, "mcp_tool_title": "Archive threads"}},
+        {"rawInput": {"thread_ids": ["a", "b"]}},
+    )
+    assert archive["title"] == "Archive threads (2 selected items)?"
+    assert "delete" not in archive["action"].casefold()
+    unnamed = approval_card({"metadata": {"destructive": True}}, {"rawInput": {}})
+    assert unnamed["title"] == "Allow an action that can't be undone?"

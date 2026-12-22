@@ -1274,6 +1274,66 @@ def test_a_held_look_beside_a_new_step_is_left_out_and_the_new_step_runs(
     assert not _held(session)
 
 
+class _ChoosingClient(_ScriptedClient):
+    """Records the tool choice of each request, and declares whether it takes one."""
+
+    def __init__(self, responses: list[LLMResponse], takes_choice: bool) -> None:
+        super().__init__(responses)
+        self.supports_forced_tool_choice = takes_choice
+        self.choices: list[Any] = []
+
+    def chat(self, **kwargs: Any) -> LLMResponse:
+        self.choices.append(kwargs.get("tool_choice"))
+        return super().chat(**kwargs)
+
+
+def _looping(session: Any, after: list[LLMResponse], takes_choice: bool, look: bool) -> Any:
+    """The same step over and over until its steps stop, then ``after``."""
+    ran: list[str] = []
+    _place_tools(session, ran, refuse_first_look=False)
+    name, arguments = (LOOK, {}) if look else (NAME, {"text": "Wetter Berlin", "frame_id": "f1"})
+    # Four run, then a fifth, sixth and seventh are held in a row: the cost cap.
+    calls = [
+        LLMResponse(
+            content="", tool_calls=[ToolCall(id=f"c{i}", name=name, arguments=arguments)], raw={}
+        )
+        for i in range(7)
+    ]
+    session.client = _ChoosingClient(calls + after, takes_choice)
+    return ran
+
+
+@pytest.mark.parametrize("takes_choice", [True, False])
+@pytest.mark.parametrize(
+    ("look", "request_text", "answer"),
+    [
+        (True, "Μετάφρασέ το στα ελληνικά.", "Σε ευχαριστώ πολύ."),
+        (False, "Fais-en une version plus courte.", "Merci beaucoup."),
+        (True, "把它改得更便宜一些。", "可以改成在家做饭。"),
+    ],
+)
+def test_an_owl_that_keeps_repeating_a_step_still_answers(
+    tmp_path, takes_choice, look, request_text, answer
+):
+    session = _session(tmp_path, cfg=AppConfig(model="test-model").for_owl(), mode="auto")
+    session.owl_turn_updates = True
+    session.max_steps = 12
+    ran = _looping(
+        session, [LLMResponse(content=answer, tool_calls=[], raw={})], takes_choice, look
+    )
+    try:
+        code = session.run_turn(request_text)
+    finally:
+        session.close()
+    client = session.client
+    # Its steps stop at the cap, and it is asked once more, for its answer alone.
+    assert len(ran) == 4 and client.calls == 8
+    assert client.choices[-1] == ("none" if takes_choice else None)
+    assert "none" not in client.choices[:-1]
+    assert code == 0 and session.owl_loop_ended is False
+    assert _event_payloads(session.store.path, "final")[-1]["content"] == answer
+
+
 @pytest.mark.parametrize("held_thrice", [True, False])
 def test_a_turn_says_whether_it_ended_repeating_the_same_step(tmp_path, held_thrice):
     session = _session(tmp_path, cfg=AppConfig(model="test-model").for_owl(), mode="auto")
@@ -1283,13 +1343,14 @@ def test_a_turn_says_whether_it_ended_repeating_the_same_step(tmp_path, held_thr
     ran: list[str] = []
     _place_tools(session, ran, refuse_first_look=False)
     typing = {"text": "Wetter Berlin", "frame_id": "f1"}
-    # Held a fifth, sixth and seventh time in a row: the cost cap ends the turn.
-    session.client = _steps(*([(NAME, typing)] * (7 if held_thrice else 4)))
+    # Asked for its answer alone after the cap, it calls the step yet again: the turn ends.
+    session.client = _steps(*([(NAME, typing)] * (8 if held_thrice else 4)))
     try:
         session.run_turn("Suche das Wetter in Berlin.")
     finally:
         session.close()
     assert session.owl_loop_ended is held_thrice
+    assert len(ran) == 4
 
 
 OPEN = "mcp__computer__browser_navigate"

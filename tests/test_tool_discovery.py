@@ -12,7 +12,7 @@ from test_read_ledger_delivery_boundary import _Client, _response, _session
 from alysis_code.agent import session as session_module
 from alysis_code.agent.llm_calls import _registered_tool_schema_list
 from alysis_code.agent.prompt_context import request_model_identity
-from alysis_code.agent.tool_discovery import install_tool_discovery
+from alysis_code.agent.tool_discovery import install_tool_discovery, offer_turn_tools
 from alysis_code.agent.tools_assembly import ToolDef
 from alysis_code.cli_impl.commands import welcome
 from alysis_code.config import AppConfig
@@ -415,6 +415,68 @@ def test_asking_for_a_tool_already_offered_says_so_instead_of_calling_it_unknown
         tools["tool_search"].run({"names": ["mcp__crm__send_to_everyone"]})
 
 
+def _turn_message_tool(name="send_chat_message"):
+    # A tool a turn adds for itself (as an owl's chat messages are), not in the session's catalog.
+    return ToolDef(
+        name=name,
+        description="Send one chat message to the person.",
+        parameters={"type": "object", "properties": {"text": {"type": "string"}}},
+        run=lambda _: {"received": True},
+        metadata={"eager_schema": True},
+    )
+
+
+@pytest.mark.parametrize(
+    "lookup",
+    [
+        {"names": ["send_chat_message"]},
+        {"query": "send_chat_message"},
+        {"query": "send chat message"},
+        {"query": "envoyer send_chat_message"},
+    ],
+)
+def test_a_search_for_a_tool_this_turn_added_says_it_is_already_there(lookup):
+    # The model looked for the tool its guidance named, which the turn had added. Told only of
+    # other tools, it kept searching for it instead of answering.
+    tools = {
+        "mcp__crm__create_note": tool("mcp__crm__create_note", "Creates a note"),
+        "mcp__mail__send_message": tool("mcp__mail__send_message", "Sends an email"),
+    }
+    install_tool_discovery(tools, declared_tool_limit=128)
+    search = tools["tool_search"]
+    with pytest.raises(ValueError, match="unavailable"):
+        search.run({"names": ["send_chat_message"]})
+    turn = {**tools, "send_chat_message": _turn_message_tool()}
+    offer_turn_tools(search, turn)
+    result = search.run(lookup)
+    assert [entry["name"] for entry in result["already_available"]][:1] == ["send_chat_message"]
+    assert "call them directly" in result["guidance"]
+    # The session's own catalog is unchanged.
+    assert "send_chat_message" not in tools
+
+
+def test_a_tool_the_turn_left_out_is_unavailable_to_a_search():
+    tools = {
+        "mcp__crm__create_note": tool("mcp__crm__create_note", "Creates a note"),
+        "connect_app": ToolDef(
+            name="connect_app",
+            description="Connect an app.",
+            parameters={"type": "object", "properties": {}},
+            run=lambda _: {},
+        ),
+    }
+    install_tool_discovery(tools, declared_tool_limit=128)
+    search = tools["tool_search"]
+    assert [e["name"] for e in search.run({"names": ["connect_app"]})["already_available"]] == [
+        "connect_app"
+    ]
+    turn = {name: entry for name, entry in tools.items() if name != "connect_app"}
+    offer_turn_tools(search, turn)
+    with pytest.raises(ValueError, match="unavailable"):
+        search.run({"names": ["connect_app"]})
+    assert "already_available" not in search.run({"query": "connect app"})
+
+
 @pytest.mark.parametrize(
     ("tool_type", "policy"),
     [("builtin", {"defer_builtin_schemas": True}), ("mcp", {"declared_tool_limit": 128})],
@@ -671,3 +733,48 @@ def test_a_search_says_which_tools_it_names_were_offered_from_the_start(query, n
     # The search itself still returns only tools it had to load.
     assert not {entry["name"] for entry in result["tools"]} & offered
     assert "already_available" not in tools["tool_search"].run({"query": "download"})
+
+
+def owl_catalog_with_app_settings(*, offered: bool):
+    """An owl's host catalog larger than its up-front budget, with app_settings among the rest."""
+    tools = {}
+    for index in range(53):
+        action = f"owl_action_{index:02d}"
+        name = f"mcp__agents__{action}"
+        tools[name] = tool(
+            name,
+            f"Owl operation {index}: manage this owl's settings, routines or files.",
+            schema_up_front=True,
+            mcp_server_id="agents",
+            host_mcp_tool=action,
+        )
+    name = "mcp__agents__app_settings"
+    tools[name] = tool(
+        name,
+        "The app's own settings: appearance, language and more. places: where something is in "
+        "the app, by its real name.",
+        schema_up_front=True,
+        mcp_server_id="agents",
+        host_mcp_tool="app_settings",
+    )
+    if offered:
+        # Put it first in the host's order, so it goes up front.
+        tools = {name: tools.pop(name), **tools}
+    return tools
+
+
+@pytest.mark.parametrize("offered", [False, True])
+@pytest.mark.parametrize("query", ["app_settings", "app_settings places", "app settings"])
+def test_an_owl_reaches_app_settings_by_the_name_its_rules_give(offered, query):
+    # The owl rules send every owl to app_settings for where something is in the app, through
+    # tool_search when it did not go up front: searching its name must find it either way.
+    name = "mcp__agents__app_settings"
+    tools = owl_catalog_with_app_settings(offered=offered)
+    install_tool_discovery(tools, compact_owl_catalog=True)
+    assert tools[name].metadata["schema_up_front"] is offered
+    result = tools["tool_search"].run({"query": query})
+    if offered:
+        assert [entry["name"] for entry in result["already_available"]][:1] == [name]
+    else:
+        assert [entry["name"] for entry in result["tools"]][:1] == [name]
+        assert tools[name].metadata["schema_loaded"]

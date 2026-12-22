@@ -63,6 +63,12 @@ class BrowserBridge:
             open_request=open_request,
             profile_store=self.profiles,
             account_id="private-browser" if persistent else None,
+            # This browser runs inside the owl's own computer, which holds only the owl's own
+            # work, and its egress proxy refuses private and internal destinations for every
+            # connection. Pausing each request for a second check of its address there made
+            # every request wait for another name lookup, and closed the whole browser when a
+            # page merely embedded a private address, so its requests leave unpaused.
+            pause_requests=False,
         )
 
     def close(self):

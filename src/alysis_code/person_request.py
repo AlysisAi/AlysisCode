@@ -9,15 +9,34 @@ adding safety. Only the host knows who started a turn, so the host vouches for i
     {"ownComputer": {"computer": true, "agents": ["vm_exec"]}}
 
 ``true`` stands for the server's own word on each tool (``_meta.alysis.ownComputer: true`` in its
-listing: the tool acts only inside that computer); a list names the tools themselves. A call the
-grant covers runs without a review or a card, at every approval level. Anything else follows the
-approval mode as before: input to websites (whose tools don't say they stay inside), tools of any
-other server, and every turn the person didn't start (a routine, an activation, another owl),
-which carries no grant. A tool that declares it asks every time still asks, and read-only mode and
-deny rules still hold.
+listing: the tool acts only inside that computer); a list names the tools themselves, also those
+of the host's agents server that a call reaches through its ``use_tool``. A call the grant covers
+runs without a review or a card, at every approval level. Anything else follows the approval mode
+as before: tools of any other server, and the person's own request's host actions below. A tool
+that declares it asks every time still asks, and read-only mode and deny rules still hold.
 
-New Owls can also name its mounted built-in servers in ``owlHostActions``. The Engine admits
-only the specific scoped operations below. The host still checks permissions before committing.
+The owl's own computer is the owl's to use whoever started the turn (the person's decision): its
+desktop, programs, files and browser, input to the websites it opens included, never wait for a
+person, also in a routine, an activation, another owl's assignment or a step the host takes by
+itself, such as another try at joining a meeting. So a host that this engine tells
+``ownComputerEveryTurn`` in ``initialize`` names that computer on every prompt, apart from any
+person's request (``session/prompt`` ``_meta.alysis.ownComputer``, the same shape as
+``personRequest.ownComputer``), together with the steps of its own that go with it (reading what
+its computer shows). Only that part is kept for a turn the person didn't start.
+
+A host that this engine tells ``hostServersEveryTurn`` in ``initialize`` also names, on every
+prompt, the built-in servers it runs itself (``session/prompt`` ``_meta.alysis.hostServers``, from
+``owlHostActionServers``). That says only whose they are, never what they may do: their tools then
+follow the approval level like any tool the session knows, on every turn. A tool that only reads
+(its ``readOnlyHint``) runs without asking; any other step asks at the levels that ask, and never
+at Full access, unless it declares that it asks every time. Without it, a turn the person didn't
+start sees those servers as connections it can't verify, which ask before every call, at Full
+access too.
+
+New Owls can also name its mounted built-in servers in ``owlHostActions`` (those this engine
+names in ``initialize`` as ``owlHostActionServers``). The Engine admits only the specific scoped
+operations below. The host still checks permissions before committing. Their receipts
+(``structuredContent.owlHostAction``) confirm the steps they name.
 
 ``receiptServers`` names servers the host itself runs for the request whose word that a step ran
 to its end (``_meta.alysis.completed``, a command that exited 0) it vouches for. Any other
@@ -46,6 +65,37 @@ MAX_SERVERS = 16
 MAX_TOOLS_PER_SERVER = 64
 MAX_NAME_CHARS = 128
 
+#: The host's own built-in servers it may vouch for in ``owlHostActions`` and name in ``hostServers``.
+OWL_HOST_ACTION_SERVERS = ("agents", "data", "email")
+# The host's Email tools whose receipt confirms the step happened, by the receipt kind it gives.
+_EMAIL_RECEIPTS = {
+    "EMAIL_SEND_MESSAGE": "messageSent",
+    "EMAIL_SAVE_DRAFT": "draftSaved",
+    "EMAIL_MOVE_MESSAGES": "messagesMoved",
+    "EMAIL_CHANGE_ADDRESS": "addressChanged",
+}
+#: Receipt kinds that confirm a host's Email step (owl_turn.py).
+EMAIL_HOST_RECEIPTS = frozenset(_EMAIL_RECEIPTS.values())
+
+#: The agents server's own way to run one of its tools that a turn does not list: the call runs that
+#: tool exactly as a direct call would, and its result comes back unchanged.
+_AGENTS_CALL_THROUGH = "use_tool"
+
+
+def is_call_through(server_id: str | None, tool_name: str) -> bool:
+    """Whether this tool is the agents server's way to run another of its tools."""
+    return server_id == "agents" and tool_name == _AGENTS_CALL_THROUGH
+
+
+def called_through(
+    server_id: str | None, tool_name: str, arguments: Mapping[str, Any] | None
+) -> str | None:
+    """The agents server's tool a call runs through its call-through tool, or None."""
+    if not is_call_through(server_id, tool_name):
+        return None
+    name = arguments.get("name") if isinstance(arguments, Mapping) else None
+    return name if isinstance(name, str) and name and name != _AGENTS_CALL_THROUGH else None
+
 
 class PersonRequestError(ValueError):
     """The host's ``personRequest`` value is not one this engine reads."""
@@ -66,13 +116,39 @@ class OwnComputerGrant:
     # Servers the host itself runs for this request that ask the person before each call
     # themselves, as ``askingServers`` names them: the Engine doesn't ask a second time.
     asking_servers: frozenset[str] = frozenset()
+    # The built-in servers the host runs itself, as ``hostServers`` names them on every turn: whose
+    # they are, never what they may do (their tools follow the approval level).
+    host_servers: frozenset[str] = frozenset()
 
-    def permits(self, server_id: str | None, tool_name: str, stays_inside: bool) -> bool:
+    def permits(
+        self,
+        server_id: str | None,
+        tool_name: str,
+        stays_inside: bool,
+        arguments: Mapping[str, Any] | None = None,
+    ) -> bool:
         if not server_id:
             return False
         if (server_id, tool_name) in self.tools:
             return True
+        through = called_through(server_id, tool_name, arguments)
+        if through is not None and (server_id, through) in self.tools:
+            # The agents server runs the named tool exactly as a direct call would.
+            return True
         return stays_inside and server_id in self.declared_servers
+
+    def merged(self, other: OwnComputerGrant | None) -> OwnComputerGrant:
+        """This grant together with another one for the same turn."""
+        if other is None:
+            return self
+        return OwnComputerGrant(
+            self.declared_servers | other.declared_servers,
+            self.tools | other.tools,
+            self.owl_host_actions | other.owl_host_actions,
+            self.receipt_servers | other.receipt_servers,
+            self.asking_servers | other.asking_servers,
+            self.host_servers | other.host_servers,
+        )
 
     def to_payload(self) -> dict[str, Any]:
         """A plain form for the prompt queue; ``from_payload`` reads it back."""
@@ -82,6 +158,7 @@ class OwnComputerGrant:
             "owl_host_actions": sorted(self.owl_host_actions),
             "receipt_servers": sorted(self.receipt_servers),
             "asking_servers": sorted(self.asking_servers),
+            "host_servers": sorted(self.host_servers),
         }
 
     def vouches_completion(self, server_id: Any) -> bool:
@@ -102,6 +179,7 @@ class OwnComputerGrant:
         host_actions = _owl_host_action_servers(raw.get("owl_host_actions", []))
         receipt_servers = raw.get("receipt_servers", [])
         asking_servers = raw.get("asking_servers", [])
+        host_servers = _owl_host_action_servers(raw.get("host_servers", []))
         if not isinstance(servers, list) or not all(_name(server) for server in servers):
             raise PersonRequestError("A queued own-computer grant names its servers by id.")
         if not _server_names(receipt_servers):
@@ -121,6 +199,7 @@ class OwnComputerGrant:
             host_actions,
             frozenset(receipt_servers),
             frozenset(asking_servers),
+            host_servers,
         )
         return grant if grant.names_anything() else None
 
@@ -131,6 +210,7 @@ class OwnComputerGrant:
             or self.owl_host_actions
             or self.receipt_servers
             or self.asking_servers
+            or self.host_servers
         )
 
 
@@ -147,7 +227,7 @@ def _server_names(value: Any) -> bool:
 
 
 def _owl_host_action_servers(raw: Any) -> frozenset[str]:
-    if not isinstance(raw, list) or not all(server in ("agents", "data") for server in raw):
+    if not isinstance(raw, list) or not all(server in OWL_HOST_ACTION_SERVERS for server in raw):
         raise PersonRequestError("An owl host action grant must list built-in servers.")
     return frozenset(raw)
 
@@ -202,6 +282,29 @@ def own_computer_grant(person_request: Any) -> OwnComputerGrant | None:
     return grant if grant.names_anything() else None
 
 
+def every_turn_grant(own_computer: Any, host_servers: Any = None) -> OwnComputerGrant | None:
+    """The grant in a host's every-turn ``ownComputer`` value (``{server: true | [tool, ...]}``):
+    the owl's own computer and the host's own steps that go with it, kept whoever started the turn;
+    and its ``hostServers``, the built-in servers it runs itself. It names tools and servers only,
+    never a host action, a receipt or an asking server."""
+    servers = frozenset()
+    if host_servers is not None:
+        try:
+            servers = _owl_host_action_servers(host_servers)
+        except PersonRequestError:
+            raise PersonRequestError("hostServers must list built-in servers.") from None
+    computer = None
+    if own_computer is not None:
+        try:
+            computer = own_computer_grant({"ownComputer": own_computer})
+        except PersonRequestError as error:
+            message = str(error).replace("personRequest.ownComputer", "ownComputer")
+            raise PersonRequestError(message) from None
+    if not servers:
+        return computer
+    return OwnComputerGrant(host_servers=servers).merged(computer)
+
+
 def _host_servers(person_request: Mapping[str, Any], key: str) -> list[str]:
     names = person_request.get(key, [])
     if not isinstance(names, list) or not all(_name(name) for name in names):
@@ -231,10 +334,16 @@ def grant_scope(grant: OwnComputerGrant | None):
         _current.reset(token)
 
 
-def permitted_by_request(server_id: str | None, tool_name: str, stays_inside: bool) -> bool:
-    """Whether the current turn's person request permits this tool call without asking."""
+def permitted_by_request(
+    server_id: str | None,
+    tool_name: str,
+    stays_inside: bool,
+    arguments: Mapping[str, Any] | None = None,
+) -> bool:
+    """Whether the current turn's grant (the owl's own computer, and the person's own request)
+    permits this tool call without asking."""
     grant = _current.get()
-    return grant is not None and grant.permits(server_id, tool_name, stays_inside)
+    return grant is not None and grant.permits(server_id, tool_name, stays_inside, arguments)
 
 
 def asked_by_host(server_id: str | None) -> bool:
@@ -244,9 +353,12 @@ def asked_by_host(server_id: str | None) -> bool:
 
 
 def mounted_owl_server(server_id: str) -> bool:
-    """The host explicitly vouched for this built-in server on this turn."""
+    """The host explicitly vouched for this built-in server as its own on this turn: for the
+    person's request (``owlHostActions``) or on every turn (``hostServers``)."""
     grant = _current.get()
-    return grant is not None and server_id in grant.owl_host_actions
+    return grant is not None and (
+        server_id in grant.owl_host_actions or server_id in grant.host_servers
+    )
 
 
 def ambiguous_owl_binding(server_id: str | None, tool_name: str, *, host: bool) -> bool:
@@ -287,6 +399,38 @@ def schedule_target_matches(arguments: Mapping[str, Any], result: Mapping[str, A
     return result.get("forBotId") == target.strip()
 
 
+# The actions of the built-in app_settings tool that only look something up: a setting, where
+# something is in the app, the theme guide or its history. Its other actions change the app or
+# put a control in the chat, so they keep the normal review.
+_APP_SETTINGS_LOOKUPS = frozenset({"find", "get", "places", "theme", "theme_history"})
+
+
+def owl_host_read_by_request(
+    server_id: str | None, tool_name: str, arguments: Mapping[str, Any]
+) -> bool:
+    """Whether a call to a built-in tool the host mounted for this request only looks, by its
+    arguments: a tool with several actions can also change things with its others."""
+    return (
+        isinstance(arguments, Mapping)
+        and owl_host_action(_current.get(), server_id, tool_name, arguments) == "read"
+    )
+
+
+def host_call_reads(grant: Any, metadata: Any, arguments: Any) -> bool:
+    """The same for a call a turn ran, by its tool's metadata: only the host's own binding of a
+    built-in tool, never a same-name tool of another server."""
+    if not isinstance(metadata, Mapping) or metadata.get("tool_type") != "mcp":
+        return False
+    server_id, tool_name = metadata.get("mcp_server_id"), metadata.get("host_mcp_tool")
+    return (
+        isinstance(grant, OwnComputerGrant)
+        and isinstance(server_id, str)
+        and isinstance(tool_name, str)
+        and isinstance(arguments, Mapping)
+        and owl_host_action(grant, server_id, tool_name, arguments) == "read"
+    )
+
+
 def owl_host_action_by_request(
     server_id: str | None, tool_name: str, arguments: Mapping[str, Any]
 ) -> bool:
@@ -310,10 +454,20 @@ def owl_host_action(
     if server_id == "data" and tool_name == "data_describe":
         # Looking up saved data is safe. A supplied SELECT needs the normal policy.
         return "read_data" if set(arguments) <= {"id"} else None
+    if server_id == "email":
+        # A receipt can verify these, but the normal approval rules still apply.
+        return _EMAIL_RECEIPTS.get(tool_name)
     if server_id != "agents":
         return None
-    if tool_name == "session_search" or (
-        tool_name == "trigger_info" and arguments.get("include_address") is not True
+    action = arguments.get("action")
+    if (
+        tool_name == "session_search"
+        or (tool_name == "trigger_info" and arguments.get("include_address", False) is False)
+        or (
+            tool_name == "app_settings"
+            and isinstance(action, str)
+            and action in _APP_SETTINGS_LOOKUPS
+        )
     ):
         return "read"
     if tool_name == "memory_update" and arguments.get("action") in (
@@ -353,14 +507,21 @@ def turn_tools(session: Any, tools: dict[str, Any]) -> dict[str, Any]:
 
 
 __all__ = [
+    "EMAIL_HOST_RECEIPTS",
+    "OWL_HOST_ACTION_SERVERS",
     "OwnComputerGrant",
     "PersonRequestError",
+    "called_through",
     "grant_scope",
+    "host_call_reads",
     "host_schedule_tool",
+    "every_turn_grant",
+    "is_call_through",
     "own_computer_grant",
     "owl_host_action",
     "mounted_owl_server",
     "owl_host_action_by_request",
+    "owl_host_read_by_request",
     "permitted_by_request",
     "schedule_target_matches",
     "tool_stays_in_own_computer",

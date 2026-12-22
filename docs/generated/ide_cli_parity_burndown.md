@@ -12,7 +12,7 @@ This report is generated from `docs/generated/ide_cli_parity_matrix.json` and th
 | `experimental_with_gate` | 0 |
 | `implemented_in_bridge_only` | 44 |
 | `implemented_in_extension` | 307 |
-| `intentionally_cli_only` | 52 |
+| `intentionally_cli_only` | 53 |
 | `not_applicable_to_ide` | 28 |
 | `planned_for_protocol` | 0 |
 
@@ -20,7 +20,7 @@ This report is generated from `docs/generated/ide_cli_parity_matrix.json` and th
 
 - Backend action metadata entries: 103
 - CLI chat slash commands: 34
-- CLI commands and groups: 137
+- CLI commands and groups: 138
 - IDE bridge methods: 177
 - VS Code package/chat commands: 45
 - VS Code slash commands and aliases: 38
@@ -365,8 +365,8 @@ _No entries._
 ### cli.commands.account_profile
 
 - Surface: `cli_command`
-- Features: `account-profile`, `apps`, `limit-reset`, `project-avatar`
-- Rationale: Change the name and photo of the signed-in Alysis Code account, list, connect and remove apps of the catalog Alysis's server brokers, list or use the usage-limit resets the account was given, and design the owl of a desktop app project. The saved device key authenticates each, and the desktop app runs them with --json. VS Code has no account sign-in (login and logout stay blocked), no account profile or billing page and no project avatars.
+- Features: `account-mail`, `account-profile`, `apps`, `limit-reset`, `project-avatar`
+- Rationale: Change the name and photo of the signed-in Alysis Code account, list, connect and remove apps of the catalog Alysis's server brokers, list or use the usage-limit resets the account was given, design the owl of a desktop app project, and name the owls' mail service for the desktop app's owls. The saved device key authenticates each, and the desktop app runs them with --json. VS Code has no account sign-in (login and logout stay blocked), no account profile or billing page, no project avatars and no owls.
 
 ### cli.commands.subagent_models
 

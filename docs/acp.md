@@ -343,6 +343,44 @@ a successful `memory_update` returns `structuredContent.owlHostAction.kind` set 
 through normal approval. Its receipt verifies the operation without including the
 removed words in activity or completion events.
 
+## The owl's own computer
+
+Nothing an owl does on its own computer waits for a person, whoever started the turn. An engine
+that says `agentCapabilities._meta.alysis.ownComputerEveryTurn: true` takes
+`_meta.alysis.ownComputer` on every `session/prompt`, in the same shape as
+`personRequest.ownComputer`: `{server: true | [tool, ...]}`. `true` trusts that server's own
+`_meta.alysis.ownComputer: true` mark on each tool; a list names tools, also those the `agents`
+server runs through `use_tool`. The engine keeps this part for routines, assignments from another
+owl and steps the host takes by itself, which drop `personRequest`, and runs the calls it covers
+without a review or a card at every approval level. A tool that asks every time still asks, and
+read-only mode and deny rules still hold.
+
+An engine that says `agentCapabilities._meta.alysis.hostServersEveryTurn: true` also takes
+`_meta.alysis.hostServers` on every `session/prompt`: the built-in servers the host runs itself,
+from `owlHostActionServers` (`["agents", "email"]`). It says only whose they are, never what they
+may do: their tools follow the approval level on every turn, like any tool the session knows. A tool
+that only reads (`annotations.readOnlyHint`) runs without asking; another step asks at the levels
+that ask and runs without a card at Full access, unless it declares that it asks every time.
+Without it, a turn without `personRequest` sees those servers as connections the engine can't
+verify, which ask before every call, at Full access too.
+
+On an owl's decision card for a tool call (`approval.requested` with `canAlwaysAllow: true`), the
+person's `alwaysAllow` saves the answer for that owl: its later calls of the same tool on the same
+server, in the same approval mode, run without asking, whatever their arguments. A call through the
+`agents` server's `use_tool` counts as the tool it names. It is never offered for a call that can't
+be undone, a tool that asks every time, or a connection the engine can't verify.
+
+An engine that says `agentCapabilities._meta.alysis.owlFullAccess: 1` takes
+`_meta.alysis.approvalLevel: "full"` on a `session/prompt` whose owl turn runs at Full access. The
+session's ACP mode stays the reviewing one, so commands keep their sandbox; only the person's
+answer changes: a step that would show a decision card runs without one, unless it asks every time
+(a tool that declares `asks`, a connection the engine can't verify, a sign-in). With
+`owlTurn.fullAccess: 1` the host can also offer Full access on a card: `approval.requested` then
+carries `fullAccessAllows` (whether Full access would have let the step run), and `approval.decide`
+with `fullAccess` allows the step and treats the rest of the turn as Full access. The host sends it
+only after it has switched the owl to Full access; the engine refuses it for a step that asks every
+time.
+
 ## Named owls
 
 The host sets `_meta.alysis.owlProfile.generalAssistant` to `true` for the default
@@ -367,6 +405,11 @@ and can't be opened again. Any other field in `_meta.alysis` is refused as inval
 On a direct request, the host names its mounted `agents` server in
 `personRequest.owlHostActions`. The engine uses only the available actions on that
 server, with ordinary approvals. Creation also requires `chiefOfStaff: true`.
+A call on that server that only looks something up is approved as a read and counts as
+an observation of the turn: `session_search`, `trigger_info` without `include_address`,
+and the `find`, `get`, `places`, `theme` and `theme_history` actions of `app_settings`.
+Its other actions keep their review. This holds only for the host's own binding of the
+server, never for a same-name tool of another server.
 Successful results carry `structuredContent.owlHostAction` with these fields.
 
 | Action | Kind | Evidence |

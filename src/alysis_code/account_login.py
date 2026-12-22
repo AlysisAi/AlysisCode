@@ -323,15 +323,19 @@ def _account_paid(value: object) -> dict[str, Any] | None:
         and type(cloud_credits.get("included_credits")) is int
         and 0 <= cloud_credits["included_credits"] <= 2**53 - 1
         and cloud_credits.get("separate_balance") is True
-        and cloud_credits.get("charging_status") == "pending"
+        and cloud_credits.get("charging_status") in ("pending", "active")
         and cloud_credits.get("max_bots") is None
     ):
         result["cloud"] = {
             "included_credits": cloud_credits["included_credits"],
             "separate_balance": True,
-            "charging_status": "pending",
+            "charging_status": cloud_credits["charging_status"],
             "max_bots": None,
         }
+        # How often the credits come back, when the account says so (7: with the usage week).
+        period = cloud_credits.get("period_days")
+        if type(period) is int and 1 <= period <= 366:
+            result["cloud"]["period_days"] = period
     base = _account_int(value.get("base_monthly_credits_microusd"), allow_none=True)
     unit = _account_int(value.get("ledger_microusd_per_base_credit"), allow_none=True)
     monthly = _account_int(value.get("monthly_credits_microusd"))
@@ -462,6 +466,24 @@ def _account_paid(value: object) -> dict[str, Any] | None:
     return result
 
 
+def _account_week(value: object) -> dict[str, Any] | None:
+    """The account's usage week: one budget, what is used of it, and when it ends.
+
+    Servers that limit usage by the week alone send it; a malformed one is left
+    out, so the rest of the account still shows.
+    """
+    if not isinstance(value, dict):
+        return None
+    budget = _account_int(value.get("budget_microusd"))
+    used = _account_int(value.get("used_microusd"))
+    resets_at = _account_text(value.get("resets_at"))
+    if type(budget) is not int or budget <= 0 or type(used) is not int or used < 0:
+        return None
+    if _parse_iso(resets_at) is None:
+        return None
+    return {"budget_microusd": budget, "used_microusd": used, "resets_at": resets_at}
+
+
 def _account_billing(value: object) -> dict[str, Any] | None:
     """Validate the website's numerical contract without inventing missing balances."""
     if not isinstance(value, dict):
@@ -508,6 +530,10 @@ def _account_billing(value: object) -> dict[str, Any] | None:
     # so the Free contract stays byte-for-byte what older clients and tests expect.
     if "credits_reset_at" in value:
         result["credits_reset_at"] = _account_text(value.get("credits_reset_at"))
+    # Weekly usage budget (server 2026-12+): the plan's only usage limit when sent.
+    week = _account_week(value.get("weekly"))
+    if week is not None:
+        result["weekly"] = week
     paid = _account_paid(value.get("paid"))
     if paid is not None:
         if "cap_7d_microusd" not in paid and type(result["cap_7d_microusd"]) is int:
@@ -697,7 +723,7 @@ def update_account_profile(
     )
 
 
-# One kind today (AL, 2026-11-16): the weekly reset refills the weekly and the 5-hour limits.
+# One kind today (AL, 2026-11-16): the weekly reset refills the weekly limit by starting a new week.
 LIMIT_RESET_KINDS = ("weekly",)
 _LIMIT_RESET_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _LIMIT_RESET_RESPONSE_MAX = 65_536
@@ -836,9 +862,9 @@ def list_limit_resets(*, timeout_s: float = 15) -> tuple[LimitReset, ...]:
 
 
 def use_limit_reset(reset_id: str, *, timeout_s: float = 20) -> LimitResetUse:
-    """Use one reset now: the weekly and the 5-hour limits go back to full. It cannot be undone.
+    """Use one reset now: the weekly limit goes back to full and a new week starts. It cannot be undone.
 
-    Credits and the plan's regular schedule do not change.
+    The plan and its price do not change.
     """
     chosen = reset_id.strip().lower() if isinstance(reset_id, str) else ""
     if not _LIMIT_RESET_ID.fullmatch(chosen):
@@ -1026,13 +1052,22 @@ def billing_with_model_availability(
     paid = billing["paid"]
     if paid.get("credit_unit_version") != "paid-base-display-v1":
         return billing
+    from concurrent.futures import ThreadPoolExecutor
+
     from .account_images import picture_models
 
-    served = gateway_models()
-    ids = set(served) if served is not None else None
     # The models the account makes pictures with are listed for billing, never to think with.
     key = load_persisted_profile_keys().get(cloud.PROFILE_KEY)
-    pictures = picture_models(key) if key else frozenset()
+    # The app waits for this answer to show the account after sign-in and at launch. The two
+    # lookups are independent and each has its own network deadline, so neither waits for the other.
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="alysis-plan")
+    try:
+        images = pool.submit(picture_models, key) if key else None
+        served = gateway_models()
+        pictures = images.result() if images is not None else frozenset()
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    ids = set(served) if served is not None else None
     models = []
     for model in paid["models"]:
         if model["model"] in pictures:
@@ -1200,6 +1235,99 @@ def account_model_rows(
     ]
 
 
+def _week_reset_text(week: dict[str, Any]) -> str:
+    """When the usage week ends, in the person's own time zone."""
+    ends = _parse_iso(week["resets_at"])
+    return ends.astimezone().strftime("%Y-%m-%d %H:%M") if ends is not None else ""
+
+
+def _week_used_percent(week: dict[str, Any]) -> int:
+    """Whole percent of the weekly budget used; never 0 once something is used, never 100 before the limit."""
+    used, budget = week["used_microusd"], week["budget_microusd"]
+    if used >= budget:
+        return 100
+    return min(99, max(1, used * 100 // budget)) if used > 0 else 0
+
+
+def format_week_usage(week: dict[str, Any]) -> str:
+    """One line for the weekly usage budget: how much is used and when it resets."""
+    percent = _week_used_percent(week)
+    reset = _week_reset_text(week)
+    if percent >= 100:
+        return f"weekly usage limit reached · resets {reset}"
+    return f"{percent}% of this week's usage used · resets {reset}"
+
+
+def _cloud_credits_line(cloud: dict[str, Any]) -> str:
+    """One `whoami` line for the plan's Cloud credits, as the account states them."""
+    amount = f"{cloud['included_credits']:,}"
+    if cloud.get("charging_status") != "active":
+        return f"{amount} cloud credits included in a separate balance. Cloud charging and bot limits are pending."
+    period = cloud.get("period_days")
+    every = " each week" if period == 7 else f" every {period} days" if period else ""
+    return f"{amount} Cloud credits{every} for Cloud owls. Cloud time past them counts against your plan's usage."
+
+
+def _weekly_plan_details(paid: dict[str, Any], *, detailed: bool) -> list[str]:
+    """`whoami` lines for a plan limited by one weekly usage budget (stated on the status line)."""
+    from .model_reasoning import hosted_model_capabilities
+    from .profile_presets import model_display_name
+
+    models = sorted(paid["models"], key=lambda row: row.get("available") is False)
+    available = sum(row.get("available") is not False for row in models)
+    lines = [
+        f"{len(models)} models · {available} available",
+        "Every model draws on the same weekly usage, at its listed price.",
+    ]
+    if paid.get("cloud", {}).get("included_credits"):
+        lines.append(_cloud_credits_line(paid["cloud"]))
+    lines.append("")
+    names = [row.get("label") or model_display_name(row["model"]) for row in models]
+    width = max([5, *(len(name) for name in names)])
+    lines.append(f"  {'Model':<{width}}  Status")
+    for row, name in zip(models, names, strict=True):
+        state = "Unavailable" if row.get("available") is False else "Available"
+        lines.append(f"  {name:<{width}}  {state}")
+        if detailed:
+            rates = row["microusd_per_million"]
+            lines.append(f"    ID: {row['model']}")
+            lines.append(
+                "    USD per 1M tokens (input / cached / output): "
+                f"{rates['input'] / 1_000_000:g} / {rates['cached_input'] / 1_000_000:g}"
+                f" / {rates['output'] / 1_000_000:g}"
+            )
+            capabilities = hosted_model_capabilities(
+                row["model"],
+                plan_max_output_tokens=paid.get("max_output_tokens"),
+                route_max_output_tokens=row.get("max_output_tokens"),
+            )
+            if capabilities.get("context_window_tokens"):
+                lines.append(f"    Context: {capabilities['context_window_tokens']:,} tokens")
+            if capabilities.get("max_output_tokens"):
+                lines.append(f"    Max output: {capabilities['max_output_tokens']:,} tokens")
+            choices = ", ".join(item["label"] for item in capabilities["reasoning_efforts"])
+            lines.append(f"    Effort: Auto{', ' + choices if choices else ' (provider default)'}")
+            default = capabilities["default_reasoning_effort"]
+            if default:
+                label = next(
+                    item["label"]
+                    for item in capabilities["reasoning_efforts"]
+                    if item["id"] == default
+                )
+                lines.append(f"    Default: {label}")
+            if row.get("max_input_tokens"):
+                lines.append(f"    Up to {row['max_input_tokens']:,} input tokens")
+            if row.get("available") is False and row.get("availability_reason"):
+                lines.append(f"    {row['availability_reason']}")
+    if not detailed:
+        lines.append(
+            "Run `alysis whoami --details` for model IDs, token prices and reasoning options."
+        )
+    if paid.get("upgrade_to"):
+        lines.append("Need more? Run `alysis upgrade` to review available plans.")
+    return lines
+
+
 def format_paid_plan_details(status: TrialStatus, *, detailed: bool = False) -> list[str]:
     """Extra `whoami` lines for a paid plan: windows, Premium use and model rates."""
     from .model_reasoning import hosted_model_capabilities
@@ -1218,6 +1346,10 @@ def format_paid_plan_details(status: TrialStatus, *, detailed: bool = False) -> 
     def usage_credits(microusd: int) -> str:
         return f"{microusd / 10_000:,.0f}"
 
+    if billing.get("weekly"):
+        # One weekly budget is the plan's whole usage limit: no 5-hour window, no
+        # credit cycle and no per-model allowance to list.
+        return _weekly_plan_details(paid, detailed=detailed)
     window_line = f"Last 5 hours: {credits(paid['burn_5h_microusd'])} of {credits(paid['cap_5h_microusd'])} credits"
     if "cap_7d_microusd" in paid:
         window_line += f" · last 7 days: {credits(paid['burn_7d_microusd'])} of {credits(paid['cap_7d_microusd'])}"
@@ -1239,11 +1371,7 @@ def format_paid_plan_details(status: TrialStatus, *, detailed: bool = False) -> 
             ]
         )
         if paid.get("cloud", {}).get("included_credits"):
-            lines.insert(
-                -1,
-                f"{paid['cloud']['included_credits']:,} cloud credits included in a separate balance. "
-                "Cloud charging and bot limits are pending.",
-            )
+            lines.insert(-1, _cloud_credits_line(paid["cloud"]))
         names = [row.get("label") or model_display_name(row["model"]) for row in models]
         width = max([5, *(len(name) for name in names)])
         lines.append(f"  {'Model':<{width}}  {'Usage credits':>15}  Status")
@@ -1370,6 +1498,11 @@ def format_trial_status_line(status: TrialStatus) -> str | None:
     if status.billing is not None:
         billing = status.billing
         paid = billing.get("paid")
+        week = billing.get("weekly")
+        if week is not None and not billing["unlimited_credits"]:
+            # The weekly budget is the account's limit on every plan, Free included.
+            name = paid["plan_name"] if paid is not None else (status.plan or "Account")
+            return f"{name}: {format_week_usage(week)}"
         if paid is not None and not billing["unlimited_credits"]:
             unit = paid.get("ledger_microusd_per_base_credit", 10_000)
             line = f"{paid['plan_name']}: {max(0, billing['balance_microusd']) / unit:,.1f} credits left"

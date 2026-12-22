@@ -49,7 +49,7 @@ _DIAGNOSTIC_RECORD = re.compile(
     r"(?:econnreset|enotfound|etimedout|eacces|enoent)\b)|"
     r"\bat [^\n]+\([^\n]+:\d+:\d+\)|"
     r'(?:[a-z]:\\|\bFile "[^"\n]+", line \d+)|'
-    r"(?<![\w/])(?:servererror|owls?|common|errors)\.\w+\.\w+"
+    r"(?<![\w/@.-])(?:servererror|owls?|common|errors)\.\w+\.\w+(?![\w-]*(?:[@/]|:\d))"
 )
 
 

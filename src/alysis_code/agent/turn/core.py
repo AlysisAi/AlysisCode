@@ -60,6 +60,7 @@ from ...llm.types import (
 )
 from ...next_steps import DISPLAY_ONLY_TOOL_NAMES
 from ...person_request import (
+    EMAIL_HOST_RECEIPTS,
     OwnComputerGrant,
     host_schedule_tool,
     owl_host_action,
@@ -178,8 +179,13 @@ from ..llm_calls import (
     _request_messages_with_volatile_suffix,
     _safe_forced_tool_choice_for_recovery,
 )
-from ..owl_messages import NOTE_UNFOLLOWED
-from ..owl_outcome_check import OutcomeCheckUnavailable, check_outcome_claims, outcome_feedback
+from ..owl_messages import NOTE_UNFOLLOWED, RESULT_UNFOLLOWED
+from ..owl_outcome_check import (
+    OutcomeCheckUnavailable,
+    answer_claims_result,
+    check_outcome_claims,
+    outcome_feedback,
+)
 from ..plan_wiring import (
     plan_after_compaction,
     plan_after_tool_round,
@@ -325,6 +331,8 @@ from .events import (
     _legacy_message_tool_events_required,
 )
 from .exploration import (
+    INVALID_RESULT_REFERENCE,
+    OWL_READ_ATTEMPTS,
     OWL_RESULT_READER,
     OWN_COMPUTER_PLACE,
     OwlOutcomes,
@@ -350,6 +358,7 @@ from .exploration import (
     _tool_call_retry_key,
     owl_artifact_arguments,
     owl_result_reference,
+    owl_saved_result_in,
 )
 from .interventions import ControllerInterventionTracker
 from .read_cache import (
@@ -385,6 +394,20 @@ _EDIT_DISCIPLINE_TRACKED_TOOLS = frozenset({"fs_write", "fs_edit", "git_apply_pa
 MAX_EDIT_NUDGES_PER_TURN = 1
 
 
+def _called_tool_is(tool_name: str, metadata: Mapping[str, Any], server_id: Any, name: Any) -> bool:
+    """Whether the called tool is the MCP tool a result names. The MCP manager calls a tool by
+    an alias it lowercases and makes unique, so the tool's own record of its server and MCP name
+    identifies it too."""
+    return (
+        isinstance(server_id, str)
+        and isinstance(name, str)
+        and (
+            tool_name == f"mcp__{server_id}__{name}"
+            or (metadata.get("mcp_server_id") == server_id and metadata.get("mcp_tool_id") == name)
+        )
+    )
+
+
 def _inside_own_computer(
     grant: Any, tool_name: str, result: Mapping[str, Any], metadata: Mapping[str, Any]
 ) -> bool:
@@ -394,9 +417,7 @@ def _inside_own_computer(
     name = result.get("tool_name")
     return (
         isinstance(grant, OwnComputerGrant)
-        and isinstance(server_id, str)
-        and isinstance(name, str)
-        and tool_name == f"mcp__{server_id}__{name}"
+        and _called_tool_is(tool_name, metadata, server_id, name)
         and grant.permits(server_id, name, metadata.get("owl_own_computer") is True)
     )
 
@@ -465,10 +486,11 @@ Stop reason: {termination_cause}
 
 No more tool calls are allowed.
 Respond with plain text only.
-Give a concise summary of:
+Give the person a concise summary of:
 - what was completed
 - what remains unfinished
 - any known issues or risks in the current state
+Write it in the language of the person's latest message, unless they asked for another.
 """
 _FINAL_TOOL_ENABLED_STEP_SYSTEM_PROMPT = """This is your last tool-enabled step for this turn.
 If one high-value action remains, use this step for that action.
@@ -2531,14 +2553,29 @@ def run_turn(
         else:
             summary_protected_taints.update(taints)
 
+    # The owl's saved-result reader isn't offered until the conversation holds a result it can
+    # open. A call to it still runs (one by an id it made up fails, as before).
+    owl_waiting_reader = None
+    if owl_mode and OWL_RESULT_READER in turn_tools and not owl_saved_result_in(self.messages):
+        owl_waiting_reader = turn_tools[OWL_RESULT_READER]
+        turn_tools[OWL_RESULT_READER] = replace(
+            owl_waiting_reader,
+            metadata={
+                **(owl_waiting_reader.metadata or {}),
+                "deferred_schema": True,
+                "schema_loaded": False,
+            },
+        )
     turn_tool_list = _registered_tool_schema_list(turn_tools, self.tool_list)
-    from ..tool_discovery import model_visible
+    from ..tool_discovery import model_visible, offer_turn_tools
 
     # Deferred private tools have supplied no private observations and are not
     # offered to the model yet. They must not disable ordinary streaming or
     # erase native replay metadata merely because their server is connected.
     ephemeral_tools_exposed = any(model_visible(turn_tools[name]) for name in ephemeral_tool_names)
     discovery_tool = turn_tools.get("tool_search")
+    # A search that names a tool this turn offers says it is already there.
+    offer_turn_tools(discovery_tool, turn_tools)
     discovery_state = (getattr(discovery_tool, "metadata", {}) or {}).get("discovery_state", {})
     discovery_generation = discovery_state.get("generation", 0)
     turn_tool_availability = copy_tool_availability_snapshot(
@@ -3057,12 +3094,26 @@ def run_turn(
     # The owl's opening note named its next step and no step has run since: it is told so once.
     owl_note_unfollowed = False
     owl_note_repairs = 0
+    # An opening note was sent, a tool searched for or a step tried, and no step has produced
+    # anything (each one tried failed before doing anything): whether its answer says the turn
+    # produced a result (read by the ACP host from the turn's outcome: acp/owl_turn.py).
+    owl_acked = False
+    owl_sought_tool = False
+    owl_step_shown = False
+    owl_step_produced = False
+    self.owl_answer_claims_result = None
     # Whether this turn ended repeating the same step (read by the ACP host, which leaves such a
     # turn's steps out of the owl's history: acp/agent.py).
     self.owl_loop_ended = False
-    # Batches held one after another with nothing run between them: a cost cap ends the turn at
+    # True while every step of this turn was a tool search that loaded no tool, False once any
+    # other step ran (read by the ACP host: such searches leave an answered turn's history).
+    self.owl_searched_in_vain: bool | None = None
+    # Batches held one after another with nothing run between them: a cost cap stops the steps at
     # OWL_HELD_BATCHES.
     owl_held_batches = 0
+    # Past that cap the owl takes no more steps, and answers from what it has: a turn is not
+    # ended without the answer it could already give.
+    owl_answer_only = False
     owl_retry_at: dict[str, float] = {}
     if owl_mode:
         from ...bots.reply_style import TurnUpdates
@@ -4909,6 +4960,7 @@ def run_turn(
             discovery_generation = 0
             if "tool_search" in available:
                 turn_tools["tool_search"] = available["tool_search"]
+                offer_turn_tools(turn_tools["tool_search"], turn_tools)
                 discovery_state = turn_tools["tool_search"].metadata.get("discovery_state", {})
                 discovery_generation = discovery_state.get("generation", 0)
             turn_tool_list = _registered_tool_schema_list(
@@ -4931,6 +4983,13 @@ def run_turn(
             )
             ephemeral_tools_exposed = ephemeral_tools_exposed or any(
                 model_visible(turn_tools[name]) for name in ephemeral_tool_names
+            )
+        if owl_waiting_reader is not None and owl_saved_result_in(self.messages):
+            # A step saved a result: from the next request on, the reader can open it.
+            turn_tools[OWL_RESULT_READER] = owl_waiting_reader
+            owl_waiting_reader = None
+            turn_tool_list = _registered_tool_schema_list(
+                turn_tools, [*self.tool_list, *turn_tool_list]
             )
         # Unconditional stop gate at the top of every step. Each of the other
         # budget checks guards one specific operation, so a step that happened
@@ -5162,6 +5221,7 @@ def run_turn(
                 ),
                 turn_user_contexts=user_context_messages,
                 step_system_prompts=suffix_prompts,
+                turn_request=user_message if peer_message is None else None,
             )
             if supplied:
                 request = [
@@ -5561,6 +5621,14 @@ def run_turn(
             operation_started = perf_counter()
             request_tool_choice = forced_tool_choice_for_next_step
             forced_tool_choice_for_next_step = None
+            if owl_answer_only:
+                # The tools stay in the request, as the history has calls to them. A client that
+                # takes no tool choice has only the note; a call from it is not run (below).
+                request_tool_choice = (
+                    "none"
+                    if getattr(self.client, "supports_forced_tool_choice", False) is True
+                    else None
+                )
             reasoning_sink = (
                 None
                 if sensitive_material_in_request or ephemeral_tools_exposed
@@ -6418,6 +6486,14 @@ def run_turn(
                 continue
 
         tool_calls = resp.tool_calls
+        if owl_answer_only and tool_calls:
+            _on_stream_restart()
+            self.owl_loop_ended = True
+            return _finish_with_host_message(
+                "I couldn’t make progress with the available information.",
+                reason="blocked",
+                exit_code=1,
+            )
         if specialists and (team_review := specialists.review(tool_calls, owl_recipients)):
             _on_stream_restart()
             owl_held_batches += 1
@@ -6493,7 +6569,9 @@ def run_turn(
             for call, key in zip(tool_calls, keys, strict=True):
                 metadata = getattr(turn_tools.get(call.name), "metadata", None)
                 place = _owl_step_place(metadata)
-                reads = _owl_step_reads(metadata)
+                reads = _owl_step_reads(
+                    metadata, call.arguments, getattr(self, "own_computer_grant", None)
+                )
                 step_key = (
                     key
                     if place is None
@@ -6527,7 +6605,10 @@ def run_turn(
                 # same submission by another tool or key.
                 submission = _owl_submission_key(call.arguments, metadata)
                 reference = owl_result_reference(call.name, call.arguments)
-                missing = reference is not None and owl_failed_reads.get(reference, 0) >= 2
+                missing = (
+                    reference is not None
+                    and owl_failed_reads.get(reference, 0) >= OWL_READ_ATTEMPTS
+                )
                 missing_result |= missing
                 unknown_here = key in owl_held_steps or submission in owl_held_steps
                 held_here = (
@@ -6554,12 +6635,18 @@ def run_turn(
                 _on_stream_restart()
                 owl_held_batches += 1
                 if owl_held_batches >= OWL_HELD_BATCHES:
-                    self.owl_loop_ended = True
-                    return _finish_with_host_message(
-                        "I couldn’t make progress with the available information.",
-                        reason="blocked",
-                        exit_code=1,
+                    owl_answer_only = True
+                    _append_controller_system_message(
+                        "Not run: these steps keep repeating, so no more steps run in this turn. "
+                        "Answer the person's latest message now, in their language, from the "
+                        "conversation and what your steps showed. If it needs nothing more, just "
+                        "do what they asked in your reply. Otherwise say what is missing. Never "
+                        "say a step that did not run was done.",
+                        intervention_class="repeated_failure_block",
+                        detail="owl_answer_only",
+                        step=step,
                     )
+                    continue
                 _append_controller_system_message(
                     "This batch was held because it repeated a change or assignment. "
                     "Check earlier results. Do not repeat or rephrase a delivered, uncertain "
@@ -6615,6 +6702,7 @@ def run_turn(
             if kind is not None and callable(emit_note):
                 for note in notes:
                     emit_note(kind, note)
+                owl_acked = owl_acked or (kind == "ack" and bool(notes))
             if len(tool_calls) > 1 and any(
                 call.name in {"ask_owl_question", "connect_owl_app"} for call in tool_calls
             ):
@@ -6681,6 +6769,12 @@ def run_turn(
                 for tc in tool_calls:
                     named = tc.name == SEND and tc.arguments.get("kind") == "ack"
                     owl_note_unfollowed = named or (owl_note_unfollowed and tc.name == SEND)
+                    owl_acked = owl_acked or named
+            owl_sought_tool = owl_sought_tool or any(tc.name == "tool_search" for tc in tool_calls)
+            if owl_mode and not owl_step_shown:
+                from ...acp.updates import shown_owl_step
+
+                owl_step_shown = any(shown_owl_step(tc.name) for tc in tool_calls)
             artifact_binding_lock_in_order = False
             if acceptance_contract is not None:
                 artifact_binding_batch_count = sum(
@@ -7496,7 +7590,7 @@ def run_turn(
                 elif (
                     owl_mode
                     and owl_failed_reads.get(owl_result_reference(tc.name, tc.arguments) or "", 0)
-                    >= 2
+                    >= OWL_READ_ATTEMPTS
                 ):
                     # A queued call can follow two failures within the same batch.
                     result = {
@@ -9042,6 +9136,14 @@ def run_turn(
                         tool_cause(result_dict, effective_tool_name) if status != "done" else None
                     )
                     tool_metadata = getattr(tool, "metadata", None) or {}
+                    # A tool search that loaded no tool changed nothing and showed nothing; any
+                    # other step did something.
+                    searched_in_vain = effective_tool_name == "tool_search" and (
+                        status != "done" or not result_dict.get("tools")
+                    )
+                    self.owl_searched_in_vain = (
+                        searched_in_vain and self.owl_searched_in_vain is not False
+                    )
                     # A completed status-only check presents no message, step or
                     # decision. Only those checks can precede the first opening
                     # note paired with a connector. Every other call still counts.
@@ -9063,7 +9165,13 @@ def run_turn(
                             "session_artifact_not_found",
                             "invalid_session_artifact_locator",
                         }:
-                            owl_failed_reads[reference] = owl_failed_reads.get(reference, 0) + 1
+                            # An id the result cache never issues can't be read on another
+                            # try: the next read of one is held at once.
+                            owl_failed_reads[reference] = (
+                                OWL_READ_ATTEMPTS
+                                if reference == INVALID_RESULT_REFERENCE
+                                else owl_failed_reads.get(reference, 0) + 1
+                            )
                     # The automatic acknowledgement covers only a temporary task.
                     # A mixed request needs an answer about its named actions too.
                     if effective_tool_name in TEAM_WRITES:
@@ -9088,12 +9196,16 @@ def run_turn(
                         ):
                             handoff_reply = grounded_reply(reply).strip()
                     # A tool that only looks changed nothing when it failed: the Engine's own
-                    # reading tools, and a connected tool whose server marks it read-only (the
-                    # same mark that makes its success count as an observation).
+                    # reading tools, a connected tool whose server marks it read-only (the
+                    # same mark that makes its success count as an observation), and a built-in
+                    # host tool's lookup action.
                     read_only = (
                         effective_tool_name in WEB_TOOL_NAMES
-                        or tool_metadata.get("read_only_context") is True
-                        or tool_metadata.get("owl_observed_read") is True
+                        or _owl_step_reads(
+                            tool_metadata,
+                            effective_tool_arguments,
+                            getattr(self, "own_computer_grant", None),
+                        )
                         or _is_exploration_only_tool(
                             effective_tool_name,
                             arguments=effective_tool_arguments,
@@ -9153,6 +9265,14 @@ def run_turn(
                             arguments=tc.arguments,
                             result=_owl_step_message(result_dict),
                         )
+                    if not owl_step_produced and (failure is None or uncertain):
+                        from ...acp.updates import shown_owl_step
+
+                        if shown_owl_step(tc.name):
+                            # A step that showed something, or may have changed something: an
+                            # answer after it rests on its result, not on its own words.
+                            owl_step_produced = True
+                            self.owl_answer_claims_result = None
                     if uncertain or failure in {ErrorCause.SAFETY, ErrorCause.APP_SIGN_IN}:
                         # Its outcome is unknown, or a person must settle it: never sent again
                         # in this turn, even by a call already queued behind it.
@@ -9196,6 +9316,8 @@ def run_turn(
                         host_receipt = None
                         server_id = result_dict.get("server_id")
                         tool_name = result_dict.get("tool_name")
+                        # Only the host's own binding of its built-in tool (whatever its alias),
+                        # never a same-name tool of another server.
                         host_action = (
                             owl_host_action(
                                 getattr(self, "own_computer_grant", None),
@@ -9203,9 +9325,10 @@ def run_turn(
                                 tool_name,
                                 effective_tool_arguments,
                             )
-                            if isinstance(server_id, str)
-                            and isinstance(tool_name, str)
-                            and effective_tool_name == f"mcp__{server_id}__{tool_name}"
+                            if _called_tool_is(
+                                effective_tool_name, tool_metadata, server_id, tool_name
+                            )
+                            and tool_metadata.get("host_mcp_tool") == tool_name
                             else None
                         )
                         if failure is None and not result_dict.get("is_error"):
@@ -9285,6 +9408,7 @@ def run_turn(
                                 "memoryRemoval",
                                 "schedule",
                                 "targetSchedule",
+                                *EMAIL_HOST_RECEIPTS,
                             }:
                                 structured = result_dict.get("structured_content")
                                 receipt = (
@@ -9292,7 +9416,16 @@ def run_turn(
                                     if isinstance(structured, dict)
                                     else None
                                 )
-                                if host_action in {"schedule", "targetSchedule"}:
+                                if host_action in EMAIL_HOST_RECEIPTS:
+                                    # Only the host's own Email binding can attest to its step.
+                                    if (
+                                        tool_metadata.get("host_mcp_tool") == tool_name
+                                        and tool_metadata.get("mcp_server_id") == server_id
+                                        and isinstance(receipt, dict)
+                                        and receipt.get("kind") == host_action
+                                    ):
+                                        host_receipt = {"kind": host_action}
+                                elif host_action in {"schedule", "targetSchedule"}:
                                     if (
                                         host_schedule_tool(effective_tool_name, tool_metadata)
                                         and isinstance(receipt, dict)
@@ -9325,9 +9458,9 @@ def run_turn(
                             and isinstance(
                                 grant := getattr(self, "own_computer_grant", None), OwnComputerGrant
                             )
-                            and isinstance(server_id, str)
-                            and isinstance(tool_name, str)
-                            and effective_tool_name == f"mcp__{server_id}__{tool_name}"
+                            and _called_tool_is(
+                                effective_tool_name, tool_metadata, server_id, tool_name
+                            )
                             and grant.permits(
                                 server_id, tool_name, tool_metadata.get("owl_own_computer") is True
                             )
@@ -9771,21 +9904,21 @@ def run_turn(
                     grant = getattr(self, "own_computer_grant", None)
                     evidence_server = evidence_result.get("server_id")
                     evidence_tool = evidence_result.get("tool_name")
+                    evidence_metadata = (
+                        getattr(self.tools.get(effective_tool_name), "metadata", None) or {}
+                    )
                     connector_link_evidence.observe(
                         effective_tool_name,
                         evidence_result,
                         effective_tool_arguments,
                         own_browser=isinstance(grant, OwnComputerGrant)
-                        and isinstance(evidence_server, str)
-                        and isinstance(evidence_tool, str)
-                        and effective_tool_name == f"mcp__{evidence_server}__{evidence_tool}"
+                        and _called_tool_is(
+                            effective_tool_name, evidence_metadata, evidence_server, evidence_tool
+                        )
                         and grant.permits(
                             evidence_server,
                             evidence_tool,
-                            (
-                                getattr(self.tools.get(effective_tool_name), "metadata", None) or {}
-                            ).get("owl_own_computer")
-                            is True,
+                            evidence_metadata.get("owl_own_computer") is True,
                         ),
                     )
                 self.messages.append(
@@ -12608,6 +12741,50 @@ def run_turn(
                     detail="owl_outcome_claimed",
                     step=step,
                     metadata={"claimed": [claim.id for claim in claimed]},
+                )
+                continue
+        if (
+            owl_mode
+            and final_text
+            and (owl_acked or owl_sought_tool or owl_step_shown)
+            and not owl_step_produced
+        ):
+            # Its opening note said it would start on something, it looked for a tool to do it
+            # with, or every step it tried failed before doing anything: nothing it did showed or
+            # changed anything, so its answer stands on its own words unless they say this turn
+            # produced a result. The model reads them in their own language, beside the person's
+            # request (a letter or translation they asked for is the reply's own text); an answer
+            # it can't read keeps the host's card.
+            try:
+                self.owl_answer_claims_result = answer_claims_result(
+                    review_chat(self, cancellation_token, operation="owl_result_check"),
+                    final_text,
+                    owl_name=getattr(getattr(self, "owl_profile", None), "name", ""),
+                    request=str(instruction or ""),
+                )
+            except OutcomeCheckUnavailable:
+                self.owl_answer_claims_result = None
+            self.store.append(
+                "owl_result_check",
+                {"step": step, "claims_result": self.owl_answer_claims_result},
+            )
+            if (
+                self.owl_answer_claims_result
+                and owl_note_repairs < OWL_NOTE_REPAIRS
+                and _step_limit_allows_more(step)
+            ):
+                # Facts only: the owl decides whether to take a step now or to answer without
+                # the result it claimed.
+                owl_note_repairs += 1
+                self.owl_answer_claims_result = None
+                if streamed_text_emitted:
+                    self.surface.reset_streamed_assistant()
+                self.messages.append(assistant_message_from_response(resp, content=final_text))
+                _append_controller_system_message(
+                    RESULT_UNFOLLOWED,
+                    intervention_class="finalization_checklist",
+                    detail="owl_result_unfollowed",
+                    step=step,
                 )
                 continue
         if (

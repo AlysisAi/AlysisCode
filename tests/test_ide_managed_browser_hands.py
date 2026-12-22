@@ -17,6 +17,7 @@ from test_ide_cdp_websocket_transport import FakeWebSocket
 from test_ide_managed_browser import FakeTransport, make_service
 
 from alysis_code.ide import managed_browser as mb
+from alysis_code.ide.browser_observation import compact_dom_snapshot
 from alysis_code.ide.cdp_websocket_transport import CdpCommandError, WebSocketCdpTransport
 from alysis_code.ide.managed_browser import (
     BrowserCancelledError,
@@ -35,6 +36,8 @@ from alysis_code.ide.managed_browser import (
 PAGE = "cdp-session-1"  # the page's own CDP session (FakeTransport attaches it)
 OOP = "oop-session"  # an out-of-process iframe's session
 OOP_OWNER = 500  # the <iframe> element of the out-of-process frame, in the page
+SAME_OWNER = 510  # the <iframe> element of the same-process frame, in the page
+PAGE_FRAMES = (SAME_OWNER, OOP_OWNER)  # the frame elements the page's own tree holds
 
 
 @dataclass
@@ -112,6 +115,8 @@ class FakePage(FakeTransport):
         self.dom: dict[str, dict[str, Any]] = {}  # DOM snapshot per CDP session
         self.gone: set[str] = set()  # sessions whose target went away (commands refused)
         self.dialog_answers: list[tuple[dict[str, Any], str | None]] = []
+        # Each child frame's element: the session of the document that holds it, and its id.
+        self.owners = {"oop-frame": (PAGE, OOP_OWNER), "same-frame": (PAGE, SAME_OWNER)}
         if frames_reachable:
             self.guarded_frame_sessions = lambda *, session_id: (
                 {"oop-frame": OOP} if session_id == PAGE else {}
@@ -288,8 +293,9 @@ class FakePage(FakeTransport):
         return {"node": self.tree(session, backend)}
 
     def _DOM_getFrameOwner(self, values, session):
-        assert (values["frameId"], session) == ("oop-frame", PAGE)
-        return {"backendNodeId": OOP_OWNER}
+        holder, backend = self.owners[values["frameId"]]
+        assert session == holder
+        return {"backendNodeId": backend}
 
     def _DOM_focus(self, values, session):
         self.node(session, values)
@@ -851,13 +857,26 @@ def ax_node(node_id, role, name="", *, parent=None, children=(), backend=None, *
     return node
 
 
-def frame_tree(frame_id, button_name, backend):
-    """A frame's tree: its root, a button and the button's text with an inline text box."""
+def frame_tree(frame_id, button_name, backend, holds=()):
+    """A frame's tree: its root, a button and the button's text with an inline text box, then
+    the frame elements it holds (``holds``: their backend node ids), as Chromium lists the
+    frame elements a page shows."""
+    held = [
+        ax_node(f"f{index}", "Iframe", parent="1", backend=owner)
+        for index, owner in enumerate(holds)
+    ]
     return [
-        ax_node("1", "RootWebArea", frameId=frame_id, children=["2"], backend=1),
+        ax_node(
+            "1",
+            "RootWebArea",
+            frameId=frame_id,
+            children=["2", *(node["nodeId"] for node in held)],
+            backend=1,
+        ),
         ax_node("2", "button", button_name, parent="1", children=["3"], backend=backend),
         ax_node("3", "StaticText", button_name, parent="2", children=["-9"]),
         ax_node("-9", "InlineTextBox", button_name, parent="3"),
+        *held,
     ]
 
 
@@ -866,7 +885,7 @@ def test_accessibility_snapshot_is_one_list_over_every_frame_without_a_depth_cap
     # other frames' ids are prefixed by their frame, and each frame's root names its frame.
     page = FakePage()
     page.ax = {
-        (PAGE, None): frame_tree("main-frame", "Shadow", 14),
+        (PAGE, None): frame_tree("main-frame", "Shadow", 14, PAGE_FRAMES),
         (PAGE, "same-frame"): frame_tree("same-frame", "Όνομα", 21),
         (OOP, "oop-frame"): frame_tree("oop-frame", "Pay", 8),
     }
@@ -968,13 +987,13 @@ def test_a_page_over_the_byte_limit_before_trimming_fits_after(tmp_path):
 def test_frames_that_do_not_fit_the_byte_limit_are_counted_as_omitted(tmp_path):
     page = FakePage()
     page.ax = {
-        (PAGE, None): frame_tree("main-frame", "Main", 14),
+        (PAGE, None): frame_tree("main-frame", "Main", 14, PAGE_FRAMES),
         (PAGE, "same-frame"): frame_tree("same-frame", "Όνομα " * 40, 21),
         (OOP, "oop-frame"): frame_tree("oop-frame", "Pay", 8),
     }
     # Room for the main frame's tree and the description of the page's own frames (with their
     # security origins, as Chromium reports them), not more.
-    service, sid = start(tmp_path, page, max_snapshot_bytes=1050)
+    service, sid = start(tmp_path, page, max_snapshot_bytes=1600)
     snapshot = service.snapshot("owner", sid, kind="semantic")
     assert snapshot["truncated"] is True and snapshot["data"]["omitted_frames"] == 2
     assert {node.get("frameId") for node in snapshot["data"]["nodes"]} == {"main-frame", None}
@@ -1009,7 +1028,7 @@ class ChurningPage(FakePage):
 
 def greek_frames(page: FakePage) -> None:
     page.ax = {
-        (PAGE, None): frame_tree("main-frame", "Αποστολή παραγγελίας", 14),
+        (PAGE, None): frame_tree("main-frame", "Αποστολή παραγγελίας", 14, PAGE_FRAMES),
         (PAGE, "same-frame"): frame_tree("same-frame", "Διαφήμιση", 21),
         (OOP, "oop-frame"): frame_tree("oop-frame", "Πληρωμή με κάρτα", 8),
     }
@@ -1117,6 +1136,159 @@ def test_the_main_frames_tree_is_never_skipped(tmp_path):
     greek_frames(page)
     service, sid = start(tmp_path, page)
     with pytest.raises(CdpCommandError):
+        service.snapshot("owner", sid, kind="accessibility")
+
+
+def frame_reads(page: FakePage) -> list[str | None]:
+    """The frames whose accessibility tree the browser was asked for, in order (None: the
+    page's main frame)."""
+    return [values.get("frameId") for _, values, _ in page.sent("Accessibility.getFullAXTree")]
+
+
+def owner_lookups(page: FakePage) -> list[str]:
+    return [values["frameId"] for _, values, _ in page.sent("DOM.getFrameOwner")]
+
+
+@pytest.mark.parametrize(
+    "hidden,owner,shown",
+    [("same-frame", SAME_OWNER, "oop-frame"), ("oop-frame", OOP_OWNER, "same-frame")],
+)
+def test_a_frame_the_page_hides_is_not_read(tmp_path, hidden, owner, shown):
+    # Chromium keeps the element of a frame the page hides out of the page's own tree. The
+    # frame's own tree would still come back whole, with words the page does not present.
+    page = FakePage()
+    greek_frames(page)
+    page.ax[(PAGE, None)] = frame_tree(
+        "main-frame", "Αποστολή παραγγελίας", 14, [item for item in PAGE_FRAMES if item != owner]
+    )
+    service, sid = start(tmp_path, page)
+    snapshot = service.snapshot("owner", sid, kind="accessibility")
+    data = snapshot["data"]
+    assert snapshot["truncated"] is False and data["omitted_frames"] == 0
+    assert {node.get("frameId") for node in data["nodes"]} == {"main-frame", shown, None}
+    assert frame_reads(page) == [None, shown]
+    described = {frame["id"]: frame for frame in data["frames"]}
+    assert list(described) == ["main-frame", "same-frame", "oop-frame"]
+    assert described[hidden]["shown"] is False and "unavailable" not in described[hidden]
+    assert described[hidden]["origin"] == (
+        "https://example.test" if hidden == "same-frame" else "https://other.test"
+    )
+    assert "shown" not in described[shown] and "shown" not in described["main-frame"]
+
+
+def test_a_frame_whose_element_the_tree_marks_ignored_is_not_read(tmp_path):
+    page = FakePage()
+    greek_frames(page)
+    for node in page.ax[(PAGE, None)]:
+        if node.get("backendDOMNodeId") == OOP_OWNER:
+            node["ignored"] = True
+    service, sid = start(tmp_path, page)
+    data = service.snapshot("owner", sid, kind="semantic")["data"]
+    assert frame_reads(page) == [None, "same-frame"]
+    assert [frame["id"] for frame in data["frames"] if frame.get("shown") is False] == ["oop-frame"]
+
+
+INNER = "inner-session"  # a frame inside the out-of-process frame, in a process of its own
+INNER_OWNER = 77  # its <iframe> element, in the out-of-process frame's document
+
+
+class NestedPage(FakePage):
+    """The out-of-process frame holds a frame of its own, which runs in a third process. The
+    browser names the innermost frame's session first, as it may."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.owners["inner-frame"] = (OOP, INNER_OWNER)
+        self.guarded_frame_sessions = lambda *, session_id: (
+            {"inner-frame": INNER, "oop-frame": OOP} if session_id == PAGE else {}
+        )
+        self.ax = {
+            (PAGE, None): frame_tree("main-frame", "Αποστολή", 14, PAGE_FRAMES),
+            (PAGE, "same-frame"): frame_tree("same-frame", "Διαφήμιση", 21),
+            (OOP, "oop-frame"): frame_tree("oop-frame", "Πληρωμή", 8, [INNER_OWNER]),
+            (INNER, "inner-frame"): frame_tree("inner-frame", "确认付款", 9),
+        }
+
+    def _Page_getFrameTree(self, values, session):
+        if session == INNER:
+            return {
+                "frameTree": {
+                    "frame": {
+                        "id": "inner-frame",
+                        "parentId": "oop-frame",
+                        "url": "https://bank.test/confirm",
+                        "securityOrigin": "https://bank.test",
+                        "loaderId": "inner-loader-1",
+                    }
+                }
+            }
+        return super()._Page_getFrameTree(values, session)
+
+
+def test_frames_are_read_from_the_outside_in_whatever_order_the_browser_names_them(tmp_path):
+    page = NestedPage()
+    service, sid = start(tmp_path, page)
+    data = service.snapshot("owner", sid, kind="accessibility")["data"]
+    assert frame_reads(page) == [None, "same-frame", "oop-frame", "inner-frame"]
+    assert owner_lookups(page) == ["same-frame", "oop-frame", "inner-frame"]
+    names = {node["name"]["value"] for node in data["nodes"] if node["role"]["value"] == "button"}
+    assert names == {"Αποστολή", "Διαφήμιση", "Πληρωμή", "确认付款"}
+    assert all("shown" not in frame for frame in data["frames"])
+
+
+def test_a_frame_hidden_inside_a_shown_frame_is_not_read(tmp_path):
+    page = NestedPage()
+    page.ax[(OOP, "oop-frame")] = frame_tree("oop-frame", "Πληρωμή", 8)
+    service, sid = start(tmp_path, page)
+    data = service.snapshot("owner", sid, kind="accessibility")["data"]
+    assert frame_reads(page) == [None, "same-frame", "oop-frame"]
+    assert [frame["id"] for frame in data["frames"] if frame.get("shown") is False] == [
+        "inner-frame"
+    ]
+
+
+def test_everything_inside_a_hidden_frame_is_hidden_with_it(tmp_path):
+    # The inner frame's own element is in plain view of its frame; the page hides that frame.
+    page = NestedPage()
+    page.ax[(PAGE, None)] = frame_tree("main-frame", "Αποστολή", 14, [SAME_OWNER])
+    service, sid = start(tmp_path, page)
+    data = service.snapshot("owner", sid, kind="accessibility")["data"]
+    assert frame_reads(page) == [None, "same-frame"]
+    assert owner_lookups(page) == ["same-frame", "oop-frame"]  # the inner one is never asked
+    hidden = {frame["id"] for frame in data["frames"] if frame.get("shown") is False}
+    assert hidden == {"oop-frame", "inner-frame"}
+    names = {node["name"]["value"] for node in data["nodes"] if node["role"]["value"] == "button"}
+    assert names == {"Αποστολή", "Διαφήμιση"}
+
+
+def test_a_frame_whose_element_can_no_longer_be_named_is_read_as_before(tmp_path):
+    # The frame left the page between the listing and the question about its element.
+    page = FakePage()
+    greek_frames(page)
+    original = page._DOM_getFrameOwner
+
+    def refused(values, session):
+        if values["frameId"] == "same-frame":
+            raise CdpCommandError("DOM.getFrameOwner", -32000)
+        return original(values, session)
+
+    page._DOM_getFrameOwner = refused
+    service, sid = start(tmp_path, page)
+    data = service.snapshot("owner", sid, kind="accessibility")["data"]
+    assert frame_reads(page) == [None, "same-frame", "oop-frame"]
+    assert all("shown" not in frame for frame in data["frames"])
+
+
+def test_a_question_about_a_frames_element_that_times_out_still_fails_the_observation(tmp_path):
+    page = FakePage()
+    greek_frames(page)
+
+    def slow(values, session):
+        raise BrowserTimeoutError("Browser CDP command timed out.")
+
+    page._DOM_getFrameOwner = slow
+    service, sid = start(tmp_path, page)
+    with pytest.raises(BrowserTimeoutError):
         service.snapshot("owner", sid, kind="accessibility")
 
 
@@ -1494,6 +1666,151 @@ def test_frame_snapshots_leave_out_a_frame_over_a_limit_or_gone(tmp_path, monkey
     assert [call for call in page.calls if call[2] == OOP] == []
 
 
+# ---------------------------------------------------------------------------------------------
+# A page whose program and style text outgrows the snapshot limit: read without that text, with
+# every element it shows
+
+STYLE_TEXT, SCRIPT_TEXT, COMMENT_TEXT, ASIDE_TEXT = 4, 6, 8, 12  # nodes of source_heavy_document
+
+
+def source_heavy_document(label: str, source: int) -> dict[str, Any]:
+    """A page's DOM snapshot as Chromium captures it: one labelled button with its words, and
+    around it a style sheet, a program, a comment and set-aside markup of ``source`` characters
+    each, none of which the page shows."""
+    strings = [
+        "https://shop.test/",  # 0 documentURL
+        label,  # 1 title, the button's label and its words
+        "#document", "HTML", "HEAD", "STYLE", "script", "BODY", "BUTTON", "NOSCRIPT",  # 2-9
+        "#text", "#comment", "aria-label",  # 10-12
+        ".a{color:red}" * (source // 13),  # 13 the style sheet
+        "let a = 1;" * (source // 10),  # 14 the program
+        "build 7 " * (source // 8),  # 15 the comment
+        "<p>off</p>" * (source // 10),  # 16 the markup set aside while scripting is on
+    ]  # fmt: skip
+    return {
+        "strings": strings,
+        "documents": [
+            {
+                "documentURL": 0,
+                "title": 1,
+                "nodes": {
+                    "parentIndex": [-1, 0, 1, 2, 3, 2, 5, 1, 7, 7, 9, 7, 11],
+                    "nodeType": [9, 1, 1, 1, 3, 1, 3, 1, 8, 1, 3, 1, 3],
+                    "nodeName": [2, 3, 4, 5, 10, 6, 10, 7, 11, 8, 10, 9, 10],
+                    "nodeValue": [-1, -1, -1, -1, 13, -1, 14, -1, 15, -1, 1, -1, 16],
+                    "backendNodeId": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+                    "attributes": [[], [], [], [], [], [], [], [], [], [12, 1], [], [], []],
+                    "inputChecked": {"index": [9]},
+                },
+                "layout": {"nodeIndex": [1, 7, 9, 10], "bounds": [[0, 0, 13, 14]] * 4},
+                "textBoxes": {"layoutIndex": [3], "start": [0], "length": [15]},
+            }
+        ],
+    }
+
+
+@pytest.mark.parametrize("label", ["Συμμετοχή τώρα", "立即加入"], ids=["el", "zh"])
+def test_a_page_whose_source_text_outgrows_the_limit_is_read_without_it(tmp_path, label):
+    document = source_heavy_document(label, 4000)
+    page = FakePage()
+    page.dom[PAGE] = document
+    whole = mb._json_size(document)
+    service, sid = start(tmp_path, page, max_snapshot_bytes=whole // 4)
+    snapshot = service.snapshot("owner", sid, kind="dom")
+    assert snapshot["truncated"] is False and snapshot["size_bytes"] <= whole // 4
+    assert snapshot["unshown_text_left_out"] == 4
+    data = snapshot["data"]
+    # The four source texts are gone, each from its own place: no other index moved.
+    assert [index for index, value in enumerate(data["strings"]) if value == ""] == [13, 14, 15, 16]
+    assert data["strings"][:13] == document["strings"][:13]
+    nodes, before = data["documents"][0]["nodes"], document["documents"][0]["nodes"]
+    assert nodes["nodeValue"] == [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 1, -1, -1]
+    assert {key: value for key, value in nodes.items() if key != "nodeValue"} == {
+        key: value for key, value in before.items() if key != "nodeValue"
+    }
+    assert data["documents"][0]["layout"] == document["documents"][0]["layout"]
+    # What reads the page from it finds the button, its label and its words.
+    view = compact_dom_snapshot(data)["documents"][0]["nodes"]
+    button = next(node for node in view if node["name"] == "BUTTON")
+    assert button["attributes"] == {"aria-label": label} and button["selector"]
+    assert any(node.get("text") == label for node in view)
+    assert page.dom[PAGE] == document  # the capture itself is not changed
+
+
+def test_a_snapshot_within_the_limit_keeps_its_source_text(tmp_path):
+    document = source_heavy_document("Join now", 4000)
+    page = FakePage()
+    page.dom[PAGE] = document
+    service, sid = start(tmp_path, page)
+    snapshot = service.snapshot("owner", sid, kind="dom")
+    assert snapshot["truncated"] is False and "unshown_text_left_out" not in snapshot
+    assert snapshot["data"] == document
+
+
+def test_source_text_that_another_field_uses_stays_in_the_snapshot(tmp_path):
+    document = source_heavy_document("Λήψη", 4000)
+    nodes = document["documents"][0]["nodes"]
+    # The program's text is also the button's label; a field a later browser may add names the
+    # comment's string; and numbers that are not strings (a node id, a box) equal the style
+    # sheet's index.
+    nodes["nodeValue"][SCRIPT_TEXT] = 1
+    document["documents"][0]["laterField"] = {"names": [15]}
+    assert 13 in nodes["backendNodeId"] and 13 in document["documents"][0]["layout"]["bounds"][0]
+    page = FakePage()
+    page.dom[PAGE] = document
+    service, sid = start(tmp_path, page, max_snapshot_bytes=mb._json_size(document) // 2)
+    snapshot = service.snapshot("owner", sid, kind="dom")
+    assert snapshot["truncated"] is False and snapshot["unshown_text_left_out"] == 4
+    strings = snapshot["data"]["strings"]
+    assert strings[1] == "Λήψη" and strings[15] == document["strings"][15]
+    assert strings[13] == "" and strings[16] == ""
+    assert snapshot["data"]["documents"][0]["nodes"]["nodeValue"][SCRIPT_TEXT] == -1
+
+
+def test_source_text_that_the_page_lays_out_stays_in_the_snapshot(tmp_path):
+    """A page may show its own style sheet or program (a code sample): that text has a layout
+    box, so it is what the page shows."""
+    document = source_heavy_document("Παράδειγμα", 4000)
+    document["documents"][0]["layout"]["nodeIndex"] = [1, 3, STYLE_TEXT, 7, 9, 10]
+    page = FakePage()
+    page.dom[PAGE] = document
+    service, sid = start(tmp_path, page, max_snapshot_bytes=mb._json_size(document) // 2)
+    snapshot = service.snapshot("owner", sid, kind="dom")
+    assert snapshot["truncated"] is False and snapshot["unshown_text_left_out"] == 3
+    assert snapshot["data"]["strings"][13] == document["strings"][13]
+    assert snapshot["data"]["documents"][0]["nodes"]["nodeValue"][STYLE_TEXT] == 13
+
+
+def test_a_page_too_large_even_without_its_source_text_is_cut_as_before(tmp_path):
+    document = source_heavy_document("Join now", 4000)
+    page = FakePage()
+    page.dom[PAGE] = document
+    service, sid = start(tmp_path, page, max_snapshot_bytes=300)
+    snapshot = service.snapshot("owner", sid, kind="dom")
+    assert snapshot["truncated"] is True and "unshown_text_left_out" not in snapshot
+    assert set(snapshot["data"]) == {"preview"}
+    assert snapshot["size_bytes"] == mb._json_size(document)
+    # A snapshot of another shape, or with no such text, is bounded as it always was.
+    for other in (
+        {"documents": [{"nodes": [1, 2, 3]}], "text": "x" * 500},
+        {"strings": ["x" * 500]},
+        payment_document("Card " * 100, "Expiry"),
+    ):
+        assert mb._bounded_dom_snapshot(other, 100) == mb._bounded_payload(other, 100)
+        assert mb._bounded_dom_snapshot(other, 100)["truncated"] is True
+
+
+def test_a_frame_whose_source_text_outgrows_the_limit_is_read_without_it(tmp_path):
+    page = FakePage()
+    page.dom[OOP] = {**source_heavy_document("Πληρωμή", 4000), "frameId": 0}
+    service, sid = start(tmp_path, page, max_snapshot_bytes=4000)
+    framed = service.snapshot("owner", sid, kind="dom", frames=True)
+    assert framed["omitted_frames"] == 0
+    [frame] = framed["frames"]
+    assert "Πληρωμή" in frame["data"]["strings"]
+    assert frame["data"]["strings"][13:] == ["", "", "", ""]
+
+
 def dialogs_in_turn(page: FakePage, *dialogs: tuple[str, str, str, str]) -> Any:
     """A click handler that opens these dialogs one after another (type, message, frame address,
     frame id), each shown on the page's session and waiting for its answer."""
@@ -1574,7 +1891,7 @@ def test_a_step_never_accepts_a_dialog_the_page_opened_before_it(tmp_path):
 
 def test_a_dialog_in_another_sites_frame_is_reported_and_answered_in_that_frame(tmp_path):
     page = FakePage(frames_reachable=False)
-    page.ax = {(PAGE, None): frame_tree("main-frame", "Main", 14)}
+    page.ax = {(PAGE, None): frame_tree("main-frame", "Main", 14, PAGE_FRAMES)}
     wire, service, sid = open_wire(tmp_path, page)
     try:
         wire.event(

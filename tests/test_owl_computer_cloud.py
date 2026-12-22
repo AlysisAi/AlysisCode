@@ -11,6 +11,7 @@ from uuid import uuid4
 import httpx
 import pytest
 
+from alysis_code.bots.cloud_desktop import BROWSER_FEATURES
 from alysis_code.bots.compute import (
     CommandReceipt,
     ComputeCreationRefused,
@@ -486,3 +487,92 @@ def test_its_receipts_say_the_computer_sleeps_with_its_apps_and_pages_after_the_
         assert "kept while the computer sleeps" in browser.lifetime
     finally:
         computers.close()
+
+
+class Browsing(Sleeper):
+    """A sleeping computer whose browser says what it can do when it starts, as the computer
+    image's does; like the image, it refuses to start a browser that is already running, and
+    its image names the same abilities when a host asks it."""
+
+    def __init__(self, declares):
+        super().__init__()
+        self.declares = declares
+        self.browsers = set()
+        self.asked = 0
+
+    def run(self, ref, argv, *, timeout):
+        if argv[1:] == ["-I", "-c", BROWSER_FEATURES]:
+            self.asked += 1
+            return CommandReceipt(0, json.dumps({"browser_features": self.declares}), "")
+        receipt = super().run(ref, argv, timeout=timeout)
+        if argv[4] == "request":
+            request = json.loads(base64.b64decode(argv[6]))
+            if request["operation"] == "browser_start":
+                reply = json.loads(receipt.stdout)
+                if ref.resource_id in self.browsers:
+                    del reply["result"]
+                    reply["error"] = "rejected"
+                else:
+                    self.browsers.add(ref.resource_id)
+                    reply["result"]["features"] = self.declares
+                return CommandReceipt(0, json.dumps(reply), "")
+        return receipt
+
+
+def browser_of(computers, owl="owl"):
+    computer, _ = computers.factory._instances[owl]
+    return computer.browser_features
+
+
+ABILITIES = ["element_identity", "frame_snapshots", "κάτι-νέο"]
+
+
+def test_an_owls_woken_computer_has_the_browser_it_went_to_sleep_with(tmp_path):
+    guest = Browsing(ABILITIES)
+    computers = open_host(guest, tmp_path / "host")
+    run(computers, "write notes.txt Καλημέρα")
+    assert browser_of(computers) == frozenset(ABILITIES)
+    computers.close()
+    assert guest.states() == ["stopped"]
+    # The server restarted or moved to a new copy, and the owl's computer wakes for its next
+    # step: its browser kept running, and it can do there what it could before.
+    reopened = open_host(guest, tmp_path / "host")
+    assert run(reopened, "cat notes.txt")["stdout"] == "Καλημέρα"
+    assert browser_of(reopened) == frozenset(ABILITIES)
+    assert len(guest.browsers) == 1 and guest.asked == 0
+    reopened.close()
+
+
+def test_a_host_that_ended_unexpectedly_finds_its_owls_browser_as_it_was(tmp_path):
+    guest = Browsing(ABILITIES)
+    computers = open_host(guest, tmp_path / "host")
+    run(computers, "write unsaved.txt 还在这里")
+    for computer, _ in computers.factory._instances.values():
+        computer._stop.set()
+        computer._lease.cleanup()
+    # Nothing was put to sleep: the browser still runs, and is not started a second time.
+    reopened = open_host(guest, tmp_path / "host")
+    assert run(reopened, "cat unsaved.txt")["stdout"] == "还在这里"
+    assert browser_of(reopened) == frozenset(ABILITIES)
+    reopened.close()
+
+
+def test_a_computer_asleep_since_an_earlier_server_is_asked_what_its_browser_can_do(tmp_path):
+    guest = Browsing(ABILITIES)
+    computers = open_host(guest, tmp_path / "host")
+    run(computers, "echo first")
+    ((computer, _),) = computers.factory._instances.values()
+    computers.close()
+    # Its record as a server wrote it before it kept what the browser declared.
+    record = json.loads(computer._record.read_text())
+    assert record.pop("browser_features") == sorted(ABILITIES) and record["browser_started"]
+    computer._record.write_text(json.dumps(record))
+    reopened = open_host(guest, tmp_path / "host")
+    run(reopened, "echo second")
+    assert browser_of(reopened) == frozenset(ABILITIES) and guest.asked == 1
+    reopened.close()
+    # Asked once: the servers after this one read it from the computer's record.
+    later = open_host(guest, tmp_path / "host")
+    run(later, "echo third")
+    assert browser_of(later) == frozenset(ABILITIES) and guest.asked == 1
+    later.close()

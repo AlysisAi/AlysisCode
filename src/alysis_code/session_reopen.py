@@ -211,15 +211,32 @@ def _owl_history(events, *, session_id=None, owl_id=None, worker_report_ids=None
             reports.clear()
             start = payload.get("turn"), len(live), len(shown)
         elif kind == "owl_turn_looped" and start and start[0] == payload.get("turn"):
-            # Its steps leave the model's history, as live (acp/agent.py); the person still
-            # sees what happened.
+            # Its steps leave the model's history and its request stays, as live
+            # (acp/agent.py); the person still sees what happened.
             from .agent.owl_source_content import owl_loop_note
 
+            request = [
+                item
+                for item in live[start[1] :]
+                if item.get("type") == "user_message"
+                and isinstance(source := (item.get("payload") or {}).get("_owl_source"), dict)
+                and source.get("turn") == start[0]
+            ]
             del live[start[1] :]
+            live.extend(request[:1])
             note = owl_loop_note()
             live.append(
                 {"type": "user_message", "payload": {k: v for k, v in note.items() if k != "role"}}
             )
+            start = None
+            continue
+        elif kind == "owl_turn_answered_alone" and start and start[0] == payload.get("turn"):
+            # Its answer stood on its own words after steps that all failed before doing
+            # anything: the steps leave the model's history, as live (acp/agent.py), unless the
+            # history was folded during the turn; the person still sees what happened.
+            turn_events = live[start[1] :]
+            if not any(item.get("type") == _SUMMARY_SNAPSHOT_EVENT for item in turn_events):
+                live[start[1] :] = [item for item in turn_events if not _step_event(item)]
             start = None
             continue
         elif kind == "owl_turn_failed" and start and start[0] == payload.get("turn"):
@@ -282,6 +299,20 @@ def _owl_history(events, *, session_id=None, owl_id=None, worker_report_ids=None
         live.append(event)
         shown.append(event)
     return [*live, *reports], shown
+
+
+def _step_event(event: Mapping[str, Any]) -> bool:
+    """A logged step: the model's call of a tool, or what the tool returned."""
+    kind = event.get("type")
+    payload = event.get("payload")
+    if kind == "tool_result":
+        return True
+    if kind != "assistant_message" or not isinstance(payload, Mapping):
+        return False
+    message = payload.get("message")
+    return bool(payload.get("tool_calls")) or (
+        isinstance(message, Mapping) and bool(message.get("tool_calls"))
+    )
 
 
 def _shown(events: Iterable[Any]) -> Iterable[Any]:

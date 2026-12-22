@@ -555,6 +555,109 @@ class VisualPage(MorePage):
         return {"data": mb.base64.b64encode(png(64, 64, 200)).decode()}
 
 
+class FramedPage(VisualPage):
+    """A page that holds frames of its own and of other websites, as Chromium's hit test names
+    what lies at a point: a node of a frame in the page's process comes with that frame's id,
+    and a frame in another process is only its <iframe> element in the page."""
+
+    FRAMES = {
+        "same-frame": ("main-frame", "https://example.test/form", "https://example.test"),
+        "srcdoc-frame": ("main-frame", "about:srcdoc", "://"),
+        "blank-frame": ("main-frame", "about:blank", "://"),
+        "other-origin": ("main-frame", "https://example.test:8443/", "https://example.test:8443"),
+        "other-in-own": ("srcdoc-frame", "https://other.test/pay", "https://other.test"),
+        "own-in-other": ("other-origin", "https://example.test/inner", "https://example.test"),
+    }
+
+    def _Page_getFrameTree(self, values, session):
+        def under(parent):
+            return [
+                {
+                    "frame": {"id": name, "parentId": parent, "url": url, "securityOrigin": origin},
+                    "childFrames": under(name),
+                }
+                for name, (holder, url, origin) in self.FRAMES.items()
+                if holder == parent
+            ]
+
+        return {
+            "frameTree": {
+                "frame": {
+                    "id": "main-frame",
+                    "url": self.url,
+                    "securityOrigin": "https://example.test",
+                    "loaderId": self.loader,
+                },
+                "childFrames": under("main-frame"),
+            }
+        }
+
+    def _DOM_getNodeForLocation(self, values, session):
+        hit = super()._DOM_getNodeForLocation(values, session)
+        node = self.nodes.get((session, hit["backendNodeId"]))
+        return {**hit, **({"frameId": node.frame} if node is not None else {})}
+
+
+def framed(tmp_path, name, frame):
+    """The page with one element of ``name`` in ``frame`` under the point a click then names."""
+    page = FramedPage()
+    page.nodes.clear()
+    if name is not None:
+        page.add(PAGE, 40, Node(frame, name, [(0, 0, 400, 300)]))
+    service, sid = start(tmp_path, page)
+    return page, service, sid, service.capture_visual_frame("owner", sid)
+
+
+@pytest.mark.parametrize(
+    "name,frame",
+    [
+        ("BUTTON", "main-frame"),  # the page's own document
+        ("CANVAS", "same-frame"),  # a frame of the page's origin
+        ("BUTTON", "srcdoc-frame"),  # frames the page made for itself
+        ("A", "blank-frame"),
+    ],
+)
+def test_a_click_at_a_point_of_the_pages_own_documents_is_sent(tmp_path, name, frame):
+    page, service, sid, shot = framed(tmp_path, name, frame)
+    result = service.click_visual_frame("owner", sid, shot, 10, 10, own_page=True)
+    assert result["dispatched"] is True
+    assert presses(page) == [("mousePressed", "left", 1, None), ("mouseReleased", "left", 1, None)]
+
+
+@pytest.mark.parametrize(
+    "name,frame",
+    [
+        ("IFRAME", "main-frame"),  # a frame in another process: another website's
+        ("FRAME", "main-frame"),
+        ("OBJECT", "main-frame"),  # a plugin
+        ("EMBED", "same-frame"),
+        ("BUTTON", "other-origin"),  # another origin's frame in the page's process
+        ("BUTTON", "other-in-own"),  # another website inside a frame the page made
+        ("BUTTON", "own-in-other"),  # the page's origin, but inside another origin's frame
+        ("BUTTON", "a-frame-the-page-does-not-name"),
+        (None, None),  # nothing there to hit
+    ],
+)
+def test_a_click_at_a_point_in_another_websites_frame_or_a_plugin_is_never_sent(
+    tmp_path, name, frame
+):
+    page, service, sid, shot = framed(tmp_path, name, frame)
+    with pytest.raises(mb.BrowserPointInFrameError):
+        service.click_visual_frame("owner", sid, shot, 10, 10, own_page=True)
+    assert not page.sent("Input.")
+    # The screenshot is used up like any other: the next click needs a new one.
+    assert shot.consumed
+
+
+def test_a_click_at_a_point_is_checked_only_when_asked(tmp_path):
+    page, service, sid, shot = framed(tmp_path, "IFRAME", "main-frame")
+    service.click_visual_frame("owner", sid, shot, 10, 10)
+    assert len(presses(page)) == 2 and not page.sent("DOM.getNodeForLocation")
+    shot = service.capture_visual_frame("owner", sid)
+    with pytest.raises(BrowserValidationError):
+        service.click_visual_frame("owner", sid, shot, 10, 10, own_page="yes")
+
+
 def test_a_visual_right_or_double_click_keeps_the_browsers_menu_closed(tmp_path):
     page = VisualPage()
     page.page_menu = True
