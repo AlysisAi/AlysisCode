@@ -308,3 +308,35 @@ def test_the_apps_model_list_leaves_out_the_models_pictures_are_made_with(monkey
     result = account_login.billing_with_model_availability(AppConfig(), billing)
     assert [(m["model"], m["available"]) for m in result["paid"]["models"]] == [("thinker", True)]
     assert len(billing["paid"]["models"]) == 2
+
+
+def test_the_apps_model_list_asks_both_services_at_the_same_time(monkeypatch):
+    """The app shows the account once this answers, so one lookup never waits for the other."""
+    import threading
+
+    from alysis_code import account_images, account_login
+
+    billing = {
+        "paid": {
+            "credit_unit_version": "paid-base-display-v1",
+            "models": [{"model": "thinker"}, {"model": "picture-maker-a"}],
+        }
+    }
+    # Each lookup answers only once the other has started: one after the other, neither would.
+    both_asked = threading.Barrier(2, timeout=10)
+
+    def served(key=None):
+        both_asked.wait()
+        return ["thinker"]
+
+    def pictures(key):
+        both_asked.wait()
+        return frozenset({"picture-maker-a"})
+
+    monkeypatch.setattr(
+        account_login, "load_persisted_profile_keys", lambda: {"alysis": ACCOUNT_KEY}
+    )
+    monkeypatch.setattr(account_login, "gateway_models", served)
+    monkeypatch.setattr(account_images, "picture_models", pictures)
+    result = account_login.billing_with_model_availability(AppConfig(), billing)
+    assert [(m["model"], m["available"]) for m in result["paid"]["models"]] == [("thinker", True)]

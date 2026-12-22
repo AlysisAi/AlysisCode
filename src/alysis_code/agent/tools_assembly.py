@@ -134,8 +134,11 @@ from ..open_panels import PANEL_READ_TOOL_NAMES
 from ..person_request import (
     ambiguous_owl_binding,
     asked_by_host,
+    called_through,
+    is_call_through,
     mounted_owl_server,
     owl_host_action_by_request,
+    owl_host_read_by_request,
     permitted_by_request,
 )
 from ..personas import is_persona_name, persona_modes_enabled
@@ -7564,8 +7567,14 @@ def build_tools(
             ) -> dict[str, Any]:
                 from ..acp.owl_decisions import unverified_connector_review
 
-                read_only = getattr(binding, "read_only_hint", False) is True
                 server_id = getattr(binding, "server_id", None)
+                read_only = getattr(binding, "read_only_hint", False) is True
+                # A built-in host tool's call that only looks, by its action (that tool's other
+                # actions change things), is approved as a read. It stays apart from what the
+                # server itself says, which the checks below compare with its declared effect.
+                host_read = bool(
+                    host_tool and owl_host_read_by_request(server_id, binding.tool_name, args)
+                )
                 # The effect the server declares for this tool (_meta.alysis.effect) can only
                 # make a call stricter: "asks" needs a fresh decision on every call.
                 declared = getattr(binding, "declared_effect", None)
@@ -7589,6 +7598,7 @@ def build_tools(
                     server_id,
                     binding.tool_name,
                     getattr(binding, "own_computer_hint", False) is True,
+                    args,
                 )
                 host_review = asked_by_host(server_id)
                 owl_risk = None
@@ -7712,8 +7722,8 @@ def build_tools(
                     # scope and the eventual dispatch must both name the actual write.
                     args = {**args, "action": "create"}
                     owl_risk = owl_risk or "warning"
-                # The person's own request in the owl's chat is the permission for what stays
-                # inside the owl's own computer (person_request.py): no review and no card, in
+                # What the host names as the owl's own computer (every turn) and the person's own
+                # request in the owl's chat permit (person_request.py): no review and no card, in
                 # any mode. A tool that asks every time still asks; read-only mode and deny
                 # rules still hold.
                 by_request = not owl_risk and declared != "asks" and local_grant
@@ -7785,6 +7795,14 @@ def build_tools(
                             result_payload={"dispatch_state": "not_dispatched"},
                         )
                 arguments = json.dumps(reviewed_args, ensure_ascii=True, sort_keys=True)
+                # A call through the server's call-through tool names the tool it runs, so an
+                # answer saved for one such tool never covers another.
+                through = called_through(server_id, binding.tool_name, args)
+                call_through = (
+                    {"mcp_call_through": True, **({"mcp_called_tool": through} if through else {})}
+                    if is_call_through(server_id, binding.tool_name)
+                    else {}
+                )
                 decision = _request_action_approval(
                     ApprovalRequest(
                         kind="mcp",
@@ -7806,7 +7824,11 @@ def build_tools(
                         metadata={
                             "access": "read"
                             if not owl_risk
-                            and (read_only if rule == "permission_mode" else rule == "marked_read")
+                            and (
+                                read_only or host_read
+                                if rule == "permission_mode"
+                                else rule == "marked_read"
+                            )
                             else "write",
                             "mcp_server": getattr(binding, "server_id", binding.tool_alias),
                             "mcp_tool": binding.tool_name,
@@ -7850,12 +7872,13 @@ def build_tools(
                             ),
                             **({"own_computer_by_request": True} if by_request else {}),
                             **({"host_asks_person": True} if host_asks else {}),
+                            **call_through,
                         },
                     ),
                     requires_authorization=(
                         False
                         if by_request or host_asks
-                        else every_call or not read_only
+                        else every_call or not (read_only or host_read)
                         if rule == "permission_mode"
                         else every_call
                     ),
@@ -7905,6 +7928,7 @@ def build_tools(
                         "schema_up_front": schema_up_front,
                         **({"host_mcp_tool": bound_binding.tool_name} if schema_up_front else {}),
                         "mcp_server_id": binding_server_id,
+                        "mcp_tool_id": bound_binding.tool_name,
                         # The server says the tool acts only inside the owl's own computer; it
                         # counts only where the turn's grant names that server (person_request.py).
                         "owl_own_computer": getattr(bound_binding, "own_computer_hint", False)

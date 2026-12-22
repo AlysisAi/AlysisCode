@@ -66,6 +66,20 @@ REQUEST_IN_PARTS = (
     + f"\nsys.path.insert(0, {SOURCE_ROOT!r})\nrun_request({MODULE!r}, int(sys.argv.pop()))\n"
 )
 READ_PART = REPLY_PARTS + "\nserve_part()\n"
+# What a computer image's browser declares when it starts (cloud_browser_worker.FEATURES), read
+# from the image itself; an image from before it declared anything answers with none. For a
+# computer whose browser a host started without recording what it declared.
+BROWSER_FEATURES = (
+    "import json, os, sys\n"
+    "if os.geteuid() == 0:\n"
+    "    os.setgroups([]); os.setgid(1000); os.setuid(1000)\n"
+    f"sys.path.insert(0, {SOURCE_ROOT!r})\n"
+    "try:\n"
+    "    from alysis_code.bots.cloud_browser_worker import FEATURES\n"
+    "except ImportError:\n"
+    "    FEATURES = ()\n"
+    'print(json.dumps({"browser_features": list(FEATURES)}))\n'
+)
 # Room left in a command's output for the receipt around a reply or a part.
 OUTPUT_MARGIN = 4096
 # The largest reply read in parts: twice the bridge's own wire allowance (cloud_desktop_worker).
@@ -544,18 +558,28 @@ class CloudDesktopFactory:
                 while True:
                     if queued:
                         self._tell("queued")
+                    closed = None
                     with self._condition:
                         if cancel():
                             raise CooperativeCancellationError("Computer allocation cancelled.")
                         entry = self._instances.get(bot_id)
                         if entry is not None:
                             computer, surfaces = entry
-                            if surface in surfaces or computer._closed:
+                            if computer._closed:
+                                closed = computer
+                            elif surface in surfaces:
                                 raise WorkspaceError(
                                     "This bot's cloud computer is already in use or retiring."
                                 )
-                            surfaces.add(surface)
-                            return CloudSurface(self, computer, surface)
+                            else:
+                                surfaces.add(surface)
+                                return CloudSurface(self, computer, surface)
+                    if closed is not None:
+                        # Put to sleep or closed under its other surface (its credits or
+                        # provider could not be confirmed, a step failed): open it again.
+                        self._settle_closed(bot_id, closed)
+                        continue
+                    with self._condition:
                         if self.wait_for_capacity and ticket is None:
                             ticket = object()
                             self._waiters.append(ticket)
@@ -634,6 +658,29 @@ class CloudDesktopFactory:
                         self._condition.notify_all()
                     self._update_capacity()
 
+    def _settle_closed(self, bot_id, computer):
+        """Let a new session open this owl's computer in place of a closed one that a surface
+        still holds. Its sleep (or cleanup) finishes first: then the durable record says what
+        a new session reopens. Call holding the owl's operation lock, not the condition."""
+        if not computer._cleaned:
+            try:
+                computer.close()
+            except Exception as exc:
+                diagnostics.record("closed_computer_not_settled", exc)
+                # As before a computer could be reopened: the caller's retry comes later.
+                raise WorkspaceError(
+                    "This bot's cloud computer is still "
+                    + ("going to sleep" if computer._sleep_intent else "closing")
+                    + ". Try again in a moment."
+                ) from None
+        with self._condition:
+            entry = self._instances.get(bot_id)
+            if entry is not None and entry[0] is computer and computer._cleaned:
+                # Its remaining surfaces are dead (alive() is False) and release as no-ops.
+                del self._instances[bot_id]
+                self._update_capacity()
+                self._condition.notify_all()
+
     def computer_open(self, bot_id):
         """Whether a computer of this owl runs, or sleeps with its browser kept in memory: then
         its browser's storage is newer than the saved one."""
@@ -710,9 +757,13 @@ class CloudDesktopFactory:
     def _release(self, surface, *, completed=False, cancel=lambda: False, pause_session=None):
         with self._operations.hold(surface.owner):
             with self._condition:
-                computer, surfaces = self._instances[surface.owner]
-                if computer is not surface._computer:
+                entry = self._instances.get(surface.owner)
+                if entry is None or entry[0] is not surface._computer:
+                    if surface._computer._cleaned:
+                        # Its computer closed and a new session took its place (_settle_closed).
+                        return
                     raise DesktopError("Cloud computer ownership changed.")
+                computer, surfaces = entry
             computer._completed = computer._completed and completed
             last = surfaces == {surface.surface}
             try:
@@ -870,7 +921,10 @@ class CloudDesktop:
         self._browser_states = factory.browser_states
         self._browser_started = False
         # What its browser declared at start (cloud_browser_worker.FEATURES); none for older images.
+        # Kept in the computer's record, so a computer that wakes with its browser still running
+        # is the same browser to the next host (_browser_declared: whether this host knows it).
         self.browser_features = frozenset()
+        self._browser_declared = False
         # What its desktop declared (desktop_worker.ELEMENTS), with each reply once it runs;
         # none for older images.
         self.desktop_features = frozenset()
@@ -1069,6 +1123,9 @@ class CloudDesktop:
             raise DesktopError("This connection cannot resume the saved computer memory.")
         self.identity = ComputerIdentity(factory.owner, self.owner, previous["allocation_id"])
         self._browser_started = previous.get("browser_started", False)
+        if self._browser_started and "browser_features" in previous:
+            self.browser_features = declared_features(previous["browser_features"])
+            self._browser_declared = True
         self._unified_desktop = previous.get("unified_desktop", False) is True
         self._task_id = previous.get("task_id")
         self.ref = ComputerRef(
@@ -1247,6 +1304,8 @@ class CloudDesktop:
                 unified_desktop=self._unified_desktop,
                 task_id=self._task_id,
             )
+            if self._browser_declared:
+                value.update(browser_features=sorted(self.browser_features))
         if self.ref is not None:
             value.update(provider=self.ref.provider, resource_id=self.ref.resource_id)
         if self._shared_ledger is not None:
@@ -1276,6 +1335,8 @@ class CloudDesktop:
 
     def start_browser(self, previews, cancel):
         if self._browser_started:
+            if not self._browser_declared:
+                self._ask_browser_features(cancel)
             return
         if self._browser_states is None and self._store is not None:
             with self._store.connect() as db:
@@ -1323,11 +1384,29 @@ class CloudDesktop:
             },
             cancel=cancel,
         )
-        features = started.get("features") if isinstance(started, dict) else None
-        self.browser_features = frozenset(
-            item for item in features or () if isinstance(item, str) and len(item) <= 64
+        self.browser_features = declared_features(
+            started.get("features") if isinstance(started, dict) else None
         )
-        self._browser_started = True
+        self._browser_started = self._browser_declared = True
+
+    def _ask_browser_features(self, cancel):
+        """What this computer's running browser declares, asked of its image: its record is from
+        a host that did not keep it, and a browser that is running is not started again. Asking
+        changes nothing on the computer. Without an answer the browser stays an older one for
+        now (today's tools and rules), and the next use asks again."""
+        try:
+            receipt = self._run_cancellable(
+                [PYTHON, "-I", "-c", BROWSER_FEATURES], cancel, timeout=20
+            )
+            answer = json.loads(receipt.stdout) if receipt.exit_code == 0 else None
+            features = answer.get("browser_features") if isinstance(answer, dict) else None
+            if not isinstance(features, list):
+                raise DesktopError("The computer did not say what its browser can do.")
+        except (ComputeError, DesktopError, ValueError, TypeError) as exc:
+            diagnostics.record("browser_features_unknown", exc)
+            return
+        self.browser_features = declared_features(features)
+        self._browser_declared = True
 
     def _settle_checkpoint(self):
         # The task database is the authority. A candidate staged before final
@@ -1801,14 +1880,14 @@ class CloudDesktop:
                     self.close()
                 raise
 
-    def _run_cancellable(self, argv, cancel):
+    def _run_cancellable(self, argv, cancel, timeout=REQUEST_SECONDS):
         """Run one command on the computer, giving up waiting as soon as the task is cancelled
         or the computer stops. The command itself is never retried here."""
         pool = ThreadPoolExecutor(max_workers=1)
         try:
             if cancel() or self._stop.is_set():
                 raise CooperativeCancellationError("Cloud computer operation cancelled.")
-            future = pool.submit(self.provider.run, self.ref, argv, timeout=REQUEST_SECONDS)
+            future = pool.submit(self.provider.run, self.ref, argv, timeout=timeout)
             while not future.done():
                 if cancel() or self._stop.is_set():
                     raise CooperativeCancellationError("Cloud computer operation cancelled.")

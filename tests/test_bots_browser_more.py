@@ -576,6 +576,44 @@ def test_the_cloud_bridge_sends_visual_click_options_only_when_used():
         assert callable(getattr(remote, method))
 
 
+def test_a_click_at_a_point_crosses_the_bridge_with_its_page_check_and_its_refusal():
+    from alysis_code.bots.browser_tools import OWN_PAGE_CLICK
+    from alysis_code.bots.cloud_browser import remote_error
+    from alysis_code.bots.cloud_browser_worker import BrowserBridge
+    from alysis_code.bots.cloud_desktop_worker import browser_error_reply
+    from alysis_code.ide.managed_browser import BrowserPointInFrameError
+
+    assert OWN_PAGE_CLICK in OPERATIONS
+    # The host's side sends the check with the click.
+    sent = []
+    surface = SimpleNamespace(_request=lambda operation, arguments, cancel: sent.append(arguments))
+    remote = RemoteBrowser(SimpleNamespace(owner="o", session_id="s", _surface=surface))
+    remote.click_visual_frame("o", "s", SimpleNamespace(frame_id="f"), 1, 2, own_page=True)
+    assert sent == [
+        {"method": "visual_click", "frame_id": "f", "x": 1, "y": 2, "options": {"own_page": True}}
+    ]
+
+    # The computer's side gives it to its browser, whose refusal travels back by its type alone.
+    class Browser:
+        def click_visual_frame(self, owner, sid, frame, x, y, **options):
+            inspect.signature(ManagedBrowserService.click_visual_frame).bind(
+                None, owner, sid, frame, x, y, **options
+            )
+            assert options == {"own_page": True}
+            raise BrowserPointInFrameError("That point is in another website's frame.")
+
+    bridge = object.__new__(BrowserBridge)
+    bridge.session, bridge.frame = "owner", ("f", "the saved frame")
+    bridge.computer = SimpleNamespace(
+        ensure_browser=lambda: None, browser=Browser(), session_id="sid"
+    )
+    with pytest.raises(BrowserPointInFrameError) as refused:
+        bridge.call(sent[0])
+    reply = browser_error_reply(refused.value, fatal=False)
+    assert reply["error_type"] == "BrowserPointInFrameError" and "error_detail" not in reply
+    assert isinstance(remote_error(reply), BrowserPointInFrameError)
+
+
 def test_every_further_tool_names_an_operation_the_browser_declares():
     for name in FURTHER_TOOLS:
         assert TOOL_OPERATIONS[name] in OPERATIONS and name in DEFINITIONS

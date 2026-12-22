@@ -10,6 +10,11 @@ response stages. No HTTP(S) request is continued until the caller's URL policy
 accepts its current URL, including requests started after page load by script
 or an input action. Malformed protocol traffic, an unknown response id, queue
 overflow during interception, timeout, and cancellation all fail closed.
+
+A caller whose browser sends every connection through a proxy that validates
+its destination may navigate without that guard (``pause_requests=False``):
+pages, frames and popups are tracked the same way, but no request or response
+is paused, so the browser sends them as it would for a person.
 """
 
 from __future__ import annotations
@@ -68,6 +73,15 @@ _MAX_METHOD_CHARS = 256
 _MAX_SESSION_ID_CHARS = 256
 _MAX_RESPONSE_ID = (1 << 53) - 1
 _MAX_PENDING_CALLS = 256
+# Frames from other sites, popups and workers a browser may have under guard at one time. A page
+# full of embedded content reaches dozens; nothing a person browses comes near this many.
+_MAX_GUARDED_TARGETS = 256
+# How many of them have their guard installed side by side; the rest wait their turn, still
+# paused by the browser, so a page that starts many at once only takes a moment longer.
+_ATTACHMENT_WORKERS = 8
+# Targets that went away, remembered for the commands and events still in flight for them. A
+# whole page's targets can go at once, several pages in a row.
+_MAX_DETACHED_SESSIONS = 4 * _MAX_GUARDED_TARGETS
 # The head of a command's answer as Chromium writes it: its id, then its result. An answer larger
 # than a frame may be is refused for its command alone by this head, never parsed.
 _RESPONSE_HEAD_RE = re.compile(rb'\{"id":([1-9][0-9]{0,15}),"result":')
@@ -91,12 +105,16 @@ _WAIT_POLL_SECONDS = 0.05
 # past its DOMContentLoaded, or this close to the navigation deadline.
 _LOAD_GRACE_AFTER_READY_SECONDS = 5.0
 _LOAD_WAIT_MARGIN_SECONDS = 0.25
+# Documents that frames start before Page.navigate has answered and named its own frame.
+_EARLY_DOCUMENT_EVENTS = 64
 _DEVTOOLS_PATH_RE = re.compile(r"^/devtools/browser/[A-Za-z0-9._-]{1,160}$")
 _METHOD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.]{0,255}$")
 
 
 # JSON-RPC "method not found": the target type does not implement that CDP domain.
 _CDP_METHOD_NOT_FOUND = -32601
+# Target types whose requests the browser makes for the document that owns them.
+_LOADS_THROUGH_ITS_DOCUMENT = frozenset({"worker", "worklet"})
 # JSON-RPC "invalid params": for Fetch.continue*, the paused request no longer exists.
 _CDP_INVALID_PARAMS = -32602
 
@@ -155,10 +173,51 @@ class _QueuedEvent:
     session_id: str | None
 
 
+class _NavigatedDocument:
+    """The document a navigation ends on: the one Page.navigate committed, or the newest
+    one that took its place in the same frame while the navigation was still waiting.
+
+    A page may replace itself before it finishes: a redirect written in the page, a hop
+    through a consent or sign-in address. The first document then never becomes ready or
+    loads. The one to wait for is its replacement, which loads under the same guard."""
+
+    def __init__(self) -> None:
+        self._frame_id: str | None = None
+        self._first: str | None = None
+        self._seen_first = False
+        self._early: deque[tuple[str, str]] = deque(maxlen=_EARLY_DOCUMENT_EVENTS)
+        self.loader_id: str | None = None
+
+    def started(self, frame_id: str, loader_id: str) -> None:
+        """A frame started a document, in the order the browser reported them."""
+        if self._first is None:
+            self._early.append((frame_id, loader_id))
+        elif frame_id == self._frame_id:
+            if loader_id == self._first:
+                self._seen_first = True
+            elif self._seen_first:
+                # Only a document started after the committed one replaces it; an earlier
+                # one belongs to the page this navigation left.
+                self.loader_id = loader_id
+
+    def committed(self, frame_id: object, loader_id: str) -> None:
+        """Page.navigate answered: the frame it navigated and the document it committed."""
+        if self._first is not None:
+            return
+        self._frame_id = frame_id if isinstance(frame_id, str) and frame_id else None
+        self._first = self.loader_id = loader_id
+        early = tuple(self._early)
+        self._early.clear()
+        for item in early:
+            self.started(*item)
+
+
 @dataclass(frozen=True, slots=True)
 class _InterceptionPolicy:
     authorize_url: Callable[[str], str]
     timeout: float
+    # Whether every request and response of the session is paused for ``authorize_url``.
+    pause_requests: bool = True
 
 
 def validate_cdp_websocket_url(websocket_url: str) -> str:
@@ -344,10 +403,18 @@ class WebSocketCdpTransport(CdpTransport):
         self._page_watch_root: str | None = None
         self._page_watch_existing: set[str] = set()
         self._attachment_workers: set[threading.Thread] = set()
+        self._attachment_backlog: deque[tuple[Mapping[str, Any], str, _InterceptionPolicy]] = (
+            deque()
+        )
+        # The session each guarded target was attached under, from the moment its guard
+        # starts. A target that goes away takes its own frames and workers with it, and the
+        # browser reports only the outermost one. A new tab is attached under no page, so it
+        # has no entry and outlives the tab that opened it.
+        self._attached_parents: dict[str, str] = {}
         self._child_pages: set[str] = set()
         # Teardown is observed by the reader before the interception pump may
         # process it. Retain a bounded set for commands/events already in flight.
-        self._detached_sessions: deque[str] = deque(maxlen=_MAX_PENDING_CALLS)
+        self._detached_sessions: deque[str] = deque(maxlen=_MAX_DETACHED_SESSIONS)
         self._detached_response_ids: deque[int] = deque(maxlen=_MAX_PENDING_CALLS)
         self._events: deque[_QueuedEvent] = deque()
         self._event_bytes = 0
@@ -502,6 +569,7 @@ class WebSocketCdpTransport(CdpTransport):
         timeout: float,
         cancel: CancelCheck = None,
         root_target_id: str | None = None,
+        pause_requests: bool = True,
     ) -> Mapping[str, Any]:
         normalized_session = _validated_session_id(session_id)
         if normalized_session is None:
@@ -510,6 +578,8 @@ class WebSocketCdpTransport(CdpTransport):
             raise BrowserValidationError("Browser navigation URL is invalid.")
         if not callable(authorize_url):
             raise BrowserValidationError("Browser navigation URL policy is invalid.")
+        if not isinstance(pause_requests, bool):
+            raise BrowserValidationError("Browser request guard choice is invalid.")
         call_timeout = _validated_timeout(timeout)
         _check_cancel(cancel)
         if not self._navigation_lock.acquire(blocking=False):
@@ -523,6 +593,7 @@ class WebSocketCdpTransport(CdpTransport):
             policy = _InterceptionPolicy(
                 authorize_url=authorize_url,
                 timeout=min(call_timeout, 30.0),
+                pause_requests=pause_requests,
             )
             with self._lock:
                 self._raise_if_unavailable_locked()
@@ -545,19 +616,20 @@ class WebSocketCdpTransport(CdpTransport):
                 timeout=_remaining(deadline),
                 cancel=cancel,
             )
-            self.call(
-                "Fetch.enable",
-                {
-                    "patterns": [
-                        {"urlPattern": "*", "requestStage": "Request"},
-                        {"urlPattern": "*", "requestStage": "Response"},
-                    ],
-                    "handleAuthRequests": False,
-                },
-                session_id=normalized_session,
-                timeout=_remaining(deadline),
-                cancel=cancel,
-            )
+            if pause_requests:
+                self.call(
+                    "Fetch.enable",
+                    {
+                        "patterns": [
+                            {"urlPattern": "*", "requestStage": "Request"},
+                            {"urlPattern": "*", "requestStage": "Response"},
+                        ],
+                        "handleAuthRequests": False,
+                    },
+                    session_id=normalized_session,
+                    timeout=_remaining(deadline),
+                    cancel=cancel,
+                )
             with self._lock:
                 drop_generation = self._navigation_drop_generation
             if root_target_id is not None and self._page_watch_root is None:
@@ -638,6 +710,7 @@ class WebSocketCdpTransport(CdpTransport):
             navigation_started = True
             loaded_loader_ids: set[str] = set()
             ready_at: dict[str, float] = {}
+            document = _NavigatedDocument()
             committed: dict[str, Any] | None = None
             while True:
                 with self._lock:
@@ -672,6 +745,7 @@ class WebSocketCdpTransport(CdpTransport):
                     if method == "Page.lifecycleEvent":
                         params = event.get("params")
                         if isinstance(params, Mapping) and params.get("name") in (
+                            "init",
                             "load",
                             "DOMContentLoaded",
                         ):
@@ -679,8 +753,12 @@ class WebSocketCdpTransport(CdpTransport):
                             if isinstance(loader_id, str) and loader_id:
                                 if params.get("name") == "load":
                                     loaded_loader_ids.add(loader_id)
-                                else:
+                                elif params.get("name") == "DOMContentLoaded":
                                     ready_at.setdefault(loader_id, time.monotonic())
+                                else:
+                                    frame_id = params.get("frameId")
+                                    if isinstance(frame_id, str) and frame_id:
+                                        document.started(frame_id, loader_id)
                 if navigation_done.is_set():
                     navigation_error = navigation_outcome.get("error")
                     if navigation_error is not None:
@@ -724,9 +802,13 @@ class WebSocketCdpTransport(CdpTransport):
                         )
                         self._fail_transport(error)
                         raise error
-                    if loader_id in loaded_loader_ids:
-                        return dict(result)
-                    committed = dict(result)
+                    # The page may have replaced the committed document already; what the
+                    # caller gets, and what its load is awaited for, is the newest one.
+                    document.committed(result.get("frameId"), loader_id)
+                    current = {**result, "loaderId": document.loader_id}
+                    if document.loader_id in loaded_loader_ids:
+                        return current
+                    committed = current
         except BrowserCancelledError as exc:
             self._fail_transport(exc)
             raise
@@ -932,11 +1014,12 @@ class WebSocketCdpTransport(CdpTransport):
                 return
             with self._lock:
                 policy = self._interception_policies.get(session_id)
-                detached = session_id in self._detached_sessions
-            if detached and item.payload.get("method") in {
-                "Fetch.requestPaused",
-                "Fetch.authRequired",
-            }:
+                detached = self._gone_locked(session_id)
+            if detached and (
+                # Nothing is left to guard for a target that went away with its page or frame.
+                policy is None
+                or item.payload.get("method") in {"Fetch.requestPaused", "Fetch.authRequired"}
+            ):
                 continue
             if policy is None:
                 error = BrowserSecurityError("Browser request interception policy was unavailable.")
@@ -974,7 +1057,7 @@ class WebSocketCdpTransport(CdpTransport):
                 continue
             except BrowserError as exc:
                 with self._lock:
-                    detached = session_id in self._detached_sessions
+                    detached = self._gone_locked(session_id)
                 if isinstance(exc, (CdpCommandError, BrowserPageUnavailableError)) and detached:
                     continue
                 self._fail_transport(exc)
@@ -990,37 +1073,79 @@ class WebSocketCdpTransport(CdpTransport):
         # Runtime.runIfWaitingForDebugger can await the first intercepted
         # document request. The interception pump must remain free to approve
         # that request while a bounded worker installs and resumes the target.
-        def run():
-            try:
-                self._guard_attached_target(
-                    event, parent_session_id=parent_session_id, policy=policy
-                )
-            except BrowserError as exc:
-                params = event.get("params", {})
-                with self._lock:
-                    detached = (
-                        isinstance(params, Mapping)
-                        and params.get("sessionId") in self._detached_sessions
-                    )
-                if not (
-                    isinstance(exc, (CdpCommandError, BrowserPageUnavailableError)) and detached
-                ):
-                    self._fail_transport(exc)
-            except BaseException:
-                self._fail_transport(
-                    BrowserSecurityError("Browser attachment guard failed closed.")
-                )
-            finally:
-                with self._lock:
-                    self._attachment_workers.discard(threading.current_thread())
-
-        worker = threading.Thread(target=run, name="alysis-cdp-attachment", daemon=True)
+        #
+        # A page may start any number of frames and workers in the same moment. Each one waits,
+        # paused by the browser, until its guard is in place, so the ones beyond the workers at
+        # hand simply wait for the next free worker.
+        item = (event, parent_session_id, policy)
         with self._lock:
             self._raise_if_unavailable_locked()
-            if len(self._attachment_workers) >= 8:
-                raise BrowserSecurityError("Browser concurrent attachment limit reached.")
+            if len(self._attachment_workers) >= _ATTACHMENT_WORKERS:
+                if len(self._attachment_backlog) >= _MAX_GUARDED_TARGETS:
+                    raise BrowserSecurityError("Browser attached-target limit reached.")
+                self._attachment_backlog.append(item)
+                return
+            worker = threading.Thread(
+                target=self._attachment_worker,
+                args=(item,),
+                name="alysis-cdp-attachment",
+                daemon=True,
+            )
             self._attachment_workers.add(worker)
             worker.start()
+
+    def _attachment_worker(self, item) -> None:
+        """Guard one attached target, then the ones that waited meanwhile, oldest first."""
+        try:
+            while True:
+                self._guard_one_attached_target(*item)
+                with self._lock:
+                    if self._closed:
+                        self._attachment_backlog.clear()
+                    if not self._attachment_backlog:
+                        # Leaving and finding nothing left are one step, so a target that
+                        # arrives now either finds this worker still at work or starts one.
+                        self._attachment_workers.discard(threading.current_thread())
+                        return
+                    item = self._attachment_backlog.popleft()
+        finally:
+            with self._lock:
+                self._attachment_workers.discard(threading.current_thread())
+
+    def _guard_one_attached_target(self, event, parent_session_id, policy) -> None:
+        try:
+            self._guard_attached_target(event, parent_session_id=parent_session_id, policy=policy)
+        except BrowserError as exc:
+            params = event.get("params", {})
+            child = params.get("sessionId") if isinstance(params, Mapping) else None
+            with self._lock:
+                gone = self._gone_locked(child) or self._gone_locked(event.get("sessionId"))
+            if not (isinstance(exc, (CdpCommandError, BrowserPageUnavailableError)) and gone):
+                self._fail_transport(exc)
+        except BaseException:
+            self._fail_transport(BrowserSecurityError("Browser attachment guard failed closed."))
+
+    def _gone_locked(self, session_id: Any) -> bool:
+        """Whether this session, or a target it was attached under, has gone away."""
+        for _ in range(len(self._attached_parents) + 1):
+            if not isinstance(session_id, str):
+                return False
+            if session_id in self._detached_sessions:
+                return True
+            session_id = self._attached_parents.get(session_id)
+        return False
+
+    def _family_locked(self, session_id: str) -> set[str]:
+        """The session and every target attached under it, however deep."""
+        family = {session_id}
+        grew = True
+        while grew:
+            grew = False
+            for child, parent in self._attached_parents.items():
+                if parent in family and child not in family:
+                    family.add(child)
+                    grew = True
+        return family
 
     def _guard_attached_target(
         self,
@@ -1049,65 +1174,92 @@ class WebSocketCdpTransport(CdpTransport):
             if waiting is True:
                 raise BrowserSecurityError("Initial browser page unexpectedly paused.")
             return
+        # The browser announces a target that was already running without pausing it: a
+        # service worker a site left running, when the site is opened again, in another tab or
+        # after another site. Where every request is paused for a check, the target has run
+        # unchecked and the guard fails closed. Where requests are not paused there is nothing
+        # to put in place before it runs, so it is followed from here like any other.
         if (
             not isinstance(child_session_id, str)
             or not child_session_id
             or len(child_session_id) > _MAX_SESSION_ID_CHARS
-            or waiting is not True
+            or type(waiting) is not bool
+            or (policy.pause_requests and not waiting)
             or child_session_id == parent_session_id
         ):
             raise BrowserSecurityError("Browser attached target was not safely paused.")
+        # The page or frame it was attached under; none for a new tab, which the browser
+        # announces on its own and which is only listed with the first page.
+        under = event.get("sessionId")
+        under = under if isinstance(under, str) and under else None
         with self._lock:
             self._raise_if_unavailable_locked()
-            if len(self._interception_policies) >= 32:
+            if self._gone_locked(child_session_id) or self._gone_locked(under):
+                # It ended, or its page or frame went away, while it waited for its guard.
+                return
+            if len(self._interception_policies) >= _MAX_GUARDED_TARGETS:
                 raise BrowserSecurityError("Browser attached-target limit reached.")
             if target_type == "page" and len(self._child_pages) >= 7:
                 raise BrowserSecurityError("Browser page limit reached (8 pages).")
             if target_type == "page":
                 self._child_pages.add(child_session_id)
             self._interception_policies[child_session_id] = policy
+            if under is not None:
+                self._attached_parents[child_session_id] = under
         deadline = time.monotonic() + policy.timeout
-        self.call(
-            "Target.setAutoAttach",
-            {
-                "autoAttach": True,
-                "waitForDebuggerOnStart": True,
-                "flatten": True,
-            },
-            session_id=child_session_id,
-            timeout=_remaining(deadline),
-        )
         try:
             self.call(
-                "Fetch.enable",
+                "Target.setAutoAttach",
                 {
-                    "patterns": [
-                        {"urlPattern": "*", "requestStage": "Request"},
-                        {"urlPattern": "*", "requestStage": "Response"},
-                    ],
-                    "handleAuthRequests": False,
+                    "autoAttach": True,
+                    "waitForDebuggerOnStart": True,
+                    "flatten": True,
                 },
                 session_id=child_session_id,
                 timeout=_remaining(deadline),
             )
         except CdpCommandError as exc:
-            # Chromium has no Fetch domain on dedicated worker targets ("method not found"):
-            # a dedicated worker's requests are made for its owning document and pause on
+            # A kind of target that cannot start frames or workers of its own (a worklet, such
+            # as a page's audio processing) has no Target domain ("method not found"): there
+            # is nothing under it to follow. Any other failure still fails closed.
+            if exc.code != _CDP_METHOD_NOT_FOUND:
+                raise
+        try:
+            if policy.pause_requests:
+                self.call(
+                    "Fetch.enable",
+                    {
+                        "patterns": [
+                            {"urlPattern": "*", "requestStage": "Request"},
+                            {"urlPattern": "*", "requestStage": "Response"},
+                        ],
+                        "handleAuthRequests": False,
+                    },
+                    session_id=child_session_id,
+                    timeout=_remaining(deadline),
+                )
+        except CdpCommandError as exc:
+            # Chromium has no Fetch domain on dedicated worker and worklet targets ("method not
+            # found"): a dedicated worker's requests, and the scripts a worklet is made of (it
+            # can make no request itself), are loaded for the owning document and pause on
             # that document's already guarded session. Every other target type, or any other
             # failure, still fails closed.
-            if not (target_type == "worker" and exc.code == _CDP_METHOD_NOT_FOUND):
+            if not (
+                target_type in _LOADS_THROUGH_ITS_DOCUMENT and exc.code == _CDP_METHOD_NOT_FOUND
+            ):
                 raise
         if target_type == "iframe":
             # A frame from another site reports its JavaScript dialogs only with page events on.
             # Without them a dialog it opens (also while loading) is never seen, and a read of
             # that frame waits for an answer the blocked frame never gives.
             self.call("Page.enable", {}, session_id=child_session_id, timeout=_remaining(deadline))
-        self.call(
-            "Runtime.runIfWaitingForDebugger",
-            {},
-            session_id=child_session_id,
-            timeout=_remaining(deadline),
-        )
+        if waiting:
+            self.call(
+                "Runtime.runIfWaitingForDebugger",
+                {},
+                session_id=child_session_id,
+                timeout=_remaining(deadline),
+            )
         with self._lock:
             self._raise_if_unavailable_locked()
             if (
@@ -1192,12 +1344,16 @@ class WebSocketCdpTransport(CdpTransport):
         if not isinstance(child_session_id, str) or not child_session_id:
             raise BrowserSecurityError("Browser detached-target event was invalid.")
         with self._lock:
-            # The browser-level page watcher outlives its initial tab. Keep
-            # that policy for future sibling tabs until the transport closes.
-            if child_session_id != self._page_watch_root:
-                self._interception_policies.pop(child_session_id, None)
-            self._guarded_children.pop(child_session_id, None)
-            self._child_pages.discard(child_session_id)
+            # The browser reports only the target that went away; the frames and workers
+            # attached under it went with it and are forgotten with it.
+            for gone in self._family_locked(child_session_id):
+                # The browser-level page watcher outlives its initial tab. Keep
+                # that policy for future sibling tabs until the transport closes.
+                if gone != self._page_watch_root:
+                    self._interception_policies.pop(gone, None)
+                self._guarded_children.pop(gone, None)
+                self._child_pages.discard(gone)
+                self._attached_parents.pop(gone, None)
 
     def _refuse_answer(self, request_id: int) -> None:
         """Fail one command whose answer was larger than the control limit, unread: the browser
@@ -1287,16 +1443,25 @@ class WebSocketCdpTransport(CdpTransport):
                         isinstance(detached, str) and detached in self._interception_policies
                     )
                     if (
-                        isinstance(detached, str)
-                        and detached in self._interception_policies
+                        guarded
+                        and isinstance(detached, str)
+                        and 0 < len(detached) <= _MAX_SESSION_ID_CHARS
                         and detached not in self._detached_sessions
                     ):
-                        self._detached_sessions.append(detached)
+                        # Also a target whose guard has not started yet (it can end as soon as
+                        # it starts): its guard then finds it gone instead of commanding it.
+                        # The frames and workers attached under it went away with it; the
+                        # browser sends no event of their own for them.
+                        family = self._family_locked(detached)
+                        for gone in family:
+                            if gone not in self._detached_sessions:
+                                self._detached_sessions.append(gone)
+                            self._open_dialogs.pop(gone, None)
                         # Chromium can drop a command reply when its target
-                        # disappears. Wake only this target's callers now;
+                        # disappears. Wake only these targets' callers now;
                         # letting them time out would poison healthy siblings.
                         for request_id, pending in tuple(self._pending.items()):
-                            if pending.session_id == detached:
+                            if pending.session_id in family:
                                 self._pending.pop(request_id)
                                 self._detached_response_ids.append(request_id)
                                 pending.error = BrowserPageUnavailableError(

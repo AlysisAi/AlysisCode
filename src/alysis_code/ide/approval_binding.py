@@ -275,6 +275,7 @@ def _tool_identity(metadata: dict[str, Any]) -> dict[str, str]:
         "mcp_server_id",
         "server_id",
         "mcp_tool_id",
+        "mcp_called_tool",
         "tool_id",
         "custom_tool_id",
         "custom_tool_name",

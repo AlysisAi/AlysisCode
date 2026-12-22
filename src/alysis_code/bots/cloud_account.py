@@ -15,6 +15,10 @@ from ..config import load_persisted_profile_keys
 
 ACCOUNT_ID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 DEVICE_KEY = re.compile(r"slk_[A-Za-z0-9_-]{1,256}")
+# Said by a caller that knows Cloud credits by the usage week. Only such a caller is told that a
+# plan whose Cloud came with weekly credits (the Free plan) has Cloud; any other is answered as
+# before them.
+WEEKLY_CLOUD_CREDITS = {"X-Alysis-Cloud-Credits": "weekly"}
 
 
 class CloudAccessError(RuntimeError):
@@ -23,7 +27,7 @@ class CloudAccessError(RuntimeError):
         super().__init__(status)
 
 
-def discover(key, *, client=None, owl_id=None, manage=False):
+def discover(key, *, client=None, owl_id=None, manage=False, weekly_cloud=False):
     if not isinstance(key, str) or not DEVICE_KEY.fullmatch(key):
         raise CloudAccessError("sign_in_required")
     if owl_id is not None and not re.fullmatch(r"[0-9a-f]{32}", owl_id):
@@ -43,6 +47,7 @@ def discover(key, *, client=None, owl_id=None, manage=False):
                     if owl_id
                     else {}
                 ),
+                **(WEEKLY_CLOUD_CREDITS if weekly_cloud else {}),
             },
             timeout=8,
             follow_redirects=False,
@@ -101,7 +106,8 @@ def desktop_access(
 ):
     try:
         key = key_loader().get(alysis_cloud.PROFILE_KEY)
-        value = discover(key, client=client)
+        # The app this engine ships in states Cloud credits by the usage week.
+        value = discover(key, client=client, weekly_cloud=True)
         # The account's own desktop app, whatever its plan: what each service lets the key do is that
         # service's to say.
         if connect:

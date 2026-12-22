@@ -267,7 +267,7 @@ def test_same_domain_unrelated_url_remains_untrusted_without_provenance(
 
 def test_provenance_graph_is_bounded_and_omits_source_content(tmp_path: Path) -> None:
     store = _store(tmp_path)
-    source_content = "\n".join(f"https://docs.example.com/item-{idx}" for idx in range(80))
+    source_content = "\n".join(f"https://docs.example.com/item-{idx}" for idx in range(300))
     try:
         store.append(
             "tool_result",
@@ -282,8 +282,9 @@ def test_provenance_graph_is_bounded_and_omits_source_content(tmp_path: Path) ->
         graph = artifact["url_provenance_graph"]
         rendered = str(graph)
 
-        assert graph["node_count"] <= 24
-        assert "item-79" not in rendered
+        # A file's links are kept up to the bound for one document, never the whole file.
+        assert graph["node_count"] == 256
+        assert "item-255" in rendered and "item-256" not in rendered
         assert source_content not in rendered
     finally:
         store.close()
@@ -446,5 +447,129 @@ def test_finalization_mode_suppresses_optional_web_recovery(tmp_path: Path, monk
         assert result["error_code"] == "web_fetch_provenance_required"
         assert result["provenance_recovery"]["finalization_suppressed"] is True
         assert result["provenance_recovery"]["automatic_recovery_attempted"] is False
+    finally:
+        store.close()
+
+
+def _fetched(store: SessionStore, url: str, content: str, step: int) -> None:
+    store.append("tool_call", {"name": "web_fetch", "arguments": {"url": url}, "step": step})
+    store.append(
+        "tool_result",
+        {
+            "name": "web_fetch",
+            "step": step,
+            "result": {
+                "url": url,
+                "final_url": url,
+                "status_code": 200,
+                "content_type": "text/plain",
+                "title": "Index",
+                "content": content,
+                "backend": "httpx",
+            },
+        },
+    )
+
+
+def test_every_link_of_a_long_index_page_is_fetchable(tmp_path: Path) -> None:
+    # A documentation index (llms.txt) lists dozens of pages; the ones past the first two dozen
+    # are as much the way on as the first. Titles in several scripts, links in Markdown.
+    titles = ["Ρυθμίσεις", "設定", "Einstellungen", "Settings", "Ajustes"]
+    folders = ["pages", "σελίδες", "ページ", "seiten"]
+    links = [
+        f"https://docs.example.org/{folders[index % len(folders)]}/{index:02d}.md"
+        for index in range(60)
+    ]
+    index = "\n".join(
+        f"- [{titles[number % len(titles)]} {number}]({link}): page {number}"
+        for number, link in enumerate(links)
+    )
+    store = _store(tmp_path)
+    try:
+        store.append("user_message", {"content": "Read https://docs.example.org/llms.txt"})
+        _fetched(store, "https://docs.example.org/llms.txt", index, 1)
+        for link in links:
+            assert store.resolve_web_fetch_url(link)[0] == "fetched_page_link", link
+        assert store.resolve_web_fetch_url("https://docs.example.org/pages/61.md")[0] is None
+    finally:
+        store.close()
+
+
+def test_a_full_graph_makes_room_for_the_newest_page_and_keeps_given_urls(
+    tmp_path: Path,
+) -> None:
+    store = _store(tmp_path)
+    try:
+        given = "https://example.net/asked-for"
+        store.append("user_message", {"content": f"Start at {given}"})
+        old_pages = [f"https://old.example.com/index-{page}" for page in range(3)]
+        for step, page in enumerate(old_pages, start=1):
+            body = " ".join(f"https://old.example.com/p{page[-1]}/{item}" for item in range(200))
+            _fetched(store, page, body, step)
+        newest = " ".join(f"https://new.example.com/doc/{item}" for item in range(200))
+        _fetched(store, "https://new.example.com/index", newest, 9)
+
+        nodes = store.web_research_artifact_payload()["url_provenance_graph"]["nodes"]
+        assert len(nodes) <= 512
+        for item in range(200):
+            link = f"https://new.example.com/doc/{item}"
+            assert store.resolve_web_fetch_url(link) == ("fetched_page_link", link)
+        assert store.resolve_web_fetch_url(given) == ("user_provided", given)
+        # The oldest page's first links gave way; the latest older page kept its links.
+        assert store.resolve_web_fetch_url("https://old.example.com/p0/0")[0] is None
+        assert store.resolve_web_fetch_url("https://old.example.com/p2/199")[0] == (
+            "fetched_page_link"
+        )
+    finally:
+        store.close()
+
+
+def _read_file(store: SessionStore, path: str, content: str) -> None:
+    store.append(
+        "tool_result",
+        {"name": "fs_read", "step": 1, "result": {"path": path, "content": content}},
+    )
+
+
+def test_pages_never_push_out_file_links_or_a_link_a_file_also_gave(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    try:
+        shared = "https://shared.example.com/both"
+        _fetched(store, "https://first.example.com/index", f"See {shared}", 1)
+        # A workspace file lists the same link, and links of its own.
+        file_links = [f"https://files.example.com/{item}" for item in range(100)]
+        _read_file(store, "notes.md", " ".join([shared, *file_links]))
+        for step in range(2, 6):
+            flood = " ".join(f"https://flood{step}.example.com/{item}" for item in range(256))
+            _fetched(store, f"https://flood{step}.example.com/index", flood, step)
+
+        assert store.resolve_web_fetch_url(shared)[0] == "trusted_local_file"
+        for link in file_links:
+            assert store.resolve_web_fetch_url(link)[0] == "trusted_local_file"
+        assert store.resolve_web_fetch_url("https://flood5.example.com/255")[0] == (
+            "fetched_page_link"
+        )
+    finally:
+        store.close()
+
+
+def test_a_page_never_pushes_out_its_own_first_links(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    try:
+        # Links that stay take most of the graph, so the page's links don't all fit.
+        _read_file(store, "a.md", " ".join(f"https://a.example.com/{item}" for item in range(256)))
+        _read_file(store, "b.md", " ".join(f"https://b.example.com/{item}" for item in range(100)))
+        index = " ".join(f"https://docs.example.com/page/{item}" for item in range(256))
+        _fetched(store, "https://docs.example.com/index", index, 1)
+
+        nodes = store.web_research_artifact_payload()["url_provenance_graph"]["nodes"]
+        assert len(nodes) == 512
+        kept = [
+            item
+            for item in range(256)
+            if store.resolve_web_fetch_url(f"https://docs.example.com/page/{item}")[0]
+        ]
+        # The page's links fill the room left in order, from its first.
+        assert kept == list(range(512 - 356))
     finally:
         store.close()

@@ -92,6 +92,15 @@ def internal_owl_tool(payload: Mapping[str, Any]) -> bool:
     )
 
 
+def shown_owl_step(name: str) -> bool:
+    """Whether a call shows in an owl's turn as a step of its own (acp/owl_turn.py start_step):
+    not its internal tools (its notes, its tool search, its chat messages) and not a plan."""
+    return (
+        not internal_owl_tool({"name": name})
+        and tool_activity(call_id="", name=name).kind != "plan"
+    )
+
+
 class SessionUpdates:
     def __init__(
         self, workspace: Path, *, checked_answers: bool = False, deferred_answers: bool = False

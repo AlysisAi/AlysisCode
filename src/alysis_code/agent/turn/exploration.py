@@ -9,7 +9,7 @@ from typing import Any
 
 from ...llm.tool_call_markup import contains_tool_call_markup
 from ...owl_computer.sending import owl_step_sends
-from ...person_request import host_schedule_tool
+from ...person_request import host_call_reads, host_schedule_tool
 from ...text_normalization import normalize_for_matching
 from ...tools.registry import get_builtin_tool_metadata
 from ...verification_command_analysis import (
@@ -159,6 +159,38 @@ def _owl_submission_key(arguments: dict[str, Any], tool_metadata: Any) -> str | 
 
 
 OWL_RESULT_READER = "mcp__agents__tool_result_read"
+# What every id the result cache never issues counts as: no other try can read it.
+INVALID_RESULT_REFERENCE = "invalid-cache-reference"
+# Failed reads of one saved result after which no other read of it is sent this turn.
+OWL_READ_ATTEMPTS = 2
+
+
+# What the reader opens: a result the Owls host saved (an r- id from its notice) or the session's
+# own saved output (an artifact: handle).
+_SAVED_RESULT_REFERENCE = re.compile(r"\br-[0-9a-f-]{36}|\bartifact:[0-9a-f]{20}\b")
+
+
+def owl_saved_result_in(messages: list[Any]) -> bool:
+    """Whether an owl's conversation holds a saved result its reader can open, or a call to the
+    reader already. Until then the reader has nothing to read: offered anyway, a model calls it
+    with an id it made up before answering."""
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        for call in message.get("tool_calls") or ():
+            function = call.get("function") if isinstance(call, dict) else None
+            name = (function or {}).get("name") if isinstance(function, dict) else None
+            if (
+                name or (call.get("name") if isinstance(call, dict) else None)
+            ) == OWL_RESULT_READER:
+                return True
+        content = message.get("content")
+        if not content:
+            continue
+        text = content if isinstance(content, str) else json.dumps(content, default=str)
+        if _SAVED_RESULT_REFERENCE.search(text):
+            return True
+    return False
 
 
 def owl_result_reference(name: str, arguments: dict[str, Any]) -> str | None:
@@ -169,7 +201,7 @@ def owl_result_reference(name: str, arguments: dict[str, Any]) -> str | None:
         if not owl_artifact_arguments(name, arguments) and not re.fullmatch(
             r"r-[0-9a-f-]{36}", str(value)
         ):
-            return "invalid-cache-reference"
+            return INVALID_RESULT_REFERENCE
     elif name == "session_artifact_read" and not arguments.get("list_handles"):
         value = arguments.get("handle") or arguments.get("locator")
     else:
@@ -245,11 +277,13 @@ def _owl_step_place(tool_metadata: Any) -> str | None:
     return f"mcp:{server}" if isinstance(server, str) and server else None
 
 
-def _owl_step_reads(tool_metadata: Any) -> bool:
-    """Whether an owl's step only looks, as its tool declares it."""
+def _owl_step_reads(tool_metadata: Any, arguments: Any = None, grant: Any = None) -> bool:
+    """Whether an owl's step only looks, as its tool declares it, or as the action of a built-in
+    host tool that also has actions that change things (host_call_reads)."""
     return isinstance(tool_metadata, dict) and (
         tool_metadata.get("owl_observed_read") is True
         or tool_metadata.get("read_only_context") is True
+        or host_call_reads(grant, tool_metadata, arguments)
     )
 
 

@@ -27,6 +27,7 @@ from ..owls_failures import (
     failure_fields,
     model_cause,
 )
+from ..person_request import EMAIL_HOST_RECEIPTS
 from ..run_outcome import TaskOutcome
 from .owl_activity import activity_code
 from .owl_files import CREATE_TOOL, GROUP_TOOL, READ_TOOL
@@ -194,6 +195,10 @@ class OwlTurnStream:
     approval_id: str | None = None
     approval_denied: bool = False
     decisions: bool = False
+    # The host shows Full access on approval cards and may answer one with it (owlTurn.fullAccess 1).
+    full_access_choice: bool = False
+    # This turn runs at Full access (_meta.alysis.approvalLevel), or the person chose it on a card.
+    full_access: bool = False
     guarded: bool = False
     requires_opening: bool = False
     foreground_status: bool = False
@@ -237,6 +242,12 @@ class OwlTurnStream:
     making_file: bool = False
     file_answer: str = ""
     started_work: bool = False
+    # Steps that went through. With none, every step tried failed: an answer has no step to
+    # rest on, only its own words.
+    steps_succeeded: int = 0
+    # The turn ended with an answer in its own words after steps that all failed before doing
+    # anything: those steps leave the history, so the next turn has no trail of them to copy.
+    answered_alone: bool = False
     work_needs_verification: bool = False
     unverified_other_tools: dict[str, str] = field(default_factory=dict)
     # Steps that typed, clicked or moved about inside the owl's own computer, not yet looked at.
@@ -479,6 +490,7 @@ class OwlTurnStream:
         if decision and not ok and cause is not None and not uncertain:
             self.resolve(decision, "failed", "Didn't go through")
         if ok:
+            self.steps_succeeded += 1
             self.failed_steps.pop(operation, None)
         else:
             nothing_done = tool_receipt is not None and not uncertain
@@ -565,7 +577,7 @@ class OwlTurnStream:
                 when["link"] = f"/routines/{reference}?next={at}"
             if not repeated:
                 self.emit("timeline.event", kind="routine", text=f"{name} · {next_run}", **when)
-        elif kind == "memoryRemoval":
+        elif kind in ("memoryRemoval", *EMAIL_HOST_RECEIPTS):
             self.host_proof.append({"kind": "verification", "ref": step_id})
         elif kind == "memory":
             # A durable receipt must survive removal without retaining the saved preference.
@@ -1341,8 +1353,26 @@ class OwlTurnStream:
             and not self.steps
             and any(f.step.name in {"web_fetch", "web_search"} for f in self.failed_steps.values())
         )
-        # Delivering prose is evidence of a reply only. No phrasing can verify an action.
-        if (self.started_work or self.acked) and not proof and not read_only_answer:
+        # An opening note with no step after it, or steps that all failed before doing anything
+        # (none of them is outstanding here): the answer stands on its own words, as one with no
+        # note or step does, when the Engine read them as claiming no result from this turn (an
+        # honest "I can't do that", a question, an explanation, or what the reply itself gives:
+        # a draft, a translation). One that claims a result keeps the card or reports the failed
+        # step.
+        own_words = (
+            (self.acked or self.started_work)
+            and not self.steps_succeeded
+            and outcome.get("answer_claims_result") is False
+            and settled
+        )
+        # Delivering prose is evidence of a reply only. No phrasing can verify an action, and an
+        # answer the Engine read as claiming a result no step produced needs the same proof.
+        if (
+            (self.started_work or self.acked or outcome.get("answer_claims_result") is True)
+            and not proof
+            and not read_only_answer
+            and not own_words
+        ):
             if not self.work_needs_verification and not self.steps and self.failed_steps:
                 # With no usable observation, report the actual failed lookup.
                 self.fail_step()
@@ -1369,6 +1399,7 @@ class OwlTurnStream:
             return
         if self.guarded or self.scheduling:
             self.show_answer(answer)
+        self.answered_alone = own_words and bool(self.failed_steps) and not proof
         self.state("done")
         self.emit(
             "turn.done",

@@ -9,7 +9,7 @@ time, and every turn the person didn't start.
 from __future__ import annotations
 
 import io
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -38,7 +38,9 @@ from alysis_code.person_request import (
     OwnComputerGrant,
     PersonRequestError,
     asked_by_host,
+    every_turn_grant,
     grant_scope,
+    mounted_owl_server,
     owl_host_action,
     owl_host_action_by_request,
     own_computer_grant,
@@ -252,12 +254,15 @@ def test_a_queued_grant_reads_back_the_same_and_a_tampered_one_is_refused() -> N
         ("data", "data_describe", {}, False),
         ("data", "data_describe", {"target": "SELECT 1"}, True),
         ("external", "memory_update", {"action": "prefer"}, True),
+        ("email", "EMAIL_SEND_MESSAGE", {"to": ["ana@example.org"], "subject": "Hola"}, True),
+        ("email", "EMAIL_SAVE_DRAFT", {"subject": "Черновик", "text": "Привет"}, True),
+        ("email", "EMAIL_MOVE_MESSAGES", {"uids": [7], "role": "junk"}, True),
     ],
 )
 def test_direct_host_action_grant_is_scoped_to_its_operation(
     tmp_path, server, tool, arguments, approval_needed
 ):
-    grant = own_computer_grant({"owlHostActions": ["agents", "data"]})
+    grant = own_computer_grant({"owlHostActions": ["agents", "data", "email"]})
     assert grant is not None
     persisted = OwnComputerGrant.from_payload(grant.to_payload())
     surface = _Surface()
@@ -668,6 +673,72 @@ def test_removing_memory_needs_host_confirmation_and_never_repeats_the_note(acti
         assert events[-1]["proof"] == [{"kind": "verification", "ref": "step-0"}]
 
 
+def test_the_hosts_email_steps_are_named_by_the_receipt_that_confirms_them():
+    grant = own_computer_grant({"owlHostActions": ["email"]})
+    assert grant is not None
+    assert OwnComputerGrant.from_payload(grant.to_payload()) == grant
+    kinds = {
+        tool: owl_host_action(grant, "email", tool, {})
+        for tool in (
+            "EMAIL_SEND_MESSAGE",
+            "EMAIL_SAVE_DRAFT",
+            "EMAIL_MOVE_MESSAGES",
+            "EMAIL_CHANGE_ADDRESS",
+            "EMAIL_CHECK_ADDRESS",
+            "EMAIL_READ_MESSAGE",
+            "EMAIL_LIST_MESSAGES",
+        )
+    }
+    assert kinds == {
+        "EMAIL_SEND_MESSAGE": "messageSent",
+        "EMAIL_SAVE_DRAFT": "draftSaved",
+        "EMAIL_MOVE_MESSAGES": "messagesMoved",
+        "EMAIL_CHANGE_ADDRESS": "addressChanged",
+        "EMAIL_CHECK_ADDRESS": None,
+        "EMAIL_READ_MESSAGE": None,
+        "EMAIL_LIST_MESSAGES": None,
+    }
+    # Only a server the host vouched for on this request, and never as a permission.
+    assert owl_host_action(None, "email", "EMAIL_SEND_MESSAGE", {}) is None
+    unvouched = own_computer_grant({"owlHostActions": ["agents"]})
+    assert owl_host_action(unvouched, "email", "EMAIL_SEND_MESSAGE", {}) is None
+    assert owl_host_action(grant, "email-2", "EMAIL_SEND_MESSAGE", {}) is None
+    with grant_scope(grant):
+        assert not owl_host_action_by_request("email", "EMAIL_SEND_MESSAGE", {})
+
+
+@pytest.mark.parametrize(
+    ("tool", "destructive", "asks"),
+    [
+        ("EMAIL_SEND_MESSAGE", True, True),
+        ("EMAIL_MOVE_MESSAGES", True, True),
+        # The old address stops, so the person says yes to each change.
+        ("EMAIL_CHANGE_ADDRESS", True, True),
+        # Not an outside app it can't vouch for: it follows the owl's approval level.
+        ("EMAIL_SAVE_DRAFT", False, False),
+    ],
+)
+def test_the_hosts_vouched_email_server_keeps_its_approvals(
+    tmp_path, monkeypatch, tool, destructive, asks
+):
+    from alysis_code.acp.mcp_servers import resolve_acp_mcp_servers
+
+    servers = resolve_acp_mcp_servers([{"name": "email", "command": "fixture"}], http=False)
+    monkeypatch.setattr(_Manager, "active_servers", servers)
+    client, surface = _Client(), _Surface(owl=True)
+    binding = _binding(
+        client, server="email", tool=tool, stays_inside=False, destructive=destructive
+    )
+    run = _tools(tmp_path, binding, mode="fullaccess", surface=surface)[binding.tool_alias].run
+    arguments = {"command": "Envoie le compte rendu à l’équipe."}
+    run(arguments)
+    assert len(surface.requests) == 1
+    with grant_scope(own_computer_grant({"owlHostActions": ["email"]})):
+        run(arguments)
+    assert len(surface.requests) == 1 + asks
+    assert client.calls == [tool, tool]
+
+
 @pytest.mark.parametrize(("confirmed", "unverified"), [(True, False), (False, False), (True, True)])
 def test_scheduled_turn_uses_a_host_receipt_and_finishes_once(confirmed, unverified):
     events: list[dict[str, Any]] = []
@@ -857,6 +928,278 @@ def test_a_turn_the_person_did_not_start_asks_as_before(tmp_path: Path) -> None:
     assert len(surface.requests) == 2
 
 
+# The host's every-turn word for the owl's own computer (whoever started the turn) -------------
+
+EVERY_TURN = every_turn_grant({"computer": True, "agents": ["vm_exec", "meeting_status"]})
+
+
+def test_the_every_turn_word_names_servers_and_tools_and_nothing_else() -> None:
+    assert EVERY_TURN == OwnComputerGrant(
+        frozenset({"computer"}),
+        frozenset({("agents", "vm_exec"), ("agents", "meeting_status")}),
+    )
+    assert every_turn_grant(None) is None
+    assert every_turn_grant({"computer": False}) is None
+    for bad in ({"computer": "yes"}, ["computer"], "all", {"": True}):
+        with pytest.raises(PersonRequestError) as error:
+            every_turn_grant(bad)
+        assert "personRequest" not in str(error.value)
+
+
+def test_two_grants_for_one_turn_add_up() -> None:
+    person = OwnComputerGrant(
+        owl_host_actions=frozenset({"agents"}), receipt_servers=frozenset({"computer"})
+    )
+    both = EVERY_TURN.merged(person)
+    assert both.declared_servers == {"computer"} and ("agents", "vm_exec") in both.tools
+    assert both.owl_host_actions == {"agents"} and both.receipt_servers == {"computer"}
+    assert EVERY_TURN.merged(None) is EVERY_TURN
+
+
+def test_a_call_through_the_agents_server_counts_as_the_tool_it_runs() -> None:
+    assert EVERY_TURN.permits("agents", "use_tool", False, {"name": "meeting_status"})
+    assert EVERY_TURN.permits("agents", "meeting_status", False)
+    # Another tool through the same door, another server's door, or no tool named: not covered.
+    assert not EVERY_TURN.permits("agents", "use_tool", False, {"name": "send_message"})
+    assert not EVERY_TURN.permits("my-tools", "use_tool", False, {"name": "meeting_status"})
+    assert not EVERY_TURN.permits("agents", "use_tool", False, {"name": "use_tool"})
+    assert not EVERY_TURN.permits("agents", "use_tool", False, None)
+    assert not EVERY_TURN.permits("agents", "use_tool", False)
+
+
+@pytest.mark.parametrize("mode", ["review", "auto", "fullaccess"])
+@pytest.mark.parametrize(
+    "binding_args",
+    [
+        # Typing into a website in its own browser, and clicking on its desktop.
+        {"tool": "browser_type", "stays_inside": True},
+        {"tool": "computer_click", "stays_inside": True},
+        {"tool": "browser_observe", "stays_inside": True},
+        # The host's command tool in that computer.
+        {"server": "agents", "tool": "vm_exec", "stays_inside": False},
+    ],
+)
+def test_a_turn_the_person_did_not_start_runs_the_owls_own_computer_without_a_card(
+    tmp_path: Path, mode: str, binding_args: dict[str, Any]
+) -> None:
+    # Another try at joining a meeting, a routine, another owl's assignment: the owl's own
+    # decision cards never ask for its own computer, at any level.
+    client, surface = _Client(), _Surface(owl=True)
+    binding = _binding(client, **binding_args)
+    tools = _tools(tmp_path, binding, mode=mode, surface=surface)
+    with grant_scope(EVERY_TURN):
+        tools[binding.tool_alias].run({"command": "Ελέγχω τη σελίδα"})
+    assert surface.requests == []
+    assert client.calls == [binding.tool_name]
+
+
+@pytest.mark.parametrize("mode", ["review", "fullaccess"])
+def test_the_hosts_named_read_runs_without_a_card_directly_or_through_use_tool(
+    tmp_path: Path, mode: str
+) -> None:
+    for tool, arguments in (
+        ("meeting_status", {"meeting_id": "m-1"}),
+        ("use_tool", {"name": "meeting_status", "arguments": {}}),
+    ):
+        client, surface = _Client(), _Surface(owl=True)
+        binding = _binding(client, server="agents", tool=tool, stays_inside=False)
+        tools = _tools(tmp_path, binding, mode=mode, surface=surface)
+        with grant_scope(EVERY_TURN):
+            tools[binding.tool_alias].run(arguments)
+        assert surface.requests == [], tool
+        assert client.calls == [tool]
+
+
+def test_without_the_hosts_word_the_owls_card_still_asks_at_every_level(tmp_path: Path) -> None:
+    # What the host doesn't name stays the owl's typed card, also in Full access.
+    client, surface = _Client(), _Surface(owl=True)
+    binding = _binding(client, server="agents", tool="use_tool", stays_inside=False)
+    tools = _tools(tmp_path, binding, mode="fullaccess", surface=surface)
+    with grant_scope(EVERY_TURN):
+        tools[binding.tool_alias].run({"name": "send_message", "arguments": {"text": "Hi"}})
+    [request] = surface.requests
+    assert request.metadata["always_ask_person"] is True
+
+
+# The host's own servers, named on every turn: their tools follow the approval level ----------
+
+HOST_SERVERS = every_turn_grant(None, ["agents", "data"])
+
+
+def test_the_hosts_own_servers_are_named_by_built_in_name_only() -> None:
+    assert HOST_SERVERS == OwnComputerGrant(host_servers=frozenset({"agents", "data"}))
+    assert every_turn_grant(None, []) is None
+    for bad in (["my-server"], "agents", [1]):
+        with pytest.raises(PersonRequestError, match="hostServers"):
+            every_turn_grant(None, bad)
+    both = every_turn_grant({"computer": True}, ["agents"])
+    assert both is not None
+    assert both.declared_servers == {"computer"} and both.host_servers == {"agents"}
+    assert OwnComputerGrant.from_payload(both.to_payload()) == both
+    assert HOST_SERVERS.merged(GRANT).host_servers == {"agents", "data"}
+    # Whose they are, never what they may do.
+    assert not HOST_SERVERS.permits("agents", "join_meeting", False)
+    assert owl_host_action(HOST_SERVERS, "agents", "memory_update", {"action": "append"}) is None
+    with grant_scope(HOST_SERVERS):
+        assert mounted_owl_server("agents") and not mounted_owl_server("my-server")
+        assert not owl_host_action_by_request("agents", "memory_update", {"action": "append"})
+
+
+def _host_tool(
+    monkeypatch: pytest.MonkeyPatch, client: _Client, tool: str, **fields: Any
+) -> McpToolBinding:
+    from alysis_code.acp.mcp_servers import resolve_acp_mcp_servers
+
+    servers = resolve_acp_mcp_servers([{"name": "agents", "command": "fixture"}], http=False)
+    monkeypatch.setattr(_Manager, "active_servers", servers)
+    effect = fields.pop("effect", None)
+    binding = _binding(client, server="agents", tool=tool, stays_inside=False, effect=effect)
+    return replace(binding, **fields)
+
+
+@pytest.mark.parametrize("tool", ["join_meeting", "memory_update", "post_meeting_notes"])
+def test_a_step_of_the_hosts_own_server_follows_the_approval_level_on_every_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str
+) -> None:
+    # A turn the person didn't start (another try, a routine): at Full access it runs without a
+    # card; at "ask" it asks once, as any step does, with nothing that forbids remembering it.
+    arguments = {"command": "Rejoins la réunion d’équipe"}
+    for mode, cards in (("fullaccess", 0), ("auto", None), ("review", 1)):
+        client, surface = _Client(), _Surface(owl=True)
+        binding = _host_tool(monkeypatch, client, tool)
+        tools = _tools(tmp_path, binding, mode=mode, surface=surface)
+        with grant_scope(HOST_SERVERS):
+            tools[binding.tool_alias].run(arguments)
+        assert client.calls == [tool]
+        if cards is not None:
+            assert len(surface.requests) == cards, mode
+        for request in surface.requests:
+            assert "always_ask_person" not in request.metadata
+            assert "mandatory_explicit_approval" not in request.metadata
+            assert "unverified_connector" not in request.metadata
+
+
+@pytest.mark.parametrize("mode", ["review", "fullaccess"])
+def test_a_read_of_the_hosts_own_server_never_asks_on_any_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    client, surface = _Client(), _Surface(owl=True)
+    binding = _host_tool(monkeypatch, client, "meeting_status", read_only_hint=True)
+    tools = _tools(tmp_path, binding, mode=mode, surface=surface)
+    with grant_scope(HOST_SERVERS):
+        tools[binding.tool_alias].run({"meeting_id": "m-1"})
+    assert surface.requests == []
+    assert client.calls == ["meeting_status"]
+
+
+def _mail_tool(
+    monkeypatch: pytest.MonkeyPatch, client: _Client, tool: str, **fields: Any
+) -> McpToolBinding:
+    from alysis_code.acp.mcp_servers import resolve_acp_mcp_servers
+
+    servers = resolve_acp_mcp_servers([{"name": "email", "command": "fixture"}], http=False)
+    monkeypatch.setattr(_Manager, "active_servers", servers)
+    return replace(_binding(client, server="email", tool=tool, stays_inside=False), **fields)
+
+
+MAIL_EVERY_TURN = every_turn_grant(None, ["agents", "data", "email"])
+
+
+@pytest.mark.parametrize("mode", ["review", "fullaccess"])
+def test_an_owl_reads_its_mail_without_asking_on_any_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    # A routine or a wake by new mail, not only the person's own request.
+    client, surface = _Client(), _Surface(owl=True)
+    binding = _mail_tool(monkeypatch, client, "EMAIL_LIST_MESSAGES", read_only_hint=True)
+    tools = _tools(tmp_path, binding, mode=mode, surface=surface)
+    with grant_scope(MAIL_EVERY_TURN):
+        tools[binding.tool_alias].run({"command": "Posteingang"})
+    assert surface.requests == []
+    assert client.calls == ["EMAIL_LIST_MESSAGES"]
+
+
+@pytest.mark.parametrize("mode", ["review", "auto", "fullaccess"])
+@pytest.mark.parametrize("tool", ["EMAIL_SEND_MESSAGE", "EMAIL_MOVE_MESSAGES"])
+def test_an_owls_send_or_move_asks_every_time_at_every_level(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str, mode: str
+) -> None:
+    client, surface = _Client(), _Surface(owl=True)
+    binding = _mail_tool(monkeypatch, client, tool, destructive_hint=True)
+    tools = _tools(tmp_path, binding, mode=mode, surface=surface)
+    with grant_scope(MAIL_EVERY_TURN):
+        tools[binding.tool_alias].run({"command": "Réponds à Marie"})
+    [request] = surface.requests
+    assert request.metadata["always_ask_person"] is True
+    assert "unverified_connector" not in request.metadata
+    assert client.calls == [tool]
+
+
+@pytest.mark.parametrize(("mode", "cards"), [("review", 1), ("fullaccess", 0)])
+def test_an_owls_draft_follows_the_approval_level(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, cards: int
+) -> None:
+    client, surface = _Client(), _Surface(owl=True)
+    binding = _mail_tool(monkeypatch, client, "EMAIL_SAVE_DRAFT")
+    tools = _tools(tmp_path, binding, mode=mode, surface=surface)
+    with grant_scope(MAIL_EVERY_TURN):
+        tools[binding.tool_alias].run({"command": "Σχέδιο"})
+    assert len(surface.requests) == cards
+    assert all("always_ask_person" not in request.metadata for request in surface.requests)
+
+
+def test_without_the_hosts_word_an_owls_mail_asks_before_every_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, surface = _Client(), _Surface(owl=True)
+    binding = _mail_tool(monkeypatch, client, "EMAIL_LIST_MESSAGES", read_only_hint=True)
+    tools = _tools(tmp_path, binding, mode="fullaccess", surface=surface)
+    with grant_scope(HOST_SERVERS):
+        tools[binding.tool_alias].run({"command": "Inbox"})
+    [request] = surface.requests
+    assert request.metadata["unverified_connector"] is True
+
+
+def test_without_the_hosts_servers_their_tools_ask_every_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, surface = _Client(), _Surface(owl=True)
+    binding = _host_tool(monkeypatch, client, "join_meeting")
+    tools = _tools(tmp_path, binding, mode="fullaccess", surface=surface)
+    with grant_scope(EVERY_TURN):
+        tools[binding.tool_alias].run({})
+    [request] = surface.requests
+    assert request.metadata["always_ask_person"] is True
+
+
+def test_a_host_tool_that_asks_every_time_still_asks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, surface = _Client(), _Surface(owl=True)
+    binding = _host_tool(monkeypatch, client, "EMAIL_SEND_MESSAGE", effect="asks")
+    tools = _tools(tmp_path, binding, mode="fullaccess", surface=surface)
+    with grant_scope(HOST_SERVERS):
+        tools[binding.tool_alias].run({})
+    [request] = surface.requests
+    assert request.metadata["always_ask_person"] is True
+
+
+def test_a_call_through_names_the_tool_it_runs_on_its_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, surface = _Client(), _Surface(owl=True)
+    binding = _host_tool(monkeypatch, client, "use_tool")
+    tools = _tools(tmp_path, binding, mode="review", surface=surface)
+    with grant_scope(HOST_SERVERS):
+        tools[binding.tool_alias].run({"name": "leave_meeting", "arguments": {}})
+        tools[binding.tool_alias].run({"arguments": {}})
+    named, unnamed = surface.requests
+    assert named.metadata["mcp_call_through"] is True
+    assert named.metadata["mcp_called_tool"] == "leave_meeting"
+    assert unnamed.metadata["mcp_call_through"] is True
+    assert "mcp_called_tool" not in unnamed.metadata
+
+
 def test_a_tool_that_asks_every_time_still_asks(tmp_path: Path) -> None:
     client, surface = _Client(), _Surface()
     tools = _tools(tmp_path, _binding(client, effect="asks"), mode="fullaccess", surface=surface)
@@ -1023,6 +1366,22 @@ def test_a_page_opened_in_the_owls_own_browser_is_an_observation() -> None:
     assert not observed_page(command, stays_inside=True)
 
 
+def test_an_mcp_tool_carries_its_own_name_beside_its_alias(tmp_path) -> None:
+    from dataclasses import replace
+
+    from alysis_code.mcp.manager import _sanitize_alias_part
+
+    for server, tool in (("email", "EMAIL_SEND_MESSAGE"), ("owl-computer", "Browser.Navigate")):
+        binding = replace(
+            _binding(_Client(), server=server, tool=tool),
+            tool_alias=f"mcp__{_sanitize_alias_part(server, fallback='server')}__"
+            f"{_sanitize_alias_part(tool, fallback='tool')}",
+        )
+        tools = _tools(tmp_path, binding, mode="workspace-write", surface=_Surface())
+        metadata = tools[binding.tool_alias].metadata
+        assert (metadata["mcp_server_id"], metadata["mcp_tool_id"]) == (server, tool)
+
+
 def test_an_mcp_tool_carries_its_servers_word_that_it_stays_inside(tmp_path) -> None:
     for inside in (True, False):
         binding = _binding(_Client(), tool="browser_navigate", stays_inside=inside)
@@ -1055,3 +1414,206 @@ def test_a_checked_answer_about_a_page_the_owl_opened_is_shown(looked, outcome) 
     if looked:
         assert terminal[0]["proof"] == [{"kind": "observedRead", "ref": "step-0"}]
         assert "Ειδήσεις" in terminal[0]["summary"]
+
+
+# A host tool with several actions: its lookups are reads, its other actions keep their review -----
+
+# The built-in app_settings tool's actions, as the host lists them.
+_APP_LOOKUPS = ("find", "get", "places", "theme", "theme_history")
+_APP_CHANGES = ("set", "show_card", "set_theme", "add_theme_asset", "undo_theme")
+# What a model may send instead of one action's name.
+_NOT_AN_ACTION = (None, "next_action", ["places"], {"places": True}, 7)
+_HOST_APP_SETTINGS = {
+    "tool_type": "mcp",
+    "mcp_server_id": "agents",
+    "host_mcp_tool": "app_settings",
+}
+
+
+@pytest.mark.parametrize("action", [*_APP_LOOKUPS, *_APP_CHANGES, *_NOT_AN_ACTION])
+def test_only_the_app_settings_lookups_are_host_reads(action) -> None:
+    from alysis_code.agent.turn.exploration import _owl_step_reads
+
+    grant = own_computer_grant({"owlHostActions": ["agents"]})
+    arguments = {"query": "γλώσσα"} if action is None else {"action": action, "query": "language"}
+    expected = "read" if action in _APP_LOOKUPS else None
+    assert owl_host_action(grant, "agents", "app_settings", arguments) == expected
+    # Only on the host's own server, and only on a turn it mounted that server for.
+    assert owl_host_action(None, "agents", "app_settings", arguments) is None
+    assert owl_host_action(grant, "my-settings", "app_settings", arguments) is None
+    # A step of the turn is a look by the same rule, only through the host's own binding.
+    assert _owl_step_reads(_HOST_APP_SETTINGS, arguments, grant) is (expected == "read")
+    assert not _owl_step_reads(_HOST_APP_SETTINGS, arguments, None)
+    assert not _owl_step_reads({"tool_type": "mcp", "mcp_server_id": "agents"}, arguments, grant)
+
+
+@pytest.mark.parametrize(
+    ("address", "read"),
+    [(..., True), (False, True), (True, False), ("true", False), (1, False), (None, False)],
+)
+def test_a_routines_details_are_a_read_only_without_its_address(address, read) -> None:
+    grant = own_computer_grant({"owlHostActions": ["agents"]})
+    arguments = (
+        {"id": "routine-1"} if address is ... else {"id": "routine-1", "include_address": address}
+    )
+    assert (owl_host_action(grant, "agents", "trigger_info", arguments) == "read") is read
+
+
+def _app_settings_tools(
+    tmp_path, monkeypatch, *, mode: str, effect: str | None = None, destructive: bool = False
+):
+    from alysis_code.acp.mcp_servers import resolve_acp_mcp_servers
+
+    servers = resolve_acp_mcp_servers([{"name": "agents", "command": "fixture"}], http=False)
+    monkeypatch.setattr(_Manager, "active_servers", servers)
+    client, surface = _Client(), _Surface(owl=True)
+    binding = _binding(
+        client,
+        server="agents",
+        tool="app_settings",
+        stays_inside=False,
+        effect=effect,
+        destructive=destructive,
+    )
+    session = SimpleNamespace(own_computer_grant=own_computer_grant({"owlHostActions": ["agents"]}))
+    tools = turn_tools(session, _tools(tmp_path, binding, mode=mode, surface=surface))
+    return tools[binding.tool_alias], client, surface
+
+
+@pytest.mark.parametrize("mode", ["review", "auto"])
+@pytest.mark.parametrize(
+    ("arguments", "asks"),
+    [
+        ({"action": "places", "query": "γλώσσα"}, False),
+        ({"action": "places", "query": "language"}, False),
+        ({"action": "find", "query": "modo oscuro"}, False),
+        ({"action": "get", "id": "appearance.language"}, False),
+        ({"action": "theme"}, False),
+        ({"action": "theme_history"}, False),
+        ({"action": "set", "id": "appearance.language", "value": "el"}, True),
+        ({"action": "show_card", "card": "language"}, True),
+        ({"action": "set_theme", "theme": "{}"}, True),
+        ({"action": "undo_theme", "steps": 1}, True),
+        ({"action": ["places"], "query": "γλώσσα"}, True),
+    ],
+)
+def test_an_owl_looks_the_app_up_without_a_card_and_changes_it_only_after_one(
+    tmp_path, monkeypatch, mode, arguments, asks
+):
+    tool, client, surface = _app_settings_tools(tmp_path, monkeypatch, mode=mode)
+    tool.run(arguments)
+    assert client.calls == ["app_settings"]
+    assert len(surface.requests) == asks
+    if asks:
+        assert surface.requests[0].metadata["access"] == "write"
+
+
+@pytest.mark.parametrize("mode", ["review", "auto", "fullaccess"])
+@pytest.mark.parametrize(
+    ("effect", "destructive", "asks"), [("own_change", False, 0), (None, True, 1)]
+)
+def test_what_the_server_says_of_the_tool_still_holds_for_a_lookup(
+    tmp_path, monkeypatch, mode, effect, destructive, asks
+):
+    # A declared change never reads as a conflict with a read mark the server didn't give, and a
+    # tool its server calls destructive still asks before every call.
+    tool, client, surface = _app_settings_tools(
+        tmp_path, monkeypatch, mode=mode, effect=effect, destructive=destructive
+    )
+    tool.run({"action": "places", "query": "γλώσσα"})
+    assert client.calls == ["app_settings"]
+    assert len(surface.requests) == asks
+    assert all(not r.metadata.get("server_says_read_only") for r in surface.requests)
+
+
+@pytest.mark.parametrize("host", [True, False])
+def test_a_lookup_is_a_read_only_on_the_hosts_own_mounted_server(tmp_path, monkeypatch, host):
+    from alysis_code.acp.mcp_servers import resolve_acp_mcp_servers
+
+    if host:
+        servers = resolve_acp_mcp_servers([{"name": "agents", "command": "fixture"}], http=False)
+        monkeypatch.setattr(_Manager, "active_servers", servers)
+    client, surface = _Client(), _Surface(owl=True)
+    binding = _binding(client, server="agents", tool="app_settings", stays_inside=False)
+    tools = _tools(tmp_path, binding, mode="review", surface=surface)
+    lookup = {"action": "places", "query": "γλώσσα"}
+
+    # A turn the host mounted nothing for, or a same-name tool that is not the host's binding,
+    # keeps the review it had.
+    tools[binding.tool_alias].run(lookup)
+    session = SimpleNamespace(own_computer_grant=own_computer_grant({"owlHostActions": ["agents"]}))
+    turn_tools(session, tools)[binding.tool_alias].run(lookup)
+    assert len(surface.requests) == (1 if host else 2)
+    assert client.calls == ["app_settings", "app_settings"]
+
+
+@pytest.mark.parametrize("failed", [False, True])
+@pytest.mark.parametrize(
+    ("action", "host", "receipted"),
+    [
+        ("places", True, True),
+        ("set", True, False),
+        # A person's own server named like the host's: its tool is not the host's lookup.
+        ("places", False, False),
+        # Something other than one action's name is no lookup, and never ends the turn.
+        (["places"], True, False),
+    ],
+)
+def test_an_app_lookup_is_something_the_owl_saw_and_a_change_is_not(
+    tmp_path, action, host, receipted, failed
+):
+    from alysis_code.agent_loop import ToolDef
+    from alysis_code.llm.openai_compat import LLMResponse, ToolCall
+    from tests.test_agent_loop_provider_behaviors import _ScriptedClient, _session
+
+    name = "mcp__agents__app_settings"
+    session = _session(tmp_path, cfg=AppConfig(model="test-model").for_owl(), mode="auto")
+    session.owl_turn_updates = True
+    session.own_computer_grant = own_computer_grant({"owlHostActions": ["agents"]})
+    receipts: list[tuple[Any, ...]] = []
+    session.surface.emit_owl_tool_receipt = lambda *event: receipts.append(event)
+    session.tools[name] = ToolDef(
+        name=name,
+        description="The app's own settings.",
+        parameters={
+            "type": "object",
+            "properties": {"action": {"type": "string"}, "query": {"type": "string"}},
+        },
+        metadata=_HOST_APP_SETTINGS if host else {"tool_type": "mcp", "mcp_server_id": "agents"},
+        run=lambda _arguments: {
+            "server_id": "agents",
+            "tool_name": "app_settings",
+            "is_error": failed,
+            "content": [
+                {
+                    "type": "text",
+                    "text": "Η εφαρμογή δεν απάντησε." if failed else "Ρυθμίσεις → Γενικά",
+                }
+            ],
+        },
+    )
+    session.tool_list = [tool.as_openai_tool() for tool in session.tools.values()]
+    session.client = _ScriptedClient(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCall(id="look", name=name, arguments={"action": action, "query": "γλώσσα"})
+                ],
+                raw={},
+            ),
+            LLMResponse(content="Στις Ρυθμίσεις → Γενικά.", tool_calls=[], raw={}),
+        ]
+    )
+    try:
+        session.run_turn("Πού αλλάζω τη γλώσσα της εφαρμογής;")
+    finally:
+        session.close()
+
+    ((call_id, _operation, cause, uncertain, receipt),) = receipts
+    assert call_id == "look"
+    assert (cause is not None) is failed
+    # A lookup that worked is an observation; one that failed changed nothing either way. Any
+    # other call carries no such word, and a failed one may have gone through.
+    assert receipt == ({"kind": "read"} if receipted and not failed else None)
+    assert uncertain is (failed and not receipted)

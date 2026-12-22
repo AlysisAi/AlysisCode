@@ -107,20 +107,118 @@ def test_readiness_starts_meter_once_and_cleanup_ends_it(tmp_path):
     assert all(state == "missing" for _, state in provider.allocations.values())
 
 
-@pytest.mark.parametrize("outage", [False, True])
-def test_heartbeat_exhaustion_or_outage_requests_provider_pause(outage):
+def beats(session, count):
+    """Run the meter's loop for ``count`` heartbeats, then stop it."""
+    left = [count]
+
+    def wait(seconds):
+        left[0] -= 1
+        if isinstance(session._clock, Clock):
+            session._clock.now += seconds
+        return left[0] < 0
+
+    session._stop = SimpleNamespace(wait=wait, set=lambda: None, is_set=lambda: False)
+    session._run()
+
+
+class Clock:
+    """Time that passes only as the meter waits between heartbeats."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+def test_heartbeat_exhaustion_requests_provider_pause_at_once():
+    actions = []
+
+    session = BillingSession(
+        SimpleNamespace(request=lambda *args, **kwargs: {"can_run": False}),
+        BOT,
+        lambda: actions.append("pause"),
+        running=lambda: True,
+    )
+    beats(session, 5)
+    assert actions == ["pause"]
+
+
+@pytest.mark.parametrize("unreachable", ["billing", "provider"])
+def test_a_short_outage_keeps_the_computer_and_meters_it_again_in_a_new_session(unreachable):
+    actions, requests = [], []
+    down = [True]
+
+    def request(operation, *, session, **kwargs):
+        if down[0] and unreachable == "billing":
+            raise BillingUnavailable("unavailable")
+        requests.append((operation, session))
+        return {"can_run": True}
+
+    def running():
+        if down[0] and unreachable == "provider":
+            raise RuntimeError("The Cloud service's answer was lost")
+        return True
+
+    session = BillingSession(
+        SimpleNamespace(request=request),
+        BOT,
+        lambda: actions.append("pause"),
+        running=running,
+        grace=60,
+        clock=Clock(),
+    )
+    first = session.id
+    beats(session, 4)  # 20 seconds without an answer
+    assert actions == [] and session.active
+    # Nothing is aborted or billed while the meter cannot tell whether the computer runs.
+    assert requests == []
+    down[0] = False
+    beats(session, 2)
+    assert actions == []
+    assert session.id != first
+    assert requests == [("abort", first), ("begin", session.id), ("tick", session.id)]
+
+
+def test_an_outage_longer_than_the_grace_period_pauses_the_computer():
     actions = []
 
     def request(*args, **kwargs):
-        if outage:
-            raise BillingUnavailable("unavailable")
-        return {"can_run": False}
+        raise BillingUnavailable("unavailable")
 
     session = BillingSession(
-        SimpleNamespace(request=request), BOT, lambda: actions.append("pause"), running=lambda: True
+        SimpleNamespace(request=request),
+        BOT,
+        lambda: actions.append("pause"),
+        running=lambda: True,
+        grace=30,
+        clock=Clock(),
     )
-    session._stop = SimpleNamespace(wait=lambda _: False, set=lambda: None)
-    session._run()
+    beats(session, 6)
+    assert actions == []
+    beats(session, 1)
+    assert actions == ["pause"]
+
+
+def test_credits_that_ran_out_during_an_outage_pause_the_computer_when_billing_returns():
+    actions = []
+    down = [True]
+
+    def request(operation, **kwargs):
+        if down[0]:
+            raise BillingUnavailable("unavailable")
+        return {"can_run": operation == "abort"}
+
+    session = BillingSession(
+        SimpleNamespace(request=request),
+        BOT,
+        lambda: actions.append("pause"),
+        running=lambda: True,
+        clock=Clock(),
+    )
+    beats(session, 2)
+    down[0] = False
+    beats(session, 1)
     assert actions == ["pause"]
 
 
@@ -149,8 +247,7 @@ def test_provider_sleep_aborts_metering_instead_of_charging_an_alive_local_handl
         lambda: actions.append("pause"),
         running=lambda: False,
     )
-    session._stop = SimpleNamespace(wait=lambda _: False, set=lambda: None)
-    session._run()
+    beats(session, 5)
     assert actions == ["abort", "pause"]
 
 

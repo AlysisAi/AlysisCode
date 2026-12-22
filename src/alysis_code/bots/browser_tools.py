@@ -647,6 +647,9 @@ PARAMETER_OPERATIONS = {
 # PAGE_REPORTED: an acting step's result says what the website reported during it
 # (page_reported), read with the browser's page_report once the page was observed after it.
 FRAME_SNAPSHOTS = "frame_snapshots"
+# OWN_PAGE_CLICK: a click at a point of a screenshot is sent only when the browser's hit test
+# puts that point in a document of the page's own, so another site's frame on the page gets none.
+OWN_PAGE_CLICK = "own_page_click"
 STEP_DIALOG = "step_dialog"
 DIALOG_FRAMES = "dialog_frames"
 PAGE_REPORTED = "page_reported"

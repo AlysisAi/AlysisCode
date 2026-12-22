@@ -67,6 +67,7 @@ class LinuxBrowserComputer:
         open_request: Path | None = None,
         executable_path: str | None = None,
         language: str | None = None,
+        pause_requests: bool = True,
     ):
         self.owner = bot_id
         self._shared_display = shared_display is not None
@@ -179,6 +180,7 @@ class LinuxBrowserComputer:
                     # Real pages measured 0.4-1.4 MB (search results, articles, news).
                     # Below this, a page is text-only and the owl cannot act on it.
                     max_snapshot_bytes=OWL_PAGE_SNAPSHOT_BYTES,
+                    pause_requests=pause_requests,
                 ),
                 transport_factory=WebSocketCdpTransportFactory(max_upload_bytes=MAX_FILE_BYTES),
             )

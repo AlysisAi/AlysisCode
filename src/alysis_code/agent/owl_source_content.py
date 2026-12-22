@@ -64,6 +64,40 @@ def owl_loop_note() -> dict[str, Any]:
     }
 
 
+def owl_turn_request(messages: list[Any], turn: str) -> dict[str, Any] | None:
+    """The request that started an owl's turn, as its history holds it."""
+    for message in reversed(messages):
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        source = message.get("_owl_source")
+        if isinstance(source, dict) and source.get("turn") == turn:
+            return message
+    return None
+
+
+def owl_step_message(message: Any) -> bool:
+    """A step in an owl's history: the model's call of a tool, or what the tool returned."""
+    return isinstance(message, dict) and (
+        message.get("role") == "tool"
+        or message.get("role") == "assistant"
+        and bool(message.get("tool_calls"))
+    )
+
+
+def leave_out_turn_steps(messages: list[Any], start: int, turn: str) -> bool:
+    """Take a turn's steps out of an owl's history from ``start`` on, keeping its request, its
+    answer and any note: an answer that stood on its own words after steps that all failed
+    before doing anything leaves no trail of them for the next turn to copy (a model that sees
+    itself try a lookup before answering tries it again). False when the history was folded
+    during the turn, so its request is no longer where the turn began: it stays as it is."""
+    request = owl_turn_request(messages, turn)
+    turn_messages = messages[start:]
+    if request is None or not any(message is request for message in turn_messages):
+        return False
+    messages[start:] = [message for message in turn_messages if not owl_step_message(message)]
+    return True
+
+
 def owl_failed_note() -> dict[str, Any]:
     """What follows a failed turn in an owl's history. Without it the request waits there
     unanswered, and the next turn answers it instead of the person's newest message; it stays,

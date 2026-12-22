@@ -6,6 +6,7 @@ import pytest
 
 from alysis_code.acp.owl_turn import OwlTurnStream
 from alysis_code.agent.owl_messages import NOTE_UNFOLLOWED, SEND
+from alysis_code.agent.owl_outcome_check import RESULT_CHECK_INSTRUCTIONS
 from alysis_code.agent.tool_definition import ToolDef
 from alysis_code.llm.types import LLMResponse, ToolCall
 from tests.test_acp_agent import _owl_events, _owl_prompt
@@ -132,9 +133,14 @@ def test_an_owl_that_names_a_step_and_answers_without_it_is_told_once(workspace,
     guess = "Περίπου 410 χλμ."
     answer = "Η απόσταση είναι 412 χλμ."
     seen = []
+    checked = []
 
     class Model(_Model):
         def chat(self, *, messages, **kwargs):
+            if messages[0]["content"] == RESULT_CHECK_INSTRUCTIONS:
+                # The guess states a distance it never looked up: a result.
+                checked.append(messages[-1]["content"])
+                return LLMResponse('{"claims_result": true}', [], {})
             told = sum(NOTE_UNFOLLOWED in repr(m) for m in messages)
             seen.append(told)
             if len(seen) == 1:
@@ -166,9 +172,13 @@ def test_an_owl_that_names_a_step_and_answers_without_it_is_told_once(workspace,
         assert len([e for e in events if e["type"] == "step.started"]) == 1
         final = [e for e in events if e["type"] == "message.delta"][-1]
         assert final["text"] == answer
+        assert not checked
     else:
         assert len(seen) == 3
         assert NOTE_UNFOLLOWED not in repr(events)
+        assert len(checked) == 1 and guess in checked[0]
+        assert terminal["type"] == "turn.blocked", events
+        assert guess not in repr(events)
 
 
 def test_an_acknowledgement_is_never_proof_of_work():

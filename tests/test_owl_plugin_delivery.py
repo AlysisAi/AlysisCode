@@ -176,7 +176,9 @@ def test_only_failed_or_malformed_result_lookups_stop_across_offsets(tmp_path, k
         return [f"bad-{i}" if kind == "invalid" else "r-" + "a" * 36 for i in range(4)]
 
     _read_turn(tmp_path, references, read, batch=kind == "batch")
-    assert len(ran) == (4 if kind == "pages" else 2)
+    # An id the cache never issues can't be read on another try: one failure stops it. A real
+    # id gets a second try.
+    assert len(ran) == {"pages": 4, "invalid": 1}.get(kind, 2)
 
 
 @pytest.mark.parametrize("limit", [32, 128, None])

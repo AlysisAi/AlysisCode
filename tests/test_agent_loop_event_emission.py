@@ -359,8 +359,11 @@ def test_consecutive_turn_requests_preserve_context_order_and_refreshes(
     second_contents = [str(message.get("content") or "") for message in second]
     assert first_contents.index("First task.") > 3
     assert second_contents.index("First task.") > 3
+    # The host's added context sits just before the person's message, so that message is the
+    # latest one they wrote; the turn's system notes follow the conversation.
+    assert second_contents.index("First report.") < second_contents.index("turn-user-two")
+    assert second_contents.index("turn-user-two") + 1 == second_contents.index("Second task.")
     assert second_contents.index("Second task.") < second_contents.index("turn-system-two")
-    assert second_contents.index("turn-system-two") < second_contents.index("turn-user-two")
     assert "turn-system-one" not in second_contents
     assert "turn-user-one" not in second_contents
     assert "<workspace_binding_context>\nroot: one\n" not in second_contents

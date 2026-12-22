@@ -434,12 +434,28 @@ def _request_messages_with_volatile_suffix(
     turn_system_prompts: list[str] | tuple[str, ...] | None = None,
     turn_user_contexts: list[str] | tuple[str, ...] | None = None,
     step_system_prompts: list[str] | tuple[str, ...] | None = None,
+    turn_request: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Preserve transcript order and append transient context for this request."""
+    """Preserve transcript order and add transient context for this request.
+
+    The turn's user contexts (what a host added beside the person's message) go just before
+    ``turn_request``, the person's own message for this turn, so that message stays the latest
+    thing the person said: a model reads the last user message as the one to answer, in its
+    language. Without a request to anchor to they follow the history, as before.
+    """
 
     cleaned_turn_system = [str(prompt or "").strip() for prompt in (turn_system_prompts or [])]
     cleaned_turn_user = [str(content or "").strip() for content in (turn_user_contexts or [])]
+    cleaned_turn_user = [content for content in cleaned_turn_user if content]
     cleaned_step_system = [str(prompt or "").strip() for prompt in (step_system_prompts or [])]
+    anchor = _turn_request_index(messages, turn_request) if cleaned_turn_user else None
+    if anchor is not None:
+        messages = [
+            *messages[:anchor],
+            *({"role": "user", "content": content} for content in cleaned_turn_user),
+            *messages[anchor:],
+        ]
+        cleaned_turn_user = []
     history = without_host_message_keys(provider_history_messages(messages))
     history = _with_tool_results_after_tool_calls(history)
     if prefix_system_prompts:
@@ -462,6 +478,31 @@ def _request_messages_with_volatile_suffix(
         *({"role": "user", "content": content} for content in cleaned_turn_user if content),
         *({"role": "system", "content": prompt} for prompt in cleaned_step_system if prompt),
     ]
+
+
+def _turn_request_index(
+    messages: list[dict[str, Any]], request: dict[str, Any] | None
+) -> int | None:
+    """Where the turn's own user message sits: the same object, else the last equal message.
+
+    Projections on the way here (memory receipts, offloaded reads) may copy messages, so an
+    equal user message stands in for the object itself.
+    """
+    if not isinstance(request, dict) or request.get("role") != "user":
+        return None
+    for index in range(len(messages) - 1, -1, -1):
+        if messages[index] is request:
+            return index
+    content = request.get("content")
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if (
+            isinstance(message, dict)
+            and message.get("role") == "user"
+            and message.get("content") == content
+        ):
+            return index
+    return None
 
 
 def _request_messages_with_ephemeral_system_prompts(

@@ -2067,3 +2067,69 @@ def test_an_opened_page_that_had_not_finished_loading_says_so(lab, monkeypatch, 
         assert "load_pending" not in observation and "message" not in observation
     # A later look reads the page as it is then, without the earlier step's state.
     assert "load_pending" not in lab.call()
+
+
+@pytest.mark.parametrize(
+    "pause_requests", [None, False], ids=["a host's lab", "an owl's own computer"]
+)
+def test_the_browser_pauses_requests_for_a_second_address_check_only_where_asked(
+    tmp_path, monkeypatch, pause_requests
+):
+    """A browser on a host keeps the per-request address check; the one inside an owl's own
+    computer is started without it, so its pages load unpaused through its checking proxy."""
+    started = []
+
+    class Service:
+        def __init__(self, *, launcher, config, transport_factory):
+            self.config = config
+            started.append(self)
+
+        def start(self, owner, **_kwargs):
+            return SimpleNamespace(session_id="session-1")
+
+        def close_all(self):
+            pass
+
+    quiet = SimpleNamespace(close=lambda: None)
+    monkeypatch.setattr(browser_linux, "ManagedBrowserService", Service)
+    monkeypatch.setattr(browser_linux, "LinuxScreenCapture", lambda display: quiet)
+    monkeypatch.setattr(browser_linux, "HumanInput", lambda display: quiet)
+    options = {} if pause_requests is None else {"pause_requests": pause_requests}
+    computer = LinuxBrowserComputer(
+        "κουκουβάγια",
+        lambda: False,
+        shared_display=":7",
+        open_request=tmp_path / "open-browser",
+        language="el",
+        **options,
+    )
+    try:
+        assert started[0].config.pause_requests is (pause_requests is None)
+        assert started[0].config.linux_display == ":7"
+    finally:
+        computer.close()
+
+
+@pytest.mark.parametrize(
+    "options",
+    ({}, {"persistent": True, "language": "el"}, {"shared_display": ":7", "language": "zh-CN"}),
+    ids=["temporary", "kept between runs", "on the owl's desktop"],
+)
+def test_the_browser_inside_an_owls_computer_sends_its_requests_unpaused(
+    tmp_path, monkeypatch, options
+):
+    """Inside the owl's own computer the egress proxy checks every connection, so its browser
+    never pauses each request for a second check of its address, however it is started."""
+    from alysis_code.bots import cloud_browser_worker
+
+    made = []
+
+    class Computer:
+        def __init__(self, session, cancel, **kwargs):
+            made.append(kwargs)
+
+    monkeypatch.setattr(cloud_browser_worker, "LinuxBrowserComputer", Computer)
+    cloud_browser_worker.BrowserBridge("s", tmp_path, [], **options)
+    assert [kwargs["pause_requests"] for kwargs in made] == [False]
+    # Its own trust store is unchanged by that choice.
+    assert made[0]["system_trust"] is True

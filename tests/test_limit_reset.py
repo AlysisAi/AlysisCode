@@ -193,7 +193,7 @@ def test_cli_asks_before_using_a_reset(endpoint):
 
     declined = runner.invoke(app, ["limit-reset", f"--use={WEEKLY}"], input="n\n")
     assert declined.exit_code == 1
-    assert "weekly and 5-hour limits go back to full" in declined.output
+    assert "weekly limit goes back to full" in declined.output
     assert [method for method, *_ in endpoint["requests"]] == ["GET", "GET"]
 
     accepted = runner.invoke(app, ["limit-reset", f"--use={WEEKLY}"], input="y\n")
@@ -202,5 +202,5 @@ def test_cli_asks_before_using_a_reset(endpoint):
 
     direct = runner.invoke(app, ["limit-reset", f"--use={SHORT}", "--yes"])
     assert direct.exit_code == 0
-    assert "Your weekly and 5-hour limits go back to full now." in direct.output
+    assert "Your weekly limit goes back to full and a new week starts now." in direct.output
     assert "5-hour reset" not in shown.output

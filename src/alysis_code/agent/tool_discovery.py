@@ -131,6 +131,31 @@ def _offered(tools: dict[str, Any], connected: dict[str, Any]) -> dict[str, Any]
     }
 
 
+class _TurnTools:
+    """The tools a turn offers, kept by reference: copying the search's metadata (as its events
+    do) shares them instead of copying every tool."""
+
+    __slots__ = ("tools",)
+
+    def __init__(self, tools: dict[str, Any]) -> None:
+        self.tools = tools
+
+    def __copy__(self) -> _TurnTools:
+        return self
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _TurnTools:
+        return self
+
+
+def offer_turn_tools(search_tool: Any, turn_tools: dict[str, Any]) -> None:
+    """Tell tool_search which tools this turn offers the model. A turn adds tools of its own (its
+    chat messages, for one) and leaves some of the session's out: a search that names a tool the
+    model already has says so, and one it doesn't have this turn is unavailable."""
+    state = (getattr(search_tool, "metadata", None) or {}).get("discovery_state")
+    if isinstance(state, dict):
+        state["offered"] = _TurnTools(turn_tools)
+
+
 def _named_by(query: str, tools: dict[str, Any]) -> list[str]:
     """Of these tools, the ones a word of the query names (its own name has that word, or that
     word with another ending), best match first."""
@@ -517,12 +542,16 @@ def install_tool_discovery(
         query, names, offset, limit = search_arguments(arguments)
         if compact_owl_catalog:
             names = [_owl_host_name(tools, name) for name in names]
-        # A tool the model already has (it went up front, or is always offered) is no unknown
-        # name: told it is missing, a model concludes the action can't be done at all.
+        # What the model has now: this turn's tools (offer_turn_tools), else the session's.
+        offered = state.get("offered")
+        current = offered.tools if isinstance(offered, _TurnTools) else tools
+        # A tool the model already has (it went up front, is always offered, or this turn added
+        # it) is no unknown name: told it is missing, a model concludes the action can't be done
+        # at all.
         available = [
             name
             for name in dict.fromkeys(names)
-            if name not in connected and name in tools and model_visible(tools[name])
+            if name not in connected and name in current and model_visible(current[name])
         ]
         unknown = [name for name in names if name not in connected and name not in available]
         if unknown:
@@ -533,7 +562,7 @@ def install_tool_discovery(
             matches = _rank(query, connected)
             # The tools it already has whose own names the query's words name, as for exact
             # names above: told only of others, a model concludes what it asked for can't be done.
-            available = _named_by(query, _offered(tools, connected))[:limit]
+            available = _named_by(query, _offered(current, connected))[:limit]
         selected = matches[offset : offset + limit]
         changed = False
         # An empty result, or asking only for tools already offered, changes nothing loaded before.
@@ -570,7 +599,7 @@ def install_tool_discovery(
             "guidance": guidance,
         }
         if available:
-            result["already_available"] = [_summary(tools[name]) for name in available]
+            result["already_available"] = [_summary(current[name]) for name in available]
             result["guidance"] += (
                 " The tools under already_available were offered to you from the start:"
                 " call them directly, no search needed."

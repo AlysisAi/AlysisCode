@@ -798,7 +798,9 @@ docker cp alysis-image-check:/tmp/image-check ./image-check
 
 The check uses real private X displays and clicks the Files and Terminal dock
 launchers. It verifies typed terminal input by reading back a file, captures the
-application windows, and opens a browser page served only on loopback. It compares
+application windows, and opens a browser page served only on loopback. That page shows
+what its own script is told about the browser, and the check requires the desktop's Chrome
+to be an ordinary browser to the pages it opens, not a program-driven one. It compares
 the installed engine modules with the image source. It also starts the package-index guard,
 checks that the shell declares Python installs and that the guard refuses an undeclared host
 (the check has no network, so an actual install is qualified on a booted computer).

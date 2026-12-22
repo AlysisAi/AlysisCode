@@ -33,6 +33,7 @@ from ..ide.managed_browser import (
     BrowserNotFoundError,
     BrowserPageUnavailableError,
     BrowserPageUnreachableError,
+    BrowserPointInFrameError,
     BrowserSecurityError,
     BrowserStaleFrameError,
     BrowserTargetHiddenError,
@@ -63,6 +64,7 @@ from .browser_tools import (
     FILE_TOOLS,
     FRAME_SNAPSHOTS,
     NO_WEBSITE_APPROVAL_TOOLS,
+    OWN_PAGE_CLICK,
     PAGE_REPORTED,
     STEP_DIALOG,
     TOOL_OPERATIONS,
@@ -327,7 +329,9 @@ def _embedded_documents_allowed(data: dict, *, frames: bool = True) -> bool:
     ``frames=False``: the browser verifies the element it acts on by identity in that element's
     own frame, with the hit test and focus checks keeping input on it (its ``element_identity``),
     so other frames on the page receive nothing and do not block input; the frame that holds
-    the element must be approved instead (BrowserComputers.call). Plugins still block it.
+    the element must be approved instead (BrowserComputers.call). The same holds for a click
+    at a point where the browser's hit test keeps it in the page's own documents (its
+    ``own_page_click``). Plugins still block it.
     """
     documents = data["documents"]
     strings = data["strings"]
@@ -524,13 +528,17 @@ def _still_in_frames(tree: dict, identities: list[dict]) -> bool:
     return True
 
 
-# Input sent to a point rather than verified on its element (a coordinate click, a wheel over
-# an element): it lands on whatever is there, possibly another site's frame, so other frames on
-# the page still block it.
-_UNVERIFIED_INPUT = frozenset({"browser_visual_click", "browser_scroll"})
+# Acting input sent to a point rather than to an element verified by its identity (a coordinate
+# click): it lands on whatever is there, possibly another site's frame. A browser that checks
+# the point itself (OWN_PAGE_CLICK) sends it only into the page's own documents; with one that
+# does not, other frames on the page still block it.
+_POINT_INPUT = frozenset({"browser_visual_click"})
 # Reading tools sent to the page as an action is (scrolling): they use up their observation and
-# return the changed page, but need no website permission and no review. The other reading tools
-# that name an element (hover, read value, wait) find it without using the observation up.
+# return the changed page, but need no website permission and no review. A wheel over the page's
+# own element moves what is under it and gives no other input, so it needs no permission either
+# where another site's frame lies there: other frames on the page do not block it. The other
+# reading tools that name an element (hover, read value, wait) find it without using the
+# observation up.
 _READING_INPUT = frozenset({"browser_scroll"})
 # Tools after which a file chooser a step opened can still be answered: they read the page
 # without changing it (a step that gives input, or moves the page, ends it).
@@ -2046,7 +2054,8 @@ class BrowserComputers:
                             )
                         if not _embedded_documents_allowed(
                             data,
-                            frames=ELEMENT_IDENTITY not in declared or name in _UNVERIFIED_INPUT,
+                            frames=(OWN_PAGE_CLICK if name in _POINT_INPUT else ELEMENT_IDENTITY)
+                            not in declared,
                         ):
                             raise BrowserNotSent(
                                 "This page embeds content from another site or a plugin (for example an ad, "
@@ -2094,7 +2103,15 @@ class BrowserComputers:
                         computer.action_source_id = None
                         computer.visual_frame = None
                         clicked = browser.click_visual_frame(
-                            owner, sid, saved[1], args.x, args.y, cancel=cancelled, **click_options
+                            owner,
+                            sid,
+                            saved[1],
+                            args.x,
+                            args.y,
+                            cancel=cancelled,
+                            **click_options,
+                            # The browser sends it only into the page's own documents.
+                            **({"own_page": True} if OWN_PAGE_CLICK in declared else {}),
                         )
                         computer.stale_actions = 0
                         observation = self._observe(
@@ -2638,6 +2655,17 @@ class BrowserComputers:
                     "The observed control is covered by something else on the page, often a sign-in "
                     "or cookie dialog, a banner, or an open menu. No click was sent. Observe the page, "
                     "close or answer what covers it (or scroll the control into clear view), then retry."
+                ) from None
+            except BrowserPointInFrameError as exc:
+                computer.action_source_id = None
+                computer.visual_frame = None
+                self._sent_first(exc)
+                if approval is not None:
+                    approval.release()
+                raise BrowserInputNotSent(
+                    "That point is inside a frame from another website or a plugin on this page, "
+                    "not the page itself. No click was sent. A control inside a frame has its own "
+                    "ref under its frame line in the page view: use browser_click with that ref."
                 ) from None
             except BrowserNotFoundError as exc:
                 # The observed control is gone or replaced: the page re-rendered after it was

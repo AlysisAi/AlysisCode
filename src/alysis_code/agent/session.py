@@ -2153,6 +2153,11 @@ class AgentSession:
         ):
             record["best_verified_checkpoint"] = dict(checkpoint)
         record.update(plan_outcome_fields(self) if terminal else {})
+        claims = getattr(self, "owl_answer_claims_result", None)
+        if terminal and isinstance(claims, bool):
+            # Whether an owl's answer after an opening note, with no step since, says the turn
+            # produced a result (agent/owl_outcome_check.py answer_claims_result).
+            record["answer_claims_result"] = claims
         if record == self.last_turn_outcome:
             return record
         self.last_turn_outcome = record

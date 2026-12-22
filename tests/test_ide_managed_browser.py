@@ -96,6 +96,8 @@ class FakeTransport:
         self.events: list[dict[str, Any]] = []
         self.navigation_entered: threading.Event | None = None
         self.navigation_release: threading.Event | None = None
+        # Whether each guarded navigation asked for its requests to be paused.
+        self.paused_requests: list[bool] = []
 
     @property
     def healthy(self) -> bool:
@@ -177,8 +179,10 @@ class FakeTransport:
         timeout: float,
         cancel=None,
         root_target_id=None,
+        pause_requests=True,
     ) -> dict[str, Any]:
         del timeout
+        self.paused_requests.append(pause_requests)
         authorize_url(url)
         for redirect in self.redirects:
             authorize_url(redirect)
@@ -279,6 +283,8 @@ def make_service(tmp_path: Path, **overrides: Any):
         linux_display=overrides.pop("linux_display", None),
         # A control that never becomes ready is refused after this wait; keep it short here.
         actionable_wait_seconds=overrides.pop("actionable_wait_seconds", 0.2),
+        pause_requests=overrides.pop("pause_requests", True),
+        startup_timeout_seconds=overrides.pop("startup_timeout_seconds", 12.0),
     )
     launcher = FakeLauncher(
         active_port=overrides.pop("active_port", "9223\n/devtools/browser/id-1\n")
@@ -293,6 +299,11 @@ def make_service(tmp_path: Path, **overrides: Any):
         transport_factory=factory,
         resolver=overrides.pop("resolver", public_resolver),
         egress_proxy_factory=egress_proxy_factory,
+        # A desktop browser serves DevTools on a port the service names, and is asked there.
+        devtools_port=overrides.pop("devtools_port", lambda: 9223),
+        devtools_endpoint=overrides.pop(
+            "devtools_endpoint", lambda port, process: "/devtools/browser/id-1"
+        ),
     )
     assert not overrides
     return service, executable, launcher, terminator, factory
@@ -623,6 +634,293 @@ def test_visible_browser_uses_only_explicit_local_display_and_keeps_egress_guard
     with pytest.raises(BrowserOwnershipError):
         service.snapshot("another-bot", status.session_id)
     service.close_all()
+
+
+def test_a_desktop_browser_names_its_devtools_port_and_a_program_only_browser_does_not(
+    tmp_path: Path,
+) -> None:
+    for folder in ("desktop", "program"):
+        (tmp_path / folder).mkdir()
+    asked: list[tuple[int, int]] = []
+
+    def endpoint(port: int, process: Any) -> str | None:
+        asked.append((port, process.pid))
+        # Not up at the first look, as a real browser is not.
+        return "/devtools/browser/desk-1" if len(asked) > 1 else None
+
+    proxies = FakeEgressProxyFactory()
+    # The port file names another port: a desktop browser's file, if any, is not what is read.
+    service, executable, launcher, _terminator, factory = make_service(
+        tmp_path / "desktop",
+        linux_display=":99",
+        devtools_port=lambda: 45123,
+        devtools_endpoint=endpoint,
+        active_port="9223\n/devtools/browser/from-file\n",
+        egress_proxy_factory=proxies,
+    )
+    service.start("lab", executable_path=executable)
+    arguments = launcher.specs[0].arguments
+    assert "--remote-debugging-port=45123" in arguments
+    assert "--remote-debugging-port=0" not in arguments
+    assert "--remote-debugging-address=127.0.0.1" in arguments
+    assert asked == [(45123, launcher.processes[0].pid)] * 2
+    assert factory.endpoints == ["ws://127.0.0.1:45123/devtools/browser/desk-1"]
+    # Pages still cannot reach the browser's own control port through the proxy.
+    assert ("127.0.0.1", 45123) in proxies.instances[0].denied_endpoints
+    service.close_all()
+
+    service, executable, launcher, _terminator, factory = make_service(
+        tmp_path / "program", devtools_port=lambda: 45123, devtools_endpoint=endpoint
+    )
+    service.start("lab", executable_path=executable)
+    assert "--remote-debugging-port=0" in launcher.specs[0].arguments
+    assert factory.endpoints == ["ws://127.0.0.1:9223/devtools/browser/id-1"]
+    assert len(asked) == 2
+    service.close_all()
+
+
+def test_a_desktop_browser_keeps_long_connections_and_a_program_only_browser_its_allowances(
+    tmp_path: Path,
+) -> None:
+    for folder in ("desktop", "program"):
+        (tmp_path / folder).mkdir()
+    proxies = FakeEgressProxyFactory()
+    service, executable, *_ = make_service(
+        tmp_path / "desktop", linux_display=":99", egress_proxy_factory=proxies
+    )
+    service.start("lab", executable_path=executable)
+    limits = proxies.instances[0].kwargs["limits"]
+    # A call, a stream or a long download: no fixed lifetime and no byte count, for one
+    # connection or for the whole session. A quiet connection is still closed.
+    assert limits.connection_lifetime_seconds is None
+    assert limits.max_bytes_per_connection is None
+    assert limits.max_bytes_total is None
+    assert 60.0 <= limits.idle_timeout_seconds <= 600.0
+    # Where each connection may go is unchanged.
+    assert proxies.instances[0].kwargs["allow_local_destinations"] is False
+    service.close_all()
+
+    proxies = FakeEgressProxyFactory()
+    service, executable, *_ = make_service(tmp_path / "program", egress_proxy_factory=proxies)
+    service.start("lab", executable_path=executable)
+    assert "limits" not in proxies.instances[0].kwargs
+    service.close_all()
+
+
+def test_a_desktop_browser_whose_named_port_never_answers_does_not_start(
+    tmp_path: Path,
+) -> None:
+    service, executable, launcher, terminator, factory = make_service(
+        tmp_path,
+        linux_display=":99",
+        devtools_endpoint=lambda port, process: None,
+        startup_timeout_seconds=0.2,
+    )
+    with pytest.raises(BrowserTimeoutError, match="did not become ready"):
+        service.start("lab", executable_path=executable)
+    assert factory.endpoints == []
+    assert [pid for pid, _grace in terminator.calls] == [launcher.processes[0].pid]
+
+
+@pytest.mark.parametrize(
+    "answer", ["/json/version", "/devtools/page/abc", "//evil.example/devtools/browser/x", ""]
+)
+def test_a_named_port_answer_that_is_not_a_browser_path_is_refused(
+    tmp_path: Path, answer: str
+) -> None:
+    service, executable, _launcher, _terminator, factory = make_service(
+        tmp_path, linux_display=":99", devtools_endpoint=lambda port, process: answer
+    )
+    with pytest.raises(BrowserSecurityError, match="DevTools endpoint is not trusted"):
+        service.start("lab", executable_path=executable)
+    assert factory.endpoints == []
+
+
+class _DevToolsListener:
+    """A loopback listener in this process that answers /json/version like a browser."""
+
+    def __init__(self, debugger_url: str | None = None, *, status: int = 200) -> None:
+        import http.server
+
+        listener = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802 - http.server's name
+                listener.requests.append((self.path, self.headers.get("Host")))
+                url = (
+                    "ws://127.0.0.1:{port}/devtools/browser/real-1"
+                    if debugger_url is None
+                    else debugger_url
+                ).replace("{port}", str(listener.port))
+                body = json.dumps({"Browser": "Chrome", "webSocketDebuggerUrl": url}).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args: Any) -> None:
+                del args
+
+        self.requests: list[tuple[str, str | None]] = []
+        self.server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        self.port = int(self.server.server_address[1])
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def __enter__(self) -> _DevToolsListener:
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+
+linux_only = pytest.mark.skipif(
+    not os.sys.platform.startswith("linux"), reason="a desktop browser is a Linux display's"
+)
+
+
+@linux_only
+def test_a_named_port_is_believed_only_when_the_launched_browser_itself_listens_there() -> None:
+    import subprocess
+    import sys
+
+    probe = managed_browser_module._named_port_devtools_path  # noqa: SLF001
+    with _DevToolsListener() as listener:
+        # This process holds the listener: as the launched browser, its answer is taken.
+        assert probe(listener.port, FakeProcess(pid=os.getpid())) == "/devtools/browser/real-1"
+        assert listener.requests == [("/json/version", f"127.0.0.1:{listener.port}")]
+        # Another program holds the port the browser was told to use: nothing it says is read.
+        other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            assert probe(listener.port, FakeProcess(pid=other.pid)) is None
+        finally:
+            other.kill()
+            other.wait(timeout=10)
+        assert len(listener.requests) == 1
+        # A browser that has already gone holds nothing.
+        assert probe(listener.port, FakeProcess(pid=other.pid)) is None
+    # Nothing listens yet: not ready, try again later.
+    assert probe(managed_browser_module._free_loopback_port(), FakeProcess(pid=os.getpid())) is None  # noqa: SLF001
+
+
+@linux_only
+def test_a_browser_started_by_the_launched_program_counts_as_that_browser() -> None:
+    import subprocess
+    import sys
+
+    # A launcher script that starts the browser as its child instead of becoming it.
+    child = (
+        "import http.server, json, sys\n"
+        "class H(http.server.BaseHTTPRequestHandler):\n"
+        "    def do_GET(self):\n"
+        "        port = self.server.server_address[1]\n"
+        "        body = json.dumps({'webSocketDebuggerUrl': f'ws://127.0.0.1:{port}/devtools/browser/child-1'}).encode()\n"
+        "        self.send_response(200); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)\n"
+        "    def log_message(self, *a): pass\n"
+        "server = http.server.HTTPServer(('127.0.0.1', 0), H)\n"
+        "print(server.server_address[1], flush=True)\n"
+        "server.serve_forever()\n"
+    )
+    parent = (
+        "import subprocess, sys\n"
+        "child = subprocess.Popen([sys.executable, '-c', sys.argv[1]], stdout=sys.stdout)\n"
+        "child.wait()\n"
+    )
+    wrapper = subprocess.Popen(
+        [sys.executable, "-c", parent, child], stdout=subprocess.PIPE, text=True
+    )
+    try:
+        assert wrapper.stdout is not None
+        port = int(wrapper.stdout.readline())
+        probe = managed_browser_module._named_port_devtools_path  # noqa: SLF001
+        assert probe(port, FakeProcess(pid=wrapper.pid)) == "/devtools/browser/child-1"
+    finally:
+        import psutil
+
+        for member in psutil.Process(wrapper.pid).children(recursive=True):
+            member.kill()
+        wrapper.kill()
+        wrapper.wait(timeout=10)
+
+
+@linux_only
+@pytest.mark.parametrize(
+    "debugger_url",
+    [
+        "ws://127.0.0.1:1/devtools/browser/real-1",
+        "ws://browser.example:{port}/devtools/browser/real-1",
+        "wss://127.0.0.1:{port}/devtools/browser/real-1",
+        "ws://user:secret@127.0.0.1:{port}/devtools/browser/real-1",
+        "ws://127.0.0.1:{port}/devtools/page/real-1",
+        "ws://127.0.0.1:{port}/devtools/browser/real-1?next=1",
+        "ws://127.0.0.1:notaport/devtools/browser/real-1",
+        "",
+    ],
+)
+def test_a_listener_that_names_another_endpoint_is_refused(debugger_url: str) -> None:
+    with _DevToolsListener(debugger_url) as listener:
+        with pytest.raises(BrowserSecurityError, match="DevTools endpoint is not trusted"):
+            managed_browser_module._named_port_devtools_path(  # noqa: SLF001
+                listener.port, FakeProcess(pid=os.getpid())
+            )
+
+
+@linux_only
+def test_a_listener_that_does_not_describe_a_browser_is_not_ready_yet() -> None:
+    probe = managed_browser_module._named_port_devtools_path  # noqa: SLF001
+    with _DevToolsListener(status=503) as listener:
+        assert probe(listener.port, FakeProcess(pid=os.getpid())) is None
+
+
+@pytest.mark.parametrize("port", [-1, 65_536, True])
+def test_the_devtools_port_on_the_command_line_must_be_a_real_port(
+    tmp_path: Path, port: Any
+) -> None:
+    with pytest.raises(BrowserSecurityError, match="DevTools port"):
+        managed_browser_module._browser_arguments(  # noqa: SLF001
+            tmp_path, "127.0.0.1", 43123, devtools_port=port
+        )
+
+
+def test_requests_are_paused_for_the_url_policy_unless_the_host_turns_it_off(
+    tmp_path: Path,
+) -> None:
+    for folder in ("paused", "unpaused"):
+        (tmp_path / folder).mkdir()
+    service, executable, _launcher, _terminator, factory = make_service(
+        tmp_path / "paused", linux_display=":99"
+    )
+    status = service.start("lab", executable_path=executable)
+    service.navigate("lab", status.session_id, "https://example.com/")
+    # The page the visible browser starts on, and every address it is sent to.
+    assert factory.transport.paused_requests == [True, True]
+    service.close_all()
+
+    service, executable, launcher, _terminator, factory = make_service(
+        tmp_path / "unpaused", linux_display=":99", pause_requests=False
+    )
+    status = service.start("lab", executable_path=executable)
+    service.navigate("lab", status.session_id, "https://παράδειγμα.example/天气")
+    assert factory.transport.paused_requests == [False, False]
+    # Every connection still leaves through the proxy that checks its destination.
+    assert "--proxy-server=http://127.0.0.1:43123" in launcher.specs[0].arguments
+    assert "--proxy-bypass-list=<-loopback>" in launcher.specs[0].arguments
+    # And an address the owl is sent to is still checked before the browser opens it.
+    with pytest.raises(BrowserSecurityError):
+        service.navigate("lab", status.session_id, "http://127.0.0.1:7070")
+    with pytest.raises(BrowserSecurityError):
+        service.navigate("lab", status.session_id, "file:///etc/passwd")
+    assert factory.transport.paused_requests == [False, False]
+    service.close_all()
+
+
+@pytest.mark.parametrize("value", ("no", 0, None))
+def test_the_request_pause_setting_must_be_a_plain_yes_or_no(value) -> None:
+    with pytest.raises(BrowserValidationError):
+        ManagedBrowserConfig(pause_requests=value)
 
 
 @pytest.mark.parametrize("display", [True, 99, "", "localhost:0", "host:99", ":99\n", ":1;echo"])

@@ -129,7 +129,11 @@ event("ApprovalRequested", "approval.requested", {
   intent: enumeration("neutral", "primary", "warning", "destructive"),
   canAlwaysAllow: bool,
   expiresAt: instant,
-}, { warning: enumeration("irreversible", "security", "sharesData"), raw: ref("ApprovalRaw"), action: label });
+}, {
+  warning: enumeration("irreversible", "security", "sharesData"), raw: ref("ApprovalRaw"), action: label,
+  // Full access would let this step run without asking; sent to hosts whose turn says owlTurn.fullAccess 1.
+  fullAccessAllows: bool,
+});
 event("DraftCreated", "draft.created", {
   draftId: id, channel: id, from: display, to: list(display), body: text,
 }, {
@@ -158,7 +162,7 @@ const commands = {
   TurnStop: object({ type: literal("turn.stop"), turnId: id }),
   QuestionAnswer: object({ type: literal("question.answer"), questionId: id }, { optionId: id, text: nonempty }),
   ApprovalDecide: object({
-    type: literal("approval.decide"), approvalId: id, decision: enumeration("allowOnce", "alwaysAllow", "deny"),
+    type: literal("approval.decide"), approvalId: id, decision: enumeration("allowOnce", "alwaysAllow", "fullAccess", "deny"),
   }),
   DraftSend: object({ type: literal("draft.send"), draftId: id }, { version: { ...counter, minimum: 1 } }),
   DraftDiscard: object({ type: literal("draft.discard"), draftId: id }, { version: { ...counter, minimum: 1 } }),

@@ -134,6 +134,30 @@ def test_discovery_seals_credentials_to_native_main_without_printing_plaintext(s
     assert desktop_access(key_loader=lambda: {}, client=client)["status"] == "sign_in_required"
 
 
+def test_only_callers_that_know_weekly_cloud_credits_say_so():
+    identity, seen = str(uuid4()), []
+
+    def respond(request):
+        seen.append(request.headers.get("X-Alysis-Cloud-Credits"))
+        return httpx.Response(
+            200,
+            json={
+                "schema_version": 1,
+                "status": "available",
+                "account_id": identity,
+                "plan": "free",
+            },
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(respond))
+    discover("slk_fixture", client=client)
+    discover("slk_fixture", client=client, weekly_cloud=False)
+    discover("slk_fixture", client=client, weekly_cloud=True)
+    # The desktop app this engine ships in states Cloud credits by the usage week.
+    desktop_access(key_loader=lambda: {"alysis": "slk_fixture"}, client=client)
+    assert seen == [None, None, "weekly", "weekly"]
+
+
 @pytest.mark.parametrize(
     "status,body",
     [

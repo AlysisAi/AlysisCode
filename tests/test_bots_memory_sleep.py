@@ -2,6 +2,11 @@
 
 import base64
 import json
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -9,13 +14,15 @@ from test_bots_cloud_desktop import Provider
 from test_bots_compute import AzureWire
 from test_bots_compute_capacity import isolated  # noqa: F401
 
+import alysis_code
 from alysis_code.bots.allocation_ledger import AllocationLedger
-from alysis_code.bots.cloud_desktop import CloudDesktopFactory
-from alysis_code.bots.compute import CommandReceipt, ComputerSpec, ComputeUncertain
+from alysis_code.bots.cloud_desktop import BROWSER_FEATURES, CloudDesktopFactory
+from alysis_code.bots.compute import CommandReceipt, ComputeError, ComputerSpec, ComputeUncertain
 from alysis_code.bots.desktop_linux import DesktopError
 from alysis_code.bots.hosted_maintenance import MaintenanceLease
 from alysis_code.bots.models import BotInput, TaskInput
 from alysis_code.bots.workspace_objects import WorkspaceObjects
+from alysis_code.bots.workspaces import WorkspaceError
 
 
 class MemoryProvider(Provider):
@@ -612,3 +619,196 @@ def test_an_owl_whose_computer_is_still_settling_is_kept_with_a_clear_reason(tmp
         assert refused.status_code == 409
         assert "still shutting down" in refused.json()["detail"]
         assert any(item["id"] == bot for item in client.get("/v1/bots").json())
+
+
+class BrowsingProvider(MemoryProvider):
+    """A computer whose image's browser says what it can do: when it starts, and with the same
+    words when a host asks the image itself. ``declares`` None: an image from before browsers
+    declared anything."""
+
+    def __init__(self, declares):
+        super().__init__()
+        self.declares = declares
+        self.browser_starts = 0
+        self.asked = 0
+        self.unanswered = None
+
+    def run(self, ref, argv, *, timeout):
+        if argv[1:] == ["-I", "-c", BROWSER_FEATURES]:
+            self.asked += 1
+            if self.unanswered == "lost":
+                raise ComputeUncertain("Lost answer")
+            if self.unanswered == "failed":
+                return CommandReceipt(1, "", "private failure on the computer")
+            if self.unanswered == "garbled":
+                return CommandReceipt(0, "<html>not an answer</html>", "")
+            return CommandReceipt(0, json.dumps({"browser_features": self.declares or []}), "")
+        if argv[-2] != "start_memory":
+            request = json.loads(base64.b64decode(argv[-1]))
+            if request["operation"] == "browser_start":
+                self.browser_starts += 1
+                result = {"ready": True}
+                if self.declares is not None:
+                    result["features"] = self.declares
+                reply = {"id": request["id"], "session": request["session"], "result": result}
+                return CommandReceipt(0, json.dumps(reply), "")
+        return super().run(ref, argv, timeout=timeout)
+
+
+def browsing(tmp_path, provider):
+    computers = factory(tmp_path, provider)
+    computers.browser_enabled = True
+    return computers
+
+
+DECLARED = ["element_identity", "frame_snapshots", "site_data", "κάτι-νέο"]
+
+
+@pytest.mark.parametrize("declares", [DECLARED, [], None])
+def test_a_woken_computers_browser_can_do_what_it_could_before_it_slept(tmp_path, declares):
+    provider = BrowsingProvider(declares)
+    first = browsing(tmp_path, provider).browser("bot", lambda: False)
+    assert first.browser_features == frozenset(declares or ())
+    first.suspend(uuid4().hex)
+    # Another host process wakes it: its browser kept running, so it is not started again, and
+    # it is the same browser to this host.
+    woken = browsing(tmp_path, provider).browser("bot", lambda: False)
+    try:
+        assert woken.browser_features == frozenset(declares or ())
+        assert provider.browser_starts == 1 and provider.resumes == 1
+        # What the record says needs no question to the computer.
+        assert provider.asked == 0
+    finally:
+        woken.close()
+
+
+def before_browsers_were_recorded(computer):
+    """The computer's record as a host wrote it before it kept what the browser declared."""
+    record = json.loads(computer._record.read_text())
+    assert record.pop("browser_features") is not None and record["browser_started"] is True
+    computer._record.write_text(json.dumps(record))
+
+
+@pytest.mark.parametrize("declares", [DECLARED, None])
+def test_a_computer_asleep_since_an_earlier_host_is_asked_what_its_browser_can_do(
+    tmp_path, declares
+):
+    provider = BrowsingProvider(declares)
+    first = browsing(tmp_path, provider).browser("bot", lambda: False)
+    first.suspend(uuid4().hex)
+    before_browsers_were_recorded(first._surface._computer)
+    woken = browsing(tmp_path, provider).browser("bot", lambda: False)
+    assert woken.browser_features == frozenset(declares or ())
+    assert provider.asked == 1 and provider.browser_starts == 1
+    # Asked once: the answer stays with the computer's record for the hosts after this one.
+    woken.suspend(uuid4().hex)
+    later = browsing(tmp_path, provider).browser("bot", lambda: False)
+    try:
+        assert later.browser_features == frozenset(declares or ())
+        assert provider.asked == 1 and provider.browser_starts == 1
+    finally:
+        later.close()
+
+
+@pytest.mark.parametrize("unanswered", ["lost", "failed", "garbled"])
+def test_a_question_without_an_answer_keeps_the_browser_as_an_older_one_and_asks_again(
+    tmp_path, unanswered
+):
+    provider = BrowsingProvider(DECLARED)
+    first = browsing(tmp_path, provider).browser("bot", lambda: False)
+    first.suspend(uuid4().hex)
+    before_browsers_were_recorded(first._surface._computer)
+    provider.unanswered = unanswered
+    woken = browsing(tmp_path, provider).browser("bot", lambda: False)
+    # The computer still opens; nothing is taken for granted about its browser.
+    assert woken.alive() and woken.browser_features == frozenset()
+    woken.suspend(uuid4().hex)
+    assert "browser_features" not in json.loads(woken._surface._computer._record.read_text())
+    provider.unanswered = None
+    again = browsing(tmp_path, provider).browser("bot", lambda: False)
+    try:
+        assert again.browser_features == frozenset(DECLARED) and provider.asked == 2
+    finally:
+        again.close()
+
+
+def test_the_question_reads_what_the_computers_own_image_declares():
+    from alysis_code.bots.cloud_browser_worker import FEATURES
+    from alysis_code.bots.cloud_desktop import SOURCE_ROOT
+
+    def ask(source):
+        script = BROWSER_FEATURES.replace(repr(SOURCE_ROOT), repr(str(source)))
+        done = subprocess.run(
+            [sys.executable, "-I", "-c", script], capture_output=True, timeout=120, check=False
+        )
+        assert done.returncode == 0, done.stderr.decode()
+        return json.loads(done.stdout)
+
+    # This version's image answers with what its browser declares when it starts.
+    assert ask(Path(alysis_code.__file__).parents[1]) == {"browser_features": list(FEATURES)}
+    # An image from before browsers declared anything has nothing to name. Its files are
+    # readable by the user the question runs as (never root: it gives up root before it reads).
+    base = Path(tempfile.mkdtemp(prefix="alysis-older-image-"))
+    try:
+        older = base / "alysis_code" / "bots"
+        older.mkdir(parents=True)
+        for package in (older.parent, older):
+            (package / "__init__.py").write_text("")
+        (older / "cloud_browser_worker.py").write_text("METHODS = ()\n")
+        for path in (base, *base.rglob("*")):
+            path.chmod(0o755 if path.is_dir() else 0o644)
+        assert ask(base) == {"browser_features": []}
+    finally:
+        shutil.rmtree(base)
+
+
+class FlakyProvider(MemoryProvider):
+    """A provider that is briefly unreachable, as while the Cloud service restarts."""
+
+    down = False
+
+    def status(self, ref):
+        if self.down:
+            raise ComputeError("The Cloud service's answer was lost; its outcome is unknown.")
+        return super().status(ref)
+
+
+def test_a_computer_put_to_sleep_under_its_surfaces_opens_again(tmp_path):
+    provider = MemoryProvider()
+    computers = factory(tmp_path, provider)
+    desktop = computers._acquire("bot", "desktop", lambda: False)
+    browser = computers._acquire("bot", "browser", lambda: False)
+    asleep = desktop._computer
+    # Its credits or billing could not be confirmed: it sleeps while both surfaces hold it.
+    asleep._billing_exhausted()
+    assert not desktop.alive() and not browser.alive()
+    assert provider.status(asleep.ref).state == "stopped"
+    again = computers._acquire("bot", "desktop", lambda: False)
+    assert again.alive() and again._computer is not asleep
+    assert again.ref == asleep.ref and again._computer.memory_reopened
+    assert provider.resumes == 1 and not provider.deleted
+    # The old surfaces were left behind by the new session: releasing them changes nothing.
+    desktop.close()
+    browser.close()
+    assert desktop._released and browser._released and again.alive()
+    assert computers._acquire("bot", "browser", lambda: False).alive()
+    again.close()
+
+
+def test_a_sleep_cut_short_by_an_outage_finishes_before_the_computer_opens_again(tmp_path):
+    provider = FlakyProvider()
+    computers = factory(tmp_path, provider)
+    desktop = computers._acquire("bot", "desktop", lambda: False)
+    computers._acquire("bot", "browser", lambda: False)
+    provider.down = True
+    with pytest.raises(ComputeError):
+        desktop._computer._billing_exhausted()
+    record = json.loads(desktop._record.read_text())
+    assert record["state"] == "sleep_requested"
+    with pytest.raises(WorkspaceError, match="still going to sleep"):
+        computers._acquire("bot", "desktop", lambda: False)
+    provider.down = False
+    again = computers._acquire("bot", "desktop", lambda: False)
+    assert again.alive() and again.ref == desktop.ref and provider.resumes == 1
+    assert not provider.deleted
+    again.close()

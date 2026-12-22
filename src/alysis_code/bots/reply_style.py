@@ -68,10 +68,14 @@ FOLLOW_UPS_GUIDANCE = (
     "in scheduled, routine or peer turns. Put nothing else in the block.\n"
 )
 
+# Updates are written before the reply, while the conversation and any recalled lines may be in
+# another language; the person's newest message is what the reply answers, so it sets the language.
+REPLY_LANGUAGE = "in the language of the person's latest message"
+
 PROGRESS_NOTE_GUIDANCE = (
     "Short updates while you work: when the person waits on work that needs tools, the app asks you for a "
     "short update as the work starts and at milestones. Write one only when asked, in the same "
-    "response as your tool calls, in the language your reply will use and in the person's "
+    "response as your tool calls, " + REPLY_LANGUAGE + ", and in the person's "
     "own words for things: never a tool, device type, "
     "error message or internal feature name. Text you write beside tool calls at other times is not shown "
     "to the person, so do not narrate your steps.\n"
@@ -99,19 +103,22 @@ NO_PROGRESS_NOTE_TOOLS = frozenset(
 # Each update is asked for only beside the call where it is due: in a long system prompt the
 # guidance above is easy to miss, and a line asked for at the moment reads like a person's.
 ACK_REMINDER = (
-    "If you need tools before you can answer, start this response with one short sentence to the person, in the "
-    "language your reply will use, saying what you are doing now and naming the concrete thing, under twenty words, "
+    "If you need tools before you can answer, start this response with one short sentence to the person, "
+    + REPLY_LANGUAGE
+    + ", saying what you are doing now and naming the concrete thing, under twenty words, "
     "then call the tools. Describe the next step, never a result, in the person's own words for things."
 )
 PLAN_REMINDER = (
     "If the work so far established a useful finding, a changed plan or a blocker, share it "
-    "in one short sentence beside the tool calls, in the person's language. Include a next "
+    "in one short sentence beside the tool calls, " + REPLY_LANGUAGE + ". Include a next "
     "step only if it helps. If nothing material has changed, write no update."
 )
 MILESTONE_REMINDER = (
     "You have been working a while without an update. If a real piece of the work is done, or your plan changed "
     "because a route was blocked, write one short line to the person beside this response's tool calls, under "
-    "thirty-five words, in the language your reply will use: what is done, with numbers where they help, and what "
+    "thirty-five words, "
+    + REPLY_LANGUAGE
+    + ": what is done, with numbers where they help, and what "
     "comes next. Never mention retries, errors you got past or how a tool behaved. If nothing real changed, write no text."
 )
 PROGRESS_NOTE_REMINDER = ACK_REMINDER

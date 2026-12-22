@@ -126,7 +126,12 @@ from ..permission_policy import (
     PolicyEffect,
     default_permission_policy_path,
 )
-from ..person_request import OwnComputerGrant, PersonRequestError, own_computer_grant
+from ..person_request import (
+    OwnComputerGrant,
+    PersonRequestError,
+    every_turn_grant,
+    own_computer_grant,
+)
 from ..personas import (
     BUILTIN_PERSONAS,
     DEFAULT_PERSONA,
@@ -297,6 +302,8 @@ CHAT_SEND_ALLOWED_FIELDS = frozenset(
         "context_blocks",
         "host_context",
         "person_request",
+        "own_computer",
+        "host_servers",
         "skill",
         "explicit_plugin_skill",
         "idempotency_key",
@@ -2184,8 +2191,13 @@ class StdioBridge(JsonLineBridge):
             raise ProtocolError("invalid_field", str(exc), request_id=request.id) from exc
         try:
             # The host vouches that the person's own request started this turn, and names what
-            # that permits inside the owl's own computer (person_request.py).
+            # that permits inside the owl's own computer (person_request.py), and names the owl's
+            # own computer, which nothing there waits for, whoever started the turn, and the
+            # built-in servers it runs itself, whose tools follow the approval level.
             own_computer = own_computer_grant(params.get("person_request"))
+            every_turn = every_turn_grant(params.get("own_computer"), params.get("host_servers"))
+            if every_turn is not None:
+                own_computer = every_turn.merged(own_computer)
         except PersonRequestError as exc:
             raise ProtocolError("invalid_field", str(exc), request_id=request.id) from exc
         raw_idempotency_key = params.get("idempotency_key")
@@ -3457,7 +3469,7 @@ class StdioBridge(JsonLineBridge):
         if peer_message_id is None:
             session.agent_session.memory_scope = memory_scope
             session.agent_session.project_folders = project_folders or []
-        # Set for every turn, so a grant never reaches a turn the person didn't start.
+        # Set for every turn, so a grant never outlives the prompt it came with.
         session.agent_session.own_computer_grant = (
             own_computer_grant if peer_message_id is None else None
         )

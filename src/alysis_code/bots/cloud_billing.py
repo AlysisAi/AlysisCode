@@ -3,6 +3,10 @@
 The billing database owns time, plan conversion, balances and idempotency. Five
 second heartbeats bound unfunded work; uncertain intervals and cleanup are
 operator costs, never reconstructed from a task's lifetime or a UI screenshot.
+Billing that answers "no" stops a computer at once. A heartbeat that cannot ask
+(the provider or billing is briefly unreachable, as while a service restarts)
+lets the computer run on for a bounded grace period, unbilled; once both answer
+again, metering goes on in a new session that checks the credits first.
 
 Rollout: apply the Cloud billing migration and update the cloud-bots entitlement
 function first. Supply billing_url and billing_key through the hosted controller's
@@ -14,6 +18,7 @@ from __future__ import annotations
 
 import math
 import threading
+import time
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
@@ -28,7 +33,7 @@ class BillingUnavailable(DesktopError):
 
 
 class CloudCreditsExhausted(BillingUnavailable):
-    """The account has no Cloud computer credits left until its next monthly reset.
+    """The account has no Cloud computer credits left until its next reset.
 
     `refusal` is closed, structured data for the app (a code and the reset time the
     billing service gave), so it can say when credits return without reading this text.
@@ -129,7 +134,7 @@ class AccountBilling:
         status = self.status()
         if not status["can_run"]:
             raise CloudCreditsExhausted(
-                "No Cloud computer credits are available. Check your plan allowance or wait for its monthly reset.",
+                "No Cloud computer credits are available. Check your plan allowance or wait for its next reset.",
                 status.get("resets_at"),
             )
 
@@ -140,13 +145,22 @@ class AccountBilling:
 
 
 class BillingSession:
-    def __init__(self, account, bot, on_exhausted, *, running):
+    HEARTBEAT_SECONDS = 5
+    # How long a computer runs on while its meter cannot ask whether it may (a restart of the
+    # service, a network blip). That time is never billed, so this bounds the operator's cost.
+    GRACE_SECONDS = 120
+
+    def __init__(self, account, bot, on_exhausted, *, running, grace=None, clock=time.monotonic):
         self.account, self.bot, self.on_exhausted = account, bot, on_exhausted
         self.id = str(uuid4())
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._ended = False
         self.running = running
+        self.grace = self.GRACE_SECONDS if grace is None else grace
+        self._clock = clock
+        # Since when heartbeats could not ask; None while each one was answered.
+        self._unconfirmed_since = None
 
     @property
     def active(self):
@@ -169,22 +183,63 @@ class BillingSession:
         self.thread.start()
 
     def _run(self):
-        while not self._stop.wait(5):
-            try:
-                with self._lock:
-                    if self._ended:
-                        return
-                    confirmed = self._confirmed_running()
-                    allowed = self.account.request(
-                        "tick" if confirmed else "abort", session=self.id
-                    )["can_run"]
-            except Exception:
-                allowed = False
-            if not allowed:
+        while not self._stop.wait(self.HEARTBEAT_SECONDS):
+            outcome = self._beat()
+            if outcome == "ended":
+                return
+            if outcome == "unconfirmed" and self._clock() - self._unconfirmed_since < self.grace:
+                continue
+            if outcome != "allowed":
                 self._stop.set()
                 # No billing lock is held while the provider is stopped.
                 self.on_exhausted()
                 return
+
+    def _beat(self):
+        """One heartbeat: "allowed", "denied" (billing said no), "stopped" (the provider says
+        the computer no longer runs) or "unconfirmed" (the provider or the billing could not
+        be asked); "ended" once the session is closed."""
+        with self._lock:
+            if self._ended:
+                return "ended"
+            try:
+                running = self.running()
+            except Exception:
+                return self._unconfirmed()
+            if running is not True:
+                try:
+                    self.account.request("abort", session=self.id)
+                except Exception:
+                    pass
+                return "stopped"
+            try:
+                if self._unconfirmed_since is None:
+                    allowed = self.account.request("tick", session=self.id)["can_run"]
+                else:
+                    allowed = self._resume()
+            except Exception:
+                return self._unconfirmed()
+            self._unconfirmed_since = None
+            return "allowed" if allowed is True else "denied"
+
+    def _unconfirmed(self):
+        if self._unconfirmed_since is None:
+            self._unconfirmed_since = self._clock()
+        return "unconfirmed"
+
+    def _resume(self):
+        """Metering again after heartbeats it could not confirm. The billing database ends a
+        session whose heartbeats stopped for long, and never bills that gap, so the old session
+        closes unbilled and the computer is admitted again in a new one, which checks its
+        credits like any start."""
+        try:
+            self.account.request("abort", session=self.id)
+        except Exception:
+            pass
+        session = str(uuid4())
+        begun = self.account.request("begin", session=session, bot=self.bot)
+        self.id = session
+        return begun["can_run"]
 
     def close(self):
         self._stop.set()

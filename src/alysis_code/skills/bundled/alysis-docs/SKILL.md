@@ -9,6 +9,7 @@ Do not use when: The task is ordinary coding, documentation writing, or research
 
 ## Find the relevant documentation
 
+- For where a control is in the running app, first use the app's own settings or places lookup when this session offers one. It reflects the installed app; the website may not list every setting.
 - Use `web_fetch` to read https://alysiscode.com/llms.txt, then fetch the relevant Markdown page links from that index. Reuse relevant pages already read in the conversation; do not load the entire manual.
 - The index and pages come from the same source as the human-readable website. Each Markdown page identifies its canonical website URL; use that URL for citations.
 - If the index is unavailable, use `web_search` when available to find the topic on `alysiscode.com`, then read the relevant official page. A JavaScript shell or a search snippet alone is not the documentation.

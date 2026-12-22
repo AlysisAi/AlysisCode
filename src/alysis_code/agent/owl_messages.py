@@ -10,8 +10,10 @@ from .tool_definition import ToolDef
 
 SEND = "send_owl_message"
 GUIDANCE = """Use send_owl_message for each message to the person in this conversation.
-When no lookup or work is needed, send just the final answer. When starting work, immediately
-send one ack in the person's language, a single sentence naming the first step. Start that step in
+When the latest message needs no lookup or work (something you can answer, advise on, suggest,
+draft, rewrite or translate from the conversation), reply with just the final answer at once:
+no lookup, search or read comes before it. When starting work, immediately
+send one ack in the language of the person's latest message, a single sentence naming the first step. Start that step in
 the same response when possible. Only send an update after a meaningful finding changes
 what the person knows. Skip plans, routine progress, retries and duplicate updates.
 An intention to check something is an ack. Run the check before sending final. Send final
@@ -22,6 +24,10 @@ Use the separate decision cards for questions and approvals. Never send private 
 NOTE_UNFOLLOWED = (
     "Your reply was not shown yet. Your opening message to the person named the step you would "
     "take first, and no step has run in this turn since then. Reply again."
+)
+RESULT_UNFOLLOWED = (
+    "Your reply was not shown yet. It says this turn produced a result, and no step in this turn "
+    "produced one. Reply again."
 )
 
 

@@ -27,6 +27,7 @@ from ..ide.managed_browser import (
     BrowserNotFoundError,
     BrowserPageUnavailableError,
     BrowserPageUnreachableError,
+    BrowserPointInFrameError,
     BrowserSecurityError,
     BrowserStaleFrameError,
     BrowserTargetHiddenError,
@@ -92,7 +93,8 @@ METHODS = frozenset(
 # (double, triple). "select_options": select_options chooses several options of a multiple
 # select. "page_images": capture_image shows one element or the full page as an image.
 # "file_chooser": a step that opens a file chooser holds it and reports its file input, which
-# upload_file answers.
+# upload_file answers. "own_page_click": visual_click(own_page=True) is sent only when the hit
+# test puts its point in a document of the page's own, never in another site's frame or a plugin.
 OPERATIONS = (
     "element_identity",
     "fill",
@@ -112,6 +114,7 @@ OPERATIONS = (
     "select_options",
     "page_images",
     "file_chooser",
+    "own_page_click",
 )
 ERRORS = {
     cls.__name__: cls
@@ -126,6 +129,7 @@ ERRORS = {
         BrowserNotFoundError,
         BrowserPageUnavailableError,
         BrowserPageUnreachableError,
+        BrowserPointInFrameError,
         BrowserSecurityError,
         BrowserStaleFrameError,
         BrowserTargetHiddenError,

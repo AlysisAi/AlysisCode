@@ -29,8 +29,10 @@ from alysis_code.ide.managed_browser import (
     BrowserDialogOpenError,
     BrowserNoDialogError,
     BrowserNotFoundError,
+    BrowserPointInFrameError,
     BrowserStaleFrameError,
     BrowserTargetHiddenError,
+    BrowserVisualFrame,
     BrowserWaitTimeoutError,
     ManagedBrowserService,
 )
@@ -51,6 +53,8 @@ class HandsBrowser(PageBrowser):
         self.frame_nodes: list[dict] = []
         self.frame_loader = "pay-loader-1"
         self.frame_values: dict[int, str] = {}
+        # Whether the point of the next coordinate click lies in the other site's frame.
+        self.point_in_frame = False
         self.dialog: tuple[str, str] | None = None
         # What the website reports during the next acting step (page_report), read once.
         self.reported: dict | None = None
@@ -110,6 +114,21 @@ class HandsBrowser(PageBrowser):
         self._set_value(kwargs, text)
         self._acted()
         return {"filled": True, "value_matches": True, "submitted": kwargs.get("submit", False)}
+
+    def scroll(self, owner, session_id, selector, **kwargs):
+        self._call("scroll", owner, session_id, selector, **kwargs)
+        self._acted()
+
+    def capture_visual_frame(self, owner, session_id, **kwargs):
+        self._call("capture_visual_frame", owner, session_id, **kwargs)
+        return BrowserVisualFrame(owner, session_id, self.generation, 0, PREVIEW, 2, 2, 2, 2, b"p")
+
+    def click_visual_frame(self, owner, session_id, frame, x, y, **kwargs):
+        self._call("click_visual_frame", owner, session_id, frame, x, y, **kwargs)
+        if kwargs.get("own_page") and self.point_in_frame:
+            raise BrowserPointInFrameError("That point is in another website's frame.")
+        self._acted()
+        return {"dispatched": True, "command_generation": self.generation}
 
     def set_checked(self, owner, session_id, selector, checked, **kwargs):
         self._call("set_checked", owner, session_id, selector, checked, **kwargs)
@@ -639,12 +658,80 @@ def test_a_control_inside_an_open_shadow_root_is_clicked_by_its_identity(lab):
     assert call[4]["expected_backend_node_id"] == page.backend_of(inside[0])
 
 
-def test_input_sent_to_a_point_is_still_refused_on_a_page_with_another_sites_frame(lab):
-    # A wheel lands on whatever is under its point, possibly the other site's frame.
+def test_a_page_with_another_sites_frame_still_scrolls(lab):
+    # A wheel over the page's own element only moves what is under it: like any reading, it
+    # needs no website's permission, so a frame of another site on the page does not hold it.
     add_payment_frame(lab.browser.page, lab.browser)
     observation = lab.call()
     send = ref(observation["page_view"], '- button "Αποστολή"')
-    with pytest.raises(BrowserRefusal, match="embeds content from another site"):
+    lab.adapter.interactive_previews = False  # no website is approved for input
+    scrolled = lab.call(
+        "browser_scroll", {"source_id": observation["source_id"], "node": send, "delta_y": 300}
+    )
+    (call,) = lab.sent("scroll")
+    assert call[4]["delta_y"] == 300 and "frame_id" not in call[4]
+    assert call[4]["expected_backend_node_id"] == lab.browser.page.backend_of(
+        lab.browser.fields["send"]
+    )
+    assert scrolled["source_id"] != observation["source_id"]
+
+
+def screenshot(lab):
+    return lab.adapter.call(task(), "browser_screenshot", {}, token(), image_input=True)
+
+
+def click_point(lab, image, **how):
+    arguments = {"source_id": image.observation["source_id"], "x": 1, "y": 1, **how}
+    return lab.adapter.call(task(), "browser_visual_click", arguments, token(), image_input=True)
+
+
+def test_a_click_at_a_point_of_the_page_goes_out_beside_another_sites_frame(lab):
+    add_payment_frame(lab.browser.page, lab.browser)
+    clicked = click_point(lab, screenshot(lab), button="right")
+    (call,) = lab.sent("click_visual_frame")
+    # The browser sends it only when the point is in the page's own documents.
+    assert call[4]["own_page"] is True and call[4]["button"] == "right"
+    assert clicked.observation["action"]["dispatched"] is True
+
+
+def test_a_click_at_a_point_inside_another_sites_frame_is_not_sent_and_names_the_way_in(lab):
+    add_payment_frame(lab.browser.page, lab.browser)
+    lab.browser.point_in_frame = True
+    with pytest.raises(BrowserInputNotSent, match="inside a frame from another website") as refusal:
+        click_point(lab, screenshot(lab))
+    assert "browser_click with that ref" in str(refusal.value)
+    # The frame's own controls are still reached by their refs, with that site's approval.
+    view = lab.call()["page_view"]
+    assert ref(view, '- button "Pay"') != ref(view, '- button "Αποστολή"')
+    # And the page's own controls by a point again.
+    lab.browser.point_in_frame = False
+    assert click_point(lab, screenshot(lab)).observation["action"]["dispatched"] is True
+
+
+def test_a_browser_that_cannot_check_the_point_takes_no_click_at_one_beside_a_frame():
+    page, fields = form_page()
+    lab = Lab(page, fields, features=frozenset(OPERATIONS) - {"own_page_click"})
+    try:
+        # On a page of its own alone the click goes as it always did.
+        click_point(lab, screenshot(lab))
+        (call,) = lab.sent("click_visual_frame")
+        assert "own_page" not in call[4]
+        add_payment_frame(page, lab.browser)
+        lab.browser.show(page)
+        with pytest.raises(BrowserRefusal, match="embeds content from another site"):
+            click_point(lab, screenshot(lab))
+        assert len(lab.sent("click_visual_frame")) == 1
+    finally:
+        lab.adapter.close()
+
+
+def test_a_plugin_on_the_page_still_holds_a_wheel_back(lab):
+    page = lab.browser.page
+    page.add(page.body, "EMBED", "EmbeddedObject")
+    lab.browser.show(page)
+    observation = lab.call()
+    send = ref(observation["page_view"], '- button "Αποστολή"')
+    with pytest.raises(BrowserRefusal, match="embeds content from another site or a plugin"):
         lab.call(
             "browser_scroll", {"source_id": observation["source_id"], "node": send, "delta_y": 300}
         )

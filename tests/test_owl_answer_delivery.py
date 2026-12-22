@@ -1,5 +1,6 @@
 """Only the intended foreground answer or background report reaches Owl chat."""
 
+import json
 from contextlib import closing
 
 import pytest
@@ -7,6 +8,7 @@ import pytest
 from alysis_code.acp.owl_activity import OwlActivity, Worker
 from alysis_code.acp.owl_turn import OwlTurnStream
 from alysis_code.acp.updates import SessionUpdates
+from alysis_code.agent.owl_outcome_check import RESULT_CHECK_INSTRUCTIONS
 from alysis_code.agent.tool_definition import ToolDef
 from alysis_code.llm.types import LLMResponse, ToolCall
 from tests.test_acp_agent import _delegate, _owl_events, _owl_prompt, _voice_session
@@ -35,9 +37,15 @@ def test_direct_answer_follows_only_public_progress(workspace, monkeypatch, flow
     }.get(flow, [])
     note = "Ελέγχω τα εισιτήρια."
     calls = []
+    checks = []
 
     class Model(_Model):
         def chat(self, *, messages, **kwargs):
+            if messages[0]["content"] == RESULT_CHECK_INSTRUCTIONS:
+                # Only a tool search ran, or a lookup that failed before doing anything: the
+                # Engine reads whether the answer claims a result.
+                checks.append(messages[-1]["content"])
+                return LLMResponse(content='{"claims_result": false}', tool_calls=[], raw={})
             i = len(calls)
             calls.append([m["content"] for m in messages if m["role"] == "user"])
             if flow == "retry":
@@ -70,18 +78,22 @@ def test_direct_answer_follows_only_public_progress(workspace, monkeypatch, flow
         terminal = _terminal(host, sid)
         events = _owl_events(host, sid)
         assert len(calls) == len(lookups) + 1
+        # The result check reads the answer beside the person's request.
+        assert [json.loads(check) for check in checks] == (
+            [{"request": request, "reply": answer}] if flow in {"discovery", "missing"} else []
+        )
         assert all(request in messages for messages in calls)
         assert "Private" not in repr(events)
         if flow == "short":
             assert [m["content"] for m in session.messages if m["role"] == "assistant"] == [answer]
-        if flow == "missing":
-            assert terminal["type"] == "turn.failed", terminal
-            return
         assert terminal["type"] == "turn.done", terminal
         assert not any(e["type"] == "turn.ack" for e in events)
         messages = [e for e in events if e["type"] == "message.delta"]
+        # The page that didn't open: the answer that says so in its own words is the reply.
         assert [(e["kind"], e["text"]) for e in messages] == (
-            [("ack", note), ("final", answer)] if flow == "search" else [("reply", answer)]
+            [("ack", note), ("final", answer)]
+            if flow in {"search", "missing"}
+            else [("reply", answer)]
         )
         assert len({e["messageId"] for e in messages}) == len(messages)
         assert [e["messageId"] for e in events if e["type"] == "message.done"] == [

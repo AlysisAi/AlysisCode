@@ -1223,6 +1223,33 @@ def _whoami_payload(cfg: AppConfig) -> dict[str, Any]:
     return payload
 
 
+@app.command("account-mail", hidden=True)
+def account_mail(
+    json_output: bool = typer.Option(False, "--json", help=_JSON_OPTION_HELP),
+) -> None:
+    """Name the owls' mail service and the account key that opens it, for the desktop app's owls."""
+    from ... import account_login
+
+    key = account_login.load_persisted_profile_keys().get(account_login.cloud.PROFILE_KEY)
+    signed_in = isinstance(key, str) and key.startswith("slk_")
+    base = account_login.cloud.owl_mail_url() if signed_in else ""
+    if json_output is not True:
+        message = (
+            f"Owls' mail uses your Alysis account through {base}."
+            if signed_in and base
+            else "Not logged in. Run `alysis login` to connect your Alysis Code account."
+        )
+        _console().print(message, highlight=False)
+        if not (signed_in and base):
+            raise typer.Exit(code=1)
+        return
+    if not (signed_in and base):
+        typer.echo(json.dumps({"ok": False, "error": "signed_out"}, sort_keys=True))
+        raise typer.Exit(code=1)
+    # The key goes only to the supervising app that ran this command, on this computer.
+    typer.echo(json.dumps({"ok": True, "api_base": base, "key": key}, sort_keys=True))
+
+
 @app.command()
 def whoami(
     json_output: bool = typer.Option(False, "--json", help=_JSON_OPTION_HELP),
@@ -1476,8 +1503,8 @@ def limit_reset(
 ) -> None:
     """List the weekly resets your account was given, or use one now.
 
-    A weekly reset refills your weekly and 5-hour limits at once. Your credits and your
-    plan's regular schedule don't change.
+    A weekly reset refills your weekly limit by starting a new week now. Your plan and its
+    price don't change.
     """
     from ... import account_login
 
@@ -1496,7 +1523,7 @@ def limit_reset(
             for r in resets
         ]
 
-    refills = "Your weekly and 5-hour limits go back to full now."
+    refills = "Your weekly limit goes back to full and a new week starts now."
 
     try:
         if use is None:

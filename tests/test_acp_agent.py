@@ -581,7 +581,7 @@ def _owl_events(host: _Host, session_id: str) -> list[dict[str, Any]]:
     ]
 
 
-def _decision_prompt(host, turn_id, *, apps=False):
+def _decision_prompt(host, turn_id, *, apps=False, owl_turn=None, alysis=None):
     session_id = host.call(
         "session/new",
         {
@@ -593,6 +593,8 @@ def _decision_prompt(host, turn_id, *, apps=False):
     params = _owl_prompt(session_id, turn_id, "Continúa con mi solicitud")
     params["_meta"]["alysis"]["owlTurn"]["decisionCards"] = 1
     params["_meta"]["alysis"]["owlTurn"]["heldDrafts"] = 1
+    params["_meta"]["alysis"]["owlTurn"].update(owl_turn or {})
+    params["_meta"]["alysis"].update(alysis or {})
     return session_id, host.request("session/prompt", params)
 
 
@@ -828,6 +830,221 @@ def test_saved_consent_uses_the_bound_action_and_real_redaction_markers(tmp_path
     private_key = {**payload["action"], "command": "cat <redacted-private-key>"}
     assert consent_key("owl-a", {**payload, "action": private_key}) is None
     assert consent_key("owl-a", {**payload, "metadata": {"always_ask_person": True}}) is None
+
+
+def _tool_request(
+    tool: str, *, server: str = "agents", arguments: str = "{}", **metadata: Any
+) -> ApprovalRequest:
+    return ApprovalRequest(
+        kind="mcp",
+        reason="This configured MCP tool can act outside the project sandbox.",
+        preview=f"mcp__{server}__{tool}\n{arguments}",
+        command=f"mcp__{server}__{tool}",
+        metadata={
+            "access": "write",
+            "mcp_server": server,
+            "mcp_tool": tool,
+            "mcp_server_id": server,
+            "mcp_tool_id": tool,
+            "destructive": False,
+            "connector_risk": "warning",
+            **metadata,
+        },
+    )
+
+
+def test_owl_always_allow_covers_one_tool_of_one_server(host_for) -> None:
+    allowed = []
+
+    def turn(session, message, token):
+        for tool, preview in (
+            ("join_meeting", "https://meet.example/abc"),
+            ("join_meeting", "https://teams.example/xyz?ζ=1"),
+            ("leave_meeting", "m-1"),
+        ):
+            request = _tool_request(tool, arguments=json.dumps({"link": preview}))
+            if session.surface.request_approval(request).allow:
+                allowed.append(tool)
+        return 0
+
+    host = host_for(turn)
+    session, prompt = _decision_prompt(host, "tool-consent")
+    first = _wait_owl_event(host, "approval.requested")
+    assert first["canAlwaysAllow"] is True
+    params = {
+        "sessionId": session,
+        "turnId": "tool-consent",
+        "command": {
+            "type": "approval.decide",
+            "approvalId": first["approvalId"],
+            "decision": "alwaysAllow",
+        },
+    }
+    assert host.call("_alysis/owls/command", params) == {"accepted": True}
+    # The same tool with other arguments runs without a card; another tool still asks.
+    second = host.out.wait_for(
+        lambda m: (
+            m.get("params", {}).get("update", {}).get("event", {}).get("type")
+            == "approval.requested"
+            and m["params"]["update"]["event"]["approvalId"] != first["approvalId"]
+        )
+    )["params"]["update"]["event"]
+    assert allowed == ["join_meeting", "join_meeting"]
+    params["command"].update(approvalId=second["approvalId"], decision="allowOnce")
+    assert host.call("_alysis/owls/command", params) == {"accepted": True}
+    host.out.wait_for(lambda m: m.get("id") == prompt)
+    assert allowed == ["join_meeting", "join_meeting", "leave_meeting"]
+
+
+_ASKS_EVERY_TIME = {
+    "connector_effect": "asks",
+    "always_ask_person": True,
+    "mandatory_explicit_approval": True,
+}
+
+
+def _next_card(host, *seen: str) -> dict[str, Any]:
+    return host.out.wait_for(
+        lambda m: (
+            m.get("params", {}).get("update", {}).get("event", {}).get("type")
+            == "approval.requested"
+            and m["params"]["update"]["event"]["approvalId"] not in seen
+        )
+    )["params"]["update"]["event"]
+
+
+def _decide(host, session: str, turn: str, card: dict[str, Any], decision: str) -> dict:
+    command = {"type": "approval.decide", "approvalId": card["approvalId"], "decision": decision}
+    return host.call(
+        "_alysis/owls/command", {"sessionId": session, "turnId": turn, "command": command}
+    )
+
+
+def test_a_turn_at_full_access_asks_only_what_asks_every_time(host_for) -> None:
+    allowed = []
+
+    def turn(session, message, token):
+        for tool, metadata in (
+            ("save_note", {}),
+            ("rename_file", {"destructive": True}),
+            ("send_email", _ASKS_EVERY_TIME),
+        ):
+            if session.surface.request_approval(_tool_request(tool, **metadata)).allow:
+                allowed.append(tool)
+        return 0
+
+    host = host_for(turn)
+    session, prompt = _decision_prompt(
+        host, "full-turn", owl_turn={"fullAccess": 1}, alysis={"approvalLevel": "full"}
+    )
+    card = _wait_owl_event(host, "approval.requested")
+    assert allowed == ["save_note", "rename_file"]
+    assert card["fullAccessAllows"] is False
+    assert _decide(host, session, "full-turn", card, "fullAccess") == {"accepted": False}
+    assert _decide(host, session, "full-turn", card, "allowOnce") == {"accepted": True}
+    host.out.wait_for(lambda m: m.get("id") == prompt)
+    assert allowed == ["save_note", "rename_file", "send_email"]
+
+
+def test_full_access_chosen_on_a_card_covers_the_rest_of_the_turn(host_for) -> None:
+    allowed = []
+
+    def turn(session, message, token):
+        for tool, metadata in (
+            ("save_note", {}),
+            ("rename_file", {}),
+            ("send_email", _ASKS_EVERY_TIME),
+        ):
+            if session.surface.request_approval(_tool_request(tool, **metadata)).allow:
+                allowed.append(tool)
+        return 0
+
+    host = host_for(turn)
+    session, prompt = _decision_prompt(host, "full-card", owl_turn={"fullAccess": 1})
+    first = _wait_owl_event(host, "approval.requested")
+    assert first["fullAccessAllows"] is True
+    assert not allowed
+    assert _decide(host, session, "full-card", first, "fullAccess") == {"accepted": True}
+    last = _next_card(host, first["approvalId"])
+    assert allowed == ["save_note", "rename_file"]
+    assert last["fullAccessAllows"] is False
+    assert _decide(host, session, "full-card", last, "fullAccess") == {"accepted": False}
+    assert _decide(host, session, "full-card", last, "deny") == {"accepted": True}
+    host.out.wait_for(lambda m: m.get("id") == prompt)
+    assert allowed == ["save_note", "rename_file"]
+
+
+def test_a_host_without_the_full_access_choice_keeps_its_cards(host_for) -> None:
+    allowed = []
+
+    def turn(session, message, token):
+        for tool in ("save_note", "rename_file"):
+            if session.surface.request_approval(_tool_request(tool)).allow:
+                allowed.append(tool)
+        return 0
+
+    host = host_for(turn)
+    session, prompt = _decision_prompt(host, "no-full")
+    first = _wait_owl_event(host, "approval.requested")
+    assert "fullAccessAllows" not in first
+    assert _decide(host, session, "no-full", first, "fullAccess") == {"accepted": False}
+    assert _decide(host, session, "no-full", first, "allowOnce") == {"accepted": True}
+    second = _next_card(host, first["approvalId"])
+    assert allowed == ["save_note"]
+    assert _decide(host, session, "no-full", second, "allowOnce") == {"accepted": True}
+    host.out.wait_for(lambda m: m.get("id") == prompt)
+    assert allowed == ["save_note", "rename_file"]
+
+
+def test_a_tool_consent_never_covers_what_must_ask_every_time(tmp_path) -> None:
+    from alysis_code.acp.owl_consent import consent_key
+    from alysis_code.ide.approval_binding import build_approval_binding
+
+    def key(request: ApprovalRequest, owl: str = "owl-a") -> str | None:
+        binding = build_approval_binding(
+            request, project_root=tmp_path, runtime_fingerprint="process-one", mode="review"
+        )
+        payload = {
+            **binding.renderer_payload(),
+            "metadata": dict(request.metadata),
+            "allow_for_session_supported": False,
+        }
+        return consent_key(owl, payload)
+
+    saved = key(_tool_request("post_meeting_notes"))
+    assert saved
+    assert key(_tool_request("post_meeting_notes")) == saved
+    assert key(_tool_request("post_meeting_notes"), owl="owl-b") != saved
+    assert key(_tool_request("post_meeting_notes", server="agents-2")) != saved
+    assert key(_tool_request("memory_update")) != saved
+    for flag in (
+        "destructive",
+        "mandatory_explicit_approval",
+        "always_ask_person",
+        "allow_for_session_disabled",
+        "unverified_connector",
+    ):
+        assert key(_tool_request("post_meeting_notes", **{flag: True})) is None, flag
+    assert key(_tool_request("post_meeting_notes", connector_effect="asks")) is None
+    # The host's steps whose card shows what the call carries are read each time.
+    for step in ("trigger", "memory_update", "create_bot", "coordinate_bots"):
+        assert key(_tool_request(step, host_mcp_tool=step)) is None, step
+        assert (
+            key(_tool_request("use_tool", mcp_call_through=True, mcp_called_tool=step)) is None
+        ), step
+    assert key(_tool_request("leave_meeting", owl_schedule_preview={"when": "Daily"})) is None
+    # Through the agents server's call-through tool: the tool it names, never the door itself.
+    through = key(
+        _tool_request("use_tool", mcp_call_through=True, mcp_called_tool="meeting_status")
+    )
+    assert through and through != saved
+    assert key(
+        _tool_request("use_tool", mcp_call_through=True, mcp_called_tool="send_message")
+    ) not in (
+        None,
+        through,
+    )
+    assert key(_tool_request("use_tool", mcp_call_through=True)) is None
 
 
 def test_owl_draft_sends_only_current_version(host_for) -> None:
@@ -2461,6 +2678,12 @@ def test_the_persons_own_request_permits_the_owls_own_computer_for_that_prompt_o
     )
     initialized = host.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
     assert initialized["agentCapabilities"]["_meta"]["alysis"]["ownComputerByRequest"] is True
+    # The host's own servers it may vouch for, so a host never names one this engine refuses.
+    assert initialized["agentCapabilities"]["_meta"]["alysis"]["owlHostActionServers"] == [
+        "agents",
+        "data",
+        "email",
+    ]
     session_id = host.new_session()
     grant = {"ownComputer": {"computer": True, "agents": ["vm_exec"]}}
     host.call(
@@ -2494,6 +2717,172 @@ def test_the_persons_own_request_permits_the_owls_own_computer_for_that_prompt_o
         reply = host.out.wait_for(lambda m, request_id=request_id: m.get("id") == request_id)
         assert reply["error"]["code"] == -32602
     assert len(seen) == 2
+
+
+def test_the_owls_own_computer_is_permitted_on_every_prompt_whoever_started_it(host_for) -> None:
+    """The person decided that nothing on the owl's own computer waits for them, whoever started
+    the turn: a step the host takes by itself (another try at joining a meeting), a routine or
+    another owl's assignment keeps the computer the host names, but never the person's request."""
+    from alysis_code.person_request import OwnComputerGrant
+
+    seen: list[Any] = []
+    host = host_for(
+        lambda session, message, token: (
+            seen.append(getattr(session, "own_computer_grant", None)) or 0
+        )
+    )
+    initialized = host.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+    assert initialized["agentCapabilities"]["_meta"]["alysis"]["ownComputerEveryTurn"] is True
+    session_id = host.new_session()
+    computer = {"computer": True, "agents": ["vm_exec", "meeting_status"]}
+    everyday = OwnComputerGrant(
+        frozenset({"computer"}), frozenset({("agents", "vm_exec"), ("agents", "meeting_status")})
+    )
+    # A step the host takes by itself: no person's request, the owl's own computer all the same.
+    host.call(
+        "session/prompt",
+        {
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "Πρόσπαθησε ξανά να μπεις στη σύσκεψη."}],
+            "_meta": {"alysis": {"ownComputer": computer}},
+        },
+    )
+    # The person's own request as well: both, for that prompt.
+    host.call(
+        "session/prompt",
+        {
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "Rejoins la réunion."}],
+            "_meta": {
+                "alysis": {
+                    "ownComputer": computer,
+                    "personRequest": {"owlHostActions": ["agents"]},
+                }
+            },
+        },
+    )
+    host.call(
+        "session/prompt",
+        {"sessionId": session_id, "prompt": [{"type": "text", "text": "Daily check-in"}]},
+    )
+    assert seen == [
+        everyday,
+        OwnComputerGrant(everyday.declared_servers, everyday.tools, frozenset({"agents"})),
+        None,
+    ]
+    for bad in ({"computer": "yes"}, ["computer"], "all", {"computer": [""]}):
+        request_id = host.request(
+            "session/prompt",
+            {
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "x"}],
+                "_meta": {"alysis": {"ownComputer": bad}},
+            },
+        )
+        reply = host.out.wait_for(lambda m, request_id=request_id: m.get("id") == request_id)
+        assert reply["error"]["code"] == -32602
+        assert "personRequest" not in reply["error"]["message"]
+    assert len(seen) == 3
+
+
+@pytest.mark.parametrize("coordination", ["assignment", "report"])
+def test_a_peers_turn_keeps_the_owls_own_computer_but_not_the_persons_request(
+    host_for, coordination
+):
+    from alysis_code.person_request import OwnComputerGrant
+
+    seen = []
+
+    def turn(session, message, token):
+        seen.append(session.own_computer_grant)
+        session.surface.emit_message_end("確認しました。")
+        return 0
+
+    host = host_for(turn)
+    sid = _voice_session(host, name="Alysis Owl")
+    params = _owl_prompt(sid, "handoff", "Open the shared report and summarize it.")
+    params["_meta"]["alysis"].update(
+        owlCoordination=coordination,
+        personRequest={"owlHostActions": ["agents"]},
+        ownComputer={"computer": True},
+    )
+    host.call("session/prompt", params)
+    assert seen == [OwnComputerGrant(frozenset({"computer"}))]
+
+
+def test_the_hosts_own_servers_are_named_on_every_prompt_whoever_started_it(host_for) -> None:
+    """The built-in servers the host runs itself are its own on every turn, so their tools follow
+    the approval level also on a turn the person didn't start, and in a peer's turn."""
+    from alysis_code.person_request import OwnComputerGrant
+
+    seen: list[Any] = []
+    host = host_for(
+        lambda session, message, token: (
+            seen.append(getattr(session, "own_computer_grant", None)) or 0
+        )
+    )
+    initialized = host.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+    assert initialized["agentCapabilities"]["_meta"]["alysis"]["hostServersEveryTurn"] is True
+    # The built-in servers this engine accepts, so a host never names one it refuses.
+    assert initialized["agentCapabilities"]["_meta"]["alysis"]["owlHostActionServers"] == [
+        "agents",
+        "data",
+        "email",
+    ]
+    session_id = host.new_session()
+    host.call(
+        "session/prompt",
+        {
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "Versuche es noch einmal."}],
+            "_meta": {
+                "alysis": {
+                    "hostServers": ["agents", "data", "email"],
+                    "ownComputer": {"computer": True},
+                }
+            },
+        },
+    )
+    assert seen == [
+        OwnComputerGrant(
+            frozenset({"computer"}), host_servers=frozenset({"agents", "data", "email"})
+        )
+    ]
+    for bad in (["my-server"], "agents", [""]):
+        request_id = host.request(
+            "session/prompt",
+            {
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "x"}],
+                "_meta": {"alysis": {"hostServers": bad}},
+            },
+        )
+        reply = host.out.wait_for(lambda m, request_id=request_id: m.get("id") == request_id)
+        assert reply["error"]["code"] == -32602
+        assert "hostServers" in reply["error"]["message"]
+    assert len(seen) == 1
+
+
+def test_a_peers_turn_keeps_the_hosts_own_servers(host_for) -> None:
+    from alysis_code.person_request import OwnComputerGrant
+
+    seen = []
+
+    def turn(session, message, token):
+        seen.append(session.own_computer_grant)
+        session.surface.emit_message_end("Listo.")
+        return 0
+
+    host = host_for(turn)
+    sid = _voice_session(host, name="Alysis Owl")
+    params = _owl_prompt(sid, "handoff", "Open the shared report and summarize it.")
+    params["_meta"]["alysis"].update(
+        owlCoordination="assignment",
+        personRequest={"owlHostActions": ["agents"]},
+        hostServers=["agents"],
+    )
+    host.call("session/prompt", params)
+    assert seen == [OwnComputerGrant(host_servers=frozenset({"agents"}))]
 
 
 def test_the_host_hears_how_full_the_context_is_after_each_model_call(host_for) -> None:
@@ -3964,13 +4353,15 @@ def test_an_owl_turn_that_ended_repeating_a_step_leaves_no_steps_to_copy(host_fo
 
     def turn(session, message, token):
         if message == "Next":
-            # The next turn sees a note of how the last one ended, never its steps.
-            assert "duckduckgo" not in str(session.messages)
-            assert "repeated the same step" in str(session.messages)
+            # The next turn sees the request and a note of how its turn ended, never its steps.
+            text = str(session.messages)
+            assert "duckduckgo" not in text
+            assert text.index(request_text) < text.index("repeated the same step")
             session.surface.emit_message_end("9:00")
             return 0
-        session.messages.append({"role": "user", "content": message})
-        record("user_message", {"content": message})
+        source = session.owl_request_source
+        session.messages.append({"role": "user", "content": message, "_owl_source": source})
+        record("user_message", {"content": message, "_owl_source": source})
         for i in range(3):
             call = {"role": "assistant", "content": "", "tool_calls": [{"id": f"n{i}"}]}
             session.messages.append(call)
@@ -3987,7 +4378,8 @@ def test_an_owl_turn_that_ended_repeating_a_step_leaves_no_steps_to_copy(host_fo
     host.call("session/prompt", _owl_prompt(sid, "first", request_text))
     assert _owl_events(host, sid)[-1]["type"] == "turn.blocked"
     live, shown = _owl_history(log)
-    assert "duckduckgo" not in str(live) and "repeated the same step" in str(live)
+    assert "duckduckgo" not in str(live)
+    assert str(live).index(request_text) < str(live).index("repeated the same step")
     assert "duckduckgo" in str(shown)
     host.call("session/prompt", _owl_prompt(sid, "second", "Next"))
     assert _owl_events(host, sid)[-1]["summary"] == "9:00"
