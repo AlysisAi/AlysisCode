@@ -25,11 +25,14 @@ from typing import Any
 
 from ...config import (
     ConfigError,
+    _coerce_temperature,
     _normalize_web_search_mode,
     clear_persisted_api_key,
     clear_persisted_profile_key,
+    config_snapshot,
     load_config,
     save_config,
+    save_config_changes,
     save_persisted_api_key,
     save_persisted_profile_key,
 )
@@ -43,7 +46,12 @@ from ...profile_presets import (
     preset_selection_label,
 )
 from ...profiles import ProfileSpec, validate_base_url
-from ...provider_auth import ProviderAccountStatus, ProviderAuthError, create_provider_auth
+from ...provider_auth import (
+    ProviderAccountMismatchError,
+    ProviderAccountStatus,
+    ProviderAuthError,
+    create_provider_auth,
+)
 from ...provider_diagnostics import provider_diagnostic_warning_lines
 from ...provider_url import display_endpoint, display_host
 from ...reasoning_contracts import (
@@ -107,7 +115,7 @@ from ..config_menu import (
     _web_search_policy_rows,
 )
 from ..setup_wizard import _suggest_workspace_default
-from .setup_flow import Mode, Row, Screen, Tone
+from .setup_flow import Mode, Row, Screen, Tone, sign_in_lines
 
 # The literal a user types in a profile-edit field to keep a value that tripped the
 # accidental-secret guard (mirrors ``config_menu._SECRET_FORCE_TOKEN``).
@@ -460,6 +468,8 @@ class ConfigFlow:
 
     def __init__(self, *, cfg: Any | None = None, current_workspace: str | None = None) -> None:
         self.cfg = cfg if cfg is not None else load_config()
+        # What is saved as this menu opens: a save writes only what differs from it.
+        self._saved_snapshot = config_snapshot(load_config())
         self.state = ConfigMenuState.from_cfg(self.cfg)
         # The live session's workspace root (display only); the running session is
         # bound to it and cannot change it in place — switching restarts the chat.
@@ -500,6 +510,9 @@ class ConfigFlow:
         self._subscription_provider_id = ""
         self._subscription_account_status: ProviderAccountStatus | None = None
         self._subscription_switch_account = False
+        # The last sign-in was refused as another account than before: the next one takes it.
+        self._subscription_another_account = False
+        self._sign_in_lines: tuple[str, ...] = ()
         self._subscription_save_pending = False
         self._subscription_action_outcome: tuple[str, ProviderAccountStatus | None, str] | None = (
             None
@@ -892,7 +905,12 @@ class ConfigFlow:
             mode="busy",
             title="Connect AI subscription",
             busy_label="Opening provider sign-in in your browser…",
+            lines=[(line, "plain") for line in self._sign_in_lines],
         )
+
+    def _show_sign_in(self, message: object) -> None:
+        # Called from the sign-in's worker: one new tuple, so a render never sees half a change.
+        self._sign_in_lines = (*self._sign_in_lines, *sign_in_lines(message))
 
     def _screen_subscription_disconnecting(self) -> Screen:
         return Screen(
@@ -1951,7 +1969,9 @@ class ConfigFlow:
             status = (
                 self._subscription_account_status or self._refresh_subscription_account_status()
             )
-            self._subscription_switch_account = bool(status.connected)
+            self._subscription_switch_account = bool(
+                status.connected or self._subscription_another_account
+            )
             self._goto("subscription_connecting")
             return
         if value == "disconnect":
@@ -2292,9 +2312,10 @@ class ConfigFlow:
             if value.casefold() == "clear":
                 self.state.set_role_temperature(role, "")
             elif value:
-                number = _finite_float(value, fallback=None)
-                if number is None or number < 0:
-                    self._set_status("Temperature must be a non-negative number.", "err")
+                try:
+                    number = _coerce_temperature(value, key="Temperature")
+                except ConfigError as exc:
+                    self._set_status(f"{exc}.", "err")
                     return
                 self.state.set_role_temperature(role, _format_number(number))
         self._advance_subagent()
@@ -2604,6 +2625,7 @@ class ConfigFlow:
         self.apply_save_outcome()
 
     def _perform_subscription_account_action(self) -> None:
+        self._sign_in_lines = ()
         provider_id = self._subscription_provider_id or self.state.execution_runtime
         if provider_id == _ALYSIS_CONNECTION_ID:
             self._perform_alysis_account_action()
@@ -2611,17 +2633,31 @@ class ConfigFlow:
         try:
             adapter = create_provider_auth(provider_id)
             if self.stage == "subscription_connecting":
-                if self._subscription_switch_account:
-                    adapter.logout()
-                status = adapter.login(method="browser", output_write=lambda _message: None)
+                # The account connected now stays until another one takes its place, so a sign-in
+                # that is closed or fails signs nobody out.
+                status = adapter.login(
+                    method="browser-new-account"
+                    if self._subscription_switch_account
+                    else "browser",
+                    output_write=self._show_sign_in,
+                )
                 if not status.connected:
                     raise ProviderAuthError(status.detail or "Provider sign-in did not complete.")
+                self._subscription_another_account = False
                 self._subscription_action_outcome = ("connected", status, "")
             else:
                 status = adapter.logout()
                 if status.connected:
                     raise ProviderAuthError(status.detail or "Provider credentials remain active.")
                 self._subscription_action_outcome = ("disconnected", status, "")
+        except ProviderAccountMismatchError:
+            self._subscription_another_account = True
+            self._subscription_action_outcome = (
+                "error",
+                None,
+                "That is another account than the one connected before. "
+                "Choose Connect account again to use it.",
+            )
         except (ProviderAuthError, ValueError) as exc:
             self._subscription_action_outcome = ("error", None, str(exc))
 
@@ -2637,13 +2673,12 @@ class ConfigFlow:
 
         try:
             if self.stage == "subscription_connecting":
-                if self._subscription_switch_account:
-                    account_login.logout(self.cfg)
                 result = account_login.login(
                     self.cfg,
                     timeout_s=300,
-                    output_write=lambda _message: None,
+                    output_write=self._show_sign_in,
                     choose_source=True,
+                    replace_account=self._subscription_switch_account,
                 )
                 self._alysis_login_result = result
                 status = ProviderAccountStatus(
@@ -2654,11 +2689,17 @@ class ConfigFlow:
                 )
                 self._subscription_action_outcome = ("connected", status, "")
             else:
-                account_login.logout(self.cfg)
+                ended = account_login.sign_out(self.cfg)
                 status = ProviderAccountStatus(
                     connected=False,
                     verified=False,
-                    detail="Key revoked and removed from this machine.",
+                    detail=(
+                        "Key revoked and removed from this machine."
+                        if ended.revoked or not ended.cleared
+                        else account_login.UNREVOKED_KEY_NOTE.format(
+                            url=account_login.cloud.account_url()
+                        )
+                    ),
                 )
                 self._subscription_action_outcome = ("disconnected", status, "")
         except (account_login.AlysisLoginError, ConfigError) as exc:
@@ -2761,7 +2802,8 @@ class ConfigFlow:
             self._save_outcome = ("error", result.error or "Config validation failed.")
             return
         try:
-            save_config(self.cfg)
+            save_config_changes(self.cfg, since=self._saved_snapshot, saver=save_config)
+            self._saved_snapshot = config_snapshot(self.cfg)
             new_key = self.state.new_api_key.strip()
             if new_key:
                 key_profile = self.state.staged_api_key_target_profile()

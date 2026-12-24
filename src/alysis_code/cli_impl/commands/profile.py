@@ -12,12 +12,14 @@ from ...config import (
     AppConfig,
     ConfigError,
     clear_persisted_profile_key,
+    config_snapshot,
     config_transaction,
     load_config,
     rename_persisted_profile_key,
     resolve_api_key,
     resolve_profile_api_key,
     save_config,
+    save_config_changes,
     save_persisted_profile_key,
 )
 from ...provider_url import is_loopback_endpoint
@@ -363,13 +365,16 @@ def profile_rename(
 ) -> None:
     """Rename a provider profile."""
     from ...profiles import rename_profile
+    from ...subagent_settings import rename_subagent_profile
 
     console = _console()
-    cfg = _patchable("load_config", load_config)()
     try:
-        rename_profile(cfg, old, new)
-        rename_persisted_profile_key(old, new)
-        save_config(cfg)
+        with config_transaction(
+            loader=_patchable("load_config", load_config), saver=save_config
+        ) as cfg:
+            rename_profile(cfg, old, new)
+            rename_persisted_profile_key(old, new)
+        rename_subagent_profile(old, new)
     except ConfigError as exc:
         console.print(f"[red]Profile error:[/red] {exc}")
         raise typer.Exit(code=2) from exc
@@ -456,7 +461,9 @@ def profile_convert(
     from ...profiles import add_profile, get_profile, set_active_profile
 
     console = _console()
-    cfg = _patchable("load_config", load_config)()
+    loader = _patchable("load_config", load_config)
+    cfg = loader()
+    opened = config_snapshot(cfg)
     profile_name = str(name or (cfg.extra_fields or {}).get("active_profile") or "").strip()
     if not profile_name:
         console.print(
@@ -520,7 +527,7 @@ def profile_convert(
     add_profile(cfg, converted)
     if str((cfg.extra_fields or {}).get("active_profile") or "") == profile.name:
         set_active_profile(cfg, profile.name)
-    save_config(cfg)
+    save_config_changes(cfg, since=opened, loader=loader, saver=save_config)
     console.print(f"Converted profile {profile.name} to {normalized_target} ({preset.key}).")
 
 

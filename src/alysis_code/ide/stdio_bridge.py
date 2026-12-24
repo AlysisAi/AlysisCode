@@ -62,8 +62,10 @@ from ..config import (
     ConfigError,
     _apply_legacy_temperature_override,
     clone_cfg,
+    config_snapshot,
     load_config,
     save_config,
+    save_config_changes,
 )
 from ..context.tool_schema_budgeter import DEFAULT_TOOL_SCHEMA_BUDGET_TOKENS
 from ..execution_deadline import DeadlineExhausted
@@ -185,7 +187,13 @@ from .change_ledger import (
 from .context_blocks import ContextValidationError, sanitize_context_blocks
 from .context_inspection import context_categories
 from .event_stream import EventContext, EventSequencer, ProtocolEventSurface, ProtocolPayloadEvent
-from .health import SUPPORTED_MODES, capabilities_payload, health_payload
+from .health import (
+    DEFAULT_APPROVAL_TIMEOUT_SECONDS,
+    SUPPORTED_MODES,
+    UNATTENDED_APPROVAL_TIMEOUT_SECONDS,
+    capabilities_payload,
+    health_payload,
+)
 from .host_context import HostContextError, host_context_message, host_context_param
 from .managed_browser import (
     BrowserArtifact,
@@ -205,7 +213,7 @@ from .mcp_oauth_coordinator import (
     McpOAuthCoordinatorError,
     McpOAuthIdeCoordinator,
 )
-from .mcp_oauth_lifecycle import OAuthFlowStateError, OAuthFlowStatus, OAuthValidationError
+from .mcp_oauth_lifecycle import OAuthFlowStatus, OAuthLifecycleError
 from .parent_watchdog import start_parent_watchdog
 from .prompt_queue import (
     DEFAULT_LEASE_SECONDS,
@@ -267,7 +275,6 @@ TERMINAL_OUTPUT_RESPONSE_MAX_LINES = 500
 TERMINAL_OUTPUT_DEFAULT_MAX_LINES = 200
 TERMINAL_OUTPUT_DEFAULT_MAX_BYTES = 32 * 1024
 TERMINAL_OUTPUT_MAX_BYTES = 256 * 1024
-DEFAULT_APPROVAL_TIMEOUT_SECONDS = 300.0
 DEFAULT_HOST_ACTION_TIMEOUT_SECONDS = 30.0
 HOST_ACTION_RESOLUTION_RETENTION_SECONDS = 300.0
 HOST_ACTION_RESOLUTION_MAX = 512
@@ -309,6 +316,7 @@ CHAT_SEND_ALLOWED_FIELDS = frozenset(
         "idempotency_key",
         "memory_scope",
         "project_folders",
+        "unattended",
     }
 )
 RUN_START_SESSION_FIELDS = frozenset(
@@ -464,6 +472,8 @@ class BridgeJob:
     prompt_reconciliation_started: bool = field(default=False, repr=False)
     observed_inherited_execution: bool = field(default=False, repr=False)
     historical_verification: HistoricalVerification | None = field(default=None, repr=False)
+    # Started without a person at the screen, such as a scheduled task: its approvals expire.
+    unattended: bool = False
     cancellation_event: threading.Event = field(default_factory=threading.Event)
 
 
@@ -920,6 +930,11 @@ class StdioBridge(JsonLineBridge):
                     e.message,
                 )
             )
+        except ConfigError as e:
+            # What is wrong with the saved settings, in the words `config.get` uses for it.
+            self._p2_reject_owned_response(request)
+            self._p2_reply_failed(request)
+            self._write(error_message(request_id, "config_error", _redact_bridge_error(e)))
         except Exception:  # noqa: BLE001 - unexpected exceptions may contain secrets
             self._p2_reject_owned_response(request)
             self._p2_reply_failed(request)
@@ -1256,7 +1271,7 @@ class StdioBridge(JsonLineBridge):
         login = prepare_mcp_oauth_login_request(params, request_id=request_id)
         try:
             status = self._oauth_coordinator().start_authorization_code(login)
-        except (McpOAuthCoordinatorError, OAuthFlowStateError, OAuthValidationError) as exc:
+        except (McpOAuthCoordinatorError, OAuthLifecycleError) as exc:
             raise ProtocolError("mcp_oauth_error", str(exc), request_id=request_id) from exc
         return {
             **self._mcp_oauth_public_payload(status),
@@ -1275,7 +1290,7 @@ class StdioBridge(JsonLineBridge):
         flow_id = _required_str(params, "flow_id", request_id=request_id)
         try:
             status = self._oauth_coordinator().status(flow_id)
-        except (McpOAuthCoordinatorError, OAuthFlowStateError, OAuthValidationError) as exc:
+        except (McpOAuthCoordinatorError, OAuthLifecycleError) as exc:
             raise ProtocolError("mcp_oauth_error", str(exc), request_id=request_id) from exc
         if status.server_id != login.server_id:
             raise ProtocolError(
@@ -1306,7 +1321,7 @@ class StdioBridge(JsonLineBridge):
             status = self._oauth_coordinator().cancel(flow_id)
         except ProtocolError:
             raise
-        except (McpOAuthCoordinatorError, OAuthFlowStateError, OAuthValidationError) as exc:
+        except (McpOAuthCoordinatorError, OAuthLifecycleError) as exc:
             raise ProtocolError("mcp_oauth_error", str(exc), request_id=request_id) from exc
         return {
             **self._mcp_oauth_public_payload(status),
@@ -1338,7 +1353,7 @@ class StdioBridge(JsonLineBridge):
         login = prepare_mcp_oauth_login_request(params, request_id=request_id)
         try:
             result = self._oauth_coordinator().logout(login.server_id)
-        except (McpOAuthCoordinatorError, OAuthFlowStateError, OAuthValidationError) as exc:
+        except (McpOAuthCoordinatorError, OAuthLifecycleError) as exc:
             raise ProtocolError("mcp_oauth_error", str(exc), request_id=request_id) from exc
         return {
             "server_id": result.server_id,
@@ -2165,6 +2180,7 @@ class StdioBridge(JsonLineBridge):
         except (ValueError, OSError) as exc:
             raise ProtocolError("invalid_field", str(exc), request_id=request.id) from exc
         task_relation = _task_relation_param(session, params, message, request_id=request.id)
+        unattended = _optional_bool(params, "unattended", default=False, request_id=request.id)
         skill = validate_skill_invocation(
             session.agent_session,
             params.get("skill"),
@@ -2229,6 +2245,8 @@ class StdioBridge(JsonLineBridge):
             queue_payload["task_relation"] = task_relation
         if skill is not None:
             queue_payload["skill"] = skill
+        if unattended:
+            queue_payload["unattended"] = True
         if run_start_fingerprint is not None:
             queue_payload["run_start_fingerprint"] = run_start_fingerprint
         with session.queue_mutation_lock:
@@ -3288,6 +3306,7 @@ class StdioBridge(JsonLineBridge):
                 job.prompt_sequence = item.sequence
                 job.prompt_lease_token = lease.lease_token
                 job.prompt_lease_expires_at = lease.expires_at
+                job.unattended = item.payload.get("unattended") is True
                 session.active_job = job
 
             payload = item.payload
@@ -4877,6 +4896,8 @@ class StdioBridge(JsonLineBridge):
             or profile != str(extra.get("active_profile") or "")
         ):
             return self._session_use_profile(session, profile, model, request_id=request.id)
+        # A refused change leaves the session as it was, so what it reports is what it runs on.
+        cfg = clone_cfg(cfg)
         cfg.model = model
         base_url = _optional_str(request.params, "base_url", request_id=request.id)
         if base_url:
@@ -4934,6 +4955,7 @@ class StdioBridge(JsonLineBridge):
                     request_id=request.id,
                 )
             saved_cfg = clone_cfg(load_config())
+            opened = config_snapshot(saved_cfg)
             profile = get_profile(saved_cfg, name)
             if profile is None:
                 raise ProtocolError(
@@ -4951,7 +4973,9 @@ class StdioBridge(JsonLineBridge):
                 session.agent_session,
                 cfg,
                 refresh=_refresh_agent_session_config,
-                persist=lambda: save_config(saved_cfg),
+                persist=lambda: save_config_changes(
+                    saved_cfg, since=opened, loader=load_config, saver=save_config
+                ),
             )
         self._apply_plan_limits(session.agent_session)
         session.surface.emit_status_update(mode=session.mode, model=cfg.model)
@@ -7336,6 +7360,9 @@ class StdioBridge(JsonLineBridge):
             or metadata.get("always_ask_person") is True
         ):
             return StandingApproval("ask_person", "this always needs your approval")
+        asks_first = getattr(session.agent_session, "person_asks_first", None)
+        if callable(asks_first) and asks_first(approval_request):
+            return StandingApproval("ask_person", "you chose to be asked before this")
         if evaluation.decision is PolicyEffect.ASK and evaluation.matched_rule_id is not None:
             return StandingApproval("ask_person", "a permission rule asks every time")
         if evaluation.decision is PolicyEffect.ALLOW:
@@ -7357,7 +7384,6 @@ class StdioBridge(JsonLineBridge):
     ) -> ApprovalDecision:
         approval_id = uuid.uuid4().hex
         kind = _approval_kind(approval_request)
-        timeout_seconds = self._approval_timeout_seconds
         scope, scope_key, scope_warning = _approval_scope_for_request(kind, approval_request)
         allow_for_session_supported = scope is not None and scope_key is not None
         context = session.surface.context
@@ -7373,8 +7399,13 @@ class StdioBridge(JsonLineBridge):
             ).strip()
             or None
         )
-        active_job_id = session.active_job.job_id if session.active_job is not None else None
-        job_id = context.job_id or active_job_id
+        with self._state_lock:
+            active_job = session.active_job
+            job_id = context.job_id or (active_job.job_id if active_job is not None else None)
+            job = self._jobs.get(job_id, active_job) if job_id is not None else None
+        timeout_seconds = self._approval_timeout_seconds
+        if job is not None and job.unattended:
+            timeout_seconds = min(timeout_seconds, UNATTENDED_APPROVAL_TIMEOUT_SECONDS)
         if context.job_id is None and job_id is not None:
             # Helper threads do not inherit the surface's thread-local job.
             # Emit under the same server-owned job already bound below.
@@ -7517,6 +7548,15 @@ class StdioBridge(JsonLineBridge):
         auto_allowed = False
         with session.approval_lock:
             self._prune_resolved_approvals_locked(session, time.monotonic())
+            # Stop and shutdown set their flag, then release the approvals registered so far. One
+            # that arrives after that would have nobody left to release it, so it is never shown.
+            if (
+                self._closed
+                or session.closed
+                or (job is not None and job.cancellation_event.is_set())
+            ):
+                reason = (job.cancellation_reason if job is not None else None) or "session_closed"
+                return ApprovalDecision(allow=False, status=f"cancelled:{reason}")
             if (
                 pending.allow_for_session_supported
                 and policy_evaluation.matched_rule_id is None
@@ -8578,6 +8618,8 @@ def _activate_transient_native_profile(cfg: Any, *, model: str, base_url: str) -
         base_url=base_url,
         api_key_env="ALYSIS_API_KEY",
         default_model=model,
+        # Only the address is the session's own; the effort stays the one chosen in settings.
+        reasoning_effort=str(getattr(cfg, "llm_reasoning_effort", "") or "") or None,
     )
     add_profile(cfg, profile)
     set_active_profile(cfg, profile.name)

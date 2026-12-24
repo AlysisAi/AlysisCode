@@ -25,7 +25,14 @@ from .context_blocks import context_capabilities
 from .management_protocol import MANAGEMENT_FEATURES
 from .protocol import EXPLICIT_SKILL_INVOCATION, PROTOCOL_VERSION
 
-DEFAULT_APPROVAL_TIMEOUT_SECONDS = 300
+# An approval waits for the person: they answer it, stop the task or close the app. It still needs
+# an end, because clients refuse an answer to an approval without a valid expiry time. Released
+# apps drop the approval with a timer set to that time, and a JavaScript timer longer than 2**31-1
+# milliseconds (24.8 days) fires at once; Windows can't wait longer than 49 days. Two weeks fit
+# all of them, also when the computer's clock is corrected meanwhile.
+DEFAULT_APPROVAL_TIMEOUT_SECONDS = 14 * 24 * 60 * 60
+# Where nobody may be there to answer, a task ends instead of staying open.
+UNATTENDED_APPROVAL_TIMEOUT_SECONDS = 5 * 60
 
 SUPPORTED_METHODS = (
     "initialize",
@@ -728,6 +735,7 @@ def capabilities_payload() -> dict[str, Any]:
                     "verify_run",
                 ],
                 "timeout_seconds_default": DEFAULT_APPROVAL_TIMEOUT_SECONDS,
+                "timeout_seconds_unattended": UNATTENDED_APPROVAL_TIMEOUT_SECONDS,
             },
             "approval_binding": {
                 "contract": APPROVAL_BINDING_CONTRACT,

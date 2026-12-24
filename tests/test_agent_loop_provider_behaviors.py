@@ -484,6 +484,28 @@ def test_streaming_turn_emits_live_deltas_and_bracketed_reasoning(tmp_path: Path
     assert _event_payloads(log_path, "route_decision") == []
 
 
+def test_thinking_of_a_restarted_reply_gets_a_block_of_its_own(tmp_path: Path) -> None:
+    class _DropsWhileThinking(_StreamingReplyClient):
+        def chat(self, **kwargs: Any) -> LLMResponse:
+            kwargs["on_reasoning_delta"]("Check the")  # The connection drops here.
+            kwargs["on_text_delta"].stream_restart()
+            return super().chat(**kwargs)
+
+    surface = _ReasoningCaptureSurface()
+    session = _session(tmp_path, cfg=AppConfig(model="test-model", stream=True), surface=surface)
+    session.client = _DropsWhileThinking(  # type: ignore[assignment]
+        reply="Hello.", reasoning_deltas=["Check the request."], text_deltas=["Hello."]
+    )
+    try:
+        assert session.run_turn("Hi") == 0
+    finally:
+        session.close()
+
+    assert surface.reasoning_deltas == ["Check the", "Check the request."]
+    assert len(set(surface.reasoning_starts)) == 2
+    assert surface.reasoning_ends == surface.reasoning_starts
+
+
 def test_native_reasoning_capability_receives_display_callback(tmp_path: Path) -> None:
     from alysis_code.cli_impl.tui.surface import TuiSurface
     from alysis_code.cli_impl.tui.transcript import TuiTranscript

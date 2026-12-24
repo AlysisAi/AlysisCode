@@ -714,11 +714,23 @@ def test_flow_hosted_alysis_offers_login(monkeypatch, tmp_path):
     monkeypatch.setattr(
         sandbox_doctor, "diagnose_sandbox", lambda _cfg, **_k: _fake_diag(ready=True)
     )
-    monkeypatch.setattr(
-        account_login, "login", lambda _cfg, **_k: SimpleNamespace(email="me@example.com")
-    )
+    shown: list[str] = []
+
+    def login(_cfg, *, output_write, **_kwargs):
+        output_write("Your one-time code: [bold]ABCD-EFGH[/bold]")
+        output_write("Approve it in your browser:\n  https://alysis.test/activate")
+        # What the waiting screen says now: over SSH it is the only way to finish.
+        assert shown[-1].splitlines() == [
+            "Your one-time code: ABCD-EFGH",
+            "Approve it in your browser:",
+            "  https://alysis.test/activate",
+        ]
+        return SimpleNamespace(email="me@example.com")
+
+    monkeypatch.setattr(account_login, "login", login)
 
     flow = SetupFlow()
+    flow.set_report(shown.append)
     _start_native(flow)
     flow.choose("alysis")  # hosted account: skips API key AND model steps
     assert flow.stage == "workspace"

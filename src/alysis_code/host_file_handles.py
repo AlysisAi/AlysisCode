@@ -10,6 +10,7 @@ from __future__ import annotations
 import errno
 import os
 import stat
+import sys
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
@@ -345,6 +346,8 @@ def open_host_file_read(path: Path) -> Iterator[BinaryIO]:
         # Walk each component relative to the preceding directory descriptor;
         # a pathname swap cannot redirect this open through a new symlink.
         absolute = Path(os.path.abspath(path))
+        # No single step says where the walk leads, so a worker that holds itself is told here.
+        sys.audit("alysis.file_walk", str(absolute))
         parent = os.open(absolute.anchor, os.O_RDONLY | os.O_DIRECTORY)
         try:
             for part in absolute.parts[1:-1]:

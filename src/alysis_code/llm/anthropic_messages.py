@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -30,7 +31,7 @@ from .cache_control_blocks import (
 )
 from .cache_policy import merge_cache_policy_metadata
 from .cancellable_http import cancellation_aware_httpx_client, provider_httpx_client
-from .error_metadata import apply_provider_error_metadata, stream_error_status
+from .error_metadata import apply_provider_error_metadata, raise_if_web_page, stream_error_status
 from .http_cancellation import (
     cancellable_httpx_request,
     cancellable_httpx_send,
@@ -65,14 +66,16 @@ from .provider_limits import (
 from .rate_limit_metadata import provider_error_detail
 from .request_plan import LLMRequestPlan, RequestCachePlan, WireRequestDiagnostics
 from .request_shape import build_request_shape_report
-from .streaming import SSEFrame, iter_sse_frames, parse_sse_json_frame
+from .streaming import SSEFrame, WatchedStreamLines, iter_sse_frames, parse_sse_json_frame
 from .temperature_compat import documented_temperature_omit_reason
+from .tool_call_ids import ANTHROPIC_TOOL_CALL_IDS, RequestToolCallIds
 from .types import (
     InputTokenCount,
     LLMEmptyResponseError,
     LLMError,
     LLMOutputLimitError,
     LLMResponse,
+    LLMStreamInterruptedError,
     LLMUsage,
     ReasoningOutput,
     ReasoningOutputKind,
@@ -82,6 +85,7 @@ from .types import (
 )
 from .types import parse_token_count as _as_non_negative_int
 
+_LOGGER = logging.getLogger(__name__)
 _DEFAULT_ANTHROPIC_VERSION = "2023-06-01"
 ANTHROPIC_MESSAGES_ROUTE_REVISION = _DEFAULT_ANTHROPIC_VERSION
 _DEFAULT_ACCEPT_ENCODING = "identity"
@@ -264,9 +268,8 @@ def _anthropic_thinking_plan(
 ) -> _AnthropicThinkingPlan:
     effort = str(reasoning_effort or "").strip().casefold() or None
     if effort == "ultra":
-        raise LLMError(
-            "Anthropic Messages does not support reasoning_effort='ultra'; use xhigh or max"
-        )
+        # Other providers offer a level above max; here max is the highest.
+        effort = "max"
     if effort not in {None, "none", *_ANTHROPIC_MANUAL_THINKING_BUDGETS}:
         raise LLMError(f"Anthropic Messages reasoning_effort is not supported: {effort}")
 
@@ -309,12 +312,13 @@ def _anthropic_thinking_plan(
         )
 
     version = _claude_model_version(model)
-    if version is None and "claude-mythos-preview" not in str(model).casefold():
-        raise LLMError(
-            f"Anthropic Messages cannot safely select a thinking mode for model {model!r}"
-        )
-    if version is not None and version.major < 4:
-        raise LLMError(f"Anthropic model {model!r} does not support extended thinking")
+    known_to_think = (
+        "claude-mythos-preview" in str(model).casefold() if version is None else version.major >= 4
+    )
+    if not known_to_think:
+        # The effort is a saved preference that outlives a model switch. A model
+        # that takes no thinking settings must still answer, at its own default.
+        return _AnthropicThinkingPlan(config=None, output_effort=None, active=False)
 
     display = "summarized" if request_summary and not force_omitted_display else "omitted"
     if _uses_adaptive_thinking(model):
@@ -333,11 +337,11 @@ def _anthropic_thinking_plan(
     if effort is not None and _supports_output_effort(model):
         if effort not in _ANTHROPIC_API_EFFORTS:
             raise LLMError(f"Anthropic Messages reasoning_effort is not supported: {effort}")
-        if effort == "xhigh" and not _supports_xhigh_effort(model):
-            raise LLMError(f"Anthropic model {model!r} does not support xhigh effort")
-        if effort == "max" and not _supports_max_effort(model):
-            raise LLMError(f"Anthropic model {model!r} does not support max effort")
         output_effort = effort
+        if (effort == "xhigh" and not _supports_xhigh_effort(model)) or (
+            effort == "max" and not _supports_max_effort(model)
+        ):
+            output_effort = "high"
     return _AnthropicThinkingPlan(
         config=config,
         output_effort=output_effort,
@@ -675,7 +679,9 @@ def _metadata_content_blocks(message: dict[str, Any]) -> list[dict[str, Any]]:
     return copied
 
 
-def _tool_use_blocks_from_tool_calls(message: dict[str, Any]) -> list[dict[str, Any]]:
+def _tool_use_blocks_from_tool_calls(
+    message: dict[str, Any], call_ids: RequestToolCallIds
+) -> list[dict[str, Any]]:
     blocks: list[dict[str, Any]] = []
     raw_tool_calls = message.get("tool_calls")
     if not isinstance(raw_tool_calls, list):
@@ -698,7 +704,7 @@ def _tool_use_blocks_from_tool_calls(message: dict[str, Any]) -> list[dict[str, 
         blocks.append(
             {
                 "type": "tool_use",
-                "id": call_id,
+                "id": call_ids.call(call_id),
                 "name": name,
                 "input": arguments,
             }
@@ -727,6 +733,7 @@ def _anthropic_messages_from_messages(
     anthropic_messages: list[dict[str, Any]] = []
     trailing_system_instruction = False
     stable_system_blocks = None
+    call_ids = RequestToolCallIds(ANTHROPIC_TOOL_CALL_IDS)
 
     def _flush_system_parts() -> None:
         if not system_parts:
@@ -775,10 +782,13 @@ def _anthropic_messages_from_messages(
         if role == "assistant":
             metadata_blocks = _metadata_content_blocks(message)
             if metadata_blocks:
+                for block in metadata_blocks:
+                    if block.get("type") == "tool_use" and isinstance(block.get("id"), str):
+                        call_ids.call(block["id"], native=True)
                 anthropic_messages.append({"role": "assistant", "content": metadata_blocks})
                 continue
             blocks = _anthropic_blocks_from_content(message.get("content"), role="assistant")
-            blocks.extend(_tool_use_blocks_from_tool_calls(message))
+            blocks.extend(_tool_use_blocks_from_tool_calls(message, call_ids))
             if blocks:
                 anthropic_messages.append({"role": "assistant", "content": blocks})
             continue
@@ -788,7 +798,7 @@ def _anthropic_messages_from_messages(
                 raise LLMError("Anthropic Messages tool result is missing tool_call_id")
             tool_result_block = {
                 "type": "tool_result",
-                "tool_use_id": tool_use_id,
+                "tool_use_id": call_ids.result(tool_use_id),
                 "content": _content_to_text(message.get("content")),
             }
             if anthropic_messages and _is_tool_result_user_message(anthropic_messages[-1]):
@@ -1519,9 +1529,11 @@ class _AnthropicStreamAccumulator:
 
     def finish(self) -> dict[str, Any]:
         if not self.seen_message_start:
-            raise LLMError("Anthropic Messages stream returned no message_start event")
+            raise LLMStreamInterruptedError(
+                "Anthropic Messages stream returned no message_start event"
+            )
         if not self.seen_message_stop:
-            raise LLMError("Anthropic Messages stream ended before message_stop")
+            raise LLMStreamInterruptedError("Anthropic Messages stream ended before message_stop")
         for index in tuple(self.input_json_chunks):
             self._handle_content_block_stop({"index": index})
         if self.unparsed_tool_inputs and not anthropic_reply_hit_output_limit(self.message):
@@ -2122,6 +2134,22 @@ class AnthropicMessagesClient:
             if telemetry_on_reasoning_delta is not None:
                 telemetry_on_reasoning_delta(delta)
 
+        # As for the other protocols: a surface that can erase a reply it was already showing
+        # (the delta callback's stream_restart channel) lets a broken-off reply be asked again
+        # after output reached it. The partial reply is erased right before the retry.
+        restart_surface = getattr(on_text_delta, "stream_restart", None)
+        surface_can_reset = callable(restart_surface)
+
+        def _on_provider_retry(attempt: int, reason: str, wait_seconds: float) -> None:
+            nonlocal public_output_emitted
+            if public_output_emitted and surface_can_reset:
+                public_output_emitted = False
+                try:
+                    restart_surface()
+                except Exception:  # noqa: BLE001 - rendering must not change the retry
+                    _LOGGER.debug("stream_restart_hook_failed", exc_info=True)
+            telemetry.on_retry(attempt, reason, wait_seconds)
+
         def _activate_reasoning_summary_fallback(
             current_payload: Mapping[str, Any],
             *,
@@ -2463,19 +2491,19 @@ class AnthropicMessagesClient:
                 err = LLMError(
                     f"Anthropic Messages decompression failed: {sanitize_error_text_for_output(e)}"
                 )
-                if stream and public_output_emitted:
+                if stream and public_output_emitted and not surface_can_reset:
                     mark_provider_call_non_retryable(err)
                 raise err from e
             except Exception as e:  # noqa: BLE001
                 raise_if_cancelled(cancellation_token)
                 if isinstance(e, LLMError):
-                    if stream and public_output_emitted:
+                    if stream and public_output_emitted and not surface_can_reset:
                         mark_provider_call_non_retryable(e)
                     raise
                 err = LLMError(
                     f"Anthropic Messages request failed: {sanitize_error_text_for_output(e)}"
                 )
-                if stream and public_output_emitted:
+                if stream and public_output_emitted and not surface_can_reset:
                     mark_provider_call_non_retryable(err)
                 raise err from e
             if response.status_code >= 400:
@@ -2504,7 +2532,7 @@ class AnthropicMessagesClient:
                     operation="anthropic_messages_chat",
                     sleep_fn=self._provider_sleep_fn,
                     random_fn=self._provider_random_fn,
-                    on_retry=telemetry.on_retry,
+                    on_retry=_on_provider_retry,
                     on_retry_event=getattr(
                         self,
                         "_provider_retry_event_observer",
@@ -2538,13 +2566,31 @@ class AnthropicMessagesClient:
             on_reasoning_delta=on_reasoning_delta,
             reasoning_is_summary=reasoning_is_summary,
         )
-        for frame in iter_sse_frames(response.iter_lines()):
+        lines = WatchedStreamLines(response.iter_lines())
+        for frame in iter_sse_frames(lines):
             raw_event = parse_sse_json_frame(frame, stream_name="Anthropic Messages stream")
             if github_policy_json.active():
                 raw_event = github_policy_json.provider_payload(frame.data, protocol="anthropic")
             if not isinstance(raw_event, dict):
                 raise LLMError("Anthropic Messages stream emitted non-object JSON event")
             accumulator.handle(frame, raw_event)
+            if accumulator.seen_message_stop:
+                # The reply is whole. What the connection does next cannot take it back.
+                break
+        if not accumulator.event_count:
+            raise_if_web_page(response)
+            if (document := lines.document()) is not None:
+                text, value = document
+                if value.get("error"):
+                    accumulator.handle(SSEFrame(event="error", data=text), value)
+                whole = AnthropicMessagesClient._parse_chat_response(
+                    httpx.Response(200, text=text),
+                    reasoning_is_summary=reasoning_is_summary,
+                    on_reasoning_delta=on_reasoning_delta,
+                )
+                if on_text_delta is not None and whole.content:
+                    on_text_delta(whole.content)
+                return whole
         data = accumulator.finish()
         # Streamed thinking was already emitted chunk-by-chunk. Parsing the
         # accumulated message must not emit the same summary a second time.
@@ -2567,6 +2613,7 @@ class AnthropicMessagesClient:
                 else response.json()
             )
         except Exception as e:  # noqa: BLE001
+            raise_if_web_page(response)
             raise LLMError("Anthropic Messages returned non-JSON response") from e
         if not isinstance(data, dict):
             raise LLMError("Unexpected Anthropic Messages payload: expected JSON object")

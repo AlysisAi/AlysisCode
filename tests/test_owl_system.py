@@ -32,10 +32,17 @@ def test_alysis_owls_first_run_prioritizes_work_and_keeps_private_details_out_of
 def test_a_tools_own_approval_card_is_the_only_question_about_its_step():
     """A tool that changes something shows its own card with exactly what it will do. An owl that
     read "let the card ask" as its question card asked the person twice about the same step."""
+    from alysis_code.acp.owl_decisions import DECISION_GUIDANCE, OwlQuestions
     from alysis_code.bots.owl_rules import TRUST_AND_SAFETY
 
     assert "that card is the tool's own: call the tool" in TRUST_AND_SAFETY
     assert "never ask the same thing first with a question card or in prose" in TRUST_AND_SAFETY
+    # What an owl reads next to its question tool says the same.
+    tool = OwlQuestions().tool().description
+    assert "never ask about that step first, on a decision card or in prose" in DECISION_GUIDANCE
+    assert "A choice they left to you is yours" in DECISION_GUIDANCE
+    assert "call that tool instead of asking about the step here" in tool
+    assert "still gets one" not in tool
 
 
 def test_owls_never_try_to_pass_a_human_check_and_say_so_instead():
@@ -404,6 +411,24 @@ def test_quiet_run_marker_never_passes_for_an_unchecked_answer(routine):
     assert not stream.routine_quiet
 
 
+@pytest.mark.parametrize("changed", [False, True])
+def test_a_run_started_by_an_event_may_end_quietly_without_a_step(changed):
+    # A new mail comes with the run: judging that it needs nobody takes no tool. A step that may
+    # have changed something and wasn't looked at still keeps the run from ending quietly.
+    updates = []
+    stream = OwlTurnStream(
+        ("turn", "owl"), updates.append, guarded=True, routine=True, routine_event=True
+    )
+    if changed:
+        stream.start_step({"call_id": "save", "name": "fs_write"})
+        stream.finish_step({"call_id": "save", "success": True})
+    stream.answer_chunk(ROUTINE_QUIET)
+    stream.finish("completed", {})
+    assert stream.routine_quiet is not changed
+    assert updates[-1]["event"]["type"] == ("turn.blocked" if changed else "turn.done")
+    assert ROUTINE_QUIET not in repr(updates)
+
+
 @pytest.mark.parametrize("text", ["[owl_no_changes]", "*[OWL_NO_CHANGES]*", "[OWL_NO_CHANGES]."])
 def test_quiet_receipt_requires_the_exact_protocol_value(text):
     stream = OwlTurnStream(("turn", "owl"), lambda _: None, guarded=True, routine=True)
@@ -608,3 +633,25 @@ def test_every_owl_names_app_places_only_from_the_apps_own_lookup(profile, first
     assert prompt.count("app_settings action=places") == 1
     assert prompt.count("Connect apps is in the sidebar") == 1
     assert not language_violations(prompt)
+
+
+def test_a_saved_note_never_stands_in_for_changing_what_is_set_up():
+    # "From now on start only for these mails" sounds like a lasting preference. Saved as one it
+    # changes nothing, so the owl must change the routine that starts it.
+    for profile in (
+        OwlProfile("one", "Λογιστής"),
+        OwlProfile("two", "Cedar", general_assistant=True),
+    ):
+        prompt = owl_system_prompt(profile)
+        memory = prompt.split("[MEMORY]")[1].split("\n[")[0]
+        routines = prompt.split("[ROUTINES]")[1].split("\n[")[0]
+        assert "A note only helps you remember; it sets nothing up." in memory
+        assert "change that thing itself this turn with the action that owns it" in memory
+        assert "Never save a note in its place" in memory
+        assert "Only your saved routines start you on your own" in routines
+        # An owl sees only a few of its tools at once, its notes' one among them: the ones for
+        # routines are named in full so it looks them up.
+        assert "find the routine that does it with mcp__agents__trigger_info" in routines
+        assert "change it with mcp__agents__trigger, only in what they asked for." in routines
+        assert "look them up by those full names" in routines
+        assert not language_violations(prompt)

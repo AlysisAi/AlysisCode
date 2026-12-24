@@ -22,8 +22,13 @@ def is_auth_status_probe(args: Sequence[str]) -> bool:
 def create_auth_status_app() -> typer.Typer:
     from .commands._entry import _cli_module, _enforce_clean_build
     from .commands.auth import auth_app
+    from .commands.lazy_groups import PlainConfigErrorGroup
 
-    app = typer.Typer(add_completion=False, help="Local CLI coding agent (multi-provider).")
+    app = typer.Typer(
+        cls=PlainConfigErrorGroup,
+        add_completion=False,
+        help="Local CLI coding agent (multi-provider).",
+    )
     # Register the existing command group: argument parsing, status validation,
     # secure-store reads, refresh, JSON, errors and cancellation stay there.
     app.add_typer(auth_app, name="auth")

@@ -94,6 +94,7 @@ class Presence:
             report.get("code"),
             report.get("host"),
             report.get("seconds"),
+            report.get("limit"),
         )
         if status == self.last_status or (
             status[0] == "thinking" and (self.visible or self.last_status)

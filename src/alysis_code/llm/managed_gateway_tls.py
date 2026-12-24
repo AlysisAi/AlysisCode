@@ -1,8 +1,9 @@
 """Use the attested Azure runtime CA only on the managed first-party Cloud routes.
 
 A Cloud server on Azure reaches the internet through the platform's egress proxy, which inspects
-TLS with its own root. The privileged launcher attests that root by digest. It is trusted, in
-addition to the public roots, only for the first-party Cloud service's exact routes: the model
+TLS with its own root. The privileged launcher attests that root by digest, together with the
+address of the Cloud service that made this server: each region has a service of its own. The root
+is trusted, in addition to the public roots, only for that one service's exact routes: the model
 gateway, the account reads an owl's session makes before it can pick a model (the plan, the
 models the gateway serves, what pictures it may make), and the owl computers API that a Cloud
 server's computer host asks for its owls' computers. Other clients that carry Alysis credentials
@@ -28,7 +29,14 @@ import certifi
 
 _MANAGED_CA_DIGEST = "ALYSIS_MANAGED_GATEWAY_CA_SHA256"
 _MANAGED_CA_FILE = "/etc/ssl/certs/adc-egress-proxy-ca.crt"
+# The service a receipt means when it names none: the first region's.
 _GATEWAY_HOST = "cloud.alysisai.com"
+# The receipt: the root's digest, and the service's host where it is another region's. Azure gives
+# each region's service its host; no other host can be attested.
+_RECEIPT = re.compile(
+    r"(?P<digest>[a-f0-9]{64})"
+    r"(?:@(?P<host>cloud-service\.[a-z0-9-]{1,63}\.[a-z0-9]{1,32}\.azurecontainerapps\.io))?"
+)
 _GATEWAY_PATHS = frozenset(
     "/account/llm/v1/" + route
     for route in ("responses", "responses/input_tokens", "chat/completions")
@@ -51,12 +59,19 @@ class ManagedGatewayTrust:
     digest: str
 
 
+def _receipt() -> tuple[str, str] | None:
+    """The attested root's digest and the host of the one service it is trusted for."""
+    receipt = _RECEIPT.fullmatch(os.environ.get(_MANAGED_CA_DIGEST, ""))
+    return receipt and (receipt["digest"], receipt["host"] or _GATEWAY_HOST)
+
+
 def _is_first_party(url: str, paths: frozenset[str]) -> bool:
+    receipt = _receipt()
     try:
         parts = urlsplit(url)
         return (
             parts.scheme == "https"
-            and parts.hostname == _GATEWAY_HOST
+            and parts.hostname == (receipt[1] if receipt else _GATEWAY_HOST)
             and parts.port in (None, 443)
             and parts.username is None
             and parts.password is None
@@ -120,9 +135,10 @@ def managed_search_verify() -> bool | str:
 
 
 def _attested_trust() -> ManagedGatewayTrust | None:
-    digest = os.environ.get(_MANAGED_CA_DIGEST, "")
-    if re.fullmatch(r"[a-f0-9]{64}", digest) is None:
+    receipt = _receipt()
+    if receipt is None:
         return None
+    digest = receipt[0]
     try:
         pem = _read_runtime_ca()
         if (

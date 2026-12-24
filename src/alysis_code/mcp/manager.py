@@ -7,6 +7,7 @@ import math
 import re
 import threading
 import unicodedata
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -29,6 +30,7 @@ from .models import ResolvedMcpConfig, ResolvedMcpServer
 from .prompts import McpListedPrompt, prompts_mode_enabled
 from .resources import McpListedResource, resources_mode_enabled
 from .retention import ephemeral_tool_io, requested_result_summary
+from .tool_schema import portable_tool_schema
 from .untrusted_content import (
     MCP_UNTRUSTED_TEXT_CHAR_LIMIT,
     _looks_like_binary_blob,
@@ -132,25 +134,46 @@ class _McpClientLease:
     leaving model-facing tool callables pointed at a closed client.  Disabling a
     lease is fail-closed: every subsequent operation raises before any transport
     call is made.
+
+    ``reconnect`` starts the server again when its connection has ended (the program
+    stopped, or broke the protocol). It runs before an operation is sent, never after a
+    failed one, so no call is repeated.
     """
 
-    def __init__(self, *, server_id: str, client: _McpLiveClient) -> None:
+    def __init__(
+        self,
+        *,
+        server_id: str,
+        client: _McpLiveClient,
+        reconnect: Callable[[], None] | None = None,
+    ) -> None:
         self.server_id = server_id
+        self._reconnect = reconnect
         self._client: _McpLiveClient | None = client
         self._enabled = True
         self._generation = 1
         self._lock = threading.RLock()
+        # Held for a whole exchange with the server, so exchanges and lifecycle changes run
+        # one at a time. The state above has its own lock: looking at a server's state must
+        # not wait for a call it is still working on.
+        self._exchange_lock = threading.RLock()
 
     def _require_client(self) -> _McpLiveClient:
-        if not self._enabled:
+        with self._lock:
+            enabled, client = self._enabled, self._client
+        if not enabled:
             raise RuntimeError(f"MCP server '{self.server_id}' is disabled for this session.")
-        client = self._client
         if client is None or client.closed:
             raise RuntimeError(
                 f"MCP server '{self.server_id}' is disconnected for this session. "
                 "Reconnect it before retrying the operation."
             )
         return client
+
+    def _reconnect_if_ended(self) -> None:
+        # Not under this lease's lock: reconnecting takes the manager's lock first.
+        if self._reconnect is not None and self.enabled and not self.connected:
+            self._reconnect()
 
     @property
     def enabled(self) -> bool:
@@ -177,10 +200,7 @@ class _McpClientLease:
             if client is None or client.closed:
                 return False
             transport = client.transport
-            process = getattr(transport, "process", None)
-            if process is not None and process.poll() is not None:
-                return False
-            return True
+            return not getattr(transport, "failed", False)
 
     @property
     def transport(self) -> Any:
@@ -234,7 +254,7 @@ class _McpClientLease:
             return self._require_client().supports_prompts
 
     def ensure_initialized(self) -> None:
-        with self._lock:
+        with self._exchange_lock:
             self._require_client().ensure_initialized()
 
     def observe_notifications(self) -> None:
@@ -242,15 +262,15 @@ class _McpClientLease:
             self._require_client().observe_notifications()
 
     def list_tools(self) -> tuple[McpListedTool, ...]:
-        with self._lock:
+        with self._exchange_lock:
             return self._require_client().list_tools()
 
     def list_resources(self) -> tuple[McpListedResource, ...]:
-        with self._lock:
+        with self._exchange_lock:
             return self._require_client().list_resources()
 
     def list_prompts(self) -> tuple[McpListedPrompt, ...]:
-        with self._lock:
+        with self._exchange_lock:
             return self._require_client().list_prompts()
 
     def read_resource(
@@ -259,27 +279,30 @@ class _McpClientLease:
         resource_uri: str,
         allowed_uris: Any = None,
     ) -> Any:
-        with self._lock:
+        self._reconnect_if_ended()
+        with self._exchange_lock:
             return self._require_client().read_resource(
                 resource_uri=resource_uri,
                 allowed_uris=allowed_uris,
             )
 
     def get_prompt(self, *, name: str, arguments: dict[str, str] | None = None) -> Any:
-        with self._lock:
+        self._reconnect_if_ended()
+        with self._exchange_lock:
             return self._require_client().get_prompt(name=name, arguments=arguments)
 
     def call_tool(
         self, *, tool_name: str, arguments: dict[str, Any], meta: dict[str, Any] | None = None
     ) -> Any:
-        with self._lock:
+        self._reconnect_if_ended()
+        with self._exchange_lock:
             client = self._require_client()
             if meta is None:
                 return client.call_tool(tool_name=tool_name, arguments=arguments)
             return client.call_tool(tool_name=tool_name, arguments=arguments, meta=meta)
 
     def disable(self) -> bool:
-        with self._lock:
+        with self._exchange_lock, self._lock:
             changed = self._enabled or self._client is not None
             self._enabled = False
             client = self._client
@@ -289,7 +312,7 @@ class _McpClientLease:
             return changed
 
     def replace_client(self, client: _McpLiveClient) -> None:
-        with self._lock:
+        with self._exchange_lock, self._lock:
             old_client = self._client
             self._client = client
             self._enabled = True
@@ -437,7 +460,12 @@ def _validate_function_tool_schema(
     server: ResolvedMcpServer,
     tool: McpListedTool,
 ) -> dict[str, Any]:
-    raw_schema = copy.deepcopy(tool.input_schema)
+    # Servers written in Go send null for an empty map or list.
+    raw_schema = {
+        key: copy.deepcopy(value)
+        for key, value in tool.input_schema.items()
+        if value is not None or key not in {"properties", "required"}
+    }
     if raw_schema.get("type") != "object":
         raise ConfigError(
             f"MCP server '{server.id}' tool '{tool.name}' has incompatible inputSchema: "
@@ -455,7 +483,7 @@ def _validate_function_tool_schema(
             f"MCP server '{server.id}' tool '{tool.name}' has incompatible inputSchema: "
             "'required' must be an array of strings."
         )
-    schema = reduce_model_facing_tool_schema(raw_schema)
+    schema = reduce_model_facing_tool_schema(portable_tool_schema(raw_schema))
     try:
         schema_bytes = _stable_json_size(schema)
     except TypeError as exc:
@@ -679,7 +707,7 @@ class McpToolBinding:
                 continue
             payload_item = copy.deepcopy(item)
             item_text = payload_item.get("text")
-            mime_type = payload_item.get("mime_type")
+            mime_type = payload_item.get("mime_type") or payload_item.get("resource_mime_type")
             if isinstance(item_text, str):
                 payload_item["text"] = _wrap_tool_result_text(
                     server_id=self.server_id,
@@ -1009,7 +1037,11 @@ class McpManager:
             raise RuntimeError(
                 f"MCP server '{server_id}' already has a session-owned client lease."
             )
-        lease = _McpClientLease(server_id=server_id, client=client)
+        lease = _McpClientLease(
+            server_id=server_id,
+            client=client,
+            reconnect=lambda: self._reconnect_ended_server(server_id),
+        )
         self._client_leases_by_server_id[server_id] = [lease]
         return lease
 
@@ -1137,8 +1169,8 @@ class McpManager:
                 getattr(client, "server_instructions", None) or ""
             ).strip() != self._server_instructions_by_id.get(server.id, ""):
                 raise RuntimeError(
-                    f"MCP server '{server.id}' usage instructions changed. Recreate the "
-                    "session before using the new instructions."
+                    f"MCP server '{server.id}' usage instructions changed. Start a new "
+                    "session to use the new instructions."
                 )
             expected_tools = [
                 (binding.tool_name, binding.description, binding.parameters)
@@ -1148,8 +1180,8 @@ class McpManager:
             replacement_tools = self._replacement_tool_signature(server=server, client=client)
             if replacement_tools != expected_tools:
                 raise RuntimeError(
-                    f"MCP server '{server.id}' tool catalog changed. Recreate the IDE session "
-                    "before using the new catalog."
+                    f"MCP server '{server.id}' tool catalog changed. Start a new session to "
+                    "use the new catalog."
                 )
         if server.id in self._resource_snapshotted_server_ids:
             replacement_resources = (
@@ -1162,8 +1194,8 @@ class McpManager:
             ]
             if replacement_resources != expected_resources:
                 raise RuntimeError(
-                    f"MCP server '{server.id}' resource catalog changed. Recreate the IDE "
-                    "session before using the new catalog."
+                    f"MCP server '{server.id}' resource catalog changed. Start a new session "
+                    "to use the new catalog."
                 )
         if validate_prompts and server.id in self._prompt_loaded_server_ids:
             replacement_prompts = list(client.list_prompts()) if client.supports_prompts else []
@@ -1172,8 +1204,8 @@ class McpManager:
             ]
             if replacement_prompts != expected_prompts:
                 raise RuntimeError(
-                    f"MCP server '{server.id}' prompt catalog changed. Recreate the IDE session "
-                    "before using the new catalog."
+                    f"MCP server '{server.id}' prompt catalog changed. Start a new session to "
+                    "use the new catalog."
                 )
         # A list_changed notification that races any comparison means the
         # replacement was already stale before it could become session-owned.
@@ -1194,7 +1226,7 @@ class McpManager:
             surfaces = ", ".join(changed_surfaces)
             raise RuntimeError(
                 f"MCP server '{server.id}' reported a {surfaces} catalog change while "
-                "reconnecting. Recreate the IDE session before using the new catalog."
+                "reconnecting. Start a new session to use the new catalog."
             )
 
     def _connect_server(self, *, server_id: str, action: str) -> dict[str, Any]:
@@ -1252,25 +1284,49 @@ class McpManager:
                 "action": action,
             }
 
+    def _reconnect_ended_server(self, server_id: str) -> None:
+        with self._lifecycle_lock:
+            leases = self._client_leases_by_server_id.get(server_id, ())
+            if (
+                self._closed
+                or server_id in self._disabled_server_ids
+                or any(lease.connected for lease in leases)
+            ):
+                return
+            self._connect_server(server_id=server_id, action="restart")
+
     def enable_server(self, *, server_id: str) -> dict[str, Any]:
         return self._connect_server(server_id=server_id, action="enable")
 
     def restart_server(self, *, server_id: str) -> dict[str, Any]:
         return self._connect_server(server_id=server_id, action="restart")
 
+    @staticmethod
+    def _observe_live_client(client: _McpSessionClient) -> bool:
+        """Read what a connection reported; False for one that is disabled or has ended."""
+        if isinstance(client, _McpClientLease) and not client.connected:
+            return False
+        try:
+            client.observe_notifications()
+        except Exception:
+            # A connection can end at any moment. That is the server's state, which the
+            # lifecycle status reports; it must not fail a look at the other servers.
+            if isinstance(client, _McpClientLease) and not client.connected:
+                return False
+            raise
+        return True
+
     def _refresh_stale_state_from_clients(self) -> None:
         for server_id, client in self._clients_by_server_id.items():
-            if isinstance(client, _McpClientLease) and not client.enabled:
+            if not self._observe_live_client(client):
                 continue
-            client.observe_notifications()
             if client.tools_list_changed:
                 self._tool_stale_server_ids.add(server_id)
             if client.resources_list_changed and server_id in self._resource_snapshotted_server_ids:
                 self._resource_stale_server_ids.add(server_id)
         for server_id, client in self._prompt_clients_by_server_id.items():
-            if isinstance(client, _McpClientLease) and not client.enabled:
+            if not self._observe_live_client(client):
                 continue
-            client.observe_notifications()
             if client.prompts_list_changed and server_id in self._prompt_loaded_server_ids:
                 self._prompt_stale_server_ids.add(server_id)
 
@@ -1293,7 +1349,7 @@ class McpManager:
                 server_id = str(entry.get("server_id") or "").strip()
                 client = self._clients_by_server_id.get(server_id)
                 if client is not None and not (
-                    isinstance(client, _McpClientLease) and not client.enabled
+                    isinstance(client, _McpClientLease) and not client.connected
                 ):
                     entry["tools_list_changed"] = client.tools_list_changed
                     entry["resources_list_changed"] = client.resources_list_changed
@@ -1313,7 +1369,7 @@ class McpManager:
                 else:
                     entry.pop("prompt_snapshot_stale", None)
                 if client is not None and not (
-                    isinstance(client, _McpClientLease) and not client.enabled
+                    isinstance(client, _McpClientLease) and not client.connected
                 ):
                     if client.prompts_list_changed:
                         entry["prompts_list_changed"] = True

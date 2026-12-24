@@ -41,6 +41,7 @@ from ..hooks.models import HookConfigFile
 from ..installer_git import run_installer_git
 from ..mcp.config import _load_user_mcp_config, user_mcp_config_path
 from ..mcp.models import UserMcpConfigFile
+from ..mcp.oauth_store import delete_oauth_token_record
 from ..skills.install import install_skill_bundle, remove_managed_skill
 from .bundled import bundled_manifest, parse_bundled_manifest
 from .manifest import (
@@ -316,11 +317,13 @@ def install_plugin(
             )
             installed_mcp_servers = _install_mcp_servers(
                 manifest=manifest,
+                plugin_root=plugin_root,
                 rollback=rollback,
                 user_config_dir=user_config_dir,
             )
             installed_hooks = _install_hooks(
                 manifest=manifest,
+                commit=source_ref.commit,
                 staging_root=staging_root,
                 repo_root=resolved_repo_root,
                 project=project,
@@ -355,6 +358,22 @@ def install_plugin(
 
         for cleanup in reversed(cleanup_after_success):
             cleanup()
+        if existing_record is not None:
+            leftovers = _remove_components(
+                _dropped_components(
+                    manifest.plugin.id, _summary_from_record(existing_record), installed_summary
+                ),
+                plugin_id=manifest.plugin.id,
+                repo_root=resolved_repo_root,
+                project=project,
+                user_config_dir=user_config_dir,
+            )
+            if leftovers:
+                raise PluginInstallError(
+                    "the update was installed, but parts of the previous version could not be "
+                    "removed",
+                    rollback_errors=tuple(leftovers),
+                )
 
         return PluginInstallResult(
             plugin_id=manifest.plugin.id,
@@ -370,22 +389,40 @@ def install_plugin(
         )
 
 
-def uninstall_plugin(
+def _dropped_components(
+    plugin_id: str, previous: ComponentInstallSummary, current: ComponentInstallSummary
+) -> ComponentInstallSummary:
+    """What the plugin's previous version installed and its new version no longer has."""
+
+    def dropped(
+        before: tuple[str, ...], after: tuple[str, ...], key: Callable[[str], str]
+    ) -> tuple[str, ...]:
+        kept = {key(item) for item in after}
+        return tuple(item for item in before if key(item) not in kept)
+
+    return ComponentInstallSummary(
+        skill_ids=dropped(previous.skill_ids, current.skill_ids, str.casefold),
+        tool_ids=dropped(previous.tool_ids, current.tool_ids, _safe_component_slug),
+        mcp_server_ids=dropped(
+            previous.mcp_server_ids,
+            current.mcp_server_ids,
+            lambda item: _mcp_server_key(plugin_id, item),
+        ),
+        hook_ids=dropped(
+            previous.hook_ids, current.hook_ids, lambda item: _hook_config_id(plugin_id, item)
+        ),
+    )
+
+
+def _remove_components(
+    summary: ComponentInstallSummary,
     *,
     plugin_id: str,
     repo_root: Path,
-    project: bool = False,
-    user_config_dir: Path | None = None,
-) -> PluginUninstallResult:
-    user_config_dir = user_config_dir if user_config_dir is not None else _config_dir()
-    scope: Scope = "project" if project else "user"
-    resolved_repo_root = repo_root.expanduser().resolve()
-    state = _load_extension_state(scope=scope, repo_root=resolved_repo_root)
-    record = state.installed.get(plugin_id)
-    if record is None:
-        raise PluginInstallError(f"plugin not installed in {scope}: {plugin_id}")
-
-    summary = _summary_from_record(record)
+    project: bool,
+    user_config_dir: Path | None,
+) -> list[str]:
+    """Remove every listed component; the errors name those that could not be removed."""
     errors: list[str] = []
     for hook_id in reversed(summary.hook_ids):
         _collect_remove_error(
@@ -395,7 +432,7 @@ def uninstall_plugin(
             lambda item=hook_id: _remove_hook_component(
                 plugin_id=plugin_id,
                 hook_id=item,
-                repo_root=resolved_repo_root,
+                repo_root=repo_root,
                 project=project,
                 user_config_dir=user_config_dir,
             ),
@@ -419,7 +456,7 @@ def uninstall_plugin(
             lambda item=tool_id: _remove_tool_component(
                 plugin_id=plugin_id,
                 tool_id=item,
-                repo_root=resolved_repo_root,
+                repo_root=repo_root,
                 project=project,
                 user_config_dir=user_config_dir,
             ),
@@ -431,11 +468,37 @@ def uninstall_plugin(
             skill_id,
             lambda item=skill_id: remove_managed_skill(
                 name=item,
-                workspace_root=resolved_repo_root,
+                workspace_root=repo_root,
                 project=project,
                 user_config_dir=user_config_dir,
             ),
         )
+    return errors
+
+
+def uninstall_plugin(
+    *,
+    plugin_id: str,
+    repo_root: Path,
+    project: bool = False,
+    user_config_dir: Path | None = None,
+) -> PluginUninstallResult:
+    user_config_dir = user_config_dir if user_config_dir is not None else _config_dir()
+    scope: Scope = "project" if project else "user"
+    resolved_repo_root = repo_root.expanduser().resolve()
+    state = _load_extension_state(scope=scope, repo_root=resolved_repo_root)
+    record = state.installed.get(plugin_id)
+    if record is None:
+        raise PluginInstallError(f"plugin not installed in {scope}: {plugin_id}")
+
+    summary = _summary_from_record(record)
+    errors = _remove_components(
+        summary,
+        plugin_id=plugin_id,
+        repo_root=resolved_repo_root,
+        project=project,
+        user_config_dir=user_config_dir,
+    )
 
     plugin_root = installed_plugin_root(plugin_id, project=project, repo_root=resolved_repo_root)
     try:
@@ -1121,9 +1184,31 @@ def _install_tools(
     return installed
 
 
+def _command_with_installed_files(command: list[str], *, plugin_root: Path) -> list[str]:
+    """Point a server command at the files its plugin ships.
+
+    The server starts in the workspace, where "server.py" is missing or is somebody else's file.
+    A bare first word stays a program looked up on PATH.
+    """
+    root = plugin_root.resolve()
+    located: list[str] = []
+    for index, part in enumerate(command):
+        has_folder = "/" in part or "\\" in part
+        candidate = (root / part).resolve()
+        if (
+            (has_folder or (index > 0 and Path(part).suffix))
+            and candidate.is_relative_to(root)
+            and candidate.is_file()
+        ):
+            part = os.fspath(candidate)
+        located.append(part)
+    return located
+
+
 def _install_mcp_servers(
     *,
     manifest: PluginManifest,
+    plugin_root: Path,
     rollback: list[RollbackFn],
     user_config_dir: Path | None,
 ) -> list[str]:
@@ -1148,7 +1233,9 @@ def _install_mcp_servers(
             "trust": "explicit",
         }
         if server.transport == "stdio":
-            command = list(server.command or [])
+            command = _command_with_installed_files(
+                list(server.command or []), plugin_root=plugin_root
+            )
             payload["command"] = command[0]
             payload["args"] = command[1:]
             if server.env:
@@ -1169,6 +1256,7 @@ def _install_mcp_servers(
 def _install_hooks(
     *,
     manifest: PluginManifest,
+    commit: str,
     staging_root: Path,
     repo_root: Path,
     project: bool,
@@ -1219,12 +1307,16 @@ def _install_hooks(
                 {
                     "type": "command",
                     "id": _hook_config_id(manifest.plugin.id, hook_id),
-                    "description": f"Plugin hook from {manifest.plugin.id}",
+                    # Project hook trust covers this file, not the script it runs. Naming the
+                    # version keeps an update from running new code under an old review.
+                    "description": f"Plugin hook from {manifest.plugin.id} ({commit})",
                     "command": command,
                     "enabled": True,
                 }
             ]
         }
+        # An update installs the hook again; it must not run twice.
+        _drop_configured_hook(hooks_root, _hook_config_id(manifest.plugin.id, hook_id))
         hooks_root.setdefault(event, []).append(group)
         installed.append(hook_id)
 
@@ -1283,11 +1375,42 @@ def _remove_mcp_server_component(
     config = _load_user_mcp_config(path)
     dumped = config.model_dump(mode="json", exclude_none=True)
     servers = dict(dumped.get("servers", {}))
-    servers.pop(_mcp_server_key(plugin_id, server_id), None)
+    key = _mcp_server_key(plugin_id, server_id)
+    removed = servers.pop(key, None)
     updated = UserMcpConfigFile.model_validate(
         {"schema_version": config.schema_version, "servers": servers}
     )
     _write_model_json(path, updated)
+    if removed is not None and removed.get("oauth") is not None:
+        # Otherwise its sign-in stays saved, and a later install would start with that account.
+        delete_oauth_token_record(key)
+
+
+def _drop_configured_hook(hooks_root: dict[str, Any], config_hook_id: str) -> None:
+    for event_name, groups in list(hooks_root.items()):
+        if not isinstance(groups, list):
+            continue
+        retained_groups: list[Any] = []
+        for group in groups:
+            if not isinstance(group, dict):
+                retained_groups.append(group)
+                continue
+            hook_list = group.get("hooks")
+            if not isinstance(hook_list, list):
+                retained_groups.append(group)
+                continue
+            retained_hooks = [
+                hook
+                for hook in hook_list
+                if not (isinstance(hook, dict) and hook.get("id") == config_hook_id)
+            ]
+            if retained_hooks:
+                group["hooks"] = retained_hooks
+                retained_groups.append(group)
+        if retained_groups:
+            hooks_root[event_name] = retained_groups
+        else:
+            hooks_root.pop(event_name, None)
 
 
 def _remove_hook_component(
@@ -1308,30 +1431,7 @@ def _remove_hook_component(
         config_hook_id = _hook_config_id(plugin_id, hook_id)
         hooks_root = raw.get("hooks")
         if isinstance(hooks_root, dict):
-            for event_name, groups in list(hooks_root.items()):
-                if not isinstance(groups, list):
-                    continue
-                retained_groups: list[Any] = []
-                for group in groups:
-                    if not isinstance(group, dict):
-                        retained_groups.append(group)
-                        continue
-                    hook_list = group.get("hooks")
-                    if not isinstance(hook_list, list):
-                        retained_groups.append(group)
-                        continue
-                    retained_hooks = [
-                        hook
-                        for hook in hook_list
-                        if not (isinstance(hook, dict) and hook.get("id") == config_hook_id)
-                    ]
-                    if retained_hooks:
-                        group["hooks"] = retained_hooks
-                        retained_groups.append(group)
-                if retained_groups:
-                    hooks_root[event_name] = retained_groups
-                else:
-                    hooks_root.pop(event_name, None)
+            _drop_configured_hook(hooks_root, config_hook_id)
         HookConfigFile.model_validate(raw)
         atomic_write_json(config_path, raw)
         # Removal cannot grant trust to unrelated remaining project hooks.
@@ -1341,8 +1441,11 @@ def _remove_hook_component(
         project=project,
         user_config_dir=user_config_dir,
     )
-    for candidate in hook_root.glob(f"{_safe_component_slug(hook_id)}*"):
-        _remove_path(candidate)
+    slug = _safe_component_slug(hook_id)
+    for candidate in hook_root.glob(f"{slug}*"):
+        # Installed as the slug and at most one suffix; "start" is not "start-late.py".
+        if slug in {candidate.name, candidate.stem}:
+            _remove_path(candidate)
 
 
 def _collect_remove_error(

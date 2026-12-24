@@ -4,6 +4,7 @@ import copy
 import gc
 import json
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from time import monotonic
@@ -89,6 +90,18 @@ def test_real_http1_reuses_connection_after_sse_done_and_updates_timeout(provide
     assert ask(client) == "All good."
     assert len(requests) == 3
     assert len({port for port, _, _ in requests}) == 1
+
+
+def test_connection_idle_through_a_sleep_is_not_used_again(provider, monkeypatch):
+    # In a sleep only the wall clock moves on; the monotonic clock may stand still.
+    client, requests, _ = provider
+    ask(client)
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now + 3600)
+    ask(client)
+    ask(client)
+    assert requests[0][0] != requests[1][0]
+    assert requests[1][0] == requests[2][0]
 
 
 def test_account_and_header_changes_retire_the_previous_connection(provider):

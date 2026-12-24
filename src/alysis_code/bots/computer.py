@@ -16,6 +16,7 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import wraps
 from uuid import uuid4
@@ -77,6 +78,10 @@ class ComputerControlPause(Exception):
     """Park this turn without disposing of its human-controlled computer."""
 
 
+# Set by trusted host code around one call that only looks at the screen (ComputerViews.only_looking).
+_ONLY_LOOKING: ContextVar[bool] = ContextVar("alysis_computer_only_looking", default=False)
+
+
 class ComputerLocks:
     """Serialize one computer while unrelated computers perform I/O independently."""
 
@@ -119,6 +124,8 @@ class ComputerViews:
         self._claims: dict[tuple[str, str], dict[str, str]] = {}
         self._lock = threading.Lock()
         self._fenced = set()
+        # Fenced computers whose person lets the agent keep looking at the screen while they drive.
+        self._looks = set()
         self._operations = {}
         self._lifecycle = {}
 
@@ -139,7 +146,7 @@ class ComputerViews:
     def agent_operation(self, owner, bot_id):
         key = (owner, bot_id)
         with self._lock:
-            if key in self._fenced:
+            if key in self._fenced and not (key in self._looks and _ONLY_LOOKING.get()):
                 raise ComputerControlPause()
             self._operations[key] = self._operations.get(key, 0) + 1
         try:
@@ -153,11 +160,43 @@ class ComputerViews:
             return (owner, bot_id) in self._fenced
 
     def fence(self, owner, bot_id, enabled):
+        key = (owner, bot_id)
         with self._lock:
             if enabled:
-                self._fenced.add((owner, bot_id))
+                # A new hold starts with the agent's eyes shut as well as its hands.
+                if key not in self._fenced:
+                    self._looks.discard(key)
+                self._fenced.add(key)
             else:
-                self._fenced.discard((owner, bot_id))
+                self._fenced.discard(key)
+                self._looks.discard(key)
+
+    def let_look(self, owner, bot_id, allowed):
+        """While the person holds control, whether the agent may still look at the screen: a call
+        made inside ``only_looking`` then passes the fence; nothing else does. Only a held computer
+        can be looked at this way, and giving it back or a new hold ends it. Returns the setting."""
+        key = (owner, bot_id)
+        with self._lock:
+            if allowed and key in self._fenced:
+                self._looks.add(key)
+                return True
+            self._looks.discard(key)
+            return False
+
+    def looks(self, owner, bot_id):
+        with self._lock:
+            return (owner, bot_id) in self._looks
+
+    @staticmethod
+    @contextmanager
+    def only_looking():
+        """Marks the calls made inside as ones that only look at the screen. Trusted host code
+        decides that from the tool, never from what a model says about its call."""
+        token = _ONLY_LOOKING.set(True)
+        try:
+            yield
+        finally:
+            _ONLY_LOOKING.reset(token)
 
     def current(self, owner, bot_id):
         with self._lock:

@@ -457,6 +457,21 @@ def test_stdio_transport_env_forwards_proxy_and_ca_bundle_plumbing() -> None:
     assert "OPENAI_API_KEY" not in env
 
 
+def test_stdio_transport_env_forwards_the_windows_folders_programs_need() -> None:
+    # npm on Windows is configured with prefix=${APPDATA}\\npm; browsers and runtimes are
+    # found through the program and local data folders.
+    folders = {
+        "APPDATA": r"C:\Users\Zoë\AppData\Roaming",
+        "LOCALAPPDATA": r"C:\Users\Zoë\AppData\Local",
+        "PROGRAMFILES": r"C:\Program Files",
+        "SYSTEMDRIVE": "C:",
+    }
+    env = build_stdio_subprocess_env(overlay_env={}, host_env={**folders, "SECRET": "hidden"})
+
+    assert folders.items() <= env.items()
+    assert "SECRET" not in env
+
+
 def test_stdio_client_supports_initialize_paginated_list_and_tool_call(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

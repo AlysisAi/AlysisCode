@@ -6,7 +6,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
-from .types import LLMError
+from .types import LLMError, LLMStreamInterruptedError
 
 # How streamed chat-completions chunks are assembled into content and tool-call
 # arguments. "concat" appends each chunk as received: the OpenAI streaming
@@ -103,6 +103,8 @@ class SSEFrame:
     data: str
     event_id: str | None = None
     retry: int | None = None
+    # False for a last frame the stream ended in, before the blank line that completes it.
+    complete: bool = True
 
 
 def iter_sse_frames(
@@ -122,7 +124,7 @@ def iter_sse_frames(
     retry: int | None = None
     data_lines: list[str] = []
 
-    def _flush() -> SSEFrame | None:
+    def _flush(*, complete: bool = True) -> SSEFrame | None:
         nonlocal event, event_id, retry, data_lines
         if not data_lines and event == "message" and event_id is None and retry is None:
             return None
@@ -131,6 +133,7 @@ def iter_sse_frames(
             data="\n".join(data_lines),
             event_id=event_id,
             retry=retry,
+            complete=complete,
         )
         event = "message"
         event_id = None
@@ -174,11 +177,41 @@ def iter_sse_frames(
             except ValueError:
                 retry = None
 
-    frame = _flush()
+    frame = _flush(complete=False)
     if frame is not None:
         if frame.data.strip() in done_sentinels and not include_done:
             return
         yield frame
+
+
+class WatchedStreamLines:
+    """The lines of a stream, which may turn out to be one JSON document.
+
+    Some services answer a streamed request that way: a refusal under HTTP 200, or the whole
+    reply. Read as a stream it looks like one that was cut off before its first event.
+    """
+
+    def __init__(self, lines: Iterable[str]) -> None:
+        self._lines = lines
+        self._opening: list[str] | None = []
+
+    def __iter__(self) -> Iterator[str]:
+        for line in self._lines:
+            if self._opening is not None:
+                if line.startswith("data:"):
+                    self._opening = None
+                else:
+                    self._opening.append(line)
+            yield line
+
+    def document(self) -> tuple[str, dict[str, Any]] | None:
+        """The text and value of that document, or None for a real (or empty, or cut) stream."""
+        text = "\n".join(self._opening or ())
+        try:
+            value = json.loads(text)
+        except ValueError:
+            return None
+        return (text, value) if isinstance(value, dict) else None
 
 
 def parse_sse_json_frame(frame: SSEFrame, *, stream_name: str) -> Any:
@@ -187,5 +220,9 @@ def parse_sse_json_frame(frame: SSEFrame, *, stream_name: str) -> Any:
     try:
         return json.loads(frame.data)
     except json.JSONDecodeError as exc:
+        if not frame.complete:
+            raise LLMStreamInterruptedError(
+                f"{stream_name} ended in the middle of an event"
+            ) from exc
         event_suffix = f" event={frame.event!r}" if frame.event else ""
         raise LLMError(f"{stream_name} emitted malformed JSON{event_suffix}: {exc.msg}") from exc

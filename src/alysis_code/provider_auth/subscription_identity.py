@@ -14,7 +14,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
-from .base import ProviderAuthError
+from .base import ProviderAuthError, ProviderIdentityUncheckedError
 
 ISSUER = "https://auth.openai.com"
 
@@ -95,23 +95,34 @@ def validate_id_token(
             or isinstance(audience, list)
             and len(audience) > 1
             and claims.get("azp") != client_id
-            or float(claims.get("exp") or 0) <= now
-            or float(claims.get("nbf") or 0) > now + 30
-            or float(claims.get("iat") or 0) > now + 30
             or nonce is not None
             and claims.get("nonce") != nonce
             or not isinstance(claims.get("sub"), str)
             or not claims["sub"].strip()
         ):
             raise ValueError()
+        # Checked last, on a token OpenAI just signed for this app: its times are right, so a
+        # mismatch is this computer's clock, and signing in again can't help until it is set.
+        if (
+            float(claims.get("exp") or 0) <= now
+            or float(claims.get("nbf") or 0) > now + 30
+            or float(claims.get("iat") or 0) > now + 30
+        ):
+            raise ProviderIdentityUncheckedError(
+                "ChatGPT identity could not be verified because this computer's clock looks "
+                "wrong. Set the date and time, then sign in again."
+            )
         return claims
+    except httpx.HTTPError as exc:
+        raise ProviderIdentityUncheckedError(
+            "ChatGPT identity could not be verified right now. Check your connection and try again."
+        ) from exc
     except (
         ValueError,
         TypeError,
         KeyError,
         AttributeError,
         InvalidSignature,
-        httpx.HTTPError,
     ) as exc:
         raise ProviderAuthError(
             "ChatGPT identity could not be verified. Start a fresh sign-in."

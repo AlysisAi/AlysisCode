@@ -519,7 +519,7 @@ def main() -> int:
     if isinstance(stderr_before_malformed, list):
         _write_stderr_lines([str(item) for item in stderr_before_malformed])
     if bool(config.get("malformed_stdout_line_on_start")):
-        sys.stdout.write("not-json\n")
+        sys.stdout.write('{"jsonrpc": broken\n')
         sys.stdout.flush()
     stderr_after_malformed = config.get("stderr_lines_after_malformed_stdout")
     if isinstance(stderr_after_malformed, list):

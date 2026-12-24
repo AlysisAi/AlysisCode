@@ -33,12 +33,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .atomic_io import set_aside
 from .config_errors import ConfigError
 
 STORE_NAME = "saved_keys.json"
 STORE_VERSION = 1
 PLAIN_FIELD = "profile_keys"
 PROTECTED_FIELD = "protected_keys"
+# The list above was lost and the store could not be opened to rebuild it: every key it holds counts.
+UNLISTED_FIELD = "protected_keys_unlisted"
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
@@ -76,6 +79,29 @@ def protected_names(credentials: Mapping[str, Any]) -> dict[str, str]:
     return _keys_in(credentials.get(PROTECTED_FIELD))
 
 
+def list_stored_keys(store: Path, credentials: dict[str, Any]) -> None:
+    """Name the keys the store itself holds, in a plain file that lost its list.
+
+    A store that can't be opened now, such as one behind a locked keyring, is listed when it can.
+    """
+    try:
+        held = _open(store)
+    except SavedKeysLocked as error:
+        _warn_once(error)
+        credentials[UNLISTED_FIELD] = True
+        return
+    credentials.pop(UNLISTED_FIELD, None)
+    for name in sorted(held.keys() - protected_names(credentials).keys()):
+        _mark(credentials, name)
+
+
+def _load_listed(store: Path, load: LoadCredentials) -> dict[str, Any]:
+    credentials = load()
+    if credentials.get(UNLISTED_FIELD):
+        list_stored_keys(store, credentials)
+    return credentials
+
+
 def read_keys(store: Path, credentials: Mapping[str, Any]) -> dict[str, str]:
     """Every saved key, by profile.
 
@@ -83,13 +109,16 @@ def read_keys(store: Path, credentials: Mapping[str, Any]) -> dict[str, str]:
     with it: the account's sign-in and every plain key still work. ``locked_names`` says which.
     """
     keys = plain_keys(credentials)
+    unlisted = bool(credentials.get(UNLISTED_FIELD))
     wanted = protected_names(credentials).keys() - keys.keys()
-    if wanted:
+    if wanted or unlisted:
         try:
             held = _open(store)
         except SavedKeysLocked as error:
             _warn_once(error)
             held = {}
+        if unlisted:
+            wanted = held.keys() - keys.keys()
         keys.update((name, held[name]) for name in sorted(wanted) if name in held)
     return keys
 
@@ -111,8 +140,9 @@ def save_key(
 ) -> None:
     """Save one profile's key in the protected store, in place of any it had."""
     with locked(store):
-        credentials = load()
+        credentials = _load_listed(store, load)
         _write(store, {**_kept(store, credentials), name: key})
+        credentials.pop(UNLISTED_FIELD, None)  # Whatever could not be opened is set aside by now.
         _mark(credentials, name)
         _drop_plain(credentials, name)
         save(credentials)
@@ -131,7 +161,7 @@ def save_plain_key(
 def remove_key(store: Path, name: str, *, load: LoadCredentials, save: SaveCredentials) -> bool:
     """Forget one profile's key wherever it is saved; whether there was one."""
     with locked(store):
-        credentials = load()
+        credentials = _load_listed(store, load)
         names = protected_names(credentials)
         had_plain = name in plain_keys(credentials)
         if name in names:
@@ -158,7 +188,7 @@ def rename_key(
 ) -> bool:
     """Move one profile's saved key to the profile's new name; whether there was one."""
     with locked(store):
-        credentials = load()
+        credentials = _load_listed(store, load)
         plain = plain_keys(credentials)
         if old in plain:
             key = plain[old]
@@ -195,12 +225,13 @@ def protect_plain_keys(
     there. With ``remove_plain``, a plain key goes only once the store holds that very key.
     """
     with locked(store):
-        credentials = load()
+        credentials = _load_listed(store, load)
         plain = {n: k for n, k in plain_keys(credentials).items() if n not in shared}
         if not plain:
             return ProtectedKeys((), ())
         # Both writes check themselves before anything plain is touched.
         _write(store, {**_kept(store, credentials), **plain})
+        credentials.pop(UNLISTED_FIELD, None)
         for name in plain:
             _mark(credentials, name)
         removed: list[str] = []
@@ -267,17 +298,10 @@ def _kept(store: Path, credentials: Mapping[str, Any]) -> dict[str, str]:
 
 
 def _set_aside(store: Path) -> None:
-    for number in range(1, 1000):
-        aside = store.with_name(f"{store.stem}.unreadable-{number}{store.suffix}")
-        if not aside.exists():
-            try:
-                os.replace(store, aside)
-            except FileNotFoundError:
-                pass
-            except OSError as error:
-                raise ConfigError("The saved keys could not be written.") from error
-            return
-    raise ConfigError("The saved keys could not be written.")
+    try:
+        set_aside(store)
+    except OSError as error:
+        raise ConfigError("The saved keys could not be written.") from error
 
 
 def _open(store: Path) -> dict[str, str]:

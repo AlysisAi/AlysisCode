@@ -9,7 +9,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-__all__ = ["atomic_write_json", "atomic_write_text"]
+__all__ = ["atomic_write_json", "atomic_write_text", "set_aside"]
 _IGNORED_DIR_FSYNC_ERRNOS = frozenset(
     {
         errno.EINVAL,
@@ -45,6 +45,17 @@ def _fsync_dir(path: Path) -> None:
         raise
     finally:
         os.close(dir_fd)
+
+
+def set_aside(path: Path) -> None:
+    """Move a file nothing can read any more out of the way, beside its place, never deleting it."""
+    for number in range(1, 1000):
+        aside = path.with_name(f"{path.stem}.unreadable-{number}{path.suffix}")
+        if not aside.exists():
+            with suppress(FileNotFoundError):
+                os.replace(path, aside)
+            return
+    raise FileExistsError(errno.EEXIST, "Too many unreadable copies", str(path))
 
 
 def atomic_write_text(path: Path, text: str, *, encoding: str = "utf-8") -> None:

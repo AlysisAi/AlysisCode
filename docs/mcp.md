@@ -198,6 +198,11 @@ the server as `failed` with the reason (`startup_error` in `--json` rows), and t
 session, because the session's tool list is fixed when it starts: fix it, then start a
 new session.
 
+A server that started and later ends (its program stops, or it breaks the protocol) fails
+the call that was running, which is never repeated by itself. The next call starts the server
+again, if it still offers exactly the session's tools, resources and prompts. A disabled server
+stays off.
+
 On Windows, when a bare `command` such as `npx` or `uvx` cannot be started directly, it
 is looked up on the server's `PATH` with `PATHEXT` (for example `npx.cmd`). Arguments
 passed to a `.cmd` or `.bat` launcher are quoted for `cmd.exe`; arguments containing

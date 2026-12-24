@@ -1167,8 +1167,16 @@ def logout() -> None:
 
     console = _console()
     cfg = _patchable("load_config", load_config)()
-    if account_login.logout(cfg):
+    try:
+        result = account_login.sign_out(cfg)
+    except ConfigError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    if result.cleared:
         console.print("[green]Logged out.[/green] Your stored Alysis Code key was removed.")
+        if not result.revoked:
+            note = account_login.UNREVOKED_KEY_NOTE.format(url=account_login.cloud.account_url())
+            console.print(f"[yellow]{note}[/yellow]")
     else:
         console.print("You're not logged in to an Alysis Code account.")
 
@@ -1183,9 +1191,12 @@ def _whoami_payload(cfg: AppConfig) -> dict[str, Any]:
         # The host's local startup probe makes no claim about model access or billing.
         return {"authenticated": status.logged_in, "ai_connected": bool(connections(cfg))}
     trial = account_login.fetch_trial_status(cfg) if status.logged_in else None
+    refused = status.logged_in and trial is None and account_login.sign_in_refused()
     detail: str | None = None
     if not status.logged_in:
         detail = "No Alysis Code account is connected."
+    elif refused:
+        detail = account_login.SIGN_IN_REFUSED_NOTE
     elif trial is None:
         from ...alysis_cloud import account_site_host
 
@@ -1217,10 +1228,39 @@ def _whoami_payload(cfg: AppConfig) -> dict[str, Any]:
             else "signed_out"
         ),
         account_url=account_login.cloud.account_url(),
+        # ``authenticated`` stays what is saved on this computer; this says it stopped working.
+        sign_in_refused=refused,
     )
     # A supervising app can work without an Alysis account when another AI is connected.
     payload["ai_connected"] = bool(connections(cfg))
     return payload
+
+
+@app.command("account-live", hidden=True)
+def account_live(
+    json_output: bool = typer.Option(False, "--json", help=_JSON_OPTION_HELP),
+) -> None:
+    """Name the Alysis account's Live voice service and its key, for the desktop app's owl calls."""
+    from ... import account_login
+
+    key = account_login.load_persisted_profile_keys().get(account_login.cloud.PROFILE_KEY)
+    signed_in = isinstance(key, str) and key.startswith("slk_")
+    base = account_login.cloud.live_base_url() if signed_in else ""
+    if json_output is not True:
+        message = (
+            f"Owl calls use your Alysis account through {base}."
+            if signed_in and base
+            else "Not logged in. Run `alysis login` to connect your Alysis Code account."
+        )
+        _console().print(message, highlight=False)
+        if not (signed_in and base):
+            raise typer.Exit(code=1)
+        return
+    if not (signed_in and base):
+        typer.echo(json.dumps({"ok": False, "error": "signed_out"}, sort_keys=True))
+        raise typer.Exit(code=1)
+    # The key goes only to the supervising app that ran this command, on this computer.
+    typer.echo(json.dumps({"ok": True, "api_base": base, "key": key}, sort_keys=True))
 
 
 @app.command("account-mail", hidden=True)
@@ -1262,10 +1302,27 @@ def whoami(
 
     console = _console()
     cfg = _patchable("load_config", load_config)()
+    try:
+        status = account_login.login_status(cfg)
+    except ConfigError as exc:
+        if json_output is True:
+            payload = _auth_status_payload(
+                connection="alysis",
+                authenticated=False,
+                detail=str(exc),
+                error=str(exc),
+                billing=None,
+                billing_status="unavailable",
+                account_url=account_login.cloud.account_url(),
+                ai_connected=False,
+            )
+            typer.echo(json.dumps(payload, sort_keys=True))
+            return
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
     if json_output is True:
         typer.echo(json.dumps(_whoami_payload(cfg), sort_keys=True))
         return
-    status = account_login.login_status(cfg)
     if not status.logged_in:
         console.print("Not logged in. Run `alysis login` to connect your Alysis Code account.")
         return
@@ -1285,6 +1342,8 @@ def whoami(
             console.print(line)
         for detail_line in account_login.format_paid_plan_details(trial, detailed=details is True):
             console.print(detail_line, markup=False, highlight=False)
+    elif account_login.sign_in_refused():
+        console.print(f"[yellow]{account_login.SIGN_IN_REFUSED_NOTE}[/yellow] Run `alysis login`.")
     else:
         console.print("[dim](Live account usage is unavailable. Check your account website.)[/dim]")
 

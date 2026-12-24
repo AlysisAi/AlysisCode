@@ -200,7 +200,8 @@ def _parse_jsonrpc_message(payload: object) -> JsonRpcMessage:
 
 
 def parse_jsonrpc_line(raw_line: str) -> tuple[JsonRpcMessage, ...]:
-    text = str(raw_line).strip()
+    # Servers on Windows can start their output with a byte order mark; it carries no data.
+    text = str(raw_line).removeprefix("\ufeff").strip()
     if not text:
         raise JsonRpcProtocolError("JSON-RPC line cannot be empty.")
     try:

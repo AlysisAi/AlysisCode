@@ -4135,3 +4135,58 @@ def test_gpt6_responses_payload_respects_sampling_constraint(
     assert ("temperature" in sent) is (effort == "none")
     if effort == "none":
         assert sent["reasoning"] == {"effort": "none"}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_saved_effort_the_model_refuses_does_not_block_the_chat(stream: bool) -> None:
+    sent: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sent.append(body)
+        if "effort" in body.get("reasoning", {}):
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "Unsupported parameter: 'reasoning.effort' is not supported "
+                        "with this model.",
+                        "param": "reasoning.effort",
+                        "code": "unsupported_parameter",
+                    }
+                },
+            )
+        reply = {
+            "id": "resp_ok",
+            "status": "completed",
+            "output": [
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "ok"}],
+                }
+            ],
+        }
+        if not body.get("stream"):
+            return httpx.Response(200, json=reply)
+        event = json.dumps({"type": "response.completed", "response": reply})
+        return httpx.Response(
+            200,
+            content=f"event: response.completed\ndata: {event}\n\n".encode(),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    client = OpenAIResponsesClient(
+        base_url="https://api.openai.com/v1",
+        api_key="test-key",
+        model=f"plain-model-{stream}",
+        reasoning_effort="high",
+        transport=httpx.MockTransport(handler),
+    )
+
+    for _ in range(2):
+        assert (
+            client.chat(messages=[{"role": "user", "content": "hi"}], stream=stream).content == "ok"
+        )
+    # Refused once, then remembered.
+    assert ["effort" in body.get("reasoning", {}) for body in sent] == [True, False, False]

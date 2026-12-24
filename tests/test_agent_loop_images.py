@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import base64
+import io
 import json
 import os
 from pathlib import Path
 from typing import Any
 
 import pytest
+from PIL import Image
 
 from alysis_code.agent_loop import _build_user_message, create_session
 from alysis_code.config import AppConfig, ConfigError
@@ -118,3 +121,77 @@ def test_build_user_message_errors_for_non_image_file(tmp_path: Path) -> None:
 
     with pytest.raises(ConfigError, match="Unsupported image type"):
         _build_user_message(root=tmp_path, instruction="hi", image_paths=["note.txt"])
+
+
+def _sent_picture(tmp_path: Path, name: str) -> tuple[str, bytes]:
+    message, _ = _build_user_message(root=tmp_path, instruction="look", image_paths=[name])
+    header, _, data = message["content"][0]["image_url"]["url"].partition(";base64,")
+    return header.removeprefix("data:"), base64.b64decode(data)
+
+
+@pytest.mark.parametrize("name", ["scan.tiff", "drawing.bmp", "clip.gif"])
+def test_picture_formats_some_providers_refuse_are_sent_as_png(tmp_path: Path, name: str) -> None:
+    Image.new("RGB", (6, 4), "red").save(tmp_path / name)
+
+    mime, data = _sent_picture(tmp_path, name)
+
+    assert mime == "image/png"
+    with Image.open(io.BytesIO(data)) as sent:
+        assert (sent.format, sent.size) == ("PNG", (6, 4))
+        assert sent.convert("RGB").getpixel((0, 0)) == (255, 0, 0)
+
+
+def test_picture_type_follows_its_bytes_not_its_name(tmp_path: Path) -> None:
+    Image.new("RGB", (6, 4)).save(tmp_path / "shot.jpg", format="PNG")
+
+    assert _sent_picture(tmp_path, "shot.jpg") == (
+        "image/png",
+        (tmp_path / "shot.jpg").read_bytes(),
+    )
+
+
+def test_picture_above_a_provider_limit_is_reduced(tmp_path: Path) -> None:
+    # Noise barely compresses: this file is far above the 5 MB a provider takes.
+    Image.effect_noise((3400, 2600), 80).save(tmp_path / "photo.png")
+    Image.effect_noise((9000, 700), 80).save(tmp_path / "wide.png")
+    assert (tmp_path / "photo.png").stat().st_size > 5 * 1024 * 1024
+
+    for name in ("photo.png", "wide.png"):
+        mime, data = _sent_picture(tmp_path, name)
+        assert mime == "image/jpeg"
+        assert len(base64.b64encode(data)) <= 5 * 1024 * 1024
+        with Image.open(io.BytesIO(data)) as sent:
+            assert max(sent.size) <= 3000
+
+
+def test_picture_no_provider_could_read_is_refused_before_the_turn(tmp_path: Path) -> None:
+    (tmp_path / "logo.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'/>")
+
+    with pytest.raises(ConfigError, match="Save it as PNG or JPEG"):
+        _build_user_message(root=tmp_path, instruction="look", image_paths=["logo.svg"])
+
+
+@pytest.mark.parametrize("kind", ["I;16", "I", "F"])
+def test_a_picture_with_more_than_256_greys_keeps_what_it_shows(tmp_path: Path, kind: str) -> None:
+    ramp = Image.linear_gradient("L").convert("F").point(lambda value: value * 200.0 + 0.0)
+    if kind != "F":
+        ramp = ramp.convert("I")
+    if kind == "I;16":
+        ramp = ramp.convert("I;16")
+    ramp.save(tmp_path / "scan.tiff")
+
+    _type, sent = _sent_picture(tmp_path, "scan.tiff")
+
+    with Image.open(io.BytesIO(sent)) as shown:
+        greys = shown.convert("L")
+        assert greys.getextrema() == (0, 255)
+        assert abs(greys.getpixel((128, 128)) - 128) <= 1
+
+
+def test_a_tall_screenshot_just_over_the_limit_stays_readable(tmp_path: Path) -> None:
+    Image.new("RGB", (1200, 8100), "white").save(tmp_path / "page.png")
+
+    _type, sent = _sent_picture(tmp_path, "page.png")
+
+    with Image.open(io.BytesIO(sent)) as shown:
+        assert shown.height == 8000 and shown.width >= 1180

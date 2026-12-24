@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from .cli_common import *
 from .update import _cached_update_status_summary
-from ...config import resolve_web_search_policy
+from ...config import config_transaction, resolve_web_search_policy
 from ...personas import normalize_persona, persona_modes_enabled
 from ...llm_error_display import classify_llm_error_display, friendly_llm_error_message
 from ...llm.protocols import OPENAI_COMPAT_PROTOCOL, get_provider_protocol_capabilities
@@ -771,9 +771,8 @@ def _save_chat_model_metadata_override(
     model_name: str,
     fields: dict[str, Any],
 ) -> tuple[Path, dict[str, Any]]:
-    cfg = load_config()
-    merged = _merge_model_metadata_override(cfg=cfg, model_name=model_name, fields=fields)
-    save_config(cfg)
+    with config_transaction() as cfg:
+        merged = _merge_model_metadata_override(cfg=cfg, model_name=model_name, fields=fields)
 
     runtime_cfg = getattr(session, "cfg", None)
     if isinstance(runtime_cfg, AppConfig):
@@ -782,10 +781,8 @@ def _save_chat_model_metadata_override(
 
 
 def _clear_chat_model_metadata_override(*, session: Any, model_name: str) -> tuple[Path, bool]:
-    cfg = load_config()
-    cleared = _clear_model_metadata_override(cfg=cfg, model_name=model_name)
-    if cleared:
-        save_config(cfg)
+    with config_transaction() as cfg:
+        cleared = _clear_model_metadata_override(cfg=cfg, model_name=model_name)
 
     runtime_cfg = getattr(session, "cfg", None)
     if isinstance(runtime_cfg, AppConfig):

@@ -15,6 +15,8 @@ from alysis_code.acp import owl_routes
 from alysis_code.agent.session import AgentSession
 from alysis_code.ide import stdio_bridge
 from alysis_code.llm.factory import make_llm_client
+from alysis_code.llm.output_limit import EXPECTED_REPLY_TOKENS
+from alysis_code.llm.protocols import OPENAI_RESPONSES_PROTOCOL
 from alysis_code.model_registry import ModelRegistry
 from alysis_code.usage_tracker import UsageSummary
 from tests.test_compactor_prefix_reuse import _compactor
@@ -60,10 +62,12 @@ def hosted_session(cfg, calls, root):
 
 def check_requests(engine, calls, output):
     for client in (engine.client, engine.conversation_compactor.compactor_client):
+        responses = client.route_identity.protocol == OPENAI_RESPONSES_PROTOCOL
+        unnamed = min(output, EXPECTED_REPLY_TOKENS) if responses else output
         for limit in (None, 64, 128000):
             with pytest.raises(Captured):
                 client.chat(messages=[{"role": "user", "content": "fixture"}], max_tokens=limit)
-        assert calls[-3:] == [output, 64, output]
+        assert calls[-3:] == [unnamed, 64, output]
 
 
 @pytest.mark.parametrize(

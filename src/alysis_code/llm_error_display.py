@@ -14,6 +14,8 @@ _BILLING_GUIDANCE = (
     "The model provider requires credits or an active plan for this connection. "
     "Check the balance and subscription for the configured key, or choose another model."
 )
+# A wait longer than this is worth a clock time instead of "wait a moment".
+_LONG_WAIT_SECONDS = 120
 _NETWORK_MODEL_SIGNALS = (
     "llm request failed",
     "llm error",
@@ -110,11 +112,22 @@ def friendly_llm_error_message(error: Any) -> str:
     url = _first_url(detail)
     url_suffix = f" See: {url}" if url else ""
 
-    if status in {401, 403} or _looks_like_auth_error(lowered):
+    if status is not None and status >= 500:
+        # The provider was reached and failed on its side. Its words ("upstream connection
+        # refused", a gateway's web page) are about its own network, not this one.
+        reason = "" if not detail or _is_web_page(detail) else f": {detail}"
+        return (
+            f"The model provider had a problem on its side ({status}){reason.rstrip('.')}. "
+            "Wait a moment and try again."
+        )
+
+    # A 403 also refuses a region, a model or a plan. It is the key's only when the provider says
+    # so or gives no reason at all.
+    if status == 401 or (status == 403 and not detail) or _looks_like_auth_error(lowered):
         status_suffix = f" ({status})" if status is not None else ""
         return f"Your API key was rejected{status_suffix}. Update it with /config.{url_suffix}"
 
-    if _looks_like_connection_error(error, lowered):
+    if status is None and _looks_like_connection_error(error, lowered):
         host = _provider_host_from_error(error) or _provider_host_from_text(text)
         host_suffix = f" at {host}" if host else ""
         return (
@@ -122,7 +135,7 @@ def friendly_llm_error_message(error: Any) -> str:
             "Check the profile base URL in /config and try again."
         )
 
-    if _looks_like_timeout_error(lowered):
+    if status in {None, 408} and _looks_like_timeout_error(lowered):
         return (
             "The model provider did not respond before the request timed out. "
             "Check the base URL/network, or increase the model timeout in /config."
@@ -144,8 +157,22 @@ def friendly_llm_error_message(error: Any) -> str:
         )
 
     if status == 429 or "rate limit" in lowered or "too many requests" in lowered:
+        from .llm.openai_compat import with_reset_time
+
+        if getattr(error, "provider_error_code", None) == "usage_limit_reached":
+            used_up = "This model plan's usage allowance is used up for now."
+            stated = with_reset_time(used_up, error)
+            # With no reset time to state, the provider's own words may hold it.
+            return stated if stated != used_up or not detail else f"{used_up} {detail}"
+        if getattr(error, "provider_retry_after", 0) > _LONG_WAIT_SECONDS:
+            return with_reset_time("The model provider is rate-limiting this session (429).", error)
         return "The model provider is rate-limiting this session (429). Wait a moment and retry."
 
+    if status is not None and _is_web_page(detail):
+        return (
+            f"The model service's address answered with a web page ({status}) instead of a "
+            "reply. Check the base URL of this model connection."
+        )
     if status is not None and detail and detail != text:
         return f"The model provider rejected the request ({status}): {_single_line(detail)}"
     return text
@@ -215,6 +242,10 @@ def _provider_error_detail(text: str) -> str:
     if isinstance(code, str) and code.strip():
         return _single_line(code)
     return _single_line(body)
+
+
+def _is_web_page(detail: str) -> bool:
+    return re.match(r"<(?:!doctype html|html|head|body)\b", detail, re.IGNORECASE) is not None
 
 
 def _single_line(text: str) -> str:

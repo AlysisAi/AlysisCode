@@ -165,6 +165,9 @@ class OAuthFixtureServer:
         self.authorization_server_path = ""
         self.protected_resource_path = "/protected"
         self.challenge_includes_resource_metadata = True
+        self.web_page_for_unknown_paths = False
+        self.unlisted_resource_metadata_path: str | None = None
+        self.challenge_scope: str | None = None
         self.serve_rfc8414 = True
         self.serve_path_protected_resource_metadata = True
         self.serve_root_protected_resource_metadata = True
@@ -185,6 +188,7 @@ class OAuthFixtureServer:
         self.authorization_code_response_override: dict[str, Any] | None = None
         self.refresh_response_status = HTTPStatus.OK
         self.refresh_response_override: dict[str, Any] | None = None
+        self.refreshable_scopes: set[str] | None = None
         self.expected_authorize_resource: str | None = None
         self.expected_token_resource: str | None = None
 
@@ -204,7 +208,8 @@ class OAuthFixtureServer:
 
     @property
     def resource_metadata_url(self) -> str:
-        return f"{self.base_url}/.well-known/oauth-protected-resource"
+        path = self.unlisted_resource_metadata_path or "/.well-known/oauth-protected-resource"
+        return f"{self.base_url}{path}"
 
     @property
     def path_resource_metadata_path(self) -> str:
@@ -368,9 +373,15 @@ class _OAuthFixtureHandler(BaseHTTPRequestHandler):
             and parsed.path == self.fixture.path_resource_metadata_path
         ):
             if not self.fixture.serve_path_protected_resource_metadata:
-                self.send_error(HTTPStatus.NOT_FOUND)
+                self._not_found()
                 return
             self._json(self.fixture.path_protected_resource_payload())
+            return
+        if (
+            self.fixture.unlisted_resource_metadata_path
+            and parsed.path == self.fixture.unlisted_resource_metadata_path
+        ):
+            self._json(self.fixture.protected_resource_payload())
             return
         if parsed.path == "/.well-known/oauth-protected-resource":
             if not self.fixture.serve_root_protected_resource_metadata:
@@ -380,7 +391,7 @@ class _OAuthFixtureHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == self.fixture.rfc8414_metadata_path:
             if not self.fixture.serve_rfc8414:
-                self.send_error(HTTPStatus.NOT_FOUND)
+                self._not_found()
                 return
             self._json(self.fixture.authorization_metadata_payload())
             return
@@ -435,24 +446,42 @@ class _OAuthFixtureHandler(BaseHTTPRequestHandler):
         if parsed.path == self.fixture.protected_resource_path:
             auth_header = self.headers.get("Authorization")
             if auth_header not in {f"Bearer {token}" for token in self.fixture.valid_tokens}:
-                headers: dict[str, str] = {}
-                if self.fixture.challenge_includes_resource_metadata:
-                    headers["WWW-Authenticate"] = (
-                        f'Bearer resource_metadata="{self.fixture.resource_metadata_url}"'
-                    )
-                else:
-                    headers["WWW-Authenticate"] = "Bearer"
-                self._json(
-                    {"error": "unauthorized"}, status=HTTPStatus.UNAUTHORIZED, headers=headers
-                )
+                self._challenge()
                 return
             self._json({"ok": True})
             return
-        self.send_error(HTTPStatus.NOT_FOUND)
+        self._not_found()
+
+    def _challenge(self) -> None:
+        challenge = "Bearer"
+        if self.fixture.challenge_includes_resource_metadata:
+            challenge += f' resource_metadata="{self.fixture.resource_metadata_url}"'
+            if self.fixture.challenge_scope is not None:
+                challenge += f', scope="{self.fixture.challenge_scope}"'
+        self._json(
+            {"error": "unauthorized"},
+            status=HTTPStatus.UNAUTHORIZED,
+            headers={"WWW-Authenticate": challenge},
+        )
+
+    def _not_found(self) -> None:
+        if not self.fixture.web_page_for_unknown_paths:
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        body = b"<!doctype html><title>Welcome</title>"
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlsplit(self.path)
         self.fixture.request_log.append(parsed.path)
+        if parsed.path == self.fixture.protected_resource_path:
+            self.rfile.read(int(self.headers.get("Content-Length", "0") or 0))
+            self._challenge()
+            return
         if parsed.path != "/token":
             self.send_error(HTTPStatus.NOT_FOUND)
             return
@@ -493,6 +522,13 @@ class _OAuthFixtureHandler(BaseHTTPRequestHandler):
             self._json(response, status=int(self.fixture.authorization_code_response_status))
             return
         if grant_type == "refresh_token":
+            asked = set(payload.get("scope", [""])[0].split())
+            if (
+                self.fixture.refreshable_scopes is not None
+                and not asked <= self.fixture.refreshable_scopes
+            ):
+                self._json({"error": "invalid_scope"}, status=HTTPStatus.BAD_REQUEST)
+                return
             response = (
                 dict(self.fixture.refresh_response_override)
                 if self.fixture.refresh_response_override is not None

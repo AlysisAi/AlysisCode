@@ -8,7 +8,7 @@ import secrets
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from io import BufferedRandom
@@ -16,10 +16,12 @@ from pathlib import Path
 from typing import Any
 
 from ..config import config_path
+from ..mcp.errors import McpTokenStoreCorruptError
 from ..mcp.token_store import (
     load_token_payload_result,
     migrate_legacy_token_payload,
     save_token_payload,
+    set_aside_damaged_store,
 )
 from .base import ProviderAuthError
 
@@ -27,6 +29,8 @@ _STORE_LOCK = threading.RLock()
 _CREDENTIAL_GENERATION_RE = re.compile(r"^cg_[a-f0-9]{32}$")
 _STORE_LOCK_TIMEOUT_SECONDS = 10.0
 _STORE_LOCK_POLL_SECONDS = 0.05
+# One refresh is up to three requests: the token, then the identity check's two.
+_REFRESH_LOCK_TIMEOUT_SECONDS = 90.0
 
 if os.name == "nt":  # pragma: no cover - exercised on Windows
     import msvcrt
@@ -96,6 +100,30 @@ class ProviderTokenRecord:
 
 def provider_token_store_path() -> Path:
     return config_path().parent / "provider_auth_tokens.json"
+
+
+def set_aside_corrupt_provider_store() -> bool:
+    """Make room for a new sign-in when what the store holds is damaged; whether it was.
+
+    Only for a file whose content can never be read again, never for one whose key is out of
+    reach right now (a locked keyring): that one is left alone and reported.
+    """
+
+    path = provider_token_store_path()
+    with _locked_provider_store(path):
+        try:
+            load_token_payload_result(path)
+        except McpTokenStoreCorruptError:
+            try:
+                set_aside_damaged_store(path)
+            except OSError as exc:
+                raise ProviderAuthError(
+                    "Could not update the encrypted provider credential store."
+                ) from exc
+            return True
+        except Exception:  # noqa: BLE001 - the caller's own read reports it
+            return False
+        return False
 
 
 def load_provider_token(provider_id: str) -> ProviderTokenRecord | None:
@@ -291,9 +319,43 @@ def _locked_provider_store(path: Path) -> Iterator[None]:
         _STORE_LOCK.release()
 
 
-def _acquire_file_lock(handle: BufferedRandom) -> None:
-    deadline = time.monotonic() + _STORE_LOCK_TIMEOUT_SECONDS
+@contextmanager
+def provider_refresh_lock(
+    provider_id: str, *, on_wait: Callable[[], None] | None = None
+) -> Iterator[None]:
+    """One refresh of a provider's credentials at a time, across every process on this computer.
+
+    A refresh token works once. The desktop app runs several engines beside the CLI, and two that
+    spend the same one at the same moment leave the second told that its account signed out. This
+    is held during the request, so it is separate from the store's own short lock. ``on_wait`` is
+    called while waiting and may raise to stop.
+    """
+
+    path = provider_token_store_path()
+    lock_path = path.with_name(f"{path.name}.{_provider_id(provider_id)}.refresh.lock")
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        handle = lock_path.open("a+b")
+    except OSError as exc:
+        raise ProviderAuthError("Could not lock the provider credential store.") from exc
+    with handle:
+        _acquire_file_lock(handle, timeout=_REFRESH_LOCK_TIMEOUT_SECONDS, on_wait=on_wait)
+        try:
+            yield
+        finally:
+            _release_file_lock(handle)
+
+
+def _acquire_file_lock(
+    handle: BufferedRandom,
+    *,
+    timeout: float | None = None,
+    on_wait: Callable[[], None] | None = None,
+) -> None:
+    deadline = time.monotonic() + (_STORE_LOCK_TIMEOUT_SECONDS if timeout is None else timeout)
     while True:
+        if on_wait is not None:
+            on_wait()
         try:
             if os.name == "nt":  # pragma: no cover - exercised on Windows
                 handle.seek(0, os.SEEK_END)
@@ -327,7 +389,9 @@ __all__ = [
     "ProviderTokenRecord",
     "delete_provider_token",
     "load_provider_token",
+    "provider_refresh_lock",
     "provider_token_store_path",
     "save_refreshed_provider_token",
     "save_provider_token",
+    "set_aside_corrupt_provider_store",
 ]

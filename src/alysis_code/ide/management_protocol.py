@@ -35,10 +35,12 @@ from ..config import (
     ConfigError,
     clear_persisted_profile_key,
     config_path,
+    config_snapshot,
+    config_transaction,
     load_config,
     rename_persisted_profile_key,
     resolve_api_key,
-    save_config,
+    save_config_changes,
     set_config_value,
 )
 from ..custom_tools import (
@@ -143,6 +145,7 @@ from ..skills import (
     validate_skill_bundle,
 )
 from ..skills.workbench import SkillWorkbench, provenance_revision, read_bundle
+from ..subagent_settings import rename_subagent_profile
 from ..tools.availability import get_tool_availability
 from ..tools.registry import iter_builtin_tool_metadata
 from ..tools.web_search_runtime import resolve_web_search_runtime_status
@@ -513,14 +516,16 @@ def _config_set(params: dict[str, Any], request_id: RequestId) -> dict[str, Any]
     cfg = load_config()
     subscription_effort: str | None = None
     if key.strip().lower() == "model" and get_active_profile(cfg).auth_provider:
+        opened = config_snapshot(cfg)
         subscription_effort = _select_subscription_model_default(
             cfg,
             value,
             request_id=request_id,
         )
+        save_config_changes(cfg, since=opened)
     else:
-        cfg = set_config_value(cfg, key, value)
-    save_config(cfg)
+        with config_transaction() as cfg:
+            set_config_value(cfg, key, value)
     return {
         "key": key,
         "changed": True,
@@ -619,7 +624,6 @@ def _profile_show(params: dict[str, Any], request_id: RequestId) -> dict[str, An
 
 
 def _profile_add(params: dict[str, Any], request_id: RequestId) -> dict[str, Any]:
-    cfg = load_config()
     extra_headers_action = _extra_headers_secret_storage_action(
         params,
         request_id=request_id,
@@ -644,8 +648,8 @@ def _profile_add(params: dict[str, Any], request_id: RequestId) -> dict[str, Any
         web_search_model=_optional_str(params, "web_search_model", default=""),
         notes=_optional_str(params, "notes", default=""),
     )
-    add_profile(cfg, profile)
-    save_config(cfg)
+    with config_transaction() as cfg:
+        add_profile(cfg, profile)
     return {
         "profile": _profile_payload(cfg, profile, include_details=True),
         "changed": True,
@@ -657,19 +661,17 @@ def _profile_add(params: dict[str, Any], request_id: RequestId) -> dict[str, Any
 def _profile_remove(params: dict[str, Any], request_id: RequestId) -> dict[str, Any]:
     if not _confirmed(params):
         return _confirmation_required("profile.remove", "profile removal")
-    cfg = load_config()
     name = _required_str(params, "name", request_id=request_id)
-    remove_profile(cfg, name)
-    clear_persisted_profile_key(name)
-    save_config(cfg)
+    with config_transaction() as cfg:
+        remove_profile(cfg, name)
+        clear_persisted_profile_key(name)
     return {"name": name, "removed": True, "secret_values_included": False}
 
 
 def _profile_use(params: dict[str, Any], request_id: RequestId) -> dict[str, Any]:
-    cfg = load_config()
     name = _required_str(params, "name", request_id=request_id)
-    set_active_profile(cfg, name)
-    save_config(cfg)
+    with config_transaction() as cfg:
+        set_active_profile(cfg, name)
     profile = get_profile(cfg, name)
     return {
         "active_profile": name,
@@ -680,12 +682,12 @@ def _profile_use(params: dict[str, Any], request_id: RequestId) -> dict[str, Any
 
 
 def _profile_rename(params: dict[str, Any], request_id: RequestId) -> dict[str, Any]:
-    cfg = load_config()
     old = _required_str(params, "old", request_id=request_id)
     new = _required_str(params, "new", request_id=request_id)
-    rename_profile(cfg, old, new)
-    rename_persisted_profile_key(old, new)
-    save_config(cfg)
+    with config_transaction() as cfg:
+        rename_profile(cfg, old, new)
+        rename_persisted_profile_key(old, new)
+    rename_subagent_profile(old, new)
     profile = get_profile(cfg, new)
     return {
         "old": old,
@@ -713,6 +715,7 @@ def _profile_preset(params: dict[str, Any], request_id: RequestId) -> dict[str, 
             request_id=request_id,
         )
     cfg = load_config()
+    opened = config_snapshot(cfg)
     name = _optional_str(params, "name", default=str(preset.key)).strip().lower()
     if get_profile(cfg, name) is not None and not _confirmed(params):
         return _confirmation_required("profile.preset", f"overwrite profile {name}")
@@ -729,7 +732,7 @@ def _profile_preset(params: dict[str, Any], request_id: RequestId) -> dict[str, 
         _reject_url_userinfo_value(base_url, field="profile.base_url", request_id=request_id)
         update_profile(cfg, profile.name, base_url=base_url)
         profile = get_profile(cfg, profile.name) or profile
-    save_config(cfg)
+    save_config_changes(cfg, since=opened)
     return {
         "profile": _profile_payload(cfg, profile, include_details=True),
         "preset": _preset_payload(preset),
@@ -741,6 +744,7 @@ def _profile_preset(params: dict[str, Any], request_id: RequestId) -> dict[str, 
 
 def _profile_convert(params: dict[str, Any], request_id: RequestId) -> dict[str, Any]:
     cfg = load_config()
+    opened = config_snapshot(cfg)
     profile_name = _optional_str(
         params,
         "name",
@@ -788,7 +792,7 @@ def _profile_convert(params: dict[str, Any], request_id: RequestId) -> dict[str,
     add_profile(cfg, converted)
     if str((cfg.extra_fields or {}).get("active_profile") or "") == profile.name:
         set_active_profile(cfg, profile.name)
-    save_config(cfg)
+    save_config_changes(cfg, since=opened)
     return {**preview, "changed": True, "secret_values_included": False}
 
 
@@ -1512,6 +1516,7 @@ def prepare_mcp_oauth_login_request(
         client_id=oauth.client_id,
         scopes=tuple(oauth.scopes or ()),
         authorization_server_url=oauth.authorization_server_url,
+        redirect_port=oauth.redirect_port,
     )
 
 
@@ -2463,6 +2468,7 @@ def _conventions_document_payload(document: Any, workspace_root: Path) -> dict[s
 def _registry_entry_payload(entry: Any) -> dict[str, Any]:
     if entry is None:
         return {}
+    manifest = _pinned_bundled_manifest(entry)
     return {
         "id": entry.id,
         "name": entry.name,
@@ -2479,9 +2485,9 @@ def _registry_entry_payload(entry: Any) -> dict[str, Any]:
         "publisher": getattr(entry, "publisher", None),
         "tier": getattr(entry, "tier", None),
         "catalog_source": "built-in",
-        "connects_to": _bundled_endpoints(entry),
-        "skills": _bundled_skills(entry),
-        **_bundled_verified_connector(entry),
+        "connects_to": _bundled_endpoints(manifest),
+        "skills": _bundled_skills(manifest),
+        **_bundled_verified_connector(manifest),
     }
 
 
@@ -2494,9 +2500,8 @@ def _pinned_bundled_manifest(entry: Any) -> Any | None:
         return None
 
 
-def _bundled_endpoints(entry: Any) -> list[str]:
+def _bundled_endpoints(manifest: Any | None) -> list[str]:
     """Where a built-in plugin connects, read from its pinned descriptor (not from display text)."""
-    manifest = _pinned_bundled_manifest(entry)
     if manifest is None:
         return []
     return [str(server.url) for server in manifest.components.mcp_server if server.url] + [
@@ -2506,12 +2511,11 @@ def _bundled_endpoints(entry: Any) -> list[str]:
     ]
 
 
-def _bundled_verified_connector(entry: Any) -> dict[str, Any]:
+def _bundled_verified_connector(manifest: Any | None) -> dict[str, Any]:
     """A verified plugin's server, sign-in and reviewed tools, from its pinned descriptor.
 
     The app compares the identity fields with its own pins before it signs in or sends a token.
     """
-    manifest = _pinned_bundled_manifest(entry)
     if manifest is None or not manifest.components.verified_connector:
         return {}
     connector = manifest.components.verified_connector[0]
@@ -2537,9 +2541,8 @@ def _bundled_verified_connector(entry: Any) -> dict[str, Any]:
     }
 
 
-def _bundled_skills(entry: Any) -> list[dict[str, Any]]:
+def _bundled_skills(manifest: Any | None) -> list[dict[str, Any]]:
     """The plugin's skills in full, from its pinned descriptor, for its page and the consent."""
-    manifest = _pinned_bundled_manifest(entry)
     if manifest is None:
         return []
     short = manifest.plugin.id.split(".", 1)[1]
@@ -3052,6 +3055,9 @@ def _unsafe_config_set_key(key: str) -> bool:
 
 
 def _config_value_to_cli_string(value: Any) -> str:
+    if value is None:
+        # What config.get reports for a setting that is not set: empty clears it.
+        return ""
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, int | float):

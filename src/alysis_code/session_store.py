@@ -38,7 +38,7 @@ def sanitize_session_id(session_id: str) -> str:
 
 def resolve_sessions_dir(cfg: AppConfig) -> Path:
     if cfg.session_log_dir:
-        return Path(cfg.session_log_dir)
+        return Path(os.path.expanduser(cfg.session_log_dir.strip()))
     return default_sessions_dir()
 
 

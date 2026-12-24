@@ -668,6 +668,16 @@ PAGE_REPORTED_NOTE = (
     "failed or answered with an error status, uncaught script errors), so it may not have "
     "worked: check the page before saying it did."
 )
+# A click or key press after which the page's own content is what it was. The browser's own
+# windows and prompts are not part of the page: one that lies over it takes the input, the
+# browser still reports the input as sent, and no view of the page shows why nothing happened.
+_PRESSES = frozenset({"browser_click", "browser_visual_click", "browser_key", "browser_key_chord"})
+PAGE_UNCHANGED_NOTE = (
+    "The page's own content is the same as before this step. If you expected a change, look at "
+    "the whole screen (computer_observe, where you have it) before you repeat the step: a "
+    "prompt or window of the browser itself can lie over the page and take its clicks, and page "
+    "views and page screenshots don't show it."
+)
 _REPORTED_METHOD = re.compile(r"[A-Z]{1,16}")
 _REPORTED_FAILURE = re.compile(r"failed|net::ERR_[A-Z0-9_]{1,64}")
 _REPORTED_LIMIT = 5
@@ -1152,8 +1162,23 @@ class BrowserComputers:
             },
         )
         if dispatched:
+            self._note_unchanged(computer, before, observation["action"])
             self._report_page(computer, cancel, observation["action"])
         return observation
+
+    @staticmethod
+    def _note_unchanged(computer: _Computer, before: dict | None, action: dict) -> None:
+        """Say in a click's or key press's receipt that the page stayed as it was, and where to
+        look for the reason. Not when the step's own effect is already in the receipt: a dialog
+        it opened, a file chooser, the page's own menu."""
+        if action.get("name") not in _PRESSES or not before:
+            return
+        if any(action.get(key) for key in ("dialogs_answered", "file_chooser", "page_menu")):
+            return
+        source = computer.sources.get(computer.action_source_id)
+        if source is None or source[0].get("data") != before:
+            return
+        action["message"] = " ".join(filter(None, (action.get("message"), PAGE_UNCHANGED_NOTE)))
 
     def _report_page(self, computer: _Computer, cancel: Callable, action: dict) -> None:
         """Add to an acting step's receipt what the website reported during it (page_reported),
@@ -2127,6 +2152,7 @@ class BrowserComputers:
                                 **self._held_chooser(computer, clicked),
                             },
                         )
+                        self._note_unchanged(computer, current["data"], observation["action"])
                         self._report_page(computer, cancelled, observation["action"])
                         return self._image(computer, observation, cancelled)
                     if page_view is not None:
@@ -2608,6 +2634,7 @@ class BrowserComputers:
                         },
                     )
                     if name not in _READING_INPUT:
+                        self._note_unchanged(computer, current["data"], observation["action"])
                         self._report_page(computer, cancelled, observation["action"])
                 return (
                     self._image(computer, observation, cancelled)

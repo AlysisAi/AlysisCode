@@ -5722,3 +5722,41 @@ def test_openai_compat_extra_headers_use_same_canonical_form_on_wire_and_route()
             model="route-model",
             extra_headers={"X-Tenant-ID": "tenant-a", "x-tenant-id": "tenant-b"},
         )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("body", "content_type", "shown"),
+    [
+        ({"error": "Unexpected endpoint or method."}, "application/json", "Unexpected endpoint"),
+        (
+            {"error": {"message": "No endpoints support image input", "code": 404}},
+            "application/json",
+            "LLM error 404: .*No endpoints support image input",
+        ),
+        ("<!DOCTYPE html>\n<html></html>", "text/html", "Check the base URL"),
+    ],
+)
+def test_a_success_status_without_a_reply_shows_what_the_server_said(
+    stream: bool, body: object, content_type: str, shown: str
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        text = body if isinstance(body, str) else json.dumps(body)
+        return httpx.Response(200, text=text, headers={"content-type": content_type})
+
+    client = OpenAICompatClient(
+        base_url="http://localhost:1234",
+        api_key="",
+        model="local-model",
+        transport=httpx.MockTransport(handler),
+    )
+    with pytest.raises(LLMError, match="(?i)" + shown):
+        client.chat(
+            messages=[{"role": "user", "content": "Hi."}],
+            stream=stream,
+            on_text_delta=(lambda _text: None) if stream else None,
+        )
+    assert len(requests) == 1

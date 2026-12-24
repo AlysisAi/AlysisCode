@@ -65,6 +65,31 @@ def prepare_system_trust(home):
         )
 
 
+# Chromium's answer to "is this browser already the app for this kind of address?" comes from the
+# desktop's ``xdg-settings``. This one says yes for every kind, and nothing else.
+_HANDLES_EVERY_ADDRESS = """#!/bin/sh
+[ "$1 $2" = "check default-url-scheme-handler" ] && { echo yes; exit 0; }
+exit 1
+"""
+
+
+def decline_outside_apps(home):
+    """A folder that, first on the browser's PATH, keeps it from offering to open other apps.
+
+    A page can send the browser to an address that belongs to an app (a meeting client, a mail
+    program, a shop). The browser then asks its person whether to open that app, in a prompt of
+    its own that no page view shows and that swallows every click on the page while it is open.
+    An owl's computer has no such app, so the prompt can only get in the way. A browser that is
+    itself the app for an address drops the request without asking, and the page carries on.
+    """
+    folder = home / "browser-bin"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    settings = folder / "xdg-settings"
+    settings.write_text(_HANDLES_EVERY_ADDRESS, encoding="ascii")
+    settings.chmod(0o700)
+    return folder
+
+
 class PrivateBrowserLauncher(DefaultBrowserProcessLauncher):
     def __init__(self, home, *, language=None):
         self.home = home
@@ -86,6 +111,7 @@ class PrivateBrowserLauncher(DefaultBrowserProcessLauncher):
                     **locale_environment(self.language),
                     **time_zone_environment(),
                     "HOME": str(self.home),
+                    "PATH": f"{decline_outside_apps(self.home)}:/usr/bin:/bin",
                 },
             )
         )

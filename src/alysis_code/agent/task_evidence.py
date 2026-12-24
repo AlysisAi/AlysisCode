@@ -80,22 +80,38 @@ def acceptance_revision(contract: AcceptanceContract, instruction: str) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
-def begin_task_evidence(session: Any, *, repo_scan: Any = None) -> TaskEvidenceState:
+def _capture_baseline(session: Any, repo_scan: Any) -> AcceptanceWorkspaceSnapshot:
+    return capture_acceptance_workspace_snapshot(
+        root=session.root,
+        repo_scan=repo_scan,
+        authoritative_verification_commands=session.authoritative_verification_commands,
+        effective_verification_commands=list(session.effective_verification_commands),
+    )
+
+
+def begin_task_evidence(
+    session: Any, *, repo_scan: Any = None, new_request: bool = False
+) -> TaskEvidenceState:
+    """The session's baseline, taken now if it has none.
+
+    ``new_request`` marks the start of a request that stands on its own, as each message to an owl
+    does: its files as they are now are its baseline, so one lost earlier in the conversation (a
+    stopped request leaves no ledger) is taken again. A coding task keeps the loss: its baseline
+    is the workspace before the whole task, which nothing can bring back.
+    """
     current = getattr(session, "_task_evidence_state", None)
     if current is None:
-        task_id = uuid4().hex
         current = TaskEvidenceState(
-            task_id=task_id,
+            task_id=uuid4().hex,
             workspace_root=str(session.root.resolve()),
-            snapshot=capture_acceptance_workspace_snapshot(
-                root=session.root,
-                repo_scan=repo_scan,
-                authoritative_verification_commands=session.authoritative_verification_commands,
-                effective_verification_commands=list(session.effective_verification_commands),
-            ),
+            snapshot=_capture_baseline(session, repo_scan),
             parent_session_id=getattr(session, "evidence_parent_session_id", None),
         )
         session._task_evidence_state = current
+        persist_task_evidence(session)
+    elif new_request and not current.baseline_available:
+        current.snapshot = _capture_baseline(session, repo_scan)
+        current.baseline_available = True
         persist_task_evidence(session)
     return current
 

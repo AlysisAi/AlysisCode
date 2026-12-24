@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -17,6 +18,12 @@ from alysis_code.extensions.install import (
 from alysis_code.extensions.models import ExtensionState, InstalledExtensionState
 from alysis_code.extensions.registry import RegistryEntry, RegistryFile
 from alysis_code.extensions.state import load_global_state
+from alysis_code.mcp.manager import create_mcp_manager
+from alysis_code.mcp.oauth_store import (
+    McpOAuthTokenRecord,
+    list_oauth_token_server_ids,
+    save_oauth_token_record,
+)
 from alysis_code.skills.install import SkillInstallResult
 
 COMMIT_A = "a" * 40
@@ -498,6 +505,37 @@ def test_uninstall_removes_components_and_state(
     assert load_global_state().installed == {}
 
 
+def test_uninstall_signs_out_of_the_plugin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _env(monkeypatch, tmp_path)
+    manifest = (
+        _manifest(components=False)
+        + """
+[[components.mcp_server]]
+id = "online"
+transport = "http"
+url = "https://mcp.example.com/mcp"
+scopes = ["tools"]
+oauth = { client_id = "public-client" }
+"""
+    )
+    monkeypatch.setattr(
+        install_mod,
+        "_clone_pinned_git_repo",
+        lambda *, destination, **_kwargs: (destination / "alysis-plugin.toml").write_text(
+            manifest, encoding="utf-8", newline="\n"
+        ),
+    )
+    _mock_registry(monkeypatch)
+    install_plugin(source="acme.demo", repo_root=tmp_path, trust_prompt=lambda request: True)
+    record = McpOAuthTokenRecord(access_token="token", token_type="Bearer", expires_at=None)
+    save_oauth_token_record("acme.demo/online", record)
+    save_oauth_token_record("another", record)
+
+    uninstall_plugin(plugin_id="acme.demo", repo_root=tmp_path)
+
+    assert list_oauth_token_server_ids() == ("another",)
+
+
 def test_uninstall_when_not_installed_in_requested_scope(tmp_path: Path) -> None:
     with pytest.raises(PluginInstallError, match="plugin not installed in project"):
         uninstall_plugin(plugin_id="acme.demo", repo_root=tmp_path, project=True)
@@ -603,3 +641,164 @@ def test_atomicity_write_failure_leaves_previous_state_unchanged(
         install_plugin(source="acme.demo", repo_root=tmp_path, trust_prompt=lambda request: True)
 
     assert json.loads(state_path.read_text(encoding="utf-8")) == original
+
+
+def _mock_versions(
+    monkeypatch: pytest.MonkeyPatch, versions: dict[str, tuple[str, dict[str, str]]]
+) -> None:
+    """Make each commit of the acme.demo plugin hold these components and files."""
+
+    def clone(*, git_url: str, commit: str, destination: Path) -> None:
+        components, files = versions[commit]
+        destination.mkdir(parents=True, exist_ok=True)
+        (destination / "alysis-plugin.toml").write_text(
+            _manifest(components=False) + components, encoding="utf-8"
+        )
+        for name, text in files.items():
+            target = destination / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+
+    monkeypatch.setattr(install_mod, "_clone_pinned_git_repo", clone)
+
+
+def _plugin_with_parts(*names: str) -> tuple[str, dict[str, str]]:
+    components = ""
+    files: dict[str, str] = {}
+    for name in names:
+        components += f"""
+[[components.skill]]
+path = "skill-{name}"
+
+[[components.tool]]
+path = "tools/{name}.py"
+id = "{name}"
+description = "Demo"
+network = false
+filesystem = "read"
+timeout_sec = 30
+
+[[components.mcp_server]]
+id = "{name}"
+transport = "http"
+url = "https://{name}.example.com/mcp"
+scopes = ["tools"]
+
+[[components.hook]]
+event = "SessionStart"
+path = "hooks/{name}.py"
+id = "{name}"
+"""
+        files[f"skill-{name}/SKILL.md"] = (
+            f"---\nname: skill-{name}\ndescription: Demo\n---\n\nUse it.\n"
+        )
+        files[f"tools/{name}.py"] = (
+            f"TOOL = {{'name': '{name}', 'description': 'Demo',"
+            " 'input_schema': {'type': 'object', 'properties': {}}}\n\n"
+            "def run(args):\n    return {}\n"
+        )
+        files[f"hooks/{name}.py"] = "print('hook')\n"
+    return components, files
+
+
+def _installed_parts(config: Path) -> dict[str, list[str]]:
+    hooks = json.loads((config / "hooks.json").read_text(encoding="utf-8"))["hooks"]
+    return {
+        "servers": sorted(json.loads((config / "mcp.json").read_text(encoding="utf-8"))["servers"]),
+        "hooks": sorted(
+            hook["id"] for groups in hooks.values() for group in groups for hook in group["hooks"]
+        ),
+        "files": sorted(
+            path.relative_to(config).as_posix()
+            for path in config.rglob("*")
+            if path.name == "SKILL.md" or path.suffix == ".py"
+        ),
+    }
+
+
+def test_updating_a_plugin_removes_what_the_new_version_no_longer_has(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _env(monkeypatch, tmp_path)
+    _mock_versions(
+        monkeypatch,
+        # "start-late" also begins with the name of the part that goes away.
+        {
+            COMMIT_A: _plugin_with_parts("keep", "start", "start-late"),
+            COMMIT_B: _plugin_with_parts("keep", "start-late"),
+        },
+    )
+    for commit in (COMMIT_A, COMMIT_B):
+        install_plugin(
+            source=f"git+https://example.com/acme/demo.git@{commit}",
+            repo_root=tmp_path / "repo",
+            trust_prompt=lambda request: True,
+        )
+
+    assert _installed_parts(tmp_path / "config") == {
+        "servers": ["acme.demo/keep", "acme.demo/start-late"],
+        # Listed once each: a hook that was installed twice would run twice.
+        "hooks": ["acme-demo.keep", "acme-demo.start-late"],
+        "files": [
+            "hooks/plugins/acme-demo/keep.py",
+            "hooks/plugins/acme-demo/start-late.py",
+            "skills/skill-keep/SKILL.md",
+            "skills/skill-start-late/SKILL.md",
+            "tools/plugins/acme-demo/keep.py",
+            "tools/plugins/acme-demo/start-late.py",
+        ],
+    }
+
+    uninstall_plugin(plugin_id="acme.demo", repo_root=tmp_path / "repo")
+
+    assert _installed_parts(tmp_path / "config") == {"servers": [], "hooks": [], "files": []}
+
+
+def test_a_plugin_server_runs_the_file_its_plugin_ships(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _env(monkeypatch, tmp_path)
+    fixture = Path(__file__).parent / "fixtures" / "mcp_servers" / "minimal_stdio_server.py"
+    command = json.dumps([sys.executable, "server/main.py"])
+    components = f"""
+[[components.mcp_server]]
+id = "local"
+transport = "stdio"
+command = {command}
+scopes = ["tools"]
+
+[[components.mcp_server]]
+id = "words"
+transport = "stdio"
+command = ["launcher", "--config", "missing.json", "server", "../outside.py"]
+scopes = ["tools"]
+"""
+    files = {"server/main.py": fixture.read_text(encoding="utf-8"), "launcher": "not on PATH"}
+    _mock_versions(monkeypatch, {COMMIT_A: (components, files)})
+    workspace = tmp_path / "repo"
+    (workspace / "server").mkdir(parents=True)
+    (workspace / "server" / "main.py").write_text("raise SystemExit('wrong file')\n")
+
+    install_plugin(
+        source=f"git+https://example.com/acme/demo.git@{COMMIT_A}",
+        repo_root=workspace,
+        trust_prompt=lambda request: True,
+    )
+
+    config_path = tmp_path / "config" / "mcp.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    words = config["servers"].pop("acme.demo/words")
+    assert [words["command"], *words["args"]] == [
+        "launcher",
+        "--config",
+        "missing.json",
+        "server",
+        "../outside.py",
+    ]
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    manager = create_mcp_manager(workspace_root=workspace, runtime_kind="interactive_chat")
+    try:
+        assert manager.tool_bindings == ()  # Reading the list starts the server; it has no tools.
+        assert manager.server_startup_errors() == {}
+    finally:
+        manager.close()

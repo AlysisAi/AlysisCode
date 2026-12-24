@@ -12,6 +12,7 @@ from .rate_limit_metadata import (
     requires_provider_billing,
     retry_timing,
 )
+from .types import LLMError
 
 _Error = TypeVar("_Error", bound=BaseException)
 
@@ -46,6 +47,26 @@ STREAM_ERROR_STATUS = {
     "service_unavailable": 503,
     "hosted_routing_unavailable": 503,
 }
+
+
+def raise_if_web_page(response: Any) -> None:
+    """Name the cause when something other than the model service answered a request.
+
+    A network's sign-in page or a website at the configured address answers with HTML or sends
+    the request elsewhere. Call it once the answer held nothing of the protocol: a service that
+    streams a real reply under a wrong content type keeps working. Asking again cannot help, so
+    the error matches none of the retryable causes.
+    """
+    kind = str(response.headers.get("content-type") or "").split(";")[0].strip().casefold()
+    redirect = 300 <= response.status_code < 400
+    if not redirect and kind not in ("text/html", "application/xhtml+xml"):
+        return
+    answered = "redirected the request" if redirect else "answered with a web page"
+    raise LLMError(
+        f"The model service's address {answered} instead of replying. If this network has a "
+        "sign-in page, open it in a browser and sign in first. Otherwise check the base URL of "
+        "this model connection."
+    )
 
 
 def stream_error_status(error: Any) -> int | None:

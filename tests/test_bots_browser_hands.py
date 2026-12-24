@@ -844,6 +844,54 @@ def test_a_step_the_website_reported_nothing_about_keeps_its_receipt(lab):
     assert len(lab.sent("page_report")) == 1
 
 
+COVERED = "look at the whole screen (computer_observe"
+
+
+@pytest.mark.parametrize("tool", ["browser_click", "browser_key_chord", "browser_visual_click"])
+def test_a_press_that_changes_nothing_says_where_to_look(lab, monkeypatch, tool):
+    """A prompt of the browser itself takes the page's clicks and shows in no view of the page."""
+    monkeypatch.setattr(lab.browser, "_acted", lambda: None)  # nothing reaches the page
+    if tool == "browser_visual_click":
+        result = click_point(lab, screenshot(lab)).observation
+    else:
+        observation = lab.call()
+        result = lab.call(
+            tool,
+            {
+                "source_id": observation["source_id"],
+                "node": ref(observation["page_view"], '- button "Αποστολή"'),
+                **({"key": "a", "modifiers": ["Control"]} if tool != "browser_click" else {}),
+            },
+        )
+    assert COVERED in result["action"]["message"]
+
+
+def test_a_press_that_changed_the_page_says_nothing_more(lab):
+    assert submit_step(lab, "browser_click")["action"]["message"] == "Input was sent once."
+
+
+def test_a_press_with_an_effect_of_its_own_says_nothing_more(lab, monkeypatch):
+    monkeypatch.setattr(lab.browser, "_acted", lambda: None)
+    click = lab.browser.click
+    question = {"type": "confirm", "message": "Αποστολή;", "accepted": False}
+    monkeypatch.setattr(
+        lab.browser,
+        "click",
+        lambda *args, **kwargs: {"dialogs": [question], "r": click(*args, **kwargs)},
+    )
+    action = submit_step(lab, "browser_click")["action"]
+    assert action["dialogs_answered"] == [question] and COVERED not in action["message"]
+
+
+def test_typing_that_the_page_keeps_quiet_about_has_its_own_receipt(lab):
+    observation = lab.call()
+    node = ref(observation["page_view"], '- textbox "Όνομα"')
+    typed = lab.call(
+        "browser_type", {"source_id": observation["source_id"], "node": node, "text": "Αθηνά"}
+    )
+    assert COVERED not in typed["action"]["message"]
+
+
 @pytest.mark.parametrize(
     ("tool", "extra", "submits"),
     [

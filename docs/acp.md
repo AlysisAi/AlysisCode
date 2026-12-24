@@ -27,6 +27,7 @@ approvals, sandbox, cancellation and secret redaction as the desktop app and the
 | `session/update` (agent to host) | The reply, the provider's reasoning text, each tool call, and how full the context is |
 | `session/request_permission` (agent to host) | An approval the engine needs from a person |
 | `session/cancel` | Cancels the running turn; the prompt ends with `cancelled` |
+| `session/close` (`sessionId`) | `session.close`; a running turn is cancelled first. The process stays for its other sessions and its next one |
 | `session/set_mode`, `session/set_config_option` (`mode`) | `session.setMode` |
 | `session/set_config_option` (`model`), `session/set_model` | `session.setModel` |
 
@@ -46,6 +47,9 @@ approval" (`default`), "Approve for me" (`auto`) and "Read only" (`read_only`).
   or `http` on this computer, the same rule as for your own MCP servers. SSE is not offered.
 - `session/load` (`loadSession: true`): a saved session opens again by its id, after the process
   was restarted or the host let the session go. See [Opening a session again](#opening-a-session-again).
+- `session/close` (`sessionCapabilities.close`): frees one session. A host that gives each turn a new
+  session can close the last one and open the next in the same process, which skips the process's
+  start. An error means the engine could not end the session: start a new process then.
 - How full the context is: `usage_update` after each model call (`_meta.alysis.contextUsage`).
 - AI sources: a host can choose what each session thinks with (`_meta.alysis.aiSources`). See
   [Choosing the AI source](#choosing-the-ai-source).
@@ -380,6 +384,55 @@ carries `fullAccessAllows` (whether Full access would have let the step run), an
 with `fullAccess` allows the step and treats the rest of the turn as Full access. The host sends it
 only after it has switched the owl to Full access; the engine refuses it for a step that asks every
 time.
+
+An engine that says `agentCapabilities._meta.alysis.owlPermissions: 1` can leave the person's
+standing choices to the host, so that one list in its settings shows and undoes them all. With
+`owlTurn.permissions: 1` the engine neither reads nor saves an answer of
+its own. Each `approval.requested` names the action a choice may cover in `permission`: the tool's
+`server` and `tool` (the tool a call through `use_tool` names, never the door), its `name` and `app`
+for people, and in `to` everyone a message goes to. The host answers the cards its list covers with
+`approval.decide`, usually before the person sees them. `alwaysAllow` and `fullAccess` are then
+accepted for every named step, also one that would otherwise ask every time (a tool that declares
+`asks`, a connection the engine can't verify, a sent email); the host has saved the choice before it
+sends either. After `fullAccess` the engine keeps asking, and the host answers.
+
+`irreversible: true` marks a step that can't be undone. Its card offers neither answer; only the
+host's settings may cover it. `everyTime: true` marks one that asks at every approval level until a
+choice covers it. A step without `permission` asks every time: a new routine, a removed memory, a
+step known to change security settings or to pay, replacing a file, a sign-in. A command or file
+change is named as `server: "alysis"` with a hash as its `tool`, which covers that exact step for
+that owl. A turn without decision cards (a room's) asks with `session/request_permission`, and its
+`toolCall._meta.alysis` carries the same `permission` and `fullAccessAllows`: `false` there is a step
+that asks at Full access too. It also carries `card`, what an `approval.requested` for the step would
+say: `title`, `action`, `details`, `intent`, and `warning` and `raw` where there are any. A request
+from an owl's background task carries it too. Show it: the title of the tool call names the tool
+only, not who an email goes to or what it says.
+
+An engine that says `agentCapabilities._meta.alysis.owlPermissionRules: 1` also works with rules the
+person wrote in their own words. The host sends what the person wants to be asked about with every
+`session/prompt`, in `_meta.alysis.permissionRules`:
+
+```json
+{
+  "askActions": [{ "server": "email", "tool": "EMAIL_SEND_MESSAGE", "to": ["niki@example.com"] }],
+  "rules": [{ "id": "r1", "effect": "ask", "text": "Anything that costs money" }]
+}
+```
+
+- `askActions` are actions that go to the person at "Approve for me" too, where the reviewer decides
+  the rest. `to` limits one to messages for those addresses, and `"tool": "*"` covers a whole server.
+- `rules` with the effect `ask` are read by that reviewer together with each step it reviews, so they
+  add no call. When one covers the step, or may cover it, the person is asked and
+  `permission.rule` names it.
+- The owl reads all the rules, also those with the effect `allow`: a step on its own computer shows no
+  card, so it asks in the chat by itself.
+
+`_alysis/permissions/check` tells the host which rules cover the step of an open request:
+`{ sessionId, approvalId, rules: [{ id, text }], context?: { now, request } }` answers
+`{ matches: { "r1": "match" | "no_match" | "uncertain" } }`. `approvalId` is the card's, or the id of
+the `session/request_permission`. A model reads the rules, for at most 20 seconds; a rule without a
+clear answer is `uncertain`. The engine decides nothing here: the host lets a step through only on a
+`match`, and shows the card otherwise.
 
 ## Named owls
 

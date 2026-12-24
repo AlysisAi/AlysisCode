@@ -13,7 +13,7 @@ import pytest
 from alysis_code.config import AppConfig
 from alysis_code.ide import stdio_bridge
 from alysis_code.ide.prompt_queue import DurablePromptQueue
-from alysis_code.ide.stdio_bridge import ApprovalScopeRecord, StdioBridge
+from alysis_code.ide.stdio_bridge import ApprovalScopeRecord, BridgeJob, StdioBridge
 from alysis_code.permission_policy import PermissionPolicyError, PermissionPolicyStore
 from alysis_code.surface.types import ApprovalRequest
 
@@ -503,7 +503,9 @@ def test_helper_thread_approval_goes_out_under_the_job_its_binding_names(approva
     """QA-006: a subagent thread has no job on the event surface. Its approval named the active job
     in the binding but went out with a null job in the envelope, and the host stopped the engine."""
     bridge, session, _ = approval_bridge
-    session.active_job = SimpleNamespace(job_id="job-parent")
+    session.active_job = BridgeJob(
+        job_id="job-parent", session_id=session.session_id, created_at=""
+    )
     request = ApprovalRequest(kind="fs_write", reason="write", preview="write", files=["safe.txt"])
     seen: list[tuple[str | None, str | None, str | None]] = []
     outcome: dict[str, Any] = {}
@@ -539,7 +541,9 @@ def test_helper_thread_approval_goes_out_under_the_job_its_binding_names(approva
 
 def test_turn_thread_approval_keeps_its_own_job(approval_bridge) -> None:
     bridge, session, _ = approval_bridge
-    session.active_job = SimpleNamespace(job_id="job-parent")
+    session.active_job = BridgeJob(
+        job_id="job-parent", session_id=session.session_id, created_at=""
+    )
     session.surface.with_job("job-turn")
     request = ApprovalRequest(kind="fs_write", reason="write", preview="write", files=["safe.txt"])
     seen: list[tuple[str | None, str | None]] = []

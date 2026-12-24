@@ -104,7 +104,7 @@ jobs:
       - name: Install native sandbox for real CLI qualification
         run: |
           sudo apt-get update
-          sudo apt-get install --yes bubblewrap apparmor-profiles libreoffice-writer libreoffice-calc libreoffice-impress
+          sudo apt-get install --yes bubblewrap apparmor-profiles libreoffice-writer libreoffice-calc libreoffice-impress ripgrep
           # Older distro images ship this inactive extra profile. Load it only
           # where supplied; newer images may already have their packaged policy.
           # Keep host-wide restrictions and require the real bwrap probe below.

@@ -36,6 +36,17 @@ export type ApprovalRaw = {
   readonly request?: string;
 };
 
+export type ApprovalPermission = {
+  readonly server: string;
+  readonly tool: string;
+  readonly name: string;
+  readonly app?: string;
+  readonly to?: ReadonlyArray<string>;
+  readonly rule?: string;
+  readonly irreversible?: true;
+  readonly everyTime?: true;
+};
+
 export type DecisionResolution = {
   readonly id: string;
   readonly status: "answered" | "skipped" | "allowed" | "saved" | "denied" | "expired" | "failed" | "sending" | "sent" | "discarded" | "replaced" | "signingIn" | "connected" | "dismissed" | "canceled" | "uncertain";
@@ -172,6 +183,7 @@ export type ApprovalRequested = EventEnvelope & {
   readonly raw?: ApprovalRaw;
   readonly action?: string;
   readonly fullAccessAllows?: boolean;
+  readonly permission?: ApprovalPermission;
 };
 
 export type DraftCreated = EventEnvelope & {

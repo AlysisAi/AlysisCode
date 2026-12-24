@@ -23,14 +23,17 @@ from ..config import (
     AppConfig,
     ConfigError,
     _coerce_optional_positive_float,
+    _coerce_temperature,
     _normalize_web_search_mode,
     clear_persisted_api_key,
     clear_persisted_profile_key,
     config_path,
+    config_snapshot,
     load_config,
     resolve_api_key,
     resolve_llm_reasoning_effort,
     save_config,
+    save_config_changes,
     save_persisted_api_key,
     save_persisted_profile_key,
     set_config_value,
@@ -1270,11 +1273,9 @@ class ConfigMenuState:
                 continue
             label = f"{_role_label(role)} temperature"
             try:
-                temperature = float(text)
-            except ValueError:
-                return f"{label} must be a non-negative number."
-            if temperature < 0 or not math.isfinite(temperature):
-                return f"{label} must be a non-negative number."
+                _coerce_temperature(text, key=label)
+            except ConfigError as exc:
+                return f"{exc}."
         return None
 
 
@@ -1285,6 +1286,7 @@ def run_config_menu(
 ) -> ConfigMenuResult:
     """Open the inline configuration menu and persist changes on save."""
     effective_cfg = cfg or load_config()
+    opened = config_snapshot(load_config())
     state = ConfigMenuState.from_cfg(effective_cfg)
     console = _resolve_console()
 
@@ -1320,7 +1322,7 @@ def run_config_menu(
         elif action == "sandbox":
             _run_sandbox_section(state, console)
         elif action == "save":
-            result = _save_and_exit(state, effective_cfg, console)
+            result = _save_and_exit(state, effective_cfg, console, opened=opened)
             if result.saved or result.error is None:
                 return result
         elif action == "cancel" and _confirm_cancel_when_dirty(state, console):
@@ -1806,15 +1808,19 @@ def _run_alysis_account_section(state: ConfigMenuState, console: Console) -> Non
             if action == "disconnect":
                 if not _prompt_yes_no("Disconnect your Alysis Code account? [y/N]"):
                     continue
-                account_login.logout(cfg)
+                ended = account_login.sign_out(cfg)
                 state._account_changed = True
                 state.refresh_api_key_status()
                 console.print("[yellow]Alysis Code account disconnected.[/yellow]")
+                if ended.cleared and not ended.revoked:
+                    note = account_login.UNREVOKED_KEY_NOTE
+                    console.print(note.format(url=account_login.cloud.account_url()))
                 continue
             account_login.login(
                 cfg,
                 output_write=lambda message: console.print(message, highlight=False),
                 choose_source=True,
+                replace_account=status.logged_in,
             )
             profile = get_profile(cfg, PROFILE_KEY)
             if profile is not None:
@@ -1828,13 +1834,18 @@ def _run_alysis_account_section(state: ConfigMenuState, console: Console) -> Non
 
 
 def _run_subscription_account_section(provider_id: str, console: Console) -> None:
-    from ..provider_auth import ProviderAuthError, create_provider_auth
+    from ..provider_auth import (
+        ProviderAccountMismatchError,
+        ProviderAuthError,
+        create_provider_auth,
+    )
 
     try:
         adapter = create_provider_auth(provider_id)
     except (ProviderAuthError, ValueError) as exc:
         console.print(f"[red]Subscription connection unavailable:[/red] {escape(str(exc))}")
         return
+    another_account = False
     while True:
         try:
             status = adapter.account_status()
@@ -1876,16 +1887,24 @@ def _run_subscription_account_section(provider_id: str, console: Console) -> Non
                     f"[yellow]{escape(result.detail or 'Disconnected locally.')}[/yellow]"
                 )
                 continue
-            if status.connected:
-                adapter.logout()
+            # The account connected now stays until another one takes its place.
             result = adapter.login(
-                method="browser",
+                method=(
+                    "browser-new-account" if status.connected or another_account else "browser"
+                ),
                 output_write=lambda message: console.print(message, highlight=False),
             )
             if not result.connected:
                 raise ProviderAuthError(result.detail or "Provider sign-in did not complete.")
             console.print(
                 f"[green]Connected:[/green] {escape(result.account_label or provider_id)}"
+            )
+            another_account = False
+        except ProviderAccountMismatchError:
+            another_account = True
+            console.print(
+                "[yellow]That is another account than the one connected before. "
+                "Choose Connect account again to use it.[/yellow]"
             )
         except ProviderAuthError as exc:
             console.print(f"[red]Subscription account action failed:[/red] {escape(str(exc))}")
@@ -3447,13 +3466,16 @@ def _save_and_exit(
     state: ConfigMenuState,
     cfg: AppConfig,
     console: Console,
+    *,
+    opened: dict[str, Any],
 ) -> ConfigMenuResult:
     result = state.commit_to(cfg)
     if not result.saved:
         console.print(f"[red]{result.error or 'Config validation failed.'}[/red]")
         return result
     try:
-        save_config(cfg)
+        # Only what changed here: another window may have saved its own settings meanwhile.
+        save_config_changes(cfg, since=opened, saver=save_config)
         if state.new_api_key.strip():
             key_profile = state.staged_api_key_target_profile()
             if key_profile:

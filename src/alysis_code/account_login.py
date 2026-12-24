@@ -43,6 +43,7 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -54,8 +55,8 @@ from .config import (
     config_transaction,
     load_config,
     load_persisted_profile_keys,
+    recover_damaged_credentials,
     resolve_profile_api_key,
-    save_config,
     save_persisted_profile_key,
 )
 from .device_identity import get_installation_id
@@ -86,6 +87,10 @@ _FRESH_LOGIN_DEFAULT_MODEL = "gpt-6-luna"
 
 class AlysisLoginError(Exception):
     """Raised when the device login handshake fails."""
+
+
+class _LoginServiceUnavailable(AlysisLoginError):
+    """No answer to this request (offline, busy, a server error): the same one may work later."""
 
 
 @dataclass(frozen=True)
@@ -158,6 +163,7 @@ def login(
     output_write: Callable[[str], None] | None = None,
     use_code: bool = False,
     choose_source: bool = False,
+    replace_account: bool = False,
 ) -> LoginResult:
     """Sign in and persist the resulting gateway key.
 
@@ -167,6 +173,9 @@ def login(
     Signing in never changes the model or the AI source the person chose: only where nothing
     was chosen yet does the account become the first source. ``choose_source`` is for the setup
     screens where picking Alysis as the AI to use is what the person just did.
+
+    ``replace_account`` signs the account that was connected out once the new one is saved, never
+    before: a sign-in that isn't finished leaves the person signed in as they were.
     """
     writer = output_write or (lambda _msg: None)
 
@@ -182,6 +191,10 @@ def login(
     except cloud.AlysisCloudConfigError as exc:
         raise AlysisLoginError(str(exc)) from exc
 
+    # Every read below needs the file the sign-in is kept in, so a damaged one is replaced now,
+    # not found out after the person has approved this computer.
+    recover_damaged_credentials()
+
     def save_session(key: str) -> LoginResult:
         try:
             # A stored key must always point at a configured profile.
@@ -194,50 +207,77 @@ def login(
             raise AlysisLoginError("Alysis couldn't save your session locally.") from exc
         return result
 
+    replaced = load_persisted_profile_keys().get(cloud.PROFILE_KEY) if replace_account else None
     opener = browser_opener or _open_browser
+    result: LoginResult | None = None
     if not use_code and _browser_sign_in_possible():
         result = _browser_sign_in(
             opener=opener, writer=writer, timeout_s=timeout_s, save_session=save_session
         )
-        if result is not None:
-            return result
+    if result is None:
+        grant = _request_device_code()
+        writer(f"Your one-time code: [bold]{grant.user_code}[/bold]")
+        writer(f"Approve it in your browser:\n  {grant.verification_url}")
+        if not _safe_open(opener, grant.verification_url):
+            writer("Could not open a browser automatically. Open the URL above manually.")
+        writer("Waiting for approval…")
+        result = save_session(_poll_for_key(grant, timeout_s=timeout_s))
+    if replaced and load_persisted_profile_keys().get(cloud.PROFILE_KEY) != replaced:
+        _revoke_key(replaced)
+    return result
 
-    grant = _request_device_code()
-    writer(f"Your one-time code: [bold]{grant.user_code}[/bold]")
-    writer(f"Approve it in your browser:\n  {grant.verification_url}")
-    if not _safe_open(opener, grant.verification_url):
-        writer("Could not open a browser automatically. Open the URL above manually.")
-    writer("Waiting for approval…")
-    return save_session(_poll_for_key(grant, timeout_s=timeout_s))
+
+@dataclass(frozen=True)
+class SignOutResult:
+    """What a sign-out did: whether a key was saved here, and whether the server ended it."""
+
+    cleared: bool
+    revoked: bool
+
+
+# Said when the server couldn't be told: the key is gone here, but it isn't dead.
+UNREVOKED_KEY_NOTE = (
+    "The account service couldn't be reached, so this computer's access was not ended there. "
+    "Remove this device on your account page: {url}"
+)
 
 
 def logout(cfg: AppConfig) -> bool:
+    """Sign out (see ``sign_out``); True if a stored key was cleared."""
+    return sign_out(cfg).cleared
+
+
+def sign_out(cfg: AppConfig) -> SignOutResult:
     """Revoke the gateway key server-side and forget it locally.
 
     The server revocation is what actually ends access: any client still
     holding the key in memory (including the current chat session) gets a
     401 on its next request. Best-effort — offline logout still clears the
     local key, and the orphaned server key can be revoked from the website
-    later. Returns True if a stored key was cleared.
+    later, which the caller says when ``revoked`` is False.
     """
     stored = load_persisted_profile_keys().get(cloud.PROFILE_KEY)
 
-    if stored:
-        try:
-            request = urllib.request.Request(
-                f"{cloud.gateway_base_url()}/logout",
-                data=b"{}",
-                headers={
-                    "Authorization": f"Bearer {stored}",
-                    "Content-Type": "application/json",
-                },
-                method="POST",
-            )
-            urllib.request.urlopen(request, timeout=_HTTP_TIMEOUT_S).close()
-        except Exception:  # noqa: BLE001 - revocation is best-effort
-            pass
+    revoked = _revoke_key(stored) if stored else False
+    return SignOutResult(cleared=clear_persisted_profile_key(cloud.PROFILE_KEY), revoked=revoked)
 
-    return clear_persisted_profile_key(cloud.PROFILE_KEY)
+
+def _revoke_key(key: str) -> bool:
+    """End a key's access on the server, best-effort; whether the server did."""
+    try:
+        request = urllib.request.Request(
+            f"{cloud.gateway_base_url()}/logout",
+            data=b"{}",
+            headers={
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        urllib.request.urlopen(request, timeout=_HTTP_TIMEOUT_S).close()
+    except Exception:  # noqa: BLE001 - revocation is best-effort
+        return False
+    return True
 
 
 def login_status(cfg: AppConfig) -> LoginStatus:
@@ -566,6 +606,22 @@ def _account_billing(value: object) -> dict[str, Any] | None:
     return result
 
 
+# Keys the account service answered with "not valid" when they were last read, by digest.
+_refused_keys: set[str] = set()
+
+
+def sign_in_refused() -> bool:
+    """Whether the account service refused the saved sign-in when ``fetch_trial_status`` last asked.
+
+    Offline or a server error is never a refusal. The saved key stays: only the person signs out.
+    """
+    key = load_persisted_profile_keys().get(cloud.PROFILE_KEY)
+    return bool(key) and hashlib.sha256(key.encode("utf-8")).hexdigest() in _refused_keys
+
+
+SIGN_IN_REFUSED_NOTE = "Your Alysis Code sign-in is no longer accepted. Sign in again."
+
+
 def fetch_trial_status(cfg: AppConfig, *, key: str | None = None) -> TrialStatus | None:
     """Read live billing for the saved Alysis account, regardless of active provider.
 
@@ -576,6 +632,7 @@ def fetch_trial_status(cfg: AppConfig, *, key: str | None = None) -> TrialStatus
     key = key or load_persisted_profile_keys().get(cloud.PROFILE_KEY)
     if not key:
         return None
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
     try:
         request = urllib.request.Request(
             cloud.account_status_url(),
@@ -585,6 +642,7 @@ def fetch_trial_status(cfg: AppConfig, *, key: str | None = None) -> TrialStatus
         with account_opener(request.full_url, _AccountNoRedirect()).open(
             request, timeout=8
         ) as response:
+            _refused_keys.discard(digest)
             raw = response.read(65_537)
         if len(raw) > 65_536:
             return None
@@ -605,9 +663,15 @@ def fetch_trial_status(cfg: AppConfig, *, key: str | None = None) -> TrialStatus
             billing=billing,
             avatar_url=_account_avatar(payload.get("avatar_url")),
         )
+    except urllib.error.HTTPError as exc:
+        with exc:
+            if exc.code == 401:
+                _refused_keys.add(digest)
+        return None
     except (
         cloud.AlysisCloudConfigError,
         urllib.error.URLError,
+        HTTPException,
         TimeoutError,
         OSError,
         ValueError,
@@ -704,7 +768,7 @@ def update_account_profile(
         raise AccountProfileError(reason, message) from None
     except cloud.AlysisCloudConfigError as exc:
         raise AccountProfileError("unavailable", str(exc)) from None
-    except (urllib.error.URLError, TimeoutError, OSError):
+    except (urllib.error.URLError, HTTPException, TimeoutError, OSError):
         raise AccountProfileError(
             "offline",
             "Couldn't reach your Alysis Code account. Check your connection and try again.",
@@ -837,7 +901,7 @@ def _limit_reset_call(body: dict[str, Any] | None, timeout_s: float) -> dict[str
         raise LimitResetError(reason, message) from None
     except cloud.AlysisCloudConfigError as exc:
         raise LimitResetError("unavailable", str(exc)) from None
-    except (urllib.error.URLError, TimeoutError, OSError):
+    except (urllib.error.URLError, HTTPException, TimeoutError, OSError):
         raise LimitResetError(
             "offline",
             "Couldn't reach your Alysis Code account. Check your connection and try again.",
@@ -986,7 +1050,7 @@ def generate_project_avatar(
         raise ProjectAvatarError(reason, message) from None
     except cloud.AlysisCloudConfigError as exc:
         raise ProjectAvatarError("unavailable", str(exc)) from None
-    except (urllib.error.URLError, TimeoutError, OSError):
+    except (urllib.error.URLError, HTTPException, TimeoutError, OSError):
         raise ProjectAvatarError(
             "offline", "Couldn't reach your Alysis Code account. Check your connection."
         ) from None
@@ -1024,7 +1088,14 @@ def list_trial_models(cfg: AppConfig) -> list[str]:
     try:
         with urllib.request.urlopen(request, timeout=_MODELS_TIMEOUT_S) as response:
             body = json.loads(response.read().decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError, UnicodeDecodeError):
+    except (
+        urllib.error.URLError,
+        HTTPException,
+        TimeoutError,
+        OSError,
+        ValueError,
+        UnicodeDecodeError,
+    ):
         return []
     data = body.get("data") if isinstance(body, dict) else None
     if not isinstance(data, list):
@@ -1097,8 +1168,6 @@ class ModelListRateLimited(Exception):
 
 
 def _plan_limit(error: urllib.error.HTTPError) -> bool:
-    from http.client import HTTPException
-
     try:
         raw = error.read(4097)
         if len(raw) > 4096:
@@ -1139,6 +1208,7 @@ def gateway_models(key: str | None = None, *, report_limits: bool = False) -> li
     except (
         cloud.AlysisCloudConfigError,
         urllib.error.URLError,
+        HTTPException,
         TimeoutError,
         OSError,
         ValueError,
@@ -1567,7 +1637,7 @@ def _s256(verifier: str) -> str:
 class _LoopbackCallback:
     """The one page on 127.0.0.1 the website sends the browser to: ``/callback?code=…&state=…``.
 
-    It accepts the first request whose state matches, keeps the browser tab waiting while the
+    It takes the code of the first request whose state matches, keeps the tab waiting while the
     CLI redeems the code, then sends the tab to the website's /connect/done page with the
     outcome. Anything else gets a 404; a request with another state (an old tab) is sent to
     the outcome page as not finished, and the CLI keeps waiting.
@@ -1612,12 +1682,10 @@ class _LoopbackCallback:
                     self._send(302, outer._outcome_url(False))
                     return
                 with outer._lock:
-                    first = outer.code is None
-                    if first:
+                    if outer.code is None:
                         outer.code = code
-                if not first:
-                    self._send(302, outer._outcome_url(outer.ok))
-                    return
+                # A reload or a second visit waits for the same outcome: until the code is
+                # redeemed, there is none to show.
                 outer._received.set()
                 outer._finished.wait(_REDEEM_WAIT_S)
                 try:
@@ -1762,15 +1830,21 @@ def _post_json(url: str, payload: dict) -> dict:
         with urllib.request.urlopen(request, timeout=_HTTP_TIMEOUT_S) as response:
             body = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        raise AlysisLoginError(_http_error_message(exc)) from exc
+        retryable = exc.code >= 500 or exc.code in {408, 425, 429}
+        error = _LoginServiceUnavailable if retryable else AlysisLoginError
+        raise error(_http_error_message(exc)) from exc
     except urllib.error.URLError as exc:
-        raise AlysisLoginError(
+        raise _LoginServiceUnavailable(
             f"Could not reach the Alysis Code login service: {exc.reason}"
+        ) from exc
+    except HTTPException as exc:  # An answer cut short, or from something that isn't the service.
+        raise _LoginServiceUnavailable(
+            "The connection to the Alysis Code login service was interrupted."
         ) from exc
     except (ValueError, UnicodeDecodeError) as exc:
         raise AlysisLoginError("Login service returned an invalid response.") from exc
     except (TimeoutError, OSError) as exc:
-        raise AlysisLoginError(f"Login request failed: {exc}") from exc
+        raise _LoginServiceUnavailable(f"Login request failed: {exc}") from exc
     if not isinstance(body, dict):
         raise AlysisLoginError("Login service returned an invalid response.")
     return body
@@ -1870,8 +1944,15 @@ def _request_device_code() -> _DeviceGrant:
 
 def _poll_for_key(grant: _DeviceGrant, *, timeout_s: float) -> str:
     deadline = time.monotonic() + max(1.0, min(timeout_s, grant.expires_in_s))
+    unavailable: _LoginServiceUnavailable | None = None
     while True:
-        body = _post_json(cloud.device_token_url(), {"device_code": grant.device_code})
+        # The person may be approving right now: one lost answer must not end the sign-in
+        # (RFC 8628 section 3.5). Waiting goes on for as long as the code lives.
+        try:
+            body = _post_json(cloud.device_token_url(), {"device_code": grant.device_code})
+            unavailable = None
+        except _LoginServiceUnavailable as exc:
+            body, unavailable = {}, exc
         status = str(body.get("status") or "").strip().lower()
 
         if status == "approved":
@@ -1887,6 +1968,8 @@ def _poll_for_key(grant: _DeviceGrant, *, timeout_s: float) -> str:
 
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            if unavailable is not None:
+                raise unavailable
             raise AlysisLoginError(
                 f"Timed out after {int(timeout_s)}s waiting for approval. Run `alysis login` again."
             )
@@ -1947,11 +2030,15 @@ def _activate_alysis_profile(cfg: AppConfig, *, email: str | None) -> LoginResul
     whatever model the user selected since, so logging in again never undoes
     supported choices. Retired Free DeepSeek ids are remapped to
     `glm-5.3-flash` via the preset's model_aliases, including on re-login.
+
+    ``cfg`` is the caller's copy, read before the sign-in: it follows along, but only the
+    account is written to the saved config, as in ``_connect_alysis_profile``.
     """
-    profile = _alysis_profile(cfg)
-    add_profile(cfg, profile)
-    _make_active(cfg, profile)
-    save_config(cfg)
+    with config_transaction() as saved:
+        profile = _alysis_profile(saved)
+        for config in (saved, cfg):
+            add_profile(config, profile)
+            _make_active(config, profile)
 
     return LoginResult(
         email=email,

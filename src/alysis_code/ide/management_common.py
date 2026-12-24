@@ -11,7 +11,7 @@ from typing import Any
 from ..config import ConfigError
 from ..workspace_binding import WorkspaceAction, WorkspaceBindingError
 from ..workspace_binding_ui import resolve_startup_workspace_binding
-from .protocol import ProtocolError, RequestId, redact_secrets
+from .protocol import ProtocolError, RequestId, secret_text_redactor
 
 _SECRET_ASSIGNMENT_PATTERN = re.compile(
     r"(?i)\b([A-Z0-9_.-]*(?:api[_-]?key|token|secret|password|credential)[A-Z0-9_.-]*\s*[:=]\s*)([^\s,;&]+)"
@@ -210,30 +210,33 @@ def _json_safe(value: Any) -> Any:
 
 
 def _redact_payload(value: Any) -> Any:
-    if isinstance(value, dict):
-        out: dict[str, Any] = {}
-        for key, child in value.items():
-            key_text = str(key)
-            if _unsafe_payload_response_key(key_text) and isinstance(child, str):
-                out[key_text] = "<redacted>" if child else child
-            else:
-                out[key_text] = _redact_payload(child)
-        return out
-    if isinstance(value, list):
-        return [_redact_payload(child) for child in value]
-    if isinstance(value, tuple):
-        return [_redact_payload(child) for child in value]
-    if isinstance(value, str):
-        return _redact_secret_string(value)
-    return value
+    redact_text = secret_text_redactor()
+
+    def _walk(item: Any) -> Any:
+        if isinstance(item, dict):
+            out: dict[str, Any] = {}
+            for key, child in item.items():
+                key_text = str(key)
+                if _unsafe_payload_response_key(key_text) and isinstance(child, str):
+                    out[key_text] = "<redacted>" if child else child
+                else:
+                    out[key_text] = _walk(child)
+            return out
+        if isinstance(item, (list, tuple)):
+            return [_walk(child) for child in item]
+        if isinstance(item, str):
+            return _redact_secret_string(item, redact_text)
+        return item
+
+    return _walk(value)
 
 
 def _redact_management_error_message(message: str) -> str:
-    return _redact_secret_string(str(message))
+    return _redact_secret_string(str(message), secret_text_redactor())
 
 
-def _redact_secret_string(value: str) -> str:
-    redacted = str(redact_secrets(value))
+def _redact_secret_string(value: str, redact_text: Callable[[str], str]) -> str:
+    redacted = redact_text(value)
     redacted = _SECRET_ASSIGNMENT_PATTERN.sub(r"\1<redacted>", redacted)
     redacted = _URL_USERINFO_PATTERN.sub(r"\1<redacted>@\3", redacted)
     return redacted

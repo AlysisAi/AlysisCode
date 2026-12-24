@@ -213,12 +213,23 @@ _SONNET = OwlRoute("claude-sonnet-5-5", "premium")
 _SOL = OwlRoute("gpt-6.2-sol", "premium")
 _NEON = OwlRoute("gemini-4-neon", "premium")
 
+_HIGHEST_PLAN = "plan_15"
 OWL_MODES = {
     ("plan_5", AUTO): OwlMode(_LUNA, "medium", (_HAIKU,)),
     ("plan_5", MAXI): OwlMode(_LUNA, "high", (_HAIKU, _TERRA), worker_only=(_FLASH,)),
     ("plan_15", AUTO): OwlMode(_LUNA, "high", (_HAIKU, _TERRA, _FLASH)),
     ("plan_15", MAXI): OwlMode(_TERRA, "medium", (_LUNA, _HAIKU, _SONNET, _SOL, _NEON)),
 }
+
+
+def higher_plan_allows_more(source: AiSource, per: str) -> bool:
+    """Whether a higher Alysis plan raises the account's limit of requests ``per`` minute or
+    ``at_once``. Every plan allows more a minute than the one below it, and every paid plan
+    runs the same number at once."""
+    if source.kind != "plan":
+        return False
+    plan = next((m.plan_id for m in source.models if isinstance(m, PlanModel) and m.plan_id), None)
+    return plan is None or (per == "minute" and plan != _HIGHEST_PLAN)
 
 
 def route_plan(plan: AiSource, pick: str, *, images: bool = False) -> str | None:

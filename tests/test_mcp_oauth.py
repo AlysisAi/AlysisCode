@@ -4,6 +4,7 @@ import base64
 import ctypes
 import json
 import os
+import socket
 import stat
 import threading
 from dataclasses import dataclass
@@ -23,6 +24,7 @@ from alysis_code.mcp.errors import (
     McpTokenStoreVersionError,
 )
 from alysis_code.mcp.oauth import (
+    McpAuthorizationServerMetadata,
     McpOAuthCallbackError,
     McpOAuthConfigError,
     McpOAuthDiscoveryError,
@@ -92,6 +94,14 @@ def _default_memory_keyring(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(token_store_mod.OAUTH_KEY_SOURCE_ENV, raising=False)
     monkeypatch.setattr(token_store_mod, "_platform_system", lambda: "Linux")
     _install_memory_keyring(monkeypatch)
+
+
+def _has_ipv6_loopback() -> bool:
+    try:
+        with socket.create_server(("::1", 0), family=socket.AF_INET6):
+            return True
+    except OSError:
+        return False
 
 
 def _disable_keyring(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -925,6 +935,30 @@ def test_token_store_rejects_corrupt_envelope_with_typed_error(
         load_oauth_token_record("alpha")
 
 
+@pytest.mark.parametrize("damage", ["cut_short", "not_text", "lost_key", "cut_key"])
+def test_token_store_takes_a_new_sign_in_after_it_was_damaged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    monkeypatch.setenv("ALYSIS_CONFIG_DIR", os.fspath(tmp_path / "cfg"))
+    _disable_keyring(monkeypatch)
+    save_oauth_token_record("alpha", _record(access_token="old", refresh_token=None))
+    path = mcp_oauth_token_store_path()
+    if damage == "lost_key":
+        token_store_mod.filesystem_master_key_path(path).unlink()
+    else:
+        broken = token_store_mod.filesystem_master_key_path(path) if damage == "cut_key" else path
+        broken.write_bytes(b"\xff\xfe\x80" if damage == "not_text" else broken.read_bytes()[:20])
+    damaged = path.read_bytes()
+    with pytest.raises(McpTokenStoreCorruptError):
+        load_oauth_token_record("alpha")
+
+    record = _record(access_token="new", refresh_token=None)
+    save_oauth_token_record("alpha", record)
+
+    assert load_oauth_token_record("alpha") == record
+    assert path.with_name(f"{path.stem}.unreadable-1{path.suffix}").read_bytes() == damaged
+
+
 def test_token_store_rejects_newer_envelope_version_without_rewrite(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1379,6 +1413,32 @@ def test_oauth_discovery_falls_back_to_oidc_when_rfc8414_lookup_fails(oauth_fixt
     assert oauth_fixture_server.oidc_metadata_path in oauth_fixture_server.request_log
 
 
+def test_oauth_discovery_skips_addresses_that_answer_with_a_web_page(oauth_fixture_server) -> None:
+    oauth_fixture_server.web_page_for_unknown_paths = True
+    oauth_fixture_server.serve_path_protected_resource_metadata = False
+    oauth_fixture_server.serve_rfc8414 = False
+
+    metadata = discover_authorization_server_metadata(
+        server_id="alpha", resource_server_url=oauth_fixture_server.protected_url
+    )
+
+    assert metadata.token_endpoint == oauth_fixture_server.token_endpoint
+
+
+def test_oauth_discovery_accepts_an_authorization_server_path_that_ends_in_a_slash(
+    oauth_fixture_server,
+) -> None:
+    oauth_fixture_server.authorization_server_path = "/tenant-one"
+
+    metadata = discover_authorization_server_metadata_from_url(
+        server_id="alpha",
+        authorization_server_url=f"{oauth_fixture_server.authorization_server_url}/",
+    )
+
+    assert metadata.token_endpoint == oauth_fixture_server.token_endpoint
+    assert oauth_fixture_server.request_log == [oauth_fixture_server.rfc8414_metadata_path]
+
+
 def test_oauth_discovery_does_not_fallback_when_rfc8414_metadata_is_malformed(
     oauth_fixture_server,
 ) -> None:
@@ -1433,6 +1493,11 @@ def test_oauth_discovery_normalizes_protected_resource_scopes_supported_determin
     )
 
     assert metadata.scopes_supported == ("openid", "profile", "email")
+    authorization_server = discover_authorization_server_metadata(
+        server_id="alpha",
+        resource_server_url=oauth_fixture_server.protected_url,
+    )
+    assert authorization_server.resource_scopes == ("openid", "profile", "email")
 
 
 def test_resolve_requested_scopes_login_precedence() -> None:
@@ -1533,6 +1598,26 @@ def test_build_authorization_url_includes_canonical_resource_parameter(
     assert params["resource"] == ["https://mcp.example.com/MCP"]
 
 
+def test_build_authorization_url_keeps_the_query_of_the_endpoint() -> None:
+    authorization_url = build_authorization_url(
+        server_id="alpha",
+        authorization_server_metadata=McpAuthorizationServerMetadata(
+            issuer="https://id.example.com",
+            authorization_endpoint="https://id.example.com/authorize?p=sign_in",
+            token_endpoint="https://id.example.com/token",
+        ),
+        resource_server_url="https://mcp.example.com/mcp",
+        client_id="test-client",
+        redirect_uri="http://127.0.0.1:8765/oauth/callback",
+        code_challenge=build_pkce_challenge(generate_pkce_verifier()),
+        state=generate_oauth_state(),
+    )
+
+    params = parse_qs(urlsplit(authorization_url).query)
+    assert params["p"] == ["sign_in"]
+    assert params["response_type"] == ["code"]
+
+
 def test_exchange_authorization_code_sends_canonical_resource_parameter(
     oauth_fixture_server,
 ) -> None:
@@ -1594,6 +1679,35 @@ def test_localhost_callback_login_succeeds_and_persists_token(
     assert oauth_fixture_server.token_requests[-1]["resource"] == oauth_fixture_server.protected_url
 
 
+@pytest.mark.parametrize(
+    ("redirect_host", "origin"),
+    [(None, "http://127.0.0.1"), ("localhost", "http://localhost"), ("::1", "http://[::1]")],
+)
+def test_localhost_callback_login_sends_the_configured_redirect_host(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    oauth_fixture_server,
+    redirect_host: str | None,
+    origin: str,
+) -> None:
+    if redirect_host == "::1" and not _has_ipv6_loopback():
+        pytest.skip("this machine has no IPv6 loopback")
+    monkeypatch.setenv("ALYSIS_CONFIG_DIR", os.fspath(tmp_path / "cfg"))
+
+    result = perform_authorization_code_login(
+        server_id="alpha",
+        authorization_server_metadata=_discovered_metadata(oauth_fixture_server),
+        resource_server_url=oauth_fixture_server.protected_url,
+        client_id="test-client",
+        redirect_host=redirect_host,
+        browser_opener=lambda url: httpx.get(url, follow_redirects=True, timeout=5.0).is_success,
+    )
+
+    sent = urlsplit(oauth_fixture_server.token_requests[-1]["redirect_uri"])
+    assert f"{sent.scheme}://{sent.netloc.rpartition(':')[0]}" == origin
+    assert result.redirect_uri == oauth_fixture_server.token_requests[-1]["redirect_uri"]
+
+
 def test_browser_open_failure_prints_manual_url_and_login_still_completes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1645,6 +1759,7 @@ def test_login_fails_on_callback_state_mismatch_without_leaking_code(
         redirect_uri = parse_qs(urlsplit(url).query)["redirect_uri"][0]
         response = httpx.get(f"{redirect_uri}?code=TEST_CODE&state=wrong-state", timeout=5.0)
         assert response.status_code == 200
+        assert "OAuth login failed" in response.text
         return True
 
     with pytest.raises(McpOAuthCallbackError) as excinfo:
@@ -1662,6 +1777,31 @@ def test_login_fails_on_callback_state_mismatch_without_leaking_code(
     assert "mismatched state" in message
     assert "TEST_CODE" not in message
     assert load_oauth_token_record("alpha") is None
+
+
+def test_login_page_does_not_claim_success_before_the_token_exchange(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, oauth_fixture_server
+) -> None:
+    monkeypatch.setenv("ALYSIS_CONFIG_DIR", os.fspath(tmp_path / "cfg"))
+    metadata = _discovered_metadata(oauth_fixture_server)
+    oauth_fixture_server.authorization_code_response_status = 500
+    pages: list[str] = []
+
+    def _browser_opener(url: str) -> bool:
+        pages.append(httpx.get(url, follow_redirects=True, timeout=5.0).text)
+        return True
+
+    with pytest.raises(McpOAuthTokenExchangeError):
+        perform_authorization_code_login(
+            server_id="alpha",
+            authorization_server_metadata=metadata,
+            resource_server_url=oauth_fixture_server.protected_url,
+            client_id="test-client",
+            browser_opener=_browser_opener,
+        )
+
+    assert "Authorization received" in pages[0]
+    assert "complete" not in pages[0]
 
 
 def test_login_times_out_waiting_for_callback(
@@ -1862,3 +2002,23 @@ def test_refresh_access_token_rejects_non_bearer_token_type(
     message = str(excinfo.value)
     assert "token_type" in message
     assert "Bearer" in message
+
+
+def test_token_store_keeps_every_sign_in_saved_at_the_same_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ALYSIS_CONFIG_DIR", os.fspath(tmp_path / "cfg"))
+    server_ids = [f"server-{index}" for index in range(12)]
+    barrier = threading.Barrier(len(server_ids))
+
+    def _save(server_id: str) -> None:
+        barrier.wait(timeout=10)
+        save_oauth_token_record(server_id, _record(access_token=server_id, refresh_token=None))
+
+    workers = [threading.Thread(target=_save, args=(server_id,)) for server_id in server_ids]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=30)
+
+    assert list_oauth_token_server_ids() == tuple(sorted(server_ids))

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import threading
 from email.utils import formatdate
 
@@ -182,3 +183,22 @@ def test_cancelling_rate_limit_backoff_does_not_issue_another_request():
             on_retry=lambda *_: event.set(),
         )
     assert attempts == [1]
+
+
+def test_error_text_keeps_a_used_up_plan_apart_from_a_short_wait() -> None:
+    """The app gets only the text of a failed turn, and reads the closed code in its JSON."""
+    error = OpenAIResponsesClient._llm_error_from_response(
+        httpx.Response(
+            429,
+            json={
+                "error": {
+                    "type": "usage_limit_reached",
+                    "message": "The usage limit has been reached",
+                    "resets_in_seconds": 9000,
+                }
+            },
+        )
+    )
+    prefix, _, body = str(error).partition(": ")
+    assert prefix == "LLM error 429"
+    assert json.loads(body)["error"]["type"] == "usage_limit_reached"

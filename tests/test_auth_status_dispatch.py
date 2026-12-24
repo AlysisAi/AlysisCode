@@ -332,5 +332,5 @@ def test_config_errors_match_full_cli_without_reading_vault(tmp_path, config_tex
     full = run(tmp_path, full=True)
     thin = run(tmp_path)
     assert thin[:3] == full[:3]
-    assert thin[0] == 1 and not thin[1] and "ConfigError:" in thin[2]
+    assert thin[0] == 2 and not thin[1] and thin[2].startswith("Config error: ")
     assert thin[3]["events"] == full[3]["events"] == [["config_read"]]

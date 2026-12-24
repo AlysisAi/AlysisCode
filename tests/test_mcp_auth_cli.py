@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -9,6 +10,7 @@ import httpx
 from typer.testing import CliRunner
 
 from alysis_code import cli as cli_mod
+from alysis_code.mcp.oauth import is_token_expired
 from alysis_code.mcp.oauth_store import (
     McpOAuthTokenRecord,
     load_oauth_token_record,
@@ -91,6 +93,51 @@ def test_mcp_auth_login_cli_completes_with_localhost_callback(
     assert stored is not None
     assert stored.access_token == "test_access"
     assert stored.refresh_token == "test_refresh"
+    assert stored.resource == oauth_fixture_server.protected_url
+
+    other = {"transport": "http", "url": "https://other.example.com/mcp"}
+    env = _write_http_oauth_config(
+        tmp_path, servers={"alpha": {**other, "oauth": {"client_id": "test-client"}}}
+    )
+    status = CliRunner().invoke(
+        cli_mod.app, ["mcp", "auth", "status", "--path", str(tmp_path)], env=env
+    )
+    assert "absent" in status.output
+
+
+def test_mcp_auth_login_cli_works_when_the_server_states_no_token_lifetime(
+    tmp_path: Path, monkeypatch, oauth_fixture_server
+) -> None:
+    oauth_fixture_server.authorization_code_response_override = {
+        "access_token": "test_access",
+        "token_type": "Bearer",
+    }
+    env = _write_http_oauth_config(
+        tmp_path,
+        servers={
+            "alpha": {
+                "transport": "http",
+                "url": oauth_fixture_server.protected_url,
+                "oauth": {"client_id": "test-client", "scopes": ["openid"]},
+            }
+        },
+    )
+    monkeypatch.setenv("ALYSIS_CONFIG_DIR", env["ALYSIS_CONFIG_DIR"])
+    monkeypatch.setattr(
+        "alysis_code.mcp.oauth_runtime.webbrowser.open",
+        lambda url: httpx.get(url, follow_redirects=True, timeout=5.0).is_success,
+    )
+
+    result = CliRunner().invoke(
+        cli_mod.app, ["mcp", "auth", "login", "alpha", "--path", str(tmp_path)], env=env
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "Expires: not stated by the server" in result.output
+    stored = load_oauth_token_record("alpha")
+    assert stored is not None
+    assert stored.expires_at is None
+    assert not is_token_expired(stored)
 
 
 def test_mcp_auth_login_cli_falls_back_to_metadata_scopes_supported(
@@ -142,6 +189,98 @@ def test_mcp_auth_login_cli_falls_back_to_metadata_scopes_supported(
     stored = load_oauth_token_record("alpha")
     assert stored is not None
     assert stored.granted_scopes == ("openid", "profile", "email")
+
+
+def test_mcp_auth_login_cli_follows_the_metadata_address_in_the_servers_refusal(
+    tmp_path: Path, monkeypatch, oauth_fixture_server
+) -> None:
+    oauth_fixture_server.serve_path_protected_resource_metadata = False
+    oauth_fixture_server.serve_root_protected_resource_metadata = False
+    oauth_fixture_server.unlisted_resource_metadata_path = "/meta/mcp"
+    oauth_fixture_server.challenge_scope = "files.read files.write"
+    env = _write_http_oauth_config(
+        tmp_path,
+        servers={
+            "alpha": {
+                "transport": "http",
+                "url": oauth_fixture_server.protected_url,
+                "oauth": {"client_id": "test-client"},
+            }
+        },
+    )
+    monkeypatch.setenv("ALYSIS_CONFIG_DIR", env["ALYSIS_CONFIG_DIR"])
+    monkeypatch.setattr(
+        "alysis_code.mcp.oauth_runtime.webbrowser.open",
+        lambda url: httpx.get(url, follow_redirects=True, timeout=5.0).is_success,
+    )
+
+    result = CliRunner().invoke(
+        cli_mod.app, ["mcp", "auth", "login", "alpha", "--path", str(tmp_path)], env=env
+    )
+
+    assert result.exit_code == 0, result.output
+    assert oauth_fixture_server.authorize_requests[-1]["scope"] == "files.read files.write"
+    assert load_oauth_token_record("alpha") is not None
+
+
+def test_mcp_auth_login_cli_prints_the_sign_in_address_on_one_line(
+    tmp_path: Path, monkeypatch, oauth_fixture_server
+) -> None:
+    env = _write_http_oauth_config(
+        tmp_path,
+        servers={
+            "alpha": {
+                "transport": "http",
+                "url": oauth_fixture_server.protected_url,
+                "oauth": {"client_id": "test-client"},
+            }
+        },
+    )
+    monkeypatch.setenv("ALYSIS_CONFIG_DIR", env["ALYSIS_CONFIG_DIR"])
+    addresses: list[str] = []
+
+    def _no_browser(url: str) -> bool:
+        addresses.append(url)
+        threading.Timer(0.1, httpx.get, (url,), {"follow_redirects": True}).start()
+        return False
+
+    monkeypatch.setattr("alysis_code.mcp.oauth_runtime.webbrowser.open", _no_browser)
+
+    result = CliRunner().invoke(
+        cli_mod.app,
+        ["mcp", "auth", "login", "alpha", "--path", str(tmp_path)],
+        env=env,
+        terminal_width=80,
+    )
+
+    assert result.exit_code == 0, result.output
+    assert addresses[0] in result.output.splitlines()
+
+
+def test_mcp_auth_login_cli_explains_an_insecure_sign_in_address(
+    tmp_path: Path, monkeypatch, oauth_fixture_server
+) -> None:
+    oauth_fixture_server.protected_resource_payload_override = {
+        "authorization_servers": ["http://auth.example.com"]
+    }
+    env = _write_http_oauth_config(
+        tmp_path,
+        servers={
+            "alpha": {
+                "transport": "http",
+                "url": oauth_fixture_server.protected_url,
+                "oauth": {"client_id": "test-client"},
+            }
+        },
+    )
+    monkeypatch.setenv("ALYSIS_CONFIG_DIR", env["ALYSIS_CONFIG_DIR"])
+
+    result = CliRunner().invoke(
+        cli_mod.app, ["mcp", "auth", "login", "alpha", "--path", str(tmp_path)], env=env
+    )
+
+    assert result.exit_code == 1
+    assert "authorization_servers[] must be an https:// URL" in " ".join(result.output.split())
 
 
 def test_mcp_auth_login_cli_requires_protected_resource_metadata_for_scope_fallback(
@@ -268,3 +407,20 @@ def test_mcp_auth_logout_cli_deletes_stored_tokens_cleanly(tmp_path: Path, monke
     assert "Cleared stored OAuth tokens for MCP server 'alpha'." in result.output
     assert "No stored OAuth tokens found for MCP server 'alpha'." in repeat.output
     assert load_oauth_token_record("alpha") is None
+
+
+def test_mcp_auth_logout_cli_works_after_the_server_left_the_settings(
+    tmp_path: Path, monkeypatch
+) -> None:
+    env = _write_http_oauth_config(tmp_path, servers={})
+    monkeypatch.setenv("ALYSIS_CONFIG_DIR", env["ALYSIS_CONFIG_DIR"])
+    save_oauth_token_record("alpha", _token_record(access_token="secret", refresh_token=None))
+    command = ["mcp", "auth", "logout", "alpha", "--path", str(tmp_path)]
+
+    result = CliRunner().invoke(cli_mod.app, command, env=env)
+    repeat = CliRunner().invoke(cli_mod.app, command, env=env)
+
+    assert result.exit_code == 0, result.output
+    assert load_oauth_token_record("alpha") is None
+    assert repeat.exit_code == 1
+    assert "Unknown MCP server id: alpha" in repeat.output

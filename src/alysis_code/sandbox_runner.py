@@ -18,6 +18,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, fields, is_dataclass, replace
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Protocol
 
@@ -1023,6 +1024,34 @@ def _preparation_check(
     return check_preparation
 
 
+@lru_cache(maxsize=4)
+def bubblewrap_is_refused(program: str) -> bool:
+    """Whether Bubblewrap itself says that it can make no sandbox here. Unknown counts as no."""
+    try:
+        done = subprocess.run(
+            [program, "--ro-bind", "/", "/", "true"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return done.returncode != 0 and done.stderr.startswith(b"bwrap: ")
+
+
+def _bwrap_readonly_paths(args: list[str], root: Path) -> tuple[Path, ...]:
+    """What a Bubblewrap launch mounts read-only, by its host name: ``root`` is at /workspace."""
+    names = [
+        PurePosixPath(args[index + offset])
+        for index, option in enumerate(args)
+        for offset in ((2,) if option == "--ro-bind" else (1,) if option == "--remount-ro" else ())
+    ]
+    return tuple(
+        root / name.relative_to("/workspace") if name.is_relative_to("/workspace") else Path(name)
+        for name in names
+    )
+
+
 @dataclass(frozen=True)
 class BwrapShellRunner:
     network: str = "off"
@@ -1047,9 +1076,6 @@ class BwrapShellRunner:
     ) -> subprocess.CompletedProcess[str]:
         deadline = time.monotonic() + timeout_s
         check_preparation = _preparation_check(cmd, timeout_s, deadline, cancel_check)
-        allow_repo_meta_writes = bool(
-            self.protect_repo_meta and self.safe_git_writes and is_safe_repo_meta_git_command(cmd)
-        )
         with ExitStack() as lifetime:
             confinement = None
             # A subclass runs for a controller of its own, with its own rules
@@ -1073,18 +1099,10 @@ class BwrapShellRunner:
                         check_preparation=check_preparation,
                     )
                 )
-            args, run_env = _build_bwrap_argv(
+            args, run_env = self._launch(
                 root=root,
                 cwd=cwd,
                 cmd=cmd,
-                network=self.network,
-                clear_env=self.clear_env,
-                profile=self.profile,
-                unshare_cgroup=_supports_bwrap_unshare_cgroup(),
-                protect_repo_meta=self.protect_repo_meta,
-                allow_repo_meta_writes=allow_repo_meta_writes,
-                filesystem_access=self.filesystem_access,
-                additional_workspace_roots=self.additional_workspace_roots,
                 check_preparation=check_preparation,
                 system_path_only=system_path_only,
                 confinement=confinement.launch if confinement is not None else None,
@@ -1101,6 +1119,93 @@ class BwrapShellRunner:
                 cancel_check=cancel_check,
                 **({"pass_fds": confinement.launch} if confinement is not None else {}),
             )
+
+    def run_in_host_sandbox(
+        self,
+        *,
+        root: Path,
+        argv: list[str],
+        changes: tuple[str, ...],
+        timeout_s: int,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        """Run the Engine's own fixed file worker where the host's sandbox holds the whole Engine
+        (host_sandbox_holds_engine) and Bubblewrap can't start a second one.
+
+        Never for a command somebody wrote. The worker gets a Bubblewrap launch's checks of the
+        folders and its clean environment, and holds itself to what that launch would show it
+        (file_worker_confinement). ``changes``, the paths it is to change, may not be in a place
+        that launch mounts read-only. No confined command runs beside it that could swap a path
+        after these checks: none can start here.
+        """
+        from .file_worker_confinement import confined_worker_environment
+
+        deadline = time.monotonic() + timeout_s
+        label = shlex.join(argv)
+        mounts, run_env = self._launch(
+            root=root,
+            cwd=root,
+            cmd=label,
+            check_preparation=_preparation_check(label, timeout_s, deadline, cancel_check),
+            # Git and ripgrep come from the system's own folders (confined_worker_environment).
+            system_path_only=True,
+        )
+        resolved = root.resolve()
+        readonly = _bwrap_readonly_paths(mounts, resolved)
+        for change in changes:
+            target = resolved / change
+            if any(
+                name.is_relative_to(place)
+                for name in (Path(os.path.abspath(target)), target.resolve())
+                for place in readonly
+            ):
+                raise ConfigError(f"This place can't be changed here: {change}")
+        run_env.update(confined_worker_environment(mounts))
+        return run_in_tracked_process_group(
+            argv,
+            cwd=os.fspath(resolved),
+            env=run_env,
+            timeout=max(0, deadline - time.monotonic()),
+            registry=self.process_group_registry,
+            origin="file_worker:host_sandbox",
+            command_label=label,
+            stdin=subprocess.DEVNULL,
+            cancel_check=cancel_check,
+            # What the worker started ends with it, as in a Bubblewrap launch.
+            track_descendants=True,
+        )
+
+    def _launch(
+        self,
+        *,
+        root: Path,
+        cwd: Path,
+        cmd: str,
+        check_preparation: Callable[[], None],
+        system_path_only: bool,
+        confinement: tuple[int, int] | None = None,
+    ) -> tuple[list[str], dict[str, str]]:
+        """The arguments and environment of one Bubblewrap launch, its folders checked."""
+        return _build_bwrap_argv(
+            root=root,
+            cwd=cwd,
+            cmd=cmd,
+            network=self.network,
+            clear_env=self.clear_env,
+            profile=self.profile,
+            unshare_cgroup=_supports_bwrap_unshare_cgroup(),
+            protect_repo_meta=self.protect_repo_meta,
+            allow_repo_meta_writes=bool(
+                self.protect_repo_meta
+                and self.safe_git_writes
+                and is_safe_repo_meta_git_command(cmd)
+            ),
+            filesystem_access=self.filesystem_access,
+            additional_workspace_roots=self.additional_workspace_roots,
+            check_preparation=check_preparation,
+            system_path_only=system_path_only,
+            confinement=confinement,
+        )
 
 
 def bwrap_scope_is_closed(

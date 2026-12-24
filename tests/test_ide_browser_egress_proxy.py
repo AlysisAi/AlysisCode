@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Iterable
+from contextlib import suppress
 from urllib.parse import urlsplit
 
 import pytest
@@ -634,6 +635,77 @@ def test_a_tunnel_with_no_byte_allowance_carries_what_a_counted_one_refuses() ->
         max_bytes_per_connection=None, max_bytes_total=128 * 1024
     )
     assert carried(session_only) <= 128 * 1024
+
+
+@pytest.mark.parametrize("upload", [True, False], ids=["upload", "download"])
+def test_a_side_that_pauses_gets_everything_once_it_reads_again(upload: bool) -> None:
+    payload = bytes(range(256)) * 4 * 1024 * 8
+    dialer = RecordingDialer()
+    with BrowserEgressProxy(resolver=_public_resolver, dialer=dialer) as proxy:
+        client, peer = _open_tunnel(proxy, dialer)
+        sender, receiver = (client, peer) if upload else (peer, client)
+        sender.settimeout(10.0)
+        receiver.settimeout(10.0)
+
+        def send() -> None:
+            with suppress(OSError):
+                sender.sendall(payload)
+                sender.shutdown(socket.SHUT_WR)
+
+        sending = threading.Thread(target=send, daemon=True)
+        sending.start()
+        received = bytearray()
+        # A busy server or a slow line: longer than any single wait inside the relay, twice.
+        for pause_at in (0, len(payload) // 2):
+            while len(received) < pause_at:
+                chunk = receiver.recv(64 * 1024)
+                assert chunk, "the tunnel closed before everything had arrived"
+                received += chunk
+            time.sleep(0.5)
+        while chunk := receiver.recv(64 * 1024):
+            received += chunk
+        sending.join(timeout=10.0)
+        assert not sending.is_alive()
+        assert bytes(received) == payload
+        client.close()
+
+
+def test_a_side_that_takes_nothing_does_not_hold_up_the_other_direction() -> None:
+    dialer = RecordingDialer()
+    with BrowserEgressProxy(resolver=_public_resolver, dialer=dialer) as proxy:
+        client, peer = _open_tunnel(proxy, dialer)
+        client.settimeout(0.3)
+        with pytest.raises(TimeoutError):
+            while True:
+                client.sendall(b"u" * (256 * 1024))
+        client.settimeout(1.0)
+        # The far end reads nothing until it has been heard, as a server may that answers an
+        # upload while it is still arriving.
+        for _ in range(3):
+            started = time.monotonic()
+            peer.sendall(b"answer")
+            assert client.recv(6) == b"answer"
+            assert time.monotonic() - started < 0.1
+        client.close()
+
+
+def test_a_side_that_never_reads_again_is_given_up_as_idle() -> None:
+    limits = BrowserEgressProxyLimits(idle_timeout_seconds=0.6)
+    dialer = RecordingDialer()
+    with BrowserEgressProxy(limits=limits, resolver=_public_resolver, dialer=dialer) as proxy:
+        client, _peer = _open_tunnel(proxy, dialer)
+        client.settimeout(0.2)
+        with pytest.raises(TimeoutError):
+            while True:
+                client.sendall(b"u" * (256 * 1024))
+        started = time.monotonic()
+        client.settimeout(5.0)
+        with pytest.raises(ConnectionError):
+            while client.recv(1):
+                pass
+            raise ConnectionResetError
+        assert time.monotonic() - started < 2.0
+        client.close()
 
 
 def test_requests_for_more_hosts_than_may_be_looked_up_at_once_wait_their_turn() -> None:

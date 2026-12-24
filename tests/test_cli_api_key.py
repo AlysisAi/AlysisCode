@@ -3568,7 +3568,8 @@ def test_chat_toolbar_command_save_persists_and_rejects_invalid_item(
 
     class _DummySession:
         store = _DummyStore()
-        cfg = AppConfig(model="test-model")
+        # What this chat was started with, not what is saved.
+        cfg = AppConfig(model="test-model", max_steps=3)
         stream = False
         mode = "review"
 
@@ -3597,6 +3598,8 @@ def test_chat_toolbar_command_save_persists_and_rejects_invalid_item(
 
     payload = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
     assert payload["toolbar_items"] == ["mode", "model", "ctx", "subagents", "trace"]
+    # The chat's own model and step limit stay in this chat.
+    assert (payload["model"], payload["max_steps"]) == ("", AppConfig().max_steps)
 
 
 def test_print_chat_context_shows_zero_remaining_to_budget_not_na(

@@ -189,6 +189,31 @@ def plan_limited_output(client: Any, requested: int | None) -> int | None:
     return min(requested, entry[1]) if requested is not None else entry[1]
 
 
+# Room one reply gets on the shared hosted route when its caller names no limit: about one reply
+# in five thousand needs more.
+EXPECTED_REPLY_TOKENS = 16_384
+
+
+def expected_output(client: Any, limit: int | None) -> int | None:
+    """What to ask the shared hosted route for when the caller named no limit.
+
+    OpenAI's rate limits count the output a request may write, and so does the hosted gateway
+    before it admits one, for all its users together: a request for a model's whole ceiling
+    takes the room of many. Once a reply is cut off here, later requests ask for all of it.
+    """
+    if (
+        limit is None
+        or getattr(client, "provider_key", None) != "alysis"
+        or client.model == getattr(client, "_full_output_model", None)
+    ):
+        return limit
+    return min(limit, EXPECTED_REPLY_TOKENS)
+
+
+def allow_full_output(client: Any) -> None:
+    client._full_output_model = client.model
+
+
 def planned_output_limit(client: Any, model: str, *, stream: bool = True) -> int | None:
     """A smaller allowance known before a hosted request, scoped to this client's model."""
     if getattr(client, "provider_key", None) != "alysis" or client.model != model:

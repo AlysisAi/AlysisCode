@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import contextlib
 import gzip
 import json
 import os
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -28,14 +30,18 @@ from alysis_code.mcp.oauth import (
     McpOAuthAuthRequiredError,
     McpOAuthInsufficientScopeError,
     McpOAuthReLoginRequired,
+    refresh_access_token,
 )
 from alysis_code.mcp.oauth_store import (
     McpOAuthTokenRecord,
+    delete_oauth_token_record,
     load_oauth_token_record,
+    oauth_refresh_lock,
     save_oauth_token_record,
 )
 from alysis_code.mcp.transport_http import (
     McpHttpTransportAuthRequiredError,
+    McpHttpTransportError,
     McpHttpTransportProtocolError,
     McpHttpTransportRemoteError,
     McpHttpTransportTimeoutError,
@@ -3155,6 +3161,256 @@ def test_http_client_oauth_refresh_failure_clears_tokens_and_requires_relogin(
     assert load_oauth_token_record("alpha") is None
 
 
+def _refresh_client(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    oauth_fixture_server,
+    *,
+    oauth: dict[str, object] | None = None,
+    server_overrides: dict[str, object] | None = None,
+) -> tuple[McpHttpClient, _ThreadedMcpHttpServer]:
+    """A client whose server takes any bearer token, so only the refresh decides the outcome."""
+
+    def handler(_server: _ThreadedMcpHttpServer, request: _RecordedRequest) -> _ResponseSpec:
+        if request.method == "DELETE":
+            return _empty_response(status=204)
+        method = str(request.json().get("method") or "")
+        if method == "initialize":
+            return _json_response(_jsonrpc_response(request, _initialize_result()))
+        if method == "notifications/initialized":
+            return _empty_response()
+        assert method == "tools/list"
+        return _json_response(_jsonrpc_response(request, {"tools": _tools_payload()}))
+
+    server = _ThreadedMcpHttpServer(handler=handler)
+    client = _client(
+        tmp_path,
+        monkeypatch,
+        server,
+        server_overrides={
+            "oauth": {
+                "client_id": "test-client",
+                "authorization_server_url": oauth_fixture_server.authorization_server_url,
+                **(oauth or {}),
+            },
+            **(server_overrides or {}),
+        },
+    )
+    return client, server
+
+
+@pytest.mark.parametrize("outage", ["token_503", "token_429", "metadata"])
+def test_http_client_oauth_temporary_refresh_failure_keeps_the_sign_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, oauth_fixture_server, outage: str
+) -> None:
+    client, server = _refresh_client(tmp_path, monkeypatch, oauth_fixture_server)
+    expired = _oauth_record(
+        access_token="expired", refresh_token="test_refresh", expires_delta_s=-9
+    )
+    save_oauth_token_record("alpha", _oauth_record(access_token="first", refresh_token=None))
+    client.ensure_initialized()
+    save_oauth_token_record("alpha", expired)
+    if outage == "metadata":
+        oauth_fixture_server.authorization_metadata_override = {}
+    else:
+        oauth_fixture_server.refresh_response_status = int(outage.removeprefix("token_"))
+        oauth_fixture_server.refresh_response_override = {"error": "temporarily_unavailable"}
+    try:
+        with pytest.raises(McpHttpTransportError, match="The sign-in is kept") as exc_info:
+            client.list_tools()
+        assert "auth login" not in str(exc_info.value)
+        assert load_oauth_token_record("alpha") == expired
+
+        oauth_fixture_server.authorization_metadata_override = None
+        oauth_fixture_server.refresh_response_status = 200
+        oauth_fixture_server.refresh_response_override = None
+        assert [tool.name for tool in client.list_tools()] == ["alpha-tool"]
+    finally:
+        client.close()
+        server.close()
+
+
+@pytest.mark.parametrize("status", [200, 400])
+def test_http_client_oauth_refused_refresh_asks_for_a_new_sign_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, oauth_fixture_server, status: int
+) -> None:
+    client, server = _refresh_client(tmp_path, monkeypatch, oauth_fixture_server)
+    save_oauth_token_record(
+        "alpha",
+        _oauth_record(access_token="expired", refresh_token="test_refresh", expires_delta_s=-9),
+    )
+    oauth_fixture_server.refresh_response_status = status
+    oauth_fixture_server.refresh_response_override = {"error": "bad_refresh_token"}
+    try:
+        with pytest.raises(McpOAuthReLoginRequired, match="mcp auth login alpha"):
+            client.list_tools()
+    finally:
+        client.close()
+        server.close()
+
+
+@pytest.mark.parametrize("change", ["signed_out", "other_account"])
+def test_http_client_oauth_refresh_never_brings_back_a_replaced_sign_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, oauth_fixture_server, change: str
+) -> None:
+    client, server = _refresh_client(tmp_path, monkeypatch, oauth_fixture_server)
+    save_oauth_token_record(
+        "alpha",
+        _oauth_record(access_token="expired", refresh_token="test_refresh", expires_delta_s=-9),
+    )
+    other = _oauth_record(access_token="other-account", refresh_token="other-refresh")
+
+    def _refresh_while_the_person_acts(**kwargs: Any) -> McpOAuthTokenRecord:
+        refreshed = refresh_access_token(**kwargs)
+        if change == "signed_out":
+            delete_oauth_token_record("alpha")
+        else:
+            save_oauth_token_record("alpha", other)
+        return refreshed
+
+    monkeypatch.setattr(
+        "alysis_code.mcp.transport_http.refresh_access_token", _refresh_while_the_person_acts
+    )
+    try:
+        if change == "signed_out":
+            with pytest.raises(McpOAuthAuthRequiredError, match="sign-in was removed"):
+                client.list_tools()
+            assert load_oauth_token_record("alpha") is None
+        else:
+            client.list_tools()
+            assert load_oauth_token_record("alpha") == other
+            assert server.requests[0].headers["authorization"] == "Bearer other-account"
+    finally:
+        client.close()
+        server.close()
+
+
+def test_http_client_oauth_chats_that_expire_together_refresh_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, oauth_fixture_server
+) -> None:
+    first, server = _refresh_client(tmp_path, monkeypatch, oauth_fixture_server)
+    second = McpHttpClient(server=first.server, workspace_root=tmp_path)
+    save_oauth_token_record(
+        "alpha",
+        _oauth_record(access_token="expired", refresh_token="test_refresh", expires_delta_s=-9),
+    )
+    meeting = threading.Barrier(2)
+
+    def _refresh_together(**kwargs: Any) -> McpOAuthTokenRecord:
+        # Two refreshes that overlap meet here; a single one goes on alone.
+        with contextlib.suppress(threading.BrokenBarrierError):
+            meeting.wait(timeout=0.5)
+        return refresh_access_token(**kwargs)
+
+    monkeypatch.setattr("alysis_code.mcp.transport_http.refresh_access_token", _refresh_together)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = [pool.submit(client.list_tools) for client in (first, second)]
+            assert [len(result.result(timeout=20)) for result in results] == [1, 1]
+    finally:
+        first.close()
+        second.close()
+        server.close()
+    assert len(oauth_fixture_server.token_requests) == 1
+
+
+def test_http_client_oauth_does_not_wait_forever_for_another_chats_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, oauth_fixture_server
+) -> None:
+    client, server = _refresh_client(
+        tmp_path, monkeypatch, oauth_fixture_server, server_overrides={"call_timeout_s": 0.3}
+    )
+    expired = _oauth_record(
+        access_token="expired", refresh_token="test_refresh", expires_delta_s=-9
+    )
+    save_oauth_token_record("alpha", expired)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with oauth_refresh_lock("alpha", timeout_s=1):  # A chat that is stuck renewing it.
+                waiting = pool.submit(client.list_tools)
+                with pytest.raises(McpHttpTransportError, match="It is kept"):
+                    waiting.result(timeout=10)
+        assert load_oauth_token_record("alpha") == expired
+    finally:
+        client.close()
+        server.close()
+
+
+def test_http_client_oauth_late_401_leaves_a_newer_sign_in_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, oauth_fixture_server
+) -> None:
+    newer = _oauth_record(access_token="newer", refresh_token=None)
+
+    def handler(_server: _ThreadedMcpHttpServer, request: _RecordedRequest) -> _ResponseSpec:
+        if request.headers["authorization"] != "Bearer newer":
+            save_oauth_token_record("alpha", newer)
+            return _ResponseSpec(status=401, headers={}, body=b"")
+        method = str(request.json().get("method") or "")
+        if method == "initialize":
+            return _json_response(_jsonrpc_response(request, _initialize_result()))
+        if method == "tools/list":
+            return _json_response(_jsonrpc_response(request, {"tools": _tools_payload()}))
+        return _empty_response()
+
+    server = _ThreadedMcpHttpServer(handler=handler)
+    client = _client(
+        tmp_path, monkeypatch, server, server_overrides={"oauth": {"client_id": "test-client"}}
+    )
+    save_oauth_token_record("alpha", _oauth_record(access_token="older", refresh_token=None))
+    try:
+        assert len(client.list_tools()) == 1
+    finally:
+        client.close()
+        server.close()
+    assert load_oauth_token_record("alpha") == newer
+
+
+def test_http_client_oauth_refresh_works_when_the_person_granted_fewer_scopes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, oauth_fixture_server
+) -> None:
+    client, server = _refresh_client(
+        tmp_path, monkeypatch, oauth_fixture_server, oauth={"scopes": ["read", "write"]}
+    )
+    oauth_fixture_server.refreshable_scopes = {"read"}
+    save_oauth_token_record(
+        "alpha",
+        _oauth_record(
+            access_token="expired",
+            refresh_token="test_refresh",
+            expires_delta_s=-9,
+            scopes=("read",),
+        ),
+    )
+    try:
+        client.list_tools()
+    finally:
+        client.close()
+        server.close()
+    assert oauth_fixture_server.token_requests[-1]["scope"] == "read"
+    stored = load_oauth_token_record("alpha")
+    assert stored is not None and stored.granted_scopes == ("read",)
+
+
+def test_http_client_oauth_never_sends_a_sign_in_to_another_address(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, oauth_fixture_server
+) -> None:
+    client, server = _refresh_client(tmp_path, monkeypatch, oauth_fixture_server)
+    record = replace(
+        _oauth_record(access_token="earlier-server", refresh_token="test_refresh"),
+        resource="https://earlier.example.com/mcp",
+    )
+    save_oauth_token_record("alpha", record)
+    try:
+        with pytest.raises(McpOAuthAuthRequiredError, match="mcp auth login alpha"):
+            client.list_tools()
+    finally:
+        client.close()
+        server.close()
+    assert server.requests == []
+    assert oauth_fixture_server.token_requests == []
+    assert load_oauth_token_record("alpha") == record
+
+
 def test_http_client_oauth_missing_token_raises_auth_required_before_request(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, oauth_fixture_server
 ) -> None:
@@ -3183,8 +3439,28 @@ def test_http_client_oauth_missing_token_raises_auth_required_before_request(
         server.close()
 
 
+@pytest.mark.parametrize(
+    ("challenge", "next_step"),
+    [
+        ('Bearer error="insufficient_scope"', "Run 'alysis mcp auth login alpha' again."),
+        (
+            'Bearer error="insufficient_scope", scope="files:read files:write"',
+            "Add openid, files:read, files:write to 'scopes' in this server's oauth settings, then run "
+            "'alysis mcp auth login alpha' again.",
+        ),
+        (
+            "Bearer error=insufficient_scope, scope=files:write",
+            "Add openid, files:write to 'scopes' in this server's oauth settings, then run "
+            "'alysis mcp auth login alpha' again.",
+        ),
+    ],
+)
 def test_http_client_oauth_403_insufficient_scope_raises_typed_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, oauth_fixture_server
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    oauth_fixture_server,
+    challenge: str,
+    next_step: str,
 ) -> None:
     monkeypatch.setenv("ALYSIS_CONFIG_DIR", os.fspath(tmp_path / "cfg"))
     save_oauth_token_record(
@@ -3209,9 +3485,9 @@ def test_http_client_oauth_403_insufficient_scope_raises_typed_error(
                 status=403,
                 headers={
                     "Content-Type": "application/json",
-                    "WWW-Authenticate": 'Bearer error="insufficient_scope"',
+                    "WWW-Authenticate": challenge,
                 },
-                body=b'{"error":"insufficient_scope"}',
+                body=b"{}",
             )
         raise AssertionError(f"unexpected method: {method}")
 
@@ -3231,6 +3507,7 @@ def test_http_client_oauth_403_insufficient_scope_raises_typed_error(
         with pytest.raises(McpOAuthInsufficientScopeError) as exc_info:
             client.list_tools()
         assert "insufficient_scope" in str(exc_info.value)
+        assert str(exc_info.value).endswith(next_step)
     finally:
         client.close()
         server.close()

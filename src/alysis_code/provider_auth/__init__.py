@@ -1,4 +1,5 @@
 from .base import (
+    ProviderAccountMismatchError,
     ProviderAccountStatus,
     ProviderAuthAdapter,
     ProviderAuthError,
@@ -20,6 +21,7 @@ from .registry import (
 )
 
 __all__ = [
+    "ProviderAccountMismatchError",
     "ProviderAccountStatus",
     "ProviderAuthAdapter",
     "ProviderAuthConnection",

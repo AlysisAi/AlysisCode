@@ -16,12 +16,14 @@ from ...mcp.oauth import (
     discover_authorization_server_metadata,
     discover_authorization_server_metadata_from_url,
     discover_protected_resource_metadata,
+    is_token_for_server,
     resolve_requested_scopes,
 )
 from ...mcp.oauth_runtime import perform_authorization_code_login
 from ...mcp.oauth_store import (
     McpOAuthTokenStoreError,
     delete_oauth_token_record,
+    list_oauth_token_server_ids,
     load_oauth_token_record,
 )
 from ...mcp.person_approval import marked_read_tools, tool_server_approval
@@ -95,7 +97,7 @@ def _require_http_oauth_server_for_auth(
 
 def _format_mcp_oauth_timestamp(value: datetime | None) -> str:
     if value is None:
-        return "-"
+        return "not stated by the server"
     return value.astimezone(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
@@ -103,7 +105,7 @@ def _mcp_oauth_expiry_summary(record: Any | None) -> str:
     if record is None:
         return "-"
     expires_text = _format_mcp_oauth_timestamp(record.expires_at)
-    if record.expires_at <= datetime.now(UTC):
+    if record.expires_at is not None and record.expires_at <= datetime.now(UTC):
         return f"expired ({expires_text})"
     return expires_text
 
@@ -145,6 +147,8 @@ def _build_mcp_auth_status_rows(
         token_record = None
         if server.transport == "http" and server.oauth is not None:
             token_record = load_oauth_token_record(server.id)
+            if token_record is not None and not is_token_for_server(token_record, server.url or ""):
+                token_record = None
         rows.append(
             {
                 "server_id": server.id,
@@ -487,7 +491,9 @@ def mcp_auth_login(
             )
         requested_scopes = resolve_requested_scopes(
             configured_scopes=configured_scopes,
-            challenge_scope=None,
+            challenge_scope=(
+                protected_metadata.challenge_scope if protected_metadata is not None else None
+            ),
             metadata_scopes_supported=(
                 protected_metadata.scopes_supported if protected_metadata is not None else None
             ),
@@ -502,7 +508,10 @@ def mcp_auth_login(
             scopes=requested_scopes,
             redirect_host=server.oauth.redirect_host,
             redirect_port=server.oauth.redirect_port,
-            output_write=lambda message: console.print(message, highlight=False),
+            # A line break inside the address would cut a click or a copy short.
+            output_write=lambda message: console.print(
+                message, highlight=False, markup=False, soft_wrap=True
+            ),
         )
         scopes_text = (
             ", ".join(result.token_record.granted_scopes)
@@ -546,15 +555,20 @@ def mcp_auth_logout(
     console = _console()
     try:
         resolved_config = _manual_mcp_resolved_config_for_path(path=path)
-        server = _require_http_oauth_server_for_auth(
-            server=_resolve_mcp_server_by_id(resolved_config=resolved_config, server_id=server_id),
-            command_name="logout",
-        )
-        removed = delete_oauth_token_record(server.id)
+        stored_id = server_id.strip().lower()
+        # A sign-in outlives its server's settings, and must stay removable after them.
+        if stored_id not in list_oauth_token_server_ids():
+            stored_id = _require_http_oauth_server_for_auth(
+                server=_resolve_mcp_server_by_id(
+                    resolved_config=resolved_config, server_id=server_id
+                ),
+                command_name="logout",
+            ).id
+        removed = delete_oauth_token_record(stored_id)
         if removed:
-            console.print(f"Cleared stored OAuth tokens for MCP server '{server.id}'.")
+            console.print(f"Cleared stored OAuth tokens for MCP server '{stored_id}'.")
             return
-        console.print(f"No stored OAuth tokens found for MCP server '{server.id}'.")
+        console.print(f"No stored OAuth tokens found for MCP server '{stored_id}'.")
     except (ConfigError, McpOAuthTokenStoreError, typer.BadParameter) as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1) from exc

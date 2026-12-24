@@ -15,6 +15,7 @@ from alysis_code.ide.event_stream import EventContext, ProtocolEventSurface
 from alysis_code.llm.openai_compat import LLMResponse
 from alysis_code.llm.types import ToolCall
 from alysis_code.mcp.manager import _sanitize_alias_part
+from alysis_code.owls_failures import ErrorCause
 from alysis_code.person_request import own_computer_grant
 
 PROFILE = OwlProfile("main", "Alysis Owl", general_assistant=True)
@@ -148,6 +149,34 @@ def test_a_confirmed_mail_step_keeps_the_owls_reply(tool, kind, _arguments):
     end = _turn_end(tool, {"kind": kind})
     assert end["type"] == "turn.done"
     assert end["summary"] == ANSWER
+
+
+@pytest.mark.parametrize(
+    ("tool", "kind", "done"),
+    [
+        ("EMAIL_SEND_MESSAGE", "messageSent", "Sent the email"),
+        ("EMAIL_SAVE_DRAFT", "draftSaved", "Saved the email draft"),
+        ("EMAIL_MOVE_MESSAGES", "messagesMoved", "Moved the email"),
+        ("EMAIL_CHANGE_ADDRESS", "addressChanged", "Changed the email address"),
+    ],
+)
+def test_a_turn_that_ends_early_names_what_the_app_confirmed(tool, kind, done):
+    # The model got too busy to go on after the step: the person still learns that the mail went
+    # out. A step nobody confirmed keeps its general name.
+    for receipt, said in (({"kind": kind}, done), (None, "Checked the next part")):
+        frames = []
+        name = f"mcp__email__{tool}"
+        turn = OwlTurnStream(("turn", "owl"), frames.append, guarded=True)
+        turn.start_step({"call_id": "mail", "name": name, "mcp_tool": name})
+        if receipt is not None:
+            turn.host_receipts["mail"] = receipt
+        turn.finish_step({"call_id": "mail", "success": True})
+        turn.fail(ErrorCause.PROVIDER_RATE_LIMITED)
+        end = frames[-1]["event"]
+        read = f"{end['reason']} {end.get('unchanged', '')}".strip()
+        assert read.endswith(f"{said} before this ended.")
+        # Trying again would send it twice, so it's offered only when nothing went out.
+        assert end.get("retryable", False) is (receipt is None)
 
 
 @pytest.mark.parametrize(("tool", "_kind", "_arguments"), STEPS)

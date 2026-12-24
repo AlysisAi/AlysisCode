@@ -7,6 +7,7 @@ from typing import Any
 from ..runtime_kind import RuntimeKind, normalize_runtime_kind
 from .models import ResolvedMcpServer, RootsMode
 from .server_requests import (
+    PING_METHOD,
     McpInvalidServerRequestParamsError,
     McpServerRequestContext,
     McpServerRequestHandler,
@@ -91,6 +92,8 @@ class McpRootsRequestHandler(McpServerRequestHandler):
         params: Any | None,
     ) -> dict[str, Any]:
         del request_id
+        if method == PING_METHOD:
+            return {}
         if method != "roots/list":
             raise McpUnsupportedServerRequestError(method=method)
         if params is not None and not isinstance(params, dict):

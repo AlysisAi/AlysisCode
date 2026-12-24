@@ -29,6 +29,7 @@ def install_hooks(tmp_path, monkeypatch, platform, suffix):
         patch.setattr(install_mod.sys, "executable", "C:/Python Directory/python.exe")
         install_mod._install_hooks(
             manifest=manifest,
+            commit="a" * 40,
             staging_root=staging,
             repo_root=tmp_path,
             project=False,

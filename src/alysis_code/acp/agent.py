@@ -14,6 +14,8 @@ session/prompt                        chat.send; the reply waits for the job to 
 session/update (agent -> host)        message, reasoning and tool events
 session/request_permission (a -> h)   an approval prompt; the answer goes to approval.respond
 session/cancel                        session.cancel for the running job
+session/close {sessionId}             session.close, after the running job was cancelled; the process
+                                      stays for its other sessions and its next one
 session/set_mode                      session.setMode (default = review, auto, read_only)
 session/set_config_option             "mode": session.setMode; "model": session.setModel
 
@@ -41,7 +43,7 @@ from collections.abc import Callable, Mapping
 from contextlib import redirect_stdout, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from functools import cached_property
+from functools import cached_property, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TextIO
 
@@ -92,6 +94,7 @@ if TYPE_CHECKING:
     from .owl_decisions import OwlQuestions
     from .owl_files import OwlFileTools
     from .owl_first_run import OwlFirstRun
+    from .owl_permission_rules import PermissionRules
     from .owl_turn import OwlTurnStream
     from .updates import SessionUpdates
 
@@ -132,6 +135,8 @@ MODES: tuple[dict[str, str], ...] = (
     },
     {"id": "read_only", "name": "Read only", "description": "Looks, never changes anything."},
 )
+# How long session/close waits for a cancelled turn to end before it says the session still works.
+_CLOSE_WAIT_SECONDS = 10.0
 _ENGINE_MODES = {"default": "review", "auto": "auto", "read_only": "readonly"}
 
 
@@ -228,6 +233,26 @@ class _PermissionRequest:
     payload: dict[str, Any]
     typed: bool = False
     consent_key: str | None = None
+    # The action a standing choice of the host's may cover (owl_permissions.py).
+    permission: dict[str, Any] | None = None
+    # The step's exact inputs, with secrets taken out.
+    arguments: dict[str, Any] = field(default_factory=dict)
+    # The session the host was asked in: a background worker asks in its owl's.
+    asked_in: str = ""
+
+    @property
+    def remembers(self) -> bool:
+        """Whether "Don't ask again" on the card can be kept, here or by the host."""
+        return bool(self.consent_key) or bool(
+            self.permission and not self.permission.get("irreversible")
+        )
+
+    @property
+    def full_access_covers(self) -> bool:
+        """Whether Full access lets this step run without asking."""
+        if (self.payload.get("metadata") or {}).get("always_ask_person") is not True:
+            return True
+        return bool(self.permission and not self.permission.get("irreversible"))
 
 
 class _BridgeOutput(io.TextIOBase):
@@ -397,6 +422,7 @@ class AcpAgent:
         self._permissions: dict[str, _PermissionRequest] = {}
         self._permissions_lock = threading.Lock()
         self._connection_starts = threading.BoundedSemaphore(4)
+        self._rule_checks = threading.BoundedSemaphore(8)
         self._session_servers: dict[str, tuple[Any, ...]] = {}
         self._session_instructions: dict[str, str] = {}
         self._session_owl_profiles: dict[str, OwlProfile] = {}
@@ -513,6 +539,10 @@ class AcpAgent:
                     and params["command"].get("type") == "connect.start"
                 ):
                     self._start_owl_connection(message["id"], params)
+                elif method == "_alysis/permissions/check":
+                    self._start_rule_check(message["id"], params)
+                elif method == "session/close":
+                    self._start_close(message["id"], params)
                 else:
                     self._answer_request(message["id"], method, params)
             else:
@@ -534,6 +564,45 @@ class AcpAgent:
 
         threading.Thread(target=start, name="alysis-acp-connect", daemon=True).start()
 
+    def _start_rule_check(self, request_id: Any, params: Any) -> None:
+        # A model reads the rules. ACP must still receive Stop and the person's answer meanwhile.
+        if not self._rule_checks.acquire(blocking=False):
+            self._send_error(request_id, INTERNAL_ERROR, "Too many rules are being checked.")
+            return
+
+        def check() -> None:
+            try:
+                self._answer_request(request_id, "_alysis/permissions/check", params)
+            finally:
+                self._rule_checks.release()
+
+        threading.Thread(target=check, name="alysis-acp-rules", daemon=True).start()
+
+    def _check_rules(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Which of the person's own-word rules cover the step of a request that is still open."""
+        from ..agent.approval_rules import RuleReader
+        from .owl_permission_rules import check_request, step_of
+
+        try:
+            rules, context = check_request(params)
+        except ValueError as error:
+            raise invalid_params(str(error)) from None
+        session = self._session_or_none(params.get("sessionId"))
+        identifier = params.get("approvalId")
+        with self._permissions_lock:
+            request = self._permissions.get(identifier) if isinstance(identifier, str) else None
+        engine = (
+            self._owl_activity.engine_sessions.get(session.session_id)
+            if session is not None
+            else None
+        )
+        if engine is None or request is None or request.asked_in != session.session_id:
+            raise invalid_params("That request is no longer open.")
+        reader = RuleReader()
+        reader.bind(engine)
+        step = step_of(request.payload, request.permission, request.arguments)
+        return {"matches": reader.matches(rules, step, context)}
+
     def _answer_request(self, request_id: Any, method: str, params: Any) -> None:
         params = params if isinstance(params, dict) else {}
         handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
@@ -541,11 +610,13 @@ class AcpAgent:
             "authenticate": lambda _params: {},
             "session/new": self._new_session,
             "session/load": self._load_session,
+            "session/close": self._close_session,
             "session/set_mode": self._set_mode,
             "session/set_config_option": self._set_config_option,
             "session/set_model": self._set_model,
             "_alysis/owls/command": self._owl_command,
             "_alysis/owls/correct": self._owl_correct,
+            "_alysis/permissions/check": self._check_rules,
         }
         try:
             if method == "session/prompt":
@@ -749,11 +820,10 @@ class AcpAgent:
                 request = self._permissions.get(identifier)
             if request is None or choice not in ("allowOnce", "alwaysAllow", "fullAccess", "deny"):
                 return {"accepted": False}
-            if choice == "alwaysAllow" and not request.consent_key:
+            if choice == "alwaysAllow" and not request.remembers:
                 return {"accepted": False}
-            if choice == "fullAccess" and (
-                not owl.full_access_choice
-                or (request.payload.get("metadata") or {}).get("always_ask_person") is True
+            if choice == "fullAccess" and not (
+                owl.full_access_choice and request.full_access_covers
             ):
                 return {"accepted": False}
             if choice == "deny":
@@ -768,16 +838,17 @@ class AcpAgent:
                 result = self._respond_permission(request, allow=True, for_session=False)
                 if result.get("status") != "applied" or result.get("allow") is not True:
                     return {"accepted": False}
-                saved = (
-                    choice == "alwaysAllow"
-                    and request.consent_key
-                    and _owl_consent().save(request.consent_key)
+                # A host that keeps the choices itself saved this one before sending it.
+                saved = choice == "alwaysAllow" and (
+                    owl.permissions
+                    or bool(request.consent_key and _owl_consent().save(request.consent_key))
                 )
                 owl.resolve(
                     identifier, "saved" if saved else "allowed", "Saved" if saved else "Allowed"
                 )
-                if choice == "fullAccess":
-                    # The host switched the owl to Full access before sending this.
+                if choice == "fullAccess" and not owl.permissions:
+                    # The host switched the owl to Full access before sending this. One that keeps
+                    # the choices itself answers the rest of the turn's cards the same way.
                     owl.full_access = True
                 call_id = request.payload.get("tool_call_id")
                 if isinstance(call_id, str):
@@ -862,6 +933,7 @@ class AcpAgent:
             "authMethods": [],
             "agentCapabilities": {
                 "loadSession": True,
+                "sessionCapabilities": {"close": {}},
                 "promptCapabilities": {"image": True, "audio": False, "embeddedContext": True},
                 "mcpCapabilities": {"http": True, "sse": False},
                 # How much MCP tool schema a session sends with every request, so a host can share
@@ -897,6 +969,12 @@ class AcpAgent:
                 # it asks every time. With owlTurn.fullAccess 1 the host shows Full access on a
                 # card: approval.requested says fullAccessAllows, and approval.decide "fullAccess"
                 # allows the step and the rest of the turn as Full access would.
+                # owlPermissions: with owlTurn.permissions 1 the host keeps the person's standing
+                # choices ("Don't ask again") and answers their cards itself: approval.requested
+                # names the action a choice may cover (permission), and the engine saves none.
+                # owlPermissionRules: session/prompt takes _meta.alysis.permissionRules, what the
+                # person wants to be asked about, and _alysis/permissions/check says which rules in
+                # their own words cover an open request (owl_permission_rules.py).
                 # session/load reopens a saved session by its id with the setup the load sends
                 # (as session/new takes it) and the conversation the engine kept, summaries
                 # included; _meta.alysis.replay false skips replaying it. contextUsage: after each model call the host gets usage_update with
@@ -950,6 +1028,8 @@ class AcpAgent:
                         "owlLinkNotice": 1,
                         "owlHeldDrafts": 1,
                         "owlFullAccess": 1,
+                        "owlPermissions": 1,
+                        "owlPermissionRules": 1,
                         "aiSources": True,
                     }
                 },
@@ -1360,7 +1440,7 @@ class AcpAgent:
                 INTERNAL_ERROR, "The saved conversation could not be opened again."
             ) from None
 
-    def _retire(self, session: _Session, *, keep_workers=False) -> None:
+    def _retire(self, session: _Session, *, keep_workers=False, must_end=False) -> None:
         """Close a live session of this process so it can be opened again from what was saved."""
         with session.lock:
             if session.prompt is not None:
@@ -1370,8 +1450,38 @@ class AcpAgent:
             with self._sessions_lock:
                 self._sessions.pop(session.session_id, None)
                 self._owl_activity.engine_sessions.pop(session.session_id, None)
-        with suppress(BridgeError):
+        try:
             self._call("session.close", {"session_id": session.session_id})
+        except BridgeError:
+            if must_end:
+                raise
+
+    def _start_close(self, request_id: Any, params: Any) -> None:
+        """Answer session/close once what the session runs has ended, still taking other messages."""
+        session = (
+            self._session_or_none(params.get("sessionId")) if isinstance(params, dict) else None
+        )
+        if session is None or session.prompt is None:
+            self._answer_request(request_id, "session/close", params)
+            return
+        self._take_notification("session/cancel", {"sessionId": session.session_id})
+
+        def close() -> None:
+            deadline = time.monotonic() + _CLOSE_WAIT_SECONDS
+            while session.prompt is not None and time.monotonic() < deadline:
+                if self._closed.wait(self._job_poll_seconds):
+                    return
+            self._answer_request(request_id, "session/close", params)
+
+        threading.Thread(target=close, name="alysis-acp-close", daemon=True).start()
+
+    def _close_session(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Free a session the host is done with; the process stays for its others and its next one.
+
+        A session the engine could not end is an error, so the host doesn't build on this process.
+        """
+        self._retire(self._session(params.get("sessionId")), must_end=True)
+        return {}
 
     def _set_mode(self, params: dict[str, Any]) -> dict[str, Any]:
         self._switch_mode(self._session(params.get("sessionId")), params.get("modeId"))
@@ -1515,6 +1625,8 @@ class AcpAgent:
             owl.decisions = turn_meta.get("decisionCards") == 1
             owl.full_access_choice = owl.decisions and turn_meta.get("fullAccess") == 1
             owl.full_access = params["_meta"]["alysis"].get("approvalLevel") == "full"
+            permissions_version = turn_meta.get("permissions")
+            owl.permissions = type(permissions_version) is int and permissions_version == 1
             page_version = turn_meta.get("pageFailure")
             owl.page_failure = type(page_version) is int and page_version == 1
             status_version = turn_meta.get("foregroundStatus")
@@ -1524,6 +1636,7 @@ class AcpAgent:
             owl.chat_messages = owl.guarded and type(chat_version) is int and chat_version == 1
             owl.requires_opening = owl.guarded or owl.decisions
             owl.routine = owl.guarded and _host_says(params, "owlRoutine")
+            owl.routine_event = owl.routine and _host_says(params, "owlRoutineEvent")
             if owl.guarded:
                 owl.private_values.update((identity[0], session.session_id))
                 if session.owl_profile is not None and (
@@ -1603,6 +1716,8 @@ class AcpAgent:
         # The built-in servers the host runs itself, named on every prompt: whose they are, so
         # their tools follow the approval level whoever started the turn (person_request.py).
         host_servers = _host_servers(params.get("_meta"))
+        # What the person wants to be asked about, whoever started the turn.
+        rules = _permission_rules(params.get("_meta"))
         coordination = bool(
             owl
             and owl.guarded
@@ -1657,8 +1772,11 @@ class AcpAgent:
                         raise invalid_params(str(error)) from None
             finally:
                 if owl is not None and session.choice is not None:
+                    from ..ai_sources import higher_plan_allows_more
+
                     source = session.choice.source
                     owl.model_route = source.kind
+                    owl.higher_plan = partial(higher_plan_allows_more, source)
                     owl.model_profile = source.profile
                     provider = (
                         source.name.removesuffix(" subscription")
@@ -1678,6 +1796,8 @@ class AcpAgent:
                 raise invalid_params("The lead owl is unavailable for this review.")
             can_connect = bool(owl and owl.decisions and not owl.routine and not coordination)
             if engine is not None:
+                engine.person_asks_first = rules.asks_first if rules else None
+                engine.person_ask_rules = rules.ask_rules if rules else None
                 engine.owl_investigation = investigation
                 engine.owl_coordination = coordination or investigation
                 engine.owl_chat_messages = bool(
@@ -1807,6 +1927,8 @@ class AcpAgent:
                     send["message"] = "\n\n".join(part for part in (prompt.text, note) if part)
             if attachment_note:
                 send.setdefault("host_context", []).append(attachment_note)
+            if rules and (note := rules.note()):
+                send.setdefault("host_context", []).append(note)
             attachment_history = ""
             if session.owl_profile and (saved or prompt.attachments):
                 from .owl_files import attachment_reference
@@ -2221,6 +2343,8 @@ class AcpAgent:
                     )
                 if event_type == "provider_request_phase":
                     self._model_status(session, prompt, payload)
+                elif event_type == "owl_model_retry":
+                    self._model_retry(session, prompt, payload)
                 for update in session.updates.updates(event_type, payload, skip_prelude=True):
                     self._owl_activity.update(worker, update, tool_name=payload.get("name"))
             if event_type not in _STREAMING_EVENTS:
@@ -2408,6 +2532,8 @@ class AcpAgent:
                 if owl is not None:
                     if event_type == "provider_request_phase":
                         self._model_status(session, prompt, payload)
+                    elif event_type == "owl_model_retry":
+                        self._model_retry(session, prompt, payload)
                     self._owl_update(owl, event_type, payload, updates)
                     if (
                         event_type == "tool_call_started"
@@ -2441,7 +2567,8 @@ class AcpAgent:
     def _ask_permission(
         self, session: _Session, payload: dict[str, Any], *, visible_session=None, worker=None
     ) -> None:
-        from .owl_decisions import approval_card
+        from .owl_decisions import approval_arguments, approval_card
+        from .owl_permissions import permission_label
         from .owl_turn import _public_text
         from .updates import permission_tool_call
 
@@ -2465,8 +2592,48 @@ class AcpAgent:
         prompt = session.prompt
         owl = prompt.owl if prompt is not None else None
         typed = owl is not None and owl.decisions
-        grant = consent_key(owl.identity[1], payload) if typed else None
-        request = _PermissionRequest(session.session_id, dict(payload), typed, grant)
+        tool_call = permission_tool_call(payload, known=known, workspace=session.workspace)
+        # A host that keeps the person's standing choices itself is asked every time and answers
+        # from them; nothing is remembered here that its settings could not show.
+        grant = consent_key(owl.identity[1], payload) if typed and not owl.permissions else None
+        arguments = approval_arguments(payload, tool_call)
+        permission = (
+            permission_label(owl.identity[1], payload, arguments)
+            if owl is not None and owl.permissions
+            else None
+        )
+        request = _PermissionRequest(
+            session.session_id,
+            dict(payload),
+            typed,
+            grant,
+            permission,
+            arguments,
+            asked_in=(visible_session or session).session_id,
+        )
+        if owl is not None and owl.permissions and not typed:
+            # A turn without decision cards (a room's) asks with the plain request, which carries
+            # what a card would, for the host's own choices.
+            tool_call["_meta"] = {
+                "alysis": {
+                    **(tool_call.get("_meta") or {}).get("alysis", {}),
+                    "fullAccessAllows": request.full_access_covers,
+                    **({"permission": permission} if permission else {}),
+                }
+            }
+            # The host reads what the step would do, also when its event was cut short.
+            if permission and arguments:
+                tool_call.setdefault("rawInput", arguments)
+        if not typed and (owl is not None or worker is not None):
+            # The host draws this request itself, so it gets what a decision card would say.
+            tool_call["_meta"] = {
+                "alysis": {
+                    **(tool_call.get("_meta") or {}).get("alysis", {}),
+                    "card": approval_card(
+                        payload, tool_call, owl_names=owl.owl_names if owl is not None else None
+                    ),
+                }
+            }
         asks_every_time = metadata.get("always_ask_person") is True
         if (typed and owl.full_access and not asks_every_time) or (
             grant and _owl_consent().contains(grant)
@@ -2479,7 +2646,6 @@ class AcpAgent:
                     return
         with self._permissions_lock:
             self._permissions[request_id] = request
-        tool_call = permission_tool_call(payload, known=known, workspace=session.workspace)
         if owl is not None:
             owl.approval_id = request_id
             owl.state("waiting")
@@ -2497,12 +2663,13 @@ class AcpAgent:
             owl.emit(
                 "approval.requested",
                 approvalId=request_id,
-                canAlwaysAllow=bool(grant and fields["intent"] != "destructive"),
+                canAlwaysAllow=typed and request.remembers and fields["intent"] != "destructive",
                 **(
-                    {"fullAccessAllows": typed and not asks_every_time}
+                    {"fullAccessAllows": typed and request.full_access_covers}
                     if owl.full_access_choice
                     else {}
                 ),
+                **({"permission": permission} if permission else {}),
                 expiresAt=payload.get("expires_at")
                 or datetime.fromtimestamp(time.time() + APPROVAL_TIMEOUT_S, UTC).isoformat(),
                 **fields,
@@ -2551,6 +2718,13 @@ class AcpAgent:
             wait.phase(phase["request_id"], phase["phase"], now)
         owl = prompt.owl
         ended = ended or prompt.cancel_requested or bool(owl and (owl.stalled or owl.stopped))
+        if wait.limit_passed(now) and not ended:
+            shown = owl or getattr(
+                self._owl_activity.workers.get(session.session_id), "presence", None
+            )
+            # Anything the turn did since has already replaced the notice.
+            if shown and shown.last_status and shown.last_status[-1]:
+                self._model_waits(session, owl)
         if owl:
             seconds = wait.elapsed_update(now, ended=ended)
             if seconds:
@@ -2568,6 +2742,28 @@ class AcpAgent:
                     else worker.presence.coded("idle", "idle"),
                 )
 
+    def _model_retry(self, session: _Session, prompt: _Prompt, payload: Mapping[str, Any]) -> None:
+        """The model's provider asked for a pause. Say so when it is the account's own limit."""
+        source = session.choice.source if session.choice else None
+        limit = prompt.model_wait.request_limit(payload, source, time.monotonic())
+        if prompt.owl:
+            prompt.owl.model_retry(limit)
+        else:
+            self._model_waits(session, None, limit)
+
+    def _model_waits(
+        self, session: _Session, owl: OwlTurnStream | None, limit: dict[str, Any] | None = None
+    ) -> None:
+        if owl:
+            owl.state("working", "waiting_model", limit=limit)
+        elif worker := self._owl_activity.workers.get(session.session_id):
+            details = {"limit": limit} if limit else {}
+            self._owl_activity.worker_event(
+                worker,
+                "worker.presence",
+                presence=worker.presence.coded("working", "waiting_model", **details),
+            )
+
     def _check_job(self, session: _Session) -> None:
         from .owl_turn import STALL_SECONDS
 
@@ -2579,7 +2775,10 @@ class AcpAgent:
         except BridgeError:
             job = {"status": "failed", "error": "The turn's state is no longer available."}
         owl = prompt.owl
-        if job.get("status") not in FINAL_JOB_STATUSES and prompt.model_wait.request:
+        wait = prompt.model_wait
+        if job.get("status") not in FINAL_JOB_STATUSES and (
+            wait.request or wait.limit_until is not None
+        ):
             self._model_status(session, prompt)
         if (
             owl is not None
@@ -2883,8 +3082,6 @@ class AcpAgent:
                 self._owl_reply_update(owl, update)
         elif event_type == "owl_progress_note":
             owl.progress_note(payload)
-        elif event_type == "owl_model_retry":
-            owl.model_retry()
         elif event_type == "owl_file_receipt":
             owl.file_receipt(payload)
         elif event_type == "owl_tool_receipt":
@@ -3384,6 +3581,21 @@ def _host_servers(meta: Any) -> list[str] | None:
     except PersonRequestError as error:
         raise invalid_params(f"_meta.alysis.{error}") from None
     return list(value) if grant is not None else None
+
+
+def _permission_rules(meta: Any) -> PermissionRules | None:
+    """session/prompt's _meta.alysis.permissionRules: the person's own rules for what this owl asks
+    about, as the host keeps them. None when the host sends none."""
+    alysis = meta.get("alysis") if isinstance(meta, Mapping) else None
+    value = alysis.get("permissionRules") if isinstance(alysis, Mapping) else None
+    if value is None:
+        return None
+    from .owl_permission_rules import read_rules
+
+    try:
+        return read_rules(value)
+    except ValueError as error:
+        raise invalid_params(f"_meta.alysis.permissionRules: {error}") from None
 
 
 def _local_commands(meta: Any) -> bool:

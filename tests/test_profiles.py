@@ -1,11 +1,19 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
-from alysis_code.config import AppConfig, ConfigError, load_config, save_config
+from alysis_code.config import (
+    AppConfig,
+    ConfigError,
+    load_config,
+    resolve_llm_reasoning_effort,
+    save_config,
+    set_config_value,
+)
 from alysis_code.llm.cache_capabilities import (
     CACHE_STRATEGY_OPENAI_PROMPT_CACHE,
     OPENROUTER_SESSION_ID_FIELD,
@@ -237,6 +245,81 @@ def test_remove_only_profile_clears_active() -> None:
     remove_profile(cfg, "only")
 
     assert cfg.extra_fields.get("active_profile") is None
+
+
+def test_a_provider_added_after_the_last_was_removed_is_used() -> None:
+    cfg = AppConfig()
+    cfg.extra_fields = {"profiles": {}, "active_profile": ""}
+    for name in ("old", "new", "other"):
+        add_profile(
+            cfg,
+            ProfileSpec(
+                name=name, base_url=f"https://{name}.example/v1", default_model=f"{name}-model"
+            ),
+        )
+        if name == "old":
+            set_active_profile(cfg, "old")
+            remove_profile(cfg, "old")
+
+    assert get_active_profile(cfg).name == "new"
+    assert (cfg.base_url, cfg.model) == ("https://new.example/v1", "new-model")
+
+
+def _two_providers(first_effort: str | None, second_effort: str | None) -> AppConfig:
+    cfg = AppConfig()
+    cfg.extra_fields = {"profiles": {}, "active_profile": ""}
+    for name, effort in (("first", first_effort), ("second", second_effort)):
+        add_profile(
+            cfg,
+            ProfileSpec(
+                name=name,
+                base_url="https://example.com/v1",
+                default_model=f"{name}-model",
+                reasoning_effort=effort,
+            ),
+        )
+    set_active_profile(cfg, "first")
+    return cfg
+
+
+@pytest.mark.parametrize(
+    "leave",
+    [lambda cfg: set_active_profile(cfg, "second"), lambda cfg: remove_profile(cfg, "first")],
+)
+@pytest.mark.parametrize(
+    ("second_effort", "effort", "thinking"), [(None, None, None), ("low", "low", True)]
+)
+def test_reasoning_effort_stays_with_the_provider_it_was_chosen_for(
+    leave: Callable[[AppConfig], None], second_effort: str | None, effort: str, thinking: bool
+) -> None:
+    cfg = _two_providers("xhigh", second_effort)
+    assert (cfg.llm_reasoning_effort, cfg.llm_enable_thinking) == ("xhigh", True)
+    cfg.extra_fields["llm_thinking_label"] = "xhigh"  # Saved beside it by setup and /config.
+
+    leave(cfg)
+
+    assert get_active_profile(cfg).name == "second"
+    assert (cfg.llm_reasoning_effort, cfg.llm_enable_thinking) == (effort, thinking)
+    assert resolve_llm_reasoning_effort(cfg) == effort
+
+
+def test_effort_set_to_auto_replaces_the_one_saved_by_the_menu() -> None:
+    cfg = _two_providers("high", None)
+    cfg.extra_fields["llm_thinking_label"] = "high"
+    assert resolve_llm_reasoning_effort(cfg) == "high"
+
+    set_config_value(cfg, "llm_reasoning_effort", "auto")
+
+    assert resolve_llm_reasoning_effort(cfg) is None
+
+
+def test_effort_chosen_for_no_provider_in_particular_survives_a_switch() -> None:
+    cfg = _two_providers(None, None)
+    cfg.llm_reasoning_effort = "high"
+
+    set_active_profile(cfg, "second")
+
+    assert cfg.llm_reasoning_effort == "high"
 
 
 def test_get_active_profile_raises_if_none_configured() -> None:

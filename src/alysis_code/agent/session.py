@@ -629,6 +629,13 @@ class AgentSession:
     owl_turn_updates: bool = field(default=False, init=False, repr=False)
     owl_chat_messages: bool = field(default=False, init=False, repr=False)
     owl_link_notice: threading.Event | None = field(default=None, init=False, repr=False)
+    # What the person wants to be asked about in every approval mode, for a host that keeps their
+    # rules (acp/owl_permission_rules.py): a check of one request, and the rules in their own words
+    # that the reviewer of "Approve for me" reads with every action.
+    person_asks_first: Callable[[ApprovalRequest], bool] | None = field(
+        default=None, init=False, repr=False
+    )
+    person_ask_rules: list[dict[str, str]] | None = field(default=None, init=False, repr=False)
     owl_request_source: dict[str, str] | None = field(default=None, init=False, repr=False)
     owl_worker_review: OwlWorkerReview | None = field(default=None, init=False, repr=False)
     # False when the host runs the session's commands elsewhere (on a computer it supplies): the
@@ -898,7 +905,7 @@ class AgentSession:
             owl_retry = getattr(self.surface, "emit_owl_model_retry", None)
             if getattr(self, "owl_turn_updates", False) and callable(owl_retry):
                 if safe_payload["reason"] == "provider_throttled":
-                    owl_retry()
+                    owl_retry(payload.get("request_limit"), safe_payload.get("delay_ms", 0) / 1000)
             set_activity = getattr(self.surface, "set_model_retry_activity", None)
             if callable(set_activity):
                 set_activity(safe_payload["attempt"])

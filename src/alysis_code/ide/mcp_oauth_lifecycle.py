@@ -158,6 +158,7 @@ class OAuthTokenSet:
     token_type: str = field(default="Bearer", repr=False)
     expires_at: float | None = None
     scopes: tuple[str, ...] = field(default_factory=tuple, repr=False)
+    resource: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.access_token, str) or not self.access_token.strip():
@@ -1425,7 +1426,8 @@ def _build_authorization_url(
             ("response_type", "code"),
             ("client_id", client_id),
             ("redirect_uri", redirect_uri),
-            ("scope", " ".join(scopes)),
+            # An empty scope is invalid; leaving it out asks for the server's default.
+            *([("scope", " ".join(scopes))] if scopes else []),
             ("state", state),
             ("nonce", nonce),
             ("code_challenge", code_challenge),

@@ -1,3 +1,5 @@
+import os
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -26,7 +28,11 @@ def test_private_browser_home_preserves_guarded_flags_and_does_not_inherit_envir
     PrivateBrowserLauncher(tmp_path).launch(spec)
     actual = captured[0]
     assert actual.arguments == spec.arguments
-    assert actual.environment == {"LANG": "C.UTF-8", "HOME": str(tmp_path)}
+    assert actual.environment == {
+        "LANG": "C.UTF-8",
+        "HOME": str(tmp_path),
+        "PATH": f"{tmp_path / 'browser-bin'}:/usr/bin:/bin",
+    }
     assert not any("ignore-certificate" in arg or "no-sandbox" in arg for arg in actual.arguments)
 
 
@@ -49,3 +55,35 @@ def test_owl_browser_requests_owner_language_with_existing_profile(
     assert launched.environment["LANG"] == launched.environment["LC_ALL"] == f"{locale}.UTF-8"
     assert launched.environment["LANGUAGE"] == locale
     assert launched.profile_dir == spec.profile_dir
+
+
+@pytest.mark.skipif(os.name != "posix", reason="an owl's computer runs Linux")
+@pytest.mark.parametrize("scheme", ["mailto", "zoommtg", "msteams", "itms-apps", "web+anything"])
+def test_owl_browser_is_the_app_for_every_address_so_it_never_offers_another(
+    monkeypatch, tmp_path, scheme
+):
+    """Chromium asks xdg-settings, found on its PATH, before it offers to open an app."""
+    monkeypatch.setattr(DefaultBrowserProcessLauncher, "launch", lambda self, spec: spec)
+    spec = BrowserLaunchSpec(tmp_path / "chrome", (), {}, tmp_path / "profile")
+    launcher = PrivateBrowserLauncher(tmp_path)
+    launcher.launch(spec)
+    environment = launcher.launch(spec).environment  # a restarted browser as well
+
+    def ask(*question):
+        return subprocess.run(
+            ["/usr/bin/env", "xdg-settings", *question],
+            env=environment,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    answer = ask("check", "default-url-scheme-handler", scheme, "google-chrome.desktop")
+    assert (answer.returncode, answer.stdout) == (0, "yes\n")
+    # Any other question gets no answer, and nothing is ever set.
+    for other in (
+        ("check", "default-web-browser", "google-chrome.desktop"),
+        ("set", "default-url-scheme-handler", scheme, "google-chrome.desktop"),
+    ):
+        answer = ask(*other)
+        assert answer.returncode != 0 and answer.stdout == ""

@@ -97,6 +97,61 @@ def test_a_step_the_computer_refused_before_acting_may_be_tried_again(tmp_path, 
     assert len(ran) == (2 if not_performed else 1)
 
 
+@pytest.mark.parametrize("acts_between", [True, False])
+def test_a_refused_step_may_be_tried_again_once_the_owl_did_something_else(tmp_path, acts_between):
+    """A host that answers "not yet" did nothing. Once the owl has done what was missing, the very
+    same call is a new one, however often it came too early; asked again with nothing done, it
+    stays held."""
+    session = _session(tmp_path, cfg=AppConfig(model="test-model").for_owl(), mode="auto")
+    session.owl_turn_updates = True
+    session.max_steps = 16
+    reports, presses = [], []
+
+    def answer(server: str, tool: str, refused: bool) -> dict[str, Any]:
+        result = {"server_id": server, "tool_name": tool, "is_error": refused, "content": []}
+        if refused:
+            result |= {"dispatched": False, "dispatch_state": "not_dispatched"}
+            result["content"] = [{"type": "text", "text": "Δεν είσαι ακόμα μέσα."}]
+        return result
+
+    def report(arguments: dict[str, Any]) -> dict[str, Any]:
+        reports.append(arguments)
+        return answer("agents", "report", len(reports) < 5)
+
+    def press(arguments: dict[str, Any]) -> dict[str, Any]:
+        presses.append(arguments)
+        return answer("computer", "browser_type", False)
+
+    _with_tool(session, press, OWN_COMPUTER)
+    session.tools["mcp__agents__report"] = ToolDef(
+        name="mcp__agents__report",
+        description="Say where you are.",
+        parameters={"type": "object", "properties": {"state": {"type": "string"}}},
+        metadata={"tool_type": "mcp", "mcp_server_id": "agents"},
+        run=report,
+    )
+    session.tool_list = [tool.as_openai_tool() for tool in session.tools.values()]
+    steps = []
+    for i in range(5):
+        steps.append(("mcp__agents__report", {"state": "in"}))
+        if acts_between:
+            steps.append((NAME, {"text": f"βήμα {i}", "source_id": f"p{i}"}))
+    session.client = _ScriptedClient(
+        [
+            LLMResponse(
+                content="", tool_calls=[ToolCall(id=f"c{i}", name=name, arguments=args)], raw={}
+            )
+            for i, (name, args) in enumerate(steps)
+        ]
+        + [LLMResponse(content="Έτοιμο.", tool_calls=[], raw={})]
+    )
+    try:
+        session.run_turn("Μπες στη συνάντηση.")
+    finally:
+        session.close()
+    assert len(reports) == (5 if acts_between else 3)
+
+
 @pytest.mark.parametrize("own_computer", [True, False])
 def test_the_same_typing_aimed_at_each_new_look_is_held_as_repeated(tmp_path, own_computer):
     session = _session(tmp_path, cfg=AppConfig(model="test-model").for_owl(), mode="auto")
@@ -414,7 +469,9 @@ def _held_note(client: _ScriptedClient) -> str:
         ("Βρες το ωράριο του Λούβρου.", "ωράριο Λούβρου"),
     ],
 )
-def test_a_held_look_is_told_only_that_nothing_was_done_since(tmp_path, request_text, query):
+def test_a_held_look_is_named_and_told_only_that_nothing_was_done_since(
+    tmp_path, request_text, query
+):
     session = _session(tmp_path, cfg=AppConfig(model="test-model").for_owl(), mode="auto")
     session.owl_turn_updates = True
     # Room for the five tries the repeat cap allows, and what follows them.
@@ -430,11 +487,15 @@ def test_a_held_look_is_told_only_that_nothing_was_done_since(tmp_path, request_
         session.run_turn(request_text)
     finally:
         session.close()
-    # The fifth look with nothing done since is held, and the owl is told that fact alone: what
-    # to do next is its own choice.
+    # The fifth look with nothing done since is held, and the owl is told that fact alone, with
+    # the look's name, as it doesn't see the reply that asked for it: what to do next is its own
+    # choice.
     assert _held(session)
     assert ran == [NAME] + [LOOK] * 4 + [KEY]
-    assert _held_note(session.client) == "Not run: nothing was done since the same look."
+    assert _held_note(session.client) == (
+        f"Not run: {LOOK}. The same look has run several times with nothing done in between; its "
+        "last result is above."
+    )
 
 
 def test_an_action_held_as_repeated_is_told_only_why(tmp_path):

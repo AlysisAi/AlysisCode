@@ -2,7 +2,11 @@
 
 import base64
 import json
+import socket
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -10,13 +14,16 @@ import pytest
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
+from alysis_code.cancellation import CooperativeCancellationError, EventCancellationToken
+from alysis_code.mcp.errors import McpTokenStoreUnavailableError
 from alysis_code.mcp.token_store import KEY_SOURCE_FILESYSTEM, OAUTH_KEY_SOURCE_ENV
 from alysis_code.provider_auth import openai_codex as auth
-from alysis_code.provider_auth.base import ProviderAuthError
+from alysis_code.provider_auth.base import ProviderAccountMismatchError, ProviderAuthError
 from alysis_code.provider_auth.store import (
     ProviderTokenRecord,
     delete_provider_token,
     load_provider_token,
+    provider_refresh_lock,
     save_provider_token,
     subscription_registration,
 )
@@ -250,7 +257,7 @@ def test_tampered_signature_and_different_reconnect_account_are_rejected(signed_
     parts[-1] = b64(b"wrong" * 51)
     with pytest.raises(ProviderAuthError, match="identity could not be verified"):
         exchange(exchange_adapter(".".join(parts), key, []))
-    with pytest.raises(ProviderAuthError, match="Switch account"):
+    with pytest.raises(ProviderAccountMismatchError, match="Switch account"):
         exchange(exchange_adapter(token, key, []), expected_subject="old-subject")
 
 
@@ -414,3 +421,181 @@ def test_successful_switch_keeps_credentials_bound_to_each_registration(monkeypa
     assert ProviderTokenRecord.from_dict(registrations[replacement.client_id]) == replacement
     delete_provider_token("openai-codex")
     assert load_provider_token("openai-codex") is None  # sign-out never selects another account
+
+
+def test_two_engines_refreshing_at_once_spend_the_one_time_token_once(monkeypatch):
+    """The app runs several engines: the second must wait for the first, not be signed out."""
+    stored = replace(record(), refresh_token="refresh-0", expires_at=time.time() - 1)
+    save_provider_token("openai-codex", stored)
+    # Each engine is its own process: only the file on disk is shared between them.
+    monkeypatch.setattr(auth, "_refresh_lock", lambda _provider: threading.Lock())
+    unused, second_arrived, requests = {"refresh-0"}, threading.Event(), []
+
+    def handler(request):
+        spent = parse_qs(request.content.decode())["refresh_token"][0]
+        requests.append(spent)
+        if spent not in unused:
+            second_arrived.set()
+            return httpx.Response(400, json={"error": "invalid_grant"})
+        unused.remove(spent)
+        # The answer is on its way back when the other engine asks.
+        second_arrived.wait(1)
+        time.sleep(0.2)
+        return httpx.Response(
+            200,
+            json={"access_token": "access-1", "refresh_token": "refresh-1", "expires_in": 3600},
+        )
+
+    transport = httpx.MockTransport(handler)
+    with ThreadPoolExecutor(2) as pool:
+        engines = [auth.OpenAICodexSubscriptionAuth(transport=transport) for _ in range(2)]
+        statuses = list(pool.map(lambda engine: engine.account_status(), engines))
+    assert [status.connected for status in statuses] == [True, True]
+    assert requests == ["refresh-0"]
+    assert load_provider_token("openai-codex").refresh_token == "refresh-1"
+
+
+def test_waiting_for_another_engines_refresh_can_be_cancelled(monkeypatch):
+    save_provider_token("openai-codex", replace(record(), expires_at=time.time() - 1))
+    stop = threading.Event()
+    with provider_refresh_lock("openai-codex"):
+        threading.Timer(0.2, stop.set).start()
+        with pytest.raises(CooperativeCancellationError):
+            auth.OpenAICodexSubscriptionAuth().authorize_request(
+                auth._MODELS_URL, cancellation_token=EventCancellationToken(stop)
+            )
+
+
+@pytest.mark.parametrize("trouble", ["discovery", "keys", "clock"])
+def test_refresh_keeps_the_new_token_when_the_identity_cannot_be_checked_now(
+    signed_identity, trouble
+):
+    """The old token is spent by then: dropping the new one would sign the person out."""
+    sign, key = signed_identity
+    stored = replace(
+        record(subject="fixture-subject"), client_id="oaiapp_fixture", expires_at=time.time() - 1
+    )
+    save_provider_token("openai-codex", stored)
+    token = sign(iat=time.time() + 120) if trouble == "clock" else sign()
+
+    def handler(request):
+        if request.url.path.endswith("openid-configuration"):
+            if trouble == "discovery":
+                return httpx.Response(503, text="<html>Unavailable</html>")
+            return httpx.Response(
+                200, json={"issuer": auth._ISSUER, "jwks_uri": auth._ISSUER + "/fixture-jwks"}
+            )
+        if request.url.path == "/fixture-jwks":
+            if trouble == "keys":
+                raise httpx.ConnectError("offline", request=request)
+            return httpx.Response(200, json={"keys": [key]})
+        return httpx.Response(
+            200,
+            json={
+                "access_token": "access-1",
+                "refresh_token": "refresh-1",
+                "id_token": token,
+                "expires_in": 3600,
+            },
+        )
+
+    adapter = auth.OpenAICodexSubscriptionAuth(transport=httpx.MockTransport(handler))
+    assert adapter.account_status().connected
+    saved = load_provider_token("openai-codex")
+    assert (saved.access_token, saved.refresh_token) == ("access-1", "refresh-1")
+    assert saved.id_token == stored.id_token
+
+
+def test_sign_in_with_a_wrong_clock_names_the_clock(signed_identity):
+    sign, key = signed_identity
+    with pytest.raises(ProviderAuthError, match="clock looks wrong"):
+        exchange(exchange_adapter(sign(iat=time.time() + 120), key, []))
+
+
+def test_a_browsers_spare_connection_does_not_hold_up_the_sign_in(monkeypatch):
+    """Browsers open connections ahead of need and say nothing on them."""
+    monkeypatch.setattr(auth, "_CALLBACK_PORTS", (0,))
+    monkeypatch.setattr(auth, "_BROWSER_TIMEOUT_SECONDS", 5.0)
+    pages, spare = [], []
+
+    def browser(url):
+        params = parse_qs(urlsplit(url).query)
+        back = params["redirect_uri"][0]
+        spare.append(socket.create_connection(("127.0.0.1", urlsplit(back).port)))
+
+        def visit():
+            query = {
+                "state": params["state"][0],
+                "code": "fixture-code",
+                "client_id": "oaiapp_fixture-a",
+            }
+            with httpx.Client(trust_env=False, timeout=5) as client:
+                pages.append(client.get(back, params=query).status_code)
+
+        visits.append(threading.Thread(target=visit, daemon=True))
+        visits[0].start()
+        return True
+
+    visits = []
+    monkeypatch.setattr(auth, "open_url", browser)
+    adapter = auth.OpenAICodexSubscriptionAuth()
+    monkeypatch.setattr(adapter, "_exchange_code", lambda **_kwargs: record())
+    # Bounded: before the fix the silent connection held the sign-in past its own time limit.
+    release = threading.Timer(8, lambda: spare[0].close())
+    release.daemon = True
+    release.start()
+    try:
+        assert adapter._browser_login(lambda _: None).subject == "fixture-a"
+        visits[0].join(5)
+        assert pages == [200]
+    finally:
+        release.cancel()
+        spare[0].close()
+
+
+@pytest.mark.parametrize("damage", [b"", b"\0" * 64, b'{"version": 2', b"\xff\xfe", "key"])
+def test_a_damaged_store_never_blocks_signing_in_or_out(monkeypatch, damage):
+    from alysis_code.provider_auth.store import provider_token_store_path
+
+    path = provider_token_store_path()
+    adapter = auth.OpenAICodexSubscriptionAuth()
+
+    def break_store():
+        save_provider_token("openai-codex", record())
+        if damage == "key":  # The vault is whole but its key file was replaced.
+            path.with_suffix(".key").write_bytes(b"k" * 32)
+        else:
+            path.write_bytes(damage)
+        assert not adapter.account_status().connected
+
+    def browser_login(*_args, **_kwargs):
+        subscription_registration("openai-codex")  # what the real one reads first
+        return record(subject="fixture-b")
+
+    monkeypatch.setattr(adapter, "_browser_login", browser_login)
+    break_store()
+    assert adapter.login().connected
+    assert load_provider_token("openai-codex").subject == "fixture-b"
+    # Kept, not deleted.
+    assert path.with_name("provider_auth_tokens.unreadable-1.json").exists()
+
+    if damage != "key":
+        break_store()
+        status = adapter.logout()
+        assert not status.connected and "could not be revoked" in status.detail
+        assert load_provider_token("openai-codex") is None
+
+
+def test_signing_in_leaves_a_store_whose_key_is_out_of_reach(monkeypatch):
+    from alysis_code.provider_auth import store
+
+    save_provider_token("openai-codex", record())
+    before = store.provider_token_store_path().read_bytes()
+
+    def locked(_path):
+        raise McpTokenStoreUnavailableError("keyring locked")
+
+    monkeypatch.setattr(store, "load_token_payload_result", locked)
+    with pytest.raises(ProviderAuthError, match="Could not read"):
+        auth.OpenAICodexSubscriptionAuth().login()
+    assert store.provider_token_store_path().read_bytes() == before

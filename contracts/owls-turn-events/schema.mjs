@@ -35,6 +35,11 @@ const definitions = {
   QuestionOption: object({ id, label }, { style: enumeration("primary", "neutral", "danger") }),
   ApprovalDetail: object({ label, value: display }),
   ApprovalRaw: object({}, { operationId: id, request: text }),
+  // The action a standing choice may cover: one tool of one server. "to" lists who a message goes to.
+  // An irreversible one takes a choice only from the host's settings, never from a card. An "everyTime" one asks at
+  // every approval level until a choice covers it.
+  // "rule" is the person's own rule, by the host's id, that made the engine's reviewer ask.
+  ApprovalPermission: object({ server: id, tool: id, name: label }, { app: label, to: list(id), rule: id, irreversible: literal(true), everyTime: literal(true) }),
   DecisionResolution: object({
     id,
     status: enumeration("answered", "skipped", "allowed", "saved", "denied", "expired",
@@ -133,6 +138,8 @@ event("ApprovalRequested", "approval.requested", {
   warning: enumeration("irreversible", "security", "sharesData"), raw: ref("ApprovalRaw"), action: label,
   // Full access would let this step run without asking; sent to hosts whose turn says owlTurn.fullAccess 1.
   fullAccessAllows: bool,
+  // Sent to hosts whose turn says owlTurn.permissions 1. A step without it asks every time.
+  permission: ref("ApprovalPermission"),
 });
 event("DraftCreated", "draft.created", {
   draftId: id, channel: id, from: display, to: list(display), body: text,

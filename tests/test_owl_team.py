@@ -86,6 +86,17 @@ def test_only_mounted_tools_and_direct_authority_can_offer_named_owls():
     assert not language_violations(owl_system_prompt(PROFILE) + team_guidance(tuple(TEAM_ACTIONS)))
 
 
+@pytest.mark.parametrize("actions", [(LIST,), (LIST, ASSIGN), tuple(TEAM_ACTIONS)])
+def test_the_limit_on_owl_actions_leaves_every_other_tool_open(actions):
+    # Read as a limit on the whole turn, it kept an owl from pressing a button on a page it
+    # had just opened.
+    session = SimpleNamespace(owl_profile=PROFILE, own_computer_grant=DIRECT)
+    click = ToolDef("browser_click", "Click", {"type": "object"}, lambda _: {}, {})
+    tools = {name: _tool(name) for name in actions} | {click.name: click}
+    assert scope_team_tools(session, tools) == actions and tools[click.name] is click
+    assert "All your other tools work as usual" in team_guidance(actions)
+
+
 @pytest.mark.parametrize(
     "result",
     [

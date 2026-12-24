@@ -100,7 +100,8 @@ The approval capability is advertised as:
     "git_apply_patch",
     "verify_run"
   ],
-  "timeout_seconds_default": 300
+  "timeout_seconds_default": 1209600,
+  "timeout_seconds_unattended": 300
 }
 ```
 
@@ -381,6 +382,8 @@ containment, ignore, and sensitive-file policy. `host_context` takes text the ho
 person's message (the time, recalled passages, notes): a list of strings, up to 32 parts and 512 KB
 in all. It reaches the model as context for that turn under a line saying the app added it, never
 as the request; the turn's requirement checks and the approval reviewer read only `message`.
+`unattended: true` says nobody is at the screen for this turn, so its approvals expire after
+`features.approvals.timeout_seconds_unattended` instead of waiting.
 
 ```json
 {
@@ -957,6 +960,9 @@ Configuration:
 - `config.schema`
 - `config.validate`
 
+`config.set` takes the values `config.get` reports, lists and objects included. `null` clears a
+setting that can be unset.
+
 Profiles:
 
 - `profile.list`
@@ -1119,14 +1125,18 @@ require `workspace_trusted: true` and an idle session. Disable closes the owned 
 all existing model-facing bindings reject calls. Enable/restart validate a replacement connection
 against the session's frozen tool, resource, and prompt catalogs before atomically reconnecting the
 stable bindings. If a catalog changed, the replacement is closed and the client must create a new
-IDE session. Agent-session close, bridge shutdown, startup failure, and process exit continue to
+IDE session. The next model call to an enabled server whose connection ended reconnects it the
+same way and raises `generation`. Agent-session close, bridge shutdown, startup failure, and process exit continue to
 close the same owned connections.
 
 `mcp.auth.login.start` is a Workspace-Trust-gated, non-blocking user action. It performs bounded
 OAuth metadata discovery, starts an owned one-shot `127.0.0.1` callback listener, persists a flow
 record, and returns a `flow_id` plus `browser_url`. The bridge never opens that URL itself. The VS
 Code extension opens only HTTPS browser URLs after explicit confirmation, polls
-`mcp.auth.login.status`, and sends `mcp.auth.login.cancel` when the user cancels.
+`mcp.auth.login.status`, and sends `mcp.auth.login.cancel` when the user cancels. Starting again for
+a server cancels its sign-in that is still pending. The redirect address is
+`http://127.0.0.1:<port>/oauth/callback`, as for `alysis mcp auth login`; the port is the server's
+`redirect_port` when that is free, otherwise any free one.
 
 State and S256 PKCE are mandatory. Callback wait and token exchange run asynchronously; tokens are
 written directly to the encrypted MCP credential store. Authorization codes, PKCE verifiers,
@@ -1206,7 +1216,7 @@ Examples:
 
 ```json
 {"protocol_version":"1","id":"config","method":"config.get","params":{}}
-{"protocol_version":"1","id":"config-set","method":"config.set","params":{"workspace_trusted":true,"key":"default_model","value":"gpt-5"}}
+{"protocol_version":"1","id":"config-set","method":"config.set","params":{"workspace_trusted":true,"key":"model","value":"gpt-5"}}
 {"protocol_version":"1","id":"profile","method":"profile.preset","params":{"workspace_trusted":true,"preset_key":"ollama","name":"local-ollama","yes":true}}
 {"protocol_version":"1","id":"tools","method":"tool.list","params":{"workspace":"/path/to/project"}}
 {"protocol_version":"1","id":"report","method":"report.create","params":{"workspace":"/path/to/project","workspace_trusted":true,"feedback":"IDE bridge issue","local_only":true}}
@@ -1397,7 +1407,11 @@ forces `allow_for_session: false` in the response and returns a non-empty
 `allow_for_session_warning`. The action may still be allowed once when `allow: true`, but no broader
 allowance is stored.
 
-The default approval timeout is 300 seconds. Timeout is fail-closed: the agent receives
+An approval waits until the person answers it, stops the task or closes the host. `expires_at` is 14
+days ahead: clients need a valid expiry time, and a JavaScript timer set to it holds 24.8 days at most. A host that starts a turn with nobody at
+the screen, such as a scheduled task, sends `unattended: true` with `chat.send` or `run.start`; the
+approvals of that turn expire after 300 seconds. An approval requested after the turn was cancelled
+or the bridge began to close is denied without an event. Timeout is fail-closed: the agent receives
 `ApprovalDecision(allow=False)`, the bridge emits `kind: "approval_result"` with
 `"status": "expired"`, and the pending registry entry is cleaned up.
 

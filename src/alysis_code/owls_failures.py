@@ -6,7 +6,7 @@ import errno
 import json
 import re
 import socket
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -136,6 +136,7 @@ def exception_facts(error: BaseException, *, structured: bool = False) -> dict[s
     import httpx
 
     from .execution_deadline import DeadlineExhausted
+    from .llm.openai_compat import alysis_request_limit
     from .provider_auth.base import ProviderLoginRequiredError
 
     diagnostic = provider_failure_diagnostic(error)
@@ -144,6 +145,7 @@ def exception_facts(error: BaseException, *, structured: bool = False) -> dict[s
     unreachable = False
     sign_in_required = False
     timed_out = False
+    request_limit = None
     status = diagnostic.status
     current: BaseException | None = error
     seen: set[int] = set()
@@ -163,6 +165,7 @@ def exception_facts(error: BaseException, *, structured: bool = False) -> dict[s
             status = direct_status
         unreachable |= getattr(current, "errno", None) in _NETWORK_UNAVAILABLE
         sign_in_required |= isinstance(current, ProviderLoginRequiredError)
+        request_limit = request_limit or alysis_request_limit(current)
         unreachable |= isinstance(
             current,
             (socket.gaierror, ConnectionRefusedError, httpx.ConnectError, httpcore.ConnectError),
@@ -196,6 +199,7 @@ def exception_facts(error: BaseException, *, structured: bool = False) -> dict[s
         "offline": unreachable and not timed_out,
         "timeout": timed_out,
         "authRejected": sign_in_required or diagnostic.error_class == "ProviderAuthError",
+        **({"requestLimit": request_limit} if request_limit else {}),
     }
     if structured:
         code = declared_code or diagnostic.code
@@ -321,7 +325,9 @@ def user_approval_ended(result: Mapping[str, Any]) -> bool:
     return bool(_tool_error_codes(result) & _USER_APPROVAL_ENDED)
 
 
-def tool_cause(result: Mapping[str, Any], name: str) -> ErrorCause:
+def tool_cause(
+    result: Mapping[str, Any], name: str, arguments: Mapping[str, Any] | None = None
+) -> ErrorCause:
     codes = _tool_error_codes(result)
     if codes & (_USER_APPROVAL_ENDED | {"approval_review_denied", "approval_denied_by_policy"}):
         return ErrorCause.SAFETY
@@ -345,7 +351,11 @@ def tool_cause(result: Mapping[str, Any], name: str) -> ErrorCause:
     if is_app and (codes & _UNAVAILABLE or isinstance(status, int) and status >= 500):
         return ErrorCause.APP_UNAVAILABLE
     if name in _FILE_TOOLS:
-        return ErrorCause.FILE_FAILED
+        from .ide.activity_events import document_action_reads
+
+        # A look at a document (describe, inspect) that failed made no file: it failed to read.
+        if not document_action_reads(name, arguments):
+            return ErrorCause.FILE_FAILED
     return ErrorCause.TOOL_FAILED
 
 
@@ -395,6 +405,8 @@ def failure_fields(
     app: str = "",
     reset_at: Any = None,
     weekly: bool = False,
+    request_limit: str = "",
+    higher_plan: Callable[[str], bool] | None = None,
     completed: tuple[str, ...] = (),
     effects_uncertain: bool = False,
     message_queued: bool = False,
@@ -432,8 +444,9 @@ def failure_fields(
         return {name: value for name, value in names.items() if "{" + name + "}" in text}
 
     body_key, action_key = FAILURE_COPY[key]
-    title_ref = copy_ref("title." + key, **named(words[0]))
     reset = instant.isoformat().replace("+00:00", "Z") if instant else ""
+    # The body can tell of finished work instead of the reset, so the title always carries the time.
+    title_ref = copy_ref("title." + key, **named(words[0]), resetAt=reset)
     body_ref = copy_ref(body_key, **named(words[1]), resetAt=reset if "{day}" in words[1] else "")
     action_ref = copy_ref(action_key, name="".join(named(words[2]).values()))
     if too_large and cause == ErrorCause.UNKNOWN:
@@ -442,6 +455,14 @@ def failure_fields(
         label, action = "Edit message", "editMessage"
         title_ref = copy_ref("title.tooLarge")
         body_ref, action_ref = copy_ref("body.shorterMessage"), copy_ref("action.editMessage")
+
+    if request_limit and cause == ErrorCause.PROVIDER_RATE_LIMITED:
+        # The account's own limit, not a busy provider. It passes within a minute.
+        reason, _, plans, see_plans = COPY["planLimitWithoutReset"]
+        title_ref = copy_ref("title.planLimitWithoutReset")
+        if higher_plan is not None and higher_plan(request_limit):
+            label, action = plans, see_plans
+            action_ref = copy_ref("action.seePlans")
 
     def usable_label(value: str) -> bool:
         return _safe_label(value) if structured else not diagnostic_text(value)

@@ -255,6 +255,9 @@ class ConfigOverlay:
                     ("class:setup.text", scr.busy_label or "Working…"),
                 ]
             )
+            for text, tone in scr.lines:
+                for line in _wrap_line(text, width):
+                    rows.append([(_TONE_STYLE.get(tone, "class:setup.text"), line)])
 
         self._body_cursor["row"] = sel_line
         out: list[tuple[str, str]] = []

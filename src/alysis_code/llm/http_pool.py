@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ssl
 import threading
+import time
 import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -12,6 +13,8 @@ import httpx
 
 from ..http_env import EnvProxyClient
 from .http_cancellation import _arm_client_network_backends
+
+_KEEPALIVE_SECONDS = 60
 
 
 def _close_clients(clients: list[httpx.Client]) -> None:
@@ -33,6 +36,9 @@ class ProviderHTTPPool:
         # Plan, effort and compaction copies share this pool. A lease also holds
         # the pool alive. Finalize only its idle list, without retaining the pool.
         weakref.finalize(self, _close_clients, self._idle)
+        # Wall clock: the transport's own expiry uses a clock that can stop while
+        # the computer sleeps, so it would lend a connection that died overnight.
+        self._last_returned_at = 0.0
         self._scope: str | None = None
         self._generation = 0
         self._closed = False
@@ -51,7 +57,8 @@ class ProviderHTTPPool:
         with self._lock:
             if self._closed:
                 raise RuntimeError("Provider HTTP pool is closed")
-            if self._scope != scope:
+            idle_too_long = time.time() - self._last_returned_at > _KEEPALIVE_SECONDS
+            if self._scope != scope or (self._idle and idle_too_long):
                 stale = self._retire_locked()
                 self._scope = scope
             generation = self._generation
@@ -63,7 +70,9 @@ class ProviderHTTPPool:
                 timeout=timeout,
                 **({"verify": verify} if verify is not None else {}),
                 limits=httpx.Limits(
-                    max_connections=1, max_keepalive_connections=1, keepalive_expiry=60
+                    max_connections=1,
+                    max_keepalive_connections=1,
+                    keepalive_expiry=_KEEPALIVE_SECONDS,
                 ),
             )
             # Arm before the first request, including requests without a token:
@@ -89,6 +98,7 @@ class ProviderHTTPPool:
                     # Keep only transport state, not provider-issued cookies.
                     client.cookies.clear()
                     self._idle.append(client)
+                    self._last_returned_at = time.time()
             if not reuse:
                 client.close()
 

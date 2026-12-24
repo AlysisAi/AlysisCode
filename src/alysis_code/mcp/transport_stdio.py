@@ -5,6 +5,7 @@ import os
 import queue
 import re
 import select
+import signal
 import subprocess
 import threading
 import time
@@ -87,6 +88,17 @@ _CONSERVATIVE_ENV_KEYS = (
     "COMSPEC",
     "PATHEXT",
     "WINDIR",
+    # Where Windows programs keep and find things. npm's own configuration there names
+    # ${APPDATA}, so without it `npx` can't start a server.
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "PROCESSOR_ARCHITECTURE",
+    "SYSTEMDRIVE",
+    "USERNAME",
     # Network plumbing: a server behind a corporate proxy or a TLS-inspecting gateway
     # cannot reach anything without these. Both spellings, since tools differ.
     "HTTP_PROXY",
@@ -105,12 +117,21 @@ _CONSERVATIVE_ENV_KEYS = (
 )
 _INTERNAL_CLIENT_REQUEST_CODE = -32603
 _IS_WINDOWS = os.name == "nt"
+# A server stays out of the terminal Alysis runs in: Ctrl+C there stops the turn, not the
+# servers the rest of the chat needs. On POSIX it also makes a launcher (`npx`, `uvx`) and
+# the program it starts one process group, which closing can stop as a whole.
+_OWN_TERMINAL_KWARGS: dict[str, Any] = (
+    {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    if _IS_WINDOWS
+    else {"start_new_session": True}
+)
 _WINDOWS_DEFAULT_PATHEXT = ".COM;.EXE;.BAT;.CMD"
 _WINDOWS_BATCH_EXTENSIONS = frozenset({".bat", ".cmd"})
 # cmd.exe re-reads a batch file's arguments: quoting keeps these characters literal,
 # but nothing reliably protects a double quote, a percent sign or a line break.
 _WINDOWS_BATCH_QUOTED_CHARS = frozenset(" \t&|<>^(),;=!")
 _WINDOWS_BATCH_REFUSED_CHARS = frozenset('"%\r\n')
+_PROTOCOL_LINE_MARKER = b'"jsonrpc"'
 _INVALID_STDOUT_UTF8_MESSAGE = "received invalid UTF-8 on stdio stdout"
 _LIVE_STDIO_TRANSPORTS: weakref.WeakSet[Any] = weakref.WeakSet()
 
@@ -317,6 +338,12 @@ class McpStdioTransport:
     @property
     def closed(self) -> bool:
         return self._closed
+
+    @property
+    def failed(self) -> bool:
+        """Whether this connection has ended and can't carry another message."""
+        process = self._process
+        return self._fatal_state is not None or (process is not None and process.poll() is not None)
 
     def _has_live_process_or_threads(self) -> bool:
         process = self._process
@@ -740,6 +767,7 @@ class McpStdioTransport:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             bufsize=0,
+            **_OWN_TERMINAL_KWARGS,
         )
 
     def _spawn_resolved_windows_command(
@@ -826,12 +854,10 @@ class McpStdioTransport:
                 chunk = self._read_fd_chunk(stdout_fd, size=_STDOUT_READ_CHUNK_SIZE)
                 if not chunk:
                     if buffered_bytes:
-                        trailing_line = _decode_stdout_protocol_line(bytes(buffered_bytes))
-                        for message in parse_jsonrpc_line(trailing_line):
-                            self._handle_incoming_message(
-                                message,
-                                deferred_responses=deferred_responses,
-                            )
+                        self._handle_stdout_line(
+                            bytes(buffered_bytes),
+                            deferred_responses=deferred_responses,
+                        )
                         buffered_bytes.clear()
                     break
                 self._set_stdout_reader_active()
@@ -904,12 +930,22 @@ class McpStdioTransport:
                 return
             line_bytes = bytes(buffered_bytes[:newline_index])
             del buffered_bytes[: newline_index + 1]
-            line = _decode_stdout_protocol_line(line_bytes)
-            for message in parse_jsonrpc_line(line):
-                self._handle_incoming_message(
-                    message,
-                    deferred_responses=deferred_responses,
-                )
+            self._handle_stdout_line(line_bytes, deferred_responses=deferred_responses)
+
+    def _handle_stdout_line(
+        self,
+        line_bytes: bytes,
+        *,
+        deferred_responses: dict[int | str, _DeferredResponse],
+    ) -> None:
+        # Every protocol message names "jsonrpc". A line that doesn't is the server's own
+        # logging (a startup banner, a stray print, an empty line): keep it with the
+        # diagnostics. A damaged message is still a protocol error.
+        if _PROTOCOL_LINE_MARKER not in line_bytes:
+            self._append_stderr_line(line_bytes.decode("utf-8", errors="replace"))
+            return
+        for message in parse_jsonrpc_line(_decode_stdout_protocol_line(line_bytes)):
+            self._handle_incoming_message(message, deferred_responses=deferred_responses)
 
     def _flush_deferred_responses(
         self, deferred_responses: dict[int | str, _DeferredResponse]
@@ -1376,6 +1412,44 @@ class McpStdioTransport:
         self._raise_if_fatal()
         return tuple(notifications)
 
+    @staticmethod
+    def _stop_process_tree(process: subprocess.Popen[bytes]) -> None:
+        """Stop a server that ignored the end of its input, and the programs it started.
+
+        The configured command is often a launcher; stopping only that would leave the
+        server itself running.
+        """
+        if _IS_WINDOWS:
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                    check=False,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5.0,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+            if process.poll() is None:
+                process.kill()
+        else:
+            from ..process_reaping import process_group_exists, signal_process_group
+
+            signal_process_group(process.pid, signal.SIGTERM)
+            deadline = time.monotonic() + _TERMINATE_WAIT_S
+            while time.monotonic() < deadline:
+                # poll() also reaps the launcher, so an empty group reads as gone.
+                if process.poll() is not None and not process_group_exists(process.pid):
+                    return
+                time.sleep(_FD_READY_POLL_INTERVAL_S)
+            signal_process_group(process.pid, signal.SIGKILL)
+        try:
+            process.wait(timeout=_TERMINATE_WAIT_S)
+        except subprocess.TimeoutExpired:
+            pass
+
     def close(self) -> None:
         if self._closed:
             return
@@ -1396,15 +1470,7 @@ class McpStdioTransport:
         try:
             process.wait(timeout=_SHUTDOWN_WAIT_S)
         except subprocess.TimeoutExpired:
-            try:
-                process.terminate()
-                process.wait(timeout=_TERMINATE_WAIT_S)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                try:
-                    process.wait(timeout=_TERMINATE_WAIT_S)
-                except subprocess.TimeoutExpired:
-                    pass
+            self._stop_process_tree(process)
         finally:
             for stream in (process.stdout, process.stderr):
                 try:

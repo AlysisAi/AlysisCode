@@ -186,6 +186,13 @@ class Screen:
     success: bool | None = None
 
 
+def sign_in_lines(message: object) -> list[str]:
+    """What a sign-in prints for the person (its link, its one-time code), as plain screen lines."""
+    from rich.text import Text
+
+    return Text.from_markup(str(message)).plain.splitlines()
+
+
 class SetupFlow:
     """Drives the TUI setup wizard one screen at a time.
 
@@ -1507,11 +1514,15 @@ class SetupFlow:
         from ... import account_login
 
         self._report("Connecting…")
-        captured: list[str] = []
+        shown: list[str] = []
+
+        def show(message: object) -> None:
+            # Without a browser here (over SSH) the link and code are the only way to sign in.
+            shown.extend(sign_in_lines(message))
+            self._report("\n".join(shown))
+
         try:
-            result = account_login.login(
-                self.cfg, output_write=lambda m: captured.append(str(m)), choose_source=True
-            )
+            result = account_login.login(self.cfg, output_write=show, choose_source=True)
         except Exception as exc:  # noqa: BLE001 - login failures are non-fatal here
             # Non-fatal: setup is already saved; the summary row (in warn tone)
             # carries the message, so we don't also raise a redundant status line.

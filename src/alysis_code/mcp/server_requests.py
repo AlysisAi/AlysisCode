@@ -10,6 +10,8 @@ from .jsonrpc import JsonRpcId
 
 _JSONRPC_METHOD_NOT_FOUND_CODE = -32601
 _JSONRPC_INVALID_PARAMS_CODE = -32602
+# A liveness check either side may send at any time; the other side must answer it.
+PING_METHOD = "ping"
 
 
 @dataclass(frozen=True)

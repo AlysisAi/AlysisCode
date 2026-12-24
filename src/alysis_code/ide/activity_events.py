@@ -235,6 +235,17 @@ _DOCUMENT_ACTION_SEMANTICS = {
     ),
 }
 
+
+def document_action_reads(name: str, arguments: Mapping[str, Any] | None) -> bool:
+    """Whether a document tool call only looks (describe, inspect): it opens or explains a file
+    and writes nothing, so its failure changed nothing."""
+    if semantic_tool_name(name) != "document_operation" or not isinstance(arguments, Mapping):
+        return False
+    action = arguments.get("action")
+    semantic = _DOCUMENT_ACTION_SEMANTICS.get(action) if isinstance(action, str) else None
+    return semantic is not None and semantic.kind == "read"
+
+
 _ALIASES = {
     "read": "fs_read",
     "read_file": "fs_read",

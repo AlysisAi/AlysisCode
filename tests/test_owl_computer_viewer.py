@@ -219,6 +219,48 @@ def test_a_viewer_watches_and_its_hands_reach_the_computer_only_while_the_person
     viewer.sock.close()
 
 
+def test_while_the_person_drives_the_owl_may_be_let_look_at_the_screen_but_never_act(api):
+    guest, computers, server = api
+    computers.start("owl")
+    status, body = post(server, "/v1/owls/owl/looks", {"allowed": True})
+    assert status == 200 and body["looks"] is False  # nobody drives it: nothing to let
+    computers.call("owl", "computer_observe", {})
+
+    status, body = post(server, "/v1/owls/owl/control", {"held": True})
+    assert status == 200 and body["control"] == "person" and body["looks"] is False
+    with pytest.raises(ControlHeld, match="Wait until they give it back"):
+        computers.call("owl", "computer_observe", {})
+
+    status, body = post(server, "/v1/owls/owl/looks", {"allowed": True})
+    assert status == 200 and body["looks"] is True and body["control"] == "person"
+    computers.call("owl", "computer_observe", {})  # the screen, while the person drives
+    # Its hands stay off, and nothing but the whole screen is seen: not the clipboard, and not
+    # the browser's own looks, which would start a closed browser under the person's hands.
+    for name, arguments in (
+        ("computer_click", {"source_id": "screen", "x": 10, "y": 10}),
+        ("computer_read_clipboard", {}),
+        ("browser_screenshot", {}),
+    ):
+        with pytest.raises(ControlHeld, match="computer_observe shows the screen"):
+            computers.call("owl", name, arguments)
+    assert guest.inputs == []
+
+    status, body = post(server, "/v1/owls/owl/looks", {"allowed": False})
+    assert status == 200 and body["looks"] is False
+    with pytest.raises(ControlHeld, match="Wait until they give it back"):
+        computers.call("owl", "computer_observe", {})
+
+    # Giving it back ends the looking: the next hold starts with the owl's eyes shut too.
+    post(server, "/v1/owls/owl/looks", {"allowed": True})
+    status, body = post(server, "/v1/owls/owl/control", {"held": False})
+    assert status == 200 and body["looks"] is False
+    status, body = post(server, "/v1/owls/owl/control", {"held": True})
+    assert body["looks"] is False
+    with pytest.raises(ControlHeld):
+        computers.call("owl", "computer_observe", {})
+    assert post(server, "/v1/owls/owl/looks", {"allowed": "yes"})[0] == 400
+
+
 def test_a_viewer_needs_its_credential_and_it_ends_with_the_computer(api):
     _, computers, server = api
     assert Viewer(server.url, "/v1/viewer/" + "x" * 43).status == 404

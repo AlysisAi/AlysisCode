@@ -22,7 +22,7 @@ from typing import Any
 import pytest
 
 from alysis_code import cli as cli_mod
-from alysis_code.acp.agent import AcpAgent
+from alysis_code.acp.agent import AcpAgent, BridgeError
 from alysis_code.cli_impl.chat import loop as chat_loop_mod
 from alysis_code.cli_impl.commands import welcome as welcome_mod
 from alysis_code.config import AppConfig
@@ -565,6 +565,74 @@ def test_cancel_ends_the_prompt_as_cancelled(host_for) -> None:
     }
 
 
+def test_a_closed_session_is_gone_and_the_process_takes_the_next_one(host_for) -> None:
+    host = host_for(lambda session, message, token: 0)
+    first = host.new_session()
+    assert host.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})[
+        "agentCapabilities"
+    ]["sessionCapabilities"] == {"close": {}}
+    assert host.call("session/close", {"sessionId": first}) == {}
+    assert first not in host.agent._bridge._sessions
+    for method, params in (
+        ("session/prompt", {"prompt": [{"type": "text", "text": "καλημέρα"}]}),
+        ("session/close", {}),
+    ):
+        refused = host.request(method, {"sessionId": first, **params})
+        reply = host.out.wait_for(lambda m, refused=refused: m.get("id") == refused)
+        assert "error" in reply
+    second = host.call("session/new", {"cwd": os.fspath(host.workspace), "mcpServers": []})
+    assert second["sessionId"] != first
+    prompt = {
+        "sessionId": second["sessionId"],
+        "prompt": [{"type": "text", "text": "καλημέρα"}],
+    }
+    assert host.call("session/prompt", prompt)["stopReason"] == "end_turn"
+
+
+def test_closing_a_working_session_stops_its_turn_and_holds_up_no_other(host_for) -> None:
+    started, release = threading.Event(), threading.Event()
+
+    def turn(session, message, token):
+        if "long" in message:
+            started.set()
+            release.wait(10)
+            token.throw_if_cancelled("cancelled_by_user")
+        return 0
+
+    host = host_for(turn)
+    working = host.new_session()
+    other = host.call("session/new", {"cwd": os.fspath(host.workspace), "mcpServers": []})
+    prompt = host.request(
+        "session/prompt", {"sessionId": working, "prompt": [{"type": "text", "text": "long"}]}
+    )
+    assert started.wait(10)
+    close = host.request("session/close", {"sessionId": working})
+    answered = host.call(
+        "session/prompt",
+        {"sessionId": other["sessionId"], "prompt": [{"type": "text", "text": "hi"}]},
+    )
+    assert answered["stopReason"] == "end_turn"
+    assert not [m for m in host.out.messages if m.get("id") == close]
+    release.set()
+    assert host.out.wait_for(lambda m: m.get("id") == prompt)["result"]["stopReason"] == "cancelled"
+    assert host.out.wait_for(lambda m: m.get("id") == close)["result"] == {}
+
+
+def test_a_session_the_engine_cannot_end_is_not_reported_closed(host_for, monkeypatch) -> None:
+    host = host_for(lambda session, message, token: 0)
+    session_id = host.new_session()
+    real = host.agent._call
+
+    def call(method, params):
+        if method == "session.close":
+            raise BridgeError("session_busy", "The session worker has not finished.")
+        return real(method, params)
+
+    monkeypatch.setattr(host.agent, "_call", call)
+    close = host.request("session/close", {"sessionId": session_id})
+    assert "error" in host.out.wait_for(lambda m: m.get("id") == close)
+
+
 def _owl_prompt(session_id: str, turn_id: str, message: str) -> dict[str, Any]:
     return {
         "sessionId": session_id,
@@ -994,6 +1062,173 @@ def test_a_host_without_the_full_access_choice_keeps_its_cards(host_for) -> None
     assert _decide(host, session, "no-full", second, "allowOnce") == {"accepted": True}
     host.out.wait_for(lambda m: m.get("id") == prompt)
     assert allowed == ["save_note", "rename_file"]
+
+
+def test_a_host_that_keeps_the_choices_is_asked_every_time_and_told_the_action(host_for) -> None:
+    allowed = []
+    steps = (
+        ("EMAIL_SEND_MESSAGE", "email", {"to": ["Νίκη <Niki@Example.test>"], "cc": ["b@x.test"]}),
+        ("EMAIL_SEND_MESSAGE", "email", {"to": ["c@x.test"], "subject": "Γεια", "text": "…"}),
+        ("save_note", "notes", {"text": "one"}),
+        ("save_note", "notes", {"text": "two"}),
+        ("remove_page", "notes", {"id": "p"}),
+    )
+
+    def turn(session, message, token):
+        for tool, server, arguments in steps:
+            mail = server == "email"
+            request = _tool_request(
+                tool,
+                server=server,
+                arguments="\nargs:\n" + json.dumps(arguments, ensure_ascii=False),
+                **({**_ASKS_EVERY_TIME, "destructive": True} if mail else {}),
+                **({"host_mcp_tool": tool} if mail else {"mcp_server_title": "Σημειώσεις"}),
+                **(
+                    {**_ASKS_EVERY_TIME, "destructive": True, "connector_risk": "destructive"}
+                    if tool == "remove_page"
+                    else {}
+                ),
+            )
+            if session.surface.request_approval(request).allow:
+                allowed.append(tool)
+        return 0
+
+    host = host_for(turn)
+    session, prompt = _decision_prompt(
+        host, "standing", owl_turn={"fullAccess": 1, "permissions": 1}
+    )
+    seen: list[str] = []
+
+    def answer(decision: str, accepted: bool = True) -> dict[str, Any]:
+        card = _next_card(host, *seen)
+        reply = _decide(host, session, "standing", card, decision)
+        assert reply == {"accepted": accepted}
+        if accepted:
+            seen.append(card["approvalId"])
+        return card
+
+    first = answer("alwaysAllow")
+    assert first["title"] == "Send this email?"
+    assert first["canAlwaysAllow"] is True and first["fullAccessAllows"] is True
+    assert first["permission"] == {
+        "server": "email",
+        "tool": "EMAIL_SEND_MESSAGE",
+        "name": "EMAIL SEND MESSAGE",
+        "to": ["niki@example.test", "b@x.test"],
+        "everyTime": True,
+    }
+    # The engine keeps no choice of its own: the same step asks again, for the host to answer.
+    assert answer("fullAccess")["permission"]["to"] == ["c@x.test"]
+    # Nor does Full access chosen on a card answer the rest here.
+    note = answer("alwaysAllow")
+    assert note["permission"] == {
+        "server": "notes",
+        "tool": "save_note",
+        "name": "save note",
+        "app": "Σημειώσεις",
+    }
+    assert answer("allowOnce")["permission"] == note["permission"]
+    # What can't be undone is named for the host's settings, and its card remembers nothing.
+    for refused in ("alwaysAllow", "fullAccess"):
+        gone = answer(refused, accepted=False)
+        assert gone["canAlwaysAllow"] is False and gone["fullAccessAllows"] is False
+        assert gone["permission"]["irreversible"] is True
+    answer("allowOnce")
+    host.out.wait_for(lambda m: m.get("id") == prompt)
+    assert allowed == [tool for tool, _, _ in steps]
+
+
+def test_a_room_turn_names_the_action_on_the_plain_request(host_for) -> None:
+    allowed = []
+
+    def turn(session, message, token):
+        request = _tool_request(
+            "EMAIL_SEND_MESSAGE",
+            server="email",
+            arguments='\nargs:\n{"to": ["niki@example.test"], "subject": "Γεια"}',
+            host_mcp_tool="EMAIL_SEND_MESSAGE",
+            **{**_ASKS_EVERY_TIME, "destructive": True},
+        )
+        allowed.append(session.surface.request_approval(request).allow)
+        return 0
+
+    host = host_for(turn)
+    session, prompt = _decision_prompt(
+        host, "room", owl_turn={"decisionCards": 0, "permissions": 1}
+    )
+    asked = host.out.wait_for(lambda m: m.get("method") == "session/request_permission")
+    meta = asked["params"]["toolCall"]["_meta"]["alysis"]
+    assert meta["permission"] == {
+        "server": "email",
+        "tool": "EMAIL_SEND_MESSAGE",
+        "name": "EMAIL SEND MESSAGE",
+        "to": ["niki@example.test"],
+        "everyTime": True,
+    }
+    assert meta["askEveryTime"] is True and meta["fullAccessAllows"] is True
+    # The room's own card says what the owl's chat would: who the email goes to and what it says.
+    assert meta["card"]["title"] == "Send this email?"
+    assert meta["card"]["raw"]["operationId"] == "emailSend"
+    assert meta["card"]["details"] == [
+        {"label": "To", "value": "niki@example.test"},
+        {"label": "Subject", "value": "Γεια"},
+    ]
+    # The host reads the step itself too, which no event showed before it asked.
+    assert asked["params"]["toolCall"]["rawInput"] == {
+        "to": ["niki@example.test"],
+        "subject": "Γεια",
+    }
+    host.send(
+        {
+            "jsonrpc": "2.0",
+            "id": asked["id"],
+            "result": {"outcome": {"outcome": "selected", "optionId": "allow"}},
+        }
+    )
+    host.out.wait_for(lambda m: m.get("id") == prompt)
+    assert allowed == [True]
+
+
+def test_a_room_turn_says_which_steps_ask_at_full_access_too(host_for) -> None:
+    def turn(session, message, token):
+        for risk in ("purchase", "destructive"):
+            session.surface.request_approval(
+                _tool_request("place_order", **{**_ASKS_EVERY_TIME, "connector_risk": risk})
+            )
+        session.surface.request_approval(_tool_request("save_note"))
+        return 0
+
+    host = host_for(turn)
+    session, prompt = _decision_prompt(
+        host, "covers", owl_turn={"decisionCards": 0, "permissions": 1}
+    )
+    seen: list[tuple[bool, bool]] = []
+    ids: list[Any] = []
+    for _ in range(3):
+        asked = host.out.wait_for(
+            lambda m: m.get("method") == "session/request_permission" and m["id"] not in ids
+        )
+        ids.append(asked["id"])
+        meta = asked["params"]["toolCall"]["_meta"]["alysis"]
+        seen.append(("permission" in meta, meta["fullAccessAllows"]))
+        answer = {"outcome": {"outcome": "selected", "optionId": "allow"}}
+        host.send({"jsonrpc": "2.0", "id": asked["id"], "result": answer})
+    host.out.wait_for(lambda m: m.get("id") == prompt)
+    # A purchase has no name to choose for, one that can't be undone has; neither runs unasked.
+    assert seen == [(False, False), (True, False), (True, True)]
+
+
+def test_a_host_without_standing_choices_gets_no_action_names(host_for) -> None:
+    def turn(session, message, token):
+        session.surface.request_approval(_tool_request("save_note"))
+        return 0
+
+    host = host_for(turn)
+    session, prompt = _decision_prompt(host, "no-names")
+    card = _wait_owl_event(host, "approval.requested")
+    assert "permission" not in card and card["canAlwaysAllow"] is True
+    assert _decide(host, session, "no-names", card, "deny") == {"accepted": True}
+    host.out.wait_for(lambda m: m.get("id") == prompt)
 
 
 def test_a_tool_consent_never_covers_what_must_ask_every_time(tmp_path) -> None:
@@ -3183,6 +3418,11 @@ def test_owl_worker_approval_binds_to_child_and_only_final_report_reaches_parent
         "allow_once",
         "reject_once",
     ]
+    # The host reads the person's rules against it in the session it was asked in. The model behind
+    # them is not there in this test, which leaves the rule unclear; the request is found.
+    rules = [{"id": "r1", "text": "Οτιδήποτε κοστίζει χρήματα"}]
+    checked = {"sessionId": sid, "approvalId": approval["id"], "rules": rules}
+    assert host.call("_alysis/permissions/check", checked) == {"matches": {"r1": "uncertain"}}
     host.send(
         {"id": approval["id"], "result": {"outcome": {"outcome": "selected", "optionId": "allow"}}}
     )
@@ -3620,6 +3860,72 @@ def test_owl_model_wait_is_transient_and_clears_on_every_exit(host_for, owl_cloc
         assert phrase not in repr(body) and phrase not in repr(saved)
     if ending in {"done", "scheduled"}:
         assert events[-1]["summary"] == "Here are the details."
+
+
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize("then", ["wait", "step"])
+def test_owl_at_the_accounts_request_limit_says_so_until_its_turn_comes(
+    host_for, owl_clock, background, then
+):
+    from alysis_code.ai_sources import AiSource, Choice, PlanModel
+
+    paid = PlanModel("model-a", "Model A", plan_id="plan_5")
+    choice = Choice("auto", AiSource("alysis", "plan", "Alysis", (paid,)), "model-a")
+    went_on, release = threading.Event(), threading.Event()
+
+    def turn(session, message, token):
+        if background and "start_owl_worker" in session.tools:
+            return _delegate(session, message)
+        for one in list(host.agent._sessions.values()):
+            one.choice = choice
+        phase = session.surface.bind_main_provider_request_phases()
+        phase("started")
+        session.surface.emit_owl_model_retry("minute", 41.5)
+        if then == "step":
+            assert went_on.wait(10)
+            session.surface.emit_tool_call_started("page", "web_fetch", '{"url":"https://a.gr/"}')
+        assert release.wait(10)
+        if then == "step":
+            session.surface.emit_tool_call_completed("page", True, "Checked")
+        session.surface.emit_message_end("Έτοιμο.")
+        return 0
+
+    host = host_for(turn)
+    sid = _voice_session(host)
+    prompt = _owl_prompt(sid, "busy", "Έλεγξε τη σελίδα")
+    prompt["_meta"]["alysis"]["owlTurn"]["foregroundStatus"] = 1
+    host.request("session/prompt", prompt)
+    kind = "worker.presence" if background else "presence"
+
+    def shown():
+        return [u["presence"] for u in host.updates(sid) if u.get("kind") == kind]
+
+    def wait_for(expected):
+        host.out.wait_for(
+            lambda m: (
+                (update := m.get("params", {}).get("update", {})).get("kind") == kind
+                and expected(update["presence"])
+            )
+        )
+
+    try:
+        wait_for(lambda one: one.get("limit") == {"per": "minute", "upgrade": True})
+        assert shown()[-1]["code"] == "waiting_model"
+        if then == "step":
+            went_on.set()
+            wait_for(lambda one: one["code"] == "fetch")
+        before = len(shown())
+        # Well past the wait, and before the general notice of a slow model.
+        owl_clock.now += 50
+        if then == "wait":
+            wait_for(lambda one: one["code"] == "waiting_model" and "limit" not in one)
+        else:
+            time.sleep(0.3)
+            assert len(shown()) == before
+    finally:
+        release.set()
+    if not background:
+        assert _wait_owl_event(host, "turn.done")
 
 
 @pytest.mark.parametrize("delegate", [True, False])

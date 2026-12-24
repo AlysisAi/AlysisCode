@@ -19,6 +19,7 @@ from alysis_code.failure_category import (
     extract_status_code,
     is_context_window_exceeded_error,
 )
+from alysis_code.llm.types import LLMStreamInterruptedError, LLMStreamNoProgressError
 from alysis_code.run_outcome import (
     AGENT_FAILURE_EXIT_CODE,
     INFRASTRUCTURE_FAILURE_EXIT_CODE,
@@ -122,6 +123,13 @@ def test_extract_status_code_walks_exception_chain() -> None:
         "maximum context length is 128000 tokens",
         "prompt is too long: 200000 tokens > 180000 maximum",
         "input token count exceeds the model context window",
+        "The input token count (1196265) exceeds the maximum number of tokens allowed (1048575).",
+        "input length and `max_tokens` exceed context limit: 190000 + 21333 > 200000",
+        "This model's maximum prompt length is 131072 but the request contains 537812 tokens.",
+        "Invalid request: Your request exceeded model token limit: 262144",
+        "invalid params, context window exceeds limit (2013)",
+        "the request exceeds the available context size, try increasing it",
+        "The number of tokens to keep from the initial prompt is greater than the context length.",
     ],
 )
 def test_context_window_classifier_recognizes_provider_variants(message: str) -> None:
@@ -169,3 +177,10 @@ def test_runner_outcome_recovers_harbor_nonzero_exit_code() -> None:
     )
     assert run_outcome_for_exit_code(INFRASTRUCTURE_FAILURE_EXIT_CODE) is RunOutcome.INFRA_FAIL
     assert run_outcome_for_exit_code(AGENT_FAILURE_EXIT_CODE) is RunOutcome.FAIL
+
+
+@pytest.mark.parametrize("error_type", [LLMStreamInterruptedError, LLMStreamNoProgressError])
+def test_reply_that_never_finished_streaming_is_a_provider_outage(error_type) -> None:
+    error = error_type("the stream ended before message_stop")
+    assert classify_failure_category(error) is FailureCategory.PROVIDER_UNAVAILABLE
+    assert exit_code_for_failure(error) == INFRASTRUCTURE_FAILURE_EXIT_CODE

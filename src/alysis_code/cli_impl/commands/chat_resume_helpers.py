@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import copy
 import tempfile
+from pathlib import PurePath
 
 from ...agent.steering import build_steer_messages
+from ...compaction.spans import MISSING_IMAGES_KEY
 from ...internal_artifacts import mark_message_internal
 from ...safety.subagent_report import sanitize_subagent_report
 from ...llm.metadata import RESUME_CONTEXT_MESSAGE_KEY
@@ -989,6 +991,15 @@ def _load_chat_resume_messages(
                 out[-1]["_owl_source"] = payload["_owl_source"]
             if out and out[-1].get("role") == "user":
                 out[-1]["_memory_turn_id"] = event.get("event_id")
+            images = payload.get("images")
+            if len(out) > previous_count and isinstance(images, list):
+                names = [
+                    PurePath(image["path"].replace("\\", "/")).name
+                    for image in images
+                    if isinstance(image, dict) and isinstance(image.get("path"), str)
+                ]
+                if names:
+                    out[-1][MISSING_IMAGES_KEY] = names
         elif event_type == "steer_message_delivered":
             # Messages the user sent during a turn joined history at a step
             # boundary; replay them where they were delivered.

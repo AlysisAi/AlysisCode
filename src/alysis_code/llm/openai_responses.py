@@ -38,6 +38,7 @@ from .error_metadata import (
     STREAM_ERROR_STATUS,
     apply_provider_error_metadata,
     provider_error_code,
+    raise_if_web_page,
     stream_error_status,
 )
 from .focused_input_diagnostic import record_stream_diagnostic
@@ -58,7 +59,13 @@ from .metadata import (
     merge_canonical_headers,
     stamp_response_for_route,
 )
-from .output_limit import DeclaredOutputLimit, fit_request_output, plan_limited_output
+from .output_limit import (
+    DeclaredOutputLimit,
+    allow_full_output,
+    expected_output,
+    fit_request_output,
+    plan_limited_output,
+)
 from .protocols import (
     OPENAI_RESPONSES_PROTOCOL,
     get_provider_protocol_capabilities,
@@ -77,6 +84,7 @@ from .request_plan import LLMRequestPlan, RequestCachePlan, WireRequestDiagnosti
 from .request_shape import build_request_shape_report
 from .streaming import (
     SSEFrame,
+    WatchedStreamLines,
     decode_text_chunks,
     iter_lines_from_text_chunks,
     iter_sse_frames,
@@ -208,6 +216,11 @@ _TEMPERATURE_UNSUPPORTED_TOKENS = (
 )
 _RESPONSES_OMIT_TEMPERATURE_MODELS: set[str] = set()
 
+# (endpoint and model, effort) pairs the provider refused. The effort is a saved
+# preference that outlives a model switch, so a model that does not take it
+# answers at its own default instead of failing every message.
+_RESPONSES_REFUSED_EFFORTS: set[tuple[str, str]] = set()
+
 # Endpoints (base_url + model) whose gateway rejected the optional ``include``
 # entries (e.g. ``web_search_call.action.sources``). Source metadata is an
 # enhancement, not a requirement, so once a gateway rejects it we stop sending
@@ -296,6 +309,15 @@ def _responses_temperature_unsupported(err: Exception) -> bool:
     if not any(marker in text for marker in _TEMPERATURE_UNSUPPORTED_STATUS_MARKERS):
         return False
     return any(token in text for token in _TEMPERATURE_UNSUPPORTED_TOKENS)
+
+
+def _responses_reasoning_effort_unsupported(err: Exception) -> bool:
+    text = str(err).casefold()
+    if "reasoning.effort" not in text and "reasoning_effort" not in text:
+        return False
+    if not any(marker in text for marker in _TEMPERATURE_UNSUPPORTED_STATUS_MARKERS):
+        return False
+    return "unsupported" in text or "not support" in text
 
 
 def _responses_reasoning_summary_unsupported(err: Exception) -> bool:
@@ -1617,7 +1639,7 @@ class _OpenAIResponsesStreamAccumulator:
 
     def finish(self) -> dict[str, Any]:
         if self.event_count <= 0:
-            raise LLMError("OpenAI Responses stream returned no events")
+            raise LLMStreamInterruptedError("OpenAI Responses stream returned no events")
         data = copy.deepcopy(self.final_response or self.response)
         output = data.get("output")
         if not isinstance(output, list) or not output:
@@ -2314,7 +2336,12 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
             )
         error_message = _extract_error_message(data)
         raw_error = data.get("error") if isinstance(data, dict) else None
-        if isinstance(raw_error, dict) and isinstance(raw_error.get("code"), str):
+        if isinstance(raw_error, dict) and (
+            isinstance(raw_error.get("code"), str)
+            # The ChatGPT service names a used-up plan only in ``type``. Surfaces that receive the
+            # text alone need it to tell the plan's limit from a short wait.
+            or str(raw_error.get("type")) in HARD_QUOTA_CODES
+        ):
             error_text = json.dumps(data)
         else:
             error_text = error_message or repr(data)
@@ -2501,6 +2528,8 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
         if max_tokens is not None:
             max_tokens = _clamp_responses_max_output_tokens(max_tokens)
         max_tokens = plan_limited_output(self, max_tokens)
+        if plan.max_tokens is None:
+            max_tokens = expected_output(self, max_tokens)
         tool_mapping = _responses_tools(
             tools,
             mode=self.web_search_mode,
@@ -2520,6 +2549,12 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
             provider_key=self.provider_key,
             model=self.model,
         )
+        if (
+            reasoning is not None
+            and (include_omit_key, reasoning.get("effort")) in _RESPONSES_REFUSED_EFFORTS
+        ):
+            reasoning.pop("effort")
+            reasoning = reasoning or None
         documented_temperature_reason = documented_temperature_omit_reason(
             self.model,
             provider_key=self.provider_key,
@@ -2761,13 +2796,11 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
                 telemetry_on_reasoning_delta(delta)
 
         # A surface that can erase a reply it was already showing (the delta callback's
-        # stream_restart channel, as for Chat Completions) lets an interrupted stream be asked
-        # again after output reached it: the partial reply is erased right before the retry.
+        # stream_restart channel, as for Chat Completions) lets a reply that a dropped connection,
+        # a busy provider or a cut-off stream broke off be asked again after output reached it: the
+        # partial reply is erased right before the retry.
         restart_surface = getattr(on_text_delta, "stream_restart", None)
         surface_can_reset = callable(restart_surface)
-
-        def _keeps_retry(error: BaseException) -> bool:
-            return surface_can_reset and isinstance(error, LLMStreamInterruptedError)
 
         def _on_provider_retry(attempt: int, reason: str, wait_seconds: float) -> None:
             nonlocal public_output_emitted
@@ -2868,6 +2901,23 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
                 _refresh_request_metadata()
                 return True
 
+            def _retry_without_reasoning_effort(err: Exception) -> bool:
+                nonlocal payload, reasoning
+                sent = payload.get("reasoning")
+                effort = sent.get("effort") if isinstance(sent, dict) else None
+                # Reasoning turned off stays off: the default would turn it on.
+                if effort in {None, "none"} or not _responses_reasoning_effort_unsupported(err):
+                    return False
+                _RESPONSES_REFUSED_EFFORTS.add((include_omit_key, effort))
+                if isinstance(reasoning, dict):
+                    reasoning = {k: v for k, v in reasoning.items() if k != "effort"} or None
+                payload = dict(payload)
+                payload["reasoning"] = {k: v for k, v in sent.items() if k != "effort"}
+                if not payload["reasoning"]:
+                    payload.pop("reasoning")
+                _refresh_request_metadata()
+                return True
+
             while True:
                 try:
                     client_context = (
@@ -2924,6 +2974,8 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
                                         )
                                         _refresh_request_metadata()
                                         continue
+                                    if _retry_without_reasoning_effort(err):
+                                        continue
                                     if _retry_without_reasoning_summary(err):
                                         continue
                                     if _retry_without_include(err):
@@ -2973,7 +3025,7 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
                         "OpenAI Responses decompression failed: "
                         f"{sanitize_error_text_for_output(e)}"
                     )
-                    if stream and public_output_emitted:
+                    if stream and public_output_emitted and not surface_can_reset:
                         mark_provider_call_non_retryable(err)
                     raise err from e
                 except DeadlineExhausted:
@@ -2981,13 +3033,13 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
                 except Exception as e:  # noqa: BLE001
                     raise_if_cancelled(cancellation_token)
                     if isinstance(e, LLMError):
-                        if stream and public_output_emitted and not _keeps_retry(e):
+                        if stream and public_output_emitted and not surface_can_reset:
                             mark_provider_call_non_retryable(e)
                         raise
                     err = LLMError(
                         f"OpenAI Responses request failed: {sanitize_error_text_for_output(e)}"
                     )
-                    if stream and public_output_emitted:
+                    if stream and public_output_emitted and not surface_can_reset:
                         mark_provider_call_non_retryable(err)
                     raise err from e
                 if response.status_code >= 400:
@@ -3010,6 +3062,8 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
                         input_mode = "full_retry_after_previous_response_id_rejected"
                         payload = _build_payload(sent_input, prior_response_id=None)
                         _refresh_request_metadata()
+                        continue
+                    if _retry_without_reasoning_effort(err):
                         continue
                     if _retry_without_reasoning_summary(err):
                         continue
@@ -3053,6 +3107,8 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
             self.route_identity,
         )
         if _response_hit_output_limit(result.raw):
+            if plan.max_tokens is None:
+                allow_full_output(self)
             # Raise only after normalization, accounting and route stamping, and
             # outside transport retries. Recovery belongs to the agent turn.
             raise LLMOutputLimitError(result)
@@ -3098,7 +3154,8 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
             _observed_byte_chunks(),
             encoding=response.encoding or "utf-8",
         )
-        for frame in iter_sse_frames(iter_lines_from_text_chunks(text_chunks)):
+        lines = WatchedStreamLines(iter_lines_from_text_chunks(text_chunks))
+        for frame in iter_sse_frames(lines):
             raw_event = parse_sse_json_frame(frame, stream_name="OpenAI Responses stream")
             if not isinstance(raw_event, dict):
                 raise LLMError("OpenAI Responses stream emitted non-object JSON event")
@@ -3122,6 +3179,16 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
                 # cleanup used by Chat Completions so a late EOF cannot retry the answer.
                 complete_http1_response(response, body_chunks, cancellation_token)
                 break
+        if not accumulator.event_count:
+            raise_if_web_page(response)
+            if (document := lines.document()) is not None:
+                text, value = document
+                if value.get("error"):
+                    raise _responses_stream_error(value, "error", headers=response.headers)
+                whole = self._parse_chat_response(httpx.Response(200, text=text))
+                if on_text_delta is not None and whole.content:
+                    on_text_delta(whole.content)
+                return whole
         data = accumulator.finish()
         return self._parse_chat_response(_response_from_json(data))
 
@@ -3130,6 +3197,7 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
         try:
             data = response.json()
         except Exception as e:  # noqa: BLE001
+            raise_if_web_page(response)
             raise LLMError("OpenAI Responses returned non-JSON response") from e
         if not isinstance(data, dict):
             raise LLMError("Unexpected OpenAI Responses payload: expected JSON object")

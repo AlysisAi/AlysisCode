@@ -194,6 +194,29 @@ run outside the sandbox. Without capabilities, root can change a file in the pro
 only where the file's permissions allow it, as any other user can. Use the project's owner
 instead of root if commands cannot write there.
 
+#### Inside a host's own sandbox
+
+A launcher can hold the whole engine in a sandbox of its own whose filter refuses `mount`,
+as an Alysis Cloud server does for each owl. Bubblewrap can't start a second sandbox there.
+Such a launcher sets `ALYSIS_HOST_SANDBOX=1` in the engine's environment. The engine then
+runs its own file worker (reading, listing, searching and approved changes) directly, in the
+launcher's sandbox. The worker gets the same folder checks and the same cleaned environment,
+it has no input, and it can't change what a Bubblewrap launch mounts read-only, such as `.git`.
+
+With no sandbox around it, the worker holds itself to what Bubblewrap would have shown it: it
+opens no file and lists no folder outside the project folders and its own runtime, also not
+through a link. At most it can show whether a path that a link or an argument names exists. Git
+can't be held like that, and a repository's own files can point it anywhere, so it never sees
+the project folder as a repository: patches are applied from an empty one, and the tools that
+read a repository (`git_status`, `git_diff`, `git_history`) are refused. Searches read no ignore
+files, so they also cover ignored files. These are the worker's own rules for Alysis's code, not
+a boundary against hostile code, so the launcher's sandbox has to limit what the whole engine
+can reach.
+
+This covers only the engine's own file worker. Commands that a person or a model writes still
+need a sandbox of their own and are refused without one. The variable changes nothing where
+Bubblewrap can start.
+
 ### macOS Seatbelt
 
 Seatbelt uses `/usr/bin/sandbox-exec`; nothing needs to be installed. Shell commands,

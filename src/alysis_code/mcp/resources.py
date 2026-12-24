@@ -215,7 +215,7 @@ def normalize_list_resources_result(
             )
         )
     next_cursor = result.get("nextCursor")
-    if next_cursor is None:
+    if next_cursor is None or next_cursor == "":
         return tuple(normalized), None
     return tuple(normalized), _require_string(next_cursor, context="resources/list nextCursor")
 

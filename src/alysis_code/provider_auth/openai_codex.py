@@ -28,9 +28,11 @@ from ..llm.cache_capabilities import (
     CacheCapabilitySpec,
 )
 from .base import (
+    ProviderAccountMismatchError,
     ProviderAccountStatus,
     ProviderAuthError,
     ProviderCredentialScopeMismatchError,
+    ProviderIdentityUncheckedError,
     ProviderLoginRequiredError,
     ProviderModel,
     ProviderReasoningEffort,
@@ -41,9 +43,11 @@ from .store import (
     ProviderTokenRecord,
     delete_provider_token,
     load_provider_token,
+    provider_refresh_lock,
     remember_subscription_registration,
     save_provider_token,
     save_refreshed_provider_token,
+    set_aside_corrupt_provider_store,
     subscription_registration,
 )
 
@@ -245,6 +249,7 @@ class OpenAICodexSubscriptionAuth:
         if not _LOGIN_LOCK.acquire(blocking=False):
             raise ProviderAuthError("Another ChatGPT sign-in is already in progress.")
         try:
+            set_aside_corrupt_provider_store()
             record = self._browser_login(write, new_account=normalized == "browser-new-account")
             if _PLAN_SCOPE not in record.scopes:
                 previous = load_provider_token(self.provider_id)
@@ -261,6 +266,15 @@ class OpenAICodexSubscriptionAuth:
         return self.account_status()
 
     def logout(self) -> ProviderAccountStatus:
+        if set_aside_corrupt_provider_store():
+            return ProviderAccountStatus(
+                connected=False,
+                verified=False,
+                detail=(
+                    "Disconnected locally; the saved sign-in was damaged, so it could not be "
+                    "revoked with ChatGPT."
+                ),
+            )
         record = load_provider_token(self.provider_id)
         revoke_error: str | None = None
         if record is not None:
@@ -712,19 +726,23 @@ class OpenAICodexSubscriptionAuth:
                 while not acquired:
                     _throw_if_cancelled(cancellation_token)
                     acquired = lock.acquire(timeout=_CANCELLATION_POLL_SECONDS)
-            _throw_if_cancelled(cancellation_token)
-            current = load_provider_token(self.provider_id)
-            if current is None:
-                raise ProviderLoginRequiredError("ChatGPT credentials were removed; connect again.")
-            if force_refresh and current.access_token != record.access_token:
-                return current
-            if not force_refresh and current.expires_at > time.time() + _REFRESH_SKEW_SECONDS:
-                return current
-            return self._refresh(
-                current,
-                allow_unexpired_fallback=not force_refresh,
-                cancellation_token=cancellation_token,
-            )
+            with provider_refresh_lock(
+                self.provider_id, on_wait=lambda: _throw_if_cancelled(cancellation_token)
+            ):
+                current = load_provider_token(self.provider_id)
+                if current is None:
+                    raise ProviderLoginRequiredError(
+                        "ChatGPT credentials were removed; connect again."
+                    )
+                if force_refresh and current.access_token != record.access_token:
+                    return current
+                if not force_refresh and current.expires_at > time.time() + _REFRESH_SKEW_SECONDS:
+                    return current
+                return self._refresh(
+                    current,
+                    allow_unexpired_fallback=not force_refresh,
+                    cancellation_token=cancellation_token,
+                )
         finally:
             if acquired:
                 lock.release()
@@ -804,7 +822,15 @@ class OpenAICodexSubscriptionAuth:
         if not access_token or not refresh_token:
             raise ProviderLoginRequiredError("ChatGPT session expired; connect your account again.")
         id_token = str(data.get("id_token") or "").strip()
-        claims = self._validate_id_token(id_token, record.client_id, None) if id_token else {}
+        claims: dict[str, Any] = {}
+        if id_token:
+            try:
+                claims = self._validate_id_token(id_token, record.client_id, None)
+            except ProviderIdentityUncheckedError:
+                # The refresh token just sent is spent, so losing its successor here would sign
+                # the person out. An identity token is optional on a refresh (OIDC Core 12.2):
+                # one that can't be checked now is left out, like one that wasn't sent.
+                id_token = ""
         if claims and claims["sub"] != record.subject:
             raise ProviderLoginRequiredError(
                 "ChatGPT credential refresh resolved to a different account; connect again."
@@ -863,7 +889,7 @@ class OpenAICodexSubscriptionAuth:
         auth_url = f"{_ISSUER}/api/accounts/authorize?{urlencode(params)}"
         callback: dict[str, str] = {}
         server.RequestHandlerClass = _callback_handler(callback, expected_state)
-        server.timeout = 0.5
+        server.timeout = 0.1
         try:
             write("Opening Continue with ChatGPT in your browser…")
             if not open_url(auth_url):
@@ -948,7 +974,7 @@ class OpenAICodexSubscriptionAuth:
             raise ProviderAuthError("ChatGPT token response was incomplete.")
         claims = self._validate_id_token(id_token, client_id, nonce)
         if expected_subject and claims["sub"] != expected_subject:
-            raise ProviderAuthError(
+            raise ProviderAccountMismatchError(
                 "The sign-in belongs to a different ChatGPT account. Use Switch account."
             )
         return ProviderTokenRecord(
@@ -975,7 +1001,9 @@ class OpenAICodexSubscriptionAuth:
                 raise ValueError()
             return data
         except (httpx.HTTPError, ValueError) as exc:
-            raise ProviderAuthError("Could not validate ChatGPT identity configuration.") from exc
+            raise ProviderIdentityUncheckedError(
+                "ChatGPT identity could not be verified right now. Check your connection and try again."
+            ) from exc
 
     def _revocation_endpoint(self) -> str:
         endpoint = str(self._discovery().get("revocation_endpoint") or "")
@@ -1057,12 +1085,14 @@ def _pkce_challenge(verifier: str) -> str:
 
 
 def _bind_callback_server() -> HTTPServer:
-    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     last_error: OSError | None = None
     for port in _CALLBACK_PORTS:
         try:
-            return HTTPServer(("127.0.0.1", port), BaseHTTPRequestHandler)
+            # Browsers open spare connections and leave them silent. Each connection gets its own
+            # thread, so one of those never keeps the real callback, or the time limit, waiting.
+            return ThreadingHTTPServer(("127.0.0.1", port), BaseHTTPRequestHandler)
         except OSError as exc:
             last_error = exc
     raise ProviderAuthError("Could not open the local ChatGPT login callback port.") from last_error
@@ -1087,20 +1117,25 @@ def _callback_handler(
                 return
             error = str((query.get("error_description") or query.get("error") or [""])[0])
             if error:
-                result.update({"done": "1", "error": error})
-                self._respond(400, error)
+                self._finish(400, error, {"error": error})
                 return
             code = str((query.get("code") or [""])[0])
             if not code:
-                result.update({"done": "1", "error": "Missing authorization code."})
-                self._respond(400, "Missing authorization code.")
+                missing = "Missing authorization code."
+                self._finish(400, missing, {"error": missing})
                 return
-            result.update(
-                {"done": "1", "code": code, "client_id": str((query.get("client_id") or [""])[0])}
+            self._finish(
+                200,
+                "Sign-in response received. Return to Alysis Code to see the result.",
+                {"code": code, "client_id": str((query.get("client_id") or [""])[0])},
             )
-            self._respond(
-                200, "Sign-in response received. Return to Alysis Code to see the result."
-            )
+
+        def _finish(self, status: int, message: str, outcome: dict[str, str]) -> None:
+            # The sign-in goes on, and may exit, once the outcome is there: answer the tab first.
+            try:
+                self._respond(status, message)
+            finally:
+                result.update({**outcome, "done": "1"})
 
         def log_message(self, _format: str, *_args: Any) -> None:
             return

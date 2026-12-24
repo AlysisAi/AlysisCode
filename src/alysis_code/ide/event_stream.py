@@ -570,8 +570,11 @@ class ProtocolEventSurface(NoopSurface):
     def emit_owl_progress_note(self, kind: str, text: str) -> None:
         self._emit_event(ProtocolPayloadEvent("owl_progress_note", {"kind": kind, "text": text}))
 
-    def emit_owl_model_retry(self) -> None:
-        self._emit_event(ProtocolPayloadEvent("owl_model_retry", {}))
+    def emit_owl_model_retry(self, request_limit: str | None = None, seconds: float = 0) -> None:
+        """The model's provider asked for a pause of ``seconds``. ``request_limit`` is the hosted
+        account's own limit of requests, when that is what the turn waits for."""
+        limit = {"request_limit": request_limit, "seconds": seconds} if request_limit else {}
+        self._emit_event(ProtocolPayloadEvent("owl_model_retry", limit))
 
     def emit_owl_file_receipt(self, name: str, receipt: dict[str, Any]) -> None:
         self._emit_event(ProtocolPayloadEvent("owl_file_receipt", {"name": name, **receipt}))

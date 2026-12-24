@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import posixpath
 import re
 import subprocess
 import tempfile
@@ -11,6 +12,7 @@ from typing import Any
 
 from ..command_text import command_text
 from ..diff_paths import iter_patch_paths, parse_diff_git_line
+from ..file_worker_confinement import empty_repository, worker_is_confined
 from ..git_safe import build_git_cmd, build_git_process_env
 from ..host_file_handles import open_host_file_read
 from .errors import GitDirectoryAccessError, GitError
@@ -187,10 +189,22 @@ def _patch_lock(root: Path) -> threading.RLock:
         return lock
 
 
+def _leads_through_a_link(root: Path, name: str) -> bool:
+    place = root.resolve()
+    for part in Path(name).parts:
+        place = place / part
+        if place.is_symlink() or place.is_junction():
+            return True
+    return False
+
+
 def _capture_patch_preconditions(root: Path, patch_text: str) -> tuple[FilePrecondition, ...]:
     preconditions: list[FilePrecondition] = []
     for raw_path in iter_patch_paths(patch_text):
         normalized_path = _resolve_git_path(root, raw_path)
+        if _leads_through_a_link(root, raw_path):
+            # The approval, the write rules and Git would each mean another file by this name.
+            raise GitError(f"A patch can't change a file through a link: {raw_path}")
         try:
             preconditions.append(capture_file_precondition(root=root, path=normalized_path))
         except StaleFileError as exc:
@@ -209,6 +223,30 @@ def _assert_patch_preconditions(
             assert_file_precondition(root=root, precondition=precondition)
         except StaleFileError as exc:
             raise GitStaleFileError(exc.path) from exc
+
+
+def _assert_patch_names_every_path(root: Path, patch_text: str, env: dict[str, str]) -> None:
+    """Refuse a patch that changes a file its headers did not name to the checks before it.
+
+    Git reads more header forms than iter_patch_paths does, and the approval, the write rules and
+    the preconditions go by the latter's list. Only Git can say what Git will change, asked in the
+    same ``env`` as it then changes it.
+    """
+    listed = _run_git_checked(
+        root=root,
+        args=["apply", "--numstat", "-z"],
+        input_s=patch_text,
+        env=env,
+        fallback="git apply preflight failed",
+    ).stdout
+    # As written: a listed link does not stand for the file it leads to.
+    named = {posixpath.normpath(path) for path in iter_patch_paths(patch_text)}
+    for record in listed.split("\0"):
+        path = record.split("\t", 2)[-1]
+        if path and posixpath.normpath(path) not in named:
+            raise GitError(
+                f"malformed patch: its headers do not name every file it changes: {path}"
+            )
 
 
 def _resolve_git_path(root: Path, user_path: str) -> str:
@@ -642,6 +680,20 @@ def git_apply_patch(
             prefix="alysis-patch-index-", dir=root if isolated_object_store else None
         ) as temporary:
             patch_env = dict(os.environ)
+            # Inside a repository's folder, Git counts a patch's names from the repository's top and
+            # passes over any outside the folder without a word. This patch's names count from
+            # ``root``, so for this patch ``root`` is the top.
+            if worker_is_confined():
+                repository = empty_repository(Path(temporary) / "repository")
+                patch_env["GIT_DIR"] = os.fspath(repository)
+            else:
+                patch_env["GIT_DIR"] = _run_git_checked(
+                    root=root,
+                    args=["rev-parse", "--absolute-git-dir"],
+                    fallback="git apply preflight failed",
+                ).stdout.removesuffix("\n")
+            patch_env["GIT_WORK_TREE"] = os.fspath(root.resolve())
+            _assert_patch_names_every_path(root, normalized_patch, patch_env)
             patch_env["GIT_INDEX_FILE"] = os.fspath(Path(temporary) / "index")
             if isolated_object_store:
                 # Native containment keeps the real .git read-only. All blobs
@@ -658,9 +710,18 @@ def git_apply_patch(
             )
             existing_paths = [item.path for item in preconditions if item.exists]
             if existing_paths:
+                # Only the listed files: a file's own name can read as a pattern (``*``, ``:!name``).
+                # Whatever the index lacks, such as an unlisted source of a rename, Git then refuses.
                 _run_git_checked(
                     root=root,
-                    args=[*no_filters, "add", "-f", "--", *existing_paths],
+                    args=[
+                        "--literal-pathspecs",
+                        *no_filters,
+                        "add",
+                        "-f",
+                        "--",
+                        *existing_paths,
+                    ],
                     env=patch_env,
                     fallback="git apply preflight failed",
                 )

@@ -226,6 +226,7 @@ class Assignment:
         props = base.parameters["properties"]
         props.pop("replace")
         props.pop("imageFrom")
+        props.pop("path")
         name = self.descriptor["name"]
         props["name"] = {"type": "string", "enum": [name]}
         return replace(

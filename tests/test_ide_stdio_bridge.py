@@ -16,6 +16,7 @@ import pytest
 from alysis_code.config import AppConfig, clone_cfg, get_api_key, load_config, save_config
 from alysis_code.extensions.models import InstalledExtensionState
 from alysis_code.ide import management_protocol, stdio_bridge
+from alysis_code.ide.mcp_oauth_lifecycle import OAuthVaultError
 from alysis_code.ide.prompt_queue import DurablePromptQueue
 from alysis_code.ide.stdio_bridge import StdioBridge
 from alysis_code.ide.structured_state import DurableStructuredState
@@ -1202,6 +1203,29 @@ def test_management_redaction_helper_covers_nested_payloads_and_url_userinfo(
     assert "https://<redacted>@example.test/path" in text
 
 
+def test_management_redaction_reads_the_environment_once_however_large_the_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from alysis_code.ide import protocol
+
+    reads = []
+
+    def secrets() -> tuple[str, ...]:
+        reads.append(1)
+        return ("κρυφό-secret-value",)
+
+    monkeypatch.setattr(protocol, "_env_secret_values", secrets)
+    rows = [{"name": f"row {i}", "nested": ["κρυφό-secret-value", i]} for i in range(200)]
+
+    redacted = management_protocol._redact_payload({"rows": rows})
+
+    assert len(reads) == 1
+    assert [row["nested"] for row in redacted["rows"]] == [["<redacted>", i] for i in range(200)]
+    # The next answer reads it again: a key set meanwhile is hidden too.
+    management_protocol._redact_payload("text")
+    assert len(reads) == 2
+
+
 @pytest.mark.parametrize("method", sorted(management_protocol.MUTATING_MANAGEMENT_METHODS))
 def test_stdio_bridge_management_mutations_require_workspace_trust(method: str) -> None:
     out = io.StringIO()
@@ -1343,6 +1367,7 @@ def test_stdio_bridge_mcp_auth_login_start_does_not_block_and_logout_is_confirme
         oauth=SimpleNamespace(
             client_id="public-client",
             authorization_server_url="https://auth.example/oauth",
+            redirect_port=None,
             scopes=("read", "write"),
         ),
     )
@@ -1483,6 +1508,42 @@ def test_stdio_bridge_mcp_auth_login_start_does_not_block_and_logout_is_confirme
         "secret_values_included": False,
     }
     assert "oauth-secret-value" not in out.getvalue()
+
+
+def test_stdio_bridge_explains_why_a_plugin_sign_in_step_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    monkeypatch.setenv("ALYSIS_CONFIG_DIR", os.fspath(config_dir))
+    server = {
+        "transport": "http",
+        "url": "https://mcp.example.com/mcp",
+        "oauth": {"client_id": "public-client"},
+    }
+    (config_dir / "mcp.json").write_text(json.dumps({"servers": {"demo": server}}))
+
+    def _unreadable_store(_server_id: str) -> None:
+        raise OAuthVaultError("OAuth credentials could not be read securely.")
+
+    out = io.StringIO()
+    coordinator = SimpleNamespace(logout=_unreadable_store, close=lambda: None)
+    bridge = StdioBridge(stdout=out, mcp_oauth_coordinator=coordinator)
+
+    payload = _send_bridge_request(
+        bridge,
+        out,
+        "mcp.auth.logout",
+        {
+            "workspace": os.fspath(tmp_path),
+            "workspace_trusted": True,
+            "server_id": "demo",
+            "yes": True,
+        },
+    )
+
+    assert payload["error"]["code"] == "mcp_oauth_error"
+    assert payload["error"]["message"] == "OAuth credentials could not be read securely."
 
 
 @pytest.mark.parametrize(
@@ -2214,6 +2275,7 @@ def test_stdio_bridge_base_url_only_override_uses_cloned_current_model() -> None
             base_url="https://chatgpt.com/backend-api/codex",
             auth_provider="openai-codex",
             default_model="subscription-default",
+            reasoning_effort="high",
         ),
     )
     set_active_profile(persisted_cfg, "chatgpt-codex")
@@ -2230,6 +2292,7 @@ def test_stdio_bridge_base_url_only_override_uses_cloned_current_model() -> None
     assert profile.default_model == "subscription-default"
     assert profile.base_url == "https://native.example.test/v1"
     assert profile.auth_provider is None
+    assert session_cfg.llm_reasoning_effort == "high"
     assert get_active_profile(persisted_cfg).name == "chatgpt-codex"
 
 
@@ -6347,7 +6410,8 @@ def test_ide_bridge_cli_health_subprocess() -> None:
             "git_apply_patch",
             "verify_run",
         ],
-        "timeout_seconds_default": 300,
+        "timeout_seconds_default": 14 * 24 * 60 * 60,
+        "timeout_seconds_unattended": 300,
     }
     assert payload["capabilities"]["features"]["event_replay"]["bounded"] is True
     assert not [

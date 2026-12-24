@@ -525,7 +525,11 @@ def _handle_chat_command(
             if not isinstance(cfg_obj, AppConfig):
                 console.print("[red]Toolbar settings unavailable:[/red] missing session config.")
                 return "handled"
-            save_config(cfg_obj)
+            from ...config import config_transaction
+
+            # Only the toolbar: this chat's own options, such as --base-url, stay in this chat.
+            with config_transaction() as saved_cfg:
+                saved_cfg.toolbar_items = list(active_items)
             console.print(f"Saved toolbar settings: {config_path()}")
             return "handled"
 
@@ -834,13 +838,12 @@ def _handle_chat_command(
                 from ... import config as config_mod
 
                 try:
-                    cfg_to_save = config_mod.load_config()
                     from ...profiles import connection_fingerprint
 
-                    config_mod.ensure_subscription_menu_managed_key(cfg_to_save, config_key)
-                    previous_fingerprint = connection_fingerprint(cfg_to_save)
-                    config_mod.set_config_value(cfg_to_save, config_key, parts_config[2])
-                    config_mod.save_config(cfg_to_save)
+                    with config_mod.config_transaction() as cfg_to_save:
+                        config_mod.ensure_subscription_menu_managed_key(cfg_to_save, config_key)
+                        previous_fingerprint = connection_fingerprint(cfg_to_save)
+                        config_mod.set_config_value(cfg_to_save, config_key, parts_config[2])
                     if connection_fingerprint(cfg_to_save) != previous_fingerprint:
                         console.print(
                             "[yellow]Model access changed. This session is closing so the old "
@@ -1278,13 +1281,20 @@ def _handle_chat_command(
             return "exit"
         return "handled"
     if cmd in {"/logout"}:
-        from ...account_login import logout as _alysis_logout
+        from ... import account_login
 
         cfg = getattr(session, "cfg", None)
-        if cfg is not None and _alysis_logout(cfg):
+        result = account_login.sign_out(cfg) if cfg is not None else None
+        if result is not None and result.cleared and result.revoked:
             console.print(
                 "[green]Logged out.[/green] Your Alysis Code key was revoked; "
                 "hosted models will refuse further requests until you /login again."
+            )
+        elif result is not None and result.cleared:
+            note = account_login.UNREVOKED_KEY_NOTE.format(url=account_login.cloud.account_url())
+            console.print(
+                "[green]Logged out.[/green] Your stored Alysis Code key was removed. "
+                f"[yellow]{note}[/yellow]"
             )
         else:
             console.print("You're not logged in to an Alysis Code account.")

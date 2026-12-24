@@ -59,6 +59,9 @@ class ReasoningContract:
     default: str = ""  # server default value; "" when unknown / not applicable
     off: str = OFF_UNKNOWN
     replay_reasoning_content: bool = False
+    # The provider answers 400 when an earlier assistant message lacks reasoning_content. A
+    # message another model wrote has none to replay, so it is sent as an empty string.
+    requires_reasoning_content_field: bool = False
     accepts_tool_choice_while_reasoning: bool = True
     emits_flat_reasoning_effort: bool = False  # verified on Chat Completions
     notes: str = ""
@@ -575,6 +578,7 @@ _CONTRACTS: dict[str, tuple[tuple[str, ReasoningContract], ...]] = {
                 default="high",
                 off=OFF_EXPLICIT,
                 replay_reasoning_content=True,
+                requires_reasoning_content_field=True,
                 accepts_tool_choice_while_reasoning=False,
                 notes="low|high|max are the exact effort values; thinking:{type} is the "
                 "separate on/off toggle; "
@@ -994,6 +998,7 @@ _CONTRACTS: dict[str, tuple[tuple[str, ReasoningContract], ...]] = {
                 wire=WIRE_THINKING_TYPE,
                 values=("enabled",),
                 off=OFF_IMPOSSIBLE,
+                requires_reasoning_content_field=True,
                 notes="thinking:{'type':'disabled'} = 400 'invalid thinking'; "
                 "temperature!=1.0 or top_p!=0.95 = 400",
             ),
@@ -1006,6 +1011,7 @@ _CONTRACTS: dict[str, tuple[tuple[str, ReasoningContract], ...]] = {
                 values=("low", "high", "max"),
                 default="max",
                 off=OFF_IMPOSSIBLE,
+                requires_reasoning_content_field=True,
                 emits_flat_reasoning_effort=True,
                 notes="uses reasoning_effort, not thinking; do not send the K2.x param",
             ),
@@ -1016,6 +1022,7 @@ _CONTRACTS: dict[str, tuple[tuple[str, ReasoningContract], ...]] = {
                 mode=OPTIONAL,
                 wire=WIRE_THINKING_TYPE,
                 off=OFF_EXPLICIT,
+                requires_reasoning_content_field=True,
                 notes="the only toggleable model on this surface; replay reasoning_content "
                 "in tool loops",
             ),
@@ -1033,6 +1040,7 @@ _CONTRACTS: dict[str, tuple[tuple[str, ReasoningContract], ...]] = {
                 values=("low", "high", "max"),
                 default="max",
                 off=OFF_IMPOSSIBLE,
+                requires_reasoning_content_field=True,
                 emits_flat_reasoning_effort=True,
                 notes="thinking only; a request that turns thinking off is rejected",
             ),
@@ -1045,6 +1053,7 @@ _CONTRACTS: dict[str, tuple[tuple[str, ReasoningContract], ...]] = {
                 values=("low", "high", "max"),
                 default="high",
                 off=OFF_SWAPS_MODEL,
+                requires_reasoning_content_field=True,
                 emits_flat_reasoning_effort=True,
                 notes="disabling thinking silently routes the request to K2.6 — surface "
                 "the substitution, never treat it as a speed knob",
@@ -1057,6 +1066,7 @@ _CONTRACTS: dict[str, tuple[tuple[str, ReasoningContract], ...]] = {
                 wire=WIRE_THINKING_TYPE,
                 values=("enabled",),
                 off=OFF_SWAPS_MODEL,
+                requires_reasoning_content_field=True,
                 notes="thinking defaults on; 'off' is a silent K2.6 substitution",
             ),
         ),

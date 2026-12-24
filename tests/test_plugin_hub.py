@@ -12,6 +12,8 @@ import copy
 import io
 import itertools
 import json
+import socket
+import threading
 import urllib.error
 from pathlib import Path
 from typing import Any
@@ -861,3 +863,34 @@ def test_continuation_needs_the_same_live_account_and_rechecks_its_tools():
     client._connections[-1]["id"] = "ca_other"
     assert hub_apps.load_hub_catalogs(client, target=account)[0] == []
     assert client.calls == []
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n50\r\nabc",
+        b"HTTP/1.1 500 Error\r\nTransfer-Encoding: chunked\r\n\r\n50\r\nabc",
+        b"not an HTTP answer\r\n\r\n",
+    ],
+    ids=["cut_short", "error_cut_short", "not_http"],
+)
+def test_a_broken_answer_from_the_app_service_leaves_a_chat_without_apps(answer, monkeypatch):
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    with socket.create_server(("127.0.0.1", 0)) as server:
+
+        def serve() -> None:
+            connection, _address = server.accept()
+            with connection:
+                connection.recv(65536)
+                connection.sendall(answer)
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        client = hub_apps.HubAppsClient(
+            "slk_fixture", url=f"http://127.0.0.1:{server.getsockname()[1]}", timeout_s=5
+        )
+        catalogs, status = hub_apps.load_hub_catalogs(client)
+        thread.join(5)
+
+    assert catalogs == []
+    assert status["error"] in {"offline", "unavailable"}

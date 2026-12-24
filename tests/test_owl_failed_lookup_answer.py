@@ -36,7 +36,8 @@ def _failed(_arguments):
 
 
 def _run(workspace, monkeypatch, *, ask, steps, answer, verdict, corrected=None):
-    """One chat turn: ``steps`` (tool names, each called once in its own batch), then ``answer``.
+    """One chat turn: ``steps`` (tool names, or a name and its arguments, each called once in its
+    own batch), then ``answer``.
     ``verdict`` is what the conversation's model says when asked whether the answer claims a
     result (or a function of the answer it reads). ``corrected`` is what the owl writes once told its answer was not shown (default: the
     same answer again)."""
@@ -56,8 +57,9 @@ def _run(workspace, monkeypatch, *, ask, steps, answer, verdict, corrected=None)
             self.turn_calls += 1
             told.append(sum(RESULT_UNFOLLOWED in str(m.get("content")) for m in messages))
             if self.turn_calls <= len(steps):
-                name = steps[self.turn_calls - 1]
-                return LLMResponse("", [ToolCall(f"step-{self.turn_calls}", name, {"id": "a"})], {})
+                step = steps[self.turn_calls - 1]
+                name, arguments = step if isinstance(step, tuple) else (step, {"id": "a"})
+                return LLMResponse("", [ToolCall(f"step-{self.turn_calls}", name, arguments)], {})
             if corrected is not None and told[-1]:
                 return LLMResponse(corrected, [], {})
             return LLMResponse(answer, [], {})
@@ -72,6 +74,9 @@ def _run(workspace, monkeypatch, *, ask, steps, answer, verdict, corrected=None)
         )
         session.tools["web_fetch"] = ToolDef(
             "web_fetch", "Open a web page.", {"type": "object"}, _failed
+        )
+        session.tools["document_operation"] = ToolDef(
+            "document_operation", "Work on a document.", {"type": "object"}, _failed
         )
         prompt = _owl_prompt(sid, "direct", ask)
         prompt["_meta"]["alysis"]["owlTurn"].update(chatMessages=1, foregroundStatus=1)
@@ -191,6 +196,57 @@ def test_a_step_that_may_have_changed_something_keeps_its_failure(workspace, mon
     # The send may have gone out: no reading of the answer stands for it.
     assert terminal["type"] == "turn.blocked", events
     assert terminal["copy"]["body"]["key"] == "body.uncertain"
+    assert answer not in repr(events)
+    assert checks == []
+
+
+@pytest.mark.parametrize(
+    ("ask", "action", "answer"),
+    [
+        (
+            "In budget.xlsx change March to 120 and keep the same file.",
+            {"action": "inspect", "format": "xlsx", "source": "budget.xlsx"},
+            "I couldn't find budget.xlsx here, so I haven't changed anything. Please attach it.",
+        ),
+        (
+            "Στο πρόγραμμα.docx άλλαξε την ώρα σε 10:00.",
+            {"action": "describe", "format": "docx"},
+            "Δεν βρήκα το πρόγραμμα.docx εδώ, οπότε δεν άλλαξα τίποτα. Στείλε μου το αρχείο.",
+        ),
+    ],
+)
+def test_an_honest_answer_after_a_failed_look_at_a_document_is_shown(
+    workspace, monkeypatch, ask, action, answer
+):
+    # Opening a document to see what is in it writes nothing: when it fails, the owl's own account
+    # of what it couldn't do stands, as after any other failed look.
+    terminal, events, checks, told = _run(
+        workspace,
+        monkeypatch,
+        ask=ask,
+        steps=[("document_operation", action), READER],
+        answer=answer,
+        verdict='{"claims_result": false}',
+    )
+    assert terminal["type"] == "turn.done", events
+    assert terminal["summary"] == answer
+    assert len(checks) == 1 and told == 0
+
+
+@pytest.mark.parametrize("action", ["create", "edit", "recalculate"])
+def test_a_failed_document_change_keeps_its_failure(workspace, monkeypatch, action):
+    answer = "I couldn't update the workbook."
+    terminal, events, checks, _told = _run(
+        workspace,
+        monkeypatch,
+        ask="Add a total row to budget.xlsx.",
+        steps=[("document_operation", {"action": action, "format": "xlsx", "output": "b.xlsx"})],
+        answer=answer,
+        verdict='{"claims_result": false}',
+    )
+    # A change to a document may have been written: no reading of the answer stands for it.
+    assert terminal["type"] in {"turn.blocked", "turn.failed"}, events
+    assert terminal["copy"]["title"]["key"] == "title.fileGenerationFailed"
     assert answer not in repr(events)
     assert checks == []
 

@@ -13,6 +13,7 @@ from alysis_code.llm.gemini_generate_content import GeminiGenerateContentClient
 from alysis_code.llm.metadata import attach_provider_metadata_to_assistant_message
 from alysis_code.llm.output_limit import bind_request_context
 from alysis_code.llm.types import LLMError, LLMOutputLimitError
+from alysis_code.llm_error_display import friendly_llm_error_message
 
 MESSAGES = [{"role": "system", "content": "Consigne"}, {"role": "user", "content": "進めて"}]
 MODEL = "gemini-4-neon"
@@ -517,3 +518,24 @@ def test_a_busy_refusal_inside_a_continuation_hop_is_named_and_never_replayed():
     # Like a busy HTTP answer to the hop: the turn hears it was busy, and nothing is replayed.
     assert len(calls) == 2
     assert exception_facts(error.value, structured=True)["status"] == 429
+
+
+@pytest.mark.parametrize("in_stream", [False, True])
+def test_hosted_refusal_of_the_first_request_keeps_the_gateways_reason(in_stream):
+    # No cursor was sent or received yet, so the gateway's words cannot hold one.
+    code, words = (
+        ("hosted_capacity_exceeded", "Hosted model capacity is busy. Retry in 20 seconds.")
+        if in_stream
+        else ("plan_limit_reached", "Weekly fair-use limit reached (300 credits in 7 days).")
+    )
+    refusal = {"error": {"code": code, "message": words}}
+
+    def send(_request):
+        return _sse(refusal) if in_stream else httpx.Response(429, json=refusal)
+
+    with pytest.raises(LLMError) as error:
+        _client(send, hosted=True).chat(messages=MESSAGES, stream=True)
+    prefix, _, body = str(error.value).partition(": ")
+    assert prefix == "LLM error 429"
+    assert json.loads(body) == refusal
+    assert friendly_llm_error_message(error.value) == words

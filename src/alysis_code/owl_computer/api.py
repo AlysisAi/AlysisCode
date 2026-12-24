@@ -56,6 +56,7 @@ ROUTES = [
     ("POST", re.compile(rf"/v1/owls/{OWL}/run"), "run"),
     ("GET", re.compile(rf"/v1/owls/{OWL}/frame"), "frame"),
     ("POST", re.compile(rf"/v1/owls/{OWL}/control"), "control"),
+    ("POST", re.compile(rf"/v1/owls/{OWL}/looks"), "looks"),
     ("POST", re.compile(rf"/v1/owls/{OWL}/input"), "input"),
     ("POST", re.compile(rf"/v1/owls/{OWL}/viewers"), "viewer"),
     ("POST", re.compile(rf"/v1/owls/{OWL}/export"), "export"),
@@ -447,6 +448,13 @@ class _Handler(BaseHTTPRequestHandler):
         computers = self.server.computers
         status = computers.take_control(owl) if held else computers.give_back(owl)
         self._send_json(HTTPStatus.OK, status)
+
+    def _looks(self, caller, owl):
+        self._host_only(caller)
+        allowed = self._json().get("allowed")
+        if type(allowed) is not bool:
+            raise Refusal(HTTPStatus.BAD_REQUEST, "invalid", "allowed must be true or false.")
+        self._send_json(HTTPStatus.OK, self.server.computers.let_look(owl, allowed))
 
     def _input(self, caller, owl):
         self._host_only(caller)
