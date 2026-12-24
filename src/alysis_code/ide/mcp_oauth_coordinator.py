@@ -12,7 +12,7 @@ import hmac
 import html
 import ipaddress
 import math
-import secrets
+import os
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -58,7 +58,10 @@ __all__ = [
     "McpOAuthLoginRequest",
 ]
 
-_CALLBACK_PREFIX = "/oauth/callback/"
+# The same address as `alysis mcp auth login`: a server compares the path with the redirect
+# address registered there (only the port may differ, RFC 8252 section 7.3). The one-time state
+# decides whether a callback belongs to a sign-in.
+_CALLBACK_PATH = "/oauth/callback"
 _MAX_CALLBACK_TARGET_BYTES = 16 * 1024
 _MAX_AUTHORIZATION_CODE_BYTES = 8 * 1024
 _MAX_STATE_BYTES = 2 * 1024
@@ -103,6 +106,7 @@ class McpOAuthLoginRequest:
     client_id: str = field(repr=False)
     scopes: tuple[str, ...] = field(default_factory=tuple)
     authorization_server_url: str | None = None
+    redirect_port: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,9 +159,11 @@ class EncryptedMcpOAuthTokenVault(OAuthTokenVault):
     """Adapter from lifecycle credentials to Alysis Code's encrypted OAuth store."""
 
     def store(self, server_id: str, tokens: OAuthTokenSet, *, binding_id: str) -> None:
-        if tokens.expires_at is None:
-            raise OAuthValidationError("MCP OAuth token expiry is missing.")
-        expires_at = datetime.fromtimestamp(float(tokens.expires_at), tz=UTC).replace(microsecond=0)
+        expires_at = (
+            None
+            if tokens.expires_at is None
+            else datetime.fromtimestamp(float(tokens.expires_at), tz=UTC).replace(microsecond=0)
+        )
         obtained_at = datetime.now(UTC).replace(microsecond=0)
         record = McpOAuthTokenRecord(
             access_token=tokens.access_token,
@@ -167,6 +173,7 @@ class EncryptedMcpOAuthTokenVault(OAuthTokenVault):
             granted_scopes=tokens.scopes,
             obtained_at=obtained_at,
             binding_id=binding_id,
+            resource=tokens.resource,
         )
         with _TOKEN_VAULT_LOCK:
             save_oauth_token_record(server_id, record)
@@ -232,7 +239,9 @@ class _CallbackInbox:
 
 class _LoopbackHttpServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = False
+    # Windows would let another program share the port. Elsewhere this only allows a sign-in
+    # right after another one on the same port.
+    allow_reuse_address = os.name != "nt"
 
 
 class _LoopbackCallbackHandler(BaseHTTPRequestHandler):
@@ -323,7 +332,7 @@ class _LoopbackCallbackHandler(BaseHTTPRequestHandler):
 
 class _LoopbackCallbackListener:
     def __init__(self, *, host: str, port: int) -> None:
-        self.callback_path = f"{_CALLBACK_PREFIX}{secrets.token_urlsafe(24)}"
+        self.callback_path = _CALLBACK_PATH
         self.inbox = _CallbackInbox()
         try:
             self._server = _LoopbackHttpServer((host, port), _LoopbackCallbackHandler)
@@ -436,10 +445,8 @@ class McpOAuthIdeCoordinator:
         except Exception:  # noqa: BLE001 - discovery providers may include sensitive details
             raise McpOAuthCoordinatorError("MCP OAuth metadata discovery failed.") from None
 
-        listener = _LoopbackCallbackListener(
-            host=self.config.callback_host,
-            port=self.config.callback_port,
-        )
+        self._cancel_pending_sign_in(request.server_id)
+        listener = self._open_listener(request.redirect_port)
         flow_registry = McpOAuthFlowRegistry(
             self.vault,
             self._registry.path,
@@ -458,7 +465,7 @@ class McpOAuthIdeCoordinator:
                     token_endpoint=metadata.token_endpoint,
                     client_id=request.client_id,
                     redirect_uri=listener.redirect_uri,
-                    scopes=request.scopes,
+                    scopes=request.scopes or metadata.resource_scopes,
                     extra_authorization_params={"resource": resource_server_url},
                     expires_in=(
                         self.config.callback_timeout_seconds
@@ -505,6 +512,26 @@ class McpOAuthIdeCoordinator:
             flow_registry.fail_pending(status.flow_id, error_code="worker_start_failed")
             raise McpOAuthCoordinatorError("MCP OAuth worker could not start.") from None
         return status
+
+    def _open_listener(self, redirect_port: int | None) -> _LoopbackCallbackListener:
+        host, port = self.config.callback_host, self.config.callback_port
+        if redirect_port is not None and redirect_port >= 1024:
+            try:
+                return _LoopbackCallbackListener(host=host, port=redirect_port)
+            except McpOAuthCoordinatorError:
+                pass  # In use: try another one, as the command line does.
+        return _LoopbackCallbackListener(host=host, port=port)
+
+    def _cancel_pending_sign_in(self, server_id: str) -> None:
+        """Make room for a new sign-in: the person closed the earlier page, or its app is gone."""
+        for status in self._registry.list(server_id=server_id):
+            if status.state is not OAuthFlowState.PENDING:
+                continue
+            try:
+                self.cancel(status.flow_id)
+            except OAuthFlowStateError:
+                # It received its answer meanwhile; the registry then reports the conflict.
+                continue
 
     def status(self, flow_id: str) -> OAuthFlowStatus:
         status = self._registry.status(flow_id)
@@ -687,8 +714,9 @@ def _tokens_from_record(record: McpOAuthTokenRecord) -> OAuthTokenSet:
         access_token=record.access_token,
         refresh_token=record.refresh_token,
         token_type=record.token_type,
-        expires_at=record.expires_at.timestamp(),
+        expires_at=None if record.expires_at is None else record.expires_at.timestamp(),
         scopes=record.granted_scopes,
+        resource=record.resource,
     )
 
 

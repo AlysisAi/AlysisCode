@@ -74,8 +74,36 @@ _EMAIL_RECEIPTS = {
     "EMAIL_MOVE_MESSAGES": "messagesMoved",
     "EMAIL_CHANGE_ADDRESS": "addressChanged",
 }
-#: Receipt kinds that confirm a host's Email step (owl_turn.py).
-EMAIL_HOST_RECEIPTS = frozenset(_EMAIL_RECEIPTS.values())
+# The receipt of a change to one of the owl's automations: made, changed, paused, resumed, started once or deleted. A new
+# schedule has a receipt of its own, which says when it runs.
+_ROUTINE_RECEIPT = "routineStep"
+_ROUTINE_CHANGES = frozenset({"create", "update", "pause", "resume", "run_now"})
+# The receipt of the settings tool's changes: the setting changed, or its card is in front of the
+# person. Its lookups are reads (`_APP_SETTINGS_LOOKUPS`).
+_SETTINGS_RECEIPT = "settingsStep"
+# The receipt of the tool that hangs up the person's live call with the owl.
+_CALL_ENDED_RECEIPT = "callEnded"
+#: Receipt kinds that confirm a step of the host's Email, automation, settings or call tools (owl_turn.py).
+HOST_STEP_RECEIPTS = frozenset(
+    {*_EMAIL_RECEIPTS.values(), _ROUTINE_RECEIPT, _SETTINGS_RECEIPT, _CALL_ENDED_RECEIPT}
+)
+
+#: The Engine's own tools that change files in the owl's folder.
+FILE_CHANGE_TOOLS = frozenset(
+    {
+        "fs_copy",
+        "fs_delete",
+        "fs_edit",
+        "fs_mkdir",
+        "fs_move",
+        "fs_write",
+        "git_apply_patch",
+    }
+)
+#: The receipt of such a step that ended: the Engine made the changes itself, so it attests to them.
+FILE_CHANGE_RECEIPT = "fileChange"
+#: The receipt of such a step that failed and left every file as it was: the Engine looked.
+FILE_UNCHANGED_RECEIPT = "fileUnchanged"
 
 #: The agents server's own way to run one of its tools that a turn does not list: the call runs that
 #: tool exactly as a direct call would, and its result comes back unchanged.
@@ -346,6 +374,15 @@ def permitted_by_request(
     return grant is not None and grant.permits(server_id, tool_name, stays_inside, arguments)
 
 
+def shows_own_screen(server_id: str | None, tool_name: str, *, host: bool) -> bool:
+    """The host's own call tool that shows the owl's screen to the person on their call, or stops it.
+
+    It changes nothing on any computer and reaches no one but the person on the call, who can stop it
+    there, so it never waits for an approval, whoever started the turn.
+    """
+    return host and server_id == "agents" and tool_name == "show_screen"
+
+
 def asked_by_host(server_id: str | None) -> bool:
     """Whether the current turn's host puts every call of this server to the person itself."""
     grant = _current.get()
@@ -470,6 +507,9 @@ def owl_host_action(
         )
     ):
         return "read"
+    if tool_name == "app_settings" and isinstance(action, str):
+        # A receipt can verify a change, but the normal approval rules still apply.
+        return _SETTINGS_RECEIPT
     if tool_name == "memory_update" and arguments.get("action") in (
         "append",
         "prefer",
@@ -487,6 +527,18 @@ def owl_host_action(
     ):
         # A targeted receipt can verify a write, never authorize one.
         return "targetSchedule" if "for_bot_id" in arguments else "schedule"
+    called, inner = tool_name, arguments
+    if tool_name == _AGENTS_CALL_THROUGH:
+        called, inner = arguments.get("name"), arguments.get("arguments")
+    if called == "end_call":
+        # The host hangs up only the live call its own person has with this owl.
+        return _CALL_ENDED_RECEIPT
+    action = inner.get("action") if isinstance(inner, Mapping) else None
+    if called == "delete_trigger" or (
+        called == "trigger" and isinstance(action, str) and action in _ROUTINE_CHANGES
+    ):
+        # A receipt can verify these, but the normal approval rules still apply.
+        return _ROUTINE_RECEIPT
     return None
 
 
@@ -507,7 +559,10 @@ def turn_tools(session: Any, tools: dict[str, Any]) -> dict[str, Any]:
 
 
 __all__ = [
-    "EMAIL_HOST_RECEIPTS",
+    "HOST_STEP_RECEIPTS",
+    "FILE_CHANGE_RECEIPT",
+    "FILE_CHANGE_TOOLS",
+    "FILE_UNCHANGED_RECEIPT",
     "OWL_HOST_ACTION_SERVERS",
     "OwnComputerGrant",
     "PersonRequestError",

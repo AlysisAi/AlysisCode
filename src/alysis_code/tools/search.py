@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from ..command_text import command_text
+from ..file_worker_confinement import worker_is_confined
 from ..project_folders import containing_root
 from .errors import SearchError
 
@@ -404,6 +405,9 @@ def search_rg(
         cmd = ["rg", "--no-ignore-parent", "--no-require-git"]
         if _rg_supports_no_config():
             cmd.append("--no-config")
+        if worker_is_confined():
+            # An ignore file can be a link to any file, whose lines would then shape the result.
+            cmd.append("--no-ignore")
         if literal:
             cmd.append("--fixed-strings")
         if not case_sensitive:

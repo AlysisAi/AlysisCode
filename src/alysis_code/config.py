@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -25,7 +26,7 @@ from pydantic import (
     model_validator,
 )
 
-from .atomic_io import atomic_write_json
+from .atomic_io import atomic_write_json, set_aside
 from .branding import (
     canonical_user_config_dir,
     canonical_user_data_dir,
@@ -1080,7 +1081,8 @@ def load_config() -> AppConfig:
         return cfg
 
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        # Windows editors can save UTF-8 with a byte order mark.
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
     except Exception as e:  # noqa: BLE001 - user-controlled file
         raise ConfigError(f"Failed to read config: {path}") from e
 
@@ -1116,7 +1118,14 @@ def load_config() -> AppConfig:
         and k not in _REMOVED_CONFIG_KEYS
         and k not in migrated_runtime_keys
     }
-    cfg = AppConfig(**known)
+    try:
+        cfg = AppConfig(**known)
+    except ValidationError as e:
+        problem = e.errors()[0]
+        name = ".".join(str(part) for part in problem["loc"])
+        raise ConfigError(
+            f"Invalid setting{f' {name}' if name else ''} in {path}: {problem['msg']}."
+        ) from e
     cfg.extra_fields = unknown
     _migrate_serialized_provider_retry_defaults(cfg)
     from .profiles import migrate_legacy_to_profiles, sync_active_profile_to_config
@@ -1247,9 +1256,8 @@ def _migrate_delegated_codex_subscription(
     return True
 
 
-def save_config(cfg: AppConfig) -> None:
-    path = config_path()
-
+def config_snapshot(cfg: AppConfig) -> dict[str, Any]:
+    """Everything ``save_config`` writes for ``cfg``, detached from it."""
     try:
         validated = AppConfig.model_validate(cfg.model_dump())
     except ValidationError as exc:
@@ -1259,9 +1267,70 @@ def save_config(cfg: AppConfig) -> None:
     if cfg.extra_fields:
         extra_fields = dict(cfg.extra_fields)
         extra_fields.pop("web_search_enabled", None)
-        data.update(extra_fields)
+        data.update(copy.deepcopy(extra_fields))
+    return data
 
-    atomic_write_json(path, data, ensure_ascii=True)
+
+def save_config(cfg: AppConfig) -> None:
+    path = config_path()
+    try:
+        atomic_write_json(path, config_snapshot(cfg), ensure_ascii=True)
+    except OSError as exc:
+        raise _settings_not_writable(path, exc) from exc
+
+
+def _settings_not_writable(path: Path, exc: OSError) -> ConfigError:
+    return ConfigError(f"Could not save settings to {path}: {exc.strerror or exc}.")
+
+
+def save_config_changes(
+    cfg: AppConfig,
+    *,
+    since: dict[str, Any],
+    loader: Callable[[], AppConfig] | None = None,
+    saver: Callable[[AppConfig], None] | None = None,
+) -> None:
+    """Save what changed in ``cfg`` after the ``since`` snapshot, and only that.
+
+    For an edit that stays open while a person decides or a service answers: the config is
+    read again under the lock, so a setting another window or process saved meanwhile stays.
+    """
+    edited = config_snapshot(cfg)
+    with config_transaction(loader=loader, saver=saver) as saved:
+        merged = _with_changes(config_snapshot(saved), since, edited)
+        try:
+            updated = AppConfig(
+                **{key: value for key, value in merged.items() if key in AppConfig.model_fields}
+            )
+        except ValidationError as exc:
+            raise ConfigError(f"Invalid configuration: {exc.errors()[0]['msg']}") from exc
+        for name in AppConfig.model_fields:
+            setattr(saved, name, getattr(updated, name))
+        saved.extra_fields = {
+            key: value for key, value in merged.items() if key not in AppConfig.model_fields
+        }
+        from .profiles import sync_active_profile_to_config
+
+        # The top-level model and endpoint follow whichever profile is active now.
+        sync_active_profile_to_config(saved)
+
+
+def _with_changes(
+    saved: dict[str, Any], before: dict[str, Any], after: dict[str, Any]
+) -> dict[str, Any]:
+    """``saved`` with what differs between ``before`` and ``after`` applied, setting by setting."""
+    merged = dict(saved)
+    for key in before.keys() | after.keys():
+        if key not in after:
+            merged.pop(key, None)
+        elif key not in before or before[key] != after[key]:
+            values = (saved.get(key), before.get(key), after[key])
+            merged[key] = (
+                _with_changes(*values)
+                if all(isinstance(value, dict) for value in values)
+                else after[key]
+            )
+    return merged
 
 
 @contextmanager
@@ -1296,9 +1365,12 @@ def config_transaction(
                 return
 
             path = config_path()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            lock_path = _config_lock_path(path)
-            with lock_path.open("a+b") as handle:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                opened = _config_lock_path(path).open("a+b")
+            except OSError as exc:
+                raise _settings_not_writable(path, exc) from exc
+            with opened as handle:
                 _acquire_config_file_lock(handle)
                 try:
                     cfg = load()
@@ -1551,11 +1623,16 @@ def _load_credentials_data() -> dict[str, Any]:
     if not path.exists():
         return {}
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    except ValueError:  # Not JSON, or not text at all.
+        raw = None
     except Exception as e:  # noqa: BLE001 - user-controlled file
         raise ConfigError(f"Failed to read persisted API key: {path}") from e
     if not isinstance(raw, dict):
-        raise ConfigError(f"Invalid persisted API key format (expected JSON object): {path}")
+        raise ConfigError(
+            f"The file with your saved sign-in is damaged: {path}. "
+            "Run `alysis login` to sign in again."
+        )
     return dict(raw)
 
 
@@ -1573,18 +1650,63 @@ def _save_credentials_data(data: dict[str, Any]) -> None:
         pass
 
 
+def recover_damaged_credentials() -> bool:
+    """Make room for a new sign-in or key when credentials.json is damaged; whether it was.
+
+    Only for content nothing can read again (cut short, emptied, not a JSON object). It is set
+    aside, never deleted, and the keys the protected store holds stay saved.
+    """
+    from . import saved_keys
+
+    path = credentials_path()
+    if not path.exists():
+        return False
+    with saved_keys.locked(saved_keys_path()):
+        try:
+            damaged = not isinstance(json.loads(path.read_text(encoding="utf-8-sig")), dict)
+        except FileNotFoundError:
+            return False
+        except ValueError:  # Not JSON, or not text at all.
+            damaged = True
+        except OSError:  # The file may be fine: whoever reads it next reports this.
+            return False
+        if damaged:
+            try:
+                set_aside(path)
+            except OSError as exc:
+                raise ConfigError(f"The damaged file could not be moved: {path}") from exc
+            credentials: dict[str, Any] = {}
+            saved_keys.list_stored_keys(saved_keys_path(), credentials)
+            if credentials:
+                _save_credentials_data(credentials)
+    return damaged
+
+
 def load_persisted_api_key() -> str | None:
     raw = _load_credentials_data()
     value = str(raw.get("api_key") or "").strip()
     return value or None
 
 
-def save_persisted_api_key(api_key: str) -> None:
-    normalized = str(api_key or "").strip()
-    if not normalized:
+def _api_key_to_save(value: str) -> str:
+    """The key as a request can carry it: one line of plain characters."""
+    # A copied key can start or end with an invisible mark (a byte order mark, zero-width space).
+    key = str(value or "").strip().strip("\ufeff\u200b\u2060").strip()
+    if not key:
         raise ConfigError("API key is empty.")
+    if not (key.isascii() and key.isprintable()):
+        raise ConfigError(
+            "This API key can't be used: it has a line break or a character that keys don't have. "
+            "Copy it again from the provider's page."
+        )
+    return key
+
+
+def save_persisted_api_key(api_key: str) -> None:
+    normalized = _api_key_to_save(api_key)
     from . import saved_keys
 
+    recover_damaged_credentials()
     with saved_keys.locked(saved_keys_path()):
         data = _load_credentials_data()
         data["api_key"] = normalized
@@ -1622,9 +1744,8 @@ def save_persisted_profile_key(profile_name: str, value: str) -> None:
     from .profiles import ProfileSpec
 
     normalized_name = ProfileSpec(name=str(profile_name or "").strip().lower()).name
-    normalized_key = str(value or "").strip()
-    if not normalized_key:
-        raise ConfigError("API key is empty.")
+    normalized_key = _api_key_to_save(value)
+    recover_damaged_credentials()
     save = (
         saved_keys.save_plain_key
         if normalized_name in _shared_key_profiles()
@@ -1715,7 +1836,7 @@ def resolve_profile_api_key(
         if env_key:
             return ApiKeyResolution(key=env_key, source=f"env:{env_name}")
     active_profile = str((cfg.extra_fields or {}).get("active_profile") or "").strip()
-    if profile.name == active_profile:
+    if profile.name == active_profile and _uses_general_saved_key(profile.name):
         legacy_key = load_persisted_api_key()
         if legacy_key:
             return ApiKeyResolution(key=legacy_key, source="stored:legacy")
@@ -1724,6 +1845,16 @@ def resolve_profile_api_key(
         if openai_key:
             return ApiKeyResolution(key=openai_key, source="env:OPENAI_API_KEY")
     return ApiKeyResolution(key=None, source="missing")
+
+
+def _uses_general_saved_key(profile_name: str | None) -> bool:
+    """Whether the key saved for no connection in particular may be used for this one.
+
+    The Alysis account has its own sign-in. After signing out, a key saved for another provider
+    must not go to Alysis in its place."""
+    from .alysis_cloud import PROFILE_KEY
+
+    return profile_name != PROFILE_KEY
 
 
 def _resolve_ide_profile_api_key(cfg: AppConfig, profile_name: str) -> ApiKeyResolution:
@@ -1782,7 +1913,7 @@ def resolve_api_key(
         resolved = resolve_profile_api_key(effective_cfg, profile_name)
         if resolved.key and (not prefer_profile_scoped or resolved.source != "env:OPENAI_API_KEY"):
             return resolved
-    legacy_key = load_persisted_api_key()
+    legacy_key = load_persisted_api_key() if _uses_general_saved_key(profile_name) else None
     if legacy_key:
         return ApiKeyResolution(key=legacy_key, source="stored:legacy")
     if prefer_profile_scoped:
@@ -1916,7 +2047,10 @@ def _missing_api_key_message(cfg: AppConfig) -> str:
         suggestions.append(f"run `alysis profile set-key {profile.name} --key <key>`")
         if is_openai_endpoint:
             suggestions.append("set OPENAI_API_KEY")
-    suggestions.append("run `alysis config set-api-key`")
+    if profile is None or _uses_general_saved_key(profile.name):
+        suggestions.append("run `alysis config set-api-key`")
+    else:
+        suggestions = ["run `alysis login` to sign in to your Alysis account"]
     sentences = [suggestion[0].upper() + suggestion[1:] for suggestion in suggestions]
     # A missing key is almost always a "which store did this process read?" question, so
     # the error names the exact file and profile this process consulted. Paths and
@@ -2139,6 +2273,20 @@ def _coerce_non_negative_float(value: str, *, key: str) -> float:
         raise ConfigError(f"{key} must be a number") from e
     if parsed < 0:
         raise ConfigError(f"{key} must be >= 0")
+    return parsed
+
+
+def _coerce_temperature(value: str, *, key: str) -> float:
+    from .run_provenance import TEMPERATURE_RANGE
+
+    low, high = TEMPERATURE_RANGE
+    message = f"{key} must be a number between {low:g} and {high:g}"
+    try:
+        parsed = float(value)
+    except ValueError as e:
+        raise ConfigError(message) from e
+    if not low <= parsed <= high:  # Also refuses nan.
+        raise ConfigError(message)
     return parsed
 
 
@@ -2646,7 +2794,7 @@ _WEB_FETCH_TRUSTED_DOMAINS_DISABLED_ENV_VALUES = frozenset(
 def _parse_trusted_domain_list(value: str) -> list[str]:
     """Parse a ``config set web_fetch_trusted_domains`` value.
 
-    Comma-separated hosts. ``none``/``off``/``[]``/empty clears the allowlist;
+    Comma-separated hosts, or a JSON array of them. ``none``/``off``/``[]``/empty clears the allowlist;
     ``default`` restores the curated registry defaults. Every entry must carry
     a usable host (validated with the same normalizer the session tracker uses).
     """
@@ -2655,9 +2803,15 @@ def _parse_trusted_domain_list(value: str) -> list[str]:
         return []
     if text.lower() in {"default", "defaults"}:
         return list(DEFAULT_WEB_FETCH_TRUSTED_DOMAINS)
+    raw_entries: list[Any] = text.split(",")
+    if text.startswith("["):
+        try:
+            raw_entries = json.loads(text)
+        except json.JSONDecodeError as e:
+            raise ConfigError("web_fetch_trusted_domains must be a valid JSON array") from e
     entries: list[str] = []
-    for raw_entry in text.split(","):
-        entry = raw_entry.strip()
+    for raw_entry in raw_entries:
+        entry = str(raw_entry).strip()
         if not entry:
             continue
         if normalize_trusted_domain_entry(entry) is None:
@@ -3283,6 +3437,8 @@ def set_config_value(
     if key == "llm_reasoning_effort":
         resolved_effort = _coerce_reasoning_effort(value, key=key)
         cfg.llm_reasoning_effort = resolved_effort
+        # The menu's saved choice would otherwise still apply after "auto".
+        cfg.extra_fields.pop("llm_thinking_label", None)
         from .profiles import update_active_profile_defaults
 
         profile_effort = resolved_effort or "auto"
@@ -3492,11 +3648,11 @@ def set_config_value(
         return cfg
 
     if key == "temperature":
-        _apply_legacy_temperature_override(cfg, _coerce_non_negative_float(value, key=key))
+        _apply_legacy_temperature_override(cfg, _coerce_temperature(value, key=key))
         return cfg
 
     if key in _ROLE_TEMPERATURE_FIELDS.values():
-        setattr(cfg, key, _coerce_non_negative_float(value, key=key))
+        setattr(cfg, key, _coerce_temperature(value, key=key))
         return cfg
 
     if key == "stream":

@@ -15,6 +15,7 @@ messages here are for the command line.
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import threading
@@ -173,13 +174,14 @@ class HubAppsClient:
         except urllib.error.HTTPError as exc:
             try:
                 code = json.loads(exc.read(4096)).get("error")
-            except (ValueError, UnicodeDecodeError, AttributeError, OSError):
+            except (ValueError, AttributeError, OSError, http.client.HTTPException):
                 code = None
             reason = code if isinstance(code, str) and code in MESSAGES else None
             raise HubAppsError(reason or _STATUS_REASONS.get(exc.code, "unavailable")) from None
         except cloud.AlysisCloudConfigError:
             raise HubAppsError("unavailable") from None
-        except (urllib.error.URLError, TimeoutError, OSError):
+        except (OSError, http.client.HTTPException):
+            # A refused, timed-out or half-finished connection, or an answer that isn't HTTP.
             raise HubAppsError("offline") from None
         try:
             payload = json.loads(raw) if len(raw) <= _RESPONSE_MAX else None

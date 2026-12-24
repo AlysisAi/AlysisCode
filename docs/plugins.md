@@ -385,7 +385,7 @@ makes a hub call.
 | `enabled` | `bool` | No | Whether the component is enabled by default. Defaults to `true`. |
 | `transport` | `"stdio" \| "http"` | Yes | MCP transport kind. |
 | `host_managed` | `bool` | No | Defaults to `false`. Requires HTTP with no `env` or `oauth`. The desktop host manages credentials and transport; installation does not create a Python MCP connection. Older engines reject this field. |
-| `command` | `list[str]` | Conditionally | Required when `transport = "stdio"`. Forbidden when `transport = "http"`. Each element must be non-empty. |
+| `command` | `list[str]` | Conditionally | Required when `transport = "stdio"`. Forbidden when `transport = "http"`. Each element must be non-empty. An element that names a file in the plugin, such as `server.py`, is run from the installed plugin; a first element without a folder is looked up on `PATH`. |
 | `url` | `HttpUrl` | Conditionally | Required when `transport = "http"`. Forbidden when `transport = "stdio"`. URLs must use `https`, except `http://localhost...` and `http://127.0.0.1...` are allowed for local development. |
 | `env` | `list[str]` | No | Environment variable names exposed to the server process. Each entry must match `^[A-Z][A-Z0-9_]*$`. Defaults to `[]`. |
 | `scopes` | `list[str]` | Yes | Declared MCP scopes. Must contain at least 1 and at most 32 non-empty entries. |

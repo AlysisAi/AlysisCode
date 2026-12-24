@@ -11,6 +11,7 @@ import httpx
 
 from ..mcp import github_policy_json
 from .error_metadata import apply_provider_error_metadata, stream_error_status
+from .gemini_generate_content import GeminiGenerateContentClient, error_body_text
 from .http_cancellation import cancellable_httpx_request, raise_if_cancelled
 from .rate_limit_metadata import provider_error_detail
 from .streaming import SSEFrame, iter_sse_frames
@@ -102,6 +103,7 @@ def generate(
         if hosted_model:
             body = {"model": hosted_model, "stream": True, "request": body}
         reason = None
+        submitted_cursor = cursor
         cursor = None
         usage = {}
         with cancellable_httpx_request(
@@ -114,8 +116,10 @@ def generate(
             stream=stream,
         ) as response:
             if response.status_code != 200:
-                # The provider's message may quote the submitted cursor.
                 response.read()
+                if not submitted_cursor:
+                    raise GeminiGenerateContentClient._llm_error_from_response(response)
+                # The provider's message may quote the submitted cursor.
                 try:
                     detail = provider_error_detail(response.json())
                 except ValueError:
@@ -134,9 +138,13 @@ def generate(
                     # Classified by the status its fields stand for, as its HTTP twin would
                     # be, with the stream's own Retry-After.
                     detail = provider_error_detail(data)
+                    status = stream_error_status(detail)
+                    text = "Gemini generation failed"
+                    if status and not (submitted_cursor or cursor):
+                        text = f"LLM error {status}: {error_body_text(data)}"
                     raise apply_provider_error_metadata(
-                        LLMError("Gemini generation failed"),
-                        status=stream_error_status(detail),
+                        LLMError(text),
+                        status=status,
                         detail=detail,
                         headers=response.headers,
                     )

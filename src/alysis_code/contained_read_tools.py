@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import shlex
+import shutil
 import sys
 from collections.abc import Callable
 from dataclasses import asdict, replace
@@ -14,18 +15,24 @@ from typing import Any
 
 from . import committed_edits
 from .config import ConfigError
+from .diff_paths import iter_patch_paths
 from .host_read_worker import (
     FILESYSTEM_ONLY_TOOLS,
     MAX_REQUEST_BYTES,
     MAX_RESULT_BYTES,
     READ_TOOLS,
+    REPOSITORY_TOOLS,
     WRITE_TOOLS,
 )
 from .host_tool_packet import stage_packet
 from .macos_access import FileIdentity
 from .project_folders import allowed_roots
-from .sandbox_runner import build_shell_runner_from_settings, select_shell_sandbox_backend
-from .sandbox_settings import ShellSandboxSettings
+from .sandbox_runner import (
+    bubblewrap_is_refused,
+    build_shell_runner_from_settings,
+    select_shell_sandbox_backend,
+)
+from .sandbox_settings import ShellSandboxSettings, host_sandbox_holds_engine
 
 
 class ContainedGitDirectoryError(ConfigError):
@@ -54,6 +61,23 @@ def _worker_argv() -> list[str]:
         return [sys.executable, "--alysis-internal-file-worker"]
     package = str(Path(__file__).resolve().parent).encode("utf-8").hex()
     return [sys.executable, "-I", "-B", "-c", _WORKER_BOOTSTRAP.format(package_hex=package)]
+
+
+def _launch_failure(completed: Any) -> str:
+    """Bubblewrap's own reason that the worker never started, or "". Nothing else the command
+    printed is repeated: a worker that ran can name private files in its errors."""
+    lines = [line.strip() for line in str(completed.stderr or "").splitlines()]
+    reason = next((line for line in lines if line.startswith("bwrap: ")), "")
+    return f" ({reason[:200]})" if reason else ""
+
+
+def _changed_paths(name: str, arguments: dict[str, Any]) -> tuple[str, ...]:
+    """Every path a mutation names as one it changes (host_read_worker.WRITE_TOOLS)."""
+    fields = ("path", "destination_path", *(() if name == "fs_copy" else ("source_path",)))
+    named = [arguments.get(field) for field in fields]
+    if name == "git_apply_patch":
+        named.extend(iter_patch_paths(str(arguments.get("patch") or "")))
+    return tuple(str(path) for path in named if path is not None)
 
 
 class ContainedReadTools:
@@ -106,6 +130,8 @@ class ContainedReadTools:
         )
         self.runner = None
         self.write_runner = None
+        # Captured with the settings: nothing later in this process's environment can add it.
+        self.in_host_sandbox = host_sandbox_holds_engine()
 
     @classmethod
     def for_settings(cls, settings: ShellSandboxSettings, root: Path) -> ContainedReadTools | None:
@@ -157,6 +183,7 @@ class ContainedReadTools:
                 cancel_check=cancel_check,
                 timeout_s=timeout_s,
                 expected_edit=expected,
+                changes=_changed_paths(name, arguments),
             )
 
     def _request(self, name: str, arguments: dict[str, Any]) -> bytes:
@@ -179,6 +206,7 @@ class ContainedReadTools:
         cancel_check,
         timeout_s: int,
         expected_edit: dict[str, Any] | None = None,
+        changes: tuple[str, ...] = (),
     ) -> dict[str, Any]:
         choice = select_shell_sandbox_backend(self.settings)
         if choice.backend not in {"windows-mxc", "windows-native", "bwrap", "seatbelt"}:
@@ -204,6 +232,23 @@ class ContainedReadTools:
                 root=self.root,
                 arguments=arguments,
                 tool=tool,
+                timeout_s=budget,
+                cancel_check=cancel_check,
+            )
+        elif (
+            choice.backend == "bwrap"
+            and self.in_host_sandbox
+            and bubblewrap_is_refused(shutil.which("bwrap") or "bwrap")
+        ):
+            if tool in REPOSITORY_TOOLS:
+                raise ConfigError(
+                    "Git repositories can't be read here: no sandbox can keep Git to this folder. "
+                    "Read, search and change the files themselves instead."
+                )
+            completed = runner.run_in_host_sandbox(
+                root=self.root,
+                argv=[*_worker_argv(), *arguments],
+                changes=changes,
                 timeout_s=budget,
                 cancel_check=cancel_check,
             )
@@ -233,7 +278,10 @@ class ContainedReadTools:
         try:
             envelope = json.loads(completed.stdout)
         except (TypeError, ValueError) as exc:
-            raise ConfigError("Contained read worker failed; no host fallback was used") from exc
+            raise ConfigError(
+                "Contained read worker failed; no host fallback was used"
+                + _launch_failure(completed)
+            ) from exc
         if (
             completed.returncode != 0
             or not isinstance(envelope, dict)

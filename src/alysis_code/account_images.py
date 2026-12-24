@@ -31,6 +31,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from http.client import HTTPException
 from typing import Any
 
 from . import alysis_cloud as cloud
@@ -72,6 +73,7 @@ def _fetch(key: str) -> dict[str, Any] | None:
     except (
         cloud.AlysisCloudConfigError,
         urllib.error.URLError,
+        HTTPException,
         TimeoutError,
         OSError,
         ValueError,

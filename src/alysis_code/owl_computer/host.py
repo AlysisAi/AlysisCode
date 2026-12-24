@@ -58,6 +58,15 @@ NO_WEBSITE_INPUT_META = {"alysis": {"ownComputer": True, "noWebsiteInput": True}
 # clipboard, programs, files or list of pages): such a look shows what an earlier step there did.
 SHOWS_SCREEN = frozenset({"computer_observe", "browser_observe", "browser_screenshot"})
 SHOWS_SCREEN_META = {"alysis": {"ownComputer": True, "noWebsiteInput": True, "showsScreen": True}}
+# What an owl may still do on its computer while the person drives it and lets it look: see the
+# whole screen. Nothing that opens or starts anything, so not the browser's own looks, which start
+# the browser when it is closed.
+LOOKS_WHILE_DRIVING = frozenset({"computer_observe"})
+CONTROL_HELD = "The person has taken control of this computer. Wait until they give it back."
+CONTROL_HELD_LOOKING = (
+    "The person is driving this computer and lets you look: computer_observe shows the screen, "
+    "but nothing else runs on it until they give it back."
+)
 # Of the tools that give no website input, its browser's moving about and reading: opening an
 # address, going back or forward, scrolling, switching or closing a page, reading it. One that
 # fails has changed nothing a website or the person receives, as a failed web read hasn't
@@ -516,8 +525,11 @@ class OwlComputers:
                 submissions = _Submissions(
                     turn, arguments, BrowserNotSent if browser else DesktopNotSent
                 )
+                looking = (
+                    self.views.only_looking() if name in LOOKS_WHILE_DRIVING else nullcontext()
+                )
                 try:
-                    with self._working(owl):
+                    with self._working(owl), looking:
                         if browser:
                             return self.browsers.call(
                                 task,
@@ -541,9 +553,8 @@ class OwlComputers:
                     submissions.failed(error)
                     raise
             except ComputerControlPause:
-                raise ControlHeld(
-                    "The person has taken control of this computer. Wait until they give it back."
-                ) from None
+                looks = self.views.looks(self.owner, owl)
+                raise ControlHeld(CONTROL_HELD_LOOKING if looks else CONTROL_HELD) from None
             finally:
                 token.returned = True
                 if turn is None:
@@ -711,6 +722,7 @@ class OwlComputers:
             "state": state,
             "held": turn is not None,
             "control": "person" if self.views.fenced(self.owner, owl) else "owl",
+            "looks": self.views.looks(self.owner, owl),
         }
 
     # The person's hands and eyes ---------------------------------------------------------------
@@ -730,6 +742,14 @@ class OwlComputers:
         except BaseException:
             self.views.fence(self.owner, owl, False)
             raise
+        return self.status(owl)
+
+    def let_look(self, owl: str, allowed: bool) -> dict:
+        """While the person holds control, whether the owl may still see the screen
+        (``LOOKS_WHILE_DRIVING``); its hands stay off either way. A computer the person does not
+        hold is left as it is, and giving it back or taking it again ends the looking."""
+        owl_key(owl)
+        self.views.let_look(self.owner, owl, allowed)
         return self.status(owl)
 
     def give_back(self, owl: str) -> dict:

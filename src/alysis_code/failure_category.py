@@ -99,6 +99,13 @@ _CONTEXT_WINDOW_ERROR_MARKERS = (
     "input token count exceeds",
     "too many input tokens",
     "input token limit exceeded",
+    "exceeds the maximum number of tokens allowed",  # Gemini
+    "exceed context limit",  # Anthropic, input plus requested output
+    "maximum prompt length",  # xAI
+    "exceeded model token limit",  # Kimi
+    "context window exceeds limit",  # MiniMax
+    "exceeds the available context size",  # llama.cpp
+    "greater than the context length",  # LM Studio
 )
 
 
@@ -132,6 +139,10 @@ def is_provider_throttling_error(error: Any) -> bool:
     status_code = _extract_status_code_from_chain(error)
     if status_code == 429:
         return True
+    # A refusal of the request itself stays one, whatever words the provider quotes in it
+    # ("messages.429: unexpected role"). Only a 403 is also used to refuse excess requests.
+    if status_code in _PROVIDER_PERMANENT_4XX_STATUS_CODES - {403}:
+        return False
 
     message = str(error or "").casefold()
     if not message:
@@ -162,7 +173,14 @@ def provider_unavailable_retry_reason(error: Any) -> str | None:
     if status_code in _PROVIDER_UNAVAILABLE_STATUS_CODES:
         return "provider_unavailable"
 
+    from .llm.types import LLMStreamInterruptedError, LLMStreamNoProgressError
+
     for exc in _iter_exception_chain(error):
+        # Their own words ("ended before message_stop") name no network failure.
+        if isinstance(exc, LLMStreamInterruptedError):
+            return "provider_stream_interrupted"
+        if isinstance(exc, LLMStreamNoProgressError):
+            return "provider_no_progress"
         if isinstance(exc, httpx.RemoteProtocolError):
             return "provider_stream_truncated"
         if isinstance(exc, httpx.ReadError | httpx.ReadTimeout):

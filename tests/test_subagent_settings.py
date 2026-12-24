@@ -246,3 +246,31 @@ def test_cli_lists_and_sets(isolated: Path, monkeypatch: pytest.MonkeyPatch) -> 
 
     both = runner.invoke(app, ["agents", "set", "general", "--clear", "--model", "x"])
     assert both.exit_code != 0
+
+
+@pytest.mark.parametrize("surface", ["cli", "app"])
+def test_renaming_a_provider_keeps_the_subagents_set_to_it(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch, surface: str
+) -> None:
+    config.save_config(profiles_cfg())
+    monkeypatch.setattr(config, "load_persisted_profile_keys", lambda: {"main": "parent-key"})
+    isolated.mkdir(parents=True)
+    ours, other = isolated / "explorer.md", isolated / "reviewer.md"
+    ours.write_text('---\nname: explorer\nprofile: "parent"\n---\nLook around.\n', encoding="utf-8")
+    other.write_text("---\nname: reviewer\nprofile: child\n---\n", encoding="utf-8")
+
+    if surface == "cli":
+        result = CliRunner().invoke(app, ["profile", "rename", "parent", "Main"])
+        assert result.exit_code == 0, result.output
+    else:
+        management_protocol.handle_management_method(
+            "profile.rename",
+            {"old": "parent", "new": "Main", "workspace_trusted": True},
+            request_id=1,
+        )
+
+    assert ours.read_text(encoding="utf-8") == (
+        "---\nname: explorer\nprofile: main\n---\nLook around.\n"
+    )
+    assert "profile: child" in other.read_text(encoding="utf-8")
+    assert entry(subagent_catalog(config.load_config()), "explorer")["problem"] is None

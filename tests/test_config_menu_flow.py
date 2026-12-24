@@ -13,6 +13,7 @@ from alysis_code.cli_impl import config_menu as config_menu_mod
 from alysis_code.cli_impl.config_menu import ROLE_ORDER, thinking_label_from_cfg
 from alysis_code.config import (
     AppConfig,
+    config_snapshot,
     load_config,
     save_config,
 )
@@ -769,6 +770,7 @@ def test_save_and_exit_reports_permission_error_without_raising(
         state,
         load_config(),
         config_menu_mod._resolve_console(),
+        opened=config_snapshot(load_config()),
     )
 
     assert result.saved is False

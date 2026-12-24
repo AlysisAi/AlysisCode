@@ -60,6 +60,7 @@ from .owl_history import PrivateToolStep, pin_sources, retained_history
 from .settings import CompactionSettings
 from .spans import (
     HOST_MESSAGE_KEYS,
+    MISSING_IMAGES_KEY,
     TURN_SETUP_KEY,
     TurnSpan,
     UserMessage,
@@ -1046,7 +1047,11 @@ class ConversationCompactor:
             # No builder removes the host's own marks here; a provider's token
             # counter must not be sent them either.
             return [
-                {key: value for key, value in message.items() if key not in HOST_MESSAGE_KEYS}
+                {
+                    key: value
+                    for key, value in message.items()
+                    if key not in HOST_MESSAGE_KEYS and key != MISSING_IMAGES_KEY
+                }
                 for message in messages
             ]
         built = request_messages_builder(list(messages))

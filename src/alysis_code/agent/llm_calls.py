@@ -16,6 +16,7 @@ import threading
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+from ..compaction.spans import MISSING_IMAGES_KEY
 from ..internal_artifacts import provider_history_messages
 from ..language_policy import DEFAULT_REPLY_LANGUAGE, DEFAULT_REPLY_SCRIPT
 from ..llm.base import effective_tools_for_client
@@ -73,14 +74,28 @@ class RequestPhaseFailures:
 def without_host_message_keys(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Copies of the messages without the marks the host keeps for itself.
 
-    A provider is never sent them: some reject a field they do not know.
+    A provider is never sent them: some reject a field they do not know. A message that lost its
+    images when its conversation was reopened says so instead.
     """
     return [
-        {key: value for key, value in message.items() if key not in HOST_MESSAGE_KEYS}
+        _with_missing_images_note(
+            {key: value for key, value in message.items() if key not in HOST_MESSAGE_KEYS}
+        )
         if isinstance(message, dict)
         else message
         for message in messages
     ]
+
+
+def _with_missing_images_note(message: dict[str, Any]) -> dict[str, Any]:
+    names = message.pop(MISSING_IMAGES_KEY, None)
+    if names and isinstance(message.get("content"), str):
+        message["content"] += (
+            f"\n\n[Images attached to this message, not kept when the conversation was reopened: "
+            f"{', '.join(names)}. You can't see them now. If they matter, ask the user to attach "
+            "them again.]"
+        )
+    return message
 
 
 def _llm_error_status_code(err: LLMError) -> int | None:

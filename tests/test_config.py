@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 import alysis_code.atomic_io as atomic_io_mod
+import alysis_code.config as config_mod
 from alysis_code.config import (
     DEFAULT_SUBAGENT_TIMEOUT_S,
     DEFAULT_VERIFY_COMMANDS,
@@ -25,6 +26,7 @@ from alysis_code.config import (
     is_generic_verify_command_fallback,
     load_config,
     load_persisted_api_key,
+    load_persisted_profile_keys,
     normalize_verify_command_list,
     resolve_anthropic_prompt_cache_enabled,
     resolve_anthropic_prompt_cache_ttl,
@@ -143,6 +145,38 @@ def test_non_openai_profile_prefers_profile_env_over_alysis_env(
 
     assert resolved.key == "sk-ant"
     assert resolved.source == "env:ANTHROPIC_API_KEY"
+
+
+@pytest.mark.parametrize("profile_name", ["alysis", "elsewhere"])
+def test_general_saved_key_is_not_used_for_a_signed_out_alysis_account(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile_name: str
+) -> None:
+    from alysis_code.config import clear_persisted_profile_key, resolve_profile_api_key
+
+    monkeypatch.setenv("ALYSIS_CONFIG_DIR", os.fspath(tmp_path))
+    monkeypatch.delenv("ALYSIS_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-env-key")
+    cfg = AppConfig(model="some-model")
+    cfg.extra_fields = {"profiles": {}, "active_profile": ""}
+    add_profile(cfg, ProfileSpec(name=profile_name, base_url="https://models.example.test/v1"))
+    set_active_profile(cfg, profile_name)
+    save_config(cfg)
+    save_persisted_api_key("other-provider-key")
+    save_persisted_profile_key(profile_name, "own-key")
+    assert resolve_api_key().key == "own-key"
+
+    clear_persisted_profile_key(profile_name)
+
+    if profile_name == "alysis":
+        assert resolve_api_key().key is None
+        assert resolve_profile_api_key(cfg, profile_name).key is None
+        with pytest.raises(ConfigError, match="alysis login") as raised:
+            get_api_key()
+        assert "set-api-key" not in str(raised.value)
+    else:
+        assert resolve_api_key().key == "other-provider-key"
+        assert resolve_profile_api_key(cfg, profile_name).key == "other-provider-key"
+    assert load_persisted_api_key() == "other-provider-key"
 
 
 def test_non_openai_profile_prefers_stored_profile_key_over_alysis_env(
@@ -672,7 +706,7 @@ def test_save_config_replace_failure_preserves_previous_file(
 
     monkeypatch.setattr(atomic_io_mod.os, "replace", fail_replace)
 
-    with pytest.raises(OSError, match="replace failed"):
+    with pytest.raises(ConfigError, match="Could not save settings to .*replace failed"):
         save_config(AppConfig(model="after"))
 
     assert path.read_bytes() == previous
@@ -1637,6 +1671,17 @@ def test_set_role_temperature_validation() -> None:
         set_config_value(cfg, "coding_temperature", "-1")
 
 
+@pytest.mark.parametrize("key", ["temperature", "chat_temperature"])
+@pytest.mark.parametrize("value", ["nan", "inf", "25", "2.1", "-0.1"])
+def test_temperature_no_model_takes_is_refused(key: str, value: str) -> None:
+    cfg = AppConfig()
+
+    with pytest.raises(ConfigError, match="between 0 and 2"):
+        set_config_value(cfg, key, value)
+
+    assert cfg == AppConfig()
+
+
 def test_load_config_migrates_legacy_temperature_to_role_temperatures(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1964,3 +2009,36 @@ def test_resolve_web_search_mode_rejects_invalid_values() -> None:
 def test_web_search_provider_is_not_a_public_config_key() -> None:
     with pytest.raises(ConfigError):
         set_config_value(AppConfig(), "web_search_provider", "tavily")
+
+
+def test_files_saved_with_a_byte_order_mark_are_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Notepad and older PowerShell save UTF-8 that way."""
+    monkeypatch.setenv("ALYSIS_CONFIG_DIR", str(tmp_path))
+    save_config(AppConfig(max_steps=7))
+    save_persisted_profile_key("default", "sk-saved")
+    for name in ("config.json", "credentials.json"):
+        path = tmp_path / name
+        path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())
+
+    assert load_config().max_steps == 7
+    assert load_persisted_profile_keys() == {"default": "sk-saved"}
+    save_persisted_profile_key("mine", "sk-more")  # Readable, so nothing is set aside as damaged.
+    assert load_persisted_profile_keys() == {"default": "sk-saved", "mine": "sk-more"}
+    assert not list(tmp_path.glob("credentials.json.*"))
+
+
+@pytest.mark.parametrize("key", ["sk-one\nsk-two", "sk-\x00z", "sk-Ελλ", "sk-\u201cq\u201d"])
+def test_an_api_key_no_request_can_carry_is_refused(key: str) -> None:
+    with pytest.raises(ConfigError, match="Copy it again"):
+        config_mod.save_persisted_api_key(key)
+    with pytest.raises(ConfigError, match="Copy it again"):
+        config_mod.save_persisted_profile_key("mine", key)
+    assert config_mod.load_persisted_api_key() is None
+    assert config_mod.load_persisted_profile_keys() == {}
+
+
+def test_invisible_marks_around_a_copied_api_key_are_dropped() -> None:
+    config_mod.save_persisted_profile_key("mine", "\ufeffsk-one\u200b\r\n")
+    assert config_mod.load_persisted_profile_keys() == {"mine": "sk-one"}

@@ -19,6 +19,7 @@ from alysis_code.config import AppConfig
 from alysis_code.execution_deadline import ExecutionDeadline
 from alysis_code.llm.metadata import assistant_message_from_response
 from alysis_code.llm.openai_responses import OpenAIResponsesClient
+from alysis_code.llm.output_limit import EXPECTED_REPLY_TOKENS
 from alysis_code.llm.types import LLMError, LLMOutputLimitError
 from alysis_code.session_store import read_session_events
 from alysis_code.surface import NoopSurface
@@ -133,6 +134,59 @@ def test_other_terminal_failures_are_not_recoverable(
     with pytest.raises(LLMError) as caught:
         client.chat(messages=[{"role": "user", "content": "hello"}], stream=stream)
     assert not isinstance(caught.value, LLMOutputLimitError)
+
+
+@pytest.mark.parametrize("ceiling", [128_000, 64_000, 8_000])
+def test_hosted_reply_books_the_whole_ceiling_only_after_a_cut_off(ceiling: int) -> None:
+    requests: list[dict[str, Any]] = []
+    done = {"status": "completed", "output_text": "Έτοιμο.", "output": []}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json=_incomplete() if len(requests) == 3 else done)
+
+    client = _client(handler, hosted=True)
+    client.set_declared_output_limit(ceiling)
+    messages = [{"role": "user", "content": "Γράψε μια μεγάλη αναφορά."}]
+    client.chat(messages=messages)
+    client.chat(messages=messages, max_tokens=ceiling)
+    with pytest.raises(LLMOutputLimitError):
+        client.chat(messages=messages)
+    client.chat(messages=messages)
+    client.model = "another-model"
+    client.set_declared_output_limit(ceiling)
+    client.chat(messages=messages)
+    first = min(ceiling, EXPECTED_REPLY_TOKENS)
+    assert [body["max_output_tokens"] for body in requests] == [
+        first,
+        ceiling,
+        first,
+        ceiling,
+        first,
+    ]
+
+
+def test_own_account_and_a_named_limit_are_left_alone() -> None:
+    requests: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json=_incomplete())
+
+    for hosted, named in ((False, None), (True, 64), (True, None)):
+        client = _client(handler, hosted=hosted)
+        client.set_declared_output_limit(128_000)
+        for _ in range(2):
+            with pytest.raises(LLMOutputLimitError):
+                client.chat(messages=[{"role": "user", "content": "hello"}], max_tokens=named)
+    assert [body["max_output_tokens"] for body in requests] == [
+        128_000,
+        128_000,
+        64,
+        64,
+        EXPECTED_REPLY_TOKENS,
+        128_000,
+    ]
 
 
 @pytest.mark.parametrize("hosted", [False, True])

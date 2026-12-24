@@ -46,6 +46,8 @@ AddressResolver: TypeAlias = Callable[[str, int], Iterable[str]]
 class ConnectedSocket(Protocol):
     def recv(self, size: int) -> bytes: ...
 
+    def send(self, data: bytes | memoryview) -> int: ...
+
     def sendall(self, data: bytes) -> None: ...
 
     def settimeout(self, value: float | None) -> None: ...
@@ -920,10 +922,21 @@ class BrowserEgressProxy:
 
     def _send_counted(self, destination: ConnectedSocket, payload: bytes, transferred: int) -> int:
         updated = self._consume_bytes(transferred, len(payload))
-        try:
-            destination.sendall(payload)
-        except (OSError, TimeoutError) as exc:
-            raise _RequestFailure(502) from exc
+        unsent = memoryview(payload)
+        last_progress = time.monotonic()
+        while unsent:
+            if self._stop.is_set():
+                raise _RequestFailure(503)
+            try:
+                sent = destination.send(unsent)
+            except TimeoutError as exc:
+                if time.monotonic() - last_progress >= self._limits.idle_timeout_seconds:
+                    raise _RequestFailure(504) from exc
+                continue
+            except OSError as exc:
+                raise _RequestFailure(502) from exc
+            unsent = unsent[sent:]
+            last_progress = time.monotonic()
         return updated
 
     def _consume_bytes(self, transferred: int, amount: int) -> int:
@@ -941,11 +954,20 @@ class BrowserEgressProxy:
     def _relay(
         self, client: ConnectedSocket, upstream: ConnectedSocket, *, transferred: int
     ) -> None:
+        """Carry bytes both ways until both sides are done.
+
+        A side that takes its bytes slowly is waited for, as any network path waits for it: the
+        other side is not read again until those bytes are gone, and the opposite direction goes
+        on meanwhile. Only a connection on which nothing moves at all is given up as idle.
+        """
         started = time.monotonic()
         last_activity = started
         lifetime = self._limits.connection_lifetime_seconds
-        readable: list[ConnectedSocket] = [client, upstream]
-        while readable and not self._stop.is_set():
+        destinations = {client: upstream, upstream: client}
+        reading: set[ConnectedSocket] = {client, upstream}
+        # What was read from a side and is still to be taken by the other one.
+        unsent: dict[ConnectedSocket, memoryview] = {}
+        while (reading or unsent) and not self._stop.is_set():
             now = time.monotonic()
             if lifetime is not None and now - started >= lifetime:
                 raise _RequestFailure(504)
@@ -957,13 +979,29 @@ class BrowserEgressProxy:
                 *(() if lifetime is None else (lifetime - (now - started),)),
             )
             try:
-                ready, _, _ = select.select(readable, [], [], max(0.0, wait))
+                readable, writable, _ = select.select(
+                    [source for source in reading if source not in unsent],
+                    [destinations[source] for source in unsent],
+                    [],
+                    max(0.0, wait),
+                )
             except (OSError, ValueError) as exc:
                 if self._stop.is_set():
                     return
                 raise _RequestFailure(502) from exc
-            for source in ready:
-                destination = upstream if source is client else client
+            for destination in writable:
+                source = destinations[destination]
+                try:
+                    sent = destination.send(unsent[source])
+                except TimeoutError:
+                    continue
+                except OSError as exc:
+                    raise _RequestFailure(502) from exc
+                left = unsent.pop(source)[sent:]
+                if left:
+                    unsent[source] = left
+                last_activity = time.monotonic()
+            for source in readable:
                 try:
                     payload = source.recv(_RELAY_CHUNK_BYTES)
                 except TimeoutError:
@@ -971,11 +1009,12 @@ class BrowserEgressProxy:
                 except OSError as exc:
                     raise _RequestFailure(502) from exc
                 if not payload:
-                    readable.remove(source)
+                    reading.discard(source)
                     with suppress(OSError):
-                        destination.shutdown(socket.SHUT_WR)
+                        destinations[source].shutdown(socket.SHUT_WR)
                     continue
-                transferred = self._send_counted(destination, payload, transferred)
+                transferred = self._consume_bytes(transferred, len(payload))
+                unsent[source] = memoryview(payload)
                 last_activity = time.monotonic()
 
     def _fail_proxy(self, message: str) -> None:

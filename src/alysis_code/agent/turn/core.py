@@ -47,6 +47,7 @@ from ...failure_category import (
 )
 from ...file_classification import is_generated_or_vendor_path, is_repository_metadata_path
 from ...hooks import HookDispatchResult
+from ...ide.activity_events import document_action_reads
 from ...llm.base import effective_tools_for_client
 from ...llm.metadata import assistant_message_from_response
 from ...llm.output_limit import response_cut_off_by_output_limit
@@ -60,11 +61,15 @@ from ...llm.types import (
 )
 from ...next_steps import DISPLAY_ONLY_TOOL_NAMES
 from ...person_request import (
-    EMAIL_HOST_RECEIPTS,
+    FILE_CHANGE_RECEIPT,
+    FILE_CHANGE_TOOLS,
+    FILE_UNCHANGED_RECEIPT,
+    HOST_STEP_RECEIPTS,
     OwnComputerGrant,
     host_schedule_tool,
     owl_host_action,
     schedule_target_matches,
+    shows_own_screen,
 )
 from ...person_request import turn_tools as person_request_turn_tools
 from ...project_folders import scoped_turn
@@ -167,6 +172,7 @@ from ..empty_response_stall import (
     response_is_contentless,
 )
 from ..errors import AgentRuntimeError, ApprovalDeclinedError
+from ..file_change_record import FILE_CHANGE_RECORD_ARG, FileChangeRecord, OwlFileOutcomes
 from ..finish_facts import FinishFacts, collect_finish_facts
 from ..llm_calls import (
     TOOL_CONTEXT_MESSAGE_KEY,
@@ -2828,6 +2834,7 @@ def run_turn(
 
     reasoning_block_sequence = count(1)
     reasoning_surface = self.surface
+    live_reasoning_sink: Any | None = None
 
     class _ReasoningTraceSink:
         """Call-scoped bridge from provider reasoning deltas to surface events."""
@@ -2836,6 +2843,13 @@ def run_turn(
             self.block_id = f"reasoning-{turn_user_message_index}-{next(reasoning_block_sequence)}"
             self.started = False
             self.closed = False
+
+        def restart(self) -> None:
+            """The provider starts its reply again: its thinking goes in a block of its own."""
+            if self.closed or not self.started:
+                return
+            self.close()
+            self.__init__()
 
         def __call__(self, delta: str) -> None:
             # Reasoning may stream for a while, so cancellation stays
@@ -2888,7 +2902,9 @@ def run_turn(
             if stream
             else bool(getattr(capability, "supports_buffered", False))
         )
-        return _ReasoningTraceSink() if supported else None
+        nonlocal live_reasoning_sink
+        live_reasoning_sink = _ReasoningTraceSink() if supported else None
+        return live_reasoning_sink
 
     def _close_reasoning_trace_sink(sink: Any | None) -> None:
         close = getattr(sink, "close", None)
@@ -3000,7 +3016,9 @@ def run_turn(
     )
 
     acceptance_instruction = getattr(self, "acceptance_instruction", None)
-    task_evidence = begin_task_evidence(self, repo_scan=_session_repo_scan(self))
+    task_evidence = begin_task_evidence(
+        self, repo_scan=_session_repo_scan(self), new_request=owl_mode
+    )
 
     # No pre-turn routing: every turn takes the repo path with the full
     # per-mode agent surface. Invocation mode determines interaction/lifetime,
@@ -3090,6 +3108,9 @@ def run_turn(
     owl_skipped_looks: set[str] = set()
     # What its actions on its own computer left undone or unknown: told once before it answers.
     owl_outcomes = OwlOutcomes()
+    # The same for its file steps: each one that left a file as it was.
+    owl_file_outcomes = OwlFileOutcomes()
+    owl_file_changes: dict[str, FileChangeRecord] = {}
     owl_outcome_repairs = 0
     # The owl's opening note named its next step and no step has run since: it is told so once.
     owl_note_unfollowed = False
@@ -3115,6 +3136,8 @@ def run_turn(
     # ended without the answer it could already give.
     owl_answer_only = False
     owl_retry_at: dict[str, float] = {}
+    # Steps refused before anything was done, with nothing done since.
+    owl_refused_steps: set[str] = set()
     if owl_mode:
         from ...bots.reply_style import TurnUpdates
 
@@ -3138,6 +3161,9 @@ def run_turn(
             "tools at the requested path only with the required permissions and approvals. "
             "Verify the change there and confirm the location or explain what failed. "
             "A file card cannot replace that edit. Attach a copy only if asked. "
+            "A file this owl delivered earlier on a file card is not in the workspace: open it "
+            "with read_owl_file and save the changed whole file with make_owl_file under the "
+            "same name with replace. "
             "For downloads and other files to deliver in chat, including templates, use "
             "make_owl_file when a new attachment is needed. The verified file card supplies "
             "the link and summary. Honor any requested chat content and report failures. Otherwise "
@@ -5321,6 +5347,8 @@ def run_turn(
         def _on_stream_restart(_filter: ToolCallMarkupFilter = tool_markup_filter) -> None:
             nonlocal streamed_text_emitted
             _filter.reset()
+            if live_reasoning_sink is not None:
+                live_reasoning_sink.restart()
             had_visible_text = streamed_text_emitted
             streamed_text_emitted = False
             if not had_visible_text:
@@ -6563,6 +6591,7 @@ def run_turn(
             # shows the same thing again, so the way on is to act on it or answer, not to look.
             held_looks = True
             held_calls: list[str] = []
+            held_names: list[str] = []
             # Held because an earlier step like it went out with an unknown outcome, or waits
             # on the person.
             held_unknown = False
@@ -6621,6 +6650,7 @@ def run_turn(
                 held_looks &= reads or not held_here
                 if held_here:
                     held_calls.append(call.id)
+                    held_names.append(call.name)
             if (
                 repeated
                 and not duplicate_action
@@ -6658,7 +6688,9 @@ def run_turn(
                     "the original preview or explain what was unavailable. Never repeat a "
                     "change to recover its output."
                     if missing_result
-                    else "Not run: nothing was done since the same look."
+                    # The model doesn't see the reply it just wrote, so the note names the look.
+                    else f"Not run: {', '.join(dict.fromkeys(held_names))}. The same look has run "
+                    "several times with nothing done in between; its last result is above."
                     if held_looks
                     else "Not run: a step like it already went out once in this turn, and what "
                     "it did is unknown or waits on the person, so it is not sent again."
@@ -6947,6 +6979,14 @@ def run_turn(
 
                     if tool_name in READS:
                         return run_read(lambda: tool.run(arguments), cancellation_token)
+                    if (
+                        tool_name in FILE_CHANGE_TOOLS
+                        and (getattr(tool, "metadata", None) or {}).get("tool_type") == "builtin"
+                        and source_call is not None
+                    ):
+                        # What the step really did to its files decides what its failure means.
+                        record = owl_file_changes[source_call.id] = FileChangeRecord()
+                        arguments = {**arguments, FILE_CHANGE_RECORD_ARG: record}
                 if normalized_tool_name == "wait_user_input":
                     from ...user_questions import QUESTION_CANCELLATION_TOKEN
 
@@ -9133,7 +9173,9 @@ def run_turn(
                     from ...owls_failures import ErrorCause, tool_cause, user_approval_ended
 
                     failure = (
-                        tool_cause(result_dict, effective_tool_name) if status != "done" else None
+                        tool_cause(result_dict, effective_tool_name, effective_tool_arguments)
+                        if status != "done"
+                        else None
                     )
                     tool_metadata = getattr(tool, "metadata", None) or {}
                     # A tool search that loaded no tool changed nothing and showed nothing; any
@@ -9201,6 +9243,7 @@ def run_turn(
                     # host tool's lookup action.
                     read_only = (
                         effective_tool_name in WEB_TOOL_NAMES
+                        or document_action_reads(effective_tool_name, effective_tool_arguments)
                         or _owl_step_reads(
                             tool_metadata,
                             effective_tool_arguments,
@@ -9223,9 +9266,16 @@ def run_turn(
                             )
                         )
                     )
+                    file_step = (
+                        effective_tool_name in FILE_CHANGE_TOOLS
+                        and tool_metadata.get("tool_type") == "builtin"
+                    )
+                    # A call held back before it reached its tool has no record: it changed nothing.
+                    file_changes = owl_file_changes.pop(tc.id, None) or FileChangeRecord()
                     uncertain = (
                         failure is not None
                         and not read_only
+                        and not (file_step and file_changes.nothing_changed)
                         and result_dict.get("dispatched") is not False
                         and result_dict.get("dispatch_state") != "not_dispatched"
                         and (
@@ -9249,10 +9299,19 @@ def run_turn(
                         ):
                             if counts.get(counted_key, 0) > 0:
                                 counts[counted_key] -= 1
+                        if failure is not None:
+                            owl_refused_steps.add(retry_key)
                     elif place is not None and not read_only and (failure is None or uncertain):
                         owl_last_action[place] = _owl_after_action(
                             retry_key, owl_last_action.get(place)
                         )
+                        # Something was done since, which may be just what a refused step was
+                        # missing: its earlier refusals no longer count against it.
+                        for refused in owl_refused_steps:
+                            failed_tool_call_counts.pop(refused, None)
+                            last_failed_tool_call_results.pop(refused, None)
+                            owl_retry_at.pop(refused, None)
+                        owl_refused_steps.clear()
                     if place == OWN_COMPUTER_PLACE and not read_only:
                         owl_outcomes.record(
                             refused=result_dict.get("dispatched") is False
@@ -9264,6 +9323,16 @@ def run_turn(
                             tool=tc.name.rsplit("__", 1)[-1],
                             arguments=tc.arguments,
                             result=_owl_step_message(result_dict),
+                        )
+                    elif file_step:
+                        owl_file_outcomes.record(
+                            call_id=tc.id,
+                            tool=tc.name,
+                            arguments=tc.arguments,
+                            # A step over several files says what became of each in its result.
+                            result=_owl_step_message(result_dict)
+                            or json.dumps(result_dict, ensure_ascii=False),
+                            changes=file_changes,
                         )
                     if not owl_step_produced and (failure is None or uncertain):
                         from ...acp.updates import shown_owl_step
@@ -9408,7 +9477,7 @@ def run_turn(
                                 "memoryRemoval",
                                 "schedule",
                                 "targetSchedule",
-                                *EMAIL_HOST_RECEIPTS,
+                                *HOST_STEP_RECEIPTS,
                             }:
                                 structured = result_dict.get("structured_content")
                                 receipt = (
@@ -9416,8 +9485,8 @@ def run_turn(
                                     if isinstance(structured, dict)
                                     else None
                                 )
-                                if host_action in EMAIL_HOST_RECEIPTS:
-                                    # Only the host's own Email binding can attest to its step.
+                                if host_action in HOST_STEP_RECEIPTS:
+                                    # Only the host's own binding of the tool can attest to its step.
                                     if (
                                         tool_metadata.get("host_mcp_tool") == tool_name
                                         and tool_metadata.get("mcp_server_id") == server_id
@@ -9439,6 +9508,36 @@ def run_turn(
                                     isinstance(receipt, dict) and receipt.get("kind") == host_action
                                 ):
                                     host_receipt = receipt
+                            elif shows_own_screen(
+                                server_id,
+                                tool_name,
+                                host=tool_metadata.get("host_mcp_tool") == tool_name
+                                and tool_metadata.get("mcp_server_id") == server_id,
+                            ):
+                                structured = result_dict.get("structured_content")
+                                receipt = (
+                                    structured.get("owlHostAction")
+                                    if isinstance(structured, dict)
+                                    else None
+                                )
+                                if (
+                                    isinstance(receipt, dict)
+                                    and receipt.get("kind") == "callScreen"
+                                    and isinstance(effective_tool_arguments.get("show"), bool)
+                                    and receipt.get("showing") is effective_tool_arguments["show"]
+                                ):
+                                    # The host says the person's call now shows the owl's screen,
+                                    # or no longer does, as the owl asked (owl_turn.py).
+                                    host_receipt = {"kind": "callScreen"}
+                            elif file_step:
+                                # The Engine changed the files itself. Its result names each one it
+                                # could not change, and every one of those is as it was.
+                                if file_changes.settled:
+                                    host_receipt = {
+                                        "kind": FILE_CHANGE_RECEIPT
+                                        if file_changes.changed
+                                        else FILE_UNCHANGED_RECEIPT
+                                    }
                             elif (
                                 result_dict.get("completed") is True
                                 and isinstance(grant, OwnComputerGrant)
@@ -9468,6 +9567,8 @@ def run_turn(
                             # An input on its own computer whose outcome is unknown: whether it
                             # happened shows in the owl's next look at its screen (owl_turn.py).
                             host_receipt = {"kind": "ownComputerInput"}
+                        elif failure is not None and file_step and file_changes.nothing_changed:
+                            host_receipt = {"kind": FILE_UNCHANGED_RECEIPT}
                         elif (
                             failure is not None
                             and not read_only
@@ -12374,7 +12475,13 @@ def run_turn(
                         advisory_summary = build_advisory_completion_summary(
                             advisory.reason, advisory.explanation
                         )
-                        if advisory_summary.strip() and advisory_summary not in (final_text or ""):
+                        # An owl's answer says in the person's own language what became of its file
+                        # steps, and was read against the ones that changed nothing.
+                        if (
+                            not owl_mode
+                            and advisory_summary.strip()
+                            and advisory_summary not in (final_text or "")
+                        ):
                             finalization_notes.append(advisory_summary)
                 else:
                     self.store.append(
@@ -12691,7 +12798,11 @@ def run_turn(
                 step=step,
             )
             continue
-        if owl_mode and final_text and (undone := owl_outcomes.undone()):
+        if (
+            owl_mode
+            and final_text
+            and (undone := [*owl_outcomes.undone(), *owl_file_outcomes.undone()])
+        ):
             # An answer with a step still undone that its own result says did not happen: the
             # conversation's model reads the draft for a sentence saying it happened.
             try:
@@ -12700,6 +12811,7 @@ def run_turn(
                     final_text,
                     undone,
                     owl_name=getattr(getattr(self, "owl_profile", None), "name", ""),
+                    file_steps=owl_file_outcomes.steps,
                 )
             except OutcomeCheckUnavailable:
                 if streamed_text_emitted:
@@ -12726,8 +12838,7 @@ def run_turn(
                     # Its corrections ran out with the draft still saying it: no answer that its
                     # results contradict is shown.
                     return _finish_with_host_message(
-                        "I couldn’t confirm that my last step on my computer went through, so I "
-                        "won’t say it did.",
+                        "I couldn’t confirm that my last step went through, so I won’t say it did.",
                         reason="blocked",
                         exit_code=1,
                     )

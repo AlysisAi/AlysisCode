@@ -112,6 +112,8 @@ class ReviewVerdict:
     failure: str = ""
     # The effect class the reviewer named, when the host asked for one (``person_effects``).
     effect: str = ""
+    # The person's own "ask first" rule that sent the action to them.
+    rule: str = ""
 
 
 class ApprovalReviewer:
@@ -256,7 +258,7 @@ class ApprovalReviewer:
         raise_if_cancelled(cancellation_token)
         verdict = parse_verdict(
             str(getattr(response, "content", "") or ""),
-            rules=request.metadata.get("approval_rules"),
+            rules=_approval_rules(request, session),
             effects=request.metadata.get("person_effects"),
         )
         verdict = replace(verdict, model=model, elapsed_ms=elapsed)
@@ -443,7 +445,7 @@ class ApprovalReviewer:
         payload["host_authentication_files"] = [
             authentication_file_evidence(identity) for identity in authentication_files
         ]
-        rules = request.metadata.get("approval_rules")
+        rules = _approval_rules(request, self._session)
         if rules:
             payload["approval_rules"] = rules
         prompt = REVIEWER_SYSTEM_PROMPT + ("\n\n" + REVIEWER_RULES_PROMPT if rules else "")
@@ -611,6 +613,11 @@ class ApprovalReviewer:
             pass
 
 
+def _approval_rules(request: ApprovalRequest, session: Any) -> list[dict[str, Any]] | None:
+    """The person's own rules for this action: those the request carries, or the conversation's."""
+    return request.metadata.get("approval_rules") or getattr(session, "person_ask_rules", None)
+
+
 def parse_verdict(
     text: str,
     *,
@@ -670,13 +677,26 @@ def parse_verdict(
             return ReviewVerdict(
                 "ask_person", "", error="the reviewer did not evaluate every approval rule"
             )
+        asked = next(
+            (r["id"] for r in rules if r["effect"] == "ask" and matches[r["id"]] == "match"), ""
+        )
         if "uncertain" in matches.values():
-            return ReviewVerdict(
-                "ask_person", "The reviewer could not establish a rule's scope.", risk=risk
+            unsure = next(
+                (r["id"] for r in rules if r["effect"] == "ask" and matches[r["id"]] != "no_match"),
+                "",
             )
-        if any(rule["effect"] == "ask" and matches[rule["id"]] == "match" for rule in rules):
             return ReviewVerdict(
-                "ask_person", "A matching Ask first rule requires your approval.", risk=risk
+                "ask_person",
+                "The reviewer could not establish a rule's scope.",
+                risk=risk,
+                rule=asked or unsure,
+            )
+        if asked:
+            return ReviewVerdict(
+                "ask_person",
+                "A matching Ask first rule requires your approval.",
+                risk=risk,
+                rule=asked,
             )
     # A malformed combination must not weaken the documented outcome policy.
     if decision == "allow" and (

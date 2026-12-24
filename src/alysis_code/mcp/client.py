@@ -44,14 +44,13 @@ MCP_HTTP_SUPPORTED_PROTOCOL_VERSIONS = (
     MCP_HTTP_PREFERRED_PROTOCOL_VERSION,
     "2025-06-18",
     "2025-03-26",
+    MCP_PROTOCOL_VERSION,
 )
-# Stdio offers 2024-11-05, so servers that speak it keep negotiating it. A server that answers
-# with a newer version it prefers is taken at its word when the client implements that version:
-# the newer versions change the HTTP transport, not the messages this client sends and reads.
-MCP_STDIO_SUPPORTED_PROTOCOL_VERSIONS = (
-    MCP_STDIO_PROTOCOL_VERSION,
-    *MCP_HTTP_SUPPORTED_PROTOCOL_VERSIONS,
-)
+# Stdio offers 2024-11-05, so servers that speak it keep negotiating it. A server on either
+# transport that answers with another version is taken at its word when the client implements
+# that version: the newer versions change the HTTP transport, not the messages this client
+# sends and reads. Many streamable HTTP servers still name 2024-11-05.
+MCP_STDIO_SUPPORTED_PROTOCOL_VERSIONS = MCP_HTTP_SUPPORTED_PROTOCOL_VERSIONS
 _SUPPORTED_PROTOCOL_VERSIONS_BY_TRANSPORT = {
     "stdio": MCP_STDIO_SUPPORTED_PROTOCOL_VERSIONS,
     "http": MCP_HTTP_SUPPORTED_PROTOCOL_VERSIONS,
@@ -556,8 +555,9 @@ class _BaseMcpClient:
                         raw_payload=copy.deepcopy(payload),
                     )
                 )
+            # Some servers send an empty cursor instead of leaving it out on the last page.
             raw_cursor = result.get("nextCursor")
-            if raw_cursor is None:
+            if raw_cursor is None or raw_cursor == "":
                 break
             next_cursor = _require_string(
                 raw_cursor,
@@ -1125,11 +1125,15 @@ def _normalize_content_items(
             context=f"tools/call content[{index}].type",
         )
         if item_type == "text":
-            text = _require_string(
-                item.get("text"),
-                server=server,
-                context=f"tools/call content[{index}].text",
-            )
+            # A tool with nothing to say returns an empty text, and leading spaces are content.
+            text = item.get("text")
+            if not isinstance(text, str):
+                raise _build_client_error(
+                    server=server,
+                    message=f"tools/call content[{index}].text must be a string.",
+                    stderr_tail=stderr_tail,
+                    error_type=McpClientProtocolError,
+                )
             normalized.append({"type": "text", "text": text, "summary": f"text({len(text)} chars)"})
             summaries.append(f"text({len(text)} chars)")
             text_parts.append(text)
@@ -1173,6 +1177,13 @@ def _normalize_content_items(
                 resource_mime = resource.get("mimeType")
                 if isinstance(resource_mime, str) and resource_mime.strip():
                     payload["resource_mime_type"] = resource_mime.strip()
+                # A file a tool returns inline is its answer; only binary bodies are left out.
+                resource_text = resource.get("text")
+                if isinstance(resource_text, str):
+                    summary = f"resource text({len(resource_text)} chars)"
+                    payload["summary"] = summary
+                    payload["text"] = resource_text
+                    text_parts.append(resource_text)
         normalized.append(payload)
         summaries.append(summary)
     return tuple(normalized), ", ".join(summaries) or "no content", "\n\n".join(text_parts)

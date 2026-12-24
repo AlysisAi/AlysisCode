@@ -311,6 +311,9 @@ def add_profile(
             )
     profiles[profile.name] = profile.to_dict()
     _set_profile_dict(cfg, profiles)
+    if cfg.extra_fields.get("active_profile") is None:
+        # Every provider had been removed: the first one added back is the one to use.
+        set_active_profile(cfg, profile.name)
 
 
 def remove_profile(cfg: AppConfig, name: str) -> None:
@@ -320,14 +323,13 @@ def remove_profile(cfg: AppConfig, name: str) -> None:
     if profile_name not in profiles:
         _raise_config_error(f"Profile not found: {profile_name}")
     profiles.pop(profile_name, None)
+    if str((cfg.extra_fields or {}).get("active_profile") or "").strip() == profile_name:
+        if profiles:
+            # While the removed profile is still there, so its own choices don't move on with it.
+            set_active_profile(cfg, sorted(profiles)[0])
+        else:
+            cfg.extra_fields.pop("active_profile", None)
     _set_profile_dict(cfg, profiles)
-    active = str((cfg.extra_fields or {}).get("active_profile") or "").strip()
-    if active != profile_name:
-        return
-    if profiles:
-        set_active_profile(cfg, sorted(profiles)[0])
-    else:
-        cfg.extra_fields.pop("active_profile", None)
 
 
 def set_active_profile(cfg: AppConfig, name: str) -> None:
@@ -362,6 +364,13 @@ def set_active_profile(cfg: AppConfig, name: str) -> None:
         )
         cfg.llm_reasoning_effort = effective_effort
         cfg.llm_enable_thinking = None if effective_effort is None else effective_effort != "none"
+    elif previous_profile and previous_profile != profile.name:
+        # An effort chosen for the previous provider's model says nothing about this one.
+        previous = get_profile(cfg, previous_profile)
+        if previous is not None and previous.reasoning_effort is not None:
+            cfg.llm_reasoning_effort = None
+            cfg.llm_enable_thinking = None
+            cfg.extra_fields.pop("llm_thinking_label", None)
 
 
 def update_active_profile_defaults(

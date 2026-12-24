@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
+from .alysis_cloud import PROFILE_KEY
 from .config import (
     ApiKeyResolution,
     AppConfig,
@@ -1120,6 +1121,8 @@ def _missing_api_key_issue(
     if not _profile_requires_api_key(profile=profile, provider_key=provider_key, base_url=base_url):
         return None
 
+    if profile.name == PROFILE_KEY:
+        return "You are not signed in to your Alysis account. Suggested fix: run `alysis login`."
     env_name = str(profile.api_key_env or "").strip()
     if env_name:
         return (

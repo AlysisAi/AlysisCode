@@ -1,5 +1,73 @@
 # Changelog
 
+## 0.18.11 - 2026-12-24
+
+- An owl that looks at the same page again and again without doing anything is told which look it repeats, so it can go on. Before, the note didn't say, and the owl could ask for the same look until its turn ended with "I couldn't establish a result".
+- Chats and owls on Alysis models with a shared minute limit stop with "The model provider is still busy" far less often. Each request asked for room for the longest reply its model can write, so a few owls at work filled the minute for everyone. A request now asks for what a reply usually needs, and one that is cut off continues with the full length.
+- An owl on an Alysis Cloud server can be called with your voice, paid from your Alysis account. It shows its own screen on the call and hangs up when you ask, without an approval card, and says so only once the app confirms it. While you drive an owl's computer you can let the owl keep looking at the screen. `alysis account-live --json` names the account's voice service for the app.
+- A usage limit always says when it resets, also when it stops an owl in the middle of a job.
+- An owl on an Alysis plan that reaches the plan's limit of model requests, a minute or at the same time, waits for its turn and goes on by itself. Before, it stopped with "The model provider is still busy", which wasn't the reason. Its app can say what it waits for and whether a higher plan allows more (`presence.limit` with `per` and `upgrade`).
+- ACP: a host can close one session and open the next in the same process (`session/close`). A host that gives each turn a new session, such as an owl's turns in a group, no longer has to start the engine again for every answer.
+- An owl can follow rules you write in your own words, in any language, such as "Ask before anything that costs money" or "No need to ask about replies to Maria". At Approve for me, the reviewer reads the rules you want to be asked about together with each step, so they add no wait. ACP: `owlPermissionRules`, `_meta.alysis.permissionRules` on `session/prompt`, and `_alysis/permissions/check`, which tells the host which rules cover an open request. A rule that isn't clearly met never lets a step through. See [ACP](acp.md).
+- An owl on an Alysis Cloud server can work on its own files again: write, list, search, change, copy, move and delete them. Every such step failed there, because the server already runs each owl's engine in a sandbox that lets it start no second one. The server now says so (`ALYSIS_HOST_SANDBOX`), and the engine does its own file steps inside that sandbox, with the same checks of the folder: no file outside it is opened, also not through a link. An owl can't look at a Git repository's status, changes or history there. When Bubblewrap can't start anywhere else, the error now gives its reason. See [Shell sandbox](shell_sandbox.md).
+- An owl's answer shows after it changes its own files. Before, any file step in an owl's chat, on your computer or in the Cloud, ended with "I couldn't verify the result or confirm whether anything changed" instead of the answer, even when the file was written. The engine makes these changes itself, so it now says what became of each. A step that left a file as it was, such as deleting one that isn't there, no longer hides the answer either; an answer that claims it happened is sent back, also when the owl's other steps changed other files. A step that broke off part-way through still asks you to look.
+- Asked to change when it starts by itself, an owl changes the automation. Before, it could save the wish as a note and say it was done, while the automation stayed as it was. A note never stands in for changing something that is set up.
+- An owl that changes, pauses, resumes, tests or deletes one of its automations says so once the app confirms it. Before, it ended with "I couldn't verify the result" although the change was made.
+- An owl that new mail or another event starts can end without a message when it needs nothing from you. Before, such a run could say "I couldn't establish a result".
+- A setting an owl changes for you counts as done when the app confirms it. Before, an owl you asked to stop asking about something changed it and then ended with "I couldn't verify the result". The app's receipt names the step (`structuredContent.owlHostAction` kind `settingsStep`); looking a setting up counts as a read.
+- A choice you left to an owl is the owl's to make. Before, one asked to change something as it saw fit could still put its options on a question card, and then ask again on the change's own card.
+- When an owl has to stop early, it says what its app had already confirmed: "Sent the email before this ended". Before, it named such a step only "Checked the next part", so you couldn't tell that the email had gone out.
+- In an owl's chat, a stopped first request no longer adds "Not verified" to the answers after it.
+- An owl's email card says what it is: "Send this email?" with the recipients, the subject, the whole text and the attached files. Before, it asked to "allow an action that can't be undone" and showed the message only as raw data. Saving a draft and moving mail have cards of their own too.
+- An owl's email card shows every recipient and the whole message, whatever they contain. Before, a hidden recipient, a subject or a text that held a folder path or looked like data was left off the card. When an email also has a formatted version that says something else, the card shows that too, with where its links lead.
+- An owl's card for a file step says what the step does, such as "Delete this file?" or "Move this file?", and names each file once. Before, deleting one file asked to "allow an action that can't be undone" and listed the file twice.
+- The card for a change to an owl's routine says what changes: when it starts, for which mail, and what it does. Before, it said only "Allow this change?".
+- An approval card shows the request it is for, whichever tool asks. Before, a change to an automation could ask only "Allow this change?".
+- A patch is refused when it changes, moves or copies a file that its headers don't name, or name through a link. Before, such a file was changed without being listed in the approval.
+- A patch to files in a folder inside a Git repository changes them. Git skipped such a patch when it had `diff --git` headers, and it was reported as applied.
+- ACP: a host can keep an owl's "Don't ask again" choices itself, so its settings can list and undo them (`owlPermissions`, `owlTurn.permissions` 1). `approval.requested` then names the action a choice may cover (`permission`), and such a choice can also cover sending email and changes in connected apps, which otherwise ask every time. The engine saves no choice for that host. See [ACP](acp.md).
+- In a group, a host can show what an owl's approval card shows in its own chat: who an email goes to, its subject and its text. ACP: `toolCall._meta.alysis.card` on `session/request_permission`, also for an owl's background task. See [ACP](acp.md).
+- An owl on an Alysis Cloud server outside Europe reaches its models, its account and its computers. Each region's server now trusts the Cloud service of its own region. Before, only the first region's address was known.
+- An owl's browser waits for a site that takes data slowly. The filter between the browser and the internet closed a connection when the other side paused for more than a tenth of a second, so a large upload to a busy site could stop part-way, and so could a download that the browser took in slowly. It now waits as long as anything moves, carries both directions at the same time, and gives up only a connection that stays idle. This needs a new owl computer.
+- A page that calls for an app no longer blocks an owl's browser. The browser showed its own "Open the app?" prompt, which page views don't show and which took every click, so the page's own "continue in the browser" button did nothing. The browser of an owl's computer now drops such calls without asking and the page carries on. When a click or key press leaves a page as it was, for whatever reason, the owl is told so and where to look. It also turns down optional cookies itself instead of asking you.
+
+### Approvals
+
+- A permission request in Work and Code waits until you answer it, stop the task or close the app, instead of ending the task after 5 minutes. A task that starts with nobody there, such as a scheduled one, still ends after 5 minutes without an answer.
+
+### Signing in
+
+- You stay signed in to ChatGPT and to your plugins when several chats, or the app and the terminal, renew the same sign-in at once, and through a short outage at the service. Before, one of them could be told that the session had expired.
+- A damaged sign-in file no longer blocks signing in or out. It is set aside, never deleted, and your saved API keys come back with the new sign-in.
+- Switching account keeps the old account connected until the new sign-in is finished.
+- Setup and settings in the terminal show the sign-in link and code, so you can sign in without a browser on that computer. A sign-in with a code also outlasts a short network problem.
+- Signing out says when the account service couldn't be reached, and `alysis whoami` says when your sign-in is no longer accepted (`sign_in_refused` in `--json`).
+- After you sign out of Alysis, an API key you saved for another provider is no longer sent to Alysis in its place. You are asked to sign in instead.
+- More plugin servers can be signed in to: ones that state no expiry, need a registered redirect address, answer unknown addresses with a web page, or name their sign-in address only when they refuse. Removing a plugin also signs you out of it, and a sign-in is no longer sent to a plugin whose address changed.
+
+### Plugins
+
+- A plugin that crashes or restarts is used again at its next call, instead of staying off until a new chat. A call that was running is never repeated.
+- One faulty plugin no longer keeps a chat from starting, and a plugin that prints log lines, redirects to a trailing slash, has an unusual tool schema or ships its own server program now loads.
+- Stop works at once during a call to a remote plugin, and looking at a plugin no longer waits for its running call.
+- Large streamed results arrive many times faster, and the app's plugin list needs less than half the work, which shows most on a busy computer.
+- Updating a plugin removes the parts its new version dropped, and its hooks no longer run twice. Closing a chat also stops programs started through a launcher such as `npx`.
+
+### Settings
+
+- A setting changed in one window, or in the terminal, is no longer undone by another that was open at the same time, or by a sign-in that was waiting for the browser.
+- A damaged settings file, or one that can't be written, is named with its reason. `alysis auth status --json` now exits with 2 for a damaged file, like every other command. Files saved with a byte order mark open.
+- An API key with a line break or a character that keys don't have is refused when you save it, instead of leaving chats stuck.
+- Renaming a provider keeps the subagents that use it working, and switching provider no longer carries over a thinking level that the new one doesn't have.
+
+### Models and connections
+
+- A reply that breaks off is asked for again on Claude, Gemini and OpenAI Responses connections too, and a cut-off reply is never shown as finished.
+- A refused request fails at once, and errors name the real reason: a used-up plan and when it resets, a Wi-Fi sign-in page, a wrong server address, or a problem at the provider. The first message after the computer slept no longer waits a minute.
+- A chat that used tools, or a high thinking level, keeps working after you switch to a model from another provider.
+- Images work with Gemini models. Large photos, 16-bit scans and less common picture formats are converted before they are sent, and one that can't be read is refused before it reaches the chat. After a chat is reopened, the model is told which earlier images it can no longer see.
+- A chat that grew too long for Gemini, Grok, Kimi or a local model is shortened instead of getting stuck.
+
 ## 0.18.10 - 2026-12-22
 
 - 0.18.10 carries the changes listed below. Version 0.18.9 was tagged but never published.

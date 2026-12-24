@@ -1253,6 +1253,7 @@
       "id": "cli.commands.account_profile",
       "surface": "cli_command",
       "names": [
+        "account-live",
         "account-mail",
         "account-profile",
         "apps",
@@ -1260,7 +1261,7 @@
         "project-avatar"
       ],
       "status": "intentionally_cli_only",
-      "rationale": "Change the name and photo of the signed-in Alysis Code account, list, connect and remove apps of the catalog Alysis's server brokers, list or use the usage-limit resets the account was given, design the owl of a desktop app project, and name the owls' mail service for the desktop app's owls. The saved device key authenticates each, and the desktop app runs them with --json. VS Code has no account sign-in (login and logout stay blocked), no account profile or billing page, no project avatars and no owls."
+      "rationale": "Change the name and photo of the signed-in Alysis Code account, list, connect and remove apps of the catalog Alysis's server brokers, list or use the usage-limit resets the account was given, design the owl of a desktop app project, and name the account's Live voice service and the owls' mail service for the desktop app's owls. The saved device key authenticates each, and the desktop app runs them with --json. VS Code has no account sign-in (login and logout stay blocked), no account profile or billing page, no project avatars and no owls."
     },
     {
       "id": "ide.methods.composer_catalog",

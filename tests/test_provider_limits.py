@@ -13,6 +13,7 @@ import alysis_code.llm.provider_limits as provider_limits_mod
 import alysis_code.model_registry as model_registry_mod
 from alysis_code.cancellation import InteractiveCancellationToken
 from alysis_code.config import AppConfig
+from alysis_code.failure_category import FailureCategory, classify_failure_category
 from alysis_code.llm.openai_compat import LLMError, OpenAICompatClient
 from alysis_code.llm.provider_limits import (
     ProviderRetrySettings,
@@ -1076,3 +1077,30 @@ def test_fast_connect_retry_preserves_server_minimum_and_retry_count():
         )
     assert calls == 2
     assert sleeps == [3]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "messages.429: unexpected role 'tool'",
+        "Invalid value for 'rate_limit_tier'",
+        "audio format rpm is not supported",
+    ],
+)
+def test_refused_request_is_not_sent_again_for_words_the_refusal_quotes(message: str) -> None:
+    attempts = 0
+
+    def refused() -> None:
+        nonlocal attempts
+        attempts += 1
+        raise LLMError(f"LLM error 400: {message}")
+
+    with pytest.raises(LLMError) as caught:
+        run_provider_limited_call(
+            call=refused,
+            provider_key="test",
+            operation="test",
+            sleep_fn=lambda _seconds: None,
+        )
+    assert attempts == 1
+    assert classify_failure_category(caught.value) is FailureCategory.PROVIDER_ERROR

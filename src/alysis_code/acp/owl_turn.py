@@ -27,10 +27,15 @@ from ..owls_failures import (
     failure_fields,
     model_cause,
 )
-from ..person_request import EMAIL_HOST_RECEIPTS
+from ..person_request import (
+    FILE_CHANGE_RECEIPT,
+    FILE_CHANGE_TOOLS,
+    FILE_UNCHANGED_RECEIPT,
+    HOST_STEP_RECEIPTS,
+)
 from ..run_outcome import TaskOutcome
 from .owl_activity import activity_code
-from .owl_files import CREATE_TOOL, GROUP_TOOL, READ_TOOL
+from .owl_files import CREATE_TOOL, GROUP_TOOL, OPEN_TOOL, READ_TOOL
 from .owl_text import chat_answer, chat_note, fetch_host, screened_body, screened_prose
 from .updates import internal_owl_tool
 
@@ -56,6 +61,7 @@ _OPERATIONS = {
     "check_artifact": ("Checking a file", "Checked a file"),
     CREATE_TOOL: ("Writing the file", "Wrote the file"),
     READ_TOOL: ("Reading the CSV", "Read the CSV"),
+    OPEN_TOOL: ("Reading a file", "Read a file"),
     GROUP_TOOL: ("Grouping the CSV rows", "Grouped the CSV rows"),
     "generate_image": ("Making an image", "Made an image"),
 }
@@ -70,6 +76,15 @@ _KINDS = {
     "git": ("Checking file history", "Checked file history"),
     "plan": ("Checking what’s needed", "Checked what’s needed"),
     "subagent": ("Checking another part of the request", "Checked another part of the request"),
+}
+# What a step did, once the app that took it confirms it. A turn that ends early names it, so nothing
+# that went out or changed is lost behind a step's general name.
+_CONFIRMED_STEPS = {
+    "messageSent": "Sent the email",
+    "draftSaved": "Saved the email draft",
+    "messagesMoved": "Moved the email",
+    "addressChanged": "Changed the email address",
+    "routineStep": "Changed the routine",
 }
 
 # MCP identities select labels only where the mounted app provides a recognized capability.
@@ -199,6 +214,8 @@ class OwlTurnStream:
     full_access_choice: bool = False
     # This turn runs at Full access (_meta.alysis.approvalLevel), or the person chose it on a card.
     full_access: bool = False
+    # The host keeps the person's standing choices and answers their cards (owlTurn.permissions 1).
+    permissions: bool = False
     guarded: bool = False
     requires_opening: bool = False
     foreground_status: bool = False
@@ -209,6 +226,8 @@ class OwlTurnStream:
     link_notice: threading.Event | None = None
     routine: bool = False
     routine_quiet: bool = field(default=False, init=False)
+    # The host says that the run's own request holds the event that started it.
+    routine_event: bool = False
     legacy_answer: Callable[[str], None] | None = None
     scheduling: bool = False
     scheduled: bool = False
@@ -223,6 +242,8 @@ class OwlTurnStream:
     approved_calls: dict[str, str] = field(default_factory=dict)
     provider: str = ""
     model_route: str = ""
+    # Whether a higher plan raises the account's limit of requests "minute" or "at_once".
+    higher_plan: Callable[[str], bool] | None = None
     model_profile: str = ""
     steps: dict[str, _Step] = field(default_factory=dict)
     completed: list[str] = field(default_factory=list)
@@ -265,7 +286,7 @@ class OwlTurnStream:
     acked: bool = False
     live_status: Callable[..., None] | None = None
     step_count: int = 0
-    last_status: tuple[str, str | None, str | None, int | None] | None = None
+    last_status: tuple[str, str | None, str | None, int | None, dict[str, Any] | None] | None = None
 
     def __post_init__(self) -> None:
         self.last_progress = self.received_at
@@ -337,7 +358,14 @@ class OwlTurnStream:
             self.terminal = True
             self.terminal_event = event_type
 
-    def state(self, state: str, status: str | None = None, *, seconds: int | None = None) -> None:
+    def state(
+        self,
+        state: str,
+        status: str | None = None,
+        *,
+        seconds: int | None = None,
+        limit: dict[str, Any] | None = None,
+    ) -> None:
         if self.terminal:
             return
         if state == "thinking" and self.last_status and self.last_status[0] == "waiting":
@@ -347,11 +375,11 @@ class OwlTurnStream:
             step = next(reversed(self.steps.values()))
             status = activity_code(step.name, step.activity.kind)
             host = step.host
-        if (state, status, host, seconds) == self.last_status or (
+        if (state, status, host, seconds, limit) == self.last_status or (
             state == "thinking" and (self.first_text is not None or self.last_status is not None)
         ):
             return
-        self.last_status = state, status, host, seconds
+        self.last_status = state, status, host, seconds, limit
         # The v1 event schema reserves web_search for internal tool identities.
         wire = "web" if status == "web_search" else status
         # Older clients display this optional field as literal text. Presence
@@ -362,7 +390,8 @@ class OwlTurnStream:
             **({"status": wire} if self.foreground_status and wire else {}),
         )
         if self.live_status and (state == "idle" or (state == "working" and status)):
-            details = {"seconds": seconds} if seconds else {"host": host} if host else {}
+            named = {"limit": limit, "seconds": seconds, "host": host}
+            details = {name: value for name, value in named.items() if value}
             self.live_status(state, status or state, self.step_count, **details)
 
     def resolve(self, identifier: str, status: str, text: str, **fields: Any) -> None:
@@ -432,7 +461,7 @@ class OwlTurnStream:
             running, done = "Queuing background work", "Background task accepted"
         # A connector identifier is not evidence that a read or a draft took place.
         # Unknown operations keep the generic step and their separate app identity.
-        if name in {CREATE_TOOL, READ_TOOL, GROUP_TOOL}:
+        if name in {CREATE_TOOL, READ_TOOL, GROUP_TOOL, OPEN_TOOL}:
             running, done = _OPERATIONS[name]
             if name == CREATE_TOOL and str(arguments.get("name")).lower().endswith(
                 (".xlsx", ".csv")
@@ -442,7 +471,7 @@ class OwlTurnStream:
             self.making_file = True
         if self.making_file:
             self.file_answer = ""
-        if name in {READ_TOOL, GROUP_TOOL}:
+        if name in {READ_TOOL, GROUP_TOOL, OPEN_TOOL}:
             activity = tool_activity(call_id=step_id, name="fs_read")
         if server and not app and not self.chat_messages:
             app = display_name(
@@ -486,6 +515,7 @@ class OwlTurnStream:
         tool_receipt = self.pending_receipts.pop(raw_id, None)
         operation, cause, uncertain = tool_receipt or (step.name, None, False)
         receipt = self.host_receipts.pop(raw_id, None)
+        finished = _CONFIRMED_STEPS.get((receipt or {}).get("kind"), step.finished)
         decision = self.approved_calls.pop(raw_id, None)
         if decision and not ok and cause is not None and not uncertain:
             self.resolve(decision, "failed", "Didn't go through")
@@ -507,6 +537,8 @@ class OwlTurnStream:
                 self.named_handoffs.discard(step_id)
                 self.unverified_other_tools.pop(step_id, None)
                 self.work_needs_verification = bool(self.unverified_other_tools) or self.making_file
+                if receipt is not None and receipt.get("kind") == FILE_UNCHANGED_RECEIPT:
+                    self.confirm_host_step(step, receipt)
             elif uncertain and receipt is not None and receipt.get("kind") == "ownComputerInput":
                 # An input on its own computer whose outcome is unknown: the owl's next look at
                 # its screen shows whether it happened, as it does for an input that succeeded.
@@ -518,7 +550,7 @@ class OwlTurnStream:
             if step.app and cause in _UNREACHED
             else f"Couldn’t finish {step.ongoing.lower()}"
         )
-        self.emit("step.finished", stepId=step_id, label=step.finished if ok else failed, ok=ok)
+        self.emit("step.finished", stepId=step_id, label=finished if ok else failed, ok=ok)
         if step.app and not self.chat_messages:
             self.emit(
                 "tool.activity",
@@ -526,11 +558,11 @@ class OwlTurnStream:
                 stepId=step_id,
                 state="done" if ok else "failed",
                 labelRunning=step.ongoing,
-                labelDone=step.finished if ok else failed,
+                labelDone=finished if ok else failed,
                 app={"name": step.app, "icon": step.app_icon},
             )
         if ok:
-            self.completed.append(step.finished)
+            self.completed.append(finished)
             if step.name == "start_owl_worker":
                 self.handoff_receipt = step.finished
                 self.unverified_other_tools.pop(step_id, None)
@@ -577,7 +609,11 @@ class OwlTurnStream:
                 when["link"] = f"/routines/{reference}?next={at}"
             if not repeated:
                 self.emit("timeline.event", kind="routine", text=f"{name} · {next_run}", **when)
-        elif kind in ("memoryRemoval", *EMAIL_HOST_RECEIPTS):
+        elif kind == FILE_UNCHANGED_RECEIPT:
+            # Its result says why the files it names stayed as they were (no such file, no such
+            # text): something the owl saw, whether or not the step counts as failed.
+            self.observed_reads.append(step_id)
+        elif kind in ("memoryRemoval", "callScreen", FILE_CHANGE_RECEIPT, *HOST_STEP_RECEIPTS):
             self.host_proof.append({"kind": "verification", "ref": step_id})
         elif kind == "memory":
             # A durable receipt must survive removal without retaining the saved preference.
@@ -910,6 +946,8 @@ class OwlTurnStream:
             app=app,
             reset_at=facts.get("resetAt"),
             weekly=facts.get("weekly") is True,
+            request_limit=facts.get("requestLimit", ""),
+            higher_plan=self.higher_plan,
             completed=tuple(self.completed[-5:]),
             effects_uncertain=uncertain
             or any(failure.uncertain for failure in self.failed_steps.values()),
@@ -982,7 +1020,11 @@ class OwlTurnStream:
                 and (
                     (
                         failure.nothing_done
-                        and failure.cause == ErrorCause.TOOL_FAILED
+                        and (
+                            failure.cause == ErrorCause.TOOL_FAILED
+                            or failure.cause == ErrorCause.FILE_FAILED
+                            and failure.step.name in FILE_CHANGE_TOOLS
+                        )
                         # Seeing the headings is not evidence that grouping
                         # succeeded. Wait for a corrected read or calculation.
                         and failure.step.name not in {READ_TOOL, GROUP_TOOL}
@@ -1024,9 +1066,9 @@ class OwlTurnStream:
             else ErrorCause.PROVIDER_NOT_CONNECTED
         )
 
-    def model_retry(self) -> None:
+    def model_retry(self, limit: dict[str, Any] | None = None) -> None:
         # Keep a transient delay in status. An acknowledgement would require proof of work.
-        self.state("working", "waiting_model")
+        self.state("working", "waiting_model", limit=limit)
         self.last_progress = time.monotonic()
 
     def finish(
@@ -1311,6 +1353,10 @@ class OwlTurnStream:
         quiet = self.routine and quiet_reply(self.last_answer)
         if quiet:
             answer = ""
+            if not proof and self.routine_event:
+                # What started this run came with it, such as the new mail itself: the owl had
+                # read it before any step, so a run without steps still knows there's nothing to say.
+                proof = [{"kind": "observedRead", "ref": "routine-event"}]
         if quiet and proof and not self.has_confirmed_actions and settled and not blocked:
             self.state("done")
             self.routine_quiet = True

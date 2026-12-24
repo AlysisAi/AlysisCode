@@ -180,6 +180,13 @@ def test_stdio_bridge_set_mode_and_set_model_survive_without_cli_facade(
         _dispatch("session.setModel", {"session_id": session_id, "model": "next-model"})["model"]
         == "next-model"
     )
+    # A refused change leaves the model the session reports as the one it runs on.
+    with pytest.raises(stdio_bridge.ProtocolError):
+        _dispatch(
+            "session.setModel",
+            {"session_id": session_id, "model": "refused-model", "base_url": "not-a-url"},
+        )
+    assert _dispatch("session.status", {"session_id": session_id})["model"] == "next-model"
     assert (
         _dispatch("session.setStream", {"session_id": session_id, "stream": False})["stream"]
         is False

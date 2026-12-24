@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import html
+import socket
 import threading
 import time
 import webbrowser
@@ -52,6 +53,7 @@ class _CallbackState:
     def __init__(self) -> None:
         self.event = threading.Event()
         self.payload: McpOAuthCallbackPayload | None = None
+        self.expected_state: str | None = None
         self._lock = threading.Lock()
 
     def set_payload(self, payload: McpOAuthCallbackPayload) -> None:
@@ -63,6 +65,10 @@ class _CallbackState:
 
 class _CallbackListenerHttpServer(ThreadingHTTPServer):
     daemon_threads = True
+
+
+class _CallbackListenerHttpServerV6(_CallbackListenerHttpServer):
+    address_family = socket.AF_INET6
 
 
 class _CallbackHandler(BaseHTTPRequestHandler):
@@ -88,10 +94,16 @@ class _CallbackHandler(BaseHTTPRequestHandler):
             error_description=(query.get("error_description") or [None])[0],
         )
         self.callback_state.set_payload(payload)
+        # The code still has to be exchanged, so this page can't say that the login worked.
+        accepted = (
+            not payload.error
+            and payload.code is not None
+            and payload.state == self.callback_state.expected_state
+        )
         message = (
-            "OAuth login failed. Return to the terminal for details."
-            if payload.error
-            else "OAuth login complete. You can close this window and return to the terminal."
+            "Authorization received. Return to the terminal to see the login finish."
+            if accepted
+            else "OAuth login failed. Return to the terminal for details."
         )
         self._send_html(HTTPStatus.OK, message)
 
@@ -120,7 +132,9 @@ class _LocalhostCallbackListener:
         self.server_id = server_id
         self.authorization_server_url = authorization_server_url
         self.callback_state = _CallbackState()
-        self._server = _CallbackListenerHttpServer((host, port), _CallbackHandler)
+        server_type = _CallbackListenerHttpServerV6 if ":" in host else _CallbackListenerHttpServer
+        self._server = server_type((host, port), _CallbackHandler)
+        self._host = f"[{host}]" if ":" in host else host
         self._server.callback_state = self.callback_state  # type: ignore[attr-defined]
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
@@ -128,8 +142,10 @@ class _LocalhostCallbackListener:
 
     @property
     def redirect_uri(self) -> str:
-        host, port = self._server.server_address
-        return f"http://{host}:{port}{_CALLBACK_PATH}"
+        # The host as configured: servers compare it with the redirect address registered there,
+        # so "localhost" must not turn into the number it stands for.
+        port = self._server.server_address[1]
+        return f"http://{self._host}:{port}{_CALLBACK_PATH}"
 
     def wait_for_callback(
         self,
@@ -244,6 +260,7 @@ def perform_authorization_code_login(
         code_verifier = generate_pkce_verifier()
         code_challenge = build_pkce_challenge(code_verifier)
         state = generate_oauth_state()
+        listener.callback_state.expected_state = state
         authorization_url = build_authorization_url(
             server_id=server_id,
             authorization_server_metadata=authorization_server_metadata,

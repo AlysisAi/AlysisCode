@@ -5,15 +5,17 @@ import base64
 import hashlib
 import re
 import secrets
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 from urllib.parse import SplitResult, urlencode, urlsplit, urlunsplit
 
 import httpx
 
+from .. import __version__
 from ..safety import SafeHttpError, safe_http_request
 from .errors import McpAuthError, McpConfigError
+from .jsonrpc import build_jsonrpc_request, encode_jsonrpc_message
 from .models import validate_http_url, validate_https_url
 from .oauth_store import McpOAuthTokenRecord, McpOAuthTokenStoreError
 
@@ -27,6 +29,7 @@ __all__ = [
     "McpOAuthInsufficientScopeError",
     "McpOAuthReLoginRequired",
     "McpOAuthTokenExchangeError",
+    "McpOAuthTokenRequestRefusedError",
     "McpOAuthTokenStoreError",
     "McpProtectedResourceMetadata",
     "_redact_token",
@@ -40,6 +43,7 @@ __all__ = [
     "generate_oauth_state",
     "generate_pkce_verifier",
     "is_token_expired",
+    "is_token_for_server",
     "parse_www_authenticate_bearer_challenge",
     "refresh_access_token",
     "resolve_requested_scopes",
@@ -47,7 +51,8 @@ __all__ = [
 
 _PKCE_VERIFIER_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
 _PKCE_VERIFIER_RE = re.compile(r"^[A-Za-z0-9\-\._~]{43,128}$")
-_BEARER_PARAM_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_-]*)="([^"]*)"')
+# A value may be quoted or, without spaces, bare (RFC 9110, section 11.2).
+_BEARER_PARAM_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*(?:"([^"]*)"|([^\s",]+))')
 
 
 class McpOAuthError(McpAuthError):
@@ -95,6 +100,27 @@ class McpOAuthTokenExchangeError(McpOAuthError):
     pass
 
 
+class McpOAuthTokenRequestRefusedError(McpOAuthTokenExchangeError):
+    """The authorization server answered and turned the request down.
+
+    Any other token error (no answer, a server fault, a rate limit) says nothing about the
+    credentials that were sent.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        server_id: str,
+        authorization_server_url: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        super().__init__(
+            message, server_id=server_id, authorization_server_url=authorization_server_url
+        )
+        self.error = error
+
+
 class _McpOAuthDiscoveryLookupError(McpOAuthDiscoveryError):
     pass
 
@@ -105,6 +131,7 @@ class McpProtectedResourceMetadata:
     resource: str | None = None
     scopes_supported: tuple[str, ...] = field(default_factory=tuple)
     raw_payload: dict[str, Any] = field(repr=False, default_factory=dict)
+    challenge_scope: str | None = None
 
 
 @dataclass(frozen=True)
@@ -116,6 +143,8 @@ class McpAuthorizationServerMetadata:
     response_types_supported: tuple[str, ...] = field(default_factory=tuple)
     scopes_supported: tuple[str, ...] = field(default_factory=tuple)
     raw_payload: dict[str, Any] = field(repr=False, default_factory=dict)
+    # What the MCP server itself asks for, when discovery went through its own metadata.
+    resource_scopes: tuple[str, ...] = field(default_factory=tuple)
 
 
 def _redact_token(value: str | None) -> str:
@@ -248,6 +277,22 @@ def _normalize_scope_list(
     )
 
 
+def _metadata_url(
+    value: str,
+    *,
+    field_name: str,
+    server_id: str,
+    authorization_server_url: str | None = None,
+) -> str:
+    """An address a server gave us, refused in the discovery error when it isn't secure."""
+    try:
+        return validate_https_url(value, field_name=field_name, allow_loopback_http=True)
+    except ValueError as exc:
+        raise McpOAuthDiscoveryError(
+            str(exc), server_id=server_id, authorization_server_url=authorization_server_url
+        ) from exc
+
+
 def _require_json_object(
     payload: object,
     *,
@@ -296,7 +341,8 @@ def _fetch_json(
     try:
         payload = response.json()
     except ValueError as exc:
-        raise McpOAuthDiscoveryError(
+        # Sites that answer every address with a web page have no metadata at this one.
+        raise _McpOAuthDiscoveryLookupError(
             f"response from '{url}' was not valid JSON.",
             server_id=server_id,
             authorization_server_url=authorization_server_url or url,
@@ -320,14 +366,55 @@ def parse_www_authenticate_bearer_challenge(header_value: str | None) -> dict[st
     bearer_segment = text[bearer_index + len("Bearer") :]
     params: dict[str, str] = {}
     for match in _BEARER_PARAM_RE.finditer(bearer_segment):
-        params[match.group(1)] = match.group(2)
+        params[match.group(1)] = match.group(2) if match.group(2) is not None else match.group(3)
     return params
+
+
+def _request_bearer_challenge(
+    *,
+    server_id: str,
+    resource_server_url: str,
+    timeout_s: float,
+) -> dict[str, str]:
+    """Ask the server without credentials: its refusal names the metadata address and scopes."""
+    request = build_jsonrpc_request(
+        request_id=0,
+        method="initialize",
+        params={
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "alysis", "version": __version__},
+        },
+    )
+    try:
+        response = asyncio.run(
+            safe_http_request(
+                "POST",
+                resource_server_url,
+                timeout=timeout_s,
+                headers={
+                    "Accept": "application/json, text/event-stream",
+                    "Content-Type": "application/json",
+                },
+                content=encode_jsonrpc_message(request).encode("utf-8"),
+            )
+        )
+    except (SafeHttpError, httpx.HTTPError) as exc:
+        raise _McpOAuthDiscoveryLookupError(
+            f"request failed for '{resource_server_url}'.",
+            server_id=server_id,
+            authorization_server_url=resource_server_url,
+        ) from exc
+    if response.status_code != 401:
+        return {}
+    return parse_www_authenticate_bearer_challenge(response.headers.get("WWW-Authenticate"))
 
 
 def _normalize_protected_resource_metadata(
     payload: dict[str, Any],
     *,
     server_id: str,
+    challenge_scope: str | None = None,
 ) -> McpProtectedResourceMetadata:
     resource = _optional_string(payload.get("resource"), field_name="resource", server_id=server_id)
     authorization_servers = _normalize_string_list(
@@ -341,7 +428,7 @@ def _normalize_protected_resource_metadata(
             server_id=server_id,
         )
     normalized_servers = tuple(
-        validate_https_url(url, field_name="authorization_servers[]", allow_loopback_http=True)
+        _metadata_url(url, field_name="authorization_servers[]", server_id=server_id)
         for url in authorization_servers
     )
     return McpProtectedResourceMetadata(
@@ -353,6 +440,7 @@ def _normalize_protected_resource_metadata(
             server_id=server_id,
         ),
         raw_payload=dict(payload),
+        challenge_scope=challenge_scope,
     )
 
 
@@ -362,7 +450,7 @@ def _normalize_authorization_server_metadata(
     server_id: str,
     authorization_server_url: str,
 ) -> McpAuthorizationServerMetadata:
-    issuer = validate_https_url(
+    issuer = _metadata_url(
         _required_string(
             payload.get("issuer"),
             field_name="issuer",
@@ -370,9 +458,10 @@ def _normalize_authorization_server_metadata(
             authorization_server_url=authorization_server_url,
         ),
         field_name="issuer",
-        allow_loopback_http=True,
+        server_id=server_id,
+        authorization_server_url=authorization_server_url,
     )
-    authorization_endpoint = validate_https_url(
+    authorization_endpoint = _metadata_url(
         _required_string(
             payload.get("authorization_endpoint"),
             field_name="authorization_endpoint",
@@ -380,9 +469,10 @@ def _normalize_authorization_server_metadata(
             authorization_server_url=authorization_server_url,
         ),
         field_name="authorization_endpoint",
-        allow_loopback_http=True,
+        server_id=server_id,
+        authorization_server_url=authorization_server_url,
     )
-    token_endpoint = validate_https_url(
+    token_endpoint = _metadata_url(
         _required_string(
             payload.get("token_endpoint"),
             field_name="token_endpoint",
@@ -390,7 +480,8 @@ def _normalize_authorization_server_metadata(
             authorization_server_url=authorization_server_url,
         ),
         field_name="token_endpoint",
-        allow_loopback_http=True,
+        server_id=server_id,
+        authorization_server_url=authorization_server_url,
     )
     return McpAuthorizationServerMetadata(
         issuer=issuer,
@@ -422,11 +513,12 @@ def _authorization_server_metadata_urls(authorization_server_url: str) -> tuple[
     split = urlsplit(authorization_server_url)
     origin = urlunsplit(SplitResult(split.scheme, split.netloc, "", "", ""))
     if split.path and split.path != "/":
-        appended_path = split.path.rstrip("/") + "/.well-known/openid-configuration"
+        # RFC 8414 (section 3.1) drops a slash at the end of the path first.
+        path = split.path.rstrip("/")
         return (
-            f"{origin}/.well-known/oauth-authorization-server{split.path}",
-            f"{origin}/.well-known/openid-configuration{split.path}",
-            f"{origin}{appended_path}",
+            f"{origin}/.well-known/oauth-authorization-server{path}",
+            f"{origin}/.well-known/openid-configuration{path}",
+            f"{origin}{path}/.well-known/openid-configuration",
         )
     return (
         f"{origin}/.well-known/oauth-authorization-server",
@@ -442,6 +534,20 @@ def _protected_resource_metadata_urls(resource_server_url: str) -> tuple[str, ..
         urls.append(f"{origin}/.well-known/oauth-protected-resource{split.path}")
     urls.append(f"{origin}/.well-known/oauth-protected-resource")
     return tuple(urls)
+
+
+def _protected_resource_metadata_from_challenge(
+    challenge_params: dict[str, str], *, server_id: str, timeout_s: float
+) -> McpProtectedResourceMetadata:
+    metadata_url = _metadata_url(
+        challenge_params["resource_metadata"],
+        field_name="resource_metadata",
+        server_id=server_id,
+    )
+    payload = _fetch_json(url=metadata_url, server_id=server_id, timeout_s=timeout_s)
+    return _normalize_protected_resource_metadata(
+        payload, server_id=server_id, challenge_scope=challenge_params.get("scope")
+    )
 
 
 def discover_protected_resource_metadata(
@@ -461,19 +567,10 @@ def discover_protected_resource_metadata(
         if unauthorized_response is not None
         else None
     )
-    resource_metadata_url = challenge_params.get("resource_metadata")
-    if resource_metadata_url is not None:
-        normalized_metadata_url = validate_https_url(
-            resource_metadata_url,
-            field_name="resource_metadata",
-            allow_loopback_http=True,
+    if "resource_metadata" in challenge_params:
+        return _protected_resource_metadata_from_challenge(
+            challenge_params, server_id=server_id, timeout_s=timeout_s
         )
-        payload = _fetch_json(
-            url=normalized_metadata_url,
-            server_id=server_id,
-            timeout_s=timeout_s,
-        )
-        return _normalize_protected_resource_metadata(payload, server_id=server_id)
     last_lookup_error: _McpOAuthDiscoveryLookupError | None = None
     for metadata_url in _protected_resource_metadata_urls(normalized_resource_url):
         try:
@@ -486,6 +583,20 @@ def discover_protected_resource_metadata(
             last_lookup_error = exc
             continue
         return _normalize_protected_resource_metadata(payload, server_id=server_id)
+    # The well-known addresses are optional for a server that names its own in a 401.
+    if unauthorized_response is None:
+        try:
+            challenge_params = _request_bearer_challenge(
+                server_id=server_id,
+                resource_server_url=normalized_resource_url,
+                timeout_s=timeout_s,
+            )
+            if "resource_metadata" in challenge_params:
+                return _protected_resource_metadata_from_challenge(
+                    challenge_params, server_id=server_id, timeout_s=timeout_s
+                )
+        except _McpOAuthDiscoveryLookupError as exc:
+            last_lookup_error = exc
     raise McpOAuthDiscoveryError(
         "protected resource metadata discovery failed via path-specific and root well-known fallbacks.",
         server_id=server_id,
@@ -552,10 +663,20 @@ def discover_authorization_server_metadata(
         unauthorized_response=unauthorized_response,
         timeout_s=timeout_s,
     )
-    return discover_authorization_server_metadata_from_url(
+    metadata = discover_authorization_server_metadata_from_url(
         server_id=server_id,
         authorization_server_url=protected_metadata.authorization_servers[0],
         timeout_s=timeout_s,
+    )
+    return replace(
+        metadata,
+        resource_scopes=resolve_requested_scopes(
+            configured_scopes=None,
+            challenge_scope=protected_metadata.challenge_scope,
+            metadata_scopes_supported=protected_metadata.scopes_supported,
+            existing_granted_scopes=None,
+            purpose="login",
+        ),
     )
 
 
@@ -678,6 +799,7 @@ def _normalize_token_response(
     requested_scopes: tuple[str, ...] | list[str] | None,
     existing_granted_scopes: tuple[str, ...] | list[str] | None = None,
     existing_refresh_token: str | None = None,
+    resource: str | None = None,
     obtained_at: datetime | None = None,
 ) -> McpOAuthTokenRecord:
     if not isinstance(payload, dict):
@@ -706,10 +828,16 @@ def _normalize_token_response(
             server_id=server_id,
             authorization_server_url=authorization_server_url,
         )
-    expires_in = _parse_expires_in(
-        payload.get("expires_in"),
-        server_id=server_id,
-        authorization_server_url=authorization_server_url,
+    # The lifetime is only recommended (RFC 6749, section 5.1); servers whose tokens don't
+    # expire leave it out.
+    expires_in = (
+        None
+        if payload.get("expires_in") is None
+        else _parse_expires_in(
+            payload["expires_in"],
+            server_id=server_id,
+            authorization_server_url=authorization_server_url,
+        )
     )
     response_scope = _optional_string(
         payload.get("scope"),
@@ -741,16 +869,26 @@ def _normalize_token_response(
     return McpOAuthTokenRecord(
         access_token=access_token,
         token_type=token_type,
-        expires_at=recorded_at + timedelta(seconds=expires_in),
+        expires_at=None if expires_in is None else recorded_at + timedelta(seconds=expires_in),
         refresh_token=refresh_token,
         granted_scopes=granted_scopes,
         obtained_at=recorded_at,
+        resource=resource,
     )
 
 
 def is_token_expired(record: McpOAuthTokenRecord, *, now: datetime | None = None) -> bool:
+    if record.expires_at is None:
+        return False
     reference = (now or _utc_now()).astimezone(UTC).replace(microsecond=0)
     return reference >= record.expires_at
+
+
+def is_token_for_server(record: McpOAuthTokenRecord, server_url: str) -> bool:
+    """Whether the sign-in was made for this address, not for one the settings named before."""
+    if record.resource is None:
+        return True
+    return record.resource.rstrip("/") == canonical_mcp_resource_uri(server_url).rstrip("/")
 
 
 def build_authorization_url(
@@ -798,7 +936,10 @@ def build_authorization_url(
     normalized_scopes = _normalize_requested_scopes(scopes)
     if normalized_scopes:
         params["scope"] = " ".join(normalized_scopes)
-    return f"{authorization_server_metadata.authorization_endpoint}?{urlencode(params)}"
+    # An endpoint may carry a query of its own, which stays (RFC 6749, section 3.1).
+    split = urlsplit(authorization_server_metadata.authorization_endpoint)
+    query = "&".join(part for part in (split.query, urlencode(params)) if part)
+    return urlunsplit(SplitResult(split.scheme, split.netloc, split.path, query, ""))
 
 
 def _post_token_request(
@@ -842,6 +983,13 @@ def _post_token_request(
             server_id=server_id,
             authorization_server_url=token_endpoint,
         ) from exc
+    if 400 <= response.status_code < 500 and response.status_code not in {408, 429}:
+        raise McpOAuthTokenRequestRefusedError(
+            f"token endpoint returned status {response.status_code}.",
+            server_id=server_id,
+            authorization_server_url=token_endpoint,
+            error=_token_error_code(response),
+        )
     if response.status_code >= 400:
         raise McpOAuthTokenExchangeError(
             f"token endpoint returned status {response.status_code}.",
@@ -849,7 +997,7 @@ def _post_token_request(
             authorization_server_url=token_endpoint,
         )
     try:
-        return _require_json_object(
+        token_payload = _require_json_object(
             response.json(),
             context="token response",
             server_id=server_id,
@@ -867,6 +1015,24 @@ def _post_token_request(
             server_id=server_id,
             authorization_server_url=token_endpoint,
         ) from exc
+    # Some servers put a refusal in a successful answer.
+    if token_payload.get("access_token") is None and (error := _token_error_code(response)):
+        raise McpOAuthTokenRequestRefusedError(
+            "token endpoint refused the request.",
+            server_id=server_id,
+            authorization_server_url=token_endpoint,
+            error=error,
+        )
+    return token_payload
+
+
+def _token_error_code(response: httpx.Response) -> str | None:
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    code = payload.get("error") if isinstance(payload, dict) else None
+    return code.strip() if isinstance(code, str) else None
 
 
 def exchange_authorization_code(
@@ -917,6 +1083,7 @@ def exchange_authorization_code(
         server_id=server_id,
         authorization_server_url=authorization_server_metadata.token_endpoint,
         requested_scopes=requested_scopes,
+        resource=canonical_mcp_resource_uri(resource_server_url),
     )
 
 
@@ -969,4 +1136,5 @@ def refresh_access_token(
         requested_scopes=requested_scopes,
         existing_granted_scopes=existing_granted_scopes,
         existing_refresh_token=normalized_refresh_token,
+        resource=canonical_mcp_resource_uri(resource_server_url),
     )

@@ -1046,7 +1046,9 @@ class RichSurface:
 
     def reset_streamed_assistant(self) -> None:
         # Classic terminal output cannot be unprinted; mark the restart so the
-        # restreamed reply that follows is readable as a retry, not an echo.
+        # restreamed reply that follows is readable as a retry, not an echo. Each restart is
+        # marked, although a trace line said twice in a row is otherwise printed once.
+        self._last_trace_line_key = ""
         self._emit_event_info("Provider retry — restarting the reply…")
 
     def emit_persona_changed(self, persona: str, effective_mode: str, source: str = "user") -> None:

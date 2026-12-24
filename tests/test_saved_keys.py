@@ -57,7 +57,14 @@ def _on_disk() -> bytes:
 
 
 def test_a_saved_key_comes_back_and_is_never_written_plainly() -> None:
-    save_persisted_profile_key("openai", "sk-made-up-κλειδί-one")
+    # Past the check on what a request can carry: an earlier version saved any text.
+    saved_keys.save_key(
+        saved_keys_path(),
+        "openai",
+        "sk-made-up-κλειδί-one",
+        load=config._load_credentials_data,
+        save=config._save_credentials_data,
+    )
     save_persisted_profile_key("anthropic", "sk-made-up-two")
 
     assert load_persisted_profile_keys() == {

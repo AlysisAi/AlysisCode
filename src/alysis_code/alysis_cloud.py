@@ -244,6 +244,16 @@ def images_base_url() -> str:
     return f"{_function_url('images')}/v1"
 
 
+def live_base_url() -> str:
+    """The account's Live voice service for owl calls, beside the model gateway: GPT-Live's
+    ``/live/sessions`` and their sideband under it. A gateway at ``.../llm/v1`` has it at
+    ``.../live/v1``; otherwise it is the deployment's ``live`` function."""
+    gateway = gateway_base_url().rstrip("/")
+    if gateway.endswith("/llm/v1"):
+        return f"{gateway[: -len('/llm/v1')]}/live/v1"
+    return f"{_function_url('live')}/v1"
+
+
 # Owl mail: each owl's own address and mailbox, a service of the Alysis account.
 DEFAULT_OWL_MAIL_URL = "https://mail.owls.alysis.ai/v1"
 

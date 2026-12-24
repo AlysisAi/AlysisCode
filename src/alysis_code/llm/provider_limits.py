@@ -54,6 +54,12 @@ T = TypeVar("T")
 _LOGGER = logging.getLogger(__name__)
 _JITTER_RATIO = 0.25
 _OWL_RATE_LIMIT_DELAYS = (1.0, 4.0)
+# An owl waits for its turn under the hosted account's own request limits, which free up by
+# themselves within a minute. Without a stated time the gateway asks for five seconds, and the
+# spread keeps owls that wait together from all returning at the same moment.
+_OWL_REQUEST_LIMIT_DELAY = 5.0
+_OWL_REQUEST_LIMIT_SPREAD = 2.0
+_OWL_REQUEST_LIMIT_MAX_WAIT = 60.0
 _OWL_PROVIDER_RETRY: ContextVar[bool] = ContextVar("owl_provider_retry", default=False)
 
 
@@ -289,6 +295,9 @@ def run_provider_limited_call(
     window. An attempt already in flight when the window closes is never
     interrupted; the cap is consulted only once that attempt has failed.
 
+    An owl whose hosted account is at its own limit of requests waits for its turn
+    until that window closes: those refusals pass by themselves and use up no budget.
+
     The exception that finally escapes carries the attempts made and the
     retries started (``provider_attempt_counts``), so a caller can report what
     happened instead of assuming that retries took place.
@@ -305,6 +314,9 @@ def run_provider_limited_call(
     # stays the call's start and only feeds the observer's ``elapsed_ms``.
     cap_window_started_at: float | None = None
     retries_used = 0
+    # Waits under the account's own request limits, which no retry budget counts.
+    limit_waits = 0
+    named_limit = ""
 
     while True:
         raise_if_cancelled(cancellation_token)
@@ -347,6 +359,7 @@ def run_provider_limited_call(
                 else settings.max_retries
             )
             owl_throttled = False
+            request_limit: str | None = None
             if owl:
                 from ..owls_recovery import permanent_rejection, throttled, transient_transport
 
@@ -370,29 +383,41 @@ def run_provider_limited_call(
                 ):
                     retry_reason = "provider_unavailable"
             if owl_throttled:
-                from .openai_compat import alysis_plan_limit_message
+                from .openai_compat import alysis_plan_limit_message, alysis_request_limit
 
                 if alysis_plan_limit_message(exc):
                     raise
+                request_limit = alysis_request_limit(exc)
             if retry_reason is None or _is_provider_call_non_retryable(exc):
                 raise
-            if connection_drop_budget_exhausted(retries_used, retries_allowed):
+            budget_used = retries_used - limit_waits
+            if request_limit is not None and settings.max_retries > 0:
+                limit_waits += 1
+                # The gateway's short pause after a refusal is still about the limit it named.
+                named_limit = request_limit or named_limit
+            elif connection_drop_budget_exhausted(budget_used, retries_allowed):
                 if connection_drop:
                     # Still a genuine error -- nothing was accomplished -- but
                     # a named one, so a campaign can tell a dead route from a
                     # model that failed the task on its merits.
                     mark_transport_connection_failure(exc)
                 raise
-            if owl_throttled:
-                wait_seconds = _OWL_RATE_LIMIT_DELAYS[retries_used] * (0.8 + 0.4 * jitter())
+            if request_limit is not None:
+                wait_seconds = _OWL_REQUEST_LIMIT_DELAY
+            elif owl_throttled:
+                wait_seconds = _OWL_RATE_LIMIT_DELAYS[budget_used] * (0.8 + 0.4 * jitter())
             elif connection_drop:
                 retry_reason = RETRY_REASON_TRANSPORT_CONNECTION_DROP
-                wait_seconds = connection_drop_delay_seconds(retries_used, jitter_sample=jitter())
+                wait_seconds = connection_drop_delay_seconds(budget_used, jitter_sample=jitter())
             else:
                 wait_seconds = _retry_delay_seconds(
-                    settings, retries_used, jitter, connection_setup=connection_setup
+                    settings, budget_used, jitter, connection_setup=connection_setup
                 )
-            failed_at = clock() if retry_wall_clock_cap_seconds is not None else None
+            cap_seconds = retry_wall_clock_cap_seconds
+            if cap_seconds is None and request_limit is not None:
+                # No attempt budget counts these waits, so they always end with a window.
+                cap_seconds = DEFAULT_PROVIDER_RETRY_WALL_CLOCK_CAP_SECONDS
+            failed_at = clock() if cap_seconds is not None else None
             if cap_window_started_at is None:
                 cap_window_started_at = failed_at
             minimum_wait = bounded_seconds(getattr(exc, "provider_retry_after", 0))
@@ -403,17 +428,22 @@ def run_provider_limited_call(
                 from ..owls_recovery import minimum_delay
 
                 minimum_wait = minimum_delay(exc)
-                max_wait = min(max_wait, 20.0)
+                max_wait = min(
+                    max_wait, 20.0 if request_limit is None else _OWL_REQUEST_LIMIT_MAX_WAIT
+                )
                 wait_seconds = min(wait_seconds, max_wait)
             if minimum_wait >= MAX_RETRY_SECONDS or minimum_wait > max_wait:
                 raise
-            wait_seconds = max(wait_seconds, minimum_wait)
+            if request_limit is None:
+                wait_seconds = max(wait_seconds, minimum_wait)
+            else:
+                wait_seconds = (minimum_wait or wait_seconds) + _OWL_REQUEST_LIMIT_SPREAD * jitter()
             if _retry_wall_clock_cap_blocks(
                 retry_reason=retry_reason,
                 cap_window_started_at=cap_window_started_at,
                 now=failed_at,
                 wait_seconds=wait_seconds,
-                cap_seconds=retry_wall_clock_cap_seconds,
+                cap_seconds=cap_seconds,
             ):
                 _LOGGER.info(
                     "provider_retry_wall_clock_cap_blocked",
@@ -457,6 +487,11 @@ def run_provider_limited_call(
                             "elapsed_ms": max(
                                 0,
                                 int((clock() - retry_started_at) * 1000),
+                            ),
+                            **(
+                                {"request_limit": named_limit}
+                                if request_limit is not None and named_limit
+                                else {}
                             ),
                         }
                     )
@@ -520,6 +555,7 @@ def _retry_wall_clock_cap_blocks(
             "provider_no_progress",
             "provider_unavailable",
             "provider_stream_truncated",
+            "provider_stream_interrupted",
             "provider_throttled",
             # The larger connection-drop budget is still subject to any
             # wall-clock cap a caller set. A route that caps retry time meant

@@ -17,6 +17,14 @@ class ProviderLoginRequiredError(ProviderAuthError):
     """The selected provider account must be connected again."""
 
 
+class ProviderIdentityUncheckedError(ProviderAuthError):
+    """An identity token could not be checked right now; nothing says it is wrong."""
+
+
+class ProviderAccountMismatchError(ProviderAuthError):
+    """The person signed in to another account than the one connected before."""
+
+
 class ProviderCredentialScopeMismatchError(ProviderAuthError):
     """The live provider credential generation differs from the approved route."""
 
@@ -154,10 +162,12 @@ class ProviderAuthAdapter(Protocol):
 
 
 __all__ = [
+    "ProviderAccountMismatchError",
     "ProviderAccountStatus",
     "ProviderAuthAdapter",
     "ProviderAuthError",
     "ProviderCredentialScopeMismatchError",
+    "ProviderIdentityUncheckedError",
     "ProviderAuthSetupOption",
     "ProviderLoginRequiredError",
     "ProviderModel",

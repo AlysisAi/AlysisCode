@@ -130,6 +130,14 @@ def permission_mode_sandbox(cfg: AppConfig) -> PermissionModeSandbox | None:
 
 
 ADDITIONAL_WORKSPACE_ROOTS_ENV = "ALYSIS_SHELL_SANDBOX_ADDITIONAL_WORKSPACE_ROOTS"
+# Set by a launcher whose own sandbox holds this whole process and lets it start no second one,
+# such as the box around each owl's engine on a Cloud server (its filter refuses mount).
+HOST_SANDBOX_ENV = "ALYSIS_HOST_SANDBOX"
+
+
+def host_sandbox_holds_engine() -> bool:
+    """Explicit launcher authority: only what started this process knows how it is confined."""
+    return env_get(HOST_SANDBOX_ENV) == "1"
 
 
 def additional_workspace_roots_from_environment() -> tuple[str, ...]:

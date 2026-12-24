@@ -1914,10 +1914,9 @@ def test_chat_stream_surfaces_malformed_error_and_empty_streams() -> None:
         ).chat(messages=[{"role": "user", "content": "hello"}], stream=True)
 
     with pytest.raises(LLMError, match="returned no chunks"):
-        _client(httpx.MockTransport(lambda _request: _sse_response())).chat(
-            messages=[{"role": "user", "content": "hello"}],
-            stream=True,
-        )
+        client = _client(httpx.MockTransport(lambda _request: _sse_response()))
+        client._provider_sleep_fn = lambda _delay: None
+        client.chat(messages=[{"role": "user", "content": "hello"}], stream=True)
 
     with pytest.raises(LLMError, match="returned no candidate chunks"):
         _client(httpx.MockTransport(lambda _request: _sse_response(_sse_event({})))).chat(
@@ -2983,3 +2982,78 @@ def test_internal_tool_usage_does_not_claim_a_single_context_size():
     assert usage.input_tokens_scope == "interaction"
     assert usage.input_tokens_uncached == 220
     assert usage.input_tokens_uncached_derived is True
+
+
+def test_attached_image_is_sent_as_inline_data() -> None:
+    requests: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"role": "model", "parts": [{"text": "A cat."}]}}]},
+        )
+
+    _client(httpx.MockTransport(handler)).chat(
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBO\nRw=="}},
+                    {"type": "text", "text": "What is this?"},
+                ],
+            }
+        ]
+    )
+
+    assert requests[0]["contents"] == [
+        {
+            "role": "user",
+            "parts": [
+                {"inlineData": {"mimeType": "image/png", "data": "iVBORw=="}},
+                {"text": "What is this?"},
+            ],
+        }
+    ]
+
+
+def test_model_name_copied_from_the_provider_list_works() -> None:
+    urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        urls.append(str(request.url))
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"role": "model", "parts": [{"text": "Hi."}]}}]},
+        )
+
+    GeminiGenerateContentClient(
+        base_url="https://generativelanguage.googleapis.com/v1beta",
+        api_key="test-key",
+        model="models/gemini-3-flash-preview",
+        transport=httpx.MockTransport(handler),
+    ).chat(messages=[{"role": "user", "content": "Hi."}])
+
+    assert urls[-1].endswith("/v1beta/models/gemini-3-flash-preview:generateContent")
+
+
+def test_highest_effort_of_other_providers_uses_the_largest_thinking_budget() -> None:
+    sent: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}}]},
+        )
+
+    client = GeminiGenerateContentClient(
+        base_url="https://generativelanguage.googleapis.com/v1beta",
+        api_key="test-key",
+        model="gemini-2.5-flash",
+        reasoning_effort="max",
+        transport=httpx.MockTransport(handler),
+    )
+
+    assert client.chat(messages=[{"role": "user", "content": "hi"}]).content == "ok"
+    assert sent[0]["generationConfig"]["thinkingConfig"]["thinkingBudget"] == 24576

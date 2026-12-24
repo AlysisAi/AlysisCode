@@ -31,7 +31,13 @@ from alysis_code.config import (
 )
 from alysis_code.profile_presets import PROFILE_PRESETS, make_profile_from_preset
 from alysis_code.profiles import ProfileSpec
-from alysis_code.provider_auth import ProviderAccountStatus, ProviderModel, ProviderReasoningEffort
+from alysis_code.provider_auth import (
+    ProviderAccountMismatchError,
+    ProviderAccountStatus,
+    ProviderAuthError,
+    ProviderModel,
+    ProviderReasoningEffort,
+)
 
 # --------------------------------------------------------------------------- helpers
 
@@ -296,6 +302,98 @@ def test_model_access_manages_subscription_account(monkeypatch: pytest.MonkeyPat
     assert flow.stage == "subscription_account"
     assert adapter.logout_calls == 1
     assert [row.value for row in flow.screen().rows] == ["connect", "back"]
+
+
+def test_signing_in_shows_its_link_and_code_while_it_waits(tmp_path, monkeypatch):
+    """Over SSH no browser opens, so what the sign-in prints is the only way to finish it."""
+    from prompt_toolkit.formatted_text import fragment_list_to_text
+
+    from alysis_code.cli_impl.tui.config_overlay import ConfigOverlay
+
+    _config_env(tmp_path, monkeypatch)
+    seen = []
+
+    def login(_cfg, *, output_write, **_kwargs):
+        output_write("Your one-time code: [bold]ABCD-EFGH[/bold]")
+        output_write("Approve it in your browser:\n  https://alysis.test/activate?code=ABCD-EFGH")
+        seen.append(fragment_list_to_text(overlay._body_fragments()))
+        raise account_login.AlysisLoginError("Timed out.")
+
+    monkeypatch.setattr(account_login, "login", login)
+    flow = ConfigFlow(cfg=_cfg_with_alysis_profile())
+    overlay = ConfigOverlay(flow_factory=lambda: flow)
+    overlay.open()
+    flow.choose("execution")
+    flow.choose("delegated")
+    flow.choose("alysis")
+    flow.choose("connect")
+    flow.run_busy()
+    assert "Your one-time code: ABCD-EFGH\n" in seen[0]
+    assert "https://alysis.test/activate?code=ABCD-EFGH" in seen[0]
+    # A new attempt starts clean.
+    flow.choose("connect")
+    flow.run_busy()
+    assert seen[1].count("ABCD-EFGH") == 2
+
+
+def test_after_signing_out_another_account_can_be_connected(monkeypatch, subscription_auth):
+    """The app registration is the old account's, so the first try is refused; the next isn't."""
+    methods = []
+
+    def login(*, method, output_write):
+        methods.append(method)
+        if method == "browser":
+            raise ProviderAccountMismatchError("The sign-in belongs to a different account.")
+        subscription_auth.connected = True
+        return subscription_auth.account_status()
+
+    monkeypatch.setattr(subscription_auth, "login", login)
+    flow = ConfigFlow(cfg=_cfg_with_subscription_profile())
+    flow.choose("execution")
+    flow.choose("delegated")
+    flow.choose("openai-codex")
+    flow.choose("connect")
+    flow.run_busy()
+    assert "again to use it" in flow.status
+    flow.choose("connect")
+    flow.run_busy()
+    assert methods == ["browser", "browser-new-account"]
+    assert "Subscription connected" in flow.status
+
+
+@pytest.mark.parametrize("connection", ["openai-codex", "alysis"])
+def test_a_switch_that_is_not_finished_keeps_the_account_connected(
+    tmp_path, monkeypatch, subscription_auth, connection
+):
+    _config_env(tmp_path, monkeypatch)
+    methods = []
+
+    def closed_browser(**kwargs):
+        methods.append(kwargs["method"])
+        raise ProviderAuthError("Timed out waiting for the browser.")
+
+    def closed_page(_cfg, **kwargs):
+        methods.append(kwargs["replace_account"])
+        raise account_login.AlysisLoginError("Timed out waiting for the browser.")
+
+    subscription_auth.connected = True
+    monkeypatch.setattr(subscription_auth, "login", closed_browser)
+    monkeypatch.setattr(
+        subscription_auth, "logout", lambda: pytest.fail("signed out"), raising=False
+    )
+    monkeypatch.setattr(account_login, "login", closed_page)
+    monkeypatch.setattr(account_login, "logout", lambda _cfg: pytest.fail("signed out"))
+    save_persisted_profile_key("alysis", "slk_connected_account")
+    flow = ConfigFlow(cfg=_cfg_with_alysis_profile())
+    flow.choose("execution")
+    flow.choose("delegated")
+    flow.choose(connection)
+    flow.choose("connect")
+    flow.run_busy()
+
+    assert methods == ["browser-new-account" if connection == "openai-codex" else True]
+    assert "Timed out" in flow.status
+    assert "disconnect" in [row.value for row in flow.screen().rows]
 
 
 @pytest.mark.parametrize("configured", [False, True])

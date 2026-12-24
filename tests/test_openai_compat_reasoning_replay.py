@@ -381,3 +381,41 @@ def test_successful_child_resume_replays_complete_persisted_reasoning(
     historical = [m for m in requests[-1]["messages"] if m.get("role") == "assistant"]
     assert len(historical) == 1
     assert historical[0]["reasoning_content"] == _STATE
+
+
+@pytest.mark.parametrize(
+    ("base_url", "model", "expected"),
+    [
+        ("https://api.deepseek.com", "deepseek-v4-pro", ""),
+        ("https://api.moonshot.ai/v1", "kimi-k2.6", ""),
+        ("https://api.kimi.com/coding/v1", "k3.1-pro", ""),
+        ("https://api.openai.com/v1", "gpt-4o", None),
+    ],
+)
+def test_another_models_replies_carry_the_field_a_provider_requires(
+    base_url: str, model: str, expected: str | None
+) -> None:
+    requests: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Done."}}]})
+
+    call = {"id": "call_1", "type": "function", "function": {"name": "fs_read", "arguments": "{}"}}
+    compat.OpenAICompatClient(
+        base_url=base_url,
+        api_key="synthetic-key",
+        model=model,
+        transport=httpx.MockTransport(handler),
+    ).chat(
+        messages=[
+            {"role": "user", "content": "Read it."},
+            {"role": "assistant", "content": "", "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "text"},
+            {"role": "assistant", "content": "It says text."},
+            {"role": "user", "content": "Continue."},
+        ]
+    )
+
+    replies = [m for m in requests[0]["messages"] if m["role"] == "assistant"]
+    assert [m.get("reasoning_content") for m in replies] == [expected, expected]

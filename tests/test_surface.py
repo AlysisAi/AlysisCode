@@ -1754,3 +1754,13 @@ def test_rich_surface_renders_user_message_with_left_bar() -> None:
     assert "line one" in out
     assert "line two" in out
     assert "You" not in out
+
+
+def test_each_restart_of_a_streamed_reply_is_marked() -> None:
+    """Without the mark, the partial replies of a second and third try run into each other."""
+    buffer = io.StringIO()
+    surface = RichSurface(console=Console(file=buffer, force_terminal=False, width=200))
+    for _ in range(3):
+        surface.on_assistant_token("All ")
+        surface.reset_streamed_assistant()
+    assert buffer.getvalue().count("restarting the reply") == 3

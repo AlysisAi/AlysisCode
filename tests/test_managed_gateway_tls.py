@@ -358,3 +358,51 @@ def test_a_cloud_owls_plan_list_reads_through_the_attested_root(monkeypatch, ca)
         (_ACCOUNT + "/images/v1/capabilities", True),
         (_ACCOUNT + "/llm/v1/models", True),
     ]
+
+
+_REGION = "cloud-service.quiethill-0a1b2c3d.eastus.azurecontainerapps.io"
+
+
+@pytest.fixture
+def region(ca, monkeypatch):
+    """A server made by another region's service, whose launcher names that service."""
+    digest = os.environ["ALYSIS_MANAGED_GATEWAY_CA_SHA256"]
+    monkeypatch.setenv("ALYSIS_MANAGED_GATEWAY_CA_SHA256", f"{digest}@{_REGION}")
+    return digest
+
+
+def test_another_regions_server_trusts_the_root_for_its_own_service_only(region):
+    for host, trusted in ((_REGION, True), ("cloud.alysisai.com", False)):
+        service = f"https://{host}"
+        found = (
+            managed_gateway_tls.managed_gateway_trust(f"{service}/account/llm/v1/responses"),
+            managed_gateway_tls.managed_account_trust(f"{service}/account/account-status"),
+            managed_gateway_tls.managed_computers_trust(f"{service}/v1/computers"),
+        )
+        assert [trust is not None for trust in found] == [trusted] * 3
+        assert all(trust is None or trust.digest == region for trust in found)
+    assert managed_gateway_tls.managed_gateway_trust(f"https://{_REGION}/healthz") is None
+    assert managed_gateway_tls.managed_search_verify() is not True
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "",
+        "other.example",
+        f"{_REGION}.evil.example",
+        "cloud-service.evil.example",
+        "someone-elses.quiethill-0a1b2c3d.eastus.azurecontainerapps.io",
+        f"{_REGION}:444",
+        f"{_REGION}@other.example",
+    ],
+)
+def test_a_receipt_that_names_any_other_host_trusts_nothing(region, monkeypatch, host):
+    monkeypatch.setenv("ALYSIS_MANAGED_GATEWAY_CA_SHA256", f"{region}@{host}")
+    name = host.partition(":")[0] or "cloud.alysisai.com"
+    for service in (name, _REGION, "cloud.alysisai.com"):
+        assert (
+            managed_gateway_tls.managed_gateway_trust(f"https://{service}/account/llm/v1/responses")
+            is None
+        )
+    assert managed_gateway_tls.managed_search_verify() is True

@@ -3,10 +3,12 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import socket
 import threading
 import time
 import urllib.error
 import urllib.request
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from pathlib import Path
@@ -213,6 +215,21 @@ def test_authorization_flow_returns_immediately_and_completes_without_secret_sur
         coordinator.close()
 
 
+def test_sign_in_completes_when_the_server_states_no_token_lifetime(tmp_path: Path) -> None:
+    coordinator = _coordinator(
+        tmp_path, exchanger=lambda **_kwargs: replace(_record(), expires_at=None)
+    )
+    try:
+        pending = coordinator.start_authorization_code(_request())
+        redirect_uri, state, _, _ = _authorization_parts(pending)
+        _send_callback(redirect_uri, code="code", state=state)
+        _wait_status(coordinator, pending.flow_id, OAuthFlowState.COMPLETED)
+        stored = load_oauth_token_record("docs-mcp")
+        assert stored is not None and stored.expires_at is None
+    finally:
+        coordinator.close()
+
+
 def test_cancel_closes_listener_and_reaches_terminal_state(tmp_path: Path) -> None:
     coordinator = _coordinator(tmp_path)
     try:
@@ -224,6 +241,66 @@ def test_cancel_closes_listener_and_reaches_terminal_state(tmp_path: Path) -> No
         assert cancelled.state is OAuthFlowState.CANCELLED
         _wait_listener_closed(redirect_uri)
         assert load_oauth_token_record("docs-mcp") is None
+    finally:
+        coordinator.close()
+
+
+@pytest.mark.parametrize("earlier_app_is_gone", [False, True])
+def test_starting_again_replaces_a_sign_in_that_was_left_open(
+    tmp_path: Path, earlier_app_is_gone: bool
+) -> None:
+    earlier = _coordinator(tmp_path)
+    coordinator = _coordinator(tmp_path) if earlier_app_is_gone else earlier
+    try:
+        abandoned = earlier.start_authorization_code(_request())
+
+        pending = coordinator.start_authorization_code(_request())
+
+        assert coordinator.status(abandoned.flow_id).state is OAuthFlowState.CANCELLED
+        redirect_uri, state, _, _ = _authorization_parts(pending)
+        _send_callback(redirect_uri, code="code", state=state)
+        _wait_status(coordinator, pending.flow_id, OAuthFlowState.COMPLETED)
+        assert load_oauth_token_record("docs-mcp") is not None
+    finally:
+        coordinator.close()
+        earlier.close()
+
+
+@pytest.mark.parametrize("resource_scopes", [(), ("files.read", "files.write")])
+def test_sign_in_without_configured_scopes_asks_for_what_the_server_names(
+    tmp_path: Path, resource_scopes: tuple[str, ...]
+) -> None:
+    coordinator = _coordinator(tmp_path)
+    coordinator._discovery = lambda **_kwargs: replace(  # noqa: SLF001
+        _metadata(), resource_scopes=resource_scopes
+    )
+    try:
+        pending = coordinator.start_authorization_code(replace(_request(), scopes=()))
+        query = parse_qs(urlsplit(pending.authorization_url or "").query, keep_blank_values=True)
+        assert query.get("scope") == ([" ".join(resource_scopes)] if resource_scopes else None)
+    finally:
+        coordinator.close()
+
+
+def test_sign_in_uses_the_redirect_address_registered_with_the_server(tmp_path: Path) -> None:
+    with socket.create_server(("127.0.0.1", 0)) as probe:
+        port = probe.getsockname()[1]
+    coordinator = _coordinator(tmp_path)
+    try:
+        # Twice in a row: the first sign-in must not keep the port from the second.
+        for _ in range(2):
+            pending = coordinator.start_authorization_code(replace(_request(), redirect_port=port))
+            redirect_uri, state, _, _ = _authorization_parts(pending)
+            assert redirect_uri == f"http://127.0.0.1:{port}/oauth/callback"
+            _send_callback(redirect_uri, code="code", state=state)
+            _wait_status(coordinator, pending.flow_id, OAuthFlowState.COMPLETED)
+            _wait_listener_closed(redirect_uri)
+
+        with socket.create_server(("127.0.0.1", port)):
+            pending = coordinator.start_authorization_code(replace(_request(), redirect_port=port))
+            redirect_uri, _, _, _ = _authorization_parts(pending)
+            assert urlsplit(redirect_uri).port != port
+            assert urlsplit(redirect_uri).path == "/oauth/callback"
     finally:
         coordinator.close()
 

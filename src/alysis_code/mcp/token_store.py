@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from ..atomic_io import _fsync_dir
+from ..atomic_io import _fsync_dir, set_aside
 from ..branding import env_get
 from .errors import (
     McpTokenStoreCorruptError,
@@ -315,7 +315,7 @@ def filesystem_master_key_path(store_path: Path) -> Path:
 def _read_json_file(path: Path) -> Any:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise McpTokenStoreCorruptError(f"Malformed OAuth token store JSON: {path}") from exc
     except OSError as exc:
         raise McpTokenStoreUnavailableError(f"Failed to read OAuth token store: {path}") from exc
@@ -663,6 +663,22 @@ def _read_filesystem_master_key(path: Path) -> bytes:
         )
     _set_restrictive_permissions(path)
     return key
+
+
+def set_aside_damaged_store(path: Path) -> None:
+    """Make room for a new store when what this one holds can never be read again.
+
+    A damaged key file goes with it: left in place, it would refuse the new store as well.
+    Nothing is deleted.
+    """
+    if path.exists():
+        set_aside(path)
+    key_path = filesystem_master_key_path(path)
+    if key_path.exists():
+        try:
+            _read_filesystem_master_key(key_path)
+        except McpTokenStoreCorruptError:
+            set_aside(key_path)
 
 
 def _create_filesystem_master_key(path: Path) -> bytes:

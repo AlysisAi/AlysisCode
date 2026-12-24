@@ -17,6 +17,7 @@ from alysis_code.cli_impl.config_menu import (
 from alysis_code.config import (
     AppConfig,
     ConfigError,
+    config_snapshot,
     load_config,
     load_persisted_profile_keys,
     save_config,
@@ -510,6 +511,7 @@ def test_classic_account_changes_reload_chat_when_config_is_closed(
     from alysis_code import account_login
 
     save_config(hosted_config)
+    shown: list[object] = []
     choices = iter((account_action, "back"))
     menu_actions = iter(("api_key", "cancel"))
     monkeypatch.setattr(config_menu_mod, "_run_config_picker", lambda **_kwargs: next(choices))
@@ -517,7 +519,11 @@ def test_classic_account_changes_reload_chat_when_config_is_closed(
     monkeypatch.setattr(config_menu_mod, "_prompt_yes_no", lambda *_args: True)
     monkeypatch.setattr(config_menu_mod, "_confirm_cancel_when_dirty", lambda *_args: True)
     monkeypatch.setattr(account_login, "login_status", lambda _cfg: SimpleNamespace(logged_in=True))
-    monkeypatch.setattr(account_login, "logout", lambda _cfg: True)
+    monkeypatch.setattr(
+        account_login,
+        "sign_out",
+        lambda _cfg: account_login.SignOutResult(cleared=True, revoked=False),
+    )
     monkeypatch.setattr(
         account_login,
         "login",
@@ -526,7 +532,7 @@ def test_classic_account_changes_reload_chat_when_config_is_closed(
     monkeypatch.setattr(
         config_menu_mod,
         "_resolve_console",
-        lambda: SimpleNamespace(print=lambda *_args, **_kwargs: None),
+        lambda: SimpleNamespace(print=lambda *args, **_kwargs: shown.extend(args)),
     )
 
     result = config_menu_mod.run_config_menu(cfg=hosted_config)
@@ -534,6 +540,9 @@ def test_classic_account_changes_reload_chat_when_config_is_closed(
     assert result.saved is True
     assert result.api_key_changed is True
     assert result.changes == {}
+    # Offline, the key is gone here but the server still takes it.
+    unrevoked = any("was not ended there" in str(line) for line in shown)
+    assert unrevoked is (account_action == "disconnect")
 
 
 def test_commit_persists_model_change(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -885,15 +894,13 @@ def test_switching_to_nvidia_resets_effort_inherited_from_another_provider() -> 
     nvidia = get_preset("nvidia")
     assert openai is not None
     assert nvidia is not None
-    cfg = AppConfig(
-        model="gpt-5.4",
-        llm_enable_thinking=True,
-        llm_reasoning_effort="xhigh",
-    )
-    cfg.extra_fields["llm_thinking_label"] = "xhigh"
+    cfg = AppConfig(model="gpt-5.4")
     add_profile(cfg, make_profile_from_preset(openai, name="openai"))
     add_profile(cfg, make_profile_from_preset(nvidia, name="nvidia"))
     set_active_profile(cfg, "openai")
+    cfg.llm_enable_thinking = True
+    cfg.llm_reasoning_effort = "xhigh"
+    cfg.extra_fields["llm_thinking_label"] = "xhigh"
     state = ConfigMenuState.from_cfg(cfg)
 
     assert state.thinking_label == "xhigh"
@@ -915,14 +922,12 @@ def test_loading_active_nvidia_profile_normalizes_stale_effort_to_auto() -> None
 
     nvidia = get_preset("nvidia")
     assert nvidia is not None
-    cfg = AppConfig(
-        model="nvidia/nemotron-3-super-120b-a12b",
-        llm_enable_thinking=True,
-        llm_reasoning_effort="xhigh",
-    )
-    cfg.extra_fields["llm_thinking_label"] = "xhigh"
+    cfg = AppConfig(model="nvidia/nemotron-3-super-120b-a12b")
     add_profile(cfg, make_profile_from_preset(nvidia, name="nvidia"))
     set_active_profile(cfg, "nvidia")
+    cfg.llm_enable_thinking = True
+    cfg.llm_reasoning_effort = "xhigh"
+    cfg.extra_fields["llm_thinking_label"] = "xhigh"
 
     state = ConfigMenuState.from_cfg(cfg)
 
@@ -935,14 +940,13 @@ def test_zai_coding_plan_drops_stale_effort_and_never_offers_reasoning_off() -> 
 
     zai = get_preset("zai-coding-plan")
     assert zai is not None
-    cfg = AppConfig(
-        model="glm-5.3",
-        llm_enable_thinking=False,
-        llm_reasoning_effort="none",
-    )
-    cfg.extra_fields["llm_thinking_label"] = "off"
+    cfg = AppConfig(model="glm-5.3")
     add_profile(cfg, make_profile_from_preset(zai, name="zai-coding-plan"))
     set_active_profile(cfg, "zai-coding-plan")
+    # As an earlier release saved it: an effort chosen for the provider used before.
+    cfg.llm_enable_thinking = False
+    cfg.llm_reasoning_effort = "none"
+    cfg.extra_fields["llm_thinking_label"] = "off"
 
     state = ConfigMenuState.from_cfg(cfg)
 
@@ -1262,6 +1266,7 @@ def test_staged_api_key_stays_bound_to_its_profile_across_switch_and_save(
         state,
         cfg,
         SimpleNamespace(print=lambda *_args, **_kwargs: None),
+        opened=config_snapshot(cfg),
     )
 
     assert result.saved is True

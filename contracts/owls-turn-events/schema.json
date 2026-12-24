@@ -158,6 +158,61 @@
       "required": [],
       "additionalProperties": false
     },
+    "ApprovalPermission": {
+      "type": "object",
+      "properties": {
+        "server": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "tool": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true,
+          "x-owl-plain": true,
+          "pattern": "^[^\\r\\n]+$"
+        },
+        "app": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true,
+          "x-owl-plain": true,
+          "pattern": "^[^\\r\\n]+$"
+        },
+        "to": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+          },
+          "minItems": 0
+        },
+        "rule": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "irreversible": {
+          "const": true
+        },
+        "everyTime": {
+          "const": true
+        }
+      },
+      "required": [
+        "server",
+        "tool",
+        "name"
+      ],
+      "additionalProperties": false
+    },
     "DecisionResolution": {
       "type": "object",
       "properties": {
@@ -1142,6 +1197,9 @@
         },
         "fullAccessAllows": {
           "type": "boolean"
+        },
+        "permission": {
+          "$ref": "#/$defs/ApprovalPermission"
         }
       },
       "required": [

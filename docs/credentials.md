@@ -17,6 +17,8 @@ Notes:
   and never holds the key.
 - Your Alysis sign-in and the key saved by `alysis config set-api-key` stay in `credentials.json`,
   readable only by you, because every version on the computer shares them.
+- The key saved by `alysis config set-api-key` is never used for your Alysis account. When you are
+  signed out, run `alysis login`.
 - Keys that versions up to 0.18.5 saved in `credentials.json` keep working there. `alysis profile
   protect-keys` copies them into the encrypted store and checks each copy; `--remove-plain` also
   takes them out of `credentials.json`, after which those earlier versions no longer see them.
@@ -65,6 +67,8 @@ plaintext provider-token payload is migrated immediately on a successful read.
 Provider adapters refresh and rotate their own records and may attach them only
 to their exact allowlisted destinations. `alysis auth logout <connection>`
 removes the local record even when remote revocation is temporarily unavailable.
+If the file itself is damaged, signing in or out sets it aside beside its place and
+starts a new one. One whose key is only out of reach is left alone, as above.
 
 Useful commands:
 

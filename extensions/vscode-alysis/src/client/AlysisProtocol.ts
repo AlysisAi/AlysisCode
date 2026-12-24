@@ -382,6 +382,7 @@ export interface ChatSendParams {
   image_paths?: string[];
   idempotency_key?: string;
   context_blocks?: Record<string, unknown>[];
+  unattended?: boolean;
 }
 
 export interface PromptQueueItem {

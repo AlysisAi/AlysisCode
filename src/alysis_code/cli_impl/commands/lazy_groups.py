@@ -9,6 +9,8 @@ import typer
 from typer.core import TyperGroup
 from typer.main import get_group
 
+from ...config_errors import ConfigError
+
 # This is the CLI's existing registration table, not an alternate dispatcher.
 # Root options/callbacks and each group's original parsing remain in Typer.
 _GROUPS = {
@@ -47,7 +49,17 @@ def group_export(name: str) -> typer.Typer:
     return getattr(import_module(f".{module}", __package__), attribute)
 
 
-class LazyCommandGroup(TyperGroup):
+class PlainConfigErrorGroup(TyperGroup):
+    def invoke(self, ctx: Any) -> Any:
+        try:
+            return super().invoke(ctx)
+        except ConfigError as error:
+            # A damaged settings file stops any command: say what is wrong, not where in the code.
+            typer.echo(f"Config error: {error}", err=True)
+            raise typer.Exit(code=2) from error
+
+
+class LazyCommandGroup(PlainConfigErrorGroup):
     def list_commands(self, ctx: Any) -> list[str]:
         return sorted(set(super().list_commands(ctx)) | _GROUPS.keys())
 

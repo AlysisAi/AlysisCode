@@ -4,6 +4,7 @@ import copy
 import hashlib
 import json
 import logging
+import re
 import secrets
 import time
 from collections.abc import Callable, Mapping
@@ -24,7 +25,7 @@ from ..web_search_adapters import AUTO_WEB_SEARCH_ADAPTER, GEMINI_GROUNDING_ADAP
 from .base import input_token_count_request, scoped_input_token_counter
 from .cache_policy import merge_cache_policy_metadata
 from .cancellable_http import cancellation_aware_httpx_client, provider_httpx_client
-from .error_metadata import apply_provider_error_metadata, stream_error_status
+from .error_metadata import apply_provider_error_metadata, raise_if_web_page, stream_error_status
 from .http_cancellation import (
     cancellable_httpx_request,
     cancellable_httpx_send,
@@ -59,7 +60,7 @@ from .provider_limits import (
 from .rate_limit_metadata import provider_error_detail
 from .request_plan import LLMRequestPlan, RequestCachePlan
 from .request_shape import build_request_shape_report
-from .streaming import SSEFrame, iter_sse_frames, parse_sse_json_frame
+from .streaming import SSEFrame, WatchedStreamLines, iter_sse_frames, parse_sse_json_frame
 from .temperature_compat import documented_temperature_omit_reason
 from .types import (
     InputTokenCount,
@@ -67,6 +68,7 @@ from .types import (
     LLMError,
     LLMOutputLimitError,
     LLMResponse,
+    LLMStreamInterruptedError,
     LLMUsage,
     ReasoningOutput,
     ReasoningOutputKind,
@@ -369,6 +371,23 @@ def _json_response_payload(value: Any) -> dict[str, Any]:
     return {"result": value}
 
 
+# An attached file travels as a data URL. GenerateContent takes inline bytes only as
+# inlineData; fileData names a stored file or a web address and refuses data URLs.
+_DATA_URL_RE = re.compile(r"^data:([\w.+-]+/[\w.+-]+);base64,([A-Za-z0-9+/=\s]+)$")
+
+
+def _gemini_image_part(url: str) -> dict[str, Any]:
+    match = _DATA_URL_RE.match(url)
+    if match is None:
+        return {"fileData": {"fileUri": url}}
+    return {
+        "inlineData": {
+            "mimeType": match.group(1).lower(),
+            "data": re.sub(r"\s+", "", match.group(2)),
+        }
+    }
+
+
 def _gemini_parts_from_content(raw: Any) -> list[dict[str, Any]]:
     if raw is None:
         return []
@@ -399,7 +418,7 @@ def _gemini_parts_from_content(raw: Any) -> list[dict[str, Any]]:
             elif isinstance(image_url, str):
                 url = image_url.strip()
             if url:
-                parts.append({"fileData": {"fileUri": url}})
+                parts.append(_gemini_image_part(url))
             continue
         if any(
             key in item for key in ("functionCall", "functionResponse", "inlineData", "fileData")
@@ -1140,6 +1159,15 @@ def _extract_error_message(data: Any) -> str | None:
     return None
 
 
+def error_body_text(data: Any) -> str:
+    raw_error = data.get("error") if isinstance(data, dict) else None
+    if isinstance(raw_error, dict) and isinstance(raw_error.get("code"), str):
+        # Google's codes are numbers. The hosted gateway's are words, and surfaces need them to
+        # tell a plan's own limit from a short wait.
+        return sanitize_error_text_for_output(json.dumps(data))
+    return _extract_error_message(data) or repr(data)
+
+
 def _gemini_thought_summary_request_rejected(response: httpx.Response) -> bool:
     if response.status_code not in {400, 422}:
         return False
@@ -1532,9 +1560,15 @@ class _GeminiStreamAccumulator:
 
     def finish(self) -> dict[str, Any]:
         if int(self.stream_metadata["chunks"]) <= 0:
-            raise LLMError("Gemini GenerateContent stream returned no chunks")
+            raise LLMStreamInterruptedError("Gemini GenerateContent stream returned no chunks")
         if not self.seen_candidate:
             raise LLMError("Gemini GenerateContent stream returned no candidate chunks")
+        if not self.finish_reason:
+            # The last chunk of a finished reply says why it stopped. Without it the stream was
+            # cut off, and what arrived is only part of the reply.
+            raise LLMStreamInterruptedError(
+                "Gemini GenerateContent stream ended before the reply was finished"
+            )
 
         candidate: dict[str, Any] = {
             "content": {
@@ -1693,7 +1727,7 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
                 body = body[:1000] + "...(truncated)"
             data = body
         else:
-            body = _extract_error_message(data) or repr(data)
+            body = error_body_text(data)
         return apply_provider_error_metadata(
             LLMError(f"LLM error {response.status_code}: {body}"),
             status=response.status_code,
@@ -1737,7 +1771,7 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
             if tool_config:
                 generate_request["toolConfig"] = tool_config
         payload = {"generateContentRequest": generate_request}
-        encoded_model = quote(self.model, safe="")
+        encoded_model = quote(self.model.removeprefix("models/"), safe="")
         url = f"{self.base_url}/models/{encoded_model}:countTokens"
 
         def _send_request() -> InputTokenCount | None:
@@ -2465,8 +2499,24 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
             if telemetry_on_reasoning_delta is not None:
                 telemetry_on_reasoning_delta(delta)
 
+        # As for the other protocols: a surface that can erase a reply it was already showing
+        # (the delta callback's stream_restart channel) lets a broken-off reply be asked again
+        # after output reached it. The partial reply is erased right before the retry.
+        restart_surface = getattr(on_text_delta, "stream_restart", None)
+        surface_can_reset = callable(restart_surface)
+
+        def _on_provider_retry(attempt: int, reason: str, wait_seconds: float) -> None:
+            nonlocal public_output_emitted
+            if public_output_emitted and surface_can_reset:
+                public_output_emitted = False
+                try:
+                    restart_surface()
+                except Exception:  # noqa: BLE001 - rendering must not change the retry
+                    _LOGGER.debug("stream_restart_hook_failed", exc_info=True)
+            telemetry.on_retry(attempt, reason, wait_seconds)
+
         def _send_request() -> LLMResponse:
-            encoded_model = quote(self.model, safe="")
+            encoded_model = quote(self.model.removeprefix("models/"), safe="")
             operation = "streamGenerateContent?alt=sse" if stream else "generateContent"
             url = f"{self.base_url}/models/{encoded_model}:{operation}"
             if hosted:
@@ -2857,19 +2907,19 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
                     "Gemini GenerateContent decompression failed: "
                     f"{sanitize_error_text_for_output(e)}"
                 )
-                if stream and public_output_emitted:
+                if stream and public_output_emitted and not surface_can_reset:
                     mark_provider_call_non_retryable(err)
                 raise err from e
             except Exception as e:  # noqa: BLE001
                 raise_if_cancelled(cancellation_token)
                 if isinstance(e, LLMError):
-                    if stream and public_output_emitted:
+                    if stream and public_output_emitted and not surface_can_reset:
                         mark_provider_call_non_retryable(e)
                     raise
                 err = LLMError(
                     f"Gemini GenerateContent request failed: {sanitize_error_text_for_output(e)}"
                 )
-                if stream and public_output_emitted:
+                if stream and public_output_emitted and not surface_can_reset:
                     mark_provider_call_non_retryable(err)
                 raise err from e
             if response.status_code >= 400:
@@ -2905,7 +2955,7 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
                     operation="gemini_generate_content_chat",
                     sleep_fn=self._provider_sleep_fn,
                     random_fn=self._provider_random_fn,
-                    on_retry=telemetry.on_retry,
+                    on_retry=_on_provider_retry,
                     on_retry_event=getattr(
                         self,
                         "_provider_retry_event_observer",
@@ -2933,13 +2983,28 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
             on_text_delta=on_text_delta,
             on_reasoning_delta=on_reasoning_delta if reasoning_is_summary else None,
         )
-        for frame in iter_sse_frames(response.iter_lines()):
+        lines = WatchedStreamLines(response.iter_lines())
+        for frame in iter_sse_frames(lines):
             raw_event = parse_sse_json_frame(frame, stream_name="Gemini GenerateContent stream")
             if github_policy_json.active():
                 raw_event = github_policy_json.provider_payload(frame.data, protocol="gemini")
             if not isinstance(raw_event, dict):
                 raise LLMError("Gemini GenerateContent stream emitted non-object JSON event")
             accumulator.handle(frame, raw_event)
+        if not accumulator.stream_metadata["chunks"]:
+            raise_if_web_page(response)
+            if (document := lines.document()) is not None:
+                text, value = document
+                if value.get("error"):
+                    accumulator.handle(SSEFrame(event="error", data=text), value)
+                whole = GeminiGenerateContentClient._parse_chat_response(
+                    httpx.Response(200, text=text),
+                    on_reasoning_delta=on_reasoning_delta,
+                    reasoning_is_summary=reasoning_is_summary,
+                )
+                if on_text_delta is not None and whole.content:
+                    on_text_delta(whole.content)
+                return whole
         data = accumulator.finish()
         return GeminiGenerateContentClient._parse_chat_response(
             _response_from_json(data),
@@ -2960,6 +3025,7 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
                 else response.json()
             )
         except Exception as e:  # noqa: BLE001
+            raise_if_web_page(response)
             raise LLMError("Gemini GenerateContent returned non-JSON response") from e
         return GeminiGenerateContentClient._parse_generation_data(
             data, on_reasoning_delta=on_reasoning_delta, reasoning_is_summary=reasoning_is_summary
@@ -3050,6 +3116,9 @@ def _thinking_budget(reasoning_effort: str) -> int:
         return 8192
     if effort == "xhigh":
         return 16384
+    if effort in {"max", "ultra"}:
+        # The largest budget every thinking-budget model accepts.
+        return 24576
     raise LLMError(f"Gemini GenerateContent reasoning_effort is not supported: {effort}")
 
 

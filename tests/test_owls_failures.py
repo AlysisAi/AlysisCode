@@ -1642,3 +1642,21 @@ def test_a_look_refused_before_it_was_done_is_behind_the_owl_once_it_answers():
     turn.answer_chunk("El Prado abre a las 10:00.")
     turn.finish("completed", {"outcome": "completed_unverified", "verified_success": False})
     assert frames[-1]["event"]["type"] == "turn.done", frames[-1]["event"]
+
+
+@pytest.mark.parametrize("completed", [(), ("Read the price list", "Compared 12 suppliers")])
+@pytest.mark.parametrize("effects_uncertain", [False, True])
+def test_a_plan_limit_always_says_when_it_resets(completed, effects_uncertain):
+    fields = failure_fields(
+        ErrorCause.PLAN_LIMIT,
+        reset_at=1_798_441_200,
+        weekly=True,
+        completed=completed,
+        effects_uncertain=effects_uncertain,
+    )
+    assert fields["copy"]["title"] == {
+        "key": "title.planLimitReached",
+        "params": {"resetAt": "2026-12-28T07:00:00Z"},
+    }
+    unknown = failure_fields(ErrorCause.PLAN_LIMIT, weekly=True, completed=completed)
+    assert unknown["copy"]["title"] == {"key": "title.planLimitWithoutReset"}

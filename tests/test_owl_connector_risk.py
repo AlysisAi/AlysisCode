@@ -248,11 +248,13 @@ def test_local_file_review_shows_one_exact_target_and_keeps_the_request(kind):
     payload = {"approval_kind": kind, "files": [path]}
     card = approval_card(payload, request)
     assert card["title"] == "Allow this file change?"
-    assert card["details"] == [{"label": "Scope", "value": path}]
+    assert card["details"] == [{"label": "File", "value": path}]
     assert "Edited text" in card["raw"]["request"]
     assert card["intent"] == "warning"
     second = approval_card({**payload, "files": ["notes/Plan.md"]}, request)
-    assert "notes/Plan.md" in second["title"] and path in second["title"]
+    # The approval is bound to its own file, whatever the request spelled; that stays readable.
+    assert second["details"] == [{"label": "File", "value": "notes/Plan.md"}]
+    assert path in second["raw"]["request"]
     assert approval_card({**payload, "destructive": True}, request)["warning"] == "irreversible"
     assert (
         approval_card({**payload, "metadata": {"connector_risk": "public"}}, request)["warning"]

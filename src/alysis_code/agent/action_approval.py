@@ -176,6 +176,7 @@ def decide_action_approval(
                         "risk": verdict.risk or "unknown",
                         "intent_level": verdict.user_authorization,
                         "failure": verdict.failure,
+                        **({"rule": rule} if (rule := getattr(verdict, "rule", "")) else {}),
                     },
                 },
             )

@@ -12,7 +12,8 @@ import shlex
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -140,6 +141,7 @@ from ..person_request import (
     owl_host_action_by_request,
     owl_host_read_by_request,
     permitted_by_request,
+    shows_own_screen,
 )
 from ..personas import is_persona_name, persona_modes_enabled
 from ..pipeline_facts import resolve_pipeline_stage_status
@@ -253,6 +255,7 @@ from .errors import (
     ApprovalDeclinedError,
     SessionWorkdirError,
 )
+from .file_change_record import FILE_CHANGE_RECORD_ARG
 from .mutation_classification import classify_mutation_paths
 from .observed_facts import observed_facts, valid_facts
 from .prompt_context import (
@@ -1985,28 +1988,39 @@ def build_tools(
         except HostFilePolicyError as exc:
             raise AgentRuntimeError(str(exc), denial_code=exc.denial_code) from exc
 
+    def _name_files(args: dict[str, Any], *paths: str) -> None:
+        """Tell the step's record what it is to change, before anything can refuse it."""
+        record = args.get(FILE_CHANGE_RECORD_ARG)
+        if record is not None:
+            record.names(paths)
+
     def _run_file_mutation(
         name: str,
         payload: dict[str, Any],
         local: Callable[[], dict[str, Any]],
         args: dict[str, Any],
+        *,
+        paths: Sequence[str],
     ) -> dict[str, Any]:
-        # Directory handles cannot stop metadata-only Windows junction changes.
-        # All final mutations use the OS boundary after host approval/snapshots.
-        if contained_read_tools is not None:
-            return contained_read_tools.run_write(
-                name,
-                payload,
-                cancel_check=_cancellation_probe(args.get(_SHELL_CANCELLATION_TOKEN_ARG)),
-                timeout_s=int(
-                    deadline_timeout_or_raise(
-                        execution_deadline,
-                        30.0,
-                        operation=name,
-                    )
-                ),
-            )
-        return local()
+        # The step's record notes how this change ended, whichever way it is made.
+        record = args.get(FILE_CHANGE_RECORD_ARG)
+        with record.change(root, paths) if record is not None else nullcontext():
+            # Directory handles cannot stop metadata-only Windows junction changes.
+            # All final mutations use the OS boundary after host approval/snapshots.
+            if contained_read_tools is not None:
+                return contained_read_tools.run_write(
+                    name,
+                    payload,
+                    cancel_check=_cancellation_probe(args.get(_SHELL_CANCELLATION_TOKEN_ARG)),
+                    timeout_s=int(
+                        deadline_timeout_or_raise(
+                            execution_deadline,
+                            30.0,
+                            operation=name,
+                        )
+                    ),
+                )
+            return local()
 
     def _is_allowed_ancestor_dir_creation(rel_path: str) -> bool:
         if is_full_access_mode or not allow_pattern_groups:
@@ -3517,6 +3531,7 @@ def build_tools(
             field_name="path",
             base_field_name="path_base",
         )
+        _name_files(args, path)
         _guard_write_path(path)
         raw_edits = args.get("edits")
         if not isinstance(raw_edits, list):
@@ -3568,6 +3583,7 @@ def build_tools(
                 },
                 lambda: write_prepared_fs_edit(prepared, root=root),
                 args,
+                paths=[path],
             )
         except StaleFileError as error:
             return _stale_file_result(error)
@@ -3600,6 +3616,7 @@ def build_tools(
             field_name="destination_path",
             base_field_name="destination_path_base",
         )
+        _name_files(args, source_path, destination_path)
         _guard_write_path(source_path)
         _guard_write_path(destination_path)
         overwrite = bool(args.get("overwrite", False))
@@ -3635,6 +3652,7 @@ def build_tools(
                     destination_precondition=destination_precondition,
                 ),
                 args,
+                paths=[source_path, destination_path],
             )
         except StaleFileError as error:
             return _stale_file_result(error)
@@ -3658,6 +3676,7 @@ def build_tools(
             field_name="destination_path",
             base_field_name="destination_path_base",
         )
+        _name_files(args, destination_path)
         _guard_write_path(destination_path)
         _guard_host_file_path(source_path)
         overwrite = bool(args.get("overwrite", False))
@@ -3693,6 +3712,7 @@ def build_tools(
                     destination_precondition=destination_precondition,
                 ),
                 args,
+                paths=[destination_path],
             )
         except StaleFileError as error:
             return _stale_file_result(error)
@@ -3760,6 +3780,7 @@ def build_tools(
             if path not in seen:
                 seen.add(path)
                 resolved.append(path)
+        _name_files(args, *resolved, *folders)
         preconditions = {path: capture_file_precondition(root=root, path=path) for path in resolved}
         sensitive = guard_sensitive_files("fs_delete", files=resolved)
         # Mixed batches (PR #26): the sensitive gate above prompts
@@ -3795,6 +3816,7 @@ def build_tools(
                         root=root, path=resolved[0], precondition=preconditions[resolved[0]]
                     ),
                     args,
+                    paths=[resolved[0]],
                 )
             except StaleFileError as error:
                 return _stale_file_result(error)
@@ -3817,6 +3839,7 @@ def build_tools(
                         root=root, path=path, precondition=preconditions[path]
                     ),
                     args,
+                    paths=[path],
                 )
             except StaleFileError as error:
                 entries.append({"path": path, "ok": False, **_stale_file_result(error)})
@@ -3850,6 +3873,7 @@ def build_tools(
             field_name="path",
             base_field_name="path_base",
         )
+        _name_files(args, path)
         _guard_write_path(path)
         content = str(args.get("content", ""))
         prepared = prepare_fs_write(root=root, path=path, content=content)
@@ -3895,6 +3919,7 @@ def build_tools(
                 },
                 lambda: write_prepared_fs_write(prepared, root=root),
                 args,
+                paths=[path],
             )
         except StaleFileError as error:
             return _stale_file_result(error)
@@ -3925,6 +3950,7 @@ def build_tools(
             field_name="path",
             base_field_name="path_base",
         )
+        _name_files(args, path)
         if _is_allowed_ancestor_dir_creation(path):
             _guard_host_file_path(path, write=True)
             if _is_denied_path(path) or _is_protected_git_directory((root / path).resolve()):
@@ -3957,6 +3983,7 @@ def build_tools(
                 exist_ok=exist_ok,
             ),
             args,
+            paths=[path],
         )
 
     _append_builtin_tool("fs_mkdir", run=_fs_mkdir)
@@ -6715,6 +6742,7 @@ def build_tools(
     def _git_apply(args: dict[str, Any]) -> dict[str, Any]:
         patch = str(args.get("patch", ""))
         patch_paths = sorted(set(iter_patch_paths(patch)))
+        _name_files(args, *patch_paths)
         for p in patch_paths:
             _guard_write_path(p)
         preconditions = [capture_file_precondition(root=root, path=p) for p in patch_paths]
@@ -6744,6 +6772,7 @@ def build_tools(
                 },
                 lambda: _execution_dependency("git_apply_patch")(root=root, patch=patch),
                 args,
+                paths=patch_paths,
             )
         except StaleFileError as error:
             return _stale_file_result(error)
@@ -7599,7 +7628,7 @@ def build_tools(
                     binding.tool_name,
                     getattr(binding, "own_computer_hint", False) is True,
                     args,
-                )
+                ) or shows_own_screen(server_id, binding.tool_name, host=host_tool)
                 host_review = asked_by_host(server_id)
                 owl_risk = None
                 unverified = False

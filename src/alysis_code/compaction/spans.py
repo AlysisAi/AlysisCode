@@ -41,6 +41,9 @@ TURN_SETUP_KEY = "alysis_turn_setup"
 # The marks above that no provider is ever sent
 # (agent.llm_calls.HOST_MESSAGE_KEYS).
 HOST_MESSAGE_KEYS = ("alysis_tool_context", TURN_SETUP_KEY, "_owl_source")
+# Set on a message rebuilt from a saved log: the names of the images it was sent with. The log
+# keeps no image data, so a request says what is missing (agent.llm_calls).
+MISSING_IMAGES_KEY = "_alysis_missing_images"
 # How the desktop app heads a file it attaches to a message.
 _ATTACHED_ITEM_HEADING = "[Attached item]"
 

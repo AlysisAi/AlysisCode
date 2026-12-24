@@ -86,7 +86,8 @@ def test_capabilities_list_approval_respond_and_round_trip_shape() -> None:
             "git_apply_patch",
             "verify_run",
         ],
-        "timeout_seconds_default": 300,
+        "timeout_seconds_default": 14 * 24 * 60 * 60,
+        "timeout_seconds_unattended": 300,
     }
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, TypeAlias
 
@@ -74,7 +75,9 @@ REDACTED_VALUE = "<redacted>"
 REDACTED_PRIVATE_KEY = "<redacted-private-key>"
 
 
-def redact_secrets(value: Any, *, extra_secrets: tuple[str, ...] = ()) -> Any:
+def secret_text_redactor(*, extra_secrets: tuple[str, ...] = ()) -> Callable[[str], str]:
+    """Hide secrets in many texts of one payload. The environment is read here, once: reading it
+    for each text costs more than most answers."""
     secrets = tuple(secret for secret in (*_env_secret_values(), *extra_secrets) if secret)
 
     def _redact_text(text: str) -> str:
@@ -90,6 +93,12 @@ def redact_secrets(value: Any, *, extra_secrets: tuple[str, ...] = ()) -> Any:
         for pattern in _GENERIC_SECRET_PATTERNS:
             redacted = pattern.sub(REDACTED_VALUE, redacted)
         return redacted
+
+    return _redact_text
+
+
+def redact_secrets(value: Any, *, extra_secrets: tuple[str, ...] = ()) -> Any:
+    _redact_text = secret_text_redactor(extra_secrets=extra_secrets)
 
     def _walk(item: Any, *, key_hint: str = "") -> Any:
         if isinstance(item, str):

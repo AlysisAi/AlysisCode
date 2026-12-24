@@ -93,6 +93,7 @@ from ..verify_gate import (
 from ..workspace_binding import WorkspaceBinding
 from ..workspace_context import WORKSPACE_KIND_PLAIN_DIR, resolve_workspace_context
 from .errors import SessionWorkdirError
+from .model_images import picture_for_models
 from .prompt_guidance import render_guidance, replace_guidance
 
 # Keep the compatibility exports used by agent_loop and session/tool assembly.
@@ -2162,6 +2163,7 @@ def _build_user_message(
                 f"Image is too large ({len(raw)} bytes): {raw_path}. "
                 f"Max supported is {MAX_IMAGE_BYTES} bytes."
             )
+        raw, mime = picture_for_models(raw, name=raw_path)
         b64 = base64.b64encode(raw).decode("ascii")
 
         content_parts.append(

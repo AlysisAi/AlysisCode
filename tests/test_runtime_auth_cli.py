@@ -10,7 +10,7 @@ from alysis_code.agent_runtimes.base import RuntimeAccountStatus
 from alysis_code.capabilities import build_capabilities_payload
 from alysis_code.cli import app
 from alysis_code.cli_impl.commands import auth as auth_mod
-from alysis_code.config import AppConfig
+from alysis_code.config import AppConfig, config_transaction, load_config, save_config
 from alysis_code.profiles import (
     ProfileSpec,
     add_profile,
@@ -19,7 +19,9 @@ from alysis_code.profiles import (
     set_active_profile,
 )
 from alysis_code.provider_auth import (
+    ProviderAccountMismatchError,
     ProviderAccountStatus,
+    ProviderAuthError,
     ProviderModel,
     ProviderReasoningEffort,
 )
@@ -100,7 +102,9 @@ class _DisconnectedAdapter(_DirectAdapter):
 
 def _api_active_with_subscription(adapter: _DirectAdapter) -> AppConfig:
     cfg = AppConfig()
-    auth_mod._activate_direct_provider(cfg, "openai-codex", adapter)
+    auth_mod._activate_direct_provider(
+        cfg, "openai-codex", adapter, adapter.list_models(refresh=True)
+    )
     add_profile(
         cfg,
         ProfileSpec(
@@ -176,6 +180,109 @@ def test_auth_login_keeps_the_model_the_person_chose_unless_asked(monkeypatch, u
     assert after == before
     assert "subscription_model_selection_required" not in cfg.extra_fields
     assert "Your model stays as it is" in result.output
+
+
+def test_settings_saved_during_the_browser_sign_in_are_kept(monkeypatch) -> None:
+    cfg = AppConfig()
+    for name in ("mine", "other"):
+        add_profile(
+            cfg,
+            ProfileSpec(
+                name=name, base_url=f"https://{name}.example/v1", default_model=f"{name}-model"
+            ),
+        )
+    set_active_profile(cfg, "mine")
+    save_config(cfg)
+
+    class SlowSignIn(_DirectAdapter):
+        def login(self, **kwargs):
+            with config_transaction() as elsewhere:
+                set_active_profile(elsewhere, "other")
+                elsewhere.max_steps = 7
+            return super().login(**kwargs)
+
+    monkeypatch.setattr(auth_mod, "create_provider_auth", lambda _provider_id: SlowSignIn())
+
+    result = CliRunner().invoke(app, ["auth", "login", "openai-codex"])
+
+    assert result.exit_code == 0, result.output
+    saved = load_config()
+    assert get_profile(saved, "chatgpt-codex") is not None
+    assert (get_active_profile(saved).name, saved.model, saved.max_steps) == (
+        "other",
+        "other-model",
+        7,
+    )
+
+
+def test_auth_login_keeps_a_setting_changed_while_the_browser_was_open(monkeypatch) -> None:
+    save_config(AppConfig())
+
+    class _SettingsOpenBesideTheBrowser(_DirectAdapter):
+        def login(self, *, method: str, output_write):  # type: ignore[no-untyped-def]
+            with config_transaction() as elsewhere:
+                elsewhere.llm_timeout_s = 77
+            return super().login(method=method, output_write=output_write)
+
+    adapter = _SettingsOpenBesideTheBrowser()
+    monkeypatch.setattr(auth_mod, "create_provider_auth", lambda _provider_id: adapter)
+
+    result = CliRunner().invoke(app, ["auth", "login", "openai-codex"])
+
+    assert result.exit_code == 0, result.output
+    saved = load_config()
+    assert saved.llm_timeout_s == 77
+    assert get_profile(saved, "chatgpt-codex").auth_provider == "openai-codex"
+
+
+@pytest.mark.parametrize("chosen", ["", "gpt-codex-test"])
+def test_auth_login_is_not_a_failure_when_only_the_model_list_is_down(monkeypatch, chosen) -> None:
+    """The account is connected by then: saying otherwise hides that it was switched."""
+    cfg = AppConfig()
+    if chosen:
+        add_profile(
+            cfg,
+            ProfileSpec(
+                name="chatgpt-codex",
+                protocol="openai_responses",
+                base_url="https://api.openai.com/v1",
+                auth_provider="openai-codex",
+                default_model=chosen,
+                reasoning_effort="medium",
+            ),
+        )
+        set_active_profile(cfg, "chatgpt-codex")
+    save_config(cfg)
+
+    class _ModelsDown(_DirectAdapter):
+        def list_models(self, *, refresh: bool = False):  # type: ignore[no-untyped-def]
+            raise ProviderAuthError("ChatGPT model discovery failed with status 503.")
+
+    monkeypatch.setattr(auth_mod, "create_provider_auth", lambda _provider_id: _ModelsDown())
+
+    result = CliRunner().invoke(app, ["auth", "login", "openai-codex"])
+
+    assert result.exit_code == 0, result.output
+    assert "Connected: developer@example.test" in result.output
+    assert "failed with status 503" in result.output
+    saved = load_config()
+    # The profile is there, so a model can be chosen once the list is back.
+    assert get_active_profile(saved).auth_provider == "openai-codex"
+    assert get_active_profile(saved).default_model == chosen
+    assert ("subscription_model_selection_required" in saved.extra_fields) is not bool(chosen)
+
+
+def test_auth_login_names_the_command_that_connects_another_account(monkeypatch) -> None:
+    class _AnotherAccount(_DirectAdapter):
+        def login(self, *, method: str, output_write):  # type: ignore[no-untyped-def]
+            raise ProviderAccountMismatchError("The sign-in belongs to a different account.")
+
+    monkeypatch.setattr(auth_mod, "create_provider_auth", lambda _provider_id: _AnotherAccount())
+
+    result = CliRunner().invoke(app, ["auth", "login", "openai-codex"])
+
+    assert result.exit_code == 1
+    assert "alysis auth login openai-codex --switch-account" in " ".join(result.output.split())
 
 
 def test_auth_login_preserves_existing_config_selection(monkeypatch) -> None:

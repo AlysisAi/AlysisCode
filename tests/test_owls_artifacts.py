@@ -653,3 +653,344 @@ def test_payment_checks_do_not_split_or_truncate_identifiers():
     assert owls_artifacts.safe_content(text) == text
     with pytest.raises(OutputError, match="payment details"):
         owls_artifacts.safe_content(text + " 備考4111\u202f1111\u202f1111\u202f1111完了")
+
+
+def chart_book(charts, *, extra_sheet=None, chart_sheet="Ventas"):
+    sheets = [
+        {
+            "name": "Ventas",
+            "rows": [
+                ["Fruta", "Cantidad", "Precio"],
+                ["manzanas", 3, 1.5],
+                ["ciruelas", 9, 2.0],
+                ["cerezas", 12, 3.25],
+            ],
+            "formats": {"Precio": '#,##0.00 "€"'},
+        }
+    ]
+    if extra_sheet:
+        sheets.append(extra_sheet)
+    for sheet in sheets:
+        if sheet["name"] == chart_sheet:
+            sheet["charts"] = charts
+    return {"name": "frutas.xlsx", "summary": "Frutas con gráficos", "sheets": sheets}
+
+
+def test_workbook_charts_are_native_and_checked_after_saving(tmp_path):
+    from alysis_code.office.charts import xlsx_charts
+
+    totals = {"name": "Σύνολα", "rows": [["Μήνας", "Σύνολο"], ["Ιαν", 10], ["Φεβ", 14]]}
+    spec = chart_book(
+        [
+            {
+                "chart": "column",
+                "title": "Cantidad por fruta",
+                "categories": "A2:A4",
+                "series": [{"name": "Cantidad", "values": "B2:B4"}],
+                "y_title": "Cantidad",
+            },
+            {
+                "chart": "line",
+                "title": "Σύνολο ανά μήνα",
+                "categories": "'Σύνολα'!A2:A3",
+                "series": [{"name": "Σύνολο", "values": "'Σύνολα'!B2:B3"}],
+                "anchor": "h30",
+            },
+            {
+                "chart": "pie",
+                "categories": "A2:A4",
+                "series": [{"name": "Precio", "values": "C2:C4"}],
+            },
+        ],
+        extra_sheet=totals,
+    )
+    receipt = create_output(tmp_path, "juniper", spec)
+    data = (tmp_path / receipt["path"]).read_bytes()
+
+    saved = xlsx_charts(data)
+    assert list(saved) == ["Ventas"]
+    column, line, pie = saved["Ventas"]
+    assert column == {
+        "chart": "column",
+        "title": "Cantidad por fruta",
+        "series": [
+            {
+                "name": "Cantidad",
+                "points": 3,
+                "values_range": "'Ventas'!$B$2:$B$4",
+                "categories_range": "'Ventas'!$A$2:$A$4",
+            }
+        ],
+        "y_title": "Cantidad",
+        "anchor": "E2",
+    }
+    assert (line["chart"], line["title"], line["anchor"]) == ("line", "Σύνολο ανά μήνα", "H30")
+    assert line["series"][0]["values_range"] == "'Σύνολα'!$B$2:$B$3"
+    assert (pie["chart"], pie["series"][0]["points"]) == ("pie", 3)
+    # The table itself is unchanged by its charts.
+    with closing(load_workbook(io.BytesIO(data))) as book:
+        assert [[cell.value for cell in row] for row in book["Ventas"].iter_rows()][1] == [
+            "manzanas",
+            3,
+            1.5,
+        ]
+
+
+def test_workbook_chart_check_fails_when_the_saved_chart_differs(tmp_path):
+    chart = {
+        "chart": "bar",
+        "title": "Precio",
+        "categories": "A2:A4",
+        "series": [{"name": "Precio", "values": "C2:C4"}],
+    }
+    _, verify = owls_artifacts._workbook(chart_book([chart]), lambda: None)
+    path = tmp_path / "frutas.xlsx"
+    for saved in ([], [{**chart, "title": "Otro"}], [{**chart, "chart": "column"}]):
+        write, _ = owls_artifacts._workbook(chart_book(saved), lambda: None)
+        write(path)
+        with pytest.raises(OutputError, match="chart"):
+            verify(path)
+
+
+@pytest.mark.parametrize(
+    "spec, message",
+    [
+        # The shape a Cloud owl sent: dropping it quietly made a card claim a chart.
+        (
+            chart_book([{"type": "bar", "title": "t", "x_axis": "Fruta", "data_range": "A1:B4"}]),
+            "can't use data_range, x_axis",
+        ),
+        (
+            chart_book(
+                [
+                    {
+                        "type": "bar",
+                        "categories": "A2:A4",
+                        "series": [{"name": "n", "values": "B2:B4"}],
+                    }
+                ]
+            ),
+            "name the kind of chart",
+        ),
+        (
+            {
+                "name": "a.xlsx",
+                "summary": "s",
+                "sheets": [{"name": "S", "rows": [["A"], [1]], "chart": {"chart": "bar"}}],
+            },
+            "can't use chart",
+        ),
+        (
+            chart_book(
+                [{"categories": ["a", "b", "c"], "series": [{"name": "n", "values": [1, 2, 3]}]}]
+            ),
+            "cell ranges",
+        ),
+        (
+            chart_book([{"categories": "A1:A4", "series": [{"name": "n", "values": "B1:B4"}]}]),
+            "B1 is the column heading",
+        ),
+        (
+            chart_book([{"categories": "A2:A4", "series": [{"name": "n", "values": "A2:A4"}]}]),
+            "A2 holds no number",
+        ),
+        (
+            chart_book([{"categories": "A2:A9", "series": [{"name": "n", "values": "B2:B9"}]}]),
+            "reaches past the data",
+        ),
+        (
+            chart_book([{"categories": "A2:A4", "series": [{"name": "n", "values": "B2:C3"}]}]),
+            "one row or one column",
+        ),
+        (
+            chart_book([{"categories": "A2:A4", "series": [{"name": "n", "values": "B2:B3"}]}]),
+            "one value per category",
+        ),
+        (
+            chart_book(
+                [{"categories": "Otra!A2:A4", "series": [{"name": "n", "values": "B2:B4"}]}]
+            ),
+            "doesn't have",
+        ),
+        ({**excel_spec(), "text": "Notas"}, "can't use text"),
+        ({"name": "nota.docx", "summary": "s", "text": "Hola", "sheets": [{}]}, "can't use sheets"),
+        ({"name": "lista.csv", "summary": "s", "rows": [["A"]], "bold": True}, "can't use bold"),
+    ],
+)
+def test_workbook_refuses_what_it_cannot_make(tmp_path, spec, message):
+    with pytest.raises(OutputError, match=message):
+        create_output(tmp_path, "juniper", spec)
+    assert not [path for path in tmp_path.rglob("*") if path.is_file()]
+
+
+def test_unused_fields_sent_empty_are_not_refused(tmp_path):
+    spec = {**excel_spec(), "text": None, "rows": [], "imageFrom": "", "replace": False}
+    spec["sheets"][0]["charts"] = []
+    assert create_output(tmp_path, "juniper", spec)["verified"] is True
+    chart = {"categories": "A2:A4", "series": [{"name": "n", "values": "B2:B4"}], "anchor": ""}
+    spec = chart_book([{**chart, "title": None, "legend": False}])
+    assert create_output(tmp_path, "juniper", spec)["verified"] is True
+
+
+def test_make_owl_file_reports_checked_charts(owl_tools):
+    created = owl_tools["make_owl_file"].run(
+        chart_book([{"categories": "A2:A4", "series": [{"name": "n", "values": "B2:B4"}]}])
+    )
+    assert created["saved"] is True and created["charts"] == 1
+    refused = owl_tools["make_owl_file"].run(
+        chart_book([{"type": "bar", "title": "t", "data_range": "A1:B4"}])
+    )
+    assert refused["dispatched"] is False and "data_range" in refused["error"]
+
+
+@pytest.fixture
+def approving_owl(tmp_path, monkeypatch):
+    from alysis_code.surface.types import ApprovalDecision
+
+    monkeypatch.setenv("ALYSIS_DATA_DIR", str(tmp_path))
+    files = OwlFileTools()
+    files.begin("juniper", {})
+    files.asked = []
+
+    def approve(request):
+        files.asked.append(request.preview)
+        return ApprovalDecision(allow=files.allow)
+
+    files.allow = True
+    files.approve = approve
+    return files
+
+
+def move_to_earlier_day(tmp_path, receipt, day="2026-11-30"):
+    earlier = tmp_path / "owl-outputs" / "juniper" / day
+    earlier.mkdir(parents=True, exist_ok=True)
+    source = tmp_path / "owl-outputs" / receipt["path"]
+    source.rename(earlier / source.name)
+    return f"juniper/{day}/{source.name}"
+
+
+def test_an_owl_reopens_and_changes_a_workbook_it_saved_on_an_earlier_day(tmp_path, approving_owl):
+    tools = approving_owl.tools()
+    made = tools["make_owl_file"].run(
+        {
+            "name": "φρούτα.xlsx",
+            "summary": "Φρούτα με γράφημα",
+            "sheets": [
+                {
+                    "name": "Φρούτα",
+                    "rows": [["Φρούτο", "Πλήθος"], ["μήλα", 5], ["δαμάσκηνα", 8]],
+                    "charts": [
+                        {
+                            "chart": "column",
+                            "title": "Πλήθος",
+                            "categories": "A2:A3",
+                            "series": [{"name": "Πλήθος", "values": "B2:B3"}],
+                            "y_title": "Τεμάχια",
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+    earlier = move_to_earlier_day(tmp_path, made["_owl_artifact"])
+
+    # The name from the file card finds it, in any letter case.
+    opened = tools["read_owl_file"].run({"name": "ΦΡΟΎΤΑ.xlsx"})
+    assert opened["read"] is True and opened["path"] == earlier
+    (sheet,) = opened["sheets"]
+    assert sheet["rows"] == [["Φρούτο", "Πλήθος"], ["μήλα", 5], ["δαμάσκηνα", 8]]
+    (chart,) = sheet["charts"]
+    assert chart == {
+        "chart": "column",
+        "categories": "'Φρούτα'!$A$2:$A$3",
+        "series": [{"name": "Πλήθος", "values": "'Φρούτα'!$B$2:$B$3"}],
+        "title": "Πλήθος",
+        "y_title": "Τεμάχια",
+        "anchor": "D2",
+    }
+
+    sheet["rows"][2][1] = 9
+    sheet["rows"].append(["κεράσια", 12])
+    chart["categories"] = "'Φρούτα'!$A$2:$A$4"
+    chart["series"][0]["values"] = "'Φρούτα'!$B$2:$B$4"
+    changed = tools["make_owl_file"].run(
+        {
+            "name": opened["name"],
+            "summary": "Δαμάσκηνα 9, κεράσια 12",
+            "sheets": opened["sheets"],
+            "replace": True,
+            "path": opened["path"],
+        }
+    )
+    assert changed["saved"] is True and changed["charts"] == 1
+    assert changed["_owl_artifact"]["path"] == earlier
+    assert approving_owl.asked == ["Replace φρούτα.xlsx"]
+    saved = [path for path in (tmp_path / "owl-outputs").rglob("*") if path.is_file()]
+    assert [path.relative_to(tmp_path / "owl-outputs").as_posix() for path in saved] == [earlier]
+
+    reopened = tools["read_owl_file"].run({"path": earlier})
+    assert reopened["sheets"][0]["rows"][2:] == [["δαμάσκηνα", 9], ["κεράσια", 12]]
+    assert reopened["sheets"][0]["charts"][0]["series"][0]["values"].endswith("$B$4")
+
+
+def test_replace_without_a_path_changes_the_newest_saved_copy(tmp_path, approving_owl):
+    spec = {"name": "notes.md", "summary": "Notes", "text": "first"}
+    first = create_output(tmp_path / "owl-outputs", "juniper", spec)
+    older = move_to_earlier_day(tmp_path, first, "2026-11-01")
+    second = create_output(tmp_path / "owl-outputs", "juniper", {**spec, "text": "second"})
+    newer = move_to_earlier_day(tmp_path, second, "2026-11-20")
+    tools = approving_owl.tools()
+    assert tools["read_owl_file"].run({"name": "notes.md"})["otherCopies"] == [older]
+
+    approving_owl.allow = False
+    refused = tools["make_owl_file"].run({**spec, "text": "third", "replace": True})
+    assert "wasn't approved" in refused["error"]
+    assert (tmp_path / "owl-outputs" / newer).read_text() == "second"
+
+    approving_owl.allow = True
+    changed = tools["make_owl_file"].run({**spec, "text": "third", "replace": True})
+    assert changed["_owl_artifact"]["path"] == newer
+    assert (tmp_path / "owl-outputs" / newer).read_text() == "third"
+    assert (tmp_path / "owl-outputs" / older).read_text() == "first"
+
+
+def test_read_owl_file_lists_files_and_reads_each_kind(tmp_path, approving_owl):
+    root = tmp_path / "owl-outputs"
+    report = (
+        "# Αναφορά\n\nΚείμενο με **έντονο** μέρος.\n\n| Είδος | Ποσό |\n| --- | --- |\n| μήλα | 3 |"
+    )
+    create_output(root, "juniper", {"name": "αναφορά.docx", "summary": "s", "text": report})
+    create_output(root, "juniper", {"name": "lista.csv", "summary": "s", "rows": [["a"], ["1"]]})
+    foreign = create_output(root, "other-owl", {"name": "ajeno.md", "summary": "s", "text": "x"})
+    tools = approving_owl.tools()
+
+    listed = tools["read_owl_file"].run({})
+    assert sorted(item["name"] for item in listed["files"]) == ["lista.csv", "αναφορά.docx"]
+    document = tools["read_owl_file"].run({"name": "αναφορά.docx"})
+    assert owls_artifacts._word_blocks(document["text"]) == owls_artifacts._word_blocks(report)
+    assert tools["read_owl_file"].run({"name": "lista.csv"})["rows"] == [["a"], ["1"]]
+
+    missing = tools["read_owl_file"].run({"name": "ajeno.md"})
+    assert missing["read"] is False and "lista.csv" in missing["error"]
+    # Another owl's file stays out of reach, even by its exact path.
+    assert tools["read_owl_file"].run({"path": foreign["path"]})["read"] is False
+
+
+def test_a_workbook_edited_elsewhere_says_what_it_cannot_keep(tmp_path, approving_owl):
+    from openpyxl import Workbook
+
+    folder = tmp_path / "owl-outputs" / "juniper" / "2026-11-02"
+    folder.mkdir(parents=True)
+    book = Workbook()
+    book.active.append(["Item", "Price", "Double"])
+    book.active.append(["Bags", 2, "=B2*2"])
+    book.save(folder / "edited.xlsx")
+    opened = approving_owl.tools()["read_owl_file"].run({"name": "edited.xlsx"})
+    assert opened["sheets"][0]["rows"][1][:2] == ["Bags", 2]
+    assert any("Formulas" in note for note in opened["notes"])
+
+
+def test_path_is_only_for_a_replacement(tmp_path):
+    spec = {"name": "a.txt", "summary": "s", "text": "x", "path": "juniper/2026-11-01/a.txt"}
+    with pytest.raises(OutputError, match="use it with replace"):
+        create_output(tmp_path, "juniper", spec)

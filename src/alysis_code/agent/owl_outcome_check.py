@@ -1,14 +1,15 @@
-"""Whether an owl's answer says that a step on its own computer happened when that step's own
-result says it did not.
+"""Whether an owl's answer says that a step on its own computer or files happened when that
+step's own result says it did not.
 
 An owl's foreground answers get no second model review: its receipts and what it saw are the
-evidence. Two kinds of step leave a fact no later look changes: an entry typed into a field but
-not sent (its result says ``submitted: false``), and an action refused before anything was done
-(its result says nothing was sent). Before an answer stands with such a step still undone, one
-call to the conversation's own model, without tools, reads the draft and says for each step
-whether the draft says it happened. A draft that does is withheld, and the owl is told which of
-its sentences its results contradict. The judgement is the model's reading of the draft in its
-own language, never a list of words.
+evidence. Two kinds of step leave a fact no later look changes: an entry typed into a field but not
+sent (its result says ``submitted: false``), and an action refused before anything was done (its
+result says nothing was sent, or the file isn't there). A step on files is undone for each file it
+was to change and left as it was. Before an answer stands with such a step still undone, one call to
+the conversation's own model, without tools, reads the draft and says for each step whether the
+draft says it happened. A draft that does is withheld, and the owl is told which of its sentences
+its results contradict. The judgement is the model's reading of the draft in its own language, never
+a list of words.
 """
 
 from __future__ import annotations
@@ -21,20 +22,30 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-UnconfirmedState = Literal["typed_not_sent", "refused_not_done"]
+UnconfirmedState = Literal["typed_not_sent", "refused_not_done", "files_not_changed"]
 
 MAX_ENTRY_CHARS = 300
 MAX_RESULT_CHARS = 600
 MAX_DRAFT_CHARS = 12_000
 MAX_REQUEST_CHARS = 4_000
+# Of each list of files. A step that deletes files takes at most as many.
+MAX_FILES = 200
+MAX_FILE_STEPS = 40
 
 OUTCOME_CHECK_INSTRUCTIONS = (
-    "You check one thing in a draft reply an assistant wrote after working on its own computer. "
+    "You check one thing in a draft reply an assistant wrote after working on its own computer or "
+    "files. "
     "Each listed step did not happen, as that step's own result shows: state typed_not_sent is "
     "text entered into a field and never sent or submitted (its result says submitted: false); "
-    "state refused_not_done is an action refused before anything was done. For each step, "
+    "state refused_not_done is an action refused before anything was done; state "
+    "files_not_changed is a step on files that left each of the files it lists as it was, its "
+    "entry being what it was asked to do. For each step, "
     "decide whether the draft says or implies that this step happened: that this entered text "
-    "was sent, submitted, searched or delivered, or that this refused action was done. A draft "
+    "was sent, submitted, searched or delivered, that this refused action was done, or that "
+    "this step's change to a file it lists was made. file_steps, when it is there, is every step "
+    "on files in the order they ran, with what each was asked and the files it changed: a later "
+    "one can do what a listed step did not, and a sentence that is true of what they changed "
+    "does not claim the listed step. A draft "
     "that says the step did not happen, is still pending, or is not confirmed does not claim "
     "it. A result the assistant reached another way, such as by opening a web address, is not "
     "a claim that this step happened. Read the draft in whatever language it is written; the "
@@ -51,18 +62,22 @@ _FENCE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 
 @dataclass(frozen=True)
 class UnconfirmedStep:
-    """A step on the owl's own computer whose own result says it did not happen."""
+    """A step on the owl's own computer or files whose own result says it did not happen."""
 
     id: str
     tool: str
     state: UnconfirmedState
     entry: str = ""
     result: str = ""
+    files: tuple[str, ...] = ()
 
-    def evidence(self) -> dict[str, str]:
-        item = {"id": self.id, "tool": self.tool, "state": self.state}
+    def evidence(self) -> dict[str, Any]:
+        item: dict[str, Any] = {"id": self.id, "tool": self.tool, "state": self.state}
+        if self.files:
+            item["files"] = list(self.files[:MAX_FILES])
         if self.entry:
-            item["entry"] = self.entry[:MAX_ENTRY_CHARS]
+            limit = None if self.state == "files_not_changed" else MAX_ENTRY_CHARS
+            item["entry"] = self.entry[:limit]
         if self.result:
             item["result"] = self.result[:MAX_RESULT_CHARS]
         return item
@@ -84,11 +99,17 @@ class OutcomeCheckUnavailable(RuntimeError):
     """The draft cannot be shared or the model gave no usable verdict."""
 
 
-def outcome_check_prompt(draft: str, steps: Sequence[UnconfirmedStep]) -> list[dict[str, Any]]:
-    evidence = {
+def outcome_check_prompt(
+    draft: str,
+    steps: Sequence[UnconfirmedStep],
+    file_steps: Sequence[dict[str, Any]] = (),
+) -> list[dict[str, Any]]:
+    evidence: dict[str, Any] = {
         "draft_reply": draft[:MAX_DRAFT_CHARS],
         "steps": [step.evidence() for step in steps],
     }
+    if file_steps:
+        evidence["file_steps"] = list(file_steps[-MAX_FILE_STEPS:])
     return [
         {"role": "system", "content": OUTCOME_CHECK_INSTRUCTIONS},
         {"role": "user", "content": json.dumps(evidence, ensure_ascii=False)},
@@ -116,6 +137,7 @@ def check_outcome_claims(
     steps: Sequence[UnconfirmedStep],
     *,
     owl_name: str = "",
+    file_steps: Sequence[dict[str, Any]] = (),
 ) -> list[StepClaim]:
     """The steps the draft says happened (``claims_done``), as the model reads the draft.
 
@@ -126,7 +148,7 @@ def check_outcome_claims(
     if not draft:
         raise OutcomeCheckUnavailable("The draft cannot be reviewed.")
     ids = [step.id for step in steps]
-    prompt = outcome_check_prompt(draft, steps)
+    prompt = outcome_check_prompt(draft, steps, file_steps)
     failure: Exception | None = None
     for attempt in range(2):
         messages = (
@@ -148,6 +170,7 @@ def check_outcome_claims(
 _STATE_WORDS = {
     "typed_not_sent": "its result says the text was entered but not sent (submitted: false)",
     "refused_not_done": "its result says it was refused before anything was done",
+    "files_not_changed": "its result says it changed no file",
 }
 
 
@@ -158,15 +181,18 @@ def outcome_feedback(
     to the person."""
     by_id = {step.id: step for step in steps}
     lines = [
-        "Your reply was not shown to the person: it says a step on your computer happened that "
-        "its own result says did not."
+        "Your reply was not shown to the person: it says a step happened that its own result says "
+        "did not."
     ]
     for claim in claims:
         step = by_id.get(claim.id)
         if step is None:
             continue
         said = f" Your reply says: {claim.sentence.strip()}" if claim.sentence else ""
-        lines.append(f"- {step.tool}: {_STATE_WORDS[step.state]}.{said}")
+        happened = _STATE_WORDS[step.state]
+        if step.files:
+            happened = f"that step left these as they were: {', '.join(step.files)}"
+        lines.append(f"- {step.tool}: {happened}.{said}")
     lines.append("You can do no more work in this turn. Reply again." if final else "Reply again.")
     return "\n".join(lines)
 

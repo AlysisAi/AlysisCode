@@ -31,6 +31,7 @@ READS = frozenset(
         "search_web",
         "fetch_web_page",
         "read_owl_csv",
+        "read_owl_file",
     }
 )
 _TRANSIENT = {408, 429, 500, 502, 503, 504}

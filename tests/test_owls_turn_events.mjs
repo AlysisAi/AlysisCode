@@ -111,6 +111,18 @@ test("clients can validate all six commands and questions require exactly one an
   })), { code: "invalid_event" });
 });
 
+test("an approval names the action a standing choice may cover, and nothing about its content", () => {
+  const card = (permission) => frame("approval.requested", 1, {
+    approvalId: "a", title: "Send this email?", details: [], intent: "warning", canAlwaysAllow: true, expiresAt: at, permission,
+  });
+  const send = { server: "email", tool: "EMAIL_SEND_MESSAGE", name: "EMAIL SEND MESSAGE", to: ["μαρία@example.test"] };
+  assert.deepEqual(parseTurnEvent(card(send)).permission, send);
+  assert.deepEqual(parseTurnEvent(card({ ...send, app: "Mail", irreversible: true })).permission.irreversible, true);
+  for (const wrong of [{ ...send, irreversible: false }, { ...send, text: "Hello" }, { ...send, tool: "two words" }, { server: "email", tool: "x" }]) {
+    assert.throws(() => parseTurnEvent(card(wrong)), { code: "invalid_event" });
+  }
+});
+
 test("the opt-in scenarios produce valid JSONL with their intended result", () => {
   const runner = new URL("../scripts/owls-scenarios.mjs", import.meta.url);
   const cwd = new URL("../", runner);

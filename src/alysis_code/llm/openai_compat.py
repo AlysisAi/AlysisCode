@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import threading
+import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -57,7 +58,7 @@ from .cache_control_blocks import (
 )
 from .cache_policy import merge_cache_policy_metadata
 from .cancellable_http import cancellation_aware_httpx_client, provider_httpx_client
-from .error_metadata import apply_provider_error_metadata, stream_error_status
+from .error_metadata import apply_provider_error_metadata, raise_if_web_page, stream_error_status
 from .hosted_request_limits import hosted_chat_capacity_ratio, validate_hosted_chat_capacity
 from .http_cancellation import (
     cancellable_httpx_request,
@@ -143,6 +144,11 @@ from .streaming import (
     iter_lines_from_text_chunks,
 )
 from .temperature_compat import documented_temperature_omit_reason
+from .tool_call_ids import (
+    MISTRAL_TOOL_CALL_IDS,
+    OPENAI_TOOL_CALL_IDS,
+    RequestToolCallIds,
+)
 from .types import (
     InputTokenCount,
     LLMError,
@@ -1204,6 +1210,33 @@ def _message_for_transport(
     return copied
 
 
+# OpenAI, Azure which mirrors it, and the hosted gateway, which passes ids on to them.
+_OPENAI_TOOL_CALL_ID_PROVIDERS = frozenset({"openai", "azure", "alysis"})
+
+
+def _with_accepted_tool_call_ids(
+    messages: list[dict[str, Any]], *, provider_key: str | None
+) -> list[dict[str, Any]]:
+    if _is_mistral_provider(provider_key):
+        rule = MISTRAL_TOOL_CALL_IDS
+    elif _normalize_provider_key(provider_key) in _OPENAI_TOOL_CALL_ID_PROVIDERS:
+        rule = OPENAI_TOOL_CALL_IDS
+    else:
+        return messages
+    call_ids = RequestToolCallIds(rule)
+    for message in messages:
+        tool_calls = message.get("tool_calls")
+        if isinstance(tool_calls, list):
+            for tool_call in tool_calls:
+                raw = tool_call.get("id") if isinstance(tool_call, dict) else None
+                if isinstance(raw, str) and raw:
+                    tool_call["id"] = call_ids.call(raw)
+        raw = message.get("tool_call_id")
+        if isinstance(raw, str) and raw:
+            message["tool_call_id"] = call_ids.result(raw)
+    return messages
+
+
 def _messages_for_transport(
     messages: list[dict[str, Any]],
     *,
@@ -1231,6 +1264,16 @@ def _messages_for_transport(
         for message in messages
         if isinstance(message, dict)
     ]
+    if reasoning_provider_key and any(
+        reasoning_contract_for(key, model).requires_reasoning_content_field
+        for key in (reasoning_provider_key, provider_key)
+    ):
+        # https://api-docs.deepseek.com/guides/thinking_mode/
+        # https://platform.kimi.ai/docs/guide/use-thinking-models
+        for message in result:
+            if message.get("role") == "assistant":
+                message.setdefault(_DEEPSEEK_REASONING_CONTENT_KEY, "")
+    result = _with_accepted_tool_call_ids(result, provider_key=provider_key)
     if (
         catalog_openai_compat_option(model, serving_provider_key, "requires_initial_instructions")
         is True
@@ -1361,7 +1404,7 @@ def _parse_tool_calls(tool_calls_raw: list[dict[str, Any]]) -> list[ToolCall]:
     tool_calls: list[ToolCall] = []
     for tc in tool_calls_raw:
         try:
-            tc_id = tc["id"]
+            tc_id = tc.get("id") or f"call_{uuid.uuid4().hex}"
             fn = tc["function"]
             name = fn["name"]
             args_s = fn.get("arguments") or "{}"
@@ -1394,7 +1437,7 @@ def _parse_stream_tool_calls(tool_chunks: dict[int, dict[str, Any]]) -> list[Too
         name = chunk.get("name") or ""
         if not name:
             continue
-        tc_id = chunk.get("id") or f"call_{idx}"
+        tc_id = chunk.get("id") or f"call_{uuid.uuid4().hex}"
         args_s = chunk.get("arguments") or "{}"
         metadata = chunk.get("provider_metadata")
         restricted_args = github_policy_arguments(args_s, name)
@@ -1528,7 +1571,7 @@ _HOSTED_WINDOW_LIMITS = ("5-hour fair-use limit reached (", "Weekly fair-use lim
 _STATED_TIME = re.compile(r"\b\d{4}-\d{2}-\d{2}\b|\b\d{2}:\d{2} UTC\b")
 
 
-def _with_reset_time(message: str, err: LLMError) -> str:
+def with_reset_time(message: str, err: BaseException) -> str:
     """Say when a usage window lets requests through again.
 
     The gateway's Retry-After is the account's own reset time for the window; it is
@@ -1571,6 +1614,38 @@ def alysis_plan_limit_message(err: BaseException) -> str | None:
     return None
 
 
+# How the gateway words the account's own request limits. Its edge answers the requests that
+# follow such a refusal for a few seconds, without looking up which limit it was.
+_REQUESTS_A_MINUTE = re.compile(r"Your account has reached the \d{1,6} requests per minute limit\.")
+_REQUESTS_AT_ONCE = (
+    "Your account has reached its hosted request limit.",
+    "Four hosted requests are already running for your account.",
+)
+_EDGE_PAUSE = re.compile(r"Too many requests\. Retry in \d+ seconds\. No generation was started")
+
+
+def alysis_request_limit(err: BaseException) -> str | None:
+    """The hosted account's limit on how often or how many requests run, when one refused this.
+
+    ``"minute"``, ``"at_once"``, or ``""`` for the short pause after such a refusal, which names
+    no limit. Every one of them passes by itself within a minute, nothing was started and
+    nothing was charged. None for any other failure.
+    """
+    if not isinstance(err, LLMError):
+        return None
+    error = _json_error_payload(_llm_error_body(err)).get("error")
+    if not isinstance(error, dict) or error.get("code") != "rate_limit_exceeded":
+        return None
+    message = error.get("message")
+    if not isinstance(message, str):
+        return None
+    if _REQUESTS_A_MINUTE.match(message):
+        return "minute"
+    if message.startswith(_REQUESTS_AT_ONCE):
+        return "at_once"
+    return "" if _EDGE_PAUSE.match(message) else None
+
+
 def alysis_trial_error_message(err: LLMError) -> str | None:
     """Friendly message for an Alysis hosted/legacy proxy error, or None if not ours.
 
@@ -1599,7 +1674,7 @@ def alysis_trial_error_message(err: LLMError) -> str | None:
     # reset date or upgrade link, so show them as sent. A paused model names
     # itself and how long the pause lasts.
     if code == "plan_limit_reached" and isinstance(message, str):
-        return _with_reset_time(message[:2048], err)
+        return with_reset_time(message[:2048], err)
     if code in (
         "plan_credits_exhausted",
         "plan_unavailable",
@@ -1625,13 +1700,14 @@ def alysis_trial_error_message(err: LLMError) -> str | None:
             (
                 "5-hour fair-use limit reached (",
                 "Weekly fair-use limit reached (",
-                "Four hosted requests are already running for your account.",
-                "Your account has reached its hosted request limit.",
-                "Your account has reached the 20 requests per minute limit.",
+                *_REQUESTS_AT_ONCE,
                 "Available credits cannot cover this request while other usage or reservations apply.",
                 "Your available credit allowance is exhausted.",
             )
         )
+        or code == "rate_limit_exceeded"
+        and isinstance(message, str)
+        and _REQUESTS_A_MINUTE.match(message)
     ):
         if (
             message.startswith("Your available credit allowance is exhausted.")
@@ -1642,7 +1718,7 @@ def alysis_trial_error_message(err: LLMError) -> str | None:
                 + " Run `alysis upgrade` to review plans on your Alysis account page."
             )
         if message.startswith(_HOSTED_WINDOW_LIMITS):
-            return _with_reset_time(message[:2048], err)
+            return with_reset_time(message[:2048], err)
         return message[:2048]
     # Some providers reuse this code for funding failures. Let the shared billing
     # guidance handle those after preserving the hosted gateway's specific messages.
@@ -3566,12 +3642,18 @@ class OpenAICompatClient(DeclaredOutputLimit):
         try:
             data = resp.json()
         except Exception as e:  # noqa: BLE001
+            raise_if_web_page(resp)
             raise LLMError("LLM returned non-JSON response") from e
 
         if not isinstance(data, dict):
             raise LLMError("Unexpected LLM response shape: expected a JSON object")
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices:
+            # LM Studio answers an unknown path this way, and gateways report an upstream failure.
+            if data.get("error"):
+                raise _error_from_stream_error_event(
+                    data["error"], provider=provider_key, headers=resp.headers
+                )
             raise LLMError("Unexpected LLM response shape: missing choices[0]")
         choice0 = choices[0]
         if not isinstance(choice0, dict) or not isinstance(choice0.get("message"), dict):
@@ -3652,6 +3734,49 @@ class OpenAICompatClient(DeclaredOutputLimit):
             if manage_abort_callback and callable(clear_abort):
                 clear_abort()
 
+    def _parse_unstreamed_response(
+        self,
+        body: bytes,
+        resp: httpx.Response,
+        *,
+        on_text_delta: Callable[[str], None] | None,
+        on_reasoning_delta: Callable[[str], None] | None,
+        provider_key: str | None,
+        attempt: _HTTPAttempt,
+    ) -> LLMResponse | None:
+        """The one JSON document some services answer a streamed request with, or None.
+
+        Some report a refusal that way under HTTP 200, and some never stream. Read as a stream,
+        either looks like one that was cut off before its first event.
+        """
+        try:
+            data = json.loads(body)
+        except ValueError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        if data.get("error") is not None:
+            attempt.values["terminal_reason"] = "provider_error"
+            raise _error_from_stream_error_event(
+                data["error"], provider=self._error_provider(), headers=resp.headers
+            )
+        response = self._parse_non_stream_response(
+            httpx.Response(200, json=data),
+            provider_key=provider_key,
+            model=self.model,
+            trace_adapter=self._trace_capability(provider_key).adapter,
+        )
+        if response.usage is not None:
+            attempt.values.update(
+                usage=response.usage, usage_observed=True, usage_source="provider"
+            )
+        if on_reasoning_delta is not None:
+            for output in response.reasoning:
+                on_reasoning_delta(output.text)
+        if on_text_delta is not None and response.content:
+            on_text_delta(response.content)
+        return response
+
     def _parse_stream_response_body(
         self,
         resp: httpx.Response,
@@ -3720,6 +3845,8 @@ class OpenAICompatClient(DeclaredOutputLimit):
                 )
 
         body_chunks = resp.iter_bytes()
+        # What arrived before the first event: all of it, when the answer is no stream at all.
+        before_first_event: list[bytes] = []
 
         def _observed_byte_chunks() -> Iterator[bytes]:
             for chunk in body_chunks:
@@ -3728,6 +3855,8 @@ class OpenAICompatClient(DeclaredOutputLimit):
                 if chunk:
                     attempt.first("first_byte_ms")
                 _check_stream_liveness(check_progress=True)
+                if not event_count:
+                    before_first_event.append(chunk)
                 yield chunk
 
         text_chunks = decode_text_chunks(
@@ -3892,6 +4021,18 @@ class OpenAICompatClient(DeclaredOutputLimit):
         # A transport abort can end the stream as clean EOF instead of raising.
         _check_stream_liveness(check_progress=False)
         if not saw_done:
+            if not event_count:
+                raise_if_web_page(resp)
+                unstreamed = self._parse_unstreamed_response(
+                    b"".join(before_first_event),
+                    resp,
+                    on_text_delta=on_text_delta,
+                    on_reasoning_delta=on_reasoning_delta,
+                    provider_key=provider_key,
+                    attempt=attempt,
+                )
+                if unstreamed is not None:
+                    return unstreamed
             attempt.values["terminal_reason"] = "stream_truncated"
             raise LLMError("LLM stream truncated before [DONE]")
         streamed_tool_calls = _parse_stream_tool_calls(tool_chunks)

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import threading
 import unicodedata
 from collections.abc import Callable
+from html.parser import HTMLParser
 from typing import Any
 
 from ..agent.owl_team import owl_target
@@ -22,7 +25,11 @@ from .owl_turn import _public_text
 QUESTION_TOOL = "ask_owl_question"
 DECISION_TIMEOUT = 30 * 60
 DECISION_GUIDANCE = (
-    "Use the decision-card tool for consequential choices with two to four clear options. "
+    "Use the decision-card tool for consequential choices with two to four clear options that are "
+    "the person's to make. A choice they left to you is yours: make it. A tool step that needs "
+    "their approval shows them its own card with exactly what it will do, and they agree or say no "
+    "there. So call the tool with what you chose, and never ask about that step first, on a "
+    "decision card or in prose. "
     "Use it in place of generic widgets for those choices. Before creating or changing scheduled "
     "work, check that the user or a relevant saved preference supplied the time or delegated the "
     "choice. A day alone leaves the time open. In that case, offer a few suitable times on one card "
@@ -69,31 +76,33 @@ def unverified_connector_review(
     return ("destructive" if destructive else "warning"), json.loads(preview)
 
 
-def approval_card(
-    payload: dict[str, Any], call: dict[str, Any], *, owl_names: dict[str, str] | None = None
-) -> dict[str, Any]:
+def approval_arguments(payload: dict[str, Any], call: dict[str, Any]) -> dict[str, Any]:
+    """The inputs bound to this approval, with secrets taken out."""
     metadata = payload.get("metadata") or {}
-    unverified = metadata.get("unverified_connector") is True
     # A previous tool event may describe different inputs. An opaque action
     # must display the exact arguments bound to this specific approval.
-    arguments = None if unverified else call.get("rawInput")
+    arguments = None if metadata.get("unverified_connector") is True else call.get("rawInput")
     if not isinstance(arguments, dict):
+        # The tool's own event cuts long inputs short, and then the preview has them whole: after
+        # "args:", or right under the tool's full name.
         preview = str(payload.get("preview") or "")
-        source = preview.rpartition("\nargs:\n")[2]
-        if preview.startswith(
-            (
-                "mcp__agents__create_bot\n",
-                "mcp__agents__coordinate_bots\n",
-                "mcp__agents__memory_update\n",
-            )
-        ):
+        _, marked, source = preview.rpartition("\nargs:\n")
+        if not marked and preview.startswith("mcp__"):
             source = preview.partition("\n")[2]
         if source:
             try:
                 arguments = json.loads(source)
             except ValueError:
                 arguments = None
-    arguments = redact_secrets(arguments) if isinstance(arguments, dict) else {}
+    return redact_secrets(arguments) if isinstance(arguments, dict) else {}
+
+
+def approval_card(
+    payload: dict[str, Any], call: dict[str, Any], *, owl_names: dict[str, str] | None = None
+) -> dict[str, Any]:
+    metadata = payload.get("metadata") or {}
+    unverified = metadata.get("unverified_connector") is True
+    arguments = approval_arguments(payload, call)
     app = display_name(str(metadata.get("mcp_server_title") or ""), "", structured=True)
     operation = _public_text(str(metadata.get("mcp_tool_title") or "")).strip()
     # The Engine bound the risk to this approval. A display name or tool ID
@@ -110,23 +119,25 @@ def approval_card(
         ),
         0,
     )
+    files = _files(payload)
+    named = {os.path.normpath(file) for file in files}
     scope = [
         _public_text(str(value)).strip()
         for key, value in arguments.items()
         if key in {"account", "target", "path", "label", "count", "limit", "name", "query"}
         and type(value) in {str, int}
+        # The approval names its files itself, below.
+        and not (key == "path" and os.path.normpath(str(value)) in named)
     ]
-    scope = [value[:180] for value in scope if value and len(value.splitlines()) == 1]
-    files = payload.get("files")
-    if isinstance(files, list):
-        scope.extend(
-            _public_text(value).strip()[:180]
-            for value in files[:4]
-            if isinstance(value, str) and value.strip()
-        )
+    scope = [value for value in scope if value and len(value.splitlines()) == 1]
+    scope.extend(_public_text(file).strip() for file in files[:4])
+    # Each thing is named once. Complete names are compared, never shortened or case-folded ones.
+    scope = [value[:180] for value in dict.fromkeys(scope) if value]
     destructive = (
         risk == "destructive"
         or payload.get("destructive") is True
+        # Also where the file is sensitive, which asks in a request of its own.
+        or payload.get("approval_kind") == "fs_delete"
         or any(metadata.get(key) is True for key in ("destructive", "owl_file_replace"))
     )
     if unverified:
@@ -137,29 +148,18 @@ def approval_card(
         if host_tool == "trigger" and not destructive:
             if card := schedule_review(metadata.get("owl_schedule_preview")):
                 return card
+            if card := _routine_card(arguments, owl_names or {}):
+                return card
         if host_tool == "memory_update" and arguments.get("action") in ("forget", "remove"):
             return _memory_removal(arguments)
         if not destructive and host_tool in ("create_bot", "coordinate_bots"):
             return _owl_approval(host_tool, arguments, owl_names or {})
-    # For one local edit the tool and the approval can name the very same path.
-    # Compare complete inputs, never shortened labels or case-folded filenames.
-    path = arguments.get("path")
-    if (
-        payload.get("approval_kind") in ("fs_write", "fs_edit")
-        and call.get("kind") != "execute"
-        and not (destructive or app or operation or risk or metadata.get("mcp_server_id"))
-        and isinstance(path, str)
-        and path
-        and files == [path]
-        and scope == [path, path]
-    ):
-        return {
-            "title": "Allow this file change?",
-            "action": "change this file",
-            "details": [{"label": "Scope", "value": path}],
-            "intent": "warning",
-            "raw": {"request": json.dumps(arguments, ensure_ascii=False, indent=2)[:8000]},
-        }
+    if not unverified and metadata.get("mcp_server_id") == "email":
+        if card := _email_card(metadata.get("host_mcp_tool"), arguments):
+            return card
+    if not (app or operation or metadata.get("mcp_server_id")):
+        if card := _file_card(payload, arguments, destructive=destructive, risk=risk):
+            return card
     computer = call.get("kind") == "execute"
     if metadata.get("owl_file_replace") is True:
         title = _public_text(str(payload.get("preview") or "Replace the file?")).rstrip(" ?") + "?"
@@ -185,15 +185,6 @@ def approval_card(
         elif app:
             title += f" in {app}"
         title += "?"
-    warning = (
-        "irreversible"
-        if destructive
-        else "security"
-        if risk == "security"
-        else "sharesData"
-        if risk == "public"
-        else ""
-    )
     return {
         "title": title,
         "action": action,
@@ -206,14 +197,252 @@ def approval_card(
             )
             if value
         ],
-        "intent": "destructive" if destructive else "primary" if risk == "public" else "warning",
-        **({"warning": warning} if warning else {}),
+        **_severity(destructive, risk),
         **(
             {"raw": {"request": json.dumps(arguments, ensure_ascii=False, indent=2)[:8000]}}
             if arguments
             else {}
         ),
     }
+
+
+def _severity(destructive: bool, risk: Any) -> dict[str, str]:
+    """How the card looks, and the warning under it."""
+    if destructive:
+        return {"intent": "destructive", "warning": "irreversible"}
+    if risk == "public":
+        return {"intent": "primary", "warning": "sharesData"}
+    return {"intent": "warning", **({"warning": "security"} if risk == "security" else {})}
+
+
+def _files(payload: dict[str, Any]) -> list[str]:
+    """The files an approval is about, each once, as the Engine bound them to it."""
+    files = payload.get("files")
+    if not isinstance(files, list):
+        return []
+    return list(dict.fromkeys(file for file in files if isinstance(file, str) and file.strip()))
+
+
+#: The Engine's own file steps as the person reads them: title, what they allow, and the step's own
+#: id, which a client translates. First for one file, then for several.
+_FILE_CHANGE = (
+    ("Allow this file change?", "change this file", "fileChange"),
+    ("Allow these file changes?", "change these files", "filesChange"),
+)
+#: Only a sensitive file asks before it is read.
+_FILE_OPEN = (("Open this file?", "open this file", "fileOpen"),) * 2
+_FILE_STEPS = {
+    "fs_write": _FILE_CHANGE,
+    "fs_edit": _FILE_CHANGE,
+    "git_apply_patch": _FILE_CHANGE,
+    "fs_delete": (
+        ("Delete this file?", "delete this file", "fileDelete"),
+        ("Delete these files?", "delete these files", "filesDelete"),
+    ),
+    "fs_move": (("Move this file?", "move this file", "fileMove"),) * 2,
+    "fs_copy": (("Copy this file?", "copy this file", "fileCopy"),) * 2,
+    "fs_mkdir": (("Create this folder?", "create this folder", "folderCreate"),) * 2,
+    "fs_read": _FILE_OPEN,
+    "asset_view": _FILE_OPEN,
+    "artifact_check": _FILE_OPEN,
+    "consumer_verification": _FILE_OPEN,
+}
+#: The names a card lists; the request under them has the rest.
+_FILES_SHOWN = 20
+
+
+def _file_card(
+    payload: dict[str, Any], arguments: dict[str, Any], *, destructive: bool, risk: Any
+) -> dict[str, Any] | None:
+    """One of the Engine's own file steps: what it does, and the files the approval is bound to.
+
+    The tool's input can spell the same file another way (another base folder, a leading dot), so
+    the names come from the approval alone.
+    """
+    kind, metadata = payload.get("approval_kind"), payload.get("metadata") or {}
+    steps = _FILE_STEPS.get(kind) if isinstance(kind, str) else None
+    # One line each, and a name that can't be shown still counts.
+    names = [" ".join(_public_text(file).split("\n")).strip() or "…" for file in _files(payload)]
+    if steps is None or not names or metadata.get("owl_file_replace") is True:
+        return None
+    title, action, operation = steps[len(names) > 1]
+    if kind in ("fs_move", "fs_copy") and len(names) == 2:
+        details = [{"label": "From", "value": names[0]}, {"label": "To", "value": names[1]}]
+    else:
+        label = "Folder" if kind == "fs_mkdir" else "Files" if len(names) > 1 else "File"
+        more = [f"+{len(names) - _FILES_SHOWN}"] if len(names) > _FILES_SHOWN else []
+        details = [{"label": label, "value": "\n".join([*names[:_FILES_SHOWN], *more])}]
+    return {
+        "title": title,
+        "action": action,
+        "details": details,
+        **_severity(destructive, risk),
+        "raw": {
+            "operationId": operation,
+            **(
+                {"request": json.dumps(arguments, ensure_ascii=False, indent=2)[:8000]}
+                if arguments
+                else {}
+            ),
+        },
+    }
+
+
+#: The host's Email steps as the person reads them: title, what they allow, and the step's own id,
+#: which a client translates.
+_EMAIL_STEPS = {
+    "EMAIL_SEND_MESSAGE": ("Send this email?", "send this email", "emailSend"),
+    "EMAIL_SAVE_DRAFT": ("Save this draft?", "save this draft", "emailDraft"),
+    "EMAIL_MOVE_MESSAGES": ("Move these emails?", "move these emails", "emailMove"),
+}
+_MAIL_TRASH = ("Move these emails to the trash?", "move these emails to the trash", "emailTrash")
+
+
+def _email_card(tool: Any, arguments: dict[str, Any]) -> dict[str, Any] | None:
+    """Everything the person decides on: who gets the message, its subject, text and files."""
+    step = _EMAIL_STEPS.get(tool) if isinstance(tool, str) else None
+    if step is None:
+        return None
+    role = arguments.get("role")
+    if tool == "EMAIL_MOVE_MESSAGES":
+        uids = arguments.get("uids")
+        if role == "trash":
+            step = _MAIL_TRASH
+        fields = (
+            ("Emails", str(len(uids)) if isinstance(uids, list) else ""),
+            ("From", arguments.get("mailbox") or ""),
+            ("Folder", arguments.get("to") or ("" if role == "trash" else role) or ""),
+        )
+    else:
+        fields = (
+            ("From", arguments.get("account")),
+            ("To", _listed(arguments.get("to"))),
+            ("Cc", _listed(arguments.get("cc"))),
+            ("Bcc", _listed(arguments.get("bcc"))),
+            ("Subject", arguments.get("subject")),
+            ("Message", arguments.get("text")),
+            ("Formatted message", _formatted(arguments)),
+            ("Attachments", _attached(arguments)),
+        )
+    title, action, operation = step
+    return {
+        "title": title,
+        "action": action,
+        "details": [
+            {"label": label, "value": value}
+            for label, raw in fields
+            if isinstance(raw, str) and (value := _as_sent(raw))
+        ],
+        "intent": "warning",
+        "raw": {"operationId": operation, "request": _email_request(arguments)},
+    }
+
+
+#: Characters nobody sees that can make a line read as another one: the ones that turn its direction.
+_TURNS_TEXT = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+
+
+def _as_sent(value: str) -> str:
+    """An outgoing message's own words, whatever they look like: the person answers for them, so a field that is sent is never
+    left off the card. Only a secret is replaced, and a character that would hide something shows as one."""
+    shown = "".join(
+        "\ufffd"
+        if char in _TURNS_TEXT or (unicodedata.category(char) == "Cc" and char not in "\n\r\t")
+        else char
+        for char in redact_secrets(value)
+    ).strip()
+    return shown or ("…" if value.strip() else "")
+
+
+class _Reader(HTMLParser):
+    """What a formatted message says, with where its links and pictures lead."""
+
+    _LINES = frozenset(
+        {"p", "div", "br", "li", "tr", "table", "blockquote", "hr", *(f"h{n}" for n in range(1, 7))}
+    )
+    _UNREAD = frozenset({"script", "style", "title"})
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._links: list[str] = []
+        self._unread = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        named = {name: value or "" for name, value in attrs}
+        if tag in self._UNREAD:
+            self._unread += 1
+        if tag in self._LINES:
+            self.parts.append("\n")
+        if tag == "a":
+            self._links.append(named.get("href", "").strip())
+        if tag == "img":
+            source = named.get("src", "").strip()
+            told = [named.get("alt", "").strip(), "" if source.startswith("data:") else source]
+            self.parts.append(f" [{' '.join(filter(None, told)) or '…'}] ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self._UNREAD and self._unread:
+            self._unread -= 1
+        if tag in self._LINES:
+            self.parts.append("\n")
+        if tag == "a" and self._links and (link := self._links.pop()):
+            self.parts.append(f" ({link})")
+
+    def handle_data(self, data: str) -> None:
+        if not self._unread:
+            self.parts.append(re.sub(r"\s+", " ", data))
+
+
+def _formatted(arguments: dict[str, Any]) -> str:
+    """The formatted version of a message, which most mail apps show in place of the plain one: its words, unless they are
+    the plain text's own. What can't be read is shown as it was written."""
+    markup = arguments.get("html")
+    if not isinstance(markup, str) or not markup.strip():
+        return ""
+    reader = _Reader()
+    try:
+        reader.feed(markup)
+        reader.close()
+    except (ValueError, AssertionError):
+        return markup
+    if reader._unread:
+        return markup  # an element that never ends would hide everything after it
+    lines = (" ".join(line.split()) for line in "".join(reader.parts).split("\n"))
+    said = "\n".join(filter(None, lines))
+    plain = arguments.get("text")
+    if isinstance(plain, str) and said.split() == plain.split():
+        return ""
+    return said or markup
+
+
+def _attached(arguments: dict[str, Any]) -> str:
+    files, pictures = arguments.get("attachments"), arguments.get("inline_images")
+    names = [
+        re.split(r"[\\/]", item.rstrip("\\/"))[-1]
+        for item in (files if isinstance(files, list) else [files])
+        if isinstance(item, str)
+    ]
+    for picture in pictures if isinstance(pictures, list) else ():
+        named = picture.get("filename") or picture.get("cid") if isinstance(picture, dict) else None
+        names.append(str(named or "PNG"))
+    return _listed(names)
+
+
+def _email_request(arguments: dict[str, Any]) -> str:
+    """Everything the step was called with, the short fields first: a cut, which always shows, only shortens the message."""
+    long = ("text", "html", "inline_images")
+    ordered = {
+        **{key: value for key, value in arguments.items() if key not in long},
+        **{key: arguments[key] for key in long if key in arguments},
+    }
+    request = json.dumps(ordered, ensure_ascii=False, indent=2)
+    return request if len(request) <= 8000 else request[:7999] + "…"
+
+
+def _listed(values: Any) -> str:
+    values = values if isinstance(values, list) else [values]
+    return ", ".join(item.strip() for item in values if isinstance(item, str) and item.strip())
 
 
 def _memory_removal(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -303,6 +532,129 @@ def schedule_review(
         "details": [{"label": label, "value": value} for label, value in fields if value],
         "intent": "warning",
     }
+
+
+#: A routine's change as the person reads it: title, what they allow, and the step's own id, which a
+#: client translates.
+_ROUTINE_STEPS = {
+    "create": ("Create this routine?", "create this routine", "routineCreate"),
+    "update": ("Change this routine?", "change this routine", "routineChange"),
+    "pause": ("Pause this routine?", "pause this routine", "routinePause"),
+    "resume": ("Turn this routine back on?", "turn this routine back on", "routineResume"),
+    "run_now": ("Run this routine now?", "run this routine now", "routineRun"),
+}
+
+
+#: Where a row stands: what a person looks for first, then every field not named here, then the task.
+_ROUTINE_ROWS = {
+    "name": -8,
+    "for_bot_id": -7,
+    "app": -6,
+    "event": -5,
+    "account": -4,
+    "schedule": -3,
+    "filter": -2,
+    "event_config": -1,
+    "instructions": 1,
+}
+_ROUTINE_LABELS = {"schedule": "When", "instructions": "Task", "for_bot_id": "Owl"}
+_CONDITIONS = {"filter", "event_config", "webhook_event_types", "webhook_payload_filter"}
+_CONDITION_LABELS = {"from": "From", "subject_contains": "Subject"}
+#: The tool's own choices that don't read as words.
+_CHOICES = {
+    "run_on": {"maus": "usual computer", "box": "cloud computer"},
+    "repeat": {"every_reset": "every reset"},
+}
+
+
+def _routine_card(arguments: dict[str, Any], owl_names: dict[str, str]) -> dict[str, Any] | None:
+    """What a routine will do from now on: when it starts, for what, and with which task.
+
+    A change holds only what changes. Each field it sends has a row, also one this list doesn't
+    know, so nobody allows a change that the card doesn't name.
+    """
+    step = _ROUTINE_STEPS.get(str(arguments.get("action")))
+    if step is None:
+        return None
+    changes = arguments["action"] == "update"
+    # A blank field takes something away in a change; in a new routine it says nothing.
+    sent = {
+        key: value
+        for key, value in arguments.items()
+        if key not in ("action", "trigger_id", "when") and (changes or _holds(value))
+    }
+    details: list[tuple[str, str]] = []
+    if arguments["action"] == "create" and not ({"schedule", "app"} & sent.keys()):
+        details.append(("When", _setting(arguments.get("when")).replace("_", " ")))
+    for key in sorted(sent, key=lambda key: _ROUTINE_ROWS.get(key, 0)):
+        value, label = sent[key], _ROUTINE_LABELS.get(key) or _field_name(key)
+        if not _holds(value):
+            gone = key in _CONDITIONS or isinstance(value, (dict, list))
+            details.append((label, "none" if gone else ""))
+        elif key == "for_bot_id":
+            owl = owl_names.get(owl_target(value, owl_names) or "")
+            details.append((label, owl or "another owl"))
+        elif key == "schedule":
+            details.append((label, _schedule(value)))
+        elif key in _CHOICES:
+            details.append((label, _CHOICES[key].get(str(value)) or _setting(value)))
+        elif key in ("filter", "event_config") and isinstance(value, dict):
+            # These replace the whole condition, so a blank field in them is one that isn't there.
+            details.extend(
+                (_CONDITION_LABELS.get(name) or _field_name(name), _setting(item))
+                for name, item in value.items()
+                if _holds(item)
+            )
+        else:
+            details.append((label, _setting(value)))
+    title, action, operation = step
+    return {
+        "title": title,
+        "action": action,
+        "details": [{"label": label, "value": value or "—"} for label, value in details],
+        "intent": "warning",
+        "raw": {
+            "operationId": operation,
+            "request": json.dumps(arguments, ensure_ascii=False, indent=2)[:8000],
+        },
+    }
+
+
+def _field_name(key: Any) -> str:
+    return _public_text(str(key).replace("_", " ")).strip().capitalize()
+
+
+def _holds(value: Any) -> bool:
+    """Whether anything is set in it: a condition with only blank fields asks for nothing."""
+    if isinstance(value, (dict, list)):
+        return any(map(_holds, value.values() if isinstance(value, dict) else value))
+    return value is not None and bool(str(value).strip())
+
+
+def _setting(value: Any) -> str:
+    """One setting in a line."""
+    if isinstance(value, dict):
+        return ", ".join(f"{_field_name(key)}: {_setting(item)}" for key, item in value.items())
+    if isinstance(value, list):
+        return ", ".join(filter(None, map(_setting, value)))
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    return "" if value is None else _public_text(str(value)).strip()
+
+
+def _schedule(value: Any) -> str:
+    """A time in a line. Its words speak for themselves; a number or a yes needs its name."""
+    if not isinstance(value, dict):
+        return _setting(value)
+    parts = []
+    for key, item in value.items():
+        name = str(key).replace("_", " ")
+        if item is True:
+            parts.append(name)
+        elif _holds(item):
+            worded = isinstance(item, (str, list))
+            parts.append(item if worded else f"{name} {_setting(item)}")
+    return ", ".join(filter(None, map(_setting, parts)))
 
 
 def _owl_approval(
@@ -489,8 +841,9 @@ class OwlQuestions:
             "language. Put the expected choice first. Do not include an Other option. Check supplied "
             "memory and the shared profile first. Ask for the missing time before scheduling work "
             "when the person supplied only a day. Ask open-ended questions in plain chat. "
-            "Use this by itself. The answer is the person's decision on this question; a step "
-            "that needs an approval card still gets one. While "
+            "Use this by itself. The answer is the person's decision on this question, not their "
+            "approval of a step: a tool step that needs approval shows its own card, so call that "
+            "tool instead of asking about the step here. While "
             "first-run instructions are active, mark setup questions as onboarding and put your "
             "first short greeting with the owl's name in greeting. Keep the question out of that "
             "greeting. A real request takes priority over setup.",

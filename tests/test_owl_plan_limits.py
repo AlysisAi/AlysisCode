@@ -17,6 +17,7 @@ from alysis_code.acp import owl_routes
 from alysis_code.ai_sources import AiSource, Choice, PlanModel, SourceModel
 from alysis_code.config import AppConfig
 from alysis_code.llm.factory import make_llm_client
+from alysis_code.llm.output_limit import EXPECTED_REPLY_TOKENS
 from alysis_code.model_registry import ModelRegistry
 from alysis_code.profile_presets import get_preset, make_profile_from_preset
 from alysis_code.profiles import add_profile, set_active_profile
@@ -452,7 +453,7 @@ def test_hosted_declarations_match_account_worker_and_transport(
             assert "effort" not in body.get("reasoning", {})
         if model == "gpt-6.2-sol":
             assert path.endswith("/responses")
-            assert body["max_output_tokens"] == output
+            assert body["max_output_tokens"] == EXPECTED_REPLY_TOKENS
             assert body.get("reasoning", {}).get("effort") == (level or None)
         else:
             assert path.endswith("/chat/completions")
@@ -513,9 +514,10 @@ def _check_output(monkeypatch, catalog, model, streamed, nonstream):
                         stream=stream,
                         max_tokens=request,
                     )
-                _, body = sent[-1]
+                path, body = sent[-1]
+                unnamed = EXPECTED_REPLY_TOKENS if path.endswith("/responses") else ceiling
                 assert body.get("max_tokens", body.get("max_output_tokens")) == min(
-                    ceiling, maximum, request or ceiling
+                    ceiling, maximum, request or unnamed
                 )
 
 

@@ -6,16 +6,21 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
 from alysis_code import account_login, alysis_cloud
+from alysis_code.cli import app
 from alysis_code.config import (
     AgentRuntimeSettings,
     AppConfig,
     ExecutionConfig,
+    config_transaction,
+    credentials_path,
     load_config,
     load_persisted_profile_keys,
     resolve_api_key,
     save_config,
+    save_persisted_profile_key,
 )
 from alysis_code.profile_presets import get_preset, make_profile_from_preset
 from alysis_code.profiles import ProfileSpec, add_profile, get_profile, set_active_profile
@@ -33,7 +38,14 @@ class _StubDeviceFlowServer:
     poll with a fixed terminal status (e.g. "denied", "expired").
     """
 
-    def __init__(self, *, approve_after: int = 1, terminal: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        approve_after: int = 1,
+        terminal: str | None = None,
+        trouble: dict[int, str] | None = None,
+        interval: float = 0,
+    ) -> None:
         self.polls = 0
         self.code_requests: list[dict] = []
         outer = self
@@ -50,6 +62,22 @@ class _StubDeviceFlowServer:
                 self.end_headers()
                 self.wfile.write(body)
 
+            def _break(self, trouble: str) -> None:
+                self.close_connection = True
+                if trouble == "not http":
+                    self.wfile.write(b"<html>Sign in to the hotel network</html>\r\n")
+                    return
+                status = {"503": 503, "429": 429, "html": 502}.get(trouble, 200)
+                data = b"<html>Bad gateway</html>"
+                if trouble in {"503", "429"}:
+                    data = b'{"error": "Login service temporarily unavailable. Please retry."}'
+                self.send_response(status)
+                self.send_header(
+                    "Content-Length", "500" if trouble == "cut short" else str(len(data))
+                )
+                self.end_headers()
+                self.wfile.write(data)
+
             def do_POST(self) -> None:  # noqa: N802
                 length = int(self.headers.get("Content-Length", "0") or 0)
                 body = json.loads(self.rfile.read(length) or b"{}")
@@ -64,7 +92,7 @@ class _StubDeviceFlowServer:
                                 f"https://example.test/activate?code={_USER_CODE}"
                             ),
                             # interval 0 keeps the tests fast.
-                            "interval": 0,
+                            "interval": interval,
                             "expires_in": 900,
                         }
                     )
@@ -72,6 +100,9 @@ class _StubDeviceFlowServer:
                 if self.path.endswith("/device-token"):
                     assert body.get("device_code") == _DEVICE_CODE
                     outer.polls += 1
+                    if trouble and outer.polls in trouble:
+                        self._break(trouble[outer.polls])
+                        return
                     if terminal is not None:
                         self._reply({"status": terminal})
                         return
@@ -166,6 +197,7 @@ def test_login_migrates_retired_hosted_models(tmp_path: Path, monkeypatch, legac
             name="alysis", base_url=alysis_cloud.gateway_base_url(), default_model=legacy_model
         ),
     )
+    save_config(cfg)
     result = account_login._activate_alysis_profile(cfg, email="me@example.com")
     assert result.model == "glm-5.3-flash"
     assert load_config().model == "glm-5.3-flash"
@@ -353,6 +385,202 @@ def test_setup_where_the_person_picks_alysis_chooses_it(tmp_path: Path, monkeypa
     finally:
         stub.close()
     assert load_config().extra_fields["active_profile"] == "alysis"
+
+
+def test_picking_alysis_keeps_a_setting_changed_while_the_browser_was_open(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _config_env(tmp_path, monkeypatch)
+    save_config(AppConfig())
+    server = _StubDeviceFlowServer(approve_after=1)
+    monkeypatch.setenv("ALYSIS_CLOUD_API_URL", f"{server.base_url}/functions/v1")
+
+    def browser(_url: str) -> bool:
+        with config_transaction() as elsewhere:
+            elsewhere.llm_timeout_s = 77
+        return True
+
+    try:
+        cfg = load_config()
+        account_login.login(cfg, browser_opener=browser, choose_source=True, use_code=True)
+        saved = load_config()
+        assert saved.llm_timeout_s == 77
+        for config in (cfg, saved):
+            assert config.extra_fields["active_profile"] == "alysis"
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("damage", [b"", b"\0" * 64, b'{"profile_keys": {"al', b"[]", b"\xff\xfe"])
+def test_a_damaged_sign_in_file_never_blocks_signing_in(
+    tmp_path: Path, monkeypatch, damage: bytes
+) -> None:
+    _config_env(tmp_path, monkeypatch)
+    save_persisted_profile_key("mine", "sk-kept")  # an API key, in the protected store
+    credentials_path().write_bytes(damage)
+    server = _StubDeviceFlowServer(approve_after=1)
+    monkeypatch.setenv("ALYSIS_CLOUD_API_URL", f"{server.base_url}/functions/v1")
+    try:
+        # Said plainly, with the way out.
+        shown = CliRunner().invoke(app, ["whoami"])
+        assert shown.exit_code == 1 and "alysis login" in shown.output
+        status = json.loads(CliRunner().invoke(app, ["whoami", "--json"]).stdout)
+        assert status["authenticated"] is False and "damaged" in status["error"]
+        out = CliRunner().invoke(app, ["logout"])
+        assert out.exit_code == 1 and "damaged" in out.output
+
+        account_login.login(load_config(), browser_opener=_noop_browser([]), use_code=True)
+        assert load_persisted_profile_keys() == {"alysis": _GATEWAY_KEY, "mine": "sk-kept"}
+        # Kept, not deleted.
+        aside = credentials_path().with_name("credentials.unreadable-1.json")
+        assert aside.read_bytes() == damage
+    finally:
+        server.close()
+
+
+def test_keys_behind_a_locked_keyring_outlive_a_damaged_sign_in_file(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from alysis_code import saved_keys
+
+    _config_env(tmp_path, monkeypatch)
+    save_persisted_profile_key("mine", "sk-kept")
+    credentials_path().write_bytes(b"")
+
+    def locked(_store: Path) -> dict[str, str]:
+        raise saved_keys.SavedKeysLocked("locked")
+
+    with monkeypatch.context() as keyring:
+        keyring.setattr(saved_keys, "_open", locked)
+        save_persisted_profile_key("alysis", _GATEWAY_KEY)
+        assert load_persisted_profile_keys() == {"alysis": _GATEWAY_KEY}
+
+    assert load_persisted_profile_keys() == {"alysis": _GATEWAY_KEY, "mine": "sk-kept"}
+    save_persisted_profile_key("other", "sk-new")
+    assert load_persisted_profile_keys() == {
+        "alysis": _GATEWAY_KEY,
+        "mine": "sk-kept",
+        "other": "sk-new",
+    }
+
+
+def test_a_key_can_be_saved_over_a_damaged_file(tmp_path: Path, monkeypatch) -> None:
+    _config_env(tmp_path, monkeypatch)
+    credentials_path().parent.mkdir(parents=True, exist_ok=True)
+    credentials_path().write_bytes(b"")
+    save_persisted_profile_key("mine", "sk-new")
+    assert load_persisted_profile_keys() == {"mine": "sk-new"}
+
+
+@pytest.mark.parametrize("trouble", ["503", "429", "html", "cut short", "not http"])
+def test_one_lost_answer_does_not_end_the_wait_for_approval(
+    tmp_path: Path, monkeypatch, trouble: str
+) -> None:
+    _config_env(tmp_path, monkeypatch)
+    server = _StubDeviceFlowServer(approve_after=3, trouble={2: trouble})
+    monkeypatch.setenv("ALYSIS_CLOUD_API_URL", f"{server.base_url}/functions/v1")
+    try:
+        account_login.login(load_config(), browser_opener=_noop_browser([]), use_code=True)
+        assert server.polls == 3
+        assert load_persisted_profile_keys()["alysis"] == _GATEWAY_KEY
+    finally:
+        server.close()
+
+
+def test_a_service_that_stays_down_is_named_when_the_wait_ends(tmp_path: Path, monkeypatch) -> None:
+    _config_env(tmp_path, monkeypatch)
+    server = _StubDeviceFlowServer(trouble=dict.fromkeys(range(1, 1000), "503"), interval=0.2)
+    monkeypatch.setenv("ALYSIS_CLOUD_API_URL", f"{server.base_url}/functions/v1")
+    try:
+        with pytest.raises(account_login.AlysisLoginError, match="temporarily unavailable"):
+            account_login.login(
+                load_config(), browser_opener=_noop_browser([]), use_code=True, timeout_s=1
+            )
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("finished", [True, False])
+def test_switching_account_ends_the_old_one_only_once_the_new_one_is_saved(
+    tmp_path: Path, monkeypatch, finished: bool
+) -> None:
+    _config_env(tmp_path, monkeypatch)
+    save_persisted_profile_key("alysis", "slk_old")
+    server = _StubDeviceFlowServer(approve_after=1, terminal=None if finished else "denied")
+    monkeypatch.setenv("ALYSIS_CLOUD_API_URL", f"{server.base_url}/functions/v1")
+    revoked: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        account_login,
+        "_revoke_key",
+        lambda key: revoked.append((key, load_persisted_profile_keys()["alysis"])),
+    )
+    options = {"browser_opener": _noop_browser([]), "use_code": True, "replace_account": True}
+    try:
+        if finished:
+            account_login.login(load_config(), **options)
+            assert revoked == [("slk_old", _GATEWAY_KEY)]
+        else:
+            with pytest.raises(account_login.AlysisLoginError):
+                account_login.login(load_config(), **options)
+            assert revoked == []
+            assert load_persisted_profile_keys()["alysis"] == "slk_old"
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("answer", [200, 503, None])
+def test_signing_out_never_claims_the_server_ended_access_when_it_did_not(
+    tmp_path: Path, monkeypatch, answer: int | None
+) -> None:
+    from types import SimpleNamespace
+
+    from rich.console import Console
+
+    from alysis_code.cli_impl.chat.commands import _handle_chat_command
+
+    class _Gateway(BaseHTTPRequestHandler):
+        def log_message(self, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(answer or 200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    _config_env(tmp_path, monkeypatch)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Gateway)
+    monkeypatch.setenv("ALYSIS_GATEWAY_URL", f"http://127.0.0.1:{server.server_port}/v1")
+    if answer is None:  # offline
+        server.server_close()
+    else:
+        threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        ).start()
+    try:
+        save_persisted_profile_key("alysis", "slk_old")
+        chat = Console(record=True, width=200)
+        _handle_chat_command(
+            input_text="/logout",
+            root=tmp_path,
+            session=SimpleNamespace(cfg=load_config()),
+            pending_images=[],
+            console=chat,
+            record_local_command=False,
+        )
+        assert load_persisted_profile_keys() == {}
+        save_persisted_profile_key("alysis", "slk_old")
+        terminal = CliRunner().invoke(app, ["logout"])
+        assert load_persisted_profile_keys() == {}
+        said = [" ".join(text.split()) for text in (chat.export_text(), terminal.output)]
+        for text in said:
+            assert "Logged out." in text
+            assert ("was not ended there" in text) is (answer != 200)
+        assert ("was revoked" in said[0]) is (answer == 200)
+    finally:
+        if answer is not None:
+            server.shutdown()
+            server.server_close()
 
 
 def test_login_denied_persists_nothing(tmp_path: Path, monkeypatch) -> None:
@@ -866,6 +1094,36 @@ def test_browser_sign_in_only_where_a_local_browser_can_reach_loopback(
     monkeypatch.setattr(account_login, "is_wsl", lambda: wsl)
     monkeypatch.setattr(account_login.sys, "platform", platform_name)
     assert account_login._browser_sign_in_possible() is expected
+
+
+def test_reloading_the_page_while_the_code_is_redeemed_never_says_it_failed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _config_env(tmp_path, monkeypatch)
+    stub = _StubDesktopSignInServer()
+    _browser_env(monkeypatch, stub.base_url)
+    website = _FakeWebsite(stub)
+    redeem = account_login._post_json
+
+    def redeem_with_a_reload(url: str, payload: dict) -> dict:
+        if payload.get("action") == "token":
+            start = stub.started[-1]
+            reload = threading.Thread(
+                target=website._visit, args=(start["redirect_port"], start["state"]), daemon=True
+            )
+            reload.start()
+            website._threads.append(reload)
+            reload.join(0.5)  # answered now only if it doesn't wait for the outcome
+        return redeem(url, payload)
+
+    monkeypatch.setattr(account_login, "_post_json", redeem_with_a_reload)
+    try:
+        account_login.login(load_config(), browser_opener=website, timeout_s=30)
+        website.join()
+        assert website.locations == [f"302 {alysis_cloud.account_site_url()}/connect/done"] * 2
+        assert len(stub.tokens) == 1
+    finally:
+        stub.close()
 
 
 def test_loopback_page_answers_only_its_callback() -> None:

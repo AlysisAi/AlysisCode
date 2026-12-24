@@ -2862,3 +2862,37 @@ def test_attached_images_are_sent_as_base64_and_web_links_as_urls() -> None:
             ],
         }
     ]
+
+
+@pytest.mark.parametrize(
+    ("model", "effort", "output_effort"),
+    [
+        ("claude-3-5-haiku", "high", None),
+        ("claude-haiku-3-5", "max", None),
+        ("some-other-model", "high", None),
+        ("claude-opus-4-6", "xhigh", "high"),
+        ("claude-opus-4-8", "ultra", "max"),
+    ],
+)
+def test_saved_effort_the_model_lacks_does_not_block_the_chat(
+    model: str, effort: str, output_effort: str | None
+) -> None:
+    sent: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(
+            200, json={"role": "assistant", "content": [{"type": "text", "text": "ok"}]}
+        )
+
+    client = AnthropicMessagesClient(
+        base_url="https://api.anthropic.com/v1",
+        api_key="test-key",
+        model=model,
+        reasoning_effort=effort,
+        transport=httpx.MockTransport(handler),
+    )
+
+    assert client.chat(messages=[{"role": "user", "content": "hi"}]).content == "ok"
+    assert sent[0].get("output_config", {}).get("effort") == output_effort
+    assert ("thinking" in sent[0]) == (output_effort is not None)

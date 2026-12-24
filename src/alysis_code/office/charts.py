@@ -534,13 +534,40 @@ def _a1(cell: str) -> tuple[int, int]:
     return int(match[2]), column
 
 
+def _axis_details(plot_area, plot) -> dict:
+    """The titles of a plot's two axes and its values axis' own number format, if any."""
+    axes = {}
+    for axis in plot_area:
+        if axis.tag.rsplit("}", 1)[-1] in {"catAx", "valAx", "dateAx"}:
+            identifier = axis.find(f"{{{C}}}axId")
+            if identifier is not None:
+                axes[identifier.get("val")] = axis
+    found = [axes.get(item.get("val")) for item in plot.findall(f"{{{C}}}axId")][:2]
+    details = {}
+    for key, axis in zip(("x_title", "y_title"), found, strict=False):
+        title = _texts(axis.find(f"{{{C}}}title")) if axis is not None else ""
+        if title:
+            details[key] = title[:MAX_LABEL]
+    if len(found) == 2 and found[1] is not None:
+        number = found[1].find(f"{{{C}}}numFmt")
+        if (
+            number is not None
+            and number.get("formatCode")
+            and number.get("sourceLinked") not in {"1", "true"}
+        ):
+            details["number_format"] = number.get("formatCode")[:MAX_LABEL]
+    return details
+
+
 def summarize(xml: bytes, *, ranges: bool = False) -> dict:
     """What a chart part shows: its kind, title, and each series' name and point count (and,
-    with ranges, the workbook cells its values come from)."""
+    with ranges, the workbook cells its categories and values come from, its axis titles and
+    its values' number format)."""
     root = ET.fromstring(xml)
     chart = root.find(f"{{{C}}}chart")
     plot_area = chart.find(f"{{{C}}}plotArea") if chart is not None else None
     kinds, series = [], []
+    details: dict = {}
     for plot in list(plot_area) if plot_area is not None else ():
         name = plot.tag.rsplit("}", 1)[-1]
         if name not in _PLOTS:
@@ -550,6 +577,8 @@ def summarize(xml: bytes, *, ranges: bool = False) -> dict:
             direction = plot.find(f"{{{C}}}barDir")
             kind = "bar" if direction is not None and direction.get("val") == "bar" else "column"
         kinds.append(kind)
+        if ranges and len(kinds) == 1:
+            details = _axis_details(plot_area, plot)
         for item in plot.findall(f"{{{C}}}ser"):
             if len(series) >= MAX_SERIES:
                 break
@@ -561,12 +590,19 @@ def summarize(xml: bytes, *, ranges: bool = False) -> dict:
             reference = values.find(f".//{{{C}}}f") if values is not None else None
             if ranges and reference is not None and reference.text:
                 entry["values_range"] = reference.text[:MAX_LABEL]
+            categories = item.find(f"{{{C}}}cat")
+            if categories is None:
+                categories = item.find(f"{{{C}}}xVal")
+            reference = categories.find(f".//{{{C}}}f") if categories is not None else None
+            if ranges and reference is not None and reference.text:
+                entry["categories_range"] = reference.text[:MAX_LABEL]
             series.append(entry)
     title = chart.find(f"{{{C}}}title") if chart is not None else None
     return {
         "chart": kinds[0] if len(kinds) == 1 else (kinds or ["unknown"]),
         "title": _texts(title)[:MAX_LABEL] or None,
         "series": series,
+        **details,
     }
 
 

@@ -36,6 +36,8 @@ _READ_MODULES = {
     "git_shell_inspect": ".git_shell_inspection",
 }
 READ_TOOLS = frozenset((*_READ_MODULES, "mutation_snapshot"))
+# These read the folder as a Git repository.
+REPOSITORY_TOOLS = frozenset({"git_diff", "git_history", "git_status", "git_shell_inspect"})
 # These fixed operations use only the interpreter. Listing may consult Git for ignore rules.
 FILESYSTEM_ONLY_TOOLS = frozenset(
     {
@@ -199,6 +201,10 @@ def main() -> int:
             scratch_local = os.environ.pop("ALYSIS_MXC_FILE_WORKER_LOCALAPPDATA")
             if scratch_local:
                 os.environ["LOCALAPPDATA"] = scratch_local
+        if sys.platform == "linux":
+            from .file_worker_confinement import confine_file_worker
+
+            confine_file_worker()
         if len(sys.argv) == 4 and sys.argv[1] == "--request-file":
             # The expected digest travels in the launch command, not in the
             # workspace packet. A racing writer cannot change the approved input.

@@ -51,6 +51,18 @@ def _resolved_choice(
         return None, None, str(exc)
 
 
+def _frontmatter_value(path: Path, wanted: str) -> str:
+    try:
+        frontmatter, _body = split_frontmatter(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return ""
+    for line in (frontmatter or "").splitlines():
+        key, separator, value = line.partition(":")
+        if separator and key.strip() == wanted:
+            return value.strip().strip('"').strip("'")
+    return ""
+
+
 def _frontmatter_name(path: Path) -> str | None:
     try:
         frontmatter, _body = split_frontmatter(path.read_text(encoding="utf-8"))
@@ -227,6 +239,37 @@ def _sets_anything(lines: list[str]) -> bool:
     return False
 
 
+def _rewrite(path: Path, values: dict[str, str | None]) -> None:
+    text = path.read_text(encoding="utf-8")
+    frontmatter, body = split_frontmatter(text)
+    if frontmatter is None:
+        raise ConfigError(f"{path} has no frontmatter. Change its model in the file.")
+    lines = _with_values(frontmatter, values)
+    if not body.strip() and not _sets_anything(lines):
+        # Nothing left but the name: the built-in applies again.
+        path.unlink()
+        return
+    tail = body + ("\n" if body and text.endswith(("\n", "\r")) else "")
+    atomic_write_text(path, "---\n" + "\n".join(lines) + "\n---\n" + tail)
+
+
+def rename_subagent_profile(old: str, new: str) -> None:
+    """Keep the user's subagents on a provider profile that was renamed."""
+
+    old_name, new_name = old.strip().lower(), new.strip().lower()
+    if old_name == new_name:
+        return
+    for path in _user_files_by_name().values():
+        if _frontmatter_value(path, "profile").lower() == old_name:
+            try:
+                _rewrite(path, {"profile": new_name})
+            except OSError as exc:
+                raise ConfigError(
+                    f"The profile is now named {new_name}, but {path} could not be updated "
+                    f"and still names {old_name}: {exc}"
+                ) from exc
+
+
 def set_subagent_model(
     cfg: AppConfig,
     name: str,
@@ -275,17 +318,7 @@ def set_subagent_model(
             lines = _with_values(f"name: {canonical}", values)
             atomic_write_text(path, "---\n" + "\n".join(lines) + "\n---\n")
     else:
-        text = path.read_text(encoding="utf-8")
-        frontmatter, body = split_frontmatter(text)
-        if frontmatter is None:
-            raise ConfigError(f"{path} has no frontmatter. Change its model in the file.")
-        lines = _with_values(frontmatter, values)
-        if not body.strip() and not _sets_anything(lines):
-            # Nothing left but the name: the built-in applies again.
-            path.unlink()
-        else:
-            tail = body + ("\n" if body and text.endswith(("\n", "\r")) else "")
-            atomic_write_text(path, "---\n" + "\n".join(lines) + "\n---\n" + tail)
+        _rewrite(path, values)
 
     catalog = subagent_catalog(cfg, root=root)
     entry = next(item for item in catalog["agents"] if item["name"] == canonical)

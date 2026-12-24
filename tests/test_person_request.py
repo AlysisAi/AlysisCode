@@ -9,6 +9,7 @@ time, and every turn the person didn't start.
 from __future__ import annotations
 
 import io
+import json
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -647,6 +648,29 @@ def test_mounted_owl_creation_keeps_its_approval_and_plain_details(tmp_path, mon
     assert len(surface.requests) == 1 and client.calls == ["create_bot"]
 
 
+@pytest.mark.parametrize(
+    ("server", "tool", "arguments"),
+    [
+        ("agents", "trigger", {"action": "update", "filter": {"contains": "παραγγελία"}}),
+        ("notes", "save_page", {"heading": "Réunion d’équipe", "tags": ["été", "2027"]}),
+    ],
+)
+def test_an_approval_shows_everything_it_is_for(server, tool, arguments):
+    """Also where the host never saw the call itself, only the request to approve it."""
+    from alysis_code.acp.owl_decisions import approval_card
+
+    alias = f"mcp__{server}__{tool}"
+    written = json.dumps(arguments, sort_keys=True)
+    asked = {
+        "preview": f"{alias}\n{written}",
+        "metadata": {"mcp_server_id": server, "host_mcp_tool": tool},
+    }
+    assert json.loads(approval_card(asked, {})["raw"]["request"]) == arguments
+    for heading in ("Run MCP tool\nserver: x\ntool: y", alias):
+        marked = {**asked, "preview": f"{heading}\nargs:\n{written}"}
+        assert json.loads(approval_card(marked, {})["raw"]["request"]) == arguments
+
+
 @pytest.mark.parametrize("action", ["forget", "remove"])
 @pytest.mark.parametrize("confirmed", [True, False])
 def test_removing_memory_needs_host_confirmation_and_never_repeats_the_note(action, confirmed):
@@ -1273,6 +1297,61 @@ def test_read_only_mode_holds_for_a_server_that_asks_itself(tmp_path: Path) -> N
     assert client.calls == []
 
 
+@pytest.mark.parametrize("owl", [True, False])
+@pytest.mark.parametrize("mode", ["review", "auto"])
+def test_the_hosts_call_tool_shows_the_owls_screen_without_an_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owl: bool, mode: str
+) -> None:
+    from alysis_code.acp.mcp_servers import resolve_acp_mcp_servers
+
+    servers = resolve_acp_mcp_servers([{"name": "agents", "command": "fixture"}], http=False)
+    monkeypatch.setattr(_Manager, "active_servers", servers)
+    client, surface = _Client(), _Surface(owl=owl)
+    binding = _binding(client, server="agents", tool="show_screen", stays_inside=False)
+    tools = _tools(tmp_path, binding, mode=mode, surface=surface)
+    with grant_scope(None):
+        tools[binding.tool_alias].run({"show": True})
+        tools[binding.tool_alias].run({"show": False})
+    assert client.calls == ["show_screen", "show_screen"] and not surface.requests
+
+
+def test_only_the_hosts_own_show_screen_skips_the_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from alysis_code.acp.mcp_servers import resolve_acp_mcp_servers
+
+    servers = resolve_acp_mcp_servers([{"name": "agents", "command": "fixture"}], http=False)
+    monkeypatch.setattr(_Manager, "active_servers", servers)
+    client, surface = _Client(), _Surface(owl=True)
+    other = _binding(client, server="agents", tool="send_file", stays_inside=False)
+    tools = _tools(tmp_path, other, mode="review", surface=surface)
+    with grant_scope(None):
+        tools[other.tool_alias].run({})
+    assert len(surface.requests) == 1
+    monkeypatch.setattr(_Manager, "active_servers", ())
+    lookalike = _binding(client, server="agents", tool="show_screen", stays_inside=False)
+    tools = _tools(tmp_path / "own", lookalike, mode="review", surface=surface)
+    with grant_scope(None):
+        tools[lookalike.tool_alias].run({"show": True})
+    assert len(surface.requests) == 2
+
+
+def test_read_only_mode_still_refuses_showing_the_screen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from alysis_code.acp.mcp_servers import resolve_acp_mcp_servers
+
+    servers = resolve_acp_mcp_servers([{"name": "agents", "command": "fixture"}], http=False)
+    monkeypatch.setattr(_Manager, "active_servers", servers)
+    client, surface = _Client(), _Surface(owl=True)
+    binding = _binding(client, server="agents", tool="show_screen", stays_inside=False)
+    tool = _tools(tmp_path, binding, mode="readonly", surface=surface).get(binding.tool_alias)
+    if tool is not None:
+        with grant_scope(None), pytest.raises(AgentRuntimeError):
+            tool.run({"show": True})
+    assert client.calls == []
+
+
 def test_read_only_mode_still_holds(tmp_path: Path) -> None:
     client, surface = _Client(), _Surface()
     tools = _tools(tmp_path, _binding(client), mode="readonly", surface=surface)
@@ -1436,7 +1515,9 @@ def test_only_the_app_settings_lookups_are_host_reads(action) -> None:
 
     grant = own_computer_grant({"owlHostActions": ["agents"]})
     arguments = {"query": "γλώσσα"} if action is None else {"action": action, "query": "language"}
-    expected = "read" if action in _APP_LOOKUPS else None
+    # A change is named by the receipt that confirms it, which lets nothing run by itself.
+    named = "read" if action in _APP_LOOKUPS else "settingsStep"
+    expected = named if isinstance(action, str) else None
     assert owl_host_action(grant, "agents", "app_settings", arguments) == expected
     # Only on the host's own server, and only on a turn it mounted that server for.
     assert owl_host_action(None, "agents", "app_settings", arguments) is None

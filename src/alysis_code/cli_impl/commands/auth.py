@@ -14,7 +14,13 @@ from ...agent_runtimes.service import (
     runtime_connection_snapshot,
 )
 from ...auth_diagnostics import credential_backend_fields
-from ...config import AppConfig, ConfigError, config_transaction, load_config, save_config
+from ...config import (
+    AppConfig,
+    ConfigError,
+    config_transaction,
+    load_config,
+    save_config,
+)
 from ...profiles import (
     SUBSCRIPTION_SELECTION_REQUIRED_KEY,
     ProfileSpec,
@@ -26,6 +32,7 @@ from ...profiles import (
     update_active_profile_defaults,
 )
 from ...provider_auth import (
+    ProviderAccountMismatchError,
     ProviderAuthError,
     create_provider_auth,
     provider_auth_setup_options,
@@ -623,16 +630,31 @@ def auth_login(
             )
             if not status.connected:
                 raise ProviderAuthError(status.detail or "Authentication failed.")
-            used = _connect_direct_provider(cfg, resolved, adapter, use=use)
-            _patchable("save_config", save_config)(cfg)
-        except ProviderAuthError as exc:
+            # The account is connected from here on, so a model list that can't be read now must
+            # not report a failed sign-in: it is read again when a model is chosen.
+            models, models_error = _subscription_models(adapter)
+            # The browser can stay open for minutes while a setting changes elsewhere, so the
+            # saved config is read again and changed in one locked step.
+            with config_transaction(
+                loader=_patchable("load_config", load_config),
+                saver=_patchable("save_config", save_config),
+            ) as saved:
+                used = _connect_direct_provider(saved, resolved, adapter, models, use=use)
+        except (ConfigError, ProviderAuthError) as exc:
             console.print(f"[red]Authentication failed:[/red] {exc}")
+            if isinstance(exc, ProviderAccountMismatchError):
+                console.print(
+                    f"[dim]Run `alysis auth login {resolved} --switch-account` to use that "
+                    "account.[/dim]"
+                )
             raise typer.Exit(code=1) from exc
         console.print(f"[green]Connected:[/green] {status.account_label or resolved}")
         console.print(
             "[dim]Alysis Code stores refreshable credentials in its encrypted provider vault "
             "and keeps the native agent/TUI active.[/dim]"
         )
+        if models_error:
+            console.print(f"[yellow]Its models couldn't be loaded yet:[/yellow] {models_error}")
         if not used:
             console.print("Your model stays as it is. To use this account instead:")
         console.print(
@@ -766,8 +788,19 @@ def _active_auth_provider(cfg: AppConfig) -> str | None:
         return None
 
 
+def _subscription_models(adapter: object) -> tuple[Any, str]:
+    """The connected account's models, or None and the reason they couldn't be read."""
+    try:
+        models = adapter.list_models(refresh=True)  # type: ignore[attr-defined]
+    except ProviderAuthError as exc:
+        return None, str(exc)
+    if not models:
+        return None, "The connected account did not advertise any available models."
+    return models, ""
+
+
 def _connect_direct_provider(
-    cfg: AppConfig, provider_id: str, adapter: object, *, use: bool
+    cfg: AppConfig, provider_id: str, adapter: object, models: Any, *, use: bool
 ) -> bool:
     """Save a connected account's profile, and say whether it is what Alysis uses now.
 
@@ -778,18 +811,13 @@ def _connect_direct_provider(
 
     chosen = _active_auth_provider(cfg) != provider_id and ai_source_chosen(cfg)
     if use or not chosen:
-        _activate_direct_provider(cfg, provider_id, adapter)
+        _activate_direct_provider(cfg, provider_id, adapter, models)
         return True
     _save_direct_provider(cfg, provider_id, adapter)
     return False
 
 
-def _save_direct_provider(
-    cfg: AppConfig, provider_id: str, adapter: object
-) -> tuple[ProfileSpec, Any]:
-    models = adapter.list_models(refresh=True)  # type: ignore[attr-defined]
-    if not models:
-        raise ProviderAuthError("The connected account did not advertise any available models.")
+def _save_direct_provider(cfg: AppConfig, provider_id: str, adapter: object) -> ProfileSpec:
     existing_profile = get_profile(cfg, str(adapter.profile_name))  # type: ignore[attr-defined]
     preserve_existing = bool(
         existing_profile is not None and existing_profile.auth_provider == provider_id
@@ -816,11 +844,13 @@ def _save_direct_provider(
         cache_capability=(existing_profile.cache_capability if preserve_existing else None),
     )
     add_profile(cfg, profile, allow_auth_profile_update=True)
-    return profile, models
+    return profile
 
 
-def _activate_direct_provider(cfg: AppConfig, provider_id: str, adapter: object) -> None:
-    profile, models = _save_direct_provider(cfg, provider_id, adapter)
+def _activate_direct_provider(
+    cfg: AppConfig, provider_id: str, adapter: object, models: Any
+) -> None:
+    profile = _save_direct_provider(cfg, provider_id, adapter)
     set_active_profile(cfg, profile.name)
     cfg.execution.backend = "native"
     cfg.execution.runtime = None
@@ -833,7 +863,12 @@ def _activate_direct_provider(cfg: AppConfig, provider_id: str, adapter: object)
     confirmation_pending = str(
         cfg.extra_fields.get(SUBSCRIPTION_SELECTION_REQUIRED_KEY) or ""
     ).strip().lower() in {"true", provider_id}
-    selection_ready = subscription_selection_supported(profile, models) and not confirmation_pending
+    # Without the account's list, a model chosen earlier is kept as it is.
+    selection_ready = not confirmation_pending and (
+        bool(profile.default_model)
+        if models is None
+        else subscription_selection_supported(profile, models)
+    )
     cfg.extra_fields["onboarded"] = selection_ready
     cfg.extra_fields.pop("subscription_reconnect_required", None)
     if not selection_ready:
