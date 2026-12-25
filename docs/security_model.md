@@ -45,6 +45,13 @@ confusion, but they are not a substitute for reviewing changes before running th
   `agent/action_approval.py` still honors explicit deny rules, and the command denylist still
   blocks what it names. Tool admission, provider and operating-system constraints remain
   separate. Do not rely on a final confirmation for critical deletes in this mode.
+- In `fullaccess` with the sandbox off, the file tools reach files outside the workspace, as
+  commands there do, without a request. Alysis's own configuration and data, credential folders,
+  `.git` and agent settings folders and explicit deny rules stay closed to them. A role that may
+  write only some files, and `strict_under_full_access`, keep the workspace boundary. This holds for
+  every path a call names; a listing or search of an outside folder leaves the credential folders
+  below it out and says so. Commands are not held to it: without the sandbox they reach whatever
+  the person's own account reaches.
 
 The execution mode is the only approval authority: if the footer badge says `Ask first`, writes
 and shell commands stop and ask a person, and only `Ask if risky` lets the reviewer answer. In the

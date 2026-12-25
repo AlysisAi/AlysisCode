@@ -623,13 +623,15 @@ def run(
         # Names a background command reserved and no command holds any more
         # go before Git looks at the folder, or "add -A" would stage them.
         from .windows_mxc import _take_back_reservations
+        from .windows_mxc_reservations import ForegroundRecords
 
         _take_back_reservations(roots)
         global_directory = resources.enter_context(
             tempfile.TemporaryDirectory(prefix="alysis-git-preferences-")
         )
-        reservations = GitReservations()
-        resources.callback(reservations.close)
+        records = ForegroundRecords(roots)
+        reservations = GitReservations(on_made=records.remember)
+        resources.callback(lambda: records.close(reservations.close()))
         global_config = Path(global_directory) / "config"
         exclusions = Path(global_directory) / "exclude"
     except BaseException:

@@ -16,6 +16,9 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import Future
+from concurrent.futures import wait as wait_futures
+from contextvars import copy_context
 from typing import Any
 
 
@@ -250,3 +253,33 @@ def raise_if_cancelled(cancellation_token: Any | None) -> None:
     if callable(throw_if_cancelled):
         throw_if_cancelled("cancelled_by_user")
     raise KeyboardInterrupt("cancelled_by_user")
+
+
+# How often a stopped read is noticed. Tokens differ in what they can wait on; all can be asked.
+_READ_CANCELLATION_POLL_SECONDS = 0.05
+
+
+def run_interruptible_read[T](call: Callable[[], T], cancellation_token: Any | None) -> T:
+    """Run a blocking read so that a cancellation ends the wait at once.
+
+    For reads that change nothing and have their own time limit, such as fetching a page or a
+    web search: once cancelled the read is left to finish on its own, and its result is dropped.
+    """
+    if cancellation_token is None:
+        return call()
+    raise_if_cancelled(cancellation_token)
+    outcome: Future[T] = Future()
+
+    def run() -> None:
+        try:
+            outcome.set_result(call())
+        except BaseException as exc:  # noqa: BLE001 - raised again where the read was asked for
+            outcome.set_exception(exc)
+
+    context = copy_context()
+    threading.Thread(target=context.run, args=(run,), name="alysis-read", daemon=True).start()
+    while True:
+        # Not result(timeout=...): the read's own TimeoutError would look like this wait's.
+        if wait_futures([outcome], timeout=_READ_CANCELLATION_POLL_SECONDS).done:
+            return outcome.result()
+        raise_if_cancelled(cancellation_token)

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from ..agent.tool_definition import ToolDef
-from ..cancellation import EventCancellationToken
+from ..cancellation import CooperativeCancellationError, EventCancellationToken
 from ..config import _data_dir
 from ..owls_artifacts import (
     MAX_BYTES,
@@ -132,6 +132,8 @@ class OwlFileTools:
         self.inputs: dict[str, str | None] = {}
         self.verification_failures: dict[str, str] = {}
         self.images: dict[str, tuple[Path, str, int]] = {}
+        #: The pictures the person already has a card of, by output path: the card's receipt.
+        self.shown: dict[str, dict] = {}
 
     def begin(self, owl_id: str, meta: Any) -> None:
         self.cancelled = threading.Event()
@@ -179,6 +181,7 @@ class OwlFileTools:
         self.owl_id = None
         self.inputs.clear()
         self.images.clear()
+        self.shown.clear()
         self.verification_failures.clear()
 
     def context(self) -> str:
@@ -299,6 +302,37 @@ class OwlFileTools:
             path, digest, size = record["path"], record["sha256"], record["bytes"]
             self.images[path] = (root / path, digest, size)
 
+    def show_pictures(self, root: Path, result: dict, summary: object) -> list[dict]:
+        """Save each picture of an image step as a file of this owl's, for its card in the chat.
+
+        Returns the cards' receipts, and tells the model in ``result`` which pictures the person
+        sees and why another could not be shown."""
+        self.remember_images(root, result)
+        if self.owl_id is None:
+            return []
+        line = " ".join(summary.split())[:300].rstrip() if isinstance(summary, str) else ""
+        receipts, missing = [], []
+        for record in result.get("images", []):
+            path = record["path"]
+            name = Path(path).name
+            self.shown.pop(path, None)
+            try:
+                made = self._create({"name": name, "summary": line or name, "imageFrom": path})
+            except CooperativeCancellationError:
+                # The person stopped the turn: the loop ends it, with the pictures shown so far.
+                break
+            receipt = made.get("_owl_artifact")
+            if receipt is None:
+                missing.append(f"{path}: {made['error']}")
+            else:
+                self.shown[path] = receipt
+                receipts.append(receipt)
+        if receipts:
+            result["shown_in_chat"] = [receipt["name"] for receipt in receipts]
+        if missing:
+            result["not_shown_in_chat"] = missing
+        return receipts
+
     def _image_bytes(self, source: object) -> bytes | None:
         if source is None:
             return None
@@ -347,6 +381,18 @@ class OwlFileTools:
                 raise OutputError("This output was already assigned. Do not retry.")
             if name in self.verification_failures:
                 raise OutputError(self.verification_failures[name])
+            source = args.get("imageFrom")
+            card = self.shown.get(source) if isinstance(source, str) else None
+            if card is not None and args.get("replace") is not True:
+                if name in (card["name"], Path(source).name):
+                    # The same picture under the same name: the person has that card already.
+                    return {
+                        "saved": True,
+                        "verified": True,
+                        "name": card["name"],
+                        "summary": card["summary"],
+                        "already_in_chat": True,
+                    }
             receipt = create_output(
                 _data_dir() / "owl-outputs",
                 owl_id,
@@ -431,7 +477,8 @@ class OwlFileTools:
                 "For .csv pass rows. For .docx, .pdf, .md, .txt or source code pass text. "
                 "For source code and JSON pass the file contents without added Markdown fences. "
                 "For editable Word tables use Markdown pipe tables with a header and divider, at most 8 columns and 200 rows. "
-                "For a previously generated image, pass its output path as imageFrom and name a PNG, JPEG or WebP. "
+                "A picture you made in this request is in the chat already; only for another name or format "
+                "pass its output path as imageFrom and name a PNG, JPEG or WebP. "
                 "Fields not listed here are refused, never dropped. Give a one-line factual summary "
                 "of what was saved, in the person's language. Never include secrets. "
                 "Existing files get a new name by default. Use replace only when the person asks "

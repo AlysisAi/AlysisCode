@@ -4,6 +4,8 @@ import hashlib
 import os
 import posixpath
 import re
+import secrets
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -15,13 +17,14 @@ from ..diff_paths import iter_patch_paths, parse_diff_git_line
 from ..file_worker_confinement import empty_repository, worker_is_confined
 from ..git_safe import build_git_cmd, build_git_process_env
 from ..host_file_handles import open_host_file_read
-from .errors import GitDirectoryAccessError, GitError
+from .errors import GitDirectoryAccessError, GitError, GitTimeoutError
 from .fs import (
     FilePrecondition,
     FsError,
     StaleFileError,
     assert_file_precondition,
     capture_file_precondition,
+    patch_work_prefix,
 )
 
 
@@ -51,6 +54,7 @@ def _run_git(
     *,
     input_s: str | None = None,
     env: dict[str, str] | None = None,
+    errors: str = "replace",
 ) -> subprocess.CompletedProcess[str]:
     # Index writes (read-tree, add, apply --index) run hooks such as
     # post-index-change; the shared command turns the project's hooks off.
@@ -99,7 +103,7 @@ def _run_git(
             return subprocess.CompletedProcess(
                 completed.args,
                 completed.returncode,
-                completed.stdout.decode("utf-8", errors="replace"),
+                completed.stdout.decode("utf-8", errors=errors),
                 completed.stderr.decode("utf-8", errors="replace"),
             )
         return completed
@@ -107,7 +111,7 @@ def _run_git(
         detail = e.stderr or e.stdout or ""
         if isinstance(detail, bytes):
             detail = detail.decode("utf-8", errors="replace")
-        raise GitError(
+        raise GitTimeoutError(
             f"git command timed out after {_GIT_COMMAND_TIMEOUT_S}s"
             + (f": {detail.strip()[-2000:]}" if detail else "")
         ) from e
@@ -135,9 +139,10 @@ def _run_git_checked(
     args: list[str],
     input_s: str | None = None,
     env: dict[str, str] | None = None,
+    errors: str = "replace",
     fallback: str,
 ) -> subprocess.CompletedProcess[str]:
-    cp = _run_git(root, args, input_s=input_s, env=env)
+    cp = _run_git(root, args, input_s=input_s, env=env, errors=errors)
     if cp.returncode != 0:
         raise GitError(_normalize_git_error(cp.stderr, fallback=fallback))
     return cp
@@ -649,9 +654,13 @@ def _patch_with_worktree_endings(
             crlf.add(item.path)
     current = None
     in_hunk = False
-    output = []
-    for line in patch.splitlines(keepends=True):
-        if line.startswith("diff --git "):
+    output: list[str] = []
+    # Only a line feed ends a patch line, as git reads it: other separators are file text.
+    for line in re.findall(r"[^\n]*\n|[^\n]+", patch):
+        if in_hunk and current in crlf and line.startswith("\\") and output:
+            # "No newline at end of file": the line above it has no ending to convert.
+            output[-1] = output[-1].removesuffix("\r\n") + "\n"
+        elif line.startswith("diff --git "):
             current, _ = parse_diff_git_line(line)
             in_hunk = False
         elif not in_hunk and line.startswith("--- "):
@@ -665,20 +674,78 @@ def _patch_with_worktree_endings(
     return "".join(output)
 
 
+def _contents_after_patch(
+    root: Path, patch: str, env: dict[str, str], work: Path
+) -> dict[str, bytes | None] | None:
+    """Each file as Git will write it, or ``None`` when Git can't say that beforehand.
+
+    A path that is missing in the answer has no file afterwards.
+    """
+    index = work / "index-after"
+    shutil.copyfile(work / "index", index)
+    env = {**env, "GIT_INDEX_FILE": os.fspath(index)}
+    plain = ["-c", "core.autocrlf=false"]
+    fallback = "git apply preflight failed"
+    try:
+        _run_git_checked(
+            root=root,
+            args=[*plain, "apply", "--cached", "--whitespace=nowarn"],
+            input_s=patch,
+            env=env,
+            fallback=fallback,
+        )
+        listed = _run_git_checked(
+            root=root, args=["ls-files", "-s", "-z"], input_s="", env=env, fallback=fallback
+        ).stdout
+        objects = [entry.partition("\t") for entry in filter(None, listed.split("\0"))]
+        if any("\n" in path for _entry, _tab, path in objects):
+            return None
+        # With the line endings and filters that the folder's Git attributes ask for. Those
+        # change the size, so a mark that no file can hold tells one file from the next.
+        mark = f"alysis-{secrets.token_hex(16)}"
+        shown = _run_git_checked(
+            root=root,
+            args=[*plain, "cat-file", f"--batch={mark}", "--filters"],
+            input_s="".join(f"{entry.split()[1]} {path}\n" for entry, _tab, path in objects),
+            env=env,
+            errors="surrogateescape",
+            fallback=fallback,
+        ).stdout.encode("utf-8", errors="surrogateescape")
+        parts = shown.split(f"{mark}\n".encode())[1:]
+        if len(parts) != len(objects):
+            return None
+        contents: dict[str, bytes | None] = {
+            path: part.removesuffix(b"\n")
+            for (_entry, _tab, path), part in zip(objects, parts, strict=True)
+        }
+    except GitError:
+        return None  # then nothing that differs from the original is taken for Git's own
+    return contents
+
+
 def git_apply_patch(
     *, root: Path, patch: str, isolated_object_store: bool = False
 ) -> dict[str, Any]:
     normalized_patch = _normalize_patch_text(patch)
     _validate_patch_shape(normalized_patch)
+    from ..interrupted_writes import (
+        keep_originals,
+        patch_is_done,
+        remove_tree,
+        restore_patched_files,
+    )
+
     with _patch_lock(root):
         preconditions = _capture_patch_preconditions(root, normalized_patch)
         normalized_patch = _patch_with_worktree_endings(root, normalized_patch, preconditions)
         # A native container can replace TEMP with its private profile location,
         # which our filesystem policy does not grant. Keep contained scratch
         # objects inside the already writable workspace and clean them on exit.
-        with tempfile.TemporaryDirectory(
-            prefix="alysis-patch-index-", dir=root if isolated_object_store else None
-        ) as temporary:
+        temporary = tempfile.mkdtemp(
+            prefix=patch_work_prefix(), dir=root if isolated_object_store else None
+        )
+        waiting: list[str] = []  # originals that could not be put back; then their copies stay
+        try:
             patch_env = dict(os.environ)
             # Inside a repository's folder, Git counts a patch's names from the repository's top and
             # passes over any outside the folder without a word. This patch's names count from
@@ -743,6 +810,8 @@ def git_apply_patch(
             except GitError as e:
                 raise GitError(f"git apply preflight failed: {e}") from e
             _assert_patch_preconditions(root, preconditions)
+            after = _contents_after_patch(root, normalized_patch, patch_env, Path(temporary))
+            keep_originals(root, Path(temporary), preconditions, after)
             try:
                 # The private index records the exact whole-file preconditions.
                 # ``--index`` rechecks those blobs inside the mutating Git process,
@@ -755,9 +824,28 @@ def git_apply_patch(
                     fallback="git apply failed",
                 )
             except GitError as exc:
+                # Git was ended, or stopped by a full disk, while it may have been writing files.
+                waiting = [item.path for item in preconditions]  # until they are known to be back
+                waiting = restore_patched_files(root, Path(temporary)).waiting
+                if waiting:
+                    raise GitError(
+                        f"{exc}\nThese files could not be put back as they were. Their content "
+                        f"from before is in {temporary}: {', '.join(waiting)}"
+                    ) from exc
+                if isinstance(exc, GitTimeoutError):
+                    raise
                 # If another writer won after our final user-space check, surface
                 # the deterministic stale-file contract rather than a generic
                 # index mismatch.
-                _assert_patch_preconditions(root, preconditions)
+                if any(
+                    capture_file_precondition(root=root, path=item.path).content_sha256
+                    != item.content_sha256
+                    for item in preconditions
+                ):
+                    _assert_patch_preconditions(root, preconditions)
                 raise exc
+            patch_is_done(Path(temporary))
+        finally:
+            if not waiting:
+                remove_tree(Path(temporary))
     return {"applied": True}

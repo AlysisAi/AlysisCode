@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-import html
+import codecs
 import ipaddress
 import json
 import re
@@ -59,6 +59,8 @@ _DEFAULT_MAX_CHARS = 20_000
 _MAX_MAX_CHARS = 50_000
 _MAX_REDIRECTS = 5
 _DEFAULT_TIMEOUT_SECONDS = 10.0
+# A page that keeps arriving slowly is read for this long, then used as far as it came.
+_TOTAL_TIMEOUT_SECONDS = 60.0
 _MAX_RESPONSE_BYTES = 1_000_000
 _REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
 _HTML_CONTENT_TYPES = {"text/html", "application/xhtml+xml"}
@@ -91,27 +93,70 @@ _TEXT_HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 
-_TAG_BLOCK_RE = re.compile(r"(?is)<(script|style|noscript)\b.*?>.*?</\1>")
-_HEAD_BLOCK_RE = re.compile(r"(?is)<head\b.*?</head>")
-_TITLE_RE = re.compile(r"(?is)<title[^>]*>(.*?)</title>")
-# A tag ends at the first > outside its quoted attribute values (data attributes often
-# hold JSON or markup with > inside).
-_TAG_RE = re.compile(r"""(?is)<(?:[^>"']|"[^"]*"|'[^']*')+>""")
-_BREAK_TAG_RE = re.compile(r"(?is)<br\s*/?>")
-_BLOCK_CLOSE_TAG_RE = re.compile(
-    r"(?is)</(p|div|section|article|header|footer|aside|nav|h[1-6]|li|tr|td|th|"
-    r"table|blockquote|ul|ol)>"
+# Elements whose text is never page text.
+_UNREAD_TAGS = frozenset({"script", "style", "noscript", "template"})
+# What a <head> may hold: any other element is the page itself, even without a </head>.
+_HEAD_TAGS = frozenset({"title", "meta", "link", "base"}) | _UNREAD_TAGS
+# Elements that stand on their own lines.
+# These mark up words of a sentence, often a part of one, and leave its spacing alone. Others stay
+# apart from their surroundings: "10<sup>6</sup>" is not 106, and a span is often a layout box.
+_WORD_TAGS = frozenset(
+    "a abbr b bdi bdo big cite code del dfn em font i ins kbd mark nobr q s samp strike strong tt "
+    "u var wbr".split()
+)
+_BLOCK_TAGS = frozenset(
+    "p div section article header footer aside nav h1 h2 h3 h4 h5 h6 li tr td th "
+    "table blockquote ul ol dl dt dd hr figcaption main".split()
 )
 # Page furniture around the content: menus, banners, footers, side panels, search forms.
-_LANDMARK_BLOCK_RE = re.compile(r"(?is)<(nav|header|footer|aside|form)\b[^>]*>.*?</\1>")
-_MAIN_REGION_RE = re.compile(r"(?is)<(main|article)\b[^>]*>(.*)</\1>")
+_LANDMARK_TAGS = frozenset({"nav", "header", "footer", "aside", "form"})
+_MAIN_TAGS = frozenset({"main", "article"})
 _MAIN_REGION_MIN_CHARS = 200
-_ANCHOR_RE = re.compile(r"""(?is)<a\b((?:[^>"']|"[^"]*"|'[^']*')*)>(.*?)</a>""")
-_HREF_RE = re.compile(r"""(?is)\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""")
-_LABEL_ATTR_RE = re.compile(r"""(?is)\b(?:aria-label|title)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 _MAX_LINKS = 80
 _HTML_HINT_RE = re.compile(r"(?is)<!doctype\s+html|<html\b|<body\b|<head\b|<title\b")
-_CHARSET_RE = re.compile(r"charset=([^\s;]+)", re.IGNORECASE)
+_CHARSET_RE = re.compile(r"""charset\s*=\s*["']?([^\s;,"']+)""", re.IGNORECASE)
+# Where a document names its own encoding, for servers that don't: an HTML meta element or an
+# XML declaration, in the document's first bytes.
+_DECLARATION_BYTES = 4096
+_HTML_COMMENT_BYTES_RE = re.compile(rb"(?s)<!--.*?-->")
+_META_CHARSET_RE = re.compile(rb"""(?i)<meta\s[^>]*?charset\s*=\s*["']?\s*([\w:.+-]+)""")
+_XML_ENCODING_RE = re.compile(rb"""(?i)\A\s*<\?xml\s[^>]*?encoding\s*=\s*["']([\w:.+-]+)["']""")
+_BYTE_ORDER_MARKS = (
+    (codecs.BOM_UTF8, "utf-8"),
+    (codecs.BOM_UTF16_LE, "utf-16-le"),
+    (codecs.BOM_UTF16_BE, "utf-16-be"),
+)
+# On the web these labels mean the wider encoding that contains them, as the Encoding Standard
+# lists them (https://encoding.spec.whatwg.org/#names-and-labels): pages use its extra
+# characters under the older name. Names are as codecs.lookup() gives them, or the label itself
+# where Python has no such codec.
+_WEB_ENCODINGS = {
+    "ascii": "cp1252",
+    "iso8859-1": "cp1252",
+    "iso8859-9": "cp1254",
+    "iso8859-11": "cp874",
+    "tis-620": "cp874",
+    "gb2312": "gb18030",
+    "gbk": "gb18030",
+    "x-gbk": "gb18030",
+    "shift_jis": "cp932",
+    "x-sjis": "cp932",
+    "windows-31j": "cp932",
+    "euc_kr": "cp949",
+    "ks_c_5601-1987": "cp949",
+    "windows-949": "cp949",
+    "big5": "big5hkscs",
+    "x-x-big5": "big5hkscs",
+    "windows-874": "cp874",
+    "x-euc-jp": "euc_jp",
+    "x-cp1250": "cp1250",
+    "x-cp1251": "cp1251",
+    "x-cp1252": "cp1252",
+    "x-cp1253": "cp1253",
+    "x-mac-cyrillic": "mac_cyrillic",
+}
+# Bytes no text in an ASCII-compatible encoding holds (https://mimesniff.spec.whatwg.org/).
+_BINARY_BYTES = bytes([*range(0x00, 0x09), 0x0B, *range(0x0E, 0x1B), *range(0x1C, 0x20)])
 # Cloudflare interstitial wording. Trusted only on pages Cloudflare served:
 # ordinary maintenance pages also say "just a moment".
 _CLOUDFLARE_CHALLENGE_BODY_RE = re.compile(
@@ -178,99 +223,293 @@ def _normalize_content_type(raw: str) -> str:
 
 def _extract_charset(raw_content_type: str) -> str | None:
     match = _CHARSET_RE.search(str(raw_content_type or ""))
+    return match.group(1) if match is not None else None
+
+
+def _declared_charset(data: bytes) -> str | None:
+    """The encoding an HTML or XML document says it is written in."""
+    head = data[:_DECLARATION_BYTES]
+    match = _XML_ENCODING_RE.search(head) or _META_CHARSET_RE.search(
+        _HTML_COMMENT_BYTES_RE.sub(b" ", head)
+    )
     if match is None:
         return None
-    value = str(match.group(1) or "").strip().strip('"').strip("'")
-    return value or None
+    label = match.group(1).decode("ascii", errors="ignore")
+    # The declaration was readable as ASCII, so the document can't be in UTF-16.
+    return "utf-8" if label.lower().startswith("utf-16") else label
 
 
-def _decode_bytes(data: bytes, *, raw_content_type: str, fallback_encoding: str | None) -> str:
-    encoding = _extract_charset(raw_content_type) or (fallback_encoding or "").strip() or "utf-8"
+def _web_encoding(label: str) -> str:
+    """The Python codec for a web encoding label; UTF-8 for one nobody knows."""
+    label = label.strip().lower()
     try:
-        return data.decode(encoding, errors="replace")
+        label = codecs.lookup(label).name
     except LookupError:
+        pass
+    label = _WEB_ENCODINGS.get(label, label)
+    try:
+        # codecs also has transforms that decode no text, such as "base64".
+        "".encode(label)
+    except (LookupError, UnicodeError):
+        return "utf-8"
+    return label
+
+
+def _decode_bytes(data: bytes, *, raw_content_type: str) -> str:
+    """Decode a response as a browser does: a byte order mark, else what the server says, else
+    what the document says about itself, else UTF-8."""
+    for mark, encoding in _BYTE_ORDER_MARKS:
+        if data.startswith(mark):
+            return data[len(mark) :].decode(encoding, errors="replace")
+    label = _extract_charset(raw_content_type)
+    if label is None:
+        content_type = _normalize_content_type(raw_content_type)
+        if (
+            not content_type
+            or content_type in _HTML_CONTENT_TYPES
+            or _is_xml_content_type(content_type)
+        ):
+            label = _declared_charset(data)
+    try:
+        return data.decode(_web_encoding(label or "utf-8"), errors="replace")
+    except UnicodeError:  # a codec for names or numbers rather than text, such as "idna"
         return data.decode("utf-8", errors="replace")
 
 
 def _looks_binary(data: bytes) -> bool:
-    if not data:
+    if any(data.startswith(mark) for mark, _encoding in _BYTE_ORDER_MARKS):
         return False
-    if b"\x00" in data:
-        return True
     sample = data[:2048]
-    text_like = set(range(32, 127)) | {9, 10, 13}
-    non_text = sum(1 for byte in sample if byte not in text_like)
-    return (non_text / max(1, len(sample))) > 0.30
+    return len(sample.translate(None, _BINARY_BYTES)) != len(sample)
+
+
+def _is_garbled(text: str) -> bool:
+    """Whether text is mostly what no decoding could read: a file sent under a text type, a
+    compression this client doesn't know, or an old encoding that nothing names."""
+    sample = "".join(text[:20_000].split())
+    unread = sum(1 for char in sample if char == "\ufffd" or not (char >= " " and char != "\x7f"))
+    return unread * 10 > len(sample) * 3
 
 
 def _looks_like_html(text: str) -> bool:
     return _HTML_HINT_RE.search(text) is not None
 
 
-class _FragmentTarget(HTMLParser):
-    """Locate a section by its exact HTML id, falling back to a named anchor."""
+# One piece of a page, in order: a start tag, an end tag or text.
+_PagePart = tuple[str, str, list[tuple[str, str | None]]]
+_START, _END, _TEXT = "start", "end", "text"
 
-    def __init__(self, fragment: str):
+
+class _PageReader(HTMLParser):
+    """Split a page into its title and the tags and text of its body.
+
+    A tokenizer rather than patterns over the source: comments, quoted attribute values, a
+    bare ``<`` in a sentence and a script cut off by the reading limit all look like tags or
+    text to a pattern, which then drops real sentences or shows markup and code as text.
+    """
+
+    def __init__(self) -> None:
         super().__init__()
-        self.target = unquote(fragment)
-        self.by_id: tuple[int, int] | None = None
-        self.by_name: tuple[int, int] | None = None
+        self.title = ""
+        self.parts: list[_PagePart] = []
+        self._title_parts: list[str] | None = None
+        self._in_head = False
+        self._unread: list[str] = []
+        self._svg_depth = 0
 
-    def handle_starttag(self, tag, attrs):
-        if self.by_id is None and ("id", self.target) in attrs:
-            self.by_id = self.getpos()
-        if tag == "a" and self.by_name is None and ("name", self.target) in attrs:
-            self.by_name = self.getpos()
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._unread:
+            if tag in _UNREAD_TAGS:
+                self._unread.append(tag)
+            return
+        if tag == "head":
+            self._in_head = True
+            return
+        if tag in _UNREAD_TAGS:
+            self._unread.append(tag)
+            return
+        if tag == "title" and not self._svg_depth:
+            self._title_parts = []
+            return
+        if self._title_parts is not None:
+            return
+        if self._in_head:
+            if tag in _HEAD_TAGS:
+                return
+            self._in_head = False
+        if tag == "svg":
+            self._svg_depth += 1
+        self.parts.append((_START, tag, attrs))
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+        # In HTML the closing slash means nothing on an ordinary element; an SVG shape has it.
+        if self._svg_depth:
+            self.handle_endtag(tag)
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._unread:
+            if tag in self._unread:
+                while self._unread.pop() != tag:
+                    pass
+                self.parts.append((_TEXT, " ", []))
+            return
+        if tag == "title" and self._title_parts is not None:
+            text = _normalize_whitespace("".join(self._title_parts))
+            self._title_parts = None
+            self.title = self.title or text
+            return
+        if self._title_parts is not None:
+            return
+        if tag == "head":
+            self._in_head = False
+            return
+        if tag == "svg" and self._svg_depth:
+            self._svg_depth -= 1
+        self.parts.append((_END, tag, []))
+
+    def handle_data(self, data: str) -> None:
+        if self._title_parts is not None:
+            self._title_parts.append(data)
+        elif not self._unread and not self._in_head:
+            self.parts.append((_TEXT, data, []))
+
+    def close(self) -> None:
+        super().close()
+        if self._title_parts is not None:  # never closed: it is page text, not a title
+            self.parts.append((_TEXT, "".join(self._title_parts), []))
+            self._title_parts = None
 
 
-def _section_html(document: str, fragment: str) -> str | None:
-    source = _HEAD_BLOCK_RE.sub(" ", _TAG_BLOCK_RE.sub(" ", document))
-    parser = _FragmentTarget(fragment)
-    parser.feed(source)
-    parser.close()
-    position = parser.by_id or parser.by_name
-    if position is None:
+def _read_page(document: str) -> tuple[str, list[_PagePart]]:
+    reader = _PageReader()
+    reader.feed(document)
+    reader.close()
+    return reader.title, reader.parts
+
+
+def _parts_text(parts: list[_PagePart]) -> str:
+    """The readable text of page parts: a line per block, and preformatted text (code, tables
+    drawn in text) with its own spacing, which carries meaning there."""
+    lines: list[str] = []
+    buffer: list[str] = []
+    pre_depth = 0
+    after_tag = False
+
+    def flush(*, preformatted: bool) -> None:
+        text = "".join(buffer)
+        buffer.clear()
+        if preformatted:
+            block = [line.rstrip() for line in text.replace("\r\n", "\n").split("\n")]
+            while block and not block[0]:
+                block.pop(0)
+            while block and not block[-1]:
+                block.pop()
+            lines.extend(block)
+        else:
+            lines.extend(
+                line for line in (_normalize_whitespace(raw) for raw in text.splitlines()) if line
+            )
+
+    for kind, value, _attrs in parts:
+        beside_tag, after_tag = after_tag, kind != _TEXT
+        if kind == _TEXT:
+            buffer.append(value)
+        elif value == "pre":
+            if kind == _START:
+                if not pre_depth:
+                    flush(preformatted=False)
+                pre_depth += 1
+            elif pre_depth:
+                pre_depth -= 1
+                if not pre_depth:
+                    flush(preformatted=True)
+        elif value == "br" or (value in _BLOCK_TAGS and (kind == _END or not pre_depth)):
+            buffer.append("\n")
+        elif not pre_depth and (value not in _WORD_TAGS or (beside_tag and kind == _START)):
+            buffer.append(" ")
+    flush(preformatted=pre_depth > 0)
+    return "\n".join(lines)
+
+
+def _without_landmarks(parts: list[_PagePart]) -> list[_PagePart]:
+    """The parts without the page's furniture. A landmark that never ends is kept: nothing says
+    where it stops and the content starts."""
+    open_at: dict[str, list[int]] = {}
+    ends: dict[int, int] = {}
+    for index, (kind, tag, _attrs) in enumerate(parts):
+        if tag not in _LANDMARK_TAGS or kind == _TEXT:
+            continue
+        if kind == _START:
+            open_at.setdefault(tag, []).append(index)
+        elif open_at.get(tag):
+            ends[open_at[tag].pop()] = index
+    kept: list[_PagePart] = []
+    index = 0
+    while index < len(parts):
+        if index in ends:
+            index = ends[index] + 1
+            kept.append((_TEXT, " ", []))
+            continue
+        kept.append(parts[index])
+        index += 1
+    return kept
+
+
+def _main_region(parts: list[_PagePart]) -> list[_PagePart] | None:
+    """From the page's first main or article to the last end of one of its kind."""
+    start = next(
+        (i for i, (kind, tag, _) in enumerate(parts) if kind == _START and tag in _MAIN_TAGS),
+        None,
+    )
+    if start is None:
         return None
-    line, column = position
-    return source.split("\n", line - 1)[-1][column:]
+    tag = parts[start][1]
+    for index in range(len(parts) - 1, start, -1):
+        if parts[index][0] == _END and parts[index][1] == tag:
+            return parts[start:index]
+    return None
+
+
+def _section_parts(parts: list[_PagePart], fragment: str) -> list[_PagePart] | None:
+    """The parts from the section a link names: its exact HTML id, else a named anchor."""
+    target = unquote(fragment)
+    named: int | None = None
+    for index, (kind, tag, attrs) in enumerate(parts):
+        if kind != _START:
+            continue
+        if ("id", target) in attrs:
+            return parts[index:]
+        if named is None and tag == "a" and ("name", target) in attrs:
+            named = index
+    return None if named is None else parts[named:]
 
 
 def _extract_html_title_and_text(html_text: str, *, main_content: bool = False) -> tuple[str, str]:
-    title = ""
-    title_match = _TITLE_RE.search(html_text)
-    if title_match is not None:
-        raw_title = _TAG_RE.sub(" ", str(title_match.group(1) or ""))
-        title = _normalize_whitespace(html.unescape(raw_title))
+    title, parts = _read_page(html_text)
+    return title, _page_text(parts, main_content=main_content)
 
+
+def _page_text(parts: list[_PagePart], *, main_content: bool = False) -> str:
     if main_content:
         # The page's own content first: its main/article region when it has a real one,
         # otherwise the whole page without its menus, banners, footers and side panels.
-        stripped = _TAG_BLOCK_RE.sub(" ", html_text)
-        region = _MAIN_REGION_RE.search(stripped)
-        if region is not None:
-            _, region_text = _extract_html_title_and_text(region.group(2))
-            if len(region_text) >= _MAIN_REGION_MIN_CHARS:
-                return title, region_text
-        _, page_text = _extract_html_title_and_text(_LANDMARK_BLOCK_RE.sub(" ", stripped))
-        if len(page_text) >= _MAIN_REGION_MIN_CHARS:
-            return title, page_text
-
-    body = _TAG_BLOCK_RE.sub(" ", html_text)
-    body = _HEAD_BLOCK_RE.sub(" ", body)
-    body = _BREAK_TAG_RE.sub("\n", body)
-    body = _BLOCK_CLOSE_TAG_RE.sub("\n", body)
-    body = _TAG_RE.sub(" ", body)
-    body = html.unescape(body)
-
-    lines = [_normalize_whitespace(line) for line in body.splitlines()]
-    text = "\n".join(line for line in lines if line)
-    if not text:
-        text = _normalize_whitespace(body)
-    return title, text
+        region = _main_region(parts)
+        for candidate in (region, _without_landmarks(parts)):
+            text = _parts_text(candidate) if candidate is not None else ""
+            if len(text) >= _MAIN_REGION_MIN_CHARS:
+                return text
+    return _parts_text(parts)
 
 
 def _extract_links(
     html_text: str, base_url: str, *, limit: int = _MAX_LINKS
+) -> list[dict[str, str]]:
+    return _page_links(_read_page(html_text)[1], base_url, limit=limit)
+
+
+def _page_links(
+    parts: list[_PagePart], base_url: str, *, limit: int = _MAX_LINKS
 ) -> list[dict[str, str]]:
     """The page's links as text and absolute http(s) address, first occurrence, in page order.
 
@@ -278,29 +517,39 @@ def _extract_links(
     """
     links: list[dict[str, str]] = []
     seen: set[str] = set()
-    body = _TAG_BLOCK_RE.sub(" ", _HEAD_BLOCK_RE.sub(" ", html_text))
-    for match in _ANCHOR_RE.finditer(body):
-        attributes, inner = match.group(1), match.group(2)
-        href = _HREF_RE.search(attributes)
-        if href is None:
+    anchor: dict[str, str | None] | None = None
+    inner: list[str] = []
+    for kind, value, attrs in parts:
+        if kind == _TEXT:
+            if anchor is not None:
+                inner.append(value)
             continue
-        raw = html.unescape(next(group for group in href.groups() if group is not None)).strip()
+        if value != "a":
+            inner.append(" ")
+            continue
+        # A link ends at its end tag, or where the next one starts: links don't nest.
+        finished, text = anchor, _normalize_whitespace("".join(inner))
+        anchor = None
+        inner = []
+        if kind == _START:
+            anchor = {}
+            for name, attribute in attrs:
+                anchor.setdefault(name, attribute)
+        if finished is None:
+            continue
+        raw = (finished.get("href") or "").strip()
         if not raw or raw.startswith("#"):
             continue
         try:
             address = urljoin(base_url, raw).split("#", 1)[0]
+            scheme = urlsplit(address).scheme.lower()
         except ValueError:
             continue
-        if urlsplit(address).scheme.lower() not in ("http", "https") or address in seen:
+        if scheme not in ("http", "https") or address in seen:
             continue
-        text = _normalize_whitespace(html.unescape(_TAG_RE.sub(" ", inner)))
-        if not text:
-            label = _LABEL_ATTR_RE.search(attributes)
-            text = (
-                _normalize_whitespace(html.unescape(next((g for g in label.groups() if g), "")))
-                if label
-                else ""
-            )
+        text = text or _normalize_whitespace(
+            finished.get("aria-label") or finished.get("title") or ""
+        )
         if not text:
             continue
         seen.add(address)
@@ -314,36 +563,40 @@ _PDF_MAX_PAGES = 60
 
 
 def _pdf_text(body: bytes, *, truncated: bool) -> str:
-    """The text of a PDF's pages, in order, from its first pages."""
+    """The text of a PDF's pages, in order, from its first pages; it says when there are more."""
     if truncated:
         raise WebFetchError(
             "This PDF is larger than the reading limit, so its text could not be read.",
             recoverable=True,
         )
     try:
-        import pypdfium2 as pdfium
+        import pypdfium2  # noqa: F401
     except ImportError as e:  # the documents extra is not installed
         raise WebFetchError("Reading PDFs is not available here.", recoverable=True) from e
     from ..documents import PDFIUM_LOCK
+    from ..documents.pdf_reading import open_pdf, page_additions, page_text
 
     with PDFIUM_LOCK:
         try:
-            document = pdfium.PdfDocument(body)
+            document = open_pdf(body)
         except Exception as e:  # noqa: BLE001 - any parser failure is this file's problem
             raise WebFetchError("This PDF could not be opened.", recoverable=True) from e
         pages: list[str] = []
         try:
-            for index in range(min(len(document), _PDF_MAX_PAGES)):
+            count = len(document)
+            for index in range(min(count, _PDF_MAX_PAGES)):
                 page = document[index]
-                text_page = page.get_textpage()
                 try:
-                    pages.append(text_page.get_text_range())
+                    pages += [page_text(page), page_additions(document, page)]
                 finally:
-                    text_page.close()
                     page.close()
         finally:
             document.close()
-    return "\n\n".join(text.strip() for text in pages if text.strip())
+    text = "\n\n".join(text.strip() for text in pages if text.strip())
+    if text and count > _PDF_MAX_PAGES:
+        # First, so that a shortened result still says it.
+        return f"[Only the first {_PDF_MAX_PAGES} of this PDF's {count} pages are here.]\n\n{text}"
+    return text
 
 
 def _is_json_content_type(content_type: str) -> bool:
@@ -409,13 +662,14 @@ def _split_url(raw_url: str) -> tuple[str, Any]:
             "Unsupported URL scheme. Use an absolute http:// or https:// URL.",
             recoverable=True,
         )
-    if (
-        not split.hostname
-        or not valid_web_host(split.hostname)
-        or "\\" in url
-        or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url)
-    ):
+    if not split.hostname or not valid_web_host(split.hostname):
         raise WebFetchError("URL must include a valid host.", recoverable=True)
+    if "\\" in url or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url):
+        raise WebFetchError(
+            "The URL holds a space, a line break or a backslash. Write a space inside an address "
+            "as %20, and put nothing else beside the address.",
+            recoverable=True,
+        )
     if split.username is not None or split.password is not None:
         raise WebFetchError("Embedded URL credentials are not allowed.", recoverable=True)
     try:
@@ -484,6 +738,15 @@ def _resolve_host_addresses(host: str, port: int) -> list[str]:
     return addresses
 
 
+def _blocked_host_error(host: str, reason: str) -> WebFetchError:
+    # Refusing this address says nothing about the web: public pages stay readable, as after a
+    # redirect to such an address.
+    return WebFetchError(
+        f"Blocked URL host '{host}': {reason} web_fetch reads public web pages only.",
+        recoverable=True,
+    )
+
+
 def _validate_fetch_target(
     url: str, *, resolver: ResolverFn, proxy_may_resolve: bool = False
 ) -> None:
@@ -493,7 +756,7 @@ def _validate_fetch_target(
     host = str(split.hostname or "")
     host_normalized = host.rstrip(".").casefold()
     if host_normalized == "localhost" or host_normalized.endswith(".localhost"):
-        raise WebFetchError(f"Blocked URL host '{host}': localhost is not allowed.")
+        raise _blocked_host_error(host, "localhost is not allowed.")
 
     try:
         literal_ip = ipaddress.ip_address(host)
@@ -503,7 +766,7 @@ def _validate_fetch_target(
     if literal_ip is not None:
         reason = _blocked_ip_reason(literal_ip)
         if reason is not None:
-            raise WebFetchError(f"Blocked URL host '{host}': {reason} address is not allowed.")
+            raise _blocked_host_error(host, f"{reason} address is not allowed.")
         return
 
     if proxy_may_resolve and address_checking_proxy(_url) is not None:
@@ -528,9 +791,7 @@ def _validate_fetch_target(
 
     if blocked_entries:
         details = ", ".join(blocked_entries)
-        raise WebFetchError(
-            f"Blocked URL host '{host}': resolved to blocked/local address(es): {details}."
-        )
+        raise _blocked_host_error(host, f"resolved to blocked/local address(es): {details}.")
 
 
 _REMOTE_BLOCK_GUIDANCE = (
@@ -620,6 +881,9 @@ def _with_guidance(message: str, guidance: str) -> str:
     return message.rstrip().rstrip(".") + "." + guidance
 
 
+_EMPTY_PAGE_NOTE = "The page showed no readable text without its scripts; try another source."
+
+
 def web_fetch(
     *,
     url: str,
@@ -662,7 +926,6 @@ def web_fetch(
     raw_content_type = ""
     body = b""
     body_truncated = False
-    response_encoding: str | None = None
     response_headers: dict[str, str] = {}
 
     _validate_fetch_target(current_url, resolver=resolver, proxy_may_resolve=transport is None)
@@ -679,6 +942,7 @@ def web_fetch(
                 _transport=transport,  # type: ignore[arg-type]
                 _resolver=resolver,
                 truncate=True,
+                total_timeout=_TOTAL_TIMEOUT_SECONDS,
             )
         )
     except (httpx.InvalidURL, ValueError) as e:
@@ -720,15 +984,12 @@ def web_fetch(
     status_code = int(response.status_code)
     final_url = str(response.url)
     raw_content_type = str(response.headers.get("content-type") or "")
-    response_encoding = response.encoding
     response_headers = {str(key).lower(): str(value) for key, value in response.headers.items()}
     body = response.content
     body_truncated = bool(response.extensions.get("alysis_truncated"))
 
     content_type = _normalize_content_type(raw_content_type)
-    decoded = _decode_bytes(
-        body, raw_content_type=raw_content_type, fallback_encoding=response_encoding
-    )
+    decoded = _decode_bytes(body, raw_content_type=raw_content_type)
     # The site responded, so the web itself is reachable: an HTTP error status or
     # unusable payload is specific to this URL and the model can recover by
     # choosing a different source. Only genuine connectivity signals (DNS
@@ -749,9 +1010,9 @@ def web_fetch(
         )
 
     is_pdf = content_type == "application/pdf" or body[:5] == b"%PDF-"
-    if read_pdf and is_pdf:
+    if is_pdf:
         content_type = "application/pdf"
-    elif content_type and not _is_text_like_content_type(content_type):
+    if not (read_pdf and is_pdf) and content_type and not _is_text_like_content_type(content_type):
         raise WebFetchError(
             f"Unsupported content type for web_fetch: '{content_type}'. Only text-like responses "
             "are supported.",
@@ -773,19 +1034,20 @@ def web_fetch(
     elif content_type in _HTML_CONTENT_TYPES or (not content_type and _looks_like_html(decoded)):
         if not content_type:
             content_type = "text/html"
-        title, extracted = _extract_html_title_and_text(decoded, main_content=main_content)
+        title, page_parts = _read_page(decoded)
+        extracted = _page_text(page_parts, main_content=main_content)
         readable_content = extracted
         # Fragments stay local: the HTTP request and all address checks use the
         # document URL. Apply the character budget at the linked section.
         fragment = raw_input_url.partition("#")[2]
         if fragment:
-            section = _section_html(decoded, fragment)
+            section = _section_parts(page_parts, fragment)
             fragment_found = section is not None
             if section is not None:
-                _, readable_content = _extract_html_title_and_text(section)
+                readable_content = _page_text(section)
                 section_clipped = readable_content != extracted
         if include_links:
-            links = _extract_links(decoded, final_url or requested_url)
+            links = _page_links(page_parts, final_url or requested_url)
     elif _is_json_content_type(content_type):
         try:
             parsed_json = json.loads(decoded)
@@ -798,6 +1060,12 @@ def web_fetch(
             content_type = "text/plain"
         readable_content = decoded
 
+    if _is_garbled(readable_content):
+        raise WebFetchError(
+            "The site sent something that is not readable text, or text in an encoding it does not "
+            "name. Use a different source.",
+            recoverable=True,
+        )
     readable_content = readable_content.replace("\r\n", "\n").replace("\r", "\n")
     clipped_content, clipped = _clip_text(readable_content, max_chars=clipped_max_chars)
     truncated = bool(body_truncated or clipped or section_clipped)
@@ -812,6 +1080,7 @@ def web_fetch(
         "truncated": truncated,
         **({"fragment_found": fragment_found} if fragment_found is not None else {}),
         **({"links": links} if include_links else {}),
+        **({} if readable_content.strip() else {"note": _EMPTY_PAGE_NOTE}),
         "backend": "httpx",
         **(
             {"raw_input_url": raw_input_url}

@@ -9,13 +9,24 @@ Session grants and human-approved profiles live in protected host storage.
 A file tool's approved read of an outside folder is remembered for the rest of the
 user turn, for file-tool reads only. It is not a turn grant: commands inherit
 nothing from it and it never admits a write.
+
+In "Ask first" a new file outside the project is one question: the folder access and
+the file's text are the same call, so one card shows both. Deleting files there is one
+question too: the access card names each of them and says that it goes. Reading back
+exactly the file such a write left, unchanged, asks nothing: its text came from this chat.
+
+With Full access and no sandbox nothing is asked for or granted: a file tool works on an
+outside file as a command there does. Alysis's own data, credential folders, agent and
+repository metadata and deny rules stay closed to it.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
+import stat
 import sys
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
@@ -23,8 +34,9 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from ..command_deletes import MAX_LISTED
 from ..config import ConfigError
-from ..host_file_policy import HostFilePolicy
+from ..host_file_policy import HostFilePolicy, SecondPlaceError
 from ..macos_access import FileIdentity, environment_identity, environment_names, file_identity
 from ..macos_network import (
     SocketIdentity,
@@ -34,8 +46,9 @@ from ..macos_network import (
 )
 from ..project_folders import allowed_roots
 from ..sandbox_settings import ShellSandboxSettings
+from ..sensitive_paths import in_key_folder
 from ..surface import ApprovalRequest
-from ..tools.fs import classify_sensitive_path
+from ..tools.fs import FilePrecondition, FsError, capture_file_precondition, classify_sensitive_path
 from .errors import ApprovalDeclinedError
 from .sandbox_access_store import SandboxAccessStore
 
@@ -48,6 +61,123 @@ class SandboxAccessApproval(ApprovalRequest):
     # Host-validated identities, never model-supplied preview/metadata or bytes.
     authentication_files: tuple[FileIdentity, ...] = ()
 
+
+@dataclass(frozen=True, slots=True)
+class NewFile:
+    """A file that does not exist yet, as one fs_write call would create it."""
+
+    path: Path
+    folder: Path
+    content: str
+    diff: str
+
+    @property
+    def name_in_folder(self) -> str:
+        return self.path.relative_to(self.folder).as_posix()
+
+    def as_request(self) -> ApprovalRequest:
+        """The question this change would ask by itself."""
+        return ApprovalRequest(
+            kind="fs_write", reason="", preview=self.diff, files=[self.name_in_folder]
+        )
+
+    @classmethod
+    def proposed(cls, path: Path, folder: Path, content: Any) -> NewFile | None:
+        if (
+            not isinstance(content, str)
+            or not content
+            or path.resolve() != path
+            or os.path.lexists(path)
+            or not path.is_relative_to(folder)
+            or path == folder
+            or classify_sensitive_path(str(path)).sensitive
+        ):
+            return None
+        from .tools_assembly import _unified_diff
+
+        diff = _unified_diff("", content, path.relative_to(folder).as_posix())
+        return cls(path, folder, content, diff)
+
+
+def _state_on_disk(path: Path) -> tuple[int, ...] | None:
+    """What tells whether this is still the same, unchanged file; its content stays unread."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+@dataclass(frozen=True, slots=True)
+class DeletedFiles:
+    """Exactly the files one fs_delete call would delete, as they were when it was asked about."""
+
+    folder: Path
+    states: dict[Path, tuple[int, ...]]
+
+    def as_request(self) -> ApprovalRequest:
+        """The question this change would ask by itself."""
+        names = [path.relative_to(self.folder).as_posix() for path in self.states]
+        return ApprovalRequest(
+            kind="fs_delete", reason="", preview="Delete files\n" + "\n".join(names), files=names
+        )
+
+    def covers(self, paths: list[Path]) -> bool:
+        """Whether these are the same files, and nothing happened to them since."""
+        return set(paths) == set(self.states) and all(
+            _state_on_disk(path) == state for path, state in self.states.items()
+        )
+
+    @classmethod
+    def proposed(cls, named: list[Path], paths: list[Path], folder: Path) -> DeletedFiles | None:
+        states = {path: _state_on_disk(path) for path in paths}
+        if (
+            not states
+            # The card lists no more than these by name.
+            or len(states) > MAX_LISTED
+            or None in states.values()
+            or any(path.is_symlink() for path in named)
+            or any(classify_sensitive_path(str(path)).sensitive for path in states)
+            or not all(path.is_relative_to(folder) for path in states)
+        ):
+            return None
+        return cls(folder, {path: state for path, state in states.items() if state is not None})
+
+
+@dataclass(frozen=True, slots=True)
+class WrittenFile:
+    """What a file tool's write left on disk; any change makes it another file."""
+
+    folder: DirectoryIdentity
+    state: FilePrecondition
+
+    def unchanged(self) -> bool:
+        try:
+            self.folder.check()
+            return self.state == capture_file_precondition(
+                root=Path(self.folder.path), path=self.state.path
+            )
+        except (ConfigError, FsError, OSError):
+            return False
+
+
+_FILE_TOOL_PATHS = {
+    "fs_read": ("path",),
+    "fs_write": ("path",),
+    "fs_edit": ("path",),
+    "fs_delete": ("path",),
+    "fs_mkdir": ("path",),
+    "fs_move": ("source_path", "destination_path"),
+    "fs_copy": ("source_path", "destination_path"),
+    "fs_list": ("root_path",),
+    "search_rg": ("root_path",),
+    "symbol_search": ("root_path",),
+    "document_operation": ("source",),
+    "asset_view": ("path",),
+    "artifact_check": ("path",),
+}
 
 PERMISSIONS_SCHEMA = {
     "type": "object",
@@ -178,6 +308,15 @@ class DirectoryIdentity:
 
 
 @dataclass(frozen=True)
+class HostDirectoryIdentity(DirectoryIdentity):
+    """A folder a file tool works in with Full access, where no grant is made or kept."""
+
+    def check(self) -> None:
+        if host_directory_identity(self.path) != self:
+            raise ConfigError("The requested folder changed. No action ran; try again.")
+
+
+@dataclass(frozen=True)
 class ExecutionDirectoryIdentity:
     """Bind an existing cwd without admitting it as an additional permission root."""
 
@@ -249,6 +388,27 @@ def _reject_metadata_permission_root(path: Path) -> None:
 
 
 def directory_identity(value: str) -> DirectoryIdentity:
+    canonical = _ordinary_directory(value)
+    home = Path.home().resolve()
+    if canonical == Path(canonical.anchor) or home.is_relative_to(canonical):
+        raise ConfigError(
+            "Request a specific project/tool folder for file contents or edits, not an entire "
+            "drive, home or user tree. On macOS, discover directory names first with shell "
+            "tools without an additional read grant, then request the target folder."
+        )
+    info = canonical.stat()
+    return DirectoryIdentity(str(canonical), info.st_dev, info.st_ino)
+
+
+def host_directory_identity(value: str) -> HostDirectoryIdentity:
+    """As ``directory_identity``, also for the home folder or a drive: nothing is granted there."""
+
+    canonical = _ordinary_directory(value)
+    info = canonical.stat()
+    return HostDirectoryIdentity(str(canonical), info.st_dev, info.st_ino)
+
+
+def _ordinary_directory(value: str) -> Path:
     if not isinstance(value, str) or not value or len(value) > 32760 or "\0" in value:
         raise ConfigError("Sandbox permissions require an absolute existing folder.")
     path = Path(value)
@@ -268,19 +428,11 @@ def directory_identity(value: str) -> DirectoryIdentity:
         ):
             raise ConfigError("Sandbox permission folders cannot contain links or reparse points.")
     canonical = path.resolve(strict=True)
-    home = Path.home().resolve()
-    if canonical == Path(canonical.anchor) or home.is_relative_to(canonical):
-        raise ConfigError(
-            "Request a specific project/tool folder for file contents or edits, not an entire "
-            "drive, home or user tree. On macOS, discover directory names first with shell "
-            "tools without an additional read grant, then request the target folder."
-        )
     if classify_sensitive_path(str(canonical)).sensitive:
         raise ConfigError(
             "Credential and sensitive folders cannot receive automatic sandbox grants."
         )
-    info = canonical.stat()
-    return DirectoryIdentity(str(canonical), info.st_dev, info.st_ino)
+    return canonical
 
 
 class ScopedAccess:
@@ -296,16 +448,23 @@ class ScopedAccess:
         events_since: Callable | None = None,
         access_store: SandboxAccessStore | None = None,
         validate_reuse: Callable[[ApprovalRequest], None] | None = None,
+        asks_once_for: Callable[[ApprovalRequest, NewFile | DeletedFiles], bool] | None = None,
+        full_access: bool = False,
     ):
         self.root = root.resolve()
         self.settings = settings
         self.approve = approve
         self.enabled = enabled
+        # Full access without a sandbox: commands already reach the whole computer without
+        # asking, so the file tools need no grant either. Nothing is granted or remembered.
+        self.full_access = full_access
         self.policy = policy
         self.record = record
         self.events_since = events_since
         self.access_store = access_store
         self.validate_reuse = validate_reuse
+        # Whether one card may ask for the folder access and what the call does there together.
+        self.asks_once_for = asks_once_for
         self._cursor = 0
         self._generation = 0
         self._turn_grant: AccessGrant | None = None
@@ -313,6 +472,10 @@ class ScopedAccess:
         self._current_profile: tuple[str, dict] | None = None
         # Outside folders whose file-tool reads were approved in this user turn.
         self._turn_file_reads: tuple[DirectoryIdentity, ...] = ()
+        # Outside files that approved file-tool writes left in this user turn.
+        self._turn_written: dict[Path, WrittenFile] = {}
+        # What the last approval showed the call would do, until that call takes it.
+        self._approved_change: NewFile | DeletedFiles | None = None
 
     @staticmethod
     def _profile_fingerprint(payload: dict) -> str:
@@ -487,7 +650,7 @@ class ScopedAccess:
                             "retained_access": self._payload(grant),
                         }
                     ),
-                    metadata={"access": "write"},
+                    metadata={"access": "write", "tool": tool, "cwd": cwd or str(self.root)},
                 )
             )
         return grant
@@ -504,6 +667,7 @@ class ScopedAccess:
             self._turn_grant = None
             self._turn_profile = None
             self._turn_file_reads = ()
+            self._turn_written = {}
             self._generation += 1
             self.record(
                 "sandbox_access_revoked",
@@ -528,6 +692,7 @@ class ScopedAccess:
                 self._turn_grant = None
                 self._turn_profile = None
                 self._turn_file_reads = ()
+                self._turn_written = {}
                 self._generation += 1
         session_grant = None
         session_profile = None
@@ -561,6 +726,7 @@ class ScopedAccess:
             self._turn_grant = None
             self._turn_profile = None
             self._turn_file_reads = ()
+            self._turn_written = {}
             # Discard stale session authority so a subsequent request can recover.
             # Invalid profiles remain visible for explicit revocation/replacement.
             if self.access_store is not None:
@@ -568,6 +734,12 @@ class ScopedAccess:
             self._generation += 1
             raise
         return grant
+
+    def workspace_roots(self) -> tuple[str, ...]:
+        """The folders a command can start in with the access this conversation has now."""
+
+        settings = self._current().settings
+        return (*settings.additional_workspace_roots, *settings.additional_read_roots)
 
     def prepare(
         self,
@@ -578,6 +750,8 @@ class ScopedAccess:
         files: tuple[str, ...] = (),
         cwd: str | None = None,
         file_reads_for_turn: bool = False,
+        change: NewFile | DeletedFiles | None = None,
+        for_file_tool: bool = False,
     ) -> AccessGrant:
         # file_reads_for_turn is set by external_file_root only, never from model
         # arguments: the approval then also covers later file-tool reads under the
@@ -594,7 +768,13 @@ class ScopedAccess:
             raise ConfigError("Scoped access requests are unavailable in this execution context.")
         if not isinstance(proposal, dict) or set(proposal) - set(PERMISSIONS_SCHEMA["properties"]):
             raise ConfigError("Invalid scoped sandbox permission request.")
-        if not isinstance(command, str) or not command.strip() or len(command) > 3500:
+        # A file tool's own call is shown whole, however long the text it saves or the list of its
+        # files: it names one folder, and the reviewer passes what it can't take in to a person.
+        if (
+            not isinstance(command, str)
+            or not command.strip()
+            or (len(command) > 3500 and not for_file_tool)
+        ):
             raise ConfigError("Scoped access needs a bounded command that can be reviewed in full.")
         if self.settings.mode != "strict" or self.settings.filesystem_access != "workspace-write":
             raise ConfigError(
@@ -771,9 +951,22 @@ class ScopedAccess:
                 if self.policy is not None:
                     # Seatbelt checks every hardlink alias and resolved symlink
                     # under the final union of approved roots before execution.
-                    self.policy.guard_read(
-                        self.root, item.path, recursive=choice.backend != "seatbelt"
-                    )
+                    if choice.backend == "seatbelt":
+                        self.policy.guard_read(self.root, item.path)
+                    elif for_file_tool:
+                        # These tools check each file and link themselves. A command doesn't.
+                        self.policy.guard_folder(self.root, item.path)
+                    else:
+                        try:
+                            self.policy.guard_read(self.root, item.path, recursive=True)
+                        except SecondPlaceError as exc:
+                            raise SecondPlaceError(
+                                f"{exc} A command cannot be given {item.path}, because something "
+                                "in it also belongs to another place. The file tools can use it: "
+                                "fs_list lists its files, search_rg searches it, fs_read reads a "
+                                "file in it. A command that only lists names, also of folders, "
+                                "needs no permission: run it without permissions."
+                            ) from exc
                     if key == "write_folders":
                         self.policy.guard_write(self.root, item.path)
             folders[key] = identities
@@ -880,7 +1073,7 @@ class ScopedAccess:
             "files": files,
         }
         preview = json.dumps(details, ensure_ascii=False)
-        if len(preview) > 3500:
+        if len(preview) > 3500 and not for_file_tool:
             raise ConfigError(
                 "The access request is too large to review exactly. Request fewer folders."
             )
@@ -929,52 +1122,66 @@ class ScopedAccess:
         authentication_cwd = (
             ExecutionDirectoryIdentity.capture(cwd or str(self.root)) if authentication else None
         )
-        decision = self.approve(
-            SandboxAccessApproval(
-                kind="sandbox_access",
-                authentication=authentication,
-                authentication_files=read_files,
-                command=command,
-                reason="; ".join(summary) + ".",
-                preview=preview,
-                files=list(
-                    dict.fromkeys((*files, *reads, *writes, *(item.path for item in read_files)))
-                ),
-                metadata={
-                    "access": "control"
-                    if sockets
-                    or read_files
-                    or environment
-                    or save_as
-                    or proposal.get("github_auth")
+        request = SandboxAccessApproval(
+            kind="sandbox_access",
+            authentication=authentication,
+            authentication_files=read_files,
+            command=command,
+            reason="; ".join(summary) + ".",
+            preview=preview,
+            files=list(
+                dict.fromkeys((*files, *reads, *writes, *(item.path for item in read_files)))
+            ),
+            metadata={
+                "access": "control"
+                if sockets or read_files or environment or save_as or proposal.get("github_auth")
+                else (
+                    "write"
+                    if writes or proposal.get("git_metadata")
                     else (
-                        "write"
-                        if writes or proposal.get("git_metadata")
-                        else (
-                            "network"
-                            if admitted.network == "on" or proposal.get("local_preview")
-                            else "read"
-                        )
-                    ),
-                    "cwd": cwd or str(self.root),
-                    "scope": scope,
-                    **(
-                        {
-                            "allow_for_session_disabled": True,
-                            "mandatory_explicit_approval": True,
-                            "always_ask_person": True,
-                        }
-                        if read_files or environment or ssh_socket or proposal.get("github_auth")
-                        else {}
-                    ),
-                    **(
-                        {"mandatory_explicit_approval": True, "allow_for_session_disabled": True}
-                        if socket_values or private_endpoints or save_as is not None
-                        else {}
-                    ),
-                },
-            )
+                        "network"
+                        if admitted.network == "on" or proposal.get("local_preview")
+                        else "read"
+                    )
+                ),
+                "tool": tool,
+                **({"deleted_files": files} if tool == "fs_delete" else {}),
+                "cwd": cwd or str(self.root),
+                "scope": scope,
+                **(
+                    {
+                        "allow_for_session_disabled": True,
+                        "mandatory_explicit_approval": True,
+                        "always_ask_person": True,
+                    }
+                    if read_files or environment or ssh_socket or proposal.get("github_auth")
+                    else {}
+                ),
+                **(
+                    {"mandatory_explicit_approval": True, "allow_for_session_disabled": True}
+                    if socket_values or private_endpoints or save_as is not None
+                    else {}
+                ),
+            },
         )
+        asks_once = (
+            change is not None
+            and self.asks_once_for is not None
+            and self.asks_once_for(request, change)
+        )
+        if asks_once:
+            request = replace(
+                request, metadata={**request.metadata, "allow_for_session_disabled": True}
+            )
+        if asks_once and isinstance(change, NewFile):
+            request = replace(
+                request,
+                reason=f"Create a new file outside this task's folder: {change.path}; "
+                + request.reason,
+                # Plain text, so that the lines read as lines on every card.
+                preview=f"{change.diff}\n{json.dumps(details, ensure_ascii=False, indent=2)}",
+            )
+        decision = self.approve(request)
         if not decision.allow:
             raise ApprovalDeclinedError("sandbox_access")
         latest = self._current()
@@ -1009,6 +1216,8 @@ class ScopedAccess:
         )
         grant.check()
         self.record("sandbox_access_granted", details)
+        if asks_once:
+            self._approved_change = change
         saved_payload = None
         if save_as is not None:
             # Recreating the same name/permissions after revocation must not
@@ -1029,25 +1238,28 @@ class ScopedAccess:
             self._turn_profile = (save_as, saved_payload) if save_as else source_profile
         return grant
 
-    def external_file_root(self, name: str, args: dict[str, Any]) -> DirectoryIdentity | None:
-        fields = {
-            "fs_read": ("path",),
-            "fs_write": ("path",),
-            "fs_edit": ("path",),
-            "fs_delete": ("path",),
-            "fs_mkdir": ("path",),
-            "fs_move": ("source_path", "destination_path"),
-            "fs_copy": ("source_path", "destination_path"),
-            "fs_list": ("root_path",),
-            "search_rg": ("root_path",),
-            "symbol_search": ("root_path",),
-        }.get(name, ())
-        values = [args[key] for key in fields if isinstance(args.get(key), str) and args[key]]
+    def turn(self) -> int:
+        """Changes with every user message, and when retained access is taken back."""
+        try:
+            self._current()
+        except (ConfigError, OSError):
+            pass  # Stale access was dropped; the next request reports it.
+        return self._generation
+
+    def file_paths(self, name: str, args: dict[str, Any]) -> list[Path]:
+        """The paths a file tool call names."""
+        values = [
+            args[key]
+            for key in _FILE_TOOL_PATHS.get(name, ())
+            if isinstance(args.get(key), str) and args[key]
+        ]
         if name == "fs_delete" and isinstance(args.get("paths"), list):
             values.extend(value for value in args["paths"] if isinstance(value, str))
-        paths = [
-            Path(value) if Path(value).is_absolute() else self.root / value for value in values
-        ]
+        return [Path(value) if Path(value).is_absolute() else self.root / value for value in values]
+
+    def external_file_root(self, name: str, args: dict[str, Any]) -> DirectoryIdentity | None:
+        self._approved_change = None  # An answer counts for its own call only.
+        paths = self.file_paths(name, args)
         # Host-selected project folders are already authorized for this tool call.
         # Read the live scope here so detached folders require a new approval.
         roots = allowed_roots(self.root)
@@ -1056,7 +1268,7 @@ class ScopedAccess:
         ]
         if not external:
             return None
-        if (
+        if not self.full_access and (
             not self.enabled
             or self.settings.mode != "strict"
             or self.settings.filesystem_access != "workspace-write"
@@ -1071,17 +1283,55 @@ class ScopedAccess:
         for path in external:
             _reject_metadata_permission_root(path)
         resolved_paths = [path.resolve() for path in paths]
-        target = external[0].resolve() if sys.platform == "darwin" else external[0]
+        if self.full_access:
+            for path in external:
+                _reject_metadata_permission_root(path.resolve())
+                # Each named path, not only the folder they share.
+                if in_key_folder(path) or in_key_folder(path.resolve()):
+                    raise ConfigError(
+                        "Credential and sensitive folders stay closed to the file tools."
+                    )
+        target = (
+            external[0].resolve() if self.full_access or sys.platform == "darwin" else external[0]
+        )
         candidate = target if name in {"fs_list", "search_rg", "symbol_search"} else target.parent
+        if self.full_access and len(paths) > 1:
+            # A grant never widens to a common parent. Here none is made: the folder is only
+            # where the tool counts its names from.
+            with contextlib.suppress(ValueError):  # different drives
+                candidate = Path(os.path.commonpath([path.parent for path in resolved_paths]))
         while not candidate.exists() and candidate != candidate.parent:
             candidate = candidate.parent
-        identity = directory_identity(str(candidate))
+        identity = (host_directory_identity if self.full_access else directory_identity)(
+            str(candidate)
+        )
         candidate = Path(identity.path)
         if any(not path.resolve().is_relative_to(candidate) for path in paths):
             raise ConfigError(
-                "Cross-folder copy/move needs shell_run with the exact read/write folders requested."
+                "A copy or move between drives needs shell_run."
+                if self.full_access
+                else "Cross-folder copy/move needs shell_run with the exact read/write folders requested."
             )
-        read_only = name in {"fs_read", "fs_list", "search_rg", "symbol_search"}
+        # What is made from a document always goes into the workspace; its source is only read.
+        read_only = name in {
+            "fs_read",
+            "fs_list",
+            "search_rg",
+            "symbol_search",
+            "document_operation",
+            "asset_view",
+            "artifact_check",
+        }
+        if self.full_access:
+            self._check_full_access(name, paths, identity, read_only=read_only)
+            if [path.resolve() for path in paths] != resolved_paths:
+                raise ConfigError("The requested path changed. No action ran; try again.")
+            return identity
+        if self.policy is not None:
+            # The folder's other files are not looked at, so each named one is, also when a
+            # folder that was approved before covers it.
+            for path in external:
+                self.policy.guard_read(self.root, str(path))
         current = self._current()
         generation = self._generation
         granted = any(
@@ -1119,6 +1369,11 @@ class ScopedAccess:
                 raise ConfigError("Sandbox access changed during approval. Request access again.")
         elif not granted:
             remember = read_only and self.events_since is not None
+            change: NewFile | DeletedFiles | None = None
+            if name == "fs_write" and not os.path.lexists(paths[0]):
+                change = NewFile.proposed(resolved_paths[0], candidate, args.get("content"))
+            elif name == "fs_delete":
+                change = DeletedFiles.proposed(paths, resolved_paths, candidate)
             self.prepare(
                 {
                     "read_folders" if read_only else "write_folders": [str(candidate)],
@@ -1128,6 +1383,8 @@ class ScopedAccess:
                 tool=name,
                 files=tuple(str(p) for p in paths),
                 file_reads_for_turn=remember,
+                change=change,
+                for_file_tool=True,
             )
         if granted:
             self._reuse(
@@ -1146,6 +1403,92 @@ class ScopedAccess:
         if remember:
             self._turn_file_reads = tuple(dict.fromkeys((*self._turn_file_reads, identity)))
         return identity
+
+    def take_approved_change(self) -> NewFile | DeletedFiles | None:
+        """What the last approval showed; it answers for one call only."""
+        approved, self._approved_change = self._approved_change, None
+        return approved
+
+    def remember_written(self, folder: DirectoryIdentity, path: Path, content: Any) -> None:
+        """Keep what an approved write or edit left, if it is exactly what that call made."""
+        if self.events_since is None:
+            return
+        self._current()
+        path = path.resolve()
+        self._turn_written.pop(path, None)
+        if isinstance(content, str):
+            content = content.encode("utf-8")
+        if not isinstance(content, bytes):
+            return
+        if classify_sensitive_path(str(path)).sensitive:
+            return
+        try:
+            state = capture_file_precondition(
+                root=Path(folder.path), path=path.relative_to(folder.path).as_posix()
+            )
+        except (FsError, OSError, ValueError):
+            return
+        if state.content_sha256 == hashlib.sha256(content).hexdigest():
+            self._turn_written[path] = WrittenFile(folder, state)
+
+    def written_file(self, name: str, args: dict[str, Any]) -> WrittenFile | None:
+        """The file a call reads back, when it is exactly what this turn wrote."""
+        value = args.get("path")
+        if name != "fs_read" or not isinstance(value, str) or not value or not self.enabled:
+            return None
+        self._current()
+        path = Path(value) if Path(value).is_absolute() else self.root / value
+        written = self._turn_written.get(path.resolve())
+        if written is None or path.is_symlink():
+            return None
+        if self.validate_reuse is not None:
+            folder = written.folder.path
+            self.validate_reuse(
+                SandboxAccessApproval(
+                    kind="sandbox_access",
+                    reason="Reads back the file it just wrote",
+                    command=f"{name} {json.dumps({'path': value}, ensure_ascii=False)}",
+                    files=[str(path.resolve()), folder],
+                    preview=json.dumps({"tool": name, "read_files": [str(path.resolve())]}),
+                    metadata={"access": "read"},
+                )
+            )
+            self._current()
+            if self._turn_written.get(path.resolve()) is not written:
+                return None
+        if written.unchanged():
+            return written
+        self._turn_written.pop(path.resolve(), None)
+        return None
+
+    def _check_full_access(
+        self, name: str, paths: list[Path], identity: DirectoryIdentity, *, read_only: bool
+    ) -> None:
+        """What Full access leaves in force: Alysis's own data and the permission rules."""
+
+        searches = name in {"fs_list", "search_rg", "symbol_search"}
+        if self.policy is not None:
+            for path in paths:
+                if searches:  # The tool looks inside itself, and leaves links out.
+                    self.policy.guard_folder(self.root, str(path))
+                else:
+                    self.policy.guard_read(self.root, str(path))
+                if not read_only:
+                    self.policy.guard_write(self.root, str(path))
+        if self.validate_reuse is not None:
+            self.validate_reuse(
+                SandboxAccessApproval(
+                    kind="sandbox_access",
+                    reason="Uses a file outside the project",
+                    command=name,
+                    files=[*(str(path) for path in paths), identity.path],
+                    preview=json.dumps(
+                        {"tool": name, "files": [str(path) for path in paths]}, ensure_ascii=False
+                    ),
+                    metadata={"access": "read" if read_only else "write", "tool": name},
+                )
+            )
+        identity.check()
 
     def _remembered_file_read(self, candidate: Path) -> bool:
         for item in self._turn_file_reads:

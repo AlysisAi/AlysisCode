@@ -170,10 +170,18 @@ class _Prompt:
     attachment_history: str = ""
     model_wait: ModelWait = field(default_factory=ModelWait)
 
-    def rollback_stopped(self, engine: Any, turn_id: str) -> None:
+    def remove_turn(self, engine: Any) -> None:
+        """Take this turn's messages out of the live conversation."""
         if self.restore_fold is not None:
             self.restore_fold()
         del engine.messages[self.history_start :]
+        ledger = getattr(engine, "read_ledger", None)
+        if ledger is not None:
+            # What the turn read left with it, so the next one has to get the text again.
+            ledger.reset()
+
+    def rollback_stopped(self, engine: Any, turn_id: str) -> None:
+        self.remove_turn(engine)
         stopped = {"turn": turn_id, "text": self.stopped_text, "reference": ""}
         corrections = getattr(self, "read_corrections", ())
         if self.original_request or corrections:
@@ -2880,9 +2888,7 @@ class AcpAgent:
                     from ..agent.owl_source_content import owl_loop_note, owl_turn_request
 
                     request = owl_turn_request(engine.messages, owl.identity[0])
-                    if prompt.restore_fold is not None:
-                        prompt.restore_fold()
-                    del engine.messages[prompt.history_start :]
+                    prompt.remove_turn(engine)
                     if request is not None:
                         engine.messages.append(request)
                     engine.messages.append(owl_loop_note())

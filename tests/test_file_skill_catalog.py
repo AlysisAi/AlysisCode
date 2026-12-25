@@ -82,3 +82,5 @@ def test_crowded_skill_catalog_preserves_distinguishing_words(tmp_path):
         assert distinguishing in line
         body = read_skill_bundle_file(found.skills[name], "references/staging.md")["content"]
         assert "50 MiB" in body and "readonly" in body
+        # Where there is no such command, the page sends the model on instead of ending the task.
+        assert "has no command" in body and "unsupported platform" not in body

@@ -5,17 +5,30 @@ import ipaddress
 import json
 import re
 from collections.abc import Iterable
+from functools import lru_cache
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
+
+import regex
 
 # Brackets can be legitimate URL path/query characters, such as ?foo[bar]=1.
 # Surrounding wrapper brackets are removed later by context-aware cleanup.
-_URL_RE = re.compile(r"https?://[^\s<>{}\"]+", re.IGNORECASE)
 _URL_CANDIDATE_STOP_CHARS = set('<>{}"')
 _STRUCTURED_URL_FORBIDDEN_CHARS = set('<>{}"\\')
 _SIMPLE_TRAILING_URL_PUNCTUATION = ".,;:?"
 _TRAILING_URL_QUOTES = '"'
 _URL_QUOTE_WRAPPERS = {"'", '"'}
+# In a sentence these end an address, although an address may hold them: punctuation and brackets
+# of scripts written without spaces around them, quotation marks, and a separator in front of the
+# next address. The address as written, up to the next space, is kept as a second reading.
+_PROSE_URL_ENDS = "。、，；：？！｡､…،؛؟۔।॥“”„«»‹›「」『』（）【】《》〈〉〔〕［］｛｝｢｣"
+_PROSE_URL_RE = re.compile(
+    rf"https?://(?:(?![,;|]https?://)[^\s<>{{}}\"{_PROSE_URL_ENDS}])+", re.IGNORECASE
+)
+_PROSE_URL_REST_RE = re.compile(r"[^\s<>{}\"]{0,2000}")
+# The same at an address's end only: an apostrophe or middle dot can be part of a name. An
+# exclamation mark there is the address's own ("https://…/Yahoo!") unless it follows the host.
+_PROSE_TRAILING_CHARS = "’‘·\u200b\u200e\u200f\u2060\ufeff"
 _URL_WRAPPER_PAIRS = {
     "(": ")",
     "[": "]",
@@ -35,6 +48,7 @@ _TRUSTED_LOCAL_FILE = "trusted_local_file"
 _TRUSTED_TOOL_OUTPUT = "trusted_tool_output"
 _TRUSTED_DOMAIN_ALLOWLIST = "trusted_domain_allowlist"
 _MAX_PROVENANCE_NODES = 512
+_MAX_WRAPPER_LOOKBACK_CHARS = 1000
 _MAX_URLS_PER_EVENT = 24
 # A page or file read can be an index whose links are the way on (a documentation site's llms.txt
 # lists dozens of pages), so its links are kept up to this many, more than one event's other URLs.
@@ -165,7 +179,9 @@ def normalize_trusted_domain_entry(raw_entry: Any) -> str | None:
             return None
         text = f"https://{head}"
     try:
-        host = (urlsplit(text).hostname or "").strip().rstrip(".")
+        split = urlsplit(text)
+        _ = split.port  # "site:example.com" is no host with a port
+        host = (split.hostname or "").strip().rstrip(".")
     except ValueError:
         return None
     if not host or any(ch.isspace() for ch in host):
@@ -203,7 +219,9 @@ def build_web_fetch_recovery_search_query(raw_url: Any) -> str:
         return ""
     host = (split.hostname or "").rstrip(".").lower()
     path_terms = [
-        segment for segment in re.split(r"[^A-Za-z0-9]+", split.path or "") if len(segment) >= 2
+        segment
+        for segment in regex.split(r"[^\p{L}\p{M}\p{N}]+", unquote(split.path or ""))
+        if len(segment) >= 2
     ][:4]
     return " ".join([host, *path_terms]).strip()
 
@@ -275,6 +293,67 @@ def _equivalent_fetch_url_variants(normalized_url: str) -> set[str]:
         else:
             variants.add(urlunsplit((split.scheme, split.netloc, path + "/", "", "")))
     return {variant for variant in variants if normalize_web_url(variant) is not None}
+
+
+@lru_cache(maxsize=1024)
+def _ascii_host(host: str) -> str:
+    """A host name as a request sends it: an international name in its xn-- form."""
+    host = host.rstrip(".").lower()
+    if host.isascii():
+        return host
+    import httpx
+
+    try:
+        return httpx.URL(scheme="https", host=host).raw_host.decode("ascii")
+    except (httpx.InvalidURL, ValueError):
+        return host
+
+
+def normalize_search_domain(raw_domain: Any) -> str | None:
+    """The host in a domain given as a name, a wildcard or a whole address."""
+    host = _ascii_host(normalize_trusted_domain_entry(raw_domain) or "")
+    return host if host and valid_web_host(host) else None
+
+
+def url_in_domains(url: str, domains: Iterable[str] | None) -> bool:
+    """Whether a page is on one of these domains or below it. No domains means any page."""
+    if not domains:
+        return True
+    try:
+        host = _ascii_host(urlsplit(url).hostname or "")
+    except ValueError:
+        return False
+    names = {_ascii_host(str(domain or "").strip()) for domain in domains}
+    return any(name and (host == name or host.endswith(f".{name}")) for name in names)
+
+
+@lru_cache(maxsize=4096)
+def _address_identity(normalized_url: str) -> str:
+    """One spelling for an address however its letters are written: "wiki/Αθήνα" and
+    "wiki/%CE%91…", or an international host name and its xn-- form, are the same request."""
+    try:
+        split = urlsplit(normalized_url)
+        host = _ascii_host(split.hostname or "")
+        netloc = host if split.port is None else f"{host}:{split.port}"
+    except ValueError:
+        return normalized_url
+
+    def spelled(part: str) -> str:
+        def escape(match: re.Match[str]) -> str:
+            char = chr(int(match[1], 16))
+            return (
+                char if char.isascii() and (char.isalnum() or char in "-._~") else match[0].upper()
+            )
+
+        return quote(
+            re.sub(r"%([0-9A-Fa-f]{2})", escape, part), safe="%/:?#[]@!$&'()*+,;=", errors="replace"
+        )
+
+    return urlunsplit((split.scheme, netloc, spelled(split.path), spelled(split.query), ""))
+
+
+def same_web_address(first: str, second: str) -> bool:
+    return first == second or _address_identity(first) == _address_identity(second)
 
 
 def _same_origin_bounded_derivative(source_url: str, requested_url: str) -> bool:
@@ -366,18 +445,21 @@ def _strip_simple_trailing_url_punctuation(text: str) -> str:
 
 
 def _leading_url_wrapper_closer_budget(text: str, *, start: int) -> dict[str, int]:
+    """The brackets still open where an address starts, on its line: "(see https://…)"."""
     budget: dict[str, int] = {}
-    index = start - 1
-    while index >= 0:
-        ch = text[index]
-        if ch in _MARKDOWN_URL_WRAPPER_MARKERS:
-            index -= 1
+    line_start = max(text.rfind("\n", 0, start) + 1, start - _MAX_WRAPPER_LOOKBACK_CHARS)
+    closed: dict[str, int] = {}
+    for ch in reversed(text[line_start:start]):
+        if ch in _URL_CLOSING_WRAPPERS:
+            closed[ch] = closed.get(ch, 0) + 1
             continue
         closer = _URL_WRAPPER_PAIRS.get(ch)
         if closer is None or closer not in _URL_CLOSING_WRAPPERS:
-            break
-        budget[closer] = budget.get(closer, 0) + 1
-        index -= 1
+            continue
+        if closed.get(closer, 0) > 0:
+            closed[closer] -= 1
+        else:
+            budget[closer] = budget.get(closer, 0) + 1
     return budget
 
 
@@ -735,8 +817,35 @@ def _expand_markdown_wrapped_url_candidate(
     return text[expanded_start:end]
 
 
+def _strip_prose_url_end(
+    candidate: str,
+    trailing: str,
+    *,
+    closer_budget: dict[str, int],
+    quote_budget: dict[str, int],
+) -> str:
+    previous = None
+    while candidate != previous:
+        previous = candidate
+        if trailing:
+            candidate = candidate.rstrip(trailing)
+        if trailing and candidate.endswith("**"):
+            candidate = candidate.rstrip("*")
+        candidate = cleanup_public_web_url_candidate(
+            candidate, closer_budget=closer_budget, quote_budget=quote_budget
+        )
+    return candidate
+
+
 def extract_public_web_urls(text: Any) -> list[dict[str, str]]:
+    return [readings[0] for readings in _read_public_web_urls(text)]
+
+
+def _read_public_web_urls(text: Any) -> list[list[dict[str, str]]]:
+    """The addresses in a text, each with its other readings: punctuation at its end can be the
+    sentence's or its own ("https://…/wiki/名前。")."""
     body = str(text or "")
+    other_readings: dict[str, list[dict[str, str]]] = {}
     candidates: list[tuple[int, dict[str, str]]] = []
     markdown_target_spans: list[tuple[int, int]] = []
     for entry, span in _extract_markdown_autolink_web_urls(body):
@@ -746,34 +855,43 @@ def extract_public_web_urls(text: Any) -> list[dict[str, str]]:
         markdown_target_spans.append(span)
         candidates.append((span[0], entry))
 
-    for match in _URL_RE.finditer(body):
+    for match in _PROSE_URL_RE.finditer(body):
         if _span_overlaps(match.start(), match.end(), markdown_target_spans):
             continue
-        closer_budget = _leading_url_wrapper_closer_budget(body, start=match.start())
-        quote_budget = _leading_url_quote_wrapper_budget(body, start=match.start())
-        raw_candidate = _expand_markdown_wrapped_url_candidate(
-            body,
-            start=match.start(),
-            end=match.end(),
-            closer_budget=closer_budget,
-        )
-        raw = cleanup_public_web_url_candidate(
-            raw_candidate,
-            closer_budget=closer_budget,
-            quote_budget=quote_budget,
-        )
-        entry = _public_web_url_entry(raw)
-        if entry is not None:
-            candidates.append((match.start(), entry))
+        budgets = {
+            "closer_budget": _leading_url_wrapper_closer_budget(body, start=match.start()),
+            "quote_budget": _leading_url_quote_wrapper_budget(body, start=match.start()),
+        }
+        rest = _PROSE_URL_REST_RE.match(body, match.end())
+        readings: list[dict[str, str]] = []
+        for end, trailing in (
+            (match.end(), _PROSE_TRAILING_CHARS),
+            (rest.end() if rest is not None else match.end(), ""),
+        ):
+            raw = _strip_prose_url_end(
+                _expand_markdown_wrapped_url_candidate(
+                    body, start=match.start(), end=end, closer_budget=budgets["closer_budget"]
+                ),
+                trailing,
+                **budgets,
+            )
+            if raw.count("/") == 2:
+                raw = raw.rstrip("!")
+            entry = _public_web_url_entry(raw)
+            if entry is not None and entry not in readings:
+                readings.append(entry)
+        if readings:
+            candidates.append((match.start(), readings[0]))
+            other_readings.setdefault(readings[0]["normalized_url"], []).extend(readings[1:])
 
-    extracted: list[dict[str, str]] = []
+    extracted: list[list[dict[str, str]]] = []
     seen: set[str] = set()
     for _start, entry in sorted(candidates, key=lambda item: item[0]):
         normalized = entry["normalized_url"]
         if normalized in seen:
             continue
         seen.add(normalized)
-        extracted.append(entry)
+        extracted.append([entry, *other_readings.get(normalized, ())])
     return extracted
 
 
@@ -985,7 +1103,19 @@ class SessionWebResearchTracker:
         )
 
     def _classification_for_normalized_url(self, normalized: str) -> str | None:
-        for variant in _equivalent_fetch_url_variants(normalized):
+        variants = _equivalent_fetch_url_variants(normalized)
+        identities = {_address_identity(variant) for variant in variants}
+        known_urls = (
+            self._user_urls,
+            self._returned_source_urls,
+            self._canonical_redirect_urls,
+            self._search_mediated_urls,
+            self._provenance_nodes,
+        )
+        respelled = [
+            known for urls in known_urls for known in urls if _address_identity(known) in identities
+        ]
+        for variant in (*variants, *respelled):
             if variant in self._user_urls:
                 return _USER_PROVIDED
             if variant in self._returned_source_urls:
@@ -1223,7 +1353,8 @@ class SessionWebResearchTracker:
         if not body:
             return False
         changed = False
-        for entry in extract_public_web_urls(body[:_MAX_URL_TEXT_CHARS])[:_MAX_LINKS_PER_DOCUMENT]:
+        read = _read_public_web_urls(body[:_MAX_URL_TEXT_CHARS])[:_MAX_LINKS_PER_DOCUMENT]
+        for entry in (reading for readings in read for reading in readings):
             changed |= self._add_provenance_node(
                 raw_url=entry["url"],
                 provenance_classification=provenance_classification,
@@ -1289,8 +1420,20 @@ class SessionWebResearchTracker:
         if not isinstance(content, str):
             return False
         changed = False
-        for entry in extract_public_web_urls(content):
+        for entry, *other_readings in _read_public_web_urls(content):
             normalized = entry["normalized_url"]
+            for reading in other_readings:
+                changed |= self._add_provenance_node(
+                    raw_url=reading["url"],
+                    provenance_classification=_USER_PROVIDED,
+                    source_event_id=event_id,
+                    parent_url="",
+                    parent_source_event_id=None,
+                    discovery_mechanism="user_message_url",
+                    ts=ts,
+                    redirect_chain=(),
+                    security_validation_status="syntax_validated_fetch_revalidates_target",
+                )
             if normalized in self._user_urls:
                 continue
             self._user_urls[normalized] = {

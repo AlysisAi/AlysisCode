@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from ..approval_scope import SCOPE_EXACT_FILE_SET, exact_file_set_scope
+from ..command_deletes import command_deletes, files_deleted
+from ..shell_command_lexer import ShellDialect
 from ..surface import ApprovalDecision, ApprovalRequest, StandingApproval
 from ..surface.approval_text import approval_review_line
 from ..tools.fs import classify_sensitive_path
 from .errors import AgentRuntimeError, ApprovalDeclinedError, ApprovalReviewDeniedError
+
+# Kinds of approval that only read the files they name.
+FILE_READ_KINDS = frozenset(
+    {"fs_read", "fs_list", "asset_view", "artifact_check", "consumer_verification"}
+)
 
 
 def action_needs_person(request: ApprovalRequest, root: Path) -> bool:
@@ -58,6 +66,68 @@ def mcp_call_approval(decision: ApprovalDecision) -> str:
     return "automatic" if decision.status in AUTOMATIC_APPROVALS else "person"
 
 
+#: Tools whose command a shell runs. Other tools put their own arguments in ``command``.
+SHELL_TOOLS = frozenset({"shell_run", "shell_background", "verify_run"})
+
+
+def with_deletes(
+    request: ApprovalRequest,
+    *,
+    root: Path,
+    dialect: Callable[[str], ShellDialect],
+    commands: Sequence[str] | None = None,
+    may_look: Callable[[Path], bool] | None = None,
+) -> ApprovalRequest:
+    """``request`` saying also which files the action deletes, when it deletes any.
+
+    Access is approved together with the exact command it is for, so a request for a folder
+    must say this as well as a request for the command. A surface that knows the fields shows
+    ``metadata["deletes"]``; every other one shows the sentence in front of the reason.
+    """
+
+    access = request.kind == "sandbox_access"
+    tool = str(request.metadata.get("tool") or "") if access else request.kind
+    if tool == "fs_delete":
+        files = request.metadata.get("deleted_files") if access else request.files
+        found = files_deleted(files, root=root) if files else None
+    elif tool in SHELL_TOOLS and request.command:
+        found = command_deletes(
+            commands or request.command,
+            cwd=Path(str(request.metadata.get("cwd") or root)),
+            dialect=dialect(tool),
+            may_look=may_look,
+        )
+    else:
+        return request
+    if found is None:
+        return request
+    deletes = found.as_payload()
+    if request.kind == "fs_delete":  # its card is about nothing else
+        return replace(request, metadata={**request.metadata, "deletes": deletes})
+    sentence = found.sentence()
+    return replace(
+        request,
+        reason=f"{sentence} {request.reason}".rstrip(),
+        # The command is decided each time: what a pattern matches changes.
+        allow_for_session_scope=None,
+        metadata={**request.metadata, "deletes": {**deletes, "sentence": sentence}},
+    )
+
+
+def in_outside_folder(request: ApprovalRequest, folder: Path) -> ApprovalRequest:
+    """``request`` of a file tool working in ``folder``, outside the project, with full paths.
+
+    The tool names its files from there. Everyone after it counts names from the project, where
+    the same name is another file: a card, a "for this chat" answer and a rule must not mean that.
+    """
+
+    files = [str(folder / name) for name in request.files]
+    scope = request.allow_for_session_scope
+    if scope is not None and scope.get("type") == SCOPE_EXACT_FILE_SET:
+        scope = exact_file_set_scope(files, operation=str(scope.get("operation") or request.kind))
+    return replace(request, files=files, allow_for_session_scope=scope, outside_folder=str(folder))
+
+
 def decide_action_approval(
     request: ApprovalRequest,
     *,
@@ -70,6 +140,7 @@ def decide_action_approval(
     expiry_as_error: bool = True,
     requires_authorization: bool = True,
     operation_approved: bool = False,
+    workspace_root: Path | None = None,
 ) -> ApprovalDecision:
     """Reuse modes, standing rules and the existing reviewer; never grant a mode.
 
@@ -80,6 +151,9 @@ def decide_action_approval(
     and so says yes itself, as the desktop app does when its chat has Full access.
     Explicit deny rules, readonly admission and separate tool/provider/OS constraints
     remain restrictions, not confirmations this function can waive.
+
+    ``root`` is the folder the tool works in. ``workspace_root`` is the task's folder, when
+    that is another one: a file tool working in an outside folder it was admitted to.
     """
     from .scoped_access import SandboxAccessApproval
 
@@ -128,7 +202,11 @@ def decide_action_approval(
         if standing is not None and standing.outcome == "allow":
             return ApprovalDecision(allow=True, status="allowed_by_policy")
         if standing is None:
-            verdict = reviewer.review(request, workspace_root=root)
+            verdict = (
+                reviewer.review(request, workspace_root=root)
+                if workspace_root is None
+                else reviewer.review(request, workspace_root=workspace_root, inspection_root=root)
+            )
             if verdict.failure == "context_changed":
                 raise AgentRuntimeError(
                     verdict.error,
@@ -176,6 +254,7 @@ def decide_action_approval(
                         "risk": verdict.risk or "unknown",
                         "intent_level": verdict.user_authorization,
                         "failure": verdict.failure,
+                        "reason": verdict.reason or verdict.error,
                         **({"rule": rule} if (rule := getattr(verdict, "rule", "")) else {}),
                     },
                 },

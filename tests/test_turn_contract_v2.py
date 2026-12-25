@@ -36,12 +36,10 @@ from alysis_code.agent.turn_contract import (
     _turn_contract_v2_enabled,
     assess_expectations,
     build_advisory_completion_summary,
-    build_unconfirmed_expectations_marker,
     match_expectation_evidence,
     resolve_advisory_completion,
 )
 from alysis_code.agent.verification import (
-    HONEST_UNVERIFIED_FINALIZATION_MARKER,
     TurnExecutionState,
     _completion_gate_problems,
     _completion_gate_repair_stage,
@@ -754,31 +752,6 @@ def test_prompt_norms_identical_across_runtime_kinds(monkeypatch) -> None:
 # ---------------------------------------------------------------------------
 # Test 6: markers are visible and distinct
 # ---------------------------------------------------------------------------
-
-
-def test_unconfirmed_expectations_marker_visible_and_distinct() -> None:
-    marker = build_unconfirmed_expectations_marker(
-        ["add AMOUNT CATEGORY [--note TEXT]", "summary --month YYYY-MM"]
-    )
-    # The request's own words, never the internal expectation ids.
-    assert marker == (
-        "\n\n---\n⚠️ Not confirmed: “add AMOUNT CATEGORY [--note TEXT]”; "
-        "“summary --month YYYY-MM”. The request asked for these, and this turn did not show "
-        "them working."
-    )
-    assert "exp0" not in marker
-    assert marker != HONEST_UNVERIFIED_FINALIZATION_MARKER
-    assert "REGRESSIONS" not in marker
-
-
-def test_unconfirmed_expectations_marker_singular_long_and_empty() -> None:
-    single = build_unconfirmed_expectations_marker(["x" * 100])
-    assert "this turn did not show it working" in single
-    assert "“" + "x" * 79 + "…”" in single
-    assert build_unconfirmed_expectations_marker([]) == (
-        "\n\n---\n⚠️ Not confirmed: some things the request named were not shown "
-        "working in this turn."
-    )
 
 
 def test_advisory_completion_summary_format() -> None:

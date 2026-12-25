@@ -12,7 +12,12 @@ from alysis_code.agent.acceptance_contract import (
     finalize_acceptance_contract,
     invalidate_acceptance_evidence,
 )
-from alysis_code.agent.artifact_output_observation import ArtifactOutputObserver, observe_file
+from alysis_code.agent.artifact_output_observation import (
+    ArtifactOutputObserver,
+    DeferredOutputChecks,
+    ReviewedOutputAccess,
+    observe_file,
+)
 from alysis_code.agent.verification import TurnExecutionState
 
 
@@ -261,6 +266,34 @@ def test_stalled_metadata_is_bounded_reaped_and_revokes_success(tmp_path, monkey
     assert observer.current[str(output).replace("\\", "/")].state == "unavailable"
 
 
+def test_a_slow_start_on_a_busy_computer_is_not_taken_for_a_stuck_drive(tmp_path, monkeypatch):
+    """The look at a named file ended after 3 seconds, the start of its helper included, so on a
+    busy computer a saved file was missing from the command's result."""
+    import alysis_code.agent.artifact_output_observation as observation
+
+    target = tmp_path / "Αναφορά – 報告.docx"
+    target.write_bytes(b"saved")
+    real_popen = observation.subprocess.Popen
+    # Gets a little processor time again and again, as a program among many others does.
+    slow = (
+        "import runpy, sys, time\n"
+        "for _ in range(8):\n"
+        "    time.sleep(0.4)\n"
+        "    end = time.process_time() + 0.12\n"
+        "    while time.process_time() < end: pass\n"
+        "sys.argv = sys.argv[1:]\n"
+        "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+    )
+
+    def starts_slowly(command, **kwargs):
+        return real_popen([*command[:3], "-c", slow, *command[3:]], **kwargs)
+
+    monkeypatch.setattr(observation.subprocess, "Popen", starts_slowly)
+    seen = observation.FileMetadataReader().observe({str(target)})
+    assert seen[str(target)].state == "file"
+    assert seen[str(target)].stamp[2] == len(b"saved")
+
+
 def test_input_and_preserved_paths_are_not_enrolled(tmp_path):
     root = tmp_path / "workspace"
     root.mkdir()
@@ -458,16 +491,61 @@ def test_exact_metadata_approval_can_use_reviewer_but_cannot_grant_contents(tmp_
     )
     action = normalize_approval_action(request, project_root=root)
     assert action["access"] == "read" and action["risk_level"] == "unknown"
+    assert action["metadata_only"] is True
     # Untrusted metadata cannot promote a normal external reader into this host-only capability.
     ordinary = ApprovalRequest(
         kind="fs_read", reason="", preview="", files=[output], metadata={"metadata_only": True}
     )
     assert action_needs_person(ordinary, root)
+    assert "metadata_only" not in normalize_approval_action(ordinary, project_root=root)
+
+
+@pytest.mark.parametrize("decision", ["allow", "ask_person", "deny"])
+@pytest.mark.parametrize("instruction", ["Speichere in „{}“.", "Αποθήκευσέ το στο {}"])
+def test_the_reviewer_is_offered_no_look_at_a_named_file(tmp_path, decision, instruction):
+    """It can't read outside the project, and a failed look put a card before the person."""
+    from test_approval_review import _FakeClient, _reviewer, _Surface
+
+    from alysis_code.agent.tools_assembly import build_tools
+    from alysis_code.llm.types import LLMResponse, ToolCall
+
+    root = tmp_path / "project"
+    root.mkdir()
+    output = str(tmp_path / "Αναφορά – Größe.docx")
+    tools_offered = []
+
+    class LooksWhenItCan(_FakeClient):
+        def chat(self, **kwargs):
+            tools_offered.append(kwargs["tools"])
+            if kwargs["tools"]:
+                return LLMResponse(
+                    "", [ToolCall("look", "review_read_file", {"path": output})], raw={}
+                )
+            return super().chat(**kwargs)
+
+    reviewer, _, store = _reviewer(root, [], user_message=instruction.format(output))
+    client = reviewer._session.client = LooksWhenItCan([{"decision": decision}])
+    surface, captured = _Surface(allow=True), []
+    build_tools(
+        root=root,
+        console=None,
+        store=store,
+        mode="auto",
+        yes=False,
+        surface=surface,
+        approval_reviewer=reviewer,
+        artifact_output_access_sink=captured.append,
+    )
+    # The decision is the reviewer's as before: a person who wants to be asked still is.
+    assert captured[0](output, True) == (decision != "deny")
+    assert len(surface.requests) == (1 if decision == "ask_person" else 0)
+    assert tools_offered == [None]
+    assert "only the size and times of this exact file" in client.calls[0][0]["content"]
 
 
 @pytest.mark.parametrize("save", [True, False])
 @pytest.mark.parametrize("gate", [True, False])
-@pytest.mark.parametrize("location", ["external", "workspace", "workspace_relative"])
+@pytest.mark.parametrize("location", ["external", "waiting", "workspace", "workspace_relative"])
 def test_real_agent_loop_verifies_local_save_without_shell_evidence(
     tmp_path, save, gate, location, monkeypatch
 ):
@@ -508,7 +586,20 @@ def test_real_agent_loop_verifies_local_save_without_shell_evidence(
         session_log_dir_override=tmp_path / "sessions",
     )
 
+    asked = []
+    if location == "waiting":
+        # The check waits for a file tool or command. This tool is neither, and asks nobody
+        # about the file, so the check has to be asked for before the tool runs.
+        session.artifact_output_access = ReviewedOutputAccess(
+            lambda path, authorize: asked.append((path, authorize, output.exists())) or True,
+            lambda path: True,
+            DeferredOutputChecks(),
+        )
+
     def action(_args):
+        if location == "waiting":
+            # The contract spells the path its own way ("C:/..." on Windows): compare as paths.
+            assert [(Path(path), *rest) for path, *rest in asked] == [(output, True, False)]
         if save:
             output.write_bytes(b"synthetic saved document")
         return {"content": [{"type": "text", "text": "Saved successfully"}]}
@@ -583,8 +674,12 @@ def test_real_agent_loop_verifies_local_save_without_shell_evidence(
             state.acceptance_contract.generation,
         )
         if save:
-            assert "Not confirmed:" not in final
-        assert ("Not verified:" in final) != save
+            assert "Not confirmed" not in final and "Not verified" not in final
+        else:
+            # One line: what the request names, or the general one, never both.
+            named = final.count("Not confirmed in this turn")
+            assert named + final.count("Not verified:") == 1
+            assert (output.name in final) == bool(named)
         assert not state.touched_repo_paths
         if not save:
             assert session.last_turn_outcome["outcome"] == "completed_unverified"

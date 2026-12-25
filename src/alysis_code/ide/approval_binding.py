@@ -102,12 +102,7 @@ def normalize_approval_action(
     metadata = metadata if isinstance(metadata, dict) else {}
     cwd_raw = metadata.get("cwd") or metadata.get("working_directory") or root
     cwd = _canonical_path(cwd_raw, base=root)
-    ordered_files = [
-        _canonical_path(value, base=root)
-        for value in getattr(request, "files", ())
-        if str(value).strip()
-    ]
-    ordered_files = list(dict.fromkeys(ordered_files))
+    ordered_files = approval_file_paths(getattr(request, "files", ()), project_root=root)
     files = sorted(ordered_files)
     destructive = approval_request_is_destructive(request)
     action: dict[str, Any] = {
@@ -128,7 +123,8 @@ def normalize_approval_action(
     if isinstance(request, ManagedBrowserApproval) and request.display_origin:
         action["url"] = request.display_origin
     if isinstance(request, FileMetadataApproval):
-        action["access"] = "read"
+        # Whether the file is there, its size and its times: never what is in it.
+        action["metadata_only"] = True
         action["risk_level"] = "unknown"
     if kind == "sandbox_access":
         from ..agent.scoped_access import SandboxAccessApproval
@@ -143,12 +139,22 @@ def normalize_approval_action(
             "control",
         }:
             action["access"] = metadata["access"]
+    if isinstance(metadata.get("deletes"), dict):
+        # What the engine found that the action deletes (command_deletes).
+        action["deletes"] = metadata["deletes"]
     assessment = metadata.get("approval_review")
     if isinstance(assessment, dict):
         if assessment.get("risk") in {"low", "medium", "high", "critical", "unknown"}:
             action["risk_level"] = assessment["risk"]
         if assessment.get("intent_level") in {"low", "medium", "high", "unknown"}:
             action["intent_level"] = assessment["intent_level"]
+        if isinstance(assessment.get("reason"), str) and isinstance(assessment.get("failure"), str):
+            # The automatic check left it to the person. Its text ends the request's reason; an
+            # app that says it itself knows from ``failure`` why there is no assessment.
+            action["review"] = {
+                "failure": assessment["failure"],
+                "reason": _normalized_text(assessment["reason"]),
+            }
     if isinstance(metadata.get("host_action"), str):
         # Main's negotiated descriptor describes the remote effect, independently
         # of the generic MCP transport kind. Include the safe scope in the hash.
@@ -240,6 +246,14 @@ def runtime_instance_fingerprint(instance_id: str, *, version: str) -> str:
     )
 
 
+def approval_file_paths(files: Any, *, project_root: str | Path) -> list[str]:
+    """The full paths of a request's files, in their order; a name alone is the project's."""
+
+    root = _canonical_path(project_root, base=None)
+    paths = [_canonical_path(value, base=root) for value in files or () if str(value).strip()]
+    return list(dict.fromkeys(paths))
+
+
 def _canonical_path(value: Any, *, base: str | None) -> str:
     text = _normalized_text(value)
     candidate = Path(text)
@@ -293,9 +307,13 @@ def _tool_identity(metadata: dict[str, Any]) -> dict[str, str]:
 
 
 def _access_for_kind(kind: str) -> str:
+    from ..agent.action_approval import FILE_READ_KINDS
+
+    if kind in FILE_READ_KINDS:
+        return "read"
     if kind == "fs_delete" or "delete" in kind:
         return "delete"
-    if kind.startswith("fs_") or kind in {"git_apply_patch"}:
+    if kind.startswith("fs_") or kind in {"git_apply_patch", "image_generate"}:
         return "write"
     if kind.startswith(("shell_", "verify_", "custom_tool_run", "mcp_tool_run")):
         return "execute"

@@ -606,6 +606,45 @@ def summarize(xml: bytes, *, ranges: bool = False) -> dict:
     }
 
 
+def text_lines(xml: bytes) -> list[str]:
+    """A chart as readable lines: its kind and title, then a row per category (or x value)
+    with each series' saved values, separated by tabs."""
+    root = ET.fromstring(xml)
+    shown = summarize(xml)
+    kinds = shown["chart"] if isinstance(shown["chart"], str) else ", ".join(shown["chart"])
+    columns, labels = [], {}
+    for item in list(root.iter(f"{{{C}}}ser"))[:MAX_SERIES]:
+        categories = item.find(f"{{{C}}}cat")
+        if categories is None:
+            categories = item.find(f"{{{C}}}xVal")
+        values = item.find(f"{{{C}}}val")
+        if values is None:
+            values = item.find(f"{{{C}}}yVal")
+        for index, label in _saved_points(categories).items():
+            labels.setdefault(index, label)
+        columns.append((_texts(item.find(f"{{{C}}}tx")), _saved_points(values)))
+    lines = [f"[Chart: {kinds}]" + (f" {shown['title']}" if shown["title"] else "")]
+    points = sorted(set(labels).union(*(values for _, values in columns)))
+    if points:
+        lines.append("\t".join(["", *(name for name, _ in columns)]))
+    for index in points[:MAX_POINTS]:
+        row = [labels.get(index, str(index + 1)), *(values.get(index, "") for _, values in columns)]
+        lines.append("\t".join(row))
+    if len(points) > MAX_POINTS:
+        lines.append(f"[{len(points) - MAX_POINTS} more points are not shown.]")
+    return lines
+
+
+def _saved_points(element) -> dict[int, str]:
+    """Point index to saved text; a category with several levels joins them."""
+    points: dict[int, list[str]] = {}
+    for point in element.iter(f"{{{C}}}pt") if element is not None else ():
+        value = point.findtext(f"{{{C}}}v")
+        if value and str(point.get("idx", "")).isdigit():
+            points.setdefault(int(point.get("idx")), []).append(" ".join(value.split()))
+    return {index: " / ".join(reversed(texts)) for index, texts in points.items()}
+
+
 def _relationships(archive: zipfile.ZipFile, part: str) -> list[tuple[str, str, str]]:
     """(id, type, target part) of a part's internal relationships."""
     folder, name = posixpath.split(part)

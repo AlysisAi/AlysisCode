@@ -421,3 +421,12 @@ def test_worker_command_survives_quotes_and_spaces_in_the_package_folder(monkeyp
     namespace: dict = {}
     exec(code.split("; spec =")[0], namespace)
     assert namespace["package"] == str(Path(folder).resolve())
+
+
+def test_an_unknown_argument_is_named_with_the_ones_that_work(tmp_path: Path) -> None:
+    from alysis_code.host_read_worker import execute
+
+    with pytest.raises(
+        ValueError, match=r"Unsupported argument: φάκελος\. fs_list accepts:.*root_path"
+    ):
+        execute("fs_list", {"φάκελος": "."}, tmp_path)

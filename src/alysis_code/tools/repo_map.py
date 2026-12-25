@@ -2,21 +2,25 @@ from __future__ import annotations
 
 import ast
 import os
+import posixpath
 import re
-import subprocess
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from ..command_text import command_text
 from ..file_classification import BROAD_SOURCE_EXTENSIONS, CODE_SCAN_SKIP_DIR_NAMES
-from ..git_safe import build_git_cmd, build_git_process_env
 from ..repo_scan import scan_workspace
 from ..workspace_context import resolve_workspace_context
 from .symbols import SymbolSearchError, symbol_search
-from .test_discovery import test_discover
+from .test_discovery import _git_changed_paths, test_discover
 
 _MAX_FILE_BYTES = 512 * 1024
 _MAX_SCAN_FILES = 900
+_TS_SOURCES = {
+    ".js": (".ts", ".tsx"),
+    ".jsx": (".tsx",),
+    ".mjs": (".mts",),
+    ".cjs": (".cts",),
+}
 _GIT_TIMEOUT_S = 2.0
 _IMPORT_RE = re.compile(
     r"""(?:import\s+[^'"]+\s+from\s+|export\s+[^'"]+\s+from\s+|require\()\s*['"]([^'"]+)['"]"""
@@ -225,26 +229,6 @@ def _normalized_input_paths(*, root: Path, paths: list[str]) -> list[str]:
     return _dedupe(normalized)
 
 
-def _git_changed_paths(root: Path) -> list[str]:
-    # A diff can rewrite the index, which runs the project's hooks.
-    command = build_git_cmd(root, ["diff", "--name-only", "HEAD", "--"])
-    try:
-        cp = subprocess.run(
-            command,
-            cwd=root,
-            capture_output=True,
-            env=build_git_process_env(),
-            **command_text(),
-            timeout=_GIT_TIMEOUT_S,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return []
-    if cp.returncode != 0:
-        return []
-    return _dedupe([line.strip() for line in cp.stdout.splitlines() if line.strip()])
-
-
 def _symbol_matches(root: Path, symbols: list[str], *, safe_max: int) -> list[dict[str, Any]]:
     matches: list[dict[str, Any]] = []
     for symbol in symbols:
@@ -391,20 +375,20 @@ def _js_ts_imports(*, root: Path, rel_path: str, text: str) -> list[tuple[str, s
 
 
 def _resolve_relative_js_import(*, root: Path, rel_path: str, spec: str) -> str | None:
-    base = PurePosixPath(rel_path).parent
-    raw = (base / spec).as_posix()
-    candidates: list[str] = []
-    candidate_path = PurePosixPath(raw)
-    if candidate_path.suffix:
-        candidates.append(candidate_path.as_posix())
-    else:
-        for ext in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"):
-            candidates.append(candidate_path.with_suffix(ext).as_posix())
-        for ext in (".ts", ".tsx", ".js", ".jsx"):
-            candidates.append((candidate_path / f"index{ext}").as_posix())
+    target = PurePosixPath(posixpath.normpath((PurePosixPath(rel_path).parent / spec).as_posix()))
+    if target.parts[:1] == ("..",):
+        return None
+    candidates = [target]
+    if target.name:
+        # TypeScript names the compiled file: "./b.js" is b.ts here.
+        candidates.extend(target.with_suffix(ext) for ext in _TS_SOURCES.get(target.suffix, ()))
+        # Also for a name that has a dot of its own: "./user.service" is user.service.ts.
+        extensions = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+        candidates.extend(target.with_name(target.name + ext) for ext in extensions)
+    candidates.extend(target / f"index{ext}" for ext in (".ts", ".tsx", ".js", ".jsx"))
     for candidate in candidates:
         if (root / candidate).is_file():
-            return candidate
+            return candidate.as_posix()
     return None
 
 

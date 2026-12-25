@@ -158,7 +158,7 @@ def analyze_tool_schema_budget(
 
 def tool_schema_signature(tool_list: list[dict[str, Any]] | None) -> str:
     payload = _stable_json([tool for tool in (tool_list or []) if isinstance(tool, dict)])
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(payload.encode("utf-8", errors="surrogatepass")).hexdigest()[:16]
 
 
 def compact_custom_mcp_tool_parameters(

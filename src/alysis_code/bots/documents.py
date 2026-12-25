@@ -20,8 +20,11 @@ from datetime import date, datetime, time, timedelta
 from xml.etree import ElementTree
 
 from ..documents import PDFIUM_LOCK
+from ..documents.pdf_reading import open_pdf, page_additions, page_text
+from ..office import charts
 from ..office.slide_links import annotated_frame, shape_url
-from ..office.word_links import HYPERLINK_REL, annotated_paragraph
+from ..office.strict import transitional
+from ..office.word_links import HYPERLINK_REL, NOTE_REFERENCES, annotated_paragraph
 from .browser_images import MAX_IMAGE_BYTES, FileImageResult, file_image
 
 # Enough of a file's start to recognise every kind below.
@@ -409,7 +412,7 @@ def _pdfium():
 
 def _open_pdf(pdfium, data: bytes):
     try:
-        return pdfium.PdfDocument(data)
+        return open_pdf(data)
     except pdfium.PdfiumError as error:
         protected = getattr(error, "err_code", None) in (
             pdfium.raw.FPDF_ERR_PASSWORD,
@@ -432,14 +435,13 @@ def pdf_text(data: bytes, offset: int, length: int) -> tuple[TextWindow, int]:
                 for index in range(count):
                     page = pdf[index]
                     try:
-                        textpage = page.get_textpage()
-                        try:
-                            text = clean(textpage.get_text_range()).strip()
-                        finally:
-                            textpage.close()
+                        text = clean(page_text(page)).strip()
+                        added = clean(page_additions(pdf, page)).strip()
                     finally:
                         page.close()
                     block = f"--- Page {index + 1} of {count} ---\n{text or NO_TEXT_PAGE}\n\n"
+                    if added:
+                        block += f"{added}\n\n"
                     if not text:
                         spans.items.append((index + 1, position, position + len(block)))
                     position += len(block)
@@ -562,6 +564,17 @@ def _numbered(settings) -> bool | None:
     return number is None or number.get(_w("val")) != "0"
 
 
+def _related_roots(document, *kinds: str) -> Iterator[object]:
+    """The XML of the parts the document keeps beside its body, such as its footnotes."""
+    from lxml import etree
+
+    for rel in document.part.rels.values():
+        if not rel.is_external and rel.reltype.rsplit("/", 1)[-1] in kinds:
+            yield etree.fromstring(
+                rel.target_part.blob, etree.XMLParser(resolve_entities=False, no_network=True)
+            )
+
+
 def _docx_blocks(document) -> Iterator[str]:
     describe = _styles(document)
     targets = {
@@ -570,11 +583,26 @@ def _docx_blocks(document) -> Iterator[str]:
         if rel.reltype == HYPERLINK_REL and rel.is_external
     }
 
+    # Notes and comments are numbered here in the order the body refers to them, the way
+    # Word numbers them; the numbers kept in the file are only internal.
+    referred: dict[str, dict[str, int]] = {"footnote": {}, "endnote": {}, "comment": {}}
+
+    def mark(node) -> str:
+        kind = NOTE_REFERENCES[node.tag]
+        numbers = referred[kind]
+        return f"[{kind} {numbers.setdefault(node.get(_w('id')), len(numbers) + 1)}]"
+
     def paragraph_text(p) -> str:
         try:
-            return clean(annotated_paragraph(p, targets)).strip()
+            return clean(annotated_paragraph(p, targets, mark)).strip()
         except ValueError as error:
             raise DocumentError(str(error)) from error
+
+    def charts_in(p) -> Iterator[str]:
+        for chart in p.iter(f"{{{charts.C}}}chart"):
+            part = document.part.related_parts.get(chart.get(f"{{{charts.R}}}id"))
+            if part is not None:
+                yield from (clean(line) + "\n" for line in charts.text_lines(part.blob))
 
     def paragraph(p) -> Iterator[str]:
         text = paragraph_text(p)
@@ -584,6 +612,7 @@ def _docx_blocks(document) -> Iterator[str]:
                 yield f"\n{'#' * level} {text}\n"
             else:
                 yield f"- {text}\n" if listed else f"{text}\n"
+        yield from charts_in(p)
         for nested in _nested_paragraphs(p):
             text = paragraph_text(nested)
             if text:
@@ -595,7 +624,9 @@ def _docx_blocks(document) -> Iterator[str]:
             if next(row.iterancestors(_w("tbl")), None) is not grid:
                 continue  # a nested table's rows are read as part of their cell
             cells = []
-            for cell in row.findall(_w("tc")):
+            for cell in row.iter(_w("tc")):  # a content control can wrap a cell
+                if next(cell.iterancestors(_w("tr")), None) is not row:
+                    continue
                 texts = (paragraph_text(p) for p in _nested_paragraphs(cell))
                 cells.append(cell_text(" ".join(text for text in texts if text)))
             yield "\t".join(cells).rstrip("\t") + "\n"
@@ -607,10 +638,8 @@ def _docx_blocks(document) -> Iterator[str]:
                 yield from paragraph(child)
             elif child.tag == _w("tbl"):
                 yield from table(child)
-            elif child.tag == _w("sdt"):  # content controls hold ordinary body content
-                content = child.find(_w("sdtContent"))
-                if content is not None:
-                    yield from children(content)
+            elif child.tag in (_w("sdt"), _w("sdtContent"), _w("customXml")):
+                yield from children(child)  # content controls hold ordinary body content
 
     blocks = children(document.element.body)
     first = next(blocks, None)
@@ -618,10 +647,37 @@ def _docx_blocks(document) -> Iterator[str]:
         yield first.lstrip("\n")  # no blank line before the document's first heading or table
         yield from blocks
 
+    def joined(element) -> str:
+        texts = (paragraph_text(p) for p in _nested_paragraphs(element))
+        return cell_text(" ".join(text for text in texts if text))
+
+    # What Word shows around the body: a note can change what a clause means.
+    for kind, title in (
+        ("footnote", "Footnotes"),
+        ("endnote", "Endnotes"),
+        ("comment", "Comments"),
+    ):
+        lines = {}
+        for root in _related_roots(document, f"{kind}s"):
+            for note in root.iter(_w(kind)):
+                number = referred[kind].get(note.get(_w("id")))
+                text = joined(note)
+                if number and text:
+                    author = cell_text(note.get(_w("author"))) if kind == "comment" else ""
+                    lines[number] = f"[{kind} {number}] {f'{author}: ' if author else ''}{text}\n"
+        if lines:
+            yield f"\n--- {title} ---\n"
+            yield from (lines[number] for number in sorted(lines))
+    margins = dict.fromkeys(joined(root) for root in _related_roots(document, "header", "footer"))
+    margins.pop("", None)
+    if margins:
+        yield "\n--- Page headers and footers ---\n"
+        yield from (f"{text}\n" for text in margins)
+
 
 def docx_text(data: bytes, offset: int, length: int) -> TextWindow:
     """A window of a DOCX document's text: headings marked with #, list items with -,
-    table rows as tab-separated cells."""
+    table rows as tab-separated cells, then its notes, comments and page headers."""
     try:
         import docx
     except ImportError:
@@ -701,6 +757,8 @@ def _shape_lines(shapes) -> Iterator[str]:
             if text:
                 yield f"{text} ({target})" if target and text != target else text
                 continue
+        elif getattr(shape, "has_chart", False):
+            yield from (clean(line) for line in charts.text_lines(shape.chart.part.blob))
         if target:
             yield f"{shape.name} ({target})"
 
@@ -833,6 +891,8 @@ def _page_result(name, data, page, image_input) -> dict | FileImageResult:
 
 def _text_result(name, data, kind, offset, length, page, image_input) -> dict:
     counts = {}
+    if kind != "pdf":
+        data = transitional(data)
     if kind == "pdf":
         text, counts["pages"] = pdf_text(data, offset, length)
     elif kind == "docx":

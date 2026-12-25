@@ -13,6 +13,8 @@ import ctypes
 import time
 from ctypes import wintypes
 
+from .patient_wait import WorkDone
+
 
 class _Limits(ctypes.Structure):
     _fields_ = [
@@ -49,6 +51,15 @@ class _Accounting(ctypes.Structure):
         ("total", wintypes.DWORD),
         ("active", wintypes.DWORD),
         ("terminated", wintypes.DWORD),
+    ]
+
+
+class _WorkAccounting(ctypes.Structure):
+    _fields_ = [
+        ("basic", _Accounting),
+        # Read, write and other: first how many operations, then how many bytes.
+        ("operations", ctypes.c_ulonglong * 3),
+        ("transferred", ctypes.c_ulonglong * 3),
     ]
 
 
@@ -116,6 +127,20 @@ class WindowsSandboxJob:
         ):
             raise ctypes.WinError(ctypes.get_last_error())
         return info.total, info.active
+
+    def work_done(self) -> WorkDone:
+        """What every process that was ever in this job has done, ended ones included."""
+        info = _WorkAccounting()
+        if not self._kernel.QueryInformationJobObject(
+            self._handle, 8, ctypes.byref(info), ctypes.sizeof(info), None
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return WorkDone(
+            cpu_s=(info.basic.user_time + info.basic.kernel_time) / 10_000_000,
+            transferred=info.transferred[0] + info.transferred[1],
+            page_faults=info.basic.page_faults,
+            processes=(info.basic.total, info.basic.active),
+        )
 
     def wait_empty(self, timeout_s: float = 10) -> None:
         deadline = time.monotonic() + timeout_s

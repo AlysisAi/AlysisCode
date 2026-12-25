@@ -20,7 +20,6 @@ from alysis_code.agent.regression_baseline import (
     parse_unittest_report,
 )
 from alysis_code.agent.verification import (
-    HONEST_UNVERIFIED_FINALIZATION_MARKER,
     TurnExecutionState,
     _completion_gate_nudge_message,
     _completion_gate_problems,
@@ -725,7 +724,6 @@ def test_regressions_unresolved_marker_is_visible_and_distinct() -> None:
     assert "REGRESSIONS UNRESOLVED" in marker
     assert "m.py::c" in marker
     assert "pytest m" in marker
-    assert marker != HONEST_UNVERIFIED_FINALIZATION_MARKER
     assert "UNATTRIBUTED" not in marker
 
 
@@ -733,7 +731,6 @@ def test_unattributed_marker_is_visible_and_distinct() -> None:
     marker = build_unattributed_failures_marker(["m.py::c"])
     assert "UNATTRIBUTED FAILURES" in marker
     assert "m.py::c" in marker
-    assert marker != HONEST_UNVERIFIED_FINALIZATION_MARKER
     assert "REGRESSIONS UNRESOLVED" not in marker
 
 

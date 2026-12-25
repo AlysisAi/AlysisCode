@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import ast
-import fnmatch
 import os
 import re
 import unicodedata
@@ -10,8 +9,11 @@ from pathlib import Path
 from typing import Any
 
 from ..file_classification import CODE_SCAN_SKIP_DIR_NAMES, symbol_search_backend_for_path
+from ..linked_folders import has_second_name, walk_without_links
 from ..project_folders import containing_root, relative_path
+from ..sensitive_paths import in_key_folder
 from .errors import SymbolSearchError
+from .path_globs import clean_globs, matches_globs
 
 _SUPPORTED_KINDS = {"function", "class", "method", "constant"}
 _DEFAULT_MAX_RESULTS = 100
@@ -186,24 +188,19 @@ def _rel_path(root: Path, path: Path) -> str:
     return os.fspath(rel).replace("\\", "/")
 
 
-def _matches_globs(rel_path: str, globs: list[str] | None) -> bool:
-    if not globs:
-        return True
-    return any(fnmatch.fnmatchcase(rel_path, pattern) for pattern in globs)
-
-
 def _iter_candidate_files(*, root: Path, base: Path, globs: list[str] | None) -> list[Path]:
     if base.is_file():
         rel = _rel_path(root, base)
-        return [base] if _matches_globs(rel, globs) else []
+        return [base] if matches_globs(rel, clean_globs(globs)) else []
+
+    scoped_globs = clean_globs(globs, base=_rel_path(root, base))
 
     candidates: list[Path] = []
-    for current_root, dirnames, filenames in os.walk(base):
+    for current_root, dirnames, filenames in walk_without_links(base):
         dirnames[:] = sorted(dirname for dirname in dirnames if dirname not in _DEFAULT_SKIP_DIRS)
         for filename in sorted(filenames):
             path = Path(current_root) / filename
-            rel = _rel_path(root, path)
-            if _matches_globs(rel, globs):
+            if matches_globs(_rel_path(base, path), scoped_globs):
                 candidates.append(path)
     return candidates
 
@@ -1230,6 +1227,8 @@ def symbol_search(
     include_details: bool = False,
     include_snippet: bool = False,
     include_references: bool = False,
+    without_links: bool = False,
+    without_keys: bool = False,
 ) -> dict[str, Any]:
     cleaned_query = str(query or "").strip()
     if not cleaned_query:
@@ -1269,8 +1268,10 @@ def symbol_search(
     skipped_unparsable: list[str] = []
 
     for path in candidate_files:
-        examined_files += 1
         rel_path = _rel_path(root, path)
+        if without_keys and in_key_folder(rel_path):
+            continue
+        examined_files += 1
         backend = symbol_search_backend_for_path(rel_path)
         if backend is None:
             unsupported_files += 1
@@ -1279,6 +1280,8 @@ def symbol_search(
             continue
 
         try:
+            if without_links and has_second_name(path):
+                continue
             size = path.stat().st_size
         except OSError:
             large_or_unreadable_files += 1

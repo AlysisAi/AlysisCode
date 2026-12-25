@@ -28,6 +28,11 @@ class LLMStreamInterruptedError(LLMError):
     never finished, so none of it was used: asking again repeats no work."""
 
 
+class LLMMalformedReplyError(LLMStreamInterruptedError):
+    """The provider said the response was complete, but a tool call in it can't be read. As with
+    an interrupted one, none of it was used, so it is asked for again."""
+
+
 class LLMOutputLimitError(LLMError):
     """A terminal token limit with accounted usage and safe continuation state.
 

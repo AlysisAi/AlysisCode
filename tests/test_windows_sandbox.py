@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import shutil
 import subprocess
 import traceback
 from dataclasses import replace
@@ -10,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from alysis_code import command_text as command_text_module
 from alysis_code import windows_sandbox as native
 from alysis_code.background_runner import build_background_shell_runner_from_settings
 from alysis_code.config import AppConfig, ConfigError
@@ -61,6 +64,7 @@ def test_fixed_worker_keeps_policy_and_bypasses_only_shell_startup(workspace, mo
         raise ConfigError("host policy unavailable")
 
     monkeypatch.setattr(native, "_powershell_execution_policy", unavailable)
+    native._known_policies.clear()  # the answer to the command above
     arguments = ("--request-file", "packet with spaces.json", "a" * 64)
     worker = request(workspace, settings, cmd=native.FileWorkerCommand(arguments))
     assert worker.pop("argv") == [*_worker_argv(), *arguments]
@@ -292,10 +296,12 @@ def test_the_command_starts_on_a_line_of_its_own(workspace):
     source = request(workspace, cmd="npm test\nnpm run build")["argv"][-1]
     preparation, command = source.split("\n", 1)
     assert command == "npm test\nnpm run build"
-    # The built-in modules are loaded by path first, then the drive is made.
-    assert preparation.startswith("Microsoft.PowerShell.Core\\Import-Module ")
+    # The console comes first, then the built-in modules by path, then the drive.
+    assert preparation.startswith(
+        native._UTF8_CONSOLE + "Microsoft.PowerShell.Core\\Import-Module "
+    )
     assert "New-PSDrive -Name Alysis" in preparation
-    assert preparation.endswith("-ErrorAction Stop;")
+    assert preparation.endswith("-ErrorAction Stop; " + native._ITEM_COMMANDS)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="runs Windows PowerShell on the generated source")
@@ -313,6 +319,50 @@ def test_a_mistake_in_the_command_is_reported_without_the_preparation(workspace)
     assert completed.returncode != 0 and "one" not in completed.stdout
     assert "+ " + mistake in completed.stderr
     assert "New-PSDrive" not in completed.stderr and "Set-Location" not in completed.stderr
+
+
+def test_the_console_is_switched_without_a_cmdlet_and_python_writes_utf8(workspace):
+    # A cmdlet would load a module before the engine points PowerShell at the real ones.
+    assert not re.search(r"\b(?:New|Set|Get|Add|Import)-[A-Z]", native._UTF8_CONSOLE)
+    assert "\n" not in native._UTF8_CONSOLE  # the command stays on line 2
+    assert dict(request(workspace)["env"])["PYTHONIOENCODING"] == "utf-8"
+
+
+def test_output_of_a_program_that_ignores_the_console_is_still_read(workspace, monkeypatch):
+    """Such a program writes in the computer's old code page, here two different ones."""
+    for codec, text in (("cp737", "παλιό αρχείο"), ("cp936", "旧文件")):
+        monkeypatch.setattr(command_text_module, "legacy_output_encoding", lambda c=codec: c)
+        assert native.decode_command_output(text.encode(codec)) == text
+
+
+OTHER_ALPHABETS = "παλιό αρχείο 1, 旧文件, старый файл"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="runs Windows PowerShell on the generated source")
+@pytest.mark.parametrize(
+    "command",
+    [
+        "(Get-ChildItem -LiteralPath .).Name",
+        "cmd /c dir /b",
+        f"Write-Output '{OTHER_ALPHABETS}.txt'",
+        "cmd /c 'dir /b | findstr /r .'",
+    ],
+    ids=["powershell", "cmd", "written", "cmd-pipe"],
+)
+def test_every_alphabet_survives_a_console_with_an_old_code_page(tmp_path, command):
+    """English Windows starts consoles with code page 437, which has none of these letters."""
+    (tmp_path / f"{OTHER_ALPHABETS}.txt").write_text("x", encoding="utf-8")
+    script = tmp_path.parent / "command.ps1"
+    script.write_text(native._UTF8_CONSOLE + command, encoding="utf-8-sig")
+    completed = subprocess.run(
+        'cmd /d /c "chcp 437 >nul & powershell -NoLogo -NoProfile -NonInteractive '
+        f'-ExecutionPolicy Bypass -File "{script}""',
+        cwd=tmp_path,
+        capture_output=True,
+        timeout=60,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    assert f"{OTHER_ALPHABETS}.txt" in completed.stdout.decode("utf-8"), completed.stderr
 
 
 @pytest.mark.skipif(os.name != "nt", reason="runs Windows PowerShell on the generated source")
@@ -459,16 +509,69 @@ def test_the_commands_location_is_the_folder_itself_where_the_sandbox_allows(wor
     assert script.count(in_the_folder) == 1 and "New-PSDrive -Name Alysis" in on_the_drive
     assert "location" not in request(workspace, cwd=nested)
     preparation, command = script.split("\n", 1)
-    assert preparation.startswith("Microsoft.PowerShell.Core\\Import-Module ")
+    assert preparation.startswith(
+        native._UTF8_CONSOLE + "Microsoft.PowerShell.Core\\Import-Module "
+    )
     assert preparation.endswith(
         "Set-Location -LiteralPath '" + str(nested).replace("'", "''") + "' -ErrorAction Stop;"
     )
     # The caller swaps one for the other when PowerShell cannot stand in the folder.
     swapped = script.replace(in_the_folder, on_the_drive, 1)
     assert swapped.endswith("\nGet-Location") and "New-PSDrive -Name Alysis" in swapped
+    # There PowerShell's own delete, move and rename need help (see _ITEM_COMMANDS); not here.
+    assert native._ITEM_COMMANDS in on_the_drive and native._ITEM_COMMANDS not in script
+    assert on_the_drive.count("\n") == 1  # So an error still names the command's own line.
     assert command == "Get-Location" and "Alysis:" not in script and "New-PSDrive" not in script
     # The legacy helper cannot see the folders above and keeps the drive.
     assert "New-PSDrive -Name Alysis" in request(workspace, cwd=nested)["argv"][-1]
+
+
+_POWERSHELL = shutil.which("powershell") or shutil.which("pwsh")
+
+
+@pytest.mark.skipif(_POWERSHELL is None, reason="needs PowerShell")
+@pytest.mark.parametrize(
+    "command, left",
+    [
+        ("Remove-Item a.txt", ["b γ.txt", "sub", "sub/報告.json"]),
+        ("ri 'a.txt', 'b γ.txt' -Force", ["sub", "sub/報告.json"]),
+        ("Remove-Item *.txt", ["sub", "sub/報告.json"]),
+        ("'a.txt', 'b γ.txt' | Remove-Item", ["sub", "sub/報告.json"]),
+        ("Get-ChildItem *.txt | Remove-Item", ["sub", "sub/報告.json"]),
+        ("Remove-Item -LiteralPath sub -Recurse", ["a.txt", "b γ.txt"]),
+        ("Set-Location sub; Remove-Item ../a.txt", ["b γ.txt", "sub", "sub/報告.json"]),
+        ("Set-Location sub; Remove-Item ../*.txt", ["sub", "sub/報告.json"]),
+        ("Rename-Item a.txt größe.txt", ["b γ.txt", "größe.txt", "sub", "sub/報告.json"]),
+        ("Move-Item a.txt sub", ["b γ.txt", "sub", "sub/a.txt", "sub/報告.json"]),
+        ("$null = Remove-Item a.txt -WhatIf", None),
+        ("$env:X1 = 1; Remove-Item Env:X1; if (Test-Path Env:X1) { exit 9 }", None),
+        ("Remove-Item no.txt -ErrorAction SilentlyContinue; if ($?) { exit 9 }", None),
+        ("try { Remove-Item no.txt -ErrorAction Stop; exit 9 } catch { }", None),
+        ("if ($Error.Count) { exit 9 }", None),
+        ("if ((Get-Command Remove-Item).CommandType -ne 'Function') { exit 9 }", None),
+    ],
+)
+def test_delete_move_and_rename_stay_the_same_commands_on_the_drive(tmp_path, command, left):
+    """They hand PowerShell a path that names no drive; the rest is as PowerShell made it."""
+    folder = tmp_path / "Αρχεία [1]"
+    (folder / "sub").mkdir(parents=True)
+    for name in ("a.txt", "b γ.txt", "sub/報告.json"):
+        (folder / name).write_text("x")
+    script = tmp_path / "command.ps1"
+    script.write_text(
+        f"New-PSDrive -Name Alysis -PSProvider FileSystem -Root '{folder}' | Out-Null; "
+        f"Set-Location 'Alysis:/'; {native._ITEM_COMMANDS}\n{command}\n",
+        encoding="utf-8-sig",
+    )
+    done = subprocess.run(
+        [_POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"]
+        + ["-File", str(script)],
+        capture_output=True,
+        timeout=60,
+    )
+    assert done.returncode == 0 and not done.stderr, (done.stdout, done.stderr)
+    found = sorted(path.relative_to(folder).as_posix() for path in folder.rglob("*"))
+    assert found == sorted(left or ["a.txt", "b γ.txt", "sub", "sub/報告.json"])
 
 
 @pytest.mark.parametrize("source", ["tools", "helper"])
@@ -593,7 +696,7 @@ def test_host_policy_query_is_fixed_isolated_and_bounded(tmp_path, monkeypatch, 
         calls.append((argv, kwargs))
         return subprocess.CompletedProcess(argv, 0, (policy + "\r\n").encode(), b"")
 
-    monkeypatch.setattr(native.subprocess, "run", run)
+    monkeypatch.setattr(native, "run_patiently", run)
     assert native._powershell_execution_policy(shell) == policy
     argv, kwargs = calls[0]
     assert argv == [
@@ -609,7 +712,8 @@ def test_host_policy_query_is_fixed_isolated_and_bounded(tmp_path, monkeypatch, 
     assert kwargs["env"]["PSModulePath"] == str(shell.parent / "Modules")
     assert kwargs["env"]["SYSTEMROOT"] == str(tmp_path / "Windows")
     assert set(kwargs["env"]) == {"SYSTEMROOT", "WINDIR", "PATH", "PSModulePath"}
-    assert kwargs["stdin"] == subprocess.DEVNULL and kwargs["timeout"] == 10
+    assert kwargs["stdin"] == subprocess.DEVNULL
+    assert kwargs["limit"].quiet_s == 10 and kwargs["limit"].longest_s <= 120
 
 
 @pytest.mark.parametrize("policy", ["AllSigned", "Restricted", "RemoteSigned", "Undefined"])
@@ -622,7 +726,7 @@ def test_host_process_policy_is_preserved_before_persisted_preferences(
         assert kwargs["env"]["PSExecutionPolicyPreference"] == policy
         return subprocess.CompletedProcess(argv, 0, b"Restricted", b"")
 
-    monkeypatch.setattr(native.subprocess, "run", query)
+    monkeypatch.setattr(native, "run_patiently", query)
     assert (
         native._powershell_execution_policy(
             tmp_path / "Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
@@ -635,8 +739,8 @@ def test_host_process_policy_is_preserved_before_persisted_preferences(
 def test_invalid_host_process_policy_never_starts_query(tmp_path, monkeypatch, policy):
     monkeypatch.setenv("PSExecutionPolicyPreference", policy)
     monkeypatch.setattr(
-        native.subprocess,
-        "run",
+        native,
+        "run_patiently",
         lambda *a, **k: pytest.fail("malformed policy reached host process"),
     )
     with pytest.raises(ConfigError, match="Invalid host.*process policy"):
@@ -664,8 +768,8 @@ def test_host_policy_query_rejects_ambiguous_results(
     tmp_path, monkeypatch, stdout, stderr, code, reason
 ):
     monkeypatch.setattr(
-        native.subprocess,
-        "run",
+        native,
+        "run_patiently",
         lambda argv, **_: subprocess.CompletedProcess(argv, code, stdout, stderr),
     )
     with pytest.raises(ConfigError, match="no sandbox command was launched") as caught:
@@ -705,7 +809,7 @@ def test_host_policy_query_failure_has_no_policy_fallback(
     def fail(*args, **kwargs):
         raise error
 
-    monkeypatch.setattr(native.subprocess, "run", fail)
+    monkeypatch.setattr(native, "run_patiently", fail)
     with pytest.raises(ConfigError, match="execution policy") as caught:
         native._powershell_execution_policy(
             tmp_path / "Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
@@ -716,9 +820,12 @@ def test_host_policy_query_failure_has_no_policy_fallback(
 
 
 def test_each_request_preserves_fresh_host_policy(workspace, monkeypatch):
-    policies = iter(("RemoteSigned", "AllSigned", "Restricted"))
-    monkeypatch.setattr(native, "_powershell_execution_policy", lambda _shell: next(policies))
+    policy = ""
+    monkeypatch.setattr(native, "_powershell_execution_policy", lambda _shell: policy)
+    # What the answer depends on, as on a computer where somebody changes the setting.
+    monkeypatch.setattr(native, "_execution_policy_sources", lambda _shell: (policy,))
     for expected in ("RemoteSigned", "AllSigned", "Restricted"):
+        policy = expected
         argv = request(workspace)["argv"]
         assert argv[argv.index("-ExecutionPolicy") + 1] == expected
         assert argv[-1].endswith("Write-Output 'hello; & world'")
@@ -755,7 +862,7 @@ def test_helper_integrity_and_platform_are_enforced(tmp_path, monkeypatch):
         calls.append(argv)
         return subprocess.CompletedProcess(argv, 0, json.dumps(_helper_metadata()), "")
 
-    monkeypatch.setattr(native.subprocess, "run", protocol_probe)
+    monkeypatch.setattr(native, "run_patiently", protocol_probe)
     assert native.resolve_helper() == helper.resolve()
     helper.write_bytes(b"modified")
     with pytest.raises(ConfigError, match="integrity"):
@@ -809,7 +916,7 @@ def test_pinned_but_incompatible_helper_is_rejected(tmp_path, monkeypatch, chang
         calls.append(argv)
         return subprocess.CompletedProcess(argv, 0, json.dumps(_helper_metadata() | change), "")
 
-    monkeypatch.setattr(native.subprocess, "run", incompatible)
+    monkeypatch.setattr(native, "run_patiently", incompatible)
     with pytest.raises(ConfigError, match="incompatible"):
         native.resolve_helper()
     assert calls == [[str(helper), "protocol"]]
@@ -818,8 +925,8 @@ def test_pinned_but_incompatible_helper_is_rejected(tmp_path, monkeypatch, chang
 @pytest.mark.parametrize("payload", ["null", "[]", "true", "invalid json", b"\xff"])
 def test_helper_json_rejects_malformed_status(monkeypatch, payload):
     monkeypatch.setattr(
-        native.subprocess,
-        "run",
+        native,
+        "run_patiently",
         lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, payload, ""),
     )
     with pytest.raises(ConfigError, match="status response"):
@@ -831,7 +938,7 @@ def test_helper_probe_failure_is_actionable(monkeypatch, error):
     def unavailable(*args, **kwargs):
         raise error
 
-    monkeypatch.setattr(native.subprocess, "run", unavailable)
+    monkeypatch.setattr(native, "run_patiently", unavailable)
     with pytest.raises(ConfigError, match="protocol response"):
         native._verify_helper_protocol(Path("helper.exe"))
 

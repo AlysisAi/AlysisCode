@@ -226,7 +226,7 @@ class SessionStore:
                     self.sessions_dir.mkdir(parents=True, exist_ok=True)
                     fd = os.open(
                         self.path,
-                        os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
+                        os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
                         0o600,
                     )
                     try:
@@ -239,6 +239,7 @@ class SessionStore:
                             raise OSError("Session transcript must be an owned regular file")
                         if os.name == "posix":
                             os.fchmod(fd, 0o600)
+                        _end_unfinished_line(fd, metadata.st_size)
                         self._fh = os.fdopen(fd, "a", encoding="utf-8")
                     except BaseException:
                         os.close(fd)
@@ -767,6 +768,20 @@ class SessionStore:
             self._fh = None
 
 
+def _end_unfinished_line(fd: int, size: int) -> None:
+    """Close a last line an earlier process was cut off in the middle of.
+
+    Without this the next record would be written onto the end of the damaged
+    line and be unreadable with it. ``fd`` is open for reading and appending.
+    """
+
+    if size <= 0:
+        return
+    os.lseek(fd, size - 1, os.SEEK_SET)
+    if os.read(fd, 1) != b"\n":
+        os.write(fd, b"\n")
+
+
 def _nonempty_str(value: Any) -> str | None:
     if isinstance(value, str):
         text = value.strip()
@@ -1061,12 +1076,14 @@ def _iter_log_lines(path: Path) -> Iterable[tuple[int, dict[str, Any]]]:
         for raw in fh:
             record_offset = offset
             offset += len(raw)
-            line = raw.decode("utf-8").strip()
-            if not line:
-                continue
+            # A crash or power loss can leave bytes that are not even text. Such a line is
+            # damaged like any other malformed one: it is skipped, not the whole log.
             try:
+                line = raw.decode("utf-8").strip()
+                if not line:
+                    continue
                 obj = json.loads(line)
-            except json.JSONDecodeError:
+            except (UnicodeDecodeError, json.JSONDecodeError):
                 continue
             if isinstance(obj, dict):
                 yield record_offset, obj

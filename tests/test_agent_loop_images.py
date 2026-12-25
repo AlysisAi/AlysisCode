@@ -123,6 +123,25 @@ def test_build_user_message_errors_for_non_image_file(tmp_path: Path) -> None:
         _build_user_message(root=tmp_path, instruction="hi", image_paths=["note.txt"])
 
 
+@pytest.mark.parametrize(
+    ("name", "image_format", "sent_as"),
+    [
+        ("λήψη.jpg", "WEBP", "webp"),
+        ("photo.png", "JPEG", "jpeg"),
+        ("shot.jpeg", "PNG", "png"),
+        ("a.webp", "GIF", "png"),
+    ],
+)
+def test_an_image_is_sent_as_what_it_is_not_as_its_name_says(
+    tmp_path: Path, name: str, image_format: str, sent_as: str
+) -> None:
+    Image.new("RGB", (4, 4)).save(tmp_path / name, format=image_format)
+    message, log_payload = _build_user_message(root=tmp_path, instruction="hi", image_paths=[name])
+    media_type = f"image/{sent_as}"
+    assert message["content"][0]["image_url"]["url"].startswith(f"data:{media_type};base64,")
+    assert log_payload["images"][0]["mime"] == media_type
+
+
 def _sent_picture(tmp_path: Path, name: str) -> tuple[str, bytes]:
     message, _ = _build_user_message(root=tmp_path, instruction="look", image_paths=[name])
     header, _, data = message["content"][0]["image_url"]["url"].partition(";base64,")

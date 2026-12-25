@@ -88,6 +88,7 @@ def reopen_session(session: Any, *, transcript: bool = True) -> ReopenedSession:
     """
     from .agent.plan_wiring import plan_resume
     from .agent.task_evidence import restore_conversation_evidence
+    from .agent.tool_discovery import restore_found_tools
     from .ide.stdio_bridge import _redact_resume_message
     from .llm.metadata import strip_provider_metadata_from_messages
     from .provider_usage import restore_provider_usage
@@ -132,6 +133,7 @@ def reopen_session(session: Any, *, transcript: bool = True) -> ReopenedSession:
     session.messages.extend(history)
     restore_provider_usage(session, path)
     restore_conversation_evidence(session, live, source_session_id=store.session_id)
+    restore_found_tools(session, live)
     compactor = getattr(session, "conversation_compactor", None)
     if compactor is not None:
         compactor.owl_retention = retention or None

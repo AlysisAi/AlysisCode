@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-import fnmatch
+import base64
+import codecs
 import json
 import os
 import queue
@@ -8,14 +9,20 @@ import re
 import subprocess
 import threading
 import time
+import unicodedata
 from collections import defaultdict
+from collections.abc import Callable
+from itertools import islice
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from ..command_text import command_text
 from ..file_worker_confinement import worker_is_confined
+from ..linked_folders import has_second_name, walk_without_links
 from ..project_folders import containing_root
+from ..sensitive_paths import in_key_folder
 from .errors import SearchError
+from .path_globs import clean_globs, glob_matches, matches_globs
 
 _RG_NO_CONFIG_SUPPORTED: bool | None = None
 _SEARCH_RG_MAX_MATCHES_PER_FILE = 8
@@ -61,12 +68,43 @@ def _rg_supports_no_config() -> bool:
 
 
 def _clip_match_text(
-    text: str, *, max_chars: int = _SEARCH_RG_MAX_MATCH_TEXT_CHARS
+    text: str, *, max_chars: int = _SEARCH_RG_MAX_MATCH_TEXT_CHARS, match_start: int = 0
 ) -> tuple[str, bool]:
-    normalized = text.rstrip("\n")
+    """A line within the limit: its start, or the part around a match further along it."""
+    normalized = text.rstrip("\r\n")
     if len(normalized) <= max_chars:
         return normalized, False
-    return normalized[:max_chars].rstrip() + "...(truncated)", True
+    start = 0
+    if match_start > max_chars // 2:
+        start = max(0, min(match_start - max_chars // 4, len(normalized) - max_chars))
+    clipped = ("..." if start else "") + normalized[start : start + max_chars].rstrip()
+    if start + max_chars < len(normalized):
+        clipped += "...(truncated)"
+    return clipped, True
+
+
+def _rg_bytes(value: Any) -> bytes:
+    """A ripgrep JSON value: text, or base64 for what isn't UTF-8 (a file saved in an older
+    encoding, a file name from another system)."""
+    if not isinstance(value, dict):
+        return b""
+    text = value.get("text")
+    if isinstance(text, str):
+        return text.encode("utf-8", errors="surrogatepass")
+    try:
+        return base64.b64decode(value.get("bytes") or "")
+    except (TypeError, ValueError):
+        return b""
+
+
+def _rg_match_start(data: dict[str, Any], line: bytes) -> int:
+    """Where the first match starts in the decoded line."""
+    submatches = data.get("submatches")
+    first = submatches[0] if isinstance(submatches, list) and submatches else None
+    start = first.get("start") if isinstance(first, dict) else None
+    if not isinstance(start, int) or start <= 0:
+        return 0
+    return len(line[:start].decode("utf-8", errors="replace"))
 
 
 def _rel_path(root: Path, path: Path) -> str:
@@ -77,15 +115,9 @@ def _rel_path(root: Path, path: Path) -> str:
     return os.fspath(rel).replace("\\", "/")
 
 
-def _clean_globs(globs: list[str] | None) -> list[str] | None:
-    cleaned = [str(pattern) for pattern in (globs or []) if str(pattern).strip()]
-    return cleaned or None
-
-
-def _matches_globs(rel_path: str, globs: list[str] | None) -> bool:
-    if not globs:
-        return True
-    return any(fnmatch.fnmatchcase(rel_path, pattern) for pattern in globs)
+def _shown_path(rel_path: str) -> str:
+    """A path as it can be written in a message: a name that isn't valid Unicode shows a mark."""
+    return rel_path.encode("utf-8", errors="surrogateescape").decode("utf-8", errors="replace")
 
 
 def _is_hidden_relpath(rel_path: str) -> bool:
@@ -96,7 +128,7 @@ def _iter_candidate_files(
     *,
     root: Path,
     base: Path,
-    globs: list[str] | None,
+    globs: list[str],
     include_hidden: bool,
 ):
     if base.is_file():
@@ -104,47 +136,76 @@ def _iter_candidate_files(
         yield base
         return
 
-    for current_root, dirnames, filenames in os.walk(base):
-        if not include_hidden:
-            dirnames[:] = sorted(dirname for dirname in dirnames if not dirname.startswith("."))
-        else:
-            dirnames[:] = sorted(dirnames)
+    # Each folder's ignore rules with its ancestors', from the outermost in: (folder, patterns).
+    rules_by_folder: dict[str, list[tuple[str, list[str]]]] = {}
+    for current_root, dirnames, filenames in walk_without_links(base):
+        folder = "" if Path(current_root) == base else _rel_path(base, Path(current_root)) + "/"
+        rules = rules_by_folder.pop(current_root, [])
+        if patterns := _ignore_patterns(Path(current_root)):
+            rules = [*rules, (folder, patterns)]
+        kept = []
+        for dirname in sorted(dirnames):
+            if dirname == ".git" or (not include_hidden and dirname.startswith(".")):
+                continue
+            if _is_ignored(f"{folder}{dirname}", rules, is_dir=True):
+                continue
+            kept.append(dirname)
+            rules_by_folder[os.path.join(current_root, dirname)] = rules
+        dirnames[:] = kept
         for filename in sorted(filenames):
             path = Path(current_root) / filename
-            if not path.is_file():
+            if path.is_symlink() or not path.is_file():
                 continue
             rel = _rel_path(root, path)
             if not include_hidden and _is_hidden_relpath(rel):
                 continue
-            base_rel = _rel_path(base, path)
-            if _matches_globs(base_rel, globs):
-                yield path
+            base_rel = f"{folder}{filename}"
+            if not matches_globs(base_rel, globs):
+                continue
+            # As in ripgrep, a pattern that asks for a file wins over one that ignores it.
+            if all(glob.startswith("!") for glob in globs) and _is_ignored(base_rel, rules):
+                continue
+            yield path
+
+
+def _ignore_patterns(folder: Path) -> list[str]:
+    patterns: list[str] = []
+    for name in (".gitignore", ".ignore", ".rgignore"):
+        try:
+            text = (folder / name).read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            pattern = line.strip()
+            if pattern and not pattern.startswith("#"):
+                patterns.append(pattern)
+    return patterns
+
+
+def _is_ignored(rel_path: str, rules: list[tuple[str, list[str]]], *, is_dir: bool = False) -> bool:
+    """Whether ignore files leave a path out: the innermost folder's last match decides."""
+    for folder, patterns in reversed(rules):
+        inner = rel_path[len(folder) :]
+        for pattern in reversed(patterns):
+            if glob_matches(pattern.removeprefix("!"), inner, is_dir=is_dir):
+                return not pattern.startswith("!")
+    return False
 
 
 def _context_entries_from_lines(
-    lines: list[str],
+    lines: dict[int, str],
     *,
     line_number: int,
-    before_context: int,
-    after_context: int,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
     before: list[dict[str, Any]] = []
     after: list[dict[str, Any]] = []
     text_truncated = False
-    line_index = min(max(0, line_number - 1), len(lines))
-
-    before_start = max(0, line_index - before_context)
-    for index in range(before_start, line_index):
-        clipped_text, clipped = _clip_match_text(lines[index])
-        before.append({"line": index + 1, "text": clipped_text})
+    for number, line in lines.items():
+        if number == line_number:
+            continue
+        clipped_text, clipped = _clip_match_text(line)
+        (before if number < line_number else after).append({"line": number, "text": clipped_text})
         text_truncated = text_truncated or clipped
-
-    after_end = min(len(lines), line_index + 1 + after_context)
-    for index in range(line_index + 1, after_end):
-        clipped_text, clipped = _clip_match_text(lines[index])
-        after.append({"line": index + 1, "text": clipped_text})
-        text_truncated = text_truncated or clipped
-
     return before, after, text_truncated
 
 
@@ -156,39 +217,76 @@ def _safe_bounded_int(value: Any, *, default: int, minimum: int, maximum: int) -
     return max(minimum, min(parsed, maximum))
 
 
+def _open_text(path: Path) -> TextIO:
+    """A file's text as ripgrep reads it: UTF-8, or UTF-16 when a byte order mark says so, and
+    lines that end only at a line feed, so that the numbers are those of the file tools."""
+    with path.open("rb") as handle:
+        mark = handle.read(2)
+    encoding = "utf-16" if mark in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE) else "utf-8-sig"
+    return path.open(encoding=encoding, errors="replace", newline="\n")
+
+
+def _looks_binary(path: Path) -> bool:
+    with path.open("rb") as handle:
+        head = handle.read(8192)
+    return b"\0" in head and not head.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+
+
 def _read_context_lines(
-    *,
-    root: Path,
-    path: Path,
-    cache: dict[str, list[str] | None],
-) -> list[str] | None:
+    *, root: Path, path: Path, line_number: int, before: int, after: int
+) -> dict[int, str]:
+    """The lines around a match, by their numbers. Empty when the file can't be read."""
+    first = max(1, line_number - before)
     try:
         resolved = path.resolve()
         containing_root(root, resolved)
+        with _open_text(resolved) as handle:
+            return dict(enumerate(islice(handle, first - 1, line_number + after), start=first))
     except (OSError, ValueError):
-        return None
-    key = os.fspath(resolved)
-    if key in cache:
-        return cache[key]
-    try:
-        if resolved.stat().st_size > 1024 * 1024:
-            cache[key] = None
-            return None
-        cache[key] = resolved.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        cache[key] = None
-    return cache[key]
+        return {}
 
 
-def _compile_python_matcher(*, pattern: str, literal: bool, case_sensitive: bool):
+def _pattern_spellings(pattern: str, *, literal: bool) -> list[str]:
+    """The pattern as given and, for accented letters, in the other Unicode form: the same word
+    can be saved with one character per letter or with its accents apart (names from macOS,
+    text copied from PDFs), and looks the same either way."""
+    spellings = [pattern]
+    if literal or "[" not in pattern:  # apart, a letter is no longer one member of a set
+        for form in ("NFC", "NFD"):
+            other = unicodedata.normalize(form, pattern)
+            if other not in spellings:
+                spellings.append(other)
+    return spellings
+
+
+def _compile_python_matchers(
+    *, pattern: str, literal: bool, case_sensitive: bool
+) -> Callable[[str], int | None]:
+    matchers = [
+        _compile_python_matcher(pattern=spelling, literal=literal, case_sensitive=case_sensitive)
+        for spelling in _pattern_spellings(pattern, literal=literal)
+    ]
+    if len(matchers) == 1:
+        return matchers[0]
+
+    def _first_match(line: str) -> int | None:
+        return min((at for m in matchers if (at := m(line)) is not None), default=None)
+
+    return _first_match
+
+
+def _compile_python_matcher(
+    *, pattern: str, literal: bool, case_sensitive: bool
+) -> Callable[[str], int | None]:
+    """Where the first match starts in a line, or None."""
     if literal:
         needle = pattern if case_sensitive else pattern.casefold()
 
-        def _literal_matches(line: str) -> bool:
-            haystack = line if case_sensitive else line.casefold()
-            return needle in haystack
+        def _literal_match(line: str) -> int | None:
+            start = (line if case_sensitive else line.casefold()).find(needle)
+            return start if start >= 0 else None
 
-        return _literal_matches
+        return _literal_match
 
     flags = 0 if case_sensitive else re.IGNORECASE
     try:
@@ -196,7 +294,11 @@ def _compile_python_matcher(*, pattern: str, literal: bool, case_sensitive: bool
     except re.error as e:
         raise SearchError(f"Invalid regex: {e}") from e
 
-    return rx.search
+    def _regex_match(line: str) -> int | None:
+        found = rx.search(line)
+        return found.start() if found is not None else None
+
+    return _regex_match
 
 
 def _rg_output_path_to_context_path(*, raw_path: str, root: Path) -> Path:
@@ -309,6 +411,8 @@ def search_rg(
     literal: bool = False,
     case_sensitive: bool = True,
     include_hidden: bool = False,
+    without_links: bool = False,
+    without_keys: bool = False,
 ) -> dict[str, Any]:
     root_abs = root.resolve()
     base = (root_abs / root_path).resolve()
@@ -316,6 +420,8 @@ def search_rg(
         containing_root(root_abs, base)
     except ValueError as e:
         raise SearchError(f"root_path escapes root: {root_path}") from e
+    if not base.exists():
+        raise SearchError(f"Not found: {root_path}")
     if pattern == "":
         raise SearchError("pattern must be a non-empty string")
 
@@ -337,15 +443,26 @@ def search_rg(
         minimum=0,
         maximum=_SEARCH_RG_MAX_CONTEXT_LINES,
     )
-    cleaned_globs = _clean_globs(globs)
+    cleaned_globs = clean_globs(globs, base=_rel_path(root_abs, base))
     matches: list[dict[str, Any]] = []
     per_file_match_counts: dict[str, int] = defaultdict(int)
-    context_cache: dict[str, list[str] | None] = {}
     output_chars = 0
     truncated = False
     per_file_truncated = False
     match_text_truncated = False
     context_text_truncated = False
+    timed_out = False
+
+    elsewhere: dict[Path, bool] = {}
+
+    def _belongs_elsewhere(path: Path) -> bool:
+        """Whether ripgrep's match is in a hard-linked file, or in one that can't be asked."""
+        if path not in elsewhere:
+            try:
+                elsewhere[path] = has_second_name(path)
+            except OSError:
+                elsewhere[path] = True
+        return elsewhere[path]
 
     def _timeout_message(*, backend: str) -> str:
         return (
@@ -358,7 +475,8 @@ def search_rg(
         path: str,
         line_number: int,
         line_text: str,
-        context_lines: list[str] | None = None,
+        match_start: int = 0,
+        source: Path,
     ) -> str:
         nonlocal output_chars, truncated, per_file_truncated, match_text_truncated
         nonlocal context_text_truncated
@@ -366,7 +484,7 @@ def search_rg(
             truncated = True
             per_file_truncated = True
             return "per_file_limit"
-        clipped_text, clipped = _clip_match_text(line_text)
+        clipped_text, clipped = _clip_match_text(line_text, match_start=match_start)
         entry = {
             "path": path,
             "line": int(line_number),
@@ -375,12 +493,16 @@ def search_rg(
         if clipped:
             entry["text_truncated"] = True
             match_text_truncated = True
-        if context_lines is not None and (safe_before_context or safe_after_context):
+        if safe_before_context or safe_after_context:
             before, after, context_clipped = _context_entries_from_lines(
-                context_lines,
+                _read_context_lines(
+                    root=root_abs,
+                    path=source,
+                    line_number=int(line_number),
+                    before=safe_before_context,
+                    after=safe_after_context,
+                ),
                 line_number=int(line_number),
-                before_context=safe_before_context,
-                after_context=safe_after_context,
             )
             if before:
                 entry["before_context"] = before
@@ -414,24 +536,31 @@ def search_rg(
             cmd.append("--ignore-case")
         if include_hidden:
             cmd.append("--hidden")
-            cmd.extend(["--glob", "!.git/**"])
         cmd.extend(
             [
                 "--json",
                 "--line-buffered",
-                "-e",
-                pattern,
+                # One more than is shown, which tells that there are more. A log can hold
+                # millions of matches, and reading them all leaves no time for other files.
+                "--max-count",
+                str(_SEARCH_RG_MAX_MATCHES_PER_FILE + 1),
             ]
         )
-        if cleaned_globs:
-            for g in cleaned_globs:
-                cmd.extend(["--glob", g])
+        for spelling in _pattern_spellings(pattern, literal=bool(literal)):
+            cmd.extend(["-e", spelling])
+        for g in cleaned_globs:
+            cmd.extend(["--glob", g])
+        if include_hidden:
+            # Last, so that no pattern of the call brings Git's own files back.
+            cmd.extend(["--glob", "!.git", "--glob", "!.git/**"])
         cmd.append(os.fspath(base))
         try:
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                # ripgrep reads --glob patterns from its working folder.
+                cwd=os.fspath(base if base.is_dir() else base.parent),
                 **command_text(),
                 bufsize=1,
             )
@@ -463,6 +592,10 @@ def search_rg(
         while not stdout_finished:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                if matches:
+                    # What was found in time is worth more than an error.
+                    truncated = timed_out = terminated_early = True
+                    break
                 _stop_process(proc)
                 stdout_thread.join(timeout=0.5)
                 stderr_thread.join(timeout=0.5)
@@ -483,24 +616,24 @@ def search_rg(
             if obj.get("type") != "match":
                 continue
             data = obj.get("data") or {}
-            path = ((data.get("path") or {}).get("text")) or ""
+            # As the file tools show them: UTF-8, with a mark for what can't be decoded.
+            path = os.fsdecode(_rg_bytes(data.get("path")))
             line_number = data.get("line_number")
-            lines = ((data.get("lines") or {}).get("text")) or ""
+            line_bytes = _rg_bytes(data.get("lines"))
             if not path or not line_number:
                 continue
-            rel = _rg_rel_path(raw_path=path, root=root_abs)
-            context_lines = None
-            if safe_before_context or safe_after_context:
-                context_lines = _read_context_lines(
-                    root=root_abs,
-                    path=_rg_output_path_to_context_path(raw_path=path, root=root_abs),
-                    cache=context_cache,
-                )
+            source = _rg_output_path_to_context_path(raw_path=path, root=root_abs)
+            if without_links and _belongs_elsewhere(source):
+                continue
+            if without_keys and in_key_folder(_rel_path(root_abs, source)):
+                continue
+            rel = _shown_path(_rg_rel_path(raw_path=path, root=root_abs))
             append_status = _append_match(
                 path=rel,
                 line_number=int(line_number),
-                line_text=lines,
-                context_lines=context_lines,
+                line_text=line_bytes.decode("utf-8", errors="replace"),
+                match_start=_rg_match_start(data, line_bytes),
+                source=source,
             )
             if append_status == "max_results":
                 terminated_early = True
@@ -529,6 +662,7 @@ def search_rg(
             "match_text_truncated": match_text_truncated,
             "context_text_truncated": context_text_truncated,
             "returned_matches": len(matches),
+            **({"timed_out": True} if timed_out else {}),
             "literal": bool(literal),
             "case_sensitive": bool(case_sensitive),
             "include_hidden": bool(include_hidden),
@@ -536,7 +670,7 @@ def search_rg(
             "after_context": safe_after_context,
         }
 
-    matcher = _compile_python_matcher(
+    matcher = _compile_python_matchers(
         pattern=pattern,
         literal=bool(literal),
         case_sensitive=bool(case_sensitive),
@@ -544,9 +678,37 @@ def search_rg(
 
     deadline = time.monotonic() + _SEARCH_RG_TIMEOUT_S
 
-    def _raise_if_python_timeout() -> None:
-        if time.monotonic() >= deadline:
+    def _python_timed_out() -> bool:
+        nonlocal truncated, timed_out
+        if time.monotonic() < deadline:
+            return False
+        if not matches:
             raise SearchError(_timeout_message(backend="python fallback"))
+        truncated = timed_out = True
+        return True
+
+    def _search_file(p: Path) -> bool:
+        """Add a file's matches. False ends the search."""
+        with _open_text(p) as handle:
+            for i, line in enumerate(handle, start=1):
+                if _python_timed_out():
+                    return False
+                line = line.rstrip("\r\n")
+                match_start = matcher(line)
+                if match_start is None:
+                    continue
+                append_status = _append_match(
+                    path=_shown_path(_rel_path(root_abs, p)),
+                    line_number=i,
+                    line_text=line,
+                    match_start=match_start,
+                    source=p,
+                )
+                if append_status in ("max_results", "output_cap"):
+                    return False
+                if append_status == "per_file_limit":
+                    return True
+        return True
 
     for p in _iter_candidate_files(
         root=root_abs,
@@ -554,46 +716,19 @@ def search_rg(
         globs=cleaned_globs,
         include_hidden=bool(include_hidden),
     ):
-        _raise_if_python_timeout()
-        if len(matches) >= safe_max_results:
-            truncated = True
+        if _python_timed_out():
             break
-        # Skip large files.
         try:
-            if p.stat().st_size > 512 * 1024:
+            if without_links and has_second_name(p):
                 continue
-        except OSError:
-            continue
-        try:
-            text = p.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        stop_search = False
-        source_lines = text.splitlines()
-        for i, line in enumerate(source_lines, start=1):
-            _raise_if_python_timeout()
-            if len(matches) >= safe_max_results:
-                truncated = True
-                stop_search = True
+            if without_keys and in_key_folder(_rel_path(root_abs, p)):
+                continue
+            if p != base and _looks_binary(p):
+                continue
+            if not _search_file(p):
                 break
-            if matcher(line):
-                rel = _rel_path(root_abs, p)
-                append_status = _append_match(
-                    path=rel,
-                    line_number=i,
-                    line_text=line,
-                    context_lines=source_lines,
-                )
-                if append_status == "max_results":
-                    stop_search = True
-                    break
-                if append_status == "output_cap":
-                    stop_search = True
-                    break
-                if append_status == "per_file_limit":
-                    break
-        if stop_search:
-            break
+        except OSError:
+            continue
 
     return {
         "pattern": pattern,
@@ -604,6 +739,7 @@ def search_rg(
         "match_text_truncated": match_text_truncated,
         "context_text_truncated": context_text_truncated,
         "returned_matches": len(matches),
+        **({"timed_out": True} if timed_out else {}),
         "literal": bool(literal),
         "case_sensitive": bool(case_sensitive),
         "include_hidden": bool(include_hidden),

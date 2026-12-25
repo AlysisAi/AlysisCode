@@ -9,7 +9,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypeAlias
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
 from ..tools.fs import classify_sensitive_path
@@ -544,7 +544,7 @@ def _normalize_uri_value(
     block_index: int,
 ) -> dict[str, Any]:
     uri = _path_string(value, "uri", block_index)
-    parsed = urlparse(uri)
+    parsed = urlsplit(uri)
     if parsed.scheme.casefold() != "file":
         raise ContextValidationError(
             "unsupported_uri",
@@ -553,9 +553,9 @@ def _normalize_uri_value(
             field="uri",
         )
     if parsed.netloc not in {"", "localhost"}:
-        path_text = f"//{parsed.netloc}{url2pathname(unquote(parsed.path))}"
+        path_text = f"//{parsed.netloc}{url2pathname(parsed.path)}"
     else:
-        path_text = url2pathname(unquote(parsed.path))
+        path_text = url2pathname(parsed.path)  # decodes the escapes, once
     return _normalize_path_value(
         path_text, roots, kind, is_ignored, path_policy, block_index, "uri"
     )

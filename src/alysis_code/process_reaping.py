@@ -56,8 +56,19 @@ from typing import Any
 
 from .branding import env_get
 from .command_text import command_text, decode_command_output
+from .kept_output import keep_output_bounded
 from .macos_process_tree import MacProcessTree, process_identity
 from .macos_sandbox_owner import MacSandboxOwner
+from .patient_wait import (
+    PatientLimit,
+    PatientTimeout,
+    ProgressWatch,
+    WorkDone,
+    current_limit,
+    patiently,
+    process_tree_work,
+    stop_requested,
+)
 from .runtime_kind import RuntimeKind, normalize_runtime_kind
 
 # Grace period between SIGTERM and SIGKILL for a tracked group.
@@ -717,6 +728,7 @@ def communicate_until_cancelled(
     cancel_check: Callable[[], bool],
     input: bytes | str | None = None,
     process_owner: MacSandboxOwner | None = None,
+    measure: Callable[[], WorkDone] | None = None,
 ) -> tuple[Any, Any]:
     """``process.communicate(timeout=timeout)`` that reads ``cancel_check`` while it waits.
 
@@ -726,8 +738,18 @@ def communicate_until_cancelled(
     does, and :class:`CommandCancelledError` once ``cancel_check`` returns true.
     Neither stops the process; the caller does. Optional stdin is supplied only
     to the first communicate call; retries continue that same request.
+
+    Inside :func:`patient_wait.patiently` the wait also ends when the command stops
+    making progress, with a :class:`PatientTimeout`; ``timeout`` is then the longest
+    it may take. ``measure`` tells what the command's processes have done.
     """
     deadline = None if timeout is None else time.monotonic() + timeout
+    limit = current_limit()
+    watch = (
+        None
+        if limit is None
+        else ProgressWatch(limit, measure or (lambda: process_tree_work(process.pid)))
+    )
     while True:
         if cancel_check():
             raise CommandCancelledError(process.args)
@@ -746,9 +768,64 @@ def communicate_until_cancelled(
                 if not process_owner.terminate():
                     raise CommandCleanupError(_describe_command(process.args)) from None
             if timeout is not None and deadline is not None and time.monotonic() >= deadline:
+                if watch is not None:
+                    raise PatientTimeout(
+                        process.args,
+                        timeout,
+                        f"it was still working after {timeout:g} seconds, the longest it may take",
+                        output=exc.output,
+                        stderr=exc.stderr,
+                    ) from None
                 raise subprocess.TimeoutExpired(
                     process.args, timeout, output=exc.output, stderr=exc.stderr
                 ) from None
+            why = watch.verdict() if watch is not None else None
+            if why is not None:
+                raise PatientTimeout(
+                    process.args, watch.limit.quiet_s, why, output=exc.output, stderr=exc.stderr
+                ) from None
+
+
+def run_patiently(
+    args: list[str], *, limit: PatientLimit, **popen_kwargs: Any
+) -> subprocess.CompletedProcess[bytes]:
+    """``subprocess.run(capture_output=True)`` for a small helper program, with a patient limit.
+
+    It ends at once when the command it prepares is stopped
+    (:func:`patient_wait.stopping_with`). The program and what it started are
+    ended before this raises, and its output can't hold the caller up.
+    """
+    popen_kwargs.setdefault("stdin", subprocess.DEVNULL)
+    process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **popen_kwargs)
+    try:
+        with patiently(limit):
+            stdout, stderr = communicate_until_cancelled(
+                process, timeout=limit.longest_s, cancel_check=stop_requested
+            )
+    except BaseException:
+        from .bounded_capture import _stop_owned_tree
+
+        _stop_owned_tree(process)
+        try:
+            process.communicate(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass  # Something else holds the pipes; a reader thread keeps them.
+        raise
+    return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
+
+
+def _confirm_output_closed(process: subprocess.Popen[Any], failure: Any) -> None:
+    """Take what a stopped command still printed, and note whether all of it has ended.
+
+    Its processes hold the pipes for as long as they live, so the end of the
+    output is the proof. ``cleanup_pending`` stays true without that proof.
+    """
+    failure.cleanup_pending = True
+    try:
+        failure.stdout, failure.stderr = process.communicate(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        return
+    failure.cleanup_pending = False
 
 
 def run_in_tracked_process_group(
@@ -826,6 +903,7 @@ def run_in_tracked_process_group(
     # Incomplete Windows communication transfers that lifetime to a cleanup
     # task, because Popen.__exit__ itself has no bounded pipe-close/wait path.
     process = factory(args, shell=shell, **popen_kwargs)
+    keep_output_bounded(process)
     cleanup_transferred = False
     try:
         pgid = resolve_process_group_id(int(getattr(process, "pid", 0) or 0))
@@ -884,8 +962,10 @@ def run_in_tracked_process_group(
                     tracked.process_tree.signal(signal.SIGTERM)
                 process.kill()
                 process.wait()
-                if track_descendants and tracked is not None:
+                if (track_descendants or current_limit() is not None) and tracked is not None:
                     reap_process_group(tracked, grace_seconds=_CANCEL_REAP_GRACE_SECONDS)
+                if current_limit() is not None:
+                    _confirm_output_closed(process, exc)
             raise
         except CommandCancelledError as exc:
             cleanup_requested = True
@@ -902,10 +982,7 @@ def run_in_tracked_process_group(
                 process.wait()
                 if tracked is not None:
                     reap_process_group(tracked, grace_seconds=_CANCEL_REAP_GRACE_SECONDS)
-            try:
-                exc.stdout, exc.stderr = process.communicate(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                pass
+            _confirm_output_closed(process, exc)
             diagnostic_stdout = decode_command_output(exc.stdout)
             diagnostic_stderr = decode_command_output(exc.stderr)
             raise

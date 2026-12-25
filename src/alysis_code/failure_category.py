@@ -107,6 +107,38 @@ _CONTEXT_WINDOW_ERROR_MARKERS = (
     "exceeds the available context size",  # llama.cpp
     "greater than the context length",  # LM Studio
 )
+# Services word this refusal differently and put their own numbers inside the
+# sentence, so beyond the fixed phrases it is recognised by what one sentence
+# states: a measure of the context that is over a limit, or a measure in
+# tokens or length of what was sent that is over one. A limit on the reply
+# ("max_tokens is too large") names neither. A path to one field of the
+# request (input[3].call_id) is not a measure of the input.
+_OVER_LIMIT = (
+    r"(?:exceed(?:s|ed|ing)?|overflow(?:s|ed)?|too (?:long|large|big|many)"
+    r"|(?:longer|larger|greater|bigger|more) than|not enough)"
+)
+_CONTEXT_MEASURE = r"(?:context[ _-](?:length|window|size|limit)|n_ctx)"
+_SENT_CONTENT = r"(?<![\w.'\"])(?:prompt|inputs?|request|messages|conversation)(?![\w.\[])"
+_CONTEXT_OVER_LIMIT_RE = re.compile(
+    rf"{_CONTEXT_MEASURE}.*{_OVER_LIMIT}|{_OVER_LIMIT}.*{_CONTEXT_MEASURE}"
+    # Not context_deadline_exceeded: that is a time limit.
+    r"|exceed\w*_context|context_(?!\w*(?:deadline|time))(?:\w*_)?(?:exceed|overflow)"
+)
+_SENT_CONTENT_OVER_LIMIT_RE = re.compile(
+    rf"{_SENT_CONTENT}.*{_OVER_LIMIT}|{_OVER_LIMIT}.*{_SENT_CONTENT}"
+)
+# The same refusal stated as the limit alone.
+_SENT_CONTENT_LIMIT_RE = re.compile(
+    r"maximum (?:prompt|input|context|model) length|range of input length"
+)
+_LENGTH_MEASURE_RE = re.compile(r"\b(?:tokens?|length)\b")
+_REPLY_LIMIT_RE = re.compile(
+    r"\b(?:max_tokens|max_(?:output|completion|new)_tokens|(?:output|completion) tokens?)\b"
+)
+# A provider says at the start what is wrong. What it may quote after that is the person's own
+# text, which can be about anything, and long.
+_MAX_REFUSAL_CHARACTERS = 4_000
+_SENTENCE_END_RE = re.compile(r"[.;!?]\s|\n")
 
 
 def failure_category_value(category: FailureCategory | str | None) -> str | None:
@@ -147,7 +179,8 @@ def is_provider_throttling_error(error: Any) -> bool:
     message = str(error or "").casefold()
     if not message:
         return False
-    if _HTTP_429_RE.search(message):
+    # With a status in hand, a 429 in the message is some other number (a size, a count).
+    if status_code is None and _HTTP_429_RE.search(message):
         return True
     if any(marker in message for marker in _THROTTLE_MESSAGE_MARKERS):
         return True
@@ -223,10 +256,26 @@ def is_context_window_exceeded_error(error: Any) -> bool:
     as compactable.
     """
 
-    message = _exception_chain_message(error)
-    if not message:
+    message = " ".join(
+        str(exc or "")[:_MAX_REFUSAL_CHARACTERS].casefold() for exc in _iter_exception_chain(error)
+    )
+    if not message.strip():
         return False
-    return any(marker in message for marker in _CONTEXT_WINDOW_ERROR_MARKERS)
+    if any(marker in message for marker in _CONTEXT_WINDOW_ERROR_MARKERS):
+        return True
+    if is_provider_billing_error(error) or is_provider_throttling_error(message):
+        return False
+    return any(_states_input_over_limit(part) for part in _SENTENCE_END_RE.split(message))
+
+
+def _states_input_over_limit(sentence: str) -> bool:
+    if _CONTEXT_OVER_LIMIT_RE.search(sentence) or _SENT_CONTENT_LIMIT_RE.search(sentence):
+        return True
+    return (
+        _LENGTH_MEASURE_RE.search(sentence) is not None
+        and _REPLY_LIMIT_RE.search(sentence) is None
+        and _SENT_CONTENT_OVER_LIMIT_RE.search(sentence) is not None
+    )
 
 
 def extract_status_code(error: Any) -> int | None:

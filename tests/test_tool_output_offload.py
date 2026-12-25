@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ from alysis_code.ide.artifacts import ArtifactRoot, ArtifactStore
 from alysis_code.llm.types import LLMResponse, ToolCall
 from alysis_code.session_artifacts import SessionArtifactLayout
 from alysis_code.session_store import read_session_events
+from alysis_code.surface import ApprovalDecision, NoopSurface
 from alysis_code.tools.artifacts import (
     SessionArtifactReadError,
     session_artifact_read,
@@ -1165,3 +1167,88 @@ def test_browser_offloaded_controls_are_bounded_and_preserve_real_refs(tmp_path)
     assert len(json.dumps(stub["elements"], ensure_ascii=False)) <= 3500
     assert all(element in elements for element in stub["elements"])
     assert "never guess" in stub["element_details"]
+
+
+@pytest.mark.parametrize("words", ["Το σύνολο είναι 4.250 ευρώ. ", "发票总额为四千元。", "🎉🌻 "])
+def test_a_shortened_output_stays_readable_and_short_in_every_script(
+    tmp_path: Path, words: str
+) -> None:
+    offloader = ToolOutputOffloader(
+        artifact_layout=SessionArtifactLayout(filesystem_root=tmp_path),
+        workspace_root=None,
+        threshold_chars=6000,
+        preview_chars=2000,
+    )
+    content = json.dumps({"stdout": words * 2000}, ensure_ascii=False)
+    shown = offloader.maybe_offload(
+        tool_name="shell_run", tool_call_id="c1", step=1, result={}, content_json=content
+    ).content_for_message
+    assert words * 5 in shown
+    assert len(shown) < 3500
+    # A lone surrogate from an undecodable file name must not make the request unsendable.
+    broken = offloader.maybe_offload(
+        tool_name="fs_list", tool_call_id="c2", step=1, result={}, content_json="\udcff" + content
+    ).content_for_message
+    assert json.loads(broken.encode("utf-8"))["tool"] == "fs_list"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="The command is written for a POSIX shell")
+def test_the_error_of_a_long_command_reaches_the_model(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_MODE", "off")
+    script = "\n".join(f"στήλη_{number} = {number}" for number in range(200))
+    command = (
+        f"'{sys.executable}' - <<'EOF'\n{script}\n"
+        "raise ValueError('Λείπει η τελευταία γραμμή')\nEOF\necho τέλος"
+    )
+
+    class Approving(NoopSurface):
+        def request_approval(self, request) -> ApprovalDecision:
+            return ApprovalDecision(allow=True)
+
+    class Client:
+        model = "test-model"
+        temperature = 0.2
+        requests: list[list[dict[str, Any]]] = []
+
+        def chat(self, *, messages, **_kwargs) -> LLMResponse:
+            self.requests.append(list(messages))
+            if len(self.requests) > 1:
+                return LLMResponse(content="Done.", tool_calls=[], raw={})
+            call = ToolCall(id="run", name="shell_run", arguments={"cmd": command})
+            return LLMResponse(content="", tool_calls=[call], raw={})
+
+    session = create_session(
+        cfg=AppConfig(model="gpt-5-nano", stream=False, routing_mode="code_only"),
+        root=tmp_path,
+        mode="fullaccess",
+        yes=True,
+        max_steps=3,
+        no_log=True,
+        api_key_override="test-key",
+        session_log_dir_override=tmp_path / "runtime" / "sessions",
+        session_id_override="long-command",
+        enable_compaction=False,
+        enable_tool_output_offload=True,
+        enable_conversation_summarization=False,
+        verification_enabled=False,
+        surface=Approving(),
+    )
+    session.client = client = Client()
+    try:
+        session.run_turn("Τρέξε το")
+    finally:
+        session.close()
+    [message] = [item for item in client.requests[-1] if item.get("role") == "tool"]
+    result = json.loads(message["content"])
+    assert "Λείπει η τελευταία γραμμή" in result["stderr"]
+    assert result["stdout"].strip() == "τέλος"
+    assert result["exit_code"] == 0
+    assert "στήλη_150" not in message["content"]
+
+
+def test_a_shortened_shell_result_says_how_its_errors_begin_and_end() -> None:
+    from alysis_code.tools.registry import _summary_shell_run
+
+    trace = "Traceback (most recent call last):\n  File x\nValueError: 値がありません"
+    summary = _summary_shell_run({"exit_code": 1, "stdout": "", "stderr": trace})
+    assert "Traceback" in summary and "ValueError: 値がありません" in summary

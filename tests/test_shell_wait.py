@@ -437,3 +437,24 @@ def test_repeated_empty_shell_output_polls_produce_wait_guidance(
         assert second["wait_guidance"]["suggested_arguments"]["process_id"] == started["process_id"]
     finally:
         session.close()
+
+
+def test_shell_wait_moves_past_a_line_longer_than_its_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    session = _session_with_runner(
+        monkeypatch,
+        tmp_path,
+        _FakeBackgroundRunner(stdout_text="μ" * 50 + "\nέτοιμο\n", auto_exit=False),
+    )
+    try:
+        started = session.tools["shell_background"].run({"cmd": "fake"})
+        args = {"process_id": started["process_id"], "wait_seconds": 5, "max_bytes": 20}
+        first = session.tools["shell_wait"].run(args)
+        assert first["output_truncated_by_max_bytes"] is True
+        # Asking again gives the next line, not the same beginning for ever.
+        second = session.tools["shell_wait"].run(args)
+        assert [line["text"] for line in second["lines"]] == ["έτοιμο\n"]
+    finally:
+        session.close()

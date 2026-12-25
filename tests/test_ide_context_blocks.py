@@ -278,3 +278,16 @@ def test_path_policy_failures_are_fail_closed(tmp_path: Path) -> None:
             path_policy=broken_policy,  # type: ignore[arg-type]
         )
     assert excinfo.value.code == "path_policy_failed"
+
+
+@pytest.mark.parametrize(
+    "name", ["My%20report.pdf", "Έκθεση 100%25.txt", "a;b.txt", "x#y?z.txt", "plain name.txt"]
+)
+def test_a_file_uri_names_the_file_it_was_made_from(tmp_path: Path, name: str) -> None:
+    file = tmp_path / name
+    file.write_text("x", encoding="utf-8")
+    for uri in (file.as_uri(), file.as_uri().replace("%3B", ";")):
+        bundle = sanitize_context_blocks(
+            [{"type": "file", "uri": uri, "content": "x"}], workspace_roots=[tmp_path]
+        )
+        assert bundle.blocks[0].data["path"] == name

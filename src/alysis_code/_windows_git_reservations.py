@@ -36,14 +36,18 @@ class GitLease:
                 if cancel_check and cancel_check():
                     from .process_reaping import CommandCancelledError
 
-                    raise CommandCancelledError("Git operation cancelled before launch")
+                    raise CommandCancelledError(
+                        "Cancelled while waiting for another command in this folder"
+                    )
                 status = api.WaitForSingleObject(self.handle, 100)
                 if status in (0, 0x80):
                     break
                 if status != 258:
                     raise ctypes.WinError(ctypes.get_last_error())
                 if time.monotonic() >= deadline:
-                    raise TimeoutError("Another contained Git operation is still running")
+                    raise TimeoutError(
+                        "Another command is still working in this folder; nothing was started"
+                    )
         except BaseException:
             api.CloseHandle(self.handle)
             raise
@@ -54,12 +58,26 @@ class GitLease:
 
 
 class GitReservations:
-    def __init__(self):
+    def __init__(self, on_made=None):
+        """``on_made`` hears about the entries as soon as they exist (``ForegroundRecords``)."""
+        self.on_made = on_made
         self.api = _Api()
         self.pins = []
         self.created = []
 
     def reserve(self, root: Path, paths: list[str]):
+        known = len(self.created)
+        try:
+            self._reserve(root, paths)
+        finally:
+            if self.on_made is not None and len(self.created) > known:
+                self.on_made(
+                    [(path, identity, directory) for path, _, identity, directory in self.created][
+                        known:
+                    ]
+                )
+
+    def _reserve(self, root: Path, paths: list[str]):
         api = self.api
         pin = _PinnedDirectory(api, root)
         self.pins.append(pin)
@@ -139,17 +157,19 @@ class GitReservations:
         self.created.clear()
         return made
 
-    def close(self):
+    def close(self) -> list[tuple[Path, tuple[int, bytes], bool]]:
+        """Remove the entries. Returns those that something has open."""
         # Closing only happens after the native job has drained (including on
         # cancellation). The helper independently retains its own policy pins.
         for pin in reversed(self.pins):
             pin.close()
         self.pins.clear()
-        remove_reservations(
+        _, busy = remove_reservations(
             [(path, identity, directory) for path, _, identity, directory in self.created],
             api=self.api,
         )
         self.created.clear()
+        return busy
 
 
 class HeldDirectories:
@@ -270,6 +290,19 @@ class HeldNames:
             self.kernel.CloseHandle(handle)
         self.handles.clear()
         self.paths.clear()
+
+
+def identify(path: Path) -> tuple[Path, tuple[int, bytes], bool] | None:
+    """The entry that ``path`` is now, for ``remove_reservations``."""
+    api = _Api()
+    handle = api.kernel.CreateFileW(str(path), 0x80, 7, None, 3, 0x02200000, None)
+    if handle == w.HANDLE(-1).value:
+        return None
+    try:
+        info = api.info(handle)
+        return path, info.identity(), bool(info.attributes & 0x10)
+    finally:
+        api.close(handle)
 
 
 def remove_reservations(

@@ -786,3 +786,34 @@ def test_profile_check_refuses_an_unknown_name(
     assert json.loads(result.output) == {"error": "Unknown profile or preset: nope", "ok": False}
     assert calls == []
     assert build_capabilities_payload()["features"]["profile.check-json"] is True
+
+
+@pytest.mark.parametrize("has_key", [False, True])
+def test_config_set_base_url_says_when_it_selects_another_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, has_key: bool
+) -> None:
+    monkeypatch.setenv("ALYSIS_CONFIG_DIR", os.fspath(tmp_path))
+    for name in ("ALYSIS_API_KEY", "OPENAI_API_KEY", "MISTRAL_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    if has_key:
+        monkeypatch.setenv("MISTRAL_API_KEY", "test-key-123")
+    command = ["config", "set", "base_url", "https://api.mistral.ai/v1"]
+
+    first = CliRunner().invoke(alysis_app, command)
+    again = CliRunner().invoke(alysis_app, command)
+
+    assert first.exit_code == again.exit_code == 0
+    assert "Active profile: mistral" in first.output
+    assert ("no API key yet" in first.output) is not has_key
+    assert "Active profile" not in again.output
+
+
+def test_config_set_base_url_asks_for_no_key_of_a_server_on_this_computer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ALYSIS_CONFIG_DIR", os.fspath(tmp_path))
+    monkeypatch.delenv("ALYSIS_API_KEY", raising=False)
+    command = ["config", "set", "base_url", "http://localhost:11434/v1"]
+    result = CliRunner().invoke(alysis_app, command)
+    assert result.exit_code == 0 and "Active profile: ollama" in result.output
+    assert "API key" not in result.output

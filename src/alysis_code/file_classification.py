@@ -435,3 +435,42 @@ def classify_path(path: str) -> PathClassification:
         "unknown",
         "unknown extensionless paths",
     )
+
+
+# How the first bytes of common non-text files start, with what to call each to a reader.
+_BINARY_SIGNATURES = (
+    (b"%PDF-", "a PDF document"),
+    (b"PK\x03\x04", "a Word, Excel or PowerPoint file or another ZIP archive"),
+    (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "an older or password-protected Office file"),
+    (b"\x89PNG\r\n\x1a\n", "a PNG image"),
+    (b"\xff\xd8\xff", "a JPEG image"),
+    (b"GIF87a", "a GIF image"),
+    (b"GIF89a", "a GIF image"),
+)
+UTF16_MARKS = (b"\xff\xfe", b"\xfe\xff")
+
+
+def is_utf16_text(head: bytes) -> bool:
+    """Whether a file declares UTF-16 text with a byte order mark (UTF-32's mark starts alike)."""
+    return head.startswith(UTF16_MARKS) and not head.startswith(b"\xff\xfe\x00\x00")
+
+
+def decoded_text(data: bytes) -> str | None:
+    """A whole file's text without its byte order mark, or None when it isn't Unicode text."""
+    try:
+        text = data.decode("utf-16" if is_utf16_text(data) else "utf-8-sig")
+    except UnicodeDecodeError:
+        return None
+    return None if "\x00" in text else text
+
+
+def binary_content_description(head: bytes) -> str | None:
+    """What a file that isn't text is, from its first bytes and never its name; None for text."""
+    for signature, description in _BINARY_SIGNATURES:
+        if head.startswith(signature):
+            return description
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "a WebP image"
+    if b"\x00" in head and not is_utf16_text(head):
+        return "a binary file"
+    return None

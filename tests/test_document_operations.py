@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import sys
+import zipfile
+from pathlib import Path
 
 import pytest
 from docx import Document
@@ -14,6 +16,7 @@ from alysis_code.office import FORMATS
 from alysis_code.office.__main__ import _adapter
 from alysis_code.session_store import SessionStore
 from alysis_code.surface import ApprovalDecision, NoopSurface
+from tests.test_bots_documents import compound_file
 
 
 class Surface(NoopSurface):
@@ -435,16 +438,39 @@ def test_offloaded_xlsx_inspect_exposes_eligibility_without_contents(
         {"action": "inspect", "source": filename.name}
     )
     preview = _document_preview(tmp_path, result)
-    assert result["content"]["editable"] is not empty_protection_marker
+    assert result["content"]["editable"] is True
     brief = result["edit_feasibility"]
-    assert brief["editable"] is not empty_protection_marker
-    assert brief["blocker_count"] == int(empty_protection_marker)
+    assert brief["editable"] is True
+    assert brief["edit"]["spec"]["expected_source_sha256"] == result["source_sha256"]
     assert "fixture data" not in json.dumps(brief)
     assert json.dumps({"edit_feasibility": brief}, separators=(",", ":"))[1:-1] in preview
     if empty_protection_marker:
-        assert result["content"]["edit_blockers"] == [
-            "Unsupported workbook feature: workbookProtection"
-        ]
+        # Its cells can be edited in place, so nothing says that the file can't be edited.
+        assert brief["scope"] == "cells"
+        assert "edit_blockers" not in result["content"]
+
+
+@pytest.mark.parametrize("format_name", ["docx", "xlsx", "pptx"])
+def test_the_guide_for_editing_a_file_reaches_the_model_whole(tmp_path, format_name):
+    from alysis_code.compaction.settings import CompactionSettings
+
+    tool = tools_for(tmp_path)["document_operation"]
+    guide = tool.run({"action": "describe", "format": format_name, "source": f"a.{format_name}"})
+    text = json.dumps(guide, ensure_ascii=False, separators=(",", ":"))
+    assert len(text) < CompactionSettings().tool_output_offload_threshold_chars
+    assert guide["guide"]["edit"] and "create" not in guide["guide"]
+
+
+def test_an_edit_without_the_version_it_is_for_says_what_is_missing(tmp_path):
+    from openpyxl import Workbook
+
+    Workbook().save(tmp_path / "Έξοδα.xlsx")
+    (tmp_path / "edit.json").write_text(
+        json.dumps({"changes": [{"sheet": "Sheet", "cell": "A1", "value": 1}]})
+    )
+    arguments = {"action": "edit", "source": "Έξοδα.xlsx", "spec": "edit.json", "output": "b.xlsx"}
+    with pytest.raises(ValueError, match="needs expected_source_sha256: copy source_sha256"):
+        tools_for(tmp_path)["document_operation"].run(arguments)
 
 
 @pytest.mark.parametrize(
@@ -462,3 +488,122 @@ def test_native_inspect_exposes_scope_not_global_editability(tmp_path, format_na
     preview = _document_preview(tmp_path, result)
     assert '"edit_feasibility"' in preview
     assert f'"scope":"{scope}"' in preview
+
+
+def _long_pdf(path, pages, *, scans=()):
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.pdfgen.canvas import Canvas
+
+    import alysis_code.documents as document_tools
+
+    fonts = Path(document_tools.__file__).parent / "fonts"
+    pdfmetrics.registerFont(TTFont("LongPdf", str(fonts / "LiberationSans-Regular.ttf")))
+    canvas = Canvas(str(path))
+    for number in range(1, pages + 1):
+        if number in scans:
+            canvas.rect(100, 100, 300, 300, fill=1)
+        else:
+            canvas.setFont("LongPdf", 9)
+            for line in range(40):
+                canvas.drawString(
+                    40, 800 - 18 * line, f"Σελίδα {number}, άρθρο {line}: clause text"
+                )
+        canvas.showPage()
+    canvas.save()
+
+
+def test_a_long_pdf_is_read_in_parts_without_losing_a_page(tmp_path):
+    _long_pdf(tmp_path / "Σύμβαση.pdf", 137)
+    tool = tools_for(tmp_path)["document_operation"]
+    call = {"action": "inspect", "source": "Σύμβαση.pdf"}
+    seen = []
+    result = tool.run(call)
+    assert result["page_count"] == 137 and result["first_page"] == 1
+    while True:
+        for page in result["pages"]:
+            assert f"Σελίδα {page['page']}, άρθρο 0:" in page["content"]
+            assert f"Σελίδα {page['page']}, άρθρο 39:" in page["content"]
+            assert page["truncated"] is False
+            seen.append(page["page"])
+        if "next_pages" not in result:
+            break
+        result = tool.run({**call, "pages": result["next_pages"]})
+    assert seen == list(range(1, 138))
+    assert [page["page"] for page in tool.run({**call, "pages": "120"})["pages"]] == [120]
+
+
+def test_scanned_pages_of_a_long_pdf_come_back_as_images(tmp_path):
+    _long_pdf(tmp_path / "scan.pdf", 90, scans=range(1, 90))
+    tool = tools_for(tmp_path)["document_operation"]
+    result = tool.run({"action": "inspect", "source": "scan.pdf", "pages": "75-90"})
+    assert [page["page"] for page in result["page_images"]] == list(range(75, 85))
+    assert all((tmp_path / page["image"]).is_file() for page in result["page_images"])
+    assert "no_text" not in result["pages"][-1] and result["pages"][0]["no_text"] is True
+    assert not list(tmp_path.glob(".alysis-pdf-*"))
+
+
+def test_a_crowded_pdf_page_is_read_whole(tmp_path):
+    from reportlab.pdfgen.canvas import Canvas
+
+    canvas = Canvas(str(tmp_path / "wide.pdf"), pagesize=(4000, 3000))
+    for line in range(290):
+        canvas.drawString(20, 2980 - 10 * line, f"row {line}: " + "value " * 12)
+    canvas.save()
+    page = tools_for(tmp_path)["document_operation"].run(
+        {"action": "inspect", "source": "wide.pdf"}
+    )["pages"][0]
+    assert "row 289:" in page["content"] and page["truncated"] is False
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"pages": "3-9"}, "It has 2 pages"),
+        ({"pages": "0"}, "1-based"),
+        ({"pages": "last"}, "one page or a range"),
+        ({"action": "edit", "output": "b.pdf"}, "can't be edited"),
+        ({"source": "locked.pdf"}, "protected with a password"),
+        ({"source": "cut.pdf"}, "damaged or incomplete"),
+    ],
+)
+def test_a_pdf_that_cannot_be_read_as_asked_says_why(tmp_path, changes, message):
+    from reportlab.pdfgen.canvas import Canvas
+
+    _long_pdf(tmp_path / "two.pdf", 2)
+    (tmp_path / "cut.pdf").write_bytes((tmp_path / "two.pdf").read_bytes()[:300])
+    canvas = Canvas(str(tmp_path / "locked.pdf"), encrypt="κωδικός")
+    canvas.drawString(50, 700, "text")
+    canvas.save()
+    with pytest.raises((ValueError, AgentRuntimeError), match=message):
+        tools_for(tmp_path)["document_operation"].run(
+            {"action": "inspect", "source": "two.pdf", **changes}
+        )
+
+
+@pytest.mark.parametrize(
+    ("name", "data", "message"),
+    [
+        ("μισθοί.xlsx", compound_file("EncryptionInfo", "EncryptedPackage"), "with a password"),
+        ("παλιό.docx", compound_file("WordDocument"), "an older or password-protected Office file"),
+        ("σάρωση.docx", b"%PDF-1.7 text", "is a PDF document, not the Office format"),
+        ("notes.docx", "Απλό κείμενο".encode(), "is plain text, not the Office format"),
+        ("half.pptx", b"PK\x03\x04" + b"x" * 400, "damaged or incomplete"),
+        ("empty.docx", b"", "is empty"),
+    ],
+    ids=["protected", "older", "pdf", "text", "damaged", "empty"],
+)
+def test_a_file_that_is_not_the_office_file_it_says_is_explained(tmp_path, name, data, message):
+    (tmp_path / name).write_bytes(data)
+    with pytest.raises(ValueError, match=message):
+        tools_for(tmp_path)["document_operation"].run({"action": "inspect", "source": name})
+
+
+def test_a_part_that_is_too_large_is_not_called_encrypted(tmp_path):
+    with zipfile.ZipFile(tmp_path / "πωλήσεις.xlsx", "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("xl/worksheets/sheet1.xml", bytes(21 * 2**20))
+    with pytest.raises(ValueError, match="sheet1.xml is 21 MB") as refusal:
+        tools_for(tmp_path)["document_operation"].run(
+            {"action": "inspect", "source": "πωλήσεις.xlsx"}
+        )
+    assert "ncrypted" not in str(refusal.value)

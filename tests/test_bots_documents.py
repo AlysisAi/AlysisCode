@@ -666,3 +666,202 @@ def test_background_work_reads_library_images_and_documents(computer_work, image
         assert images_in(last) == []
         assert image_read["content"] is None
         assert "can't see images" in image_read["message"]
+
+
+# ---------------------------------------------------------------- what Word shows
+
+
+WORD = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+MATH = 'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"'
+
+
+def word_file(*blocks: str) -> bytes:
+    """A document whose body holds these blocks, as Word stores them."""
+    import docx
+    from docx.oxml import parse_xml
+
+    document = docx.Document()
+    body = document.element.body
+    for block in blocks:
+        body.insert(len(body) - 1, parse_xml(block.replace(">", f" {WORD} {MATH}>", 1)))
+    out = io.BytesIO()
+    document.save(out)
+    return out.getvalue()
+
+
+def both_readers(tmp_path, data: bytes) -> list[str]:
+    """The text an owl reads, and the paragraphs a Work session inspects."""
+    from alysis_code.office.word import inspect
+
+    (tmp_path / "file.docx").write_bytes(data)
+    paragraphs = inspect(tmp_path / "file.docx")["paragraphs"]
+    return [read("file.docx", data)["content"], "\n".join(item["text"] for item in paragraphs)]
+
+
+def test_characters_word_stores_apart_from_text_are_read(tmp_path):
+    data = word_file(
+        "<w:p><w:r><w:t>Τηλ. 210</w:t><w:noBreakHyphen/><w:t>555</w:t><w:noBreakHyphen/>"
+        "<w:t>1234, έτη 2024</w:t><w:noBreakHyphen/><w:t>25</w:t></w:r></w:p>",
+        "<w:p><m:oMath><m:r><m:t>x=</m:t></m:r><m:f><m:num><m:r><m:t>1</m:t></m:r></m:num>"
+        "<m:den><m:r><m:t>2</m:t></m:r></m:den></m:f><m:sSup><m:e><m:r><m:t>y</m:t></m:r></m:e>"
+        "<m:sup><m:r><m:t>3</m:t></m:r></m:sup></m:sSup></m:oMath></w:p>",
+    )
+    for text in both_readers(tmp_path, data):
+        assert "Τηλ. 210-555-1234, έτη 2024-25" in text
+        assert "x=(1)/(2)y^(3)" in text
+
+
+def test_text_moved_with_tracked_changes_is_read_once_where_it_stands_now(tmp_path):
+    run = "<w:r><w:t>Η πληρωμή γίνεται σε 30 ημέρες.</w:t></w:r>"
+    data = word_file(
+        f'<w:p><w:moveFrom w:id="1" w:author="A">{run}</w:moveFrom></w:p>',
+        "<w:p><w:r><w:t>Middle</w:t></w:r></w:p>",
+        f'<w:p><w:moveTo w:id="2" w:author="A">{run}</w:moveTo></w:p>',
+    )
+    for text in both_readers(tmp_path, data):
+        assert text.count("30 ημέρες") == 1
+        assert text.index("Middle") < text.index("30 ημέρες")
+
+
+def test_filled_in_controls_of_a_word_form_are_read():
+    def cell(text):
+        return f"<w:tc><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc>"
+
+    def control(content):
+        return f"<w:sdt><w:sdtContent>{content}</w:sdtContent></w:sdt>"
+
+    data = word_file(
+        f"<w:tbl><w:tr>{cell('Όνομα')}{control(cell('Μαρία'))}{cell('τέλος')}</w:tr>"
+        f"{control('<w:tr>' + cell('Date') + control(cell('2026-05-01')) + '</w:tr>')}</w:tbl>",
+        '<w:customXml w:element="clause"><w:p><w:r><w:t>Όρος 7</w:t></w:r></w:p></w:customXml>',
+    )
+    content = read("αίτηση.docx", data)["content"]
+    assert "Όνομα\tΜαρία\tτέλος\n" in content
+    assert "Date\t2026-05-01\n" in content
+    assert "Όρος 7\n" in content
+
+
+def test_notes_comments_and_page_headers_of_a_word_file_are_read():
+    import docx
+
+    document = docx.Document()
+    document.sections[0].header.paragraphs[0].text = "Σύμβαση αρ. 7781"
+    document.sections[0].footer.paragraphs[0].text = "Confidential"
+    paragraph = document.add_paragraph("Η πληρωμή γίνεται σε 30 ημέρες")
+    document.add_comment(paragraph.runs[0], text="Να γίνουν 60;", author="Ελένη")
+    out = io.BytesIO()
+    document.save(out)
+
+    note = "/word/footnotes.xml"
+    names = "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"
+    relation = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes"
+    data = replace_part(
+        out.getvalue(),
+        "word/document.xml",
+        lambda xml: xml.replace(
+            "ημέρες</w:t></w:r>".encode(),
+            'ημέρες</w:t></w:r><w:r><w:footnoteReference w:id="7"/></w:r>'.encode(),
+        ),
+    )
+    data = replace_part(
+        data,
+        "word/_rels/document.xml.rels",
+        lambda xml: xml.replace(
+            b"</Relationships>",
+            f'<Relationship Id="rIdN" Type="{relation}" Target="footnotes.xml"/></Relationships>'.encode(),
+        ),
+    )
+    data = replace_part(
+        data,
+        "[Content_Types].xml",
+        lambda xml: xml.replace(
+            b"</Types>", f'<Override PartName="{note}" ContentType="{names}"/></Types>'.encode()
+        ),
+    )
+    with_note = io.BytesIO(data)
+    with zipfile.ZipFile(with_note, "a") as archive:
+        archive.writestr(
+            note[1:],
+            f'<w:footnotes {WORD}><w:footnote w:id="0" w:type="separator"><w:p/></w:footnote>'
+            '<w:footnote w:id="7"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t>Εκτός Αυγούστου'
+            "</w:t></w:r></w:p></w:footnote></w:footnotes>",
+        )
+    content = read("σύμβαση.docx", with_note.getvalue())["content"]
+    assert "30 ημέρες[footnote 1]" in content
+    assert "[footnote 1] Εκτός Αυγούστου\n" in content
+    assert "[comment 1] Ελένη: Να γίνουν 60;\n" in content
+    assert content.count("Σύμβαση αρ. 7781") == 1 and "Confidential" in content
+    # The body comes first, so reading on by offset is unaffected.
+    assert content.index("30 ημέρες") < content.index("--- Footnotes ---")
+
+
+def test_the_numbers_behind_charts_are_read(tmp_path):
+    import pptx
+    from pptx.chart.data import CategoryChartData, XyChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+    from pptx.util import Inches
+
+    from alysis_code.office import word
+
+    deck = pptx.Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    sales = CategoryChartData()
+    sales.categories = ["Α' τρίμηνο", "Q2"]
+    sales.add_series("Πωλήσεις", (120.5, None))
+    sales.add_series("Costs", (80, 95))
+    frame = slide.shapes.add_chart(
+        XL_CHART_TYPE.COLUMN_CLUSTERED, 0, 0, Inches(4), Inches(3), sales
+    )
+    frame.chart.has_title = True
+    frame.chart.chart_title.text_frame.text = "Αποτελέσματα"
+    scatter = XyChartData()
+    points = scatter.add_series("Δοκιμή")
+    points.add_data_point(1.5, 10)
+    slide.shapes.add_chart(XL_CHART_TYPE.XY_SCATTER, 0, 0, Inches(4), Inches(3), scatter)
+    out = io.BytesIO()
+    deck.save(out)
+    content = read("deck.pptx", out.getvalue())["content"]
+    assert "[Chart: column] Αποτελέσματα\n\tΠωλήσεις\tCosts\n" in content
+    assert "Α' τρίμηνο\t120.5\t80\nQ2\t\t95\n" in content
+    assert "\tΔοκιμή\n1.5\t10\n" in content
+
+    spec = {"blocks": [{"kind": "chart", **word.charts.EXAMPLE}]}
+    word.create(spec, tmp_path / "chart.docx", tmp_path)
+    content = read("chart.docx", (tmp_path / "chart.docx").read_bytes())["content"]
+    assert word.charts.EXAMPLE["title"] in content
+    for series in word.charts.EXAMPLE["series"]:
+        assert series["name"] in content
+        assert all(str(value) in content for value in series["values"])
+
+
+def test_ticks_choices_and_symbols_in_a_word_form_are_read(tmp_path):
+    def field(settings):
+        return (
+            f'<w:r><w:fldChar w:fldCharType="begin"><w:ffData>{settings}</w:ffData></w:fldChar></w:r>'
+            '<w:r><w:instrText xml:space="preserve"> FORM </w:instrText></w:r>'
+            '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+        )
+
+    def sym(font, char):
+        return f'<w:r><w:sym w:font="{font}" w:char="{char}"/></w:r>'
+
+    def text(value):
+        return f'<w:r><w:t xml:space="preserve">{value}</w:t></w:r>'
+
+    options = '<w:listEntry w:val="Αθήνα"/><w:listEntry w:val="Πάτρα"/>'
+    data = word_file(
+        f"<w:p>{field('<w:checkBox><w:default w:val="0"/><w:checked/></w:checkBox>')}{text(' Ναι ')}"
+        f"{field('<w:checkBox><w:default w:val="1"/><w:checked w:val="0"/></w:checkBox>')}"
+        f"{text(' Όχι')}</w:p>",
+        f"<w:p>{text('Πόλη: ')}{field(f'<w:ddList><w:result w:val="1"/>{options}</w:ddList>')}</w:p>",
+        f"<w:p>{text('City: ')}{field(f'<w:ddList>{options}</w:ddList>')}</w:p>",
+        f"<w:p>{sym('Wingdings', 'F0FE')}{text(' yes ')}{sym('Wingdings', 'F0A8')}{text(' no')}</w:p>",
+        f"<w:p>{text('Χ ')}{sym('Symbol', 'F0B3')}{text(' 5')}{sym('Symbol', 'F06D')}"
+        f"{sym('Some Pictures', 'F041')}{sym('Arial', '20AC')}</w:p>",
+    )
+    for shown in both_readers(tmp_path, data):
+        assert "☒ Ναι ☐ Όχι" in shown
+        assert "Πόλη: Πάτρα" in shown
+        assert "City: Αθήνα" in shown
+        assert "☑ yes ☐ no" in shown
+        assert "Χ ≥ 5μ[symbol]€" in shown

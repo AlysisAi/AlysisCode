@@ -44,6 +44,8 @@ STREAM_ERROR_STATUS = {
     "internal_server_error": 500,
     "api_error": 500,
     "overloaded_error": 503,
+    "server_is_overloaded": 503,
+    "slow_down": 503,
     "service_unavailable": 503,
     "hosted_routing_unavailable": 503,
 }

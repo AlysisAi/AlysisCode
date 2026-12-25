@@ -4,7 +4,6 @@ import asyncio
 import json
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import urlsplit
 
 import httpx
 
@@ -15,8 +14,12 @@ from ..llm.provider_limits import (
 )
 from ..safety import SafeHttpError, safe_http_request
 from ..safety.safe_http import Resolver
-from ..web_research import extract_public_web_urls, normalize_web_url
-from .http_timeout import build_http_timeout_budget, format_http_timeout_error
+from ..web_research import extract_public_web_urls, normalize_web_url, url_in_domains
+from .http_timeout import (
+    build_http_timeout_budget,
+    format_http_timeout_error,
+    search_total_timeout,
+)
 from .web_search_models import (
     _DASHSCOPE_CHAT_SEARCH_MODEL_PREFIXES as _DASHSCOPE_CHAT_SEARCH_MODEL_PREFIXES,
 )
@@ -296,20 +299,6 @@ def _effective_source_url(source: dict[str, str]) -> str | None:
     return normalize_web_url(source.get("url"))
 
 
-def _host_matches_allowed_domains(url: str, allowed_domains: list[str] | None) -> bool:
-    if not allowed_domains:
-        return True
-    try:
-        host = (urlsplit(url).hostname or "").rstrip(".").lower()
-    except ValueError:
-        return False
-    for domain in allowed_domains:
-        normalized = str(domain or "").strip().rstrip(".").lower()
-        if host == normalized or host.endswith(f".{normalized}"):
-            return True
-    return False
-
-
 def _dedupe_sources(
     sources: list[dict[str, str]],
     *,
@@ -330,7 +319,7 @@ def _dedupe_sources(
             if not existing.get("snippet") and source.get("snippet"):
                 existing["snippet"] = str(source["snippet"]).strip()
             continue
-        if not _host_matches_allowed_domains(effective_url or raw_url, allowed_domains):
+        if not url_in_domains(effective_url or raw_url, allowed_domains):
             continue
         index_by_url[dedupe_key] = len(deduped)
         cleaned = {
@@ -432,6 +421,7 @@ def dashscope_chat_search(
                     "POST",
                     url,
                     timeout=timeout_s,
+                    total_timeout=search_total_timeout(timeout_s),
                     headers=headers,
                     json=payload,
                     _transport=transport,  # type: ignore[arg-type]

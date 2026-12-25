@@ -11,6 +11,7 @@ from ..branding import env_get
 from ..error_text import sanitize_error_text_for_output
 from ..provider_telemetry import ProviderCallTelemetryRecorder
 from ..request_estimation import estimate_provider_payload_tokens
+from ..unicode_text import well_formed_json
 from .base import input_token_count_request, scoped_input_token_counter
 from .cancellable_http import provider_httpx_client
 from .error_metadata import apply_provider_error_metadata
@@ -34,6 +35,7 @@ from .provider_limits import (
     run_provider_limited_call,
 )
 from .rate_limit_metadata import provider_error_detail
+from .request_headers import sendable_headers
 from .request_plan import LLMRequestPlan
 from .request_shape import build_request_shape_report
 from .temperature_compat import documented_temperature_omit_reason
@@ -150,14 +152,16 @@ class GeminiInteractionsClient(DeclaredOutputLimit):
         self._thinking_summaries_supported: bool | None = None
 
     def _headers(self) -> dict[str, str]:
-        return merge_canonical_headers(
-            {
-                "Api-Revision": _INTERACTIONS_API_REVISION,
-                "Content-Type": "application/json",
-                "User-Agent": "alysis-code/0.1.0",
-                "x-goog-api-key": self.api_key,
-            },
-            self.extra_headers,
+        return sendable_headers(
+            merge_canonical_headers(
+                {
+                    "Api-Revision": _INTERACTIONS_API_REVISION,
+                    "Content-Type": "application/json",
+                    "User-Agent": "alysis-code/0.1.0",
+                    "x-goog-api-key": self.api_key,
+                },
+                self.extra_headers,
+            )
         )
 
     @staticmethod
@@ -204,7 +208,9 @@ class GeminiInteractionsClient(DeclaredOutputLimit):
                 with provider_httpx_client(
                     timeout=self.timeout_s, transport=self._transport
                 ) as client:
-                    response = client.post(url, headers=self._headers(), json=payload)
+                    response = client.post(
+                        url, headers=self._headers(), json=well_formed_json(payload)
+                    )
             except httpx.HTTPError as exc:
                 raise LLMError(
                     "Gemini input token count request failed: "
@@ -380,7 +386,7 @@ class GeminiInteractionsClient(DeclaredOutputLimit):
                             method="POST",
                             url=f"{self.base_url}/interactions",
                             headers=self._headers(),
-                            json=payload,
+                            json=well_formed_json(payload),
                         )
                         if response.status_code < 400:
                             break

@@ -1,7 +1,7 @@
 """Recognize a reply that the model's output limit cut off, whatever protocol returned it.
 
-The Responses client raises LLMOutputLimitError for such a reply. The Anthropic Messages and
-chat-completions clients return it as an ordinary response, so every other caller keeps what it
+The Responses client raises LLMOutputLimitError for such a reply. The Anthropic Messages, Gemini
+and chat-completions clients return it as an ordinary response, so every other caller keeps what it
 got before, and raise LLMOutputLimitError only where that reply used to be an error. The agent
 turn asks here, so it takes the same recovery on every protocol.
 """
@@ -32,6 +32,13 @@ def chat_completion_hit_output_limit(raw: Any) -> bool:
         if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
             reason = choices[0].get("finish_reason")
     return isinstance(reason, str) and reason.strip().lower() == "length"
+
+
+def gemini_reply_hit_output_limit(raw: Any) -> bool:
+    """Whether a Gemini GenerateContent reply stopped at its output limit."""
+    candidates = raw.get("candidates") if isinstance(raw, Mapping) else None
+    candidate = candidates[0] if isinstance(candidates, list) and candidates else None
+    return isinstance(candidate, Mapping) and candidate.get("finishReason") == "MAX_TOKENS"
 
 
 def finished_text_blocks(content: Any) -> list[dict[str, Any]]:
@@ -78,6 +85,9 @@ def response_cut_off_by_output_limit(response: Any) -> LLMResponse | None:
     raw = response.raw
     if anthropic_reply_hit_output_limit(raw):
         return _anthropic_reply_without_unfinished_parts(response)
+    if gemini_reply_hit_output_limit(raw):
+        # The metadata replays the reply's native parts, including the calls dropped here.
+        return dataclasses.replace(response, tool_calls=[], provider_metadata=None)
     if chat_completion_hit_output_limit(raw):
         return dataclasses.replace(response, tool_calls=[])
     return None

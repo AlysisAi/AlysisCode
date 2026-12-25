@@ -13,7 +13,7 @@ import time
 import warnings
 from _thread import LockType
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -158,7 +158,12 @@ from ..request_estimation import (
     request_message_signatures,
     tool_schema_signature,
 )
-from ..run_outcome import TaskOutcome, task_outcome_notice, task_outcome_record
+from ..run_outcome import (
+    TaskOutcome,
+    outcome_note_payload,
+    task_outcome_notice,
+    task_outcome_record,
+)
 from ..run_provenance import (
     CONFIG_SNAPSHOT_EVENT,
     config_snapshot_payload,
@@ -604,6 +609,8 @@ class AgentSession:
     _finish_evidence: FinishEvidence | None = field(default=None, init=False, repr=False)
     last_turn_outcome: dict[str, Any] = field(default_factory=dict, init=False)
     _turn_execution_state: Any = field(default=None, init=False, repr=False)
+    # The response streaming to the person: the history's length when it began, and its text.
+    _shown_reply: tuple[int, list[str]] | None = field(default=None, init=False, repr=False)
     # The latest workspace snapshot a shell or verify command left, as (root, snapshot).
     # The turn takes it right after the tool, for the finish evidence.
     post_command_snapshots: dict[str, Any] = field(default_factory=dict, repr=False)
@@ -851,7 +858,9 @@ class AgentSession:
             sort_keys=True,
             separators=(",", ":"),
         )
-        capsule_sha256 = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        capsule_sha256 = hashlib.sha256(
+            canonical.encode("utf-8", errors="surrogatepass")
+        ).hexdigest()
         pending = {
             "capsule": capsule_copy,
             "capsule_sha256": capsule_sha256,
@@ -1642,6 +1651,7 @@ class AgentSession:
             self.store.append("final_summary_rewrite", rewrite_payload)
         # Host verdicts and artifact identity are appended after any model
         # translation, so a rewrite cannot alter them or trigger an extra call.
+        host_notes: list[dict[str, Any]] = []
         if (final_event_payload or {}).get("verification_notice") is True:
             outcome = final_event_payload["task_outcome"]
             notice = task_outcome_notice(outcome, owl=self.owl_turn_updates is True)
@@ -1657,7 +1667,17 @@ class AgentSession:
             elif notice and not (
                 self.owl_turn_updates and emitted_text.rstrip().endswith(notice.strip())
             ):
-                emitted_text += notice
+                notes = outcome_note_payload(outcome)
+                shown_by_host = getattr(self.surface, "host_shows_outcome_notes", frozenset())
+                if (
+                    emitted_text
+                    and self.owl_turn_updates is not True
+                    and all(note["note"] in shown_by_host for note in notes)
+                ):
+                    # The host says it in the person's language, below this reply.
+                    host_notes = notes
+                else:
+                    emitted_text += notice
         # Keep the verdict in the main reply, before secondary host footers.
         # These notes are host-owned and must not pass through model rewriting.
         emitted_text += "".join(finalization_notes)
@@ -1702,6 +1722,8 @@ class AgentSession:
             }
             if internal_fallback_kind:
                 extra_payload["internal_fallback_kind"] = internal_fallback_kind
+        if host_notes:
+            extra_payload = {**(extra_payload or {}), "outcome_notes": host_notes}
         if internal_fallback and self.subagent_depth > 0:
             # A nested run's locally generated stop report is internal state. The
             # nested surface forwards assistant messages up to the parent's panel,
@@ -1721,6 +1743,8 @@ class AgentSession:
         if history_message is not None:
             self.messages.append(history_message)
         final_payload: dict[str, Any] = {"content": emitted_text}
+        if host_notes:
+            final_payload["outcome_notes"] = host_notes
         if internal_fallback:
             # A locally generated stop report, not a model answer. Recorded as a
             # fact here so the subagent boundary can refuse to hand it to a parent
@@ -2129,6 +2153,7 @@ class AgentSession:
         reason: str,
         terminal: bool = True,
         provider_diagnostic: str | None = None,
+        open_points: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         state = self._turn_execution_state
         task_id = getattr(self._task_evidence_state, "task_id", "")
@@ -2150,6 +2175,14 @@ class AgentSession:
         )
         if provider_diagnostic and record["outcome"] == "provider_failure":
             record["provider_diagnostic"] = provider_diagnostic
+        if open_points is None and self.last_turn_outcome.get("outcome") == record["outcome"]:
+            # The turn's end records the outcome once more; what is open stays named.
+            open_points = {
+                name: self.last_turn_outcome[name]
+                for name in ("not_shown", "change_untested")
+                if name in self.last_turn_outcome
+            }
+        record.update(open_points or {})
         record["session_id"] = self.store.session_id
         record["runtime_kind"] = self.runtime_kind.value
         checkpoint = getattr(self._anytime_checkpoints, "best", None)
@@ -2248,6 +2281,7 @@ class AgentSession:
         new_task_instruction(self, instruction, task_relation, chat_only=chat_only)
 
         self._turn_execution_state = None
+        self._shown_reply = None
         self.stop_reason = None
         finish_started = time.time()
         self._finish_evidence = FinishEvidence(self.root) if self.subagent_depth == 0 else None
@@ -2394,6 +2428,8 @@ class AgentSession:
                     self._record_task_outcome(exit_code=130, reason="cancelled")
                     self._emit_terminal_error(exc)
                     raise
+                # The budget's own summary ends this turn, not the reply it cut off.
+                self._shown_reply = None
                 return self._finalize_run_budget_stop()
             except Exception as exc:
                 # Single authoritative terminal-failure boundary: every caller (one-shot
@@ -2450,6 +2486,7 @@ class AgentSession:
                                 # Preserve the stop and usable in-memory history even
                                 # if the diagnostic store cannot write its receipt.
                                 pass
+                        self._keep_stopped_reply()
                     if (
                         isinstance(cancellation_token, InteractiveCancellationToken)
                         and cancellation_requested
@@ -2560,6 +2597,40 @@ class AgentSession:
         if result is None:
             raise AssertionError("run_turn completed without a result")
         return result
+
+    def _forget_recorded_reply(self) -> None:
+        """Before the next request: a shown reply that is in the history needs no keeping.
+
+        Shortening the chat replaces its messages, after which it couldn't be found there."""
+        if self._shown_reply is not None and any(
+            message.get("role") == "assistant" for message in self.messages[self._shown_reply[0] :]
+        ):
+            self._shown_reply = None
+
+    def _keep_stopped_reply(self) -> None:
+        """Keep the part of a reply the person saw before they stopped it.
+
+        They may go on from it ("continue", "shorter"), so the next turn and a resumed chat
+        need it as much as a finished reply. A reply already in the history stays as it is.
+        """
+        shown, self._shown_reply = self._shown_reply, None
+        if shown is None:
+            return
+        history_length, parts = shown
+        text = "".join(parts)
+        if not text.strip() or any(
+            message.get("role") == "assistant" for message in self.messages[history_length:]
+        ):
+            return
+        message = {"role": "assistant", "content": text}
+        self.messages.append(message)
+        try:
+            self.store.append(
+                "assistant_message", {"content": text, "message": message, "incomplete": True}
+            )
+        except Exception:
+            # The stop itself must succeed even when the log cannot take the record.
+            logging.getLogger(__name__).warning("Could not record the stopped reply")
 
     def _release_turn_owner_thread(self, turn_thread_id: int) -> None:
         if getattr(self, "_turn_owner_thread_id", None) == turn_thread_id:
@@ -3338,7 +3409,9 @@ def create_session(
             workspace_artifacts_enabled=True,
         )
     system_prompt = prompt_context.system_prompt
-    system_prompt_sha256 = hashlib.sha256(system_prompt.encode("utf-8")).hexdigest()
+    system_prompt_sha256 = hashlib.sha256(
+        system_prompt.encode("utf-8", errors="surrogatepass")
+    ).hexdigest()
     effective_deny_write_prefixes = prompt_context.effective_deny_write_prefixes
     effective_allow_write_globs = prompt_context.effective_allow_write_globs
     effective_verification_selection = prompt_context.effective_verification_selection
@@ -3795,6 +3868,11 @@ def create_session(
         def _capture_artifact_output_access(access: Callable[[str, bool], bool]) -> None:
             artifact_output_access_holder["access"] = access
 
+        def _requested_outside_files() -> list[str]:
+            state = getattr(active_workdir_state.get("session"), "_turn_execution_state", None)
+            contract = getattr(state, "acceptance_contract", None)
+            return contract.outside_files() if contract is not None else []
+
         post_command_snapshot_holder: dict[str, Any] = {}
 
         def _capture_post_command_snapshot(root: Path, snapshot: dict[str, str]) -> None:
@@ -3886,6 +3964,7 @@ def create_session(
             parent_steer_inbox=parent_steer_inbox,
             read_ledger_sink=_capture_read_ledger,
             artifact_output_access_sink=_capture_artifact_output_access,
+            requested_outside_files=_requested_outside_files,
             post_command_snapshot_sink=_capture_post_command_snapshot,
             readonly_child_web_tool_names=readonly_child_web_tool_names,
             child_managed_browser_tool_names=child_managed_browser_tool_names,

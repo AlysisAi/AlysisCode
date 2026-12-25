@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from alysis_code.model_registry import ModelMeta
 from alysis_code.token_budget import (
     _TOKEN_ENCODING_NAME,
@@ -169,3 +171,60 @@ def test_fallback_estimate_tokens_counts_token_like_pieces_not_characters() -> N
 
     assert _fallback_estimate_tokens(text) == 6
     assert _fallback_estimate_tokens(text) < len(text)
+
+
+@pytest.mark.parametrize("words", ("hello world ", "καλημέρα κόσμε ", "保存的结果 "))
+def test_text_that_names_a_control_token_is_counted_as_text(monkeypatch, words: str) -> None:
+    import tiktoken
+
+    from alysis_code import token_budget
+
+    # One token for each byte, so the vocabulary does not have to be downloaded.
+    encoder = tiktoken.Encoding(
+        name="bytes",
+        pat_str=r"(?s).",
+        mergeable_ranks={bytes([value]): value for value in range(256)},
+        special_tokens={"<|endoftext|>": 256},
+    )
+    monkeypatch.setattr(token_budget, "_token_encoder", lambda: encoder)
+    monkeypatch.setattr(token_budget, "_warming", token_budget.threading.Event())
+    text = words * 40 + "<|endoftext|>"
+    assert estimate_tokens(text) == len(text.encode("utf-8"))
+
+
+def test_a_vocabulary_download_that_never_ends_does_not_hold_up_the_chat(monkeypatch) -> None:
+    from functools import lru_cache
+
+    from alysis_code import token_budget
+
+    answer = token_budget.threading.Event()
+    loads = []
+
+    class Encoder:
+        def encode(self, text):
+            return [1]
+
+    @lru_cache(maxsize=1)
+    def load():
+        loads.append(token_budget.threading.current_thread())
+        answer.wait(30)
+        return Encoder()
+
+    monkeypatch.setattr(token_budget, "_token_encoder", load)
+    monkeypatch.setattr(token_budget, "_warming", token_budget.threading.Event())
+    monkeypatch.setattr(token_budget, "_ENCODER_WAIT_SECONDS", 0.05, raising=False)
+    text = "Πόσο χώρο έχει ακόμη η συνομιλία; "
+    result = []
+    asking = token_budget.threading.Thread(
+        target=lambda: result.extend(estimate_tokens(text) for _ in range(3)), daemon=True
+    )
+    asking.start()
+    asking.join(5)
+    try:
+        assert result == [_fallback_estimate_tokens(text)] * 3
+    finally:
+        answer.set()
+    # One download is under way, and its vocabulary is used as soon as it is there.
+    assert len(loads) == 1
+    loads[0].join(5)
+    assert estimate_tokens(text) == 1

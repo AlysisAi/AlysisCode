@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -23,11 +24,20 @@ def _safe_component(raw: str) -> str:
     return clean or "x"
 
 
-def _clip_text(text: str, limit: int = _SNIPPET_MAX_CHARS) -> str:
-    compact = re.sub(r"\s+", " ", text.strip())
-    if len(compact) <= limit:
-        return compact
-    return compact[:limit].rstrip() + "..."
+def _clip_around(text: str, start: int, end: int, limit: int) -> str:
+    """The part of a line that holds the match, with what stands around it.
+
+    An artifact keeps a whole message or tool result on one line, so its
+    beginning says nothing about a match further on.
+    """
+    if len(text) > limit:
+        spare = max(0, limit - (end - start))
+        first = max(0, min(start - spare // 2, len(text) - limit))
+        last = first + limit
+    else:
+        first, last = 0, len(text)
+    compact = re.sub(r"\s+", " ", text[first:last].strip())
+    return f"{'...' if first else ''}{compact}{'...' if last < len(text) else ''}"
 
 
 @dataclass(frozen=True)
@@ -129,7 +139,7 @@ def history_search(
     session_artifact_root: Path | None = None,
     pattern: str,
     max_results: int = 50,
-    max_file_bytes: int = 200_000,
+    max_file_bytes: int = _MAX_FILE_BYTES,
     max_total_bytes: int = _MAX_TOTAL_BYTES,
     max_snippet_chars: int = _SNIPPET_MAX_CHARS,
     include_history: bool = True,
@@ -144,7 +154,7 @@ def history_search(
     max_snippet_chars = max(1, min(int(max_snippet_chars), _MAX_SNIPPET_CHARS))
 
     try:
-        compiled = re.compile(pattern)
+        compiled = re.compile(unicodedata.normalize("NFC", pattern))
     except re.error as exc:
         raise HistorySearchError(f"Invalid regex pattern: {exc}") from exc
 
@@ -194,9 +204,15 @@ def history_search(
         scanned_bytes += len(data)
         text = data.decode("utf-8", errors="replace")
 
-        for line_no, line in enumerate(text.splitlines(), start=1):
-            if not compiled.search(line):
+        for line_no, line in enumerate(text.split("\n"), start=1):
+            # The same word can be stored composed or decomposed; either finds it.
+            line = unicodedata.normalize("NFC", line)
+            match = compiled.search(line)
+            if match is None:
                 continue
+            # Masked before it is cut: a secret is recognised by what stands around it.
+            shown = str(redact_secrets(line))
+            start, end = (compiled.search(shown) or match).span()
             matches.append(
                 {
                     "kind": kind,
@@ -206,7 +222,7 @@ def history_search(
                         layout=layout,
                     ),
                     "line": line_no,
-                    "text": str(redact_secrets(_clip_text(line, max_snippet_chars))),
+                    "text": _clip_around(shown, start, end, max_snippet_chars),
                 }
             )
             if len(matches) >= max_results:

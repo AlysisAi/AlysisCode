@@ -5,10 +5,10 @@ TLS with its own root. The privileged launcher attests that root by digest, toge
 address of the Cloud service that made this server: each region has a service of its own. The root
 is trusted, in addition to the public roots, only for that one service's exact routes: the model
 gateway, the account reads an owl's session makes before it can pick a model (the plan, the
-models the gateway serves, what pictures it may make), and the owl computers API that a Cloud
-server's computer host asks for its owls' computers. Other clients that carry Alysis credentials
-keep the public roots alone. Public web pages, which carry none, use the platform's own store
-(``safety.safe_http.public_web_tls``).
+models the gateway serves, what pictures it may make), the picture requests themselves, and the
+owl computers API that a Cloud server's computer host asks for its owls' computers. Other clients
+that carry Alysis credentials keep the public roots alone. Public web pages, which carry none, use
+the platform's own store (``safety.safe_http.public_web_tls``).
 """
 
 from __future__ import annotations
@@ -46,6 +46,10 @@ _GATEWAY_PATHS = frozenset(
 # account_images.py).
 _ACCOUNT_PATHS = frozenset(
     {"/account/account-status", "/account/llm/v1/models", "/account/images/v1/capabilities"}
+)
+# The account's picture requests (tools/image_generation.py): a new picture, and a changed one.
+_PICTURE_PATHS = frozenset(
+    {"/account/images/v1/images/generations", "/account/images/v1/images/edits"}
 )
 # The Cloud service's owl computers API (owl_computer/cloud.py): one client per Cloud server, whose
 # every request, its screen's WebSocket included, goes under this one path.
@@ -118,6 +122,13 @@ def account_opener(url: str, *handlers: Any) -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(
         *handlers, urllib.request.HTTPSHandler(context=trust.context)
     )
+
+
+def managed_pictures_trust(url: str) -> ManagedGatewayTrust | None:
+    """The attested root for one of the account's picture requests; None anywhere else."""
+    if sys.platform != "linux" or not _is_first_party(url, _PICTURE_PATHS):
+        return None
+    return _attested_trust()
 
 
 def managed_computers_trust(scope: str) -> ManagedGatewayTrust | None:

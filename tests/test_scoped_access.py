@@ -15,7 +15,12 @@ from rich.console import Console
 from test_approval_review import _reviewer, _Surface
 
 from alysis_code.agent.action_approval import action_needs_person, decide_action_approval
-from alysis_code.agent.errors import ApprovalDeclinedError, ApprovalReviewDeniedError
+from alysis_code.agent.errors import (
+    AgentRuntimeError,
+    ApprovalDeclinedError,
+    ApprovalReviewDeniedError,
+)
+from alysis_code.agent.sandbox_access_store import SandboxAccessStore
 from alysis_code.agent.scoped_access import SandboxAccessApproval, ScopedAccess, directory_identity
 from alysis_code.agent.tools_assembly import build_tools
 from alysis_code.config import ConfigError
@@ -24,12 +29,14 @@ from alysis_code.runtime_kind import RuntimeKind
 from alysis_code.sandbox_runner import HostShellRunner
 from alysis_code.sandbox_settings import ShellSandboxSettings
 from alysis_code.session_store import SessionStore
-from alysis_code.surface import ApprovalDecision, ApprovalRequest
+from alysis_code.surface import ApprovalDecision, ApprovalRequest, StandingApproval
+from alysis_code.terminal_manager import TerminalManager
 
 
 @pytest.fixture
 def access(tmp_path, monkeypatch):
     monkeypatch.setenv("ALYSIS_CONFIG_DIR", str(tmp_path / "private-config"))
+    monkeypatch.setenv("ALYSIS_DATA_DIR", str(tmp_path / "private-data"))
     root = tmp_path / "project"
     root.mkdir()
     extra = tmp_path / "assets"
@@ -505,8 +512,6 @@ def test_daemon_access_requires_person_and_expires_after_operation(access, monke
 
 @pytest.mark.parametrize("standing", ["deny", "ask_person"])
 def test_combined_operation_approval_never_overrides_standing_rules(tmp_path, standing):
-    from alysis_code.surface import StandingApproval
-
     surface = _Surface(allow=False, standing=StandingApproval(standing, "rule"))
     decision = decide_action_approval(
         ApprovalRequest("shell_run", "install", "npm install", command="npm install"),
@@ -591,7 +596,7 @@ def test_deny_does_not_record_grant(access):
     assert not events
 
 
-def test_external_write_review_contains_exact_content_and_rejects_hidden_tail(access):
+def test_external_write_review_contains_exact_content_without_a_hidden_tail(access):
     manager, extra, requests, _ = access
     target = extra / "report.txt"
     from alysis_code.agent.tools_assembly import _SHELL_CANCELLATION_TOKEN_ARG
@@ -611,8 +616,15 @@ def test_external_write_review_contains_exact_content_and_rejects_hidden_tail(ac
         "content": "Reviewed content",
     }
     requests.clear()
+    long = {"path": str(target), "content": "報告\n" * 4_000 + "the last line"}
+    manager.external_file_root("fs_write", long)
+    assert json.loads(requests[0].command.split(" ", 1)[1]) == long
+    requests.clear()
+    # A command's own text keeps its limit: it isn't a file tool's exact call.
     with pytest.raises(ConfigError, match="reviewed in full"):
-        manager.external_file_root("fs_write", {"path": str(target), "content": "x" * 4000})
+        manager.prepare(
+            {"write_folders": [str(extra)]}, command="echo " + "x" * 4000, tool="shell_run"
+        )
     assert not requests and not target.exists()
 
 
@@ -1003,3 +1015,387 @@ def test_each_system_describes_the_git_permission_for_itself():
     # Anywhere else the schema's own text, which names both systems.
     both = PERMISSIONS_SCHEMA["properties"]["git_metadata"]["description"]
     assert git_metadata_description("linux") == both and "macOS:" in both and "Windows:" in both
+
+
+@pytest.mark.parametrize("shown_name", ["report.pdf", "Αναφορά 2026.pdf"])
+def test_a_document_outside_the_project_is_read_with_one_request(access, monkeypatch, shown_name):
+    import pypdfium2  # noqa: F401 - loads its library by the platform's name, faked below
+    from PIL import Image
+    from reportlab.pdfgen.canvas import Canvas
+
+    manager, extra, _, _ = access
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(
+        "alysis_code.sandbox_runner.select_shell_sandbox_backend",
+        lambda _: SimpleNamespace(backend="seatbelt"),
+    )
+    monkeypatch.setattr(
+        "alysis_code.contained_read_tools.ContainedReadTools.for_settings", lambda *a: None
+    )
+    source = extra / shown_name
+    canvas = Canvas(str(source))
+    canvas.drawString(50, 700, "Total 42")
+    canvas.showPage()
+    canvas.showPage()  # an empty page, whose picture is written for review
+    canvas.save()
+    Image.new("RGB", (8, 8)).save(extra / "photo.png")
+    kept = sorted(path.name for path in extra.iterdir())
+    allow = {"decision": "allow", "risk": "low", "reason": "The user asked for this file."}
+    reviewer, client, store = _reviewer(
+        manager.root, [allow, allow, allow], user_message=f"What is the total in {source}?"
+    )
+    tools = build_tools(
+        root=manager.root,
+        console=Console(file=io.StringIO()),
+        surface=_Surface(allow=False),
+        store=store,
+        mode="auto",
+        yes=False,
+        shell_runner=HostShellRunner(),
+        runtime_kind=RuntimeKind.INTERACTIVE_CHAT,
+        approval_reviewer=reviewer,
+        verification_enabled=False,
+    )
+    result = tools["document_operation"].run({"action": "inspect", "source": str(source)})
+    assert "Total 42" in result["pages"][0]["content"]
+    assert result["source"] == str(source)
+    assert (manager.root / result["page_images"][0]["image"]).is_file()
+    viewed = tools["asset_view"].run({"path": str(extra / "photo.png")})
+    assert "outside" not in str(viewed.get("error", ""))
+    granted = [e for e in store.events_snapshot() if e["type"] == "sandbox_access_granted"]
+    assert len(granted) == 1 and granted[0]["payload"]["read_folders"] == [str(extra)]
+    # A finished document is checked where it was put, and only its preview is made here.
+    checked = tools["artifact_check"].run({"path": str(source)})
+    assert checked["path"] == str(source)
+    assert checked["items"][0]["status"] == "passed"
+    assert (manager.root / checked["preview"]["pages"][0]["image"]).is_file()
+    # What a host asks for later is about its own workspace's files.
+    check = next(tool for tool in tools.values() if tool.name == "artifact_check")
+    assert check.metadata["artifact_reports"] == []
+    assert len([e for e in store.events_snapshot() if e["type"] == "sandbox_access_granted"]) == 1
+    # Reading a folder never lets a document be written there.
+    (manager.root / "draft.md").write_text("# x\n", encoding="utf-8")
+    wanted = extra / f"neu {shown_name}"
+    with pytest.raises(ValueError, match="inside the workspace") as refused:
+        tools["document_operation"].run(
+            {
+                "action": "create",
+                "format": "pdf",
+                "source": "draft.md",
+                "output": str(wanted),
+            }
+        )
+    # The refusal says how the file gets there, so that a task doesn't end with it.
+    assert f"copy it to {wanted} with one shell_run and permissions.write_folders" in str(
+        refused.value
+    )
+    assert json.dumps([str(extra)], ensure_ascii=False) in str(refused.value)
+    assert sorted(path.name for path in extra.iterdir()) == kept
+
+
+@pytest.mark.parametrize("file_name", ["Bericht – Größe.txt", "報告.txt"])
+@pytest.mark.parametrize("standing", ["written", "failed", "untouched", "read_only", "unnamed"])
+def test_a_command_that_writes_a_requested_outside_file_shows_it(
+    access, monkeypatch, file_name, standing
+):
+    """A command stands in the task's folder and puts the result where the request wants it."""
+    from alysis_code.agent.verification import TurnExecutionState, _record_tool_effect
+    from tests.acceptance_declared import declared_contract
+
+    manager, extra, _, _ = access
+    this_system = sys.platform
+
+    class Runner(HostShellRunner):
+        """The command itself runs in the real shell of the system the test is on."""
+
+        def run(self, **kwargs):
+            with monkeypatch.context() as real:
+                real.setattr(sys, "platform", this_system)
+                return super().run(**kwargs)
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(
+        "alysis_code.sandbox_runner.select_shell_sandbox_backend",
+        lambda _: SimpleNamespace(backend="seatbelt"),
+    )
+    monkeypatch.setattr(
+        "alysis_code.sandbox_runner.build_shell_runner_from_settings",
+        lambda *a, **k: Runner(),
+    )
+    target = extra / file_name
+    target.write_text("old", encoding="utf-8")
+    contract = declared_contract(
+        root=manager.root,
+        instruction=f"Speichere das Ergebnis als {target}",
+        roles={str(target): "required_output"},
+    )
+    state = TurnExecutionState(execution_requested=True, acceptance_contract=contract)
+    allow = {"decision": "allow", "risk": "low", "reason": "The user asked for this file."}
+    reviewer, _, store = _reviewer(manager.root, [allow] * 4, user_message=f"Save it as {target}")
+    tools = build_tools(
+        root=manager.root,
+        console=Console(file=io.StringIO()),
+        surface=_Surface(allow=True),
+        store=store,
+        mode="auto",
+        yes=False,
+        shell_runner=Runner(),
+        runtime_kind=RuntimeKind.INTERACTIVE_CHAT,
+        approval_reviewer=reviewer,
+        verification_enabled=False,
+        requested_outside_files=(lambda: []) if standing == "unnamed" else contract.outside_files,
+    )
+    (manager.root / "draft.txt").write_text("the new text", encoding="utf-8")
+    # One command for every shell: what differs lies in the script it starts.
+    (manager.root / "save.py").write_text(
+        "import shutil, sys\n"
+        f"shutil.copyfile('draft.txt', {str(target)!r})\n"
+        f"sys.exit({3 if standing == 'failed' else 0})\n",
+        encoding="utf-8",
+    )
+    command = "echo ok" if standing == "untouched" else f'"{sys.executable}" save.py'
+    folders = "read_folders" if standing == "read_only" else "write_folders"
+    args = {"cmd": command, "permissions": {folders: [str(extra)], "reason": "Save the result"}}
+    result = tools["shell_run"].run(args)
+    _record_tool_effect(
+        root=manager.root,
+        state=state,
+        tool_name="shell_run",
+        arguments=args,
+        status="ok",
+        result=result,
+        known_verification_commands=[],
+    )
+    written = standing in {"written", "failed"}
+    assert result.get("changed_requested_files") == (
+        dict.fromkeys(contract.outside_files(), str(target)) if written else None
+    )
+    assert state.touched_external_paths == ({str(target)} if written else set())
+    assessment = state.compute_expectation_assessment(enabled=True, turn_intent="execute")
+    assert bool(assessment.confirmed) == written
+    assert bool(assessment.unaddressed) == (not written)
+
+
+def test_a_requested_outside_file_is_listed_once_however_the_request_spells_it(tmp_path):
+    from alysis_code.agent.verification import TurnExecutionState, _record_tool_effect
+
+    root, target = tmp_path / "project", tmp_path / "έξω" / "Größe.txt"
+    root.mkdir()
+    spelled = f"{tmp_path.as_posix()}//έξω/./Größe.txt"
+    for exit_code in (0, 3):
+        state = TurnExecutionState(execution_requested=True)
+        _record_tool_effect(
+            root=root,
+            state=state,
+            tool_name="shell_run",
+            arguments={"cmd": "save"},
+            status="ok",
+            result={"exit_code": exit_code, "changed_requested_files": {spelled: str(target)}},
+            known_verification_commands=[],
+        )
+        assert state.touched_external_paths == {str(target)}
+        assert state.files_changed_this_turn() == [str(target)]
+
+
+def test_a_document_in_a_folder_of_the_project_needs_no_request(access):
+    from alysis_code.office.operations import run_operation
+    from alysis_code.project_folders import folder_scope
+
+    manager, extra, _, _ = access
+    from docx import Document
+
+    document = Document()
+    document.add_paragraph("Καλημέρα")
+    document.save(extra / "σημείωμα.docx")
+    arguments = {"action": "inspect", "source": str(extra / "σημείωμα.docx")}
+    with folder_scope(manager.root, [str(extra)]):
+        result = run_operation(manager.root, arguments, read_guard=str, write_guard=str)
+    assert "Καλημέρα" in str(result["content"])
+    with pytest.raises(ValueError, match="inside the workspace"):
+        run_operation(manager.root, arguments, read_guard=str, write_guard=str)
+
+
+def test_the_reviewer_is_told_which_grants_never_reach_it(access, tmp_path):
+    """The policy named grants that need a person and never said that the host asks for them, so
+    a reviewer sent ordinary folder grants to the person as well."""
+    from alysis_code.agent.approval_review import REVIEWER_SYSTEM_PROMPT
+
+    manager, extra, requests, _ = access
+    secret = tmp_path / "Schlüssel" / "Zugang.txt"
+    secret.parent.mkdir()
+    secret.write_text("x")
+    manager.access_store = SandboxAccessStore(
+        root=manager.root, session_id="one", settings=manager.settings
+    )
+
+    def needs_person(proposal):
+        requests.clear()
+        manager.prepare(proposal, command="copy", tool="shell_run")
+        return action_needs_person(requests[0], manager.root)
+
+    assert needs_person({"read_folders": [str(extra)], "save_as": "bilder"})
+    assert needs_person({"read_files": [str(secret)]})
+    assert not needs_person({"read_folders": [str(extra)]})
+    assert not needs_person({"write_folders": [str(extra)]})
+    assert "The host itself asks the person for those" in REVIEWER_SYSTEM_PROMPT
+    assert "being a scoped grant is not by itself a reason to ask" in REVIEWER_SYSTEM_PROMPT
+
+
+@pytest.mark.parametrize("name", ["report.docx", "Αναφορά 2026.docx"])
+def test_reading_a_named_file_asks_for_the_folder_the_reviewer_is_told_is_covered(access, name):
+    """The owner's rule: naming a file covers reading the folder that directly holds it, until
+    the next message. The grant must be no wider than what the reviewer is told."""
+    from alysis_code.agent.approval_review import REVIEWER_SYSTEM_PROMPT
+
+    manager, extra, requests, _ = access
+    manager.events_since = lambda cursor: ([], cursor)
+    folder = extra / "Büro"
+    folder.mkdir()
+    (folder / name).write_bytes(b"x")
+    manager.external_file_root("fs_read", {"path": str(folder / name)})
+    asked = json.loads(requests[0].preview)
+    assert asked["read_folders"] == [str(folder)]
+    assert asked["write_folders"] == [] and asked["outbound_network"] is False
+    assert "until the next user message" in asked["scope"]
+    assert (
+        "reading the folder that directly holds it, until their next message"
+        in REVIEWER_SYSTEM_PROMPT
+    )
+    assert "A parent or another folder" in REVIEWER_SYSTEM_PROMPT
+
+
+@pytest.mark.parametrize("folder", ["assets", "Λογιστικά 2026"])
+def test_a_card_for_a_file_outside_the_project_names_that_file(
+    access, monkeypatch, tmp_path, folder
+):
+    """A file tool works in the outside folder and names its files from there. The card then
+    showed the project's file of that name, and an answer for the chat could count for it."""
+    from alysis_code.approval_scope import (
+        approval_dir_grant_candidate,
+        approval_session_scope_for_request,
+    )
+    from alysis_code.ide.approval_binding import normalize_approval_action
+
+    manager, _, _, _ = access
+    monkeypatch.setattr(
+        "alysis_code.sandbox_runner.select_shell_sandbox_backend",
+        lambda _: SimpleNamespace(backend="seatbelt"),
+    )
+    monkeypatch.setattr(
+        "alysis_code.contained_read_tools.ContainedReadTools.for_settings", lambda *a: None
+    )
+    outside = tmp_path / folder
+    (outside / "alt").mkdir(parents=True)
+    names = [".env", "notes.txt", "alt/brief.txt"]
+    (manager.root / "alt").mkdir()
+    for name in names:
+        (outside / name).write_text("KEY=1\n", encoding="utf-8")
+        (manager.root / name).write_text("KEY=2\n", encoding="utf-8")
+    surface = _Surface(allow=True)
+
+    def tools(mode, answers=()):
+        reviewer, client, store = _reviewer(manager.root, list(answers), user_message="Tidy up")
+        # Outside folders can be asked for on Windows and macOS; the files are this system's.
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "platform", "darwin")
+            made = build_tools(
+                root=manager.root,
+                console=Console(file=io.StringIO()),
+                surface=surface,
+                store=store,
+                mode=mode,
+                yes=False,
+                shell_runner=HostShellRunner(),
+                runtime_kind=RuntimeKind.INTERACTIVE_CHAT,
+                approval_reviewer=reviewer,
+                verification_enabled=False,
+            )
+        return made, client
+
+    review, _ = tools("review")
+    review["fs_read"].run({"path": str(outside / ".env")})
+    review["fs_write"].run({"path": str(outside / "notes.txt"), "content": "new", "force": True})
+    # A rule about deleting keeps the deletion's own card beside the one for its folder.
+    with monkeypatch.context() as patch:
+        rule = StandingApproval("ask_person", "rule")
+        patch.setattr(
+            surface, "standing_approval", lambda r: rule if r.kind == "fs_delete" else None
+        )
+        review["fs_delete"].run({"path": str(outside / "alt" / "brief.txt")})
+    review["fs_delete"].run({"path": "alt/brief.txt"})
+    cards = [request for request in surface.requests if request.kind != "sandbox_access"]
+    assert [request.kind for request in cards] == ["fs_read", "fs_write", "fs_delete", "fs_delete"]
+    for request, name in zip(cards, names, strict=False):
+        assert request.files == [str(outside / name)]
+        assert request.outside_folder == str((outside / name).parent)
+        action = normalize_approval_action(request, project_root=manager.root)
+        assert action["files"] == [str(outside / name)]
+    assert f"path: {outside / '.env'} (environment_file)" in cards[0].preview
+    # The same names in the project are other files, for a "for this chat" answer too.
+    inside = cards[3]
+    assert inside.outside_folder is None and inside.files == ["alt/brief.txt"]
+    scopes = [approval_session_scope_for_request(request) for request in cards[2:]]
+    assert all(scope.supported for scope in scopes) and scopes[0].key != scopes[1].key
+    assert approval_dir_grant_candidate(cards[2]) is None
+    assert approval_dir_grant_candidate(inside) == "alt/"
+
+    # The reviewer hears which folder is the task's, and that this file isn't in it.
+    allow = {"decision": "allow", "risk": "low", "reason": "The user asked for this."}
+    auto, client = tools("auto", [allow, allow])
+    auto["fs_delete"].run({"path": str(outside / "notes.txt")})
+    seen = [json.loads(call[1]["content"])["action"] for call in client.calls]
+    assert [action["tool"] for action in seen] == ["sandbox_access", "fs_delete"]
+    for action in seen:
+        assert action["workspace"] == str(manager.root)
+        assert str(outside / "notes.txt") in action["files_outside_workspace"]
+    assert not (outside / "notes.txt").exists() and (manager.root / "notes.txt").exists()
+
+
+@pytest.mark.parametrize("name", ["assets", "Bücher"])
+@pytest.mark.parametrize("tool", ["shell_run", "shell_background"])
+@pytest.mark.parametrize("system", ["win32", "darwin"])
+def test_nobody_is_asked_for_a_command_that_cannot_start_in_its_folder(
+    access, monkeypatch, tmp_path, name, tool, system
+):
+    """A person allowed a command, it was refused for its folder in the same second, and the
+    next try asked them again."""
+    manager, _, _, _ = access
+    outside = tmp_path / name
+    outside.mkdir(exist_ok=True)
+    surface = _Surface(allow=False)
+    _, _, store = _reviewer(manager.root, [])
+    terminals = TerminalManager(runner=HostShellRunner(), settings=ShellSandboxSettings())
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "platform", "darwin")
+        tools = build_tools(
+            root=manager.root,
+            console=Console(file=io.StringIO()),
+            surface=surface,
+            store=store,
+            mode="review",
+            yes=False,
+            shell_runner=HostShellRunner(),
+            terminal_manager=terminals,
+            runtime_kind=RuntimeKind.INTERACTIVE_CHAT,
+            verification_enabled=False,
+        )
+    monkeypatch.setattr(sys, "platform", system)
+    monkeypatch.setattr(
+        "alysis_code.sandbox_runner.select_shell_sandbox_backend",
+        lambda _: SimpleNamespace(backend="seatbelt" if system == "darwin" else "windows-mxc"),
+    )
+
+    def asked(cwd, **permissions):
+        surface.requests.clear()
+        arguments = {"cmd": "echo ok", "cwd": str(cwd), "permissions": permissions}
+        with pytest.raises((AgentRuntimeError, ApprovalDeclinedError)) as stopped:
+            tools[tool].run(arguments)
+        refused = "Path escapes root (cwd)" in str(stopped.value)
+        assert refused == (not surface.requests)
+        return not refused
+
+    # Windows starts a command only in a folder it may change; macOS also where it may read.
+    assert asked(outside, read_folders=[str(outside)]) == (system == "darwin")
+    assert asked(outside, write_folders=[str(outside)])
+    assert asked(manager.root, read_folders=[str(outside)])
+    assert not asked(tmp_path / "elsewhere", write_folders=[str(outside)])

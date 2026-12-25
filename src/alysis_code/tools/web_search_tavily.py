@@ -7,7 +7,11 @@ import httpx
 
 from ..safety import SafeHttpError, safe_http_request
 from ..safety.safe_http import Resolver
-from .http_timeout import build_http_timeout_budget, format_http_timeout_error
+from .http_timeout import (
+    build_http_timeout_budget,
+    format_http_timeout_error,
+    search_total_timeout,
+)
 
 
 class TavilySearchError(RuntimeError):
@@ -102,6 +106,7 @@ def tavily_search(
                 "POST",
                 _TAVILY_SEARCH_URL,
                 timeout=timeout_s,
+                total_timeout=search_total_timeout(timeout_s),
                 headers=headers,
                 json=payload,
                 _transport=transport,  # type: ignore[arg-type]

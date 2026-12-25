@@ -18,7 +18,7 @@ Every text-mode pipe is opened with ``**command_text()``: UTF-8, with the
 * Valid UTF-8 decodes as UTF-8.
 * When a line holds bytes that are not valid UTF-8, the rest of that line, from the first such
   byte, is decoded with :func:`legacy_output_encoding`: the console's output code page on
-  Windows (the OEM code page when the process has no console), the locale's encoding elsewhere.
+  Windows (the OEM code page when there is no console or it is a UTF-8 one), the locale's encoding elsewhere.
   Bytes that codec cannot decode either become U+FFFD.
 * Text written to a child's stdin is UTF-8; a lone surrogate becomes U+FFFD.
 
@@ -37,6 +37,7 @@ from typing import Any
 
 COMMAND_OUTPUT_ERRORS = "alysis-command-output"
 COMMAND_OUTPUT_ENCODING = "utf-8"
+_UTF8_CODE_PAGE = 65001
 
 
 def _codec_name(name: str | None) -> str | None:
@@ -56,8 +57,11 @@ def _windows_console_code_page() -> int:
 
         kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
         # GetConsoleOutputCP is 0 when the process has no console; children then get a new
-        # console, whose output code page is the OEM code page.
-        return int(kernel32.GetConsoleOutputCP()) or int(kernel32.GetOEMCP())
+        # console, whose output code page is the OEM code page. A console switched to UTF-8
+        # (use_utf8_console) says nothing about bytes that are not UTF-8: they come from a
+        # program that did not follow the switch.
+        page = int(kernel32.GetConsoleOutputCP())
+        return page if page not in (0, _UTF8_CODE_PAGE) else int(kernel32.GetOEMCP())
     except Exception:  # noqa: BLE001 - any failure falls back to the locale below
         return 0
 
@@ -93,6 +97,37 @@ def _command_output_error_handler(error: UnicodeError) -> tuple[str, int]:
 
 
 codecs.register_error(COMMAND_OUTPUT_ERRORS, _command_output_error_handler)
+
+
+def _console_api() -> Any:
+    """Windows' functions for the console of this process, or ``None`` elsewhere."""
+
+    if sys.platform != "win32":
+        return None
+    import ctypes
+
+    return ctypes.windll.kernel32  # type: ignore[attr-defined]
+
+
+def use_utf8_console() -> None:
+    """Give the commands this process starts next a console that has every letter.
+
+    Windows starts a console with the code page of the computer's language, and programs
+    write "?" for the letters it lacks, which nothing can bring back. A program keeps the code
+    page it finds when it starts (cmd's own ``dir`` and ``echo`` too), so the console that the
+    commands share with this process is switched before a command starts, not by the command.
+    Called for every command, because a command can switch the console back.
+
+    A console with a window belongs to a person and would stay changed, so it is left alone.
+    Without a console there is nothing to switch.
+    """
+
+    api = _console_api()
+    if api is None or api.GetConsoleWindow():
+        return
+    if api.GetConsoleOutputCP() not in (0, _UTF8_CODE_PAGE):
+        api.SetConsoleOutputCP(_UTF8_CODE_PAGE)
+        api.SetConsoleCP(_UTF8_CODE_PAGE)
 
 
 def command_text(enabled: bool = True) -> dict[str, Any]:

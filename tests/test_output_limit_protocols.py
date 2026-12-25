@@ -1,7 +1,7 @@
 """A reply cut off by the output limit reaches the turn's recovery on every chat protocol.
 
 The Responses client already reports it (test_output_limit_recovery.py). These cover the
-Anthropic Messages and chat-completions clients. Their other callers keep what they got before:
+Anthropic Messages, Gemini and chat-completions clients. Their other callers keep what they got before:
 a cut-off reply that used to come back as a response still does, and one that used to be an
 error still is (now LLMOutputLimitError, carrying only the finished text). The agent turn
 recognizes the cut-off either way: no tool call from the interrupted reply runs or is replayed,
@@ -24,6 +24,7 @@ from alysis_code.llm.anthropic_messages import (
     AnthropicMessagesClient,
     _anthropic_messages_from_messages,
 )
+from alysis_code.llm.gemini_generate_content import GeminiGenerateContentClient
 from alysis_code.llm.metadata import assistant_message_from_response
 from alysis_code.llm.openai_compat import OpenAICompatClient
 from alysis_code.llm.output_limit import (
@@ -653,3 +654,58 @@ def test_agent_turn_recovers_from_an_anthropic_tool_input_cut_off_mid_json(
     assert "toolu_1" not in json.dumps(requests[1]["messages"])
     assert "Writing the workbook script." in json.dumps(requests[1]["messages"])
     assert [payload["content"] for payload in _payloads(session, "final")] == ["Hello."]
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize(
+    "parts",
+    [
+        [
+            {"text": "Το πρώτο μισό "},
+            {"functionCall": {"name": "fs_write", "args": {"path": "bad.txt", "content": "x"}}},
+        ],
+        [{"text": "Σκέφτομαι", "thought": True}],
+        None,
+    ],
+    ids=["text-and-call", "thinking-only", "no-parts"],
+)
+def test_agent_turn_recovers_from_a_cut_off_gemini_reply(
+    tmp_path: Path, stream: bool, parts: list[dict[str, Any]] | None
+) -> None:
+    requests: list[dict[str, Any]] = []
+
+    def reply(parts: list[dict[str, Any]] | None, finish_reason: str) -> httpx.Response:
+        content = {"role": "model"} if parts is None else {"role": "model", "parts": parts}
+        body = {"candidates": [{"content": content, "finishReason": finish_reason}]}
+        if stream:
+            return _sse(f"data: {json.dumps(body)}\n\n")
+        return httpx.Response(200, json=body)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "countTokens" in str(request.url):
+            return httpx.Response(200, json={"totalTokens": 100})
+        requests.append(json.loads(request.content))
+        assert len(requests) <= 2, "unbounded continuation"
+        if len(requests) == 1:
+            return reply(parts, "MAX_TOKENS")
+        return reply([{"text": "και το δεύτερο."}], "STOP")
+
+    session = _session(tmp_path)
+    session.stream = stream
+    session.client = GeminiGenerateContentClient(
+        base_url="https://generativelanguage.googleapis.com/v1beta",
+        api_key="test-key",
+        model="test-model",
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        assert session.run_turn("Γράψε τα δύο μισά") == 0
+    finally:
+        session.close()
+
+    assert len(requests) == 2
+    assert not (tmp_path / "bad.txt").exists()
+    assert not _payloads(session, "tool_result")
+    assert [payload["content"] for payload in _payloads(session, "final")] == ["και το δεύτερο."]
+    assert "output token limit" in json.dumps(requests[1])
+    assert "functionCall" not in json.dumps(requests[1]["contents"])

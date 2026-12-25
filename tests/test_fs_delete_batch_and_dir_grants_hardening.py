@@ -8,6 +8,10 @@ but the approval layer must not green-light it in the first place.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
+import pytest
+
 from alysis_code.approval_scope import (
     approval_dir_grant_candidate,
     exact_file_set_scope,
@@ -41,6 +45,38 @@ def test_dot_segments_never_produce_a_candidate() -> None:
     assert approval_dir_grant_candidate(_delete_request(["pkg/./x.pyc"])) is None
     assert approval_dir_grant_candidate(_delete_request(["./pkg/x.pyc"])) is None
     assert approval_dir_grant_candidate(_delete_request(["pkg/x.pyc"])) == "pkg/"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "C:/Users/Μαρία/Έγγραφα/alt/x.txt",
+        "C:\\Users\\Μαρία\\Έγγραφα\\alt\\x.txt",
+        "d:/x.txt",
+        "C:alt/x.txt",
+        "//server/Freigabe/alt/x.txt",
+        "\\\\server\\Freigabe\\alt\\x.txt",
+        "\\\\?\\C:\\alt\\x.txt",
+        "\\alt\\x.txt",
+        "/home/maria/alt/x.txt",
+    ],
+)
+def test_a_full_path_of_any_system_never_rides_a_folder_grant(path) -> None:
+    """Only a leading "/" counted as a full path, so on Windows a folder outside the
+    project was offered for the rest of the session."""
+    request = _delete_request([path])
+    assert approval_dir_grant_candidate(request) is None
+    folder = path.replace("\\", "/").rsplit("/", 1)[0] + "/"
+    assert request_matches_dir_grants(request, {("fs_delete", folder)}) is False
+
+
+def test_a_file_shown_as_outside_the_project_never_rides_a_folder_grant() -> None:
+    inside = _delete_request(["資料/x.txt"])
+    outside = replace(inside, outside_folder="/somewhere/else")
+    assert approval_dir_grant_candidate(inside) == "資料/"
+    assert approval_dir_grant_candidate(outside) is None
+    assert request_matches_dir_grants(inside, {("fs_delete", "資料/")}) is True
+    assert request_matches_dir_grants(outside, {("fs_delete", "資料/")}) is False
 
 
 # --------- Review on PR #26: mixed batches ---------

@@ -446,3 +446,78 @@ def test_a_reserved_file_staged_in_a_repository_above_the_project_stays(project)
     record.let_go()
     removed = {path.name for path in registry.remove_unheld_reservations(inner)}
     assert removed == {"CLAUDE.md"} and (inner / "AGENTS.md").is_file()
+
+
+_ENDED_ENGINE = """
+import os, sys
+from pathlib import Path
+from alysis_code._windows_git_reservations import GitLease, GitReservations
+from alysis_code.windows_mxc_reservations import ForegroundRecords
+root = Path(sys.argv[1])
+lease = GitLease(root, 5, None)
+records = ForegroundRecords([root])
+reservations = GitReservations(on_made=records.remember)
+reservations.reserve(root, sys.argv[2:])
+os._exit(9)  # as when the app ends the engine: nothing is tidied up
+"""
+
+
+def test_the_next_engine_takes_back_what_an_ended_one_reserved(project):
+    (project / "CLAUDE.md").write_text("απαντάς στα ελληνικά", encoding="utf-8")
+    before = _names(project)
+    ended = subprocess.run(
+        [sys.executable, "-c", _ENDED_ENGINE, str(project), *_protected(project)], timeout=60
+    )
+    assert ended.returncode == 9
+    assert _names(project) == before | RESERVED
+    (project / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    registry.take_back_after_ended_engines(pauses_s=())
+    assert _names(project) == before | {".git", ".git/HEAD"}
+    assert not registry.records_folder(project).exists()
+
+
+def test_a_command_that_ends_by_itself_leaves_nothing(project):
+    before = _names(project)
+    records = registry.ForegroundRecords([project])
+    reservations = GitReservations(on_made=records.remember)
+    reservations.reserve(project, _protected(project))
+    assert list(registry.records_folder(project).iterdir())
+    records.close(reservations.close())
+    assert _names(project) == before
+    assert not list(registry.records_folder(project).iterdir())
+
+
+def test_what_an_engine_without_records_left_is_removed_once_a_command_runs(project):
+    from alysis_code.windows_sandbox import protected_project_names
+
+    before = _names(project)
+    files = {"AGENTS.md", "CLAUDE.md", "CONVENTIONS.md"}
+    names = [
+        str(project.joinpath(*parts)) + ("" if parts[0] in files else os.sep)
+        for parts in protected_project_names()
+    ]
+    reservations = GitReservations()
+    reservations.reserve(project, names)
+    reservations.detach()
+    (project / "AGENTS.md").write_text("用中文回答", encoding="utf-8")
+    registry.remove_unrecorded_leftovers(project)
+    assert _names(project) == before | {"AGENTS.md"}
+
+
+def test_an_entry_the_ended_engine_still_holds_is_taken_back_a_moment_later(project, monkeypatch):
+    before = _names(project)
+    subprocess.run(
+        [sys.executable, "-c", _ENDED_ENGINE, str(project), *_protected(project)], timeout=60
+    )
+    held = _OtherProgram(project / "AGENTS.md", share=NOT_DELETE)
+    pauses = []
+
+    def wait(seconds):
+        pauses.append(seconds)
+        assert _names(project) == before | {"AGENTS.md"}
+        held.__exit__()
+
+    monkeypatch.setattr(registry.time, "sleep", wait)
+    registry.take_back_after_ended_engines()
+    assert _names(project) == before
+    assert len(pauses) == 1

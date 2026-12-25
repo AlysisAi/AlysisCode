@@ -733,6 +733,14 @@ def uploaded(tmp_path, name, data):
     return store, store.claim("alice"), file
 
 
+def test_uploaded_utf16_text_is_read_like_any_other_text(tmp_path):
+    text = "όνομα\tποσό\r\n山田\t5\r\n"
+    store, task, file = uploaded(tmp_path, "export.txt", text.encode("utf-16"))
+    runtime = BotRuntime(store, "alice", lambda _: None)
+    result = runtime._tool(task, "read_file", {"file_id": file["id"]}, ["read_file"])
+    assert result["content"] == text
+
+
 def test_uploaded_text_stored_as_bytes_is_read_in_pages(tmp_path):
     data = ("name,value\n" + "row,1\n" * 30000).encode()
     store, task, file = uploaded(tmp_path, "big.csv", data)

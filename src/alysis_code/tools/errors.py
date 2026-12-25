@@ -32,6 +32,10 @@ class GitError(ToolError):
     pass
 
 
+class GitTimeoutError(GitError):
+    """Git was ended because it took too long."""
+
+
 class GitDirectoryAccessError(GitError):
     """A directory access failure, distinct from filter or revision refusals."""
 

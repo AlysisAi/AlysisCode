@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import os
 import socket
@@ -156,9 +157,15 @@ async def safe_http_request(
     _transport: httpx.AsyncBaseTransport | None = None,
     _resolver: Resolver | None = None,
     truncate: bool = False,
+    total_timeout: float | None = None,
 ) -> httpx.Response:
     """``truncate`` keeps the first ``max_bytes`` of a longer body instead of failing;
-    the response's extensions then hold ``alysis_truncated: True``."""
+    the response's extensions then hold ``alysis_truncated: True``.
+
+    ``timeout`` bounds each wait for the server, so a server that keeps sending a little never
+    reaches it. ``total_timeout`` bounds the whole request, redirects included: past it the
+    request fails with ``httpx.ReadTimeout``, or keeps what has arrived under ``truncate``."""
+    deadline = None if total_timeout is None else asyncio.get_running_loop().time() + total_timeout
     if max_bytes < 0:
         raise SafeHttpError("max_bytes must be non-negative.")
     if max_redirects < 0:
@@ -213,6 +220,7 @@ async def safe_http_request(
                     content=request_content,
                     max_bytes=max_bytes,
                     truncate=truncate,
+                    deadline=deadline,
                 )
             except httpx.DecodingError as exc:
                 raise SafeHttpError(
@@ -258,6 +266,7 @@ async def _single_request(
     content: bytes | None,
     max_bytes: int,
     truncate: bool = False,
+    deadline: float | None = None,
 ) -> httpx.Response:
     outbound_headers = dict(headers)
     outbound_headers["Host"] = target.host_header
@@ -266,34 +275,44 @@ async def _single_request(
     response_headers: httpx.Headers | None = None
     status_code = 0
     extensions: dict[str, Any] = {}
-    async with client.stream(
-        method,
-        target.connect_url,
-        headers=outbound_headers,
-        json=json,
-        content=content,
-    ) as response:
-        status_code = int(response.status_code)
-        response_headers = httpx.Headers(response.headers)
-        if "content-encoding" in response_headers:
-            # aiter_bytes hands over the body already decoded, so the response built from it
-            # below holds plain bytes: kept, the header would have them decoded a second time.
-            # A server may compress although it was asked not to (Accept-Encoding: identity).
-            del response_headers["content-encoding"]
-            response_headers.pop("content-length", None)
-        extensions = dict(response.extensions)
-        async for chunk in response.aiter_bytes():
-            if not chunk:
-                continue
-            if len(body) + len(chunk) > max_bytes:
-                if not truncate:
-                    raise SafeHttpError(
-                        f"Response body exceeded max_bytes={max_bytes}.", recoverable=True
-                    )
-                body.extend(chunk[: max_bytes - len(body)])
-                extensions["alysis_truncated"] = True
-                break
-            body.extend(chunk)
+    try:
+        async with asyncio.timeout_at(deadline):
+            async with client.stream(
+                method,
+                target.connect_url,
+                headers=outbound_headers,
+                json=json,
+                content=content,
+            ) as response:
+                status_code = int(response.status_code)
+                response_headers = httpx.Headers(response.headers)
+                if "content-encoding" in response_headers:
+                    # aiter_bytes hands over the body already decoded, so the response built from it
+                    # below holds plain bytes: kept, the header would have them decoded a second time.
+                    # A server may compress although it was asked not to (Accept-Encoding: identity).
+                    del response_headers["content-encoding"]
+                    response_headers.pop("content-length", None)
+                extensions = dict(response.extensions)
+                async for chunk in response.aiter_bytes():
+                    if not chunk:
+                        continue
+                    if len(body) + len(chunk) > max_bytes:
+                        if not truncate:
+                            raise SafeHttpError(
+                                f"Response body exceeded max_bytes={max_bytes}.", recoverable=True
+                            )
+                        body.extend(chunk[: max_bytes - len(body)])
+                        extensions["alysis_truncated"] = True
+                        break
+                    body.extend(chunk)
+    except TimeoutError as exc:
+        # Raised only by the deadline: the client's own time limits are httpx.TimeoutException.
+        if not (truncate and body):
+            raise httpx.ReadTimeout(
+                "The server kept the connection open without finishing its response.",
+                request=request,
+            ) from exc
+        extensions["alysis_truncated"] = True
     return httpx.Response(
         status_code=status_code,
         headers=response_headers,

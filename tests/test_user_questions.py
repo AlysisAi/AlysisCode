@@ -279,3 +279,31 @@ def test_new_user_direction_does_not_discard_an_active_question_or_answer():
     assert broker.submit(identifier, [{"id": "design", "selected": ["Simple"]}])
     broker.note_user_input()
     assert broker.collect(identifier)["answers"][0]["selected"] == ["Simple"]
+
+
+def test_a_message_written_instead_keeps_the_answers_already_confirmed():
+    changes = []
+    broker = UserQuestionBroker(on_change=lambda: changes.append(broker.active))
+    questions = [
+        {"id": name, "question": f"{name};", "kind": "text", "options": []}
+        for name in ("χρώμα", "μέγεθος")
+    ]
+    request_id = broker.request({"questions": questions})["request_id"]
+    answer = {"id": "χρώμα", "selected": [], "text": "πράσινο"}
+    broker.confirm(request_id, answer)
+
+    result = broker.collect(request_id, user_wrote_instead=lambda: True)
+
+    assert (result["status"], result["answers"]) == ("dismissed", [answer])
+    assert result["skipped_question_ids"] == ["μέγεθος"]
+    assert broker.submit(request_id, [answer]) is False
+    assert changes[-1] is None
+
+
+def test_an_answer_given_before_the_message_still_counts():
+    broker = UserQuestionBroker()
+    question = {"id": "q", "question": "Which?", "kind": "text", "options": []}
+    request_id = broker.request({"questions": [question]})["request_id"]
+    broker.submit(request_id, [{"id": "q", "selected": [], "text": "this"}])
+
+    assert broker.collect(request_id, user_wrote_instead=lambda: True)["status"] == "answered"

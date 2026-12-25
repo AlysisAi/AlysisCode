@@ -1679,10 +1679,11 @@ def _load_chat_resume_session_start(path: Path) -> dict[str, Any]:
 
 def _restore_chat_resume_evidence(session: Any, *, path: Path, source_session_id: str) -> None:
     from ...agent.task_evidence import restore_conversation_evidence
+    from ...agent.tool_discovery import restore_found_tools
 
-    restore_conversation_evidence(
-        session, read_session_events(path), source_session_id=source_session_id
-    )
+    events = list(read_session_events(path))
+    restore_conversation_evidence(session, events, source_session_id=source_session_id)
+    restore_found_tools(session, events)
 
 
 def _load_chat_resume_runtime_settings(path: Path) -> dict[str, Any]:

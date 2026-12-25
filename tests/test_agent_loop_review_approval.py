@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import io
+import os
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -14,6 +16,7 @@ from alysis_code.agent.errors import ApprovalDeclinedError
 from alysis_code.agent.subagent_execution import _child_approval_stop
 from alysis_code.agent.turn.core import (
     _approval_declined_final_text,
+    _kept_file_names,
     _raise_if_helper_stopped_on_approval,
 )
 from alysis_code.agent_loop import AgentRuntimeError, build_tools, create_session
@@ -213,10 +216,19 @@ def test_run_turn_stops_without_retry_when_approval_declined(tmp_path: Path) -> 
     )
 
 
-@pytest.mark.parametrize("status", [None, "denied"])
-def test_declined_external_output_observation_stops_before_write_or_model_retry(
-    tmp_path: Path, status: str | None
+@pytest.mark.parametrize("status", [None, "denied", "expired"])
+@pytest.mark.parametrize("asks_with_the_write", [False, True])
+def test_a_declined_outside_file_is_not_written_and_the_model_gets_no_other_try(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str | None, asks_with_the_write: bool
 ) -> None:
+    """Where the sandbox can open a folder (Windows, macOS), the one card comes with the write.
+    Elsewhere the question about the file itself comes first."""
+    if asks_with_the_write and os.name != "nt":
+        monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(
+        "alysis_code.sandbox_runner.select_shell_sandbox_backend",
+        lambda _: SimpleNamespace(backend="seatbelt" if asks_with_the_write else "host"),
+    )
     root = tmp_path / "project"
     root.mkdir()
     target = tmp_path / "report.txt"
@@ -224,10 +236,15 @@ def test_declined_external_output_observation_stops_before_write_or_model_retry(
     class DenyingSurface(NoopSurface):
         def __init__(self) -> None:
             self.approvals: list[ApprovalRequest] = []
+            self.model_calls = 0
 
         def request_approval(self, request: ApprovalRequest) -> ApprovalDecision:
             self.approvals.append(request)
+            self.model_calls = client.calls
             return ApprovalDecision(allow=False, status=status)
+
+        def standing_approval(self, request: ApprovalRequest) -> None:
+            return None  # A host that has permission rules, none about this.
 
     surface = DenyingSurface()
     session = create_session(
@@ -273,14 +290,31 @@ def test_declined_external_output_observation_stops_before_write_or_model_retry(
                 ],
                 raw={},
             ),
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="another-way",
+                        name="shell_run",
+                        arguments={"cmd": f"echo x > '{target}'"},
+                    )
+                ],
+                raw={},
+            ),
         ]
     )
     session.client = client  # type: ignore[assignment]
     try:
         assert session.run_turn(f'Create "{target}".') == 1
-        assert client.calls == 1
-        assert len(surface.approvals) == 1
-        assert surface.approvals[0].preview.startswith("Read file metadata only")
+        [card] = surface.approvals
+        if asks_with_the_write:
+            assert card.kind == "sandbox_access" and "Create a new file" in card.reason
+            assert surface.model_calls == 2
+        else:
+            assert card.preview.startswith("Read file metadata only")
+            assert surface.model_calls == 1
+        # Nothing after the answer: no other way, and no other question.
+        assert client.calls == surface.model_calls
         assert not target.exists()
         assert session.last_turn_outcome["reason"] == "approval_declined"
     finally:
@@ -612,6 +646,118 @@ def test_run_turn_stops_when_nobody_answers_the_approval(tmp_path: Path) -> None
     ]
     # Run as a helper, this is what its parent reads to stop as well.
     assert helper_stop == {"approval_kind": "fs_edit", "status": "expired"}
+
+
+@pytest.mark.parametrize("status", ["denied", "expired"])
+def test_a_turn_that_ends_at_an_approval_says_what_it_already_changed(
+    tmp_path: Path, status: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The model has no say after the answer, so the reply itself names this turn's changes."""
+    # The edits have to land. What the reply says doesn't depend on the sandbox, and not
+    # every test machine can run one (on GitHub's Windows runners these edits fail).
+    monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_MODE", "off")
+    for name in ("πριν.txt", "σημείωση.txt", "blocked.txt"):
+        (tmp_path / name).write_text("alpha\n", encoding="utf-8")
+
+    class Surface(NoopSurface):
+        def __init__(self) -> None:
+            self.replies: list[str] = []
+
+        def request_approval(self, request: ApprovalRequest) -> ApprovalDecision:
+            if "blocked.txt" in " ".join(map(str, request.files)):
+                return ApprovalDecision(allow=False, status=status)
+            return ApprovalDecision(allow=True)
+
+        def on_assistant_message_done(self, text: str) -> None:
+            self.replies.append(text)
+
+    def edit(name: str) -> LLMResponse:
+        change = {"op": "replace_exact", "target": "alpha", "replacement": "beta"}
+        call = ToolCall(id=name, name="fs_edit", arguments={"path": name, "edits": [change]})
+        return LLMResponse(content="", tool_calls=[call], raw={})
+
+    surface = Surface()
+    session = create_session(
+        cfg=AppConfig(model="test-model", routing_mode="code_only"),
+        root=tmp_path,
+        mode="review",
+        yes=False,
+        max_steps=5,
+        no_log=False,
+        api_key_override="override-key",
+        session_log_dir_override=tmp_path / "sessions",
+        session_id_override="changed-before-approval",
+        surface=surface,
+    )
+    session.client = _FakeClient(  # type: ignore[assignment]
+        [
+            edit("πριν.txt"),
+            LLMResponse(content="Έγινε.", tool_calls=[], raw={}),
+            edit("σημείωση.txt"),
+            edit("blocked.txt"),
+        ]
+    )
+    try:
+        session.run_turn("Change alpha to beta in πριν.txt.")
+        session.run_turn("Now change σημείωση.txt and blocked.txt.")
+    finally:
+        session.close()
+
+    assert (tmp_path / "blocked.txt").read_text(encoding="utf-8") == "alpha\n"
+    assert "What I had already changed before that stays: `σημείωση.txt`." in surface.replies[-1]
+    assert "πριν.txt" not in surface.replies[-1]
+    events = read_session_events(tmp_path / "sessions" / "changed-before-approval.jsonl")
+    stop = next(event["payload"] for event in events if event.get("type") == "approval_declined")
+    assert (stop["changed_files"], stop["changed_files_total"]) == (["σημείωση.txt"], 1)
+
+
+@pytest.mark.parametrize(
+    ("changed", "declined", "full"),
+    [
+        # Another file of that name: outside, in another folder, or in a command.
+        ("σημείωση.txt", {"path": "/home/maria/Έγγραφα/σημείωση.txt"}, True),
+        ("note.txt", {"path": "C:\\Users\\Maria\\Documents\\Note.txt"}, True),
+        ("a/Größe.txt", {"paths": ["b/Größe.txt", "x.txt"]}, True),
+        ("note.txt", {"cmd": "Remove-Item 'C:\\Alte Briefe\\note.txt'"}, True),
+        # The same file, or none of that name.
+        ("note.txt", {"path": "note.txt"}, False),
+        ("a/Größe.txt", {"path": "a\\Größe.txt"}, False),
+        ("note.txt", {"path": "{root}/note.txt"}, False),
+        ("note.txt", {"path": "/home/maria/old-note.txt"}, False),
+        ("note.txt", {"path": "/home/maria/note.txt.bak"}, False),
+        ("note.txt", {"cmd": "del *.txt"}, False),
+    ],
+)
+def test_a_changed_file_is_told_from_the_declined_one_of_the_same_name(
+    tmp_path: Path, changed: str, declined: dict[str, object], full: bool
+) -> None:
+    asked = {
+        key: value.replace("{root}", str(tmp_path)) if isinstance(value, str) else value
+        for key, value in declined.items()
+    }
+    shown = _kept_file_names([changed, "/elsewhere/z.txt"], root=tmp_path, declined=asked)
+    assert shown[0] == (str(tmp_path / changed) if full else changed)
+    assert Path(shown[1]) == Path("/elsewhere/z.txt")
+
+
+def test_a_long_document_that_names_a_changed_file_often_is_no_wait(tmp_path: Path) -> None:
+    import time
+
+    declined = {"path": "άλλο.md", "content": "Δες σημείωση.txt και b/σημείωση.txt εδώ\n" * 20_000}
+    started = time.monotonic()
+    shown = _kept_file_names(["σημείωση.txt", "b/σημείωση.txt"], root=tmp_path, declined=declined)
+    # Looking through the whole document at each mention took minutes.
+    assert time.monotonic() - started < 10
+    assert shown == [str(tmp_path / "σημείωση.txt"), str(tmp_path / "b/σημείωση.txt")]
+
+
+def test_a_long_list_of_changed_files_is_cut_and_counted() -> None:
+    text = _approval_declined_final_text(
+        tool_name="fs_edit",
+        approval_kind="fs_edit",
+        changed_files=[f"αρχείο {number}.txt" for number in range(13)],
+    )
+    assert "`αρχείο 9.txt` and 3 more." in text and "αρχείο 10.txt" not in text
 
 
 @pytest.mark.parametrize("status", ["declined", "expired"])

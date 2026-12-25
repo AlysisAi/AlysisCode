@@ -101,7 +101,9 @@ def test_search_rg_passes_dash_prefixed_pattern_via_e_flag(
     assert cmd[idx + 1] == "--pre=cat"
     assert "--no-config" not in cmd
     assert cmd.count("--pre=cat") == 1
-    assert "--max-count" not in cmd
+    # One above what is shown, so that a file with more matches still says so.
+    limit = search_mod._SEARCH_RG_MAX_MATCHES_PER_FILE
+    assert int(cmd[cmd.index("--max-count") + 1]) == limit + 1
 
 
 def test_search_rg_includes_no_config_when_supported(tmp_path: Path, monkeypatch) -> None:

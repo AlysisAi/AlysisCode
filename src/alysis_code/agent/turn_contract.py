@@ -541,34 +541,9 @@ def assess_expectations(
 # ---------------------------------------------------------------------------
 
 
-# The markers below are read by the person who asked, so they use the words of the request
-# and never internal labels (expectation ids, gate stages, turn intents).
-
-
-def _quoted_request_text(text: str, *, limit: int = 80) -> str:
-    clean = " ".join(str(text).split())
-    if len(clean) > limit:
-        clean = clean[: limit - 1].rstrip() + "…"
-    return f"“{clean}”"
-
-
-def build_unconfirmed_expectations_marker(texts: list[str] | tuple[str, ...]) -> str:
-    """Visible marker appended when a turn finalizes with unaddressed expectations.
-
-    ``texts`` are the expectations as the request worded them.
-    """
-    quoted = [_quoted_request_text(text) for text in texts if str(text).strip()]
-    if not quoted:
-        return (
-            "\n\n---\n⚠️ Not confirmed: some things the request named were not shown "
-            "working in this turn."
-        )
-    subject = "this" if len(quoted) == 1 else "these"
-    pronoun = "it" if len(quoted) == 1 else "them"
-    return (
-        f"\n\n---\n⚠️ Not confirmed: {'; '.join(quoted)}. The request asked for {subject}, "
-        f"and this turn did not show {pronoun} working."
-    )
+# What the markers below say is read by the person who asked: never internal labels (gate stages,
+# turn intents). What the request named and the turn did not show is in the closing note
+# (run_outcome.OUTCOME_NOTES), in the words of the request.
 
 
 DEFAULT_ADVISORY_COMPLETION_EXPLANATION = (

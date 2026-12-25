@@ -170,6 +170,7 @@ from . import plugin_skill_projection as plugin_projection
 from .activity_events import ActivityEvent
 from .approval_binding import (
     ApprovalBinding,
+    approval_file_paths,
     approval_policy_fingerprint,
     build_approval_binding,
     normalize_connector_approval_context,
@@ -189,8 +190,10 @@ from .context_inspection import context_categories
 from .event_stream import EventContext, EventSequencer, ProtocolEventSurface, ProtocolPayloadEvent
 from .health import (
     DEFAULT_APPROVAL_TIMEOUT_SECONDS,
+    DEFAULT_QUESTION_TIMEOUT_SECONDS,
     SUPPORTED_MODES,
     UNATTENDED_APPROVAL_TIMEOUT_SECONDS,
+    UNATTENDED_QUESTION_TIMEOUT_SECONDS,
     capabilities_payload,
     health_payload,
 )
@@ -1057,6 +1060,10 @@ class StdioBridge(JsonLineBridge):
             created_session = self._require_session(
                 str(result["session_id"]), request_id=request.id
             )
+            if _saved_conversation_not_loaded(created_session):
+                # session.resume loads it and then starts what still waits. Starting it here
+                # would answer without the conversation, and the resume would add it again.
+                return result, None
             return result, lambda: self._drain_prompt_queue(created_session)
         if method == "chat.send":
             return self._chat_send(request)
@@ -1673,10 +1680,26 @@ class StdioBridge(JsonLineBridge):
             from ..user_questions import UserQuestionBroker
 
             surface.host_managed_user_questions = True
-            surface.user_questions = UserQuestionBroker(is_cancelled=_managed_browser_cancelled)
+
+            def _shown_question_timeout() -> float:
+                bridge_session = session_ref.get("session")
+                job = bridge_session.active_job if bridge_session is not None else None
+                if job is not None and job.unattended:
+                    return UNATTENDED_QUESTION_TIMEOUT_SECONDS
+                return DEFAULT_QUESTION_TIMEOUT_SECONDS
+
+            surface.user_questions = UserQuestionBroker(
+                is_cancelled=_managed_browser_cancelled,
+                shown_timeout_seconds=_shown_question_timeout,
+            )
         if _optional_bool(params, "next_steps", default=False, request_id=request.id):
             # The desktop shows suggested next steps as one-click replies under the final answer.
             surface.host_renders_next_steps = True
+        # The desktop says these below the reply in its own language. A note it doesn't name stays
+        # in the reply, so a host never hides one that it doesn't know.
+        surface.host_shows_outcome_notes = _optional_names(
+            params, "outcome_notes", request_id=request.id
+        )
         if _optional_bool(params, PLAN_HOST_OPT_IN, default=False, request_id=request.id):
             # The desktop shows the plan as a checklist: requirements noted, then the steps.
             setattr(surface, HOST_RENDERS_PLAN, True)
@@ -2812,11 +2835,16 @@ class StdioBridge(JsonLineBridge):
                 raise ProtocolError(
                     "question_expired", "This question has already ended.", request_id=request.id
                 )
-        return {
-            "session_id": session.session_id,
-            "job_id": job_id,
-            "questions": broker.snapshots(finished=not _job_is_active(job)),
-        }
+        if _job_is_active(job):
+            # The host asks for questions to show them.
+            broker.shown()
+        questions = broker.snapshots(finished=not _job_is_active(job))
+        for question in questions:
+            # Hosts know four states, and refuse the whole reply for another one. A question that
+            # a message closed has ended for them like a stopped one.
+            if question["status"] == "dismissed":
+                question["status"] = "cancelled"
+        return {"session_id": session.session_id, "job_id": job_id, "questions": questions}
 
     def _session_questions_create(self, request: ProtocolRequest) -> dict[str, Any]:
         self._require_workspace_trusted(request)
@@ -4366,7 +4394,14 @@ class StdioBridge(JsonLineBridge):
         if isinstance(new_messages, list):
             session.agent_session.messages = new_messages
         if changed:
+            # What was read before may now be in the archived part only.
+            read_ledger = getattr(session.agent_session, "read_ledger", None)
+            if read_ledger is not None:
+                read_ledger.reset()
             plan_after_compaction(session.agent_session)
+            invalidate = getattr(session.agent_session, "invalidate_request_context", None)
+            if callable(invalidate):
+                invalidate(reason="manual_compaction")
         messages_after = _session_messages(session.agent_session)
         tokens_after = estimate_request_tokens(messages_after, tool_list)
         changed_bool = bool(changed) and _messages_fingerprint(messages_after) != before_fingerprint
@@ -5544,7 +5579,15 @@ class StdioBridge(JsonLineBridge):
         messages = getattr(session.agent_session, "messages", None)
         before = len(messages) if isinstance(messages, list) else 0
         if isinstance(messages, list):
-            messages.clear()
+            if getattr(session.agent_session, "startup_messages", None):
+                # The instructions, the saved record, the summary and what was already read
+                # have to start over together, as they do for the terminal's /clear.
+                _ensure_chat_loop_facade()._reset_chat_conversation(
+                    session=session.agent_session, trigger="user_command", reset_evidence=True
+                )
+                messages = session.agent_session.messages
+            else:
+                messages.clear()
         with self._state_lock:
             session.pending_images.clear()
             _hold_unread_steers(session)
@@ -7331,10 +7374,7 @@ class StdioBridge(JsonLineBridge):
         review_external = isinstance(
             approval_request, (SandboxAccessApproval, FileMetadataApproval)
         )
-        files = _normalized_files(approval_request.files)
-        sensitive, external_directory = _permission_path_safety_flags(
-            files, os.fspath(session.root)
-        )
+        files, sensitive, external_directory = _permission_paths(approval_request, session.root)
         try:
             evaluation = self._permission_policy_store.evaluate(
                 PermissionRequest.create(
@@ -7365,7 +7405,7 @@ class StdioBridge(JsonLineBridge):
             return StandingApproval("ask_person", "you chose to be asked before this")
         if evaluation.decision is PolicyEffect.ASK and evaluation.matched_rule_id is not None:
             return StandingApproval("ask_person", "a permission rule asks every time")
-        if evaluation.decision is PolicyEffect.ALLOW:
+        if evaluation.decision is PolicyEffect.ALLOW and approval_request.outside_folder is None:
             return StandingApproval("allow", "a permission rule allows this")
         scope, scope_key, _warning = _approval_scope_for_request(kind, approval_request)
         if scope is None or scope_key is None or approval_request_is_destructive(approval_request):
@@ -7447,7 +7487,7 @@ class StdioBridge(JsonLineBridge):
             kind=kind,
             reason=str(approval_request.reason or ""),
             preview=str(approval_request.preview or ""),
-            files=_normalized_files(approval_request.files),
+            files=approval_file_paths(approval_request.files, project_root=session.root),
             command=str(approval_request.command) if approval_request.command is not None else None,
             metadata=_json_object(approval_request.metadata),
             scope=scope,
@@ -7463,8 +7503,8 @@ class StdioBridge(JsonLineBridge):
             or pending.metadata.get("allow_for_session_disabled") is True
         )
 
-        sensitive, external_directory = _permission_path_safety_flags(
-            pending.files, os.fspath(session.root)
+        rule_paths, sensitive, external_directory = _permission_paths(
+            approval_request, session.root
         )
         mandatory_explicit_approval = mandatory_explicit_approval or sensitive or external_directory
         if mandatory_explicit_approval:
@@ -7475,7 +7515,7 @@ class StdioBridge(JsonLineBridge):
             policy_evaluation = self._permission_policy_store.evaluate(
                 PermissionRequest.create(
                     kind,
-                    paths=pending.files,
+                    paths=rule_paths,
                     command=pending.command or pending.preview,
                     workspace_root=session.root,
                     sensitive=sensitive,
@@ -7535,6 +7575,7 @@ class StdioBridge(JsonLineBridge):
             not mandatory_explicit_approval
             and policy_evaluation is not None
             and policy_evaluation.decision is PolicyEffect.ALLOW
+            and approval_request.outside_folder is None
         ):
             emit_event(
                 InfoEmitted(
@@ -7559,7 +7600,10 @@ class StdioBridge(JsonLineBridge):
                 return ApprovalDecision(allow=False, status=f"cancelled:{reason}")
             if (
                 pending.allow_for_session_supported
-                and policy_evaluation.matched_rule_id is None
+                and (
+                    policy_evaluation.matched_rule_id is None
+                    or policy_evaluation.decision is PolicyEffect.ALLOW
+                )
                 and _approved_scope_matches(session.approved_approval_scopes, kind, scope)
             ):
                 auto_allowed = True
@@ -9187,6 +9231,19 @@ def _optional_bool_or_none(
     return value
 
 
+def _optional_names(params: dict[str, Any], field: str, *, request_id: RequestId) -> frozenset[str]:
+    value = params.get(field, [])
+    if (
+        not isinstance(value, list)
+        or len(value) > 100
+        or any(not isinstance(item, str) or not item or len(item) > 100 for item in value)
+    ):
+        raise ProtocolError(
+            "invalid_field", f"{field} must be a list of names.", request_id=request_id
+        )
+    return frozenset(value)
+
+
 def _optional_str(params: dict[str, Any], field: str, *, request_id: RequestId) -> str | None:
     value = params.get(field)
     if value is None or value == "":
@@ -9755,6 +9812,24 @@ def _permission_evaluation_payload(evaluation: Any) -> dict[str, Any]:
     }
 
 
+def _permission_paths(
+    request: ApprovalRequest, workspace_root: str | os.PathLike[str]
+) -> tuple[list[str], bool, bool]:
+    """What the permission rules compare, and whether it is sensitive or outside the project.
+
+    A rule names files of the project and can't hold a path outside it. In an outside folder that
+    the person or the reviewer already admitted, a rule that denies or asks still counts for a
+    file of that name. One that allows does not: it was given for the project's file.
+    """
+
+    if request.outside_folder is None:
+        files = _normalized_files(request.files)
+        return files, *_permission_path_safety_flags(files, os.fspath(workspace_root))
+    sensitive = any(classify_sensitive_path(path).sensitive for path in request.files)
+    names = [os.path.relpath(path, request.outside_folder) for path in request.files]
+    return _normalized_files(names), sensitive, False
+
+
 def _permission_path_safety_flags(
     paths: list[str], workspace_root: str | os.PathLike[str] | None
 ) -> tuple[bool, bool]:
@@ -9926,6 +10001,15 @@ def _prepare_change_ledger_with_deadline(
         _emit_restore_point_activity(session, "succeeded")
     session.change_ledger = outcome["ledger"]
     return True
+
+
+def _saved_conversation_not_loaded(session: BridgeSession) -> bool:
+    """Whether a session just created continues a log that holds earlier messages."""
+    since = getattr(getattr(session.agent_session, "store", None), "events_since", None)
+    if not callable(since):
+        return False
+    events, _cursor = since(0)
+    return any(event.get("type") == "user_message" for event in events)
 
 
 def _prompt_completed_in_store(session: BridgeSession, prompt_id: str) -> bool:
@@ -10559,6 +10643,13 @@ def run_stdio_bridge(*, role: str = "runtime") -> int:
         stdout=protocol_stdout,
         **({"role": role} if role != "runtime" else {}),
     )
+    if os.name == "nt":
+        # The app may have ended the engine before this one in the middle of a command.
+        from ..windows_mxc_reservations import take_back_after_ended_engines
+
+        threading.Thread(
+            target=take_back_after_ended_engines, name="alysis-reservations", daemon=True
+        ).start()
     # Backstop for a hard-killed extension host: stdin EOF is the normal exit path,
     # this guarantees the interpreter cannot outlive its parent when that path stalls.
     start_parent_watchdog(

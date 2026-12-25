@@ -247,3 +247,49 @@ def test_failed_forced_refresh_cannot_leave_a_stale_success(workspace: Path) -> 
     with pytest.raises(FsError, match="Not found"):
         fs_read(root=workspace, **args)
     assert _reuse(cache, workspace, args) is None
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-be"])
+@pytest.mark.parametrize("options", [{}, {"start_line": 2, "end_line": 2}])
+def test_utf16_text_is_read_as_text(tmp_path: Path, encoding: str, options: dict) -> None:
+    text = "Όνομα;Ποσό\r\nΜαρία;1.234,50\r\n" + "名前;金額\r\n" * 5_000
+    mark = "\ufeff" if encoding == "utf-16-be" else ""
+    (tmp_path / "export.csv").write_bytes((mark + text).encode(encoding))
+    result = fs_read(root=tmp_path, path="export.csv", **options)
+    assert result["encoding"] == "utf-16"
+    if options:
+        assert result["content"] == "2: Μαρία;1.234,50\r\n"
+    else:
+        assert text.startswith(result["content"]) and result["truncated"] is True
+        assert len(result["content"].encode("utf-8")) > 10_000
+
+
+@pytest.mark.parametrize(
+    ("head", "named"),
+    [
+        (b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj\n", "PDF"),
+        (b"PK\x03\x04\x14\x00\x06\x00", "Word, Excel or PowerPoint"),
+        (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + bytes(20), "password-protected Office"),
+        (b"\x89PNG\r\n\x1a\n", "PNG image"),
+        (b"data\x00\x01\x02", "binary file"),
+    ],
+)
+@pytest.mark.parametrize("options", [{}, {"start_line": 1}])
+def test_files_that_are_not_text_are_named_instead_of_returned_as_noise(
+    tmp_path: Path, head: bytes, named: str, options: dict
+) -> None:
+    # The name says nothing about the content: attachments are often misnamed.
+    (tmp_path / "Σύμβαση.txt").write_bytes(head + b"\xff" * 500)
+    with pytest.raises(FsError, match=named):
+        fs_read(root=tmp_path, path="Σύμβαση.txt", **options)
+
+
+@pytest.mark.parametrize("options", [{}, {"start_line": 1}])
+def test_text_in_an_unknown_encoding_is_disclosed(tmp_path: Path, options: dict) -> None:
+    (tmp_path / "old.csv").write_bytes("Όνομα;Ποσό\n".encode("cp1253"))
+    (tmp_path / "plain.csv").write_text("Όνομα;Ποσό;\ufffd\n", encoding="utf-8")
+    result = fs_read(root=tmp_path, path="old.csv", **options)
+    assert result["encoding"] == "unknown" and "not UTF-8" in result["encoding_note"]
+    assert "encoding" not in fs_read(root=tmp_path, path="plain.csv", **options)
+    # A byte ceiling inside a character is not an encoding problem.
+    assert "encoding" not in fs_read(root=tmp_path, path="plain.csv", max_bytes=3)

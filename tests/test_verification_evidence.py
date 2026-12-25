@@ -571,3 +571,28 @@ def test_test_claim_accepts_repo_specific_test_runner_execution() -> None:
     claim = "Tests: python tests/runtests.py migrations.test_loader (passed)."
     assert _successful_verification_claim_kind(claim) == "tests"
     assert _fresh_executed_evidence_for_claim(state, claim_kind="tests")
+
+
+@pytest.mark.parametrize(
+    ("command", "counts"),
+    [
+        (
+            r"""& 'C:\Users\Αλέξης\venv\Scripts\python.exe' -m tools.copy "D:\報告.docx" x.docx""",
+            False,
+        ),
+        (r"""'C:\Users\Al\venv\Scripts\python.exe' -m tools.copy a.docx b.docx""", False),
+        (r"""python "C:\Users\Al\scripts\backup.py" a b""", False),
+        (r"""& '.venv\Scripts\python.exe' -m tools.copy a b""", False),
+        (r"""& '.venv\Scripts\pip.exe' install x""", False),
+        (r"""& 'C:\proj\scripts\copy.cmd' a b""", True),
+        (r"""& '.\scripts\smoke.cmd'""", True),
+        (r"""& '.venv\Scripts\run-tests.exe'""", True),
+        (r"""python "C:\proj\checks\zahlen.py" """, True),
+    ],
+)
+def test_a_windows_program_outside_the_project_is_no_failed_check(command: str, counts) -> None:
+    """Windows keeps the programs of a Python environment in a folder named Scripts."""
+    evidence = classify_verification_evidence(
+        command, exit_code=1, output="Access is denied", root=Path(r"C:\proj")
+    )
+    assert (evidence.category != VerificationEvidenceCategory.NOT_VERIFICATION) == counts

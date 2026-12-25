@@ -46,11 +46,13 @@ def assert_command_denied(result) -> None:
     # A setup failure (125), crash or missing executable is not proof that the
     # requested operation was contained. PowerShell must report access denied.
     assert result.returncode == 1, result.stderr
-    # Rename-Item reports access denial as an IOException/WriteError, whereas
-    # content operations use UnauthorizedAccessException/PermissionDenied.
+    # Rename-Item reports access denial as an IOException/WriteError, and Remove-Item, which
+    # gets a FileSystem:: path from the sandbox's wrapper, as an ArgumentException; content
+    # operations use UnauthorizedAccessException/PermissionDenied.
     error = " ".join(result.stderr.split())
+    denied = "Access to the path" in error and "is denied." in error
     assert any(word in error for word in ("UnauthorizedAccess", "PermissionDenied")) or (
-        "RenameItemIOError" in error and "Access to the path" in error and "is denied." in error
+        denied and ("RenameItemIOError" in error or "RemoveFileSystemItemArgumentError" in error)
     ), result.stderr
 
 

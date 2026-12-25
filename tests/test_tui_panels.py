@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
@@ -704,6 +705,28 @@ def test_approval_modal_elides_the_middle_not_the_tail_of_a_command():
     assert "echo start" in joined  # head kept
     assert "rm -rf /" in joined  # tail kept — the part that matters most
     assert any("more lines hidden" in line for line in lines)  # and the drop is admitted
+
+
+@pytest.mark.parametrize("budget", [2, 3, 4, 20])
+def test_every_line_of_a_long_request_can_be_reached_before_the_answer(budget):
+    from alysis_code.cli_impl.tui.app import _approval_page_size, _render_approval_rows
+
+    files = [f"/home/μαρία/Έγγραφα/τιμολόγιο-{number}-τέλος.pdf" for number in range(150)]
+    parts = [f"λόγος-{number}." for number in range(60)]
+    request = SimpleNamespace(
+        kind="fs_delete", files=files, reason="Λόγοι: " + " ".join(parts), command=""
+    )
+
+    def page(first):
+        rows = _render_approval_rows(request, 70, max_body_lines=budget, first_line=first)
+        assert len(rows) <= budget + 6
+        return ["".join(text for _style, text in row).strip() for row in rows]
+
+    assert any("PgDn" in line for line in page(None))
+    pages = [page(first) for first in range(0, 400, _approval_page_size(budget))]
+    assert all(any("[y]" in line for line in shown) for shown in pages)
+    shown = " ".join(line for lines in pages for line in lines)
+    assert all(text in shown for text in [*files, *parts])
 
 
 def test_kv_panel_renderer_clips_long_keys_and_headers_to_width():

@@ -114,7 +114,7 @@ def test_git_apply_patch_rejects_file_changed_between_final_check_and_apply(
     def inject_human_edit_before_apply(**kwargs: Any) -> subprocess.CompletedProcess[str]:
         nonlocal mutating_apply_started
         args = kwargs.get("args")
-        if isinstance(args, list) and "apply" in args and "--check" not in args:
+        if isinstance(args, list) and "apply" in args and not {"--check", "--numstat"} & set(args):
             mutating_apply_started = True
             # Change a line outside the patch's replacement. Plain contextual
             # `git apply` would merge this; the whole-file CAS must reject it.
@@ -185,6 +185,41 @@ def test_git_apply_patch_private_cas_index_does_not_change_developer_index(
 
     assert target.read_text(encoding="utf-8") == "patched\n"
     assert _git(tmp_path, "diff", "--cached", "--", "hello.txt").stdout == cached_before
+
+
+@pytest.mark.parametrize(
+    ("original", "changed", "expected"),
+    [
+        (
+            "α\r\nold\r\nlast",
+            " α\n-old\n+new\n last\n\\ No newline at end of file\n",
+            "new\r\nlast",
+        ),
+        (
+            "α\r\nmid\r\nlast",
+            " α\n mid\n-last\n\\ No newline at end of file\n+τέλος\n\\ No newline at end of file\n",
+            "mid\r\nτέλος",
+        ),
+        (
+            "α\r\nold\r\nlast\r\n",
+            " α\n-old\n+a\u2028b\x0cc\x85d\n last\n",
+            "a\u2028b\x0cc\x85d\r\nlast\r\n",
+        ),
+    ],
+    ids=["context-without-final-newline", "last-line-without-newline", "unicode-separators"],
+)
+def test_git_apply_patch_edits_windows_files(
+    tmp_path: Path, original: str, changed: str, expected: str
+) -> None:
+    target = _init_patch_repo(tmp_path)
+    target.write_bytes(original.encode())
+    old = sum(line[0] in " -" for line in changed.split("\n") if line)
+    new = sum(line[0] in " +" for line in changed.split("\n") if line)
+    header = f"--- a/hello.txt\n+++ b/hello.txt\n@@ -1,{old} +1,{new} @@\n"
+
+    git_apply_patch(root=tmp_path, patch=header + changed)
+
+    assert target.read_bytes() == f"α\r\n{expected}".encode()
 
 
 _CHANGE = "diff --git a/hello.txt b/hello.txt\n--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-old\n+new\n"

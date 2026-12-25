@@ -127,7 +127,9 @@ def _preview_image_generate(args: dict[str, Any]) -> str:
     output_path = str(args.get("output_path") or "").strip()
     prompt = _truncate_inline(str(args.get("prompt") or ""), max_chars=72)
     count = args.get("count", 1)
-    return _truncate_inline(f"{output_path} x{count} - {prompt}", max_chars=120) or "-"
+    source_path = str(args.get("source_path") or "").strip()
+    made = f"{source_path} -> {output_path}" if source_path else output_path
+    return _truncate_inline(f"{made} x{count} - {prompt}", max_chars=120) or "-"
 
 
 def _summary_image_generate(parsed: dict[str, Any]) -> str:
@@ -507,8 +509,11 @@ def _summary_shell_run(parsed: dict[str, Any]) -> str:
     summary = f"Command exited with code {exit_code}."
     summary += f" stdout={len(stdout)} chars, stderr={len(stderr)} chars."
     if stderr.strip():
-        first_err = _truncate_inline(stderr.strip().splitlines()[0], max_chars=90)
-        summary += f" stderr preview: {first_err}"
+        lines = stderr.strip().splitlines()
+        summary += f" stderr preview: {_truncate_inline(lines[0], max_chars=90)}"
+        if len(lines) > 1:
+            # Many programs, Python among them, say what went wrong in the last line.
+            summary += f" … {_truncate_inline(lines[-1], max_chars=200)}"
     return summary
 
 
@@ -774,8 +779,8 @@ _BUILTIN_TOOL_METADATA: tuple[BuiltinToolMetadata, ...] = (
             "marked '(Recommended)'. Do not add Other; the UI already offers custom text. "
             "Returns a pending request_id immediately. Keep reasoning and doing independent work "
             "while the user answers; only call wait_user_input when you need the answer or have "
-            "no independent work left. Unanswered questions time out after 60 seconds of user "
-            "inactivity. On timeout, use confirmed answers, make reasonable assumptions for "
+            "no independent work left. The result says how long the questions wait for the user. "
+            "On timeout, use confirmed answers, make reasonable assumptions for "
             "skipped questions, and continue without asking them again. "
             "Never use timed questions for a required input with no safe fallback, grant permissions, request secrets, or ask what you can discover "
             "with tools. No option is selected automatically; dismissal or timeout is not an answer. "
@@ -798,7 +803,7 @@ _BUILTIN_TOOL_METADATA: tuple[BuiltinToolMetadata, ...] = (
         description=(
             "Wait for the request_user_input request_id and receive the user's structured answers. "
             "Call after completing independent work, before work that depends on the answers. "
-            "Waits only for the remaining inactivity deadline, not a fresh 60 seconds. Returns "
+            "Waits only until the request's own deadline, not for a fresh period. Returns "
             "answered, timed_out, dismissed, cancelled, or already_delivered. On timed_out, use "
             "any confirmed answers, state material assumptions for skipped questions, and continue "
             "the task without repeating the questions. Dismissal, cancellation, or timeout does "
@@ -916,7 +921,7 @@ _BUILTIN_TOOL_METADATA: tuple[BuiltinToolMetadata, ...] = (
     BuiltinToolMetadata(
         name="document_operation",
         eager_schema=True,
-        description="Create, inspect, edit or recalculate bounded local DOCX/XLSX/PPTX files, or create a PDF from Markdown, using the engine's installed libraries even when shell_run is containerized. Start with describe for the format's exact JSON spec. Paths use path_base; image paths inside PPTX specs are workspace-relative. Existing outputs are never overwritten. Use artifact_check and asset_view for final checks.",
+        description="Create, inspect, edit or recalculate bounded local DOCX/XLSX/PPTX files, or read PDFs and create them from Markdown, using the engine's libraries even when shell_run is containerized. To change an existing Office file, inspect it and use edit rather than unpacking it or saving it again with a library: edit changes cells, texts, rows, columns, paragraphs and slides, and keeps charts, formats and all else in the file. describe gives a format's exact JSON spec. Paths use path_base; image paths inside PPTX specs are workspace-relative. Existing outputs are never overwritten. Use artifact_check and asset_view for final checks.",
         parameters={
             "type": "object",
             "additionalProperties": False,
@@ -936,9 +941,21 @@ _BUILTIN_TOOL_METADATA: tuple[BuiltinToolMetadata, ...] = (
                 },
                 "output": {
                     "type": "string",
-                    "description": "New output file path; existing files are never overwritten.",
+                    "description": "New output file path; existing files are never overwritten. With cells: a .csv file.",
                 },
                 "title": {"type": "string"},
+                "pages": {
+                    "type": "string",
+                    "description": "PDF inspect only: 12 or 40-60.",
+                },
+                "find": {
+                    "type": "string",
+                    "description": "PDF inspect only: words to look for in all pages, or in pages.",
+                },
+                "cells": {
+                    "type": "string",
+                    "description": "XLSX inspect only: the cells to read, such as Sheet1!A200:F900.",
+                },
                 "path_base": _path_base_property(),
             },
             "required": ["action"],
@@ -2212,7 +2229,7 @@ _BUILTIN_TOOL_METADATA: tuple[BuiltinToolMetadata, ...] = (
             "properties": {
                 "pattern": {"type": "string"},
                 "max_results": {"type": "integer", "default": 50},
-                "max_file_bytes": {"type": "integer", "default": 200000},
+                "max_file_bytes": {"type": "integer", "default": 1048576},
                 "include_history": {"type": "boolean", "default": True},
                 "include_tool_outputs": {"type": "boolean", "default": True},
                 "include_memory": {"type": "boolean", "default": True},
@@ -2300,12 +2317,12 @@ _BUILTIN_TOOL_METADATA: tuple[BuiltinToolMetadata, ...] = (
     BuiltinToolMetadata(
         name="image_generate",
         description=(
-            "Generate one to four raster image assets through the configured "
-            "OpenAI-compatible image provider and write them under the workspace root. "
-            "This is an external billable operation and is exposed only when "
-            "image_generation.enabled=true. Output paths must be new .png, .jpg, .jpeg, "
-            "or .webp files; existing files are never overwritten. The result includes "
-            "dimensions, format, alpha-channel presence, byte count, SHA-256, provider "
+            "Make a new picture (a logo, an illustration, a photo-like image, a texture) from a "
+            "written brief, or change an existing one: give the picture as source_path. The result "
+            "is always written as new .png, .jpg, .jpeg, or .webp files at output_path under the "
+            "workspace root; existing files are never overwritten. Each picture counts against the "
+            "person's plan usage, or is billed by the image provider they set up. The result "
+            "includes dimensions, format, alpha-channel presence, byte count, SHA-256, provider "
             "request metadata, and technical validation status."
         ),
         parameters={
@@ -2317,7 +2334,8 @@ _BUILTIN_TOOL_METADATA: tuple[BuiltinToolMetadata, ...] = (
                     "maxLength": 32000,
                     "description": (
                         "Concrete production brief covering subject, composition, style, "
-                        "palette, lighting, negative constraints, and intended use."
+                        "palette, lighting, negative constraints, and intended use. With "
+                        "source_path: what to change and what to keep."
                     ),
                 },
                 "output_path": {
@@ -2325,6 +2343,16 @@ _BUILTIN_TOOL_METADATA: tuple[BuiltinToolMetadata, ...] = (
                     "description": (
                         "New workspace-root-relative .png, .jpg, .jpeg, or .webp path. "
                         "For count > 1, -1, -2, etc. are appended before the extension."
+                    ),
+                },
+                "source_path": {
+                    "type": "string",
+                    "description": (
+                        "The picture to change: the workspace-root-relative path of a .png, .jpg, "
+                        ".jpeg, or .webp file, such as one you made, one the person attached, or "
+                        "one of the project's. The result is a new file; the picture itself stays "
+                        "as it is. The whole picture is drawn again, so small shifts in what was to "
+                        "stay are normal and no fault. Leave out for a new picture."
                     ),
                 },
                 "count": {
@@ -2357,8 +2385,10 @@ _BUILTIN_TOOL_METADATA: tuple[BuiltinToolMetadata, ...] = (
         categories=("write", "image", "generation", "network"),
         rich=RichToolMetadata(
             display_name="Generate Image",
-            reasoning_hint="Create a production raster asset from a precise visual brief.",
-            action_hint="Generate, validate, and atomically write a new image asset.",
+            reasoning_hint=(
+                "Create a production raster asset from a precise visual brief, or change a picture."
+            ),
+            action_hint="Generate or change, validate, and atomically write a new image asset.",
             fallback_hint=(
                 "If unavailable, report the missing image-generation configuration; do not "
                 "substitute placeholder bytes or claim an asset was generated."

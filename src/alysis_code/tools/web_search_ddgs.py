@@ -14,11 +14,15 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.request import getproxies_environment, proxy_bypass_environment
 
 from ..branding import env_get
-from ..web_research import normalize_web_url, valid_web_host
+from ..web_research import normalize_web_url, url_in_domains, valid_web_host
 
 
 class DdgsSearchError(RuntimeError):
     pass
+
+
+class DdgsUnreachableError(DdgsSearchError):
+    """No search site answered, which says nothing about what can be found."""
 
 
 # Alysis Owls use only explicitly selected ddgs text engines. Automatic
@@ -27,6 +31,12 @@ _BACKENDS = ("yahoo", "duckduckgo", "yandex", "mojeek")
 _ATTEMPT_SECONDS = 4
 _TOTAL_SECONDS = 16.0
 DDGS_RETRY_GUIDANCE = "No results right now. Try other wording or read a known public page."
+DDGS_UNREACHABLE_GUIDANCE = (
+    "The search did not run: no search site could be reached. This is a connection problem, "
+    "not a search without results. Do not report that nothing was found. Try once more, or "
+    "read a known public page. If that fails too, tell the person that web search can't be "
+    "reached from this computer right now."
+)
 KEYLESS_WEB_SEARCH_ENV = "ALYSIS_WEB_SEARCH_KEYLESS"
 _KEYLESS_DISABLED_VALUES = frozenset({"0", "false", "off", "no", "disabled"})
 _MAX_SNIPPET_CHARS = 500
@@ -115,18 +125,6 @@ def _source_snippet(row: dict[str, Any]) -> str | None:
     return None
 
 
-def _url_matches_domains(url: str, domains: list[str]) -> bool:
-    if not domains:
-        return True
-    try:
-        host = (urlsplit(url).hostname or "").rstrip(".").lower()
-    except ValueError:
-        return False
-    if not host:
-        return False
-    return any(host == domain or host.endswith(f".{domain}") for domain in domains)
-
-
 def _dedupe_sources(raw_sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
     deduped: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -147,6 +145,12 @@ def _transient(error: Exception) -> bool:
             re.IGNORECASE,
         )
     )
+
+
+def _went_unanswered(error: Exception) -> bool:
+    # ddgs raises for a search without hits too, but then with only its own text.
+    # A failed request is passed along as the exception that caused it.
+    return isinstance(error, TimeoutError) or any(isinstance(arg, Exception) for arg in error.args)
 
 
 def _default_text_search(
@@ -172,6 +176,8 @@ def _default_text_search(
     with ExitStack() as stack:
         clients = {}
         retry_left = True
+        answered = False
+        unanswered: Exception | None = None
         for backend in _BACKENDS:
             # ddgs silently switches unknown engines to automatic selection.
             engine = ENGINES["text"].get(backend)
@@ -206,14 +212,21 @@ def _default_text_search(
                         if time.monotonic() + delay + attempt < deadline:
                             time.sleep(delay)
                             continue
+                    if _went_unanswered(exc):
+                        unanswered = exc
+                    else:
+                        answered = True
                     break
+                answered = True
                 batch = [row for row in rows or () if isinstance(row, dict)]
                 if any(
-                    (url := _source_url(row)) and _url_matches_domains(url, include_domains or [])
+                    (url := _source_url(row)) and url_in_domains(url, include_domains or [])
                     for row in batch
                 ):
                     return batch
                 break
+    if unanswered is not None and not answered:
+        raise DdgsUnreachableError(DDGS_UNREACHABLE_GUIDANCE) from unanswered
     return []
 
 
@@ -293,7 +306,7 @@ def ddgs_search(
         if not isinstance(row, dict):
             continue
         url = _source_url(row)
-        if not url or not _url_matches_domains(url, validated_domains):
+        if not url or not url_in_domains(url, validated_domains):
             continue
         source: dict[str, Any] = {
             "url": url,

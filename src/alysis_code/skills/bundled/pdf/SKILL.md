@@ -12,7 +12,7 @@ Do not use when: A PDF is only mentioned, or the task is solely to change applic
 
 Check `capability_status` for available PDF operations. For supported document creation, write an editable Markdown source and use `document_operation` to create the PDF and page previews. The CLI command examples require a host terminal and may be unavailable inside shell containers. Reuse available libraries for other operations; do not handwrite a PDF generator or repeatedly probe missing converters.
 
-For reading, extract text for search and inspect page images where tables, charts, scans or reading order affect meaning. Missing extracted text is not proof of an empty page. Preserve page references for factual claims, and distinguish OCR uncertainty from source facts.
+For reading, use `document_operation` with action `inspect` and a `pages` range, and continue with the returned `next_pages` until the needed part is read. Extract text for search and inspect page images where tables, charts, scans or reading order affect meaning. Missing extracted text is not proof of an empty page. Preserve page references for factual claims, and distinguish OCR uncertainty from source facts.
 
 For creation or revision, preserve source units, typography needs and the user's requested content. Keep originals unchanged unless authorized. Render and inspect every output page with `asset_view`, checking clipping, page breaks, tables, fonts and source fidelity. Recheck changed pages after repairs. A successful conversion is not a layout review.
 

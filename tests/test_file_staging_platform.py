@@ -13,6 +13,17 @@ def test_staging_advertises_actual_host_availability():
     )
 
 
+def test_where_staging_is_unavailable_the_way_that_works_is_named(monkeypatch):
+    monkeypatch.setattr(file_staging.os, "name", "nt")
+    status = file_staging.capability_status()
+    monkeypatch.undo()
+    # A model runs the command it is given, and this one could only refuse.
+    assert status["state"] == "unavailable" and "command" not in status
+    for step in ("document_operation", "permissions.read_folders", "permissions.write_folders"):
+        assert step in status["guidance"]
+    assert "denial stands" in status["guidance"]
+
+
 @pytest.mark.skipif(
     os.name == "posix", reason="Unsupported-host refusal; POSIX effects have their own contracts"
 )

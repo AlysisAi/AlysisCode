@@ -30,8 +30,20 @@ class StagingError(ValueError):
 
 
 def capability_status() -> dict:
+    if os.name != "posix":
+        # No command here: a model runs what it is given, and this one can only refuse.
+        return {
+            "state": "unavailable",
+            "reason": "The copy command is not available on this computer, and it is not needed.",
+            "guidance": "Give the file tools the full path of the user-named file; each asks for the access it needs. "
+            "document_operation reads a Word, Excel, PowerPoint or PDF file there, fs_read a text file and asset_view a picture. "
+            "For another kind of file, copy it into the workspace with one shell_run and permissions.read_folders for its folder. "
+            "Results are written in the workspace. Only when the request asks to save in the user's own file: check the result, "
+            "then copy it over that file with one shell_run and permissions.write_folders for its folder. "
+            "An approval or policy denial stands; do not try another way around it.",
+        }
     return {
-        "state": "ready" if os.name == "posix" else "unavailable",
+        "state": "ready",
         "command": shlex.join([sys.executable, "-m", "alysis_code.file_staging"]),
         "max_bytes": MAX_BYTES,
         "guidance": "Only the exact user-named file: --source <absolute-or-tilde-path> --output <new-workspace-filename>. "

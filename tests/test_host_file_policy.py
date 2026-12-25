@@ -10,6 +10,7 @@ import pytest
 from alysis_code.agent_loop import AgentRuntimeError, build_tools
 from alysis_code.config import ConfigError
 from alysis_code.host_file_policy import HostFilePolicy, HostFilePolicyError
+from alysis_code.patient_wait import FILE_WORK
 from alysis_code.session_store import SessionStore
 from alysis_code.surface import ApprovalDecision, NoopSurface
 
@@ -210,7 +211,16 @@ def test_explicit_fullaccess_retains_current_filesystem_semantics(protected, mon
         assert tools["fs_read"].run({"path": target})["content"] == "full access"
 
 
-@pytest.mark.parametrize("tool", ["fs_read", "fs_write", "fs_copy", "search_rg"])
+def test_a_search_leaves_a_hardlinked_private_file_out(protected):
+    root, areas, build = protected
+    os.link(areas["configuration"] / "value.txt", root / "project/alias.txt")
+    found = build()["search_rg"].run({"root_path": "project", "pattern": "original"})
+    assert [match["path"] for match in found["matches"]] == ["project/input.txt"]
+    assert "synthetic" not in json.dumps(found)
+    assert found["files_not_searched"]["files"] == ["alias.txt"]
+
+
+@pytest.mark.parametrize("tool", ["fs_read", "fs_write", "fs_copy"])
 def test_hardlink_names_cannot_disclose_private_content(protected, tool):
     root, areas, build = protected
     os.link(areas["configuration"] / "value.txt", root / "project/alias.txt")
@@ -545,7 +555,7 @@ def test_stop_reaches_running_file_worker_without_entering_payload(protected, mo
             assert cancel_check() is False
             token.is_cancelled = True
             assert cancel_check() is True
-            assert 0 < timeout_s <= 30
+            assert 0 < timeout_s <= FILE_WORK.longest_s
             calls.append(name)
             raise ConfigError("synthetic worker cancelled")
 

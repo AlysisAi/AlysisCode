@@ -67,7 +67,7 @@ TOOL_DESCRIPTION = (
     "The same call records what else the request makes checkable, each only when "
     "the request states it, in whatever language it is written: commands for the "
     "command lines the user wrote and wants run successfully; format on an output "
-    "whose format the request states; only_declared_outputs when no other file may "
+    "whose format the request states and the schema lists; only_declared_outputs when no other file may "
     "change; thresholds for a "
     "numeric target on a measured result. The host checks these against what "
     "actually happened before the turn ends. Leave out any the request does not state."
@@ -111,7 +111,7 @@ TOOL_PARAMETERS: dict[str, Any] = {
                     "format": {
                         "type": "string",
                         "enum": list(_FORMATS),
-                        "description": "Only for a required_output whose format the request states.",
+                        "description": "Only for a required_output whose format the request states, and only one of these. Leave it out for every other file type.",
                     },
                 },
                 "required": ["name", "directory", "role"],
@@ -768,7 +768,11 @@ def declared_changed_output_paths(
     contract = getattr(state, "acceptance_contract", None)
     if contract is None:
         return []
-    touched = {Path(path).as_posix() for path in getattr(state, "turn_touched_repo_paths", ())}
+    touched = {
+        Path(path).as_posix()
+        for changed in ("turn_touched_repo_paths", "turn_picture_paths")
+        for path in getattr(state, changed, ())
+    }
     prefix = PurePosixPath(relative_to.replace("\\", "/"))
     if prefix.is_absolute() or ".." in prefix.parts or ":" in relative_to:
         raise ValueError("Invalid output workspace prefix")

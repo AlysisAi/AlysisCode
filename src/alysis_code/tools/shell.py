@@ -6,6 +6,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from ..kept_output import KEPT_BYTES
 from ..pipeline_facts import (
     build_pipeline_status_capture_command,
     command_has_top_level_pipe,
@@ -22,11 +23,18 @@ from .process_outcome import command_outcome as command_outcome
 
 CANCELLED_COMMAND_MESSAGE = "Command stopped because the run was cancelled."
 _OUTPUT_LIMIT = 20000
+# UTF-8 takes at most four bytes for a character.
+_OUTPUT_MAY_BE_PARTIAL = KEPT_BYTES // 4 - 10
 
 
 def _truncate(text: str) -> tuple[str, bool]:
     if len(text) > _OUTPUT_LIMIT:
-        return text[:_OUTPUT_LIMIT] + "...(truncated)", True
+        # Commands print their errors and summary last, so the end is kept too.
+        half = _OUTPUT_LIMIT // 2
+        omitted = len(text) - 2 * half
+        # Of endless output only a part was kept (kept_output.py), so the count is a lower limit.
+        count = f"more than {omitted}" if len(text) > _OUTPUT_MAY_BE_PARTIAL else omitted
+        return f"{text[:half]}\n...({count} characters omitted)...\n{text[-half:]}", True
     return text, False
 
 

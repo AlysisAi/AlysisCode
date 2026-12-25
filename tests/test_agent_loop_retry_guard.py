@@ -9,8 +9,11 @@ import pytest
 from alysis_code.agent_loop import ToolDef, create_session
 from alysis_code.config import AppConfig
 from alysis_code.llm.openai_compat import LLMResponse, ToolCall
+from alysis_code.sandbox_runner import HostShellRunner
 from alysis_code.session_metrics import score_session_events
 from alysis_code.session_store import read_session_events
+from alysis_code.surface import ApprovalDecision
+from alysis_code.surface.noop_surface import NoopSurface
 from alysis_code.tools.availability import (
     _reset_tool_availability_for_tests,
     mark_available,
@@ -112,6 +115,48 @@ def test_run_turn_blocks_repeated_identical_failed_tool_calls(tmp_path: Path) ->
         and event.get("payload", {}).get("warning") == "repeated_tool_failure_guard"
     ]
     assert warnings
+
+
+def test_a_failed_call_can_be_repeated_after_a_file_was_changed(tmp_path: Path) -> None:
+    sessions_dir = tmp_path / "sessions"
+    session = create_session(
+        cfg=AppConfig(model="test-model", routing_mode="code_only"),
+        root=tmp_path,
+        mode="auto",
+        yes=True,
+        max_steps=12,
+        no_log=False,
+        api_key_override="override-key",
+        session_log_dir_override=sessions_dir,
+        session_id_override="retry-after-change",
+    )
+    target = "σημειώσεις.txt"
+    steps = [
+        ("fs_read", {"path": target}),
+        ("fs_read", {"path": target}),
+        ("fs_write", {"path": target, "content": "έτοιμο\n"}),
+        ("fs_read", {"path": target}),
+    ]
+    session.client = _FakeClient(  # type: ignore[assignment]
+        [
+            LLMResponse(
+                content="", tool_calls=[ToolCall(id=f"tc{n}", name=name, arguments=args)], raw={}
+            )
+            for n, (name, args) in enumerate(steps)
+        ]
+        + [LLMResponse(content="done", tool_calls=[], raw={}) for _ in range(6)]
+    )
+    try:
+        session.run_turn("Create the notes and read them.")
+    finally:
+        session.close()
+    results = [
+        event["payload"]["result"]
+        for event in read_session_events(sessions_dir / "retry-after-change.jsonl")
+        if event.get("type") == "tool_result"
+    ]
+    assert [bool(result.get("error")) for result in results[:4]] == [True, True, False, False]
+    assert "έτοιμο" in str(results[3])
 
 
 def test_repeated_scope_refusal_preserves_structured_recovery_guidance(
@@ -461,3 +506,170 @@ def test_run_turn_optional_tool_becomes_unavailable_mid_session(tmp_path: Path) 
     ]
     assert "error" not in tool_results[1]
     assert score_session_events(events)["tool_errors"] == 0
+
+
+@pytest.mark.parametrize("message", ["Διάβασε το αρχείο.", "Read the file."])
+def test_a_turn_without_a_step_limit_stops_repeating_a_blocked_call(
+    tmp_path: Path, message: str
+) -> None:
+    from alysis_code.agent.turn.core import MAX_BLOCKED_STEPS_IN_A_ROW
+
+    session = create_session(
+        cfg=AppConfig(model="test-model", routing_mode="code_only"),
+        root=tmp_path,
+        mode="auto",
+        yes=True,
+        max_steps=None,
+        no_log=False,
+        api_key_override="override-key",
+        session_log_dir_override=tmp_path / "sessions",
+        session_id_override="blocked-loop",
+    )
+
+    class _Stuck:
+        model = "test-model"
+        calls = 0
+
+        def chat(self, *, messages, tools, stream=False, on_text_delta=None, **_):
+            if not tools:
+                return LLMResponse(content="Δεν υπάρχει το αρχείο.", tool_calls=[], raw={})
+            type(self).calls += 1
+            assert self.calls < 40, "the turn never stopped"
+            call = ToolCall(id=f"tc{self.calls}", name="fs_read", arguments={"path": "missing.txt"})
+            return LLMResponse(content="", tool_calls=[call], raw={})
+
+    session.client = _Stuck()  # type: ignore[assignment]
+    try:
+        exit_code = session.run_turn(message)
+    finally:
+        session.close()
+    assert exit_code == 1
+    # Two real failures, then the blocked repeats.
+    assert _Stuck.calls == 2 + MAX_BLOCKED_STEPS_IN_A_ROW
+    finals = [
+        event["payload"]["content"]
+        for event in read_session_events(tmp_path / "sessions" / "blocked-loop.jsonl")
+        if event.get("type") == "final"
+    ]
+    assert finals == ["Δεν υπάρχει το αρχείο."]
+
+
+def _run_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calls: list[tuple[str, dict[str, Any]]], ends
+) -> tuple[int, list[float], list[dict[str, Any]], list[str]]:
+    """Play these calls in a turn without a step limit, the last one again and again. Gives the
+    exit code, the limits of the commands that really started, the results and the replies."""
+    import alysis_code.agent_loop as agent_loop_mod
+    from alysis_code.tools.shell import ShellError
+
+    started: list[float] = []
+
+    def _shell(
+        *, root: Path, cmd: str, cwd: str | None = None, runner=None, timeout_s: float = 0.0
+    ) -> dict[str, Any]:
+        _ = root, cwd, runner
+        started.append(timeout_s)
+        if ends(started):
+            return {"cmd": cmd, "exit_code": 0, "stdout": "", "stderr": ""}
+        payload = {"error": "Command timed out", "timed_out": True, "cmd": cmd}
+        raise ShellError("Command timed out", result_payload=payload)
+
+    class _Allows(NoopSurface):
+        def request_approval(self, request: Any) -> ApprovalDecision:
+            return ApprovalDecision(request.kind == "shell_run")
+
+    monkeypatch.setattr(agent_loop_mod, "shell_run", _shell)
+    session = create_session(
+        cfg=AppConfig(
+            model="test-model",
+            routing_mode="code_only",
+            extra_fields={"shell_sandbox": {"mode": "off"}},
+        ),
+        root=tmp_path,
+        mode="auto",
+        yes=True,
+        max_steps=None,
+        no_log=False,
+        api_key_override="override-key",
+        session_log_dir_override=tmp_path / "sessions",
+        session_id_override="time-outs",
+        surface=_Allows(),
+    )
+    session.shell_runner = HostShellRunner()
+
+    class _Model:
+        model = "test-model"
+        asked = 0
+
+        def chat(self, *, messages, tools, stream=False, on_text_delta=None, **_):
+            if not tools:
+                return LLMResponse(content="Ο διακομιστής δεν ξεκίνησε.", tool_calls=[], raw={})
+            index, self.asked = self.asked, self.asked + 1
+            assert index < 40, "the turn never stopped"
+            name, arguments = calls[min(index, len(calls) - 1)]
+            if name == "reply":
+                return LLMResponse(content="Έτοιμο.", tool_calls=[], raw={})
+            call = ToolCall(id=f"tc{index}", name=name, arguments=arguments)
+            return LLMResponse(content="", tool_calls=[call], raw={})
+
+    session.client = _Model()  # type: ignore[assignment]
+    try:
+        exit_code = session.run_turn("Ξεκίνα τον διακομιστή.")
+    finally:
+        session.close()
+    events = list(read_session_events(tmp_path / "sessions" / "time-outs.jsonl"))
+    results = [
+        e["payload"]["result"]
+        for e in events
+        if e.get("type") == "tool_result" and e["payload"]["name"] == "shell_run"
+    ]
+    finals = [e["payload"]["content"] for e in events if e.get("type") == "final"]
+    return exit_code, started, results, finals
+
+
+def _command(limit: float | None = None, cmd: str = "python διακομιστής.py") -> tuple[str, dict]:
+    return "shell_run", {"cmd": cmd, **({} if limit is None else {"timeout_s": limit})}
+
+
+def test_a_command_that_never_ends_is_not_started_over_and_over_with_other_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = [_command(limit) for limit in (None, 5, 5, 60, 600, 600, 30)]
+    exit_code, started, results, finals = _run_commands(
+        tmp_path, monkeypatch, calls, lambda _started: False
+    )
+    # Two time-outs, and the longer limit once: it could have been enough.
+    assert started == [60, 5, 600]
+    assert results[2]["error_code"] == "repeated_time_out"
+    assert "shell_background" in results[2]["error"]
+    assert exit_code == 1 and finals == ["Ο διακομιστής δεν ξεκίνησε."]
+
+
+@pytest.mark.parametrize(
+    "between",
+    [("fs_write", {"path": "σημείωση.txt", "content": "διορθώθηκε\n"}), _command(600), None],
+    ids=["a-file-changed", "it-ended-with-a-longer-limit", "another-command"],
+)
+def test_a_command_that_may_end_now_is_started_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, between: Any
+) -> None:
+    last = _command(60) if between else _command(60, "python έλεγχος.py")
+    calls = [_command(60), _command(5), *([between] if between else []), last, ("reply", {})]
+    exit_code, started, results, _finals = _run_commands(
+        tmp_path, monkeypatch, calls, lambda started: len(started) > 2
+    )
+    assert exit_code == 0 and started[-1] == 60 and len(started) == len(results)
+    assert not any(result.get("error_code") for result in results)
+
+
+def test_an_answer_from_the_person_lets_a_timed_out_command_run_again() -> None:
+    from alysis_code.agent.turn.timed_out_commands import TimedOutCommands
+
+    commands = TimedOutCommands()
+    name, arguments = _command(600, "pytest δοκιμές/βάση")
+    for _ in range(2):
+        commands.note(name, arguments, {"timed_out": True})
+    commands.note("request_user_input", {}, {"status": "pending"})
+    assert commands.refusal(name, arguments) is not None
+    commands.note("wait_user_input", {}, {"status": "answered", "answers": [{"text": "τώρα ναι"}]})
+    assert commands.refusal(name, arguments) is None

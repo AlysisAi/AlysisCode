@@ -116,7 +116,8 @@ def _shown(events, answer=ANSWER) -> bool:
     return any(e["type"] == "message.delta" and e.get("text") == answer for e in events)
 
 
-@pytest.mark.parametrize("tool", sorted(FILE_CHANGE_TOOLS))
+# A picture is asked for from an image service: test_owl_pictures.py.
+@pytest.mark.parametrize("tool", sorted(FILE_CHANGE_TOOLS - {"image_generate"}))
 def test_the_owls_answer_shows_after_each_kind_of_file_change(workspace, monkeypatch, owl, tool):
     with closing(_Engine(workspace, monkeypatch, owl)) as engine:
         sid = _open(engine)

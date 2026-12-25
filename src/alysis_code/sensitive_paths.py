@@ -55,6 +55,12 @@ _SENSITIVE_DIRECTORY_NAMES = {
 }
 
 
+def in_key_folder(path: str | os.PathLike[str]) -> bool:
+    """Whether a path is a folder that holds keys and sign-ins, or lies in one."""
+
+    return sensitive_path_category(path) == "credential_directory"
+
+
 def sensitive_path_category(path: str | os.PathLike[str]) -> str | None:
     """Classify credential-bearing paths without opening or inspecting their content."""
 

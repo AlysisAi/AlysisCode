@@ -283,9 +283,10 @@ Left unreadable, in every one of those places:
 What a person approved by name for a command stays readable: a credential
 file given with `permissions.read_files` is not refused for its name.
 
-Folder names and sizes outside these places could be listed before this
-change and still can; that is the directory discovery the sandbox always
-had, and it opens no file.
+The names, sizes and dates of files and folders outside these places could be
+listed before this change and still can, on every local drive, except in the
+application's own data. That is the directory discovery the sandbox always had,
+and it opens no file.
 
 What this costs and what it does not solve:
 
@@ -371,8 +372,8 @@ changes:
 | Inside the sandbox | Before | Now |
 | --- | --- | --- |
 | Any command in a project that holds a hard-linked file (a uv environment, pnpm's `node_modules`, a file with two names) | Refused before it starts: "cannot grant a tree containing hardlinked files" | Runs |
-| Any command in a project that holds a link (pnpm's `node_modules`, a folder linked from elsewhere) | Refused before it starts: "cannot grant a tree containing reparse points" | Runs; what lies behind a link out of the project is refused |
-| Read or write the person's Documents after it was granted (it holds the links `My Music`, `My Pictures`, `My Videos` that Windows puts there) | Refused, same message | Works; what lies behind the links is refused |
+| Any command in a project that holds a link (pnpm's `node_modules`, a folder linked from elsewhere) | Refused before it starts: "cannot grant a tree containing reparse points" | Runs; reading or writing what lies behind a link out of the project is refused |
+| Read or write the person's Documents after it was granted (it holds the links `My Music`, `My Pictures`, `My Videos` that Windows puts there) | Refused, same message | The sandbox allows it, and refuses to read or write what lies behind the links. The engine refuses such a request for a command before that and points to the file tools |
 | Count the entries of a folder granted for writing | 13 for a folder with 2 | 2 |
 | `Copy-Item` a granted folder into another | Error: "An item with the specified name ... .agents already exists" | Copies |
 | `Compress-Archive` a granted folder | Error: "AGENTS.md ... is being used by another process", and an empty `.github/skills` folder in the zip | The person's files only |
@@ -393,7 +394,8 @@ tested in the real sandbox:
 
 - What lies behind a link is decided where it lies. A link in the project
   that leads out of it opens nothing, for reading or writing; one that leads
-  to the project's own `.git` does not make `.git` writable.
+  to the project's own `.git` does not make `.git` writable. The names behind
+  it can be listed, like those of any other folder (see above).
 - A file in the project that has another name somewhere else can be read and
   changed through the project, and the other name changes with it. That is
   how uv and pnpm share files between a cache and a project, and a command
@@ -424,7 +426,13 @@ application manages inside its own data. That data folder is hidden from
 the command, PowerShell cannot stand in a folder whose parents it cannot
 see, and a program started there found itself in the root of the drive. In
 such a folder `$PWD` is still `Alysis:\`; `(Get-Location).ProviderPath`
-gives the real path.
+gives the real path. Before PowerShell deletes, moves or renames something on
+the current drive it looks at every folder above it, so `Remove-Item`,
+`Move-Item` and `Rename-Item` ended there with "Access is denied". On the drive
+the three are functions around the same commands that pass the path without a
+drive (`FileSystem::C:\...`), where PowerShell doesn't look. A script that names
+the cmdlet with its module (`Microsoft.PowerShell.Management\Remove-Item`)
+bypasses them.
 
 Still not reachable from the sandbox, measured, and the model is told so:
 
@@ -517,12 +525,31 @@ file with content that the person deleted is not such a file: the empty
 entry that took its name is taken back, and Git shows the deletion as the
 person left it.
 
-Three cases still leave entries behind, all empty and safe to delete by
-hand: entries made by a version before this one, of which there is no
-record; a background command started while another command kept the folder
-busy for more than fifteen seconds, which then starts without the lease and
-without a record, as before; and an engine process that dies in the moment
-between making the entries and writing the record.
+A command the engine waits for removes its own entries when it ends, and
+leaves the same kind of record while it runs. The app ends an engine that
+does not stop within a few seconds, and a command that was tidying up at
+that moment left all of its entries. The next engine takes them back when it
+starts, for every project on record, or with the first command there.
+
+Entries of a version that kept no such record are looked for once per
+engine, before the first command in a project. Their names prove nothing, so
+they are taken back only when they are empty, were made within the same five
+seconds, and the three folders only Alysis uses (`.alysis`, `.sylliptor`,
+`.alysis_skills`) are among them, all empty. Anything else stays.
+
+A file change leaves a note as well, on every system, in the engine's data
+folder (`unfinished-changes`). It names the files and the identity that the
+change gives its private copies. The next engine whose session uses the
+folder settles the change in the sandbox, as the change itself does when it
+is stopped: an original that was moved aside gets its name back and the
+copies go. A copy without a note, from an earlier version, stays:
+`.<file name>.<32 hex digits>.tmp` holds the content that was to be saved.
+
+Two cases still leave entries behind, all empty and safe to delete by hand:
+a background command started while another command kept the folder busy for
+more than fifteen seconds, which then starts without the lease and without a
+record, as before; and an engine process that dies in the moment between
+making the entries and writing the record.
 
 Removing or making an entry while another command is being watched for the
 files it changes is not counted as a change by that command, as long as the
@@ -645,6 +672,19 @@ At line:2 char:8
 
 The column is the command's own. The line number counts the preparation as
 line 1, so a command's first line is reported as line 2.
+
+### Text in every alphabet
+
+Windows starts a console with the code page of the computer's language, and a
+program there writes `?` for every letter the page lacks. So the preparation
+switches the command's console to UTF-8 first, for PowerShell, for cmd and for
+what they start, and Python is told to write UTF-8. The helper has a console of
+its own, so a person's terminal is not changed. Output that is not UTF-8 anyway,
+from a program that ignores the console, is read in the computer's old code page.
+Commands that run without the sandbox share the engine's console, which the
+engine switches before each of them (`use_utf8_console`): a program keeps the
+code page it finds when it starts, so `chcp` in front of a command is too late
+for cmd's own `dir` and `echo`. A person's own terminal is not changed.
 
 ## Commands in the sandbox follow the mode
 
@@ -1001,6 +1041,10 @@ reasons for a card: a card on every command did not make them safer.
 - **The user's DPAPI key.** The command can decrypt any blob protected for the
   user. The usual blob stores are unreadable, so this matters for blobs inside
   the project or the readable part of the registry.
+- **Names of files.** A command can list the names, sizes and dates of files in
+  folders it was not given, without a card, so that it can find what a task
+  needs. It cannot open or change them. A name can say something by itself,
+  such as whom a letter is to. Only the application's own data is hidden.
 - **Repository metadata below the project root.** The sandbox write-protects
   exact paths, so the project's own `.git`, and the repository its `.git` file
   points to, are covered, and a repository in a subfolder is not: a command
@@ -1092,6 +1136,41 @@ burst, the clipboard and the sweep of the machine's own pipes were run by
 hand and are not repeated by the tests. A helper with a new security revision
 keeps the person decision until it has been probed and
 `PROBED_SECURITY_REVISION` is moved.
+
+### Commands that delete files
+
+An approval that carries a command also says what the command deletes
+(`command_deletes.py`): in the approval's action as `deletes`, and as one
+sentence in front of the reason for a surface that doesn't know the field. A
+request for a folder says it too, because it is approved together with its exact
+command. `deletes` holds `files`, `folders` (removed with what is in them),
+`patterns` (what can't be listed beforehand), `count` (`null` when not known),
+`recoverable` (`true` for the recycle bin, `null` for a mix) and `sentence`, the
+exact start of the reason. Files picked by name in PowerShell
+(`Where-Object { $_.Name.StartsWith('…') }`, `-like`, `-match`) are listed when
+the filter is certain to pick the same names there
+(`powershell_name_filters.py`). Otherwise `within` holds the folders that some
+files are deleted from, and `within_count` how many files the pick is made from
+(`null` when not known, or with more than one folder). The command is read, not run, and names are looked up
+only in folders the engine's file tools may read. Without `deletes` no delete was
+found; a script file that a command starts is not read.
+
+When the automatic check leaves a request to the person, the action also holds
+`review`: `reason`, the text that ends the request's reason after "Alysis checked
+this and leaves it to you: ", and `failure`, why there is no assessment
+(`evidence_unavailable`, `timed_out`, `unavailable`, `provider_error`,
+`output_limit`, `context_changed`, `invalid_response`), empty when the text is the
+check's own assessment. An app can say the failure in the person's language.
+
+`metadata_only` is `true` when Alysis itself only looks at whether a named file is
+there, its size and its times, before and after the task. Nothing opens the file.
+
+`files`, in the request and in its action, holds full paths. A file tool that
+works in an admitted folder outside the project (`outside_folder`) names its files
+from there, and the same name in the project is another file. An answer for the
+chat therefore covers the full path. A permission rule can only name files of the
+project: one that denies or asks also counts for a file of that name in such a
+folder, one that allows doesn't.
 
 ## Release maintenance
 

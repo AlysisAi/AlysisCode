@@ -222,7 +222,8 @@ Bubblewrap can start.
 Seatbelt uses `/usr/bin/sandbox-exec`; nothing needs to be installed. Shell commands,
 background commands and contained file workers share the same filesystem policy.
 Commands can read approved project folders and the system/toolchain/runtime files
-needed to execute tools. Other file contents are denied. Workspace-write permits
+needed to execute tools. Other file contents are denied; the names, sizes and dates of
+files in other folders can be listed, except in Alysis's own data. Workspace-write permits
 edits in approved folders; read-only denies edits in every approved folder.
 
 Each invocation gets its own temporary directory and HOME, with a sanitized

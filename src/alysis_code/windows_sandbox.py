@@ -14,14 +14,23 @@ import platform
 import stat
 import subprocess
 import sys
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .branding import env_get
+from .command_text import decode_command_output
 from .config import ConfigError
-from .process_reaping import CommandCancelledError, CommandCleanupError, communicate_until_cancelled
+from .kept_output import keep_output_bounded
+from .patient_wait import PatientLimit, stop_requested, stopping_with
+from .process_reaping import (
+    CommandCancelledError,
+    CommandCleanupError,
+    communicate_until_cancelled,
+    run_patiently,
+)
 from .sandbox_bookkeeping import PROTECTED_INSTRUCTION_FILES
 from .sandbox_settings import ShellSandboxSettings
 from .skills.discovery import project_skill_root_relative_paths
@@ -32,6 +41,16 @@ SECURITY_REVISION = 6
 CONTAINMENT = "lpac-write-restricted"
 _PROTECTED_DIRS = (".git", ".alysis", ".sylliptor", ".codex", ".claude", ".agents")
 _PROTECTED_FILES = PROTECTED_INSTRUCTION_FILES
+
+
+def protected_project_names() -> list[tuple[str, ...]]:
+    """Every name a command may not make in a project, below the project's folder."""
+    return [
+        *((name,) for name in (*_PROTECTED_DIRS, *_PROTECTED_FILES)),
+        *project_skill_root_relative_paths(),
+    ]
+
+
 # Fixed trusted compatibility flags, never inherited from the host or caller.
 # Node's default realpath walks C:\\ and private ancestors while resolving
 # scripts/dependencies. These flags retain the granted workspace paths. Windows
@@ -44,7 +63,15 @@ _EXECUTION_POLICY_QUERY = (
     "$ErrorActionPreference='Stop'; [Console]::Out.Write(("
     r"Microsoft.PowerShell.Security\Get-ExecutionPolicy).ToString())"
 )
-_EXECUTION_POLICY_QUERY_TIMEOUT_S = 10
+# Two programs that only answer a question. They need well under a second, and on a
+# computer whose processor is taken by others they may need all of this.
+_EXECUTION_POLICY_LIMIT = PatientLimit(quiet_s=10, longest_s=120)
+_HELPER_LIMIT = PatientLimit(quiet_s=15, longest_s=120)
+# The command changes its console (_UTF8_CONSOLE). In a terminal that would be the
+# person's, and would stay changed there.
+_OWN_CONSOLE: dict[str, Any] = (
+    {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+)
 _SAFE_ENV = frozenset(
     {
         "PATH",
@@ -88,7 +115,7 @@ def _powershell_execution_policy(shell: Path) -> str:
             )
         environment["PSExecutionPolicyPreference"] = process_policy
     try:
-        result = subprocess.run(
+        result = run_patiently(
             [
                 str(shell),
                 "-NoLogo",
@@ -97,16 +124,16 @@ def _powershell_execution_policy(shell: Path) -> str:
                 "-Command",
                 _EXECUTION_POLICY_QUERY,
             ],
+            limit=_EXECUTION_POLICY_LIMIT,
             cwd=shell.parent,
             env=environment,
             stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=_EXECUTION_POLICY_QUERY_TIMEOUT_S,
-            check=False,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-    except subprocess.TimeoutExpired:
-        reason = f"query timed out after {_EXECUTION_POLICY_QUERY_TIMEOUT_S} seconds"
+    except CommandCancelledError:
+        raise
+    except subprocess.TimeoutExpired as exc:
+        reason = f"query timed out after {exc.timeout:g} seconds"
     except OSError as exc:
         # Numeric codes identify startup failures without exposing paths or the
         # OS exception message. Captured output is never part of diagnostics.
@@ -141,6 +168,78 @@ def _powershell_execution_policy(shell: Path) -> str:
     ) from None
 
 
+# Where Windows PowerShell reads its policy from, strongest first.
+_POLICY_VALUES = tuple(
+    (hive, key, value)
+    for key, values in (
+        (r"Software\Policies\Microsoft\Windows\PowerShell", ("EnableScripts", "ExecutionPolicy")),
+        (r"Software\Microsoft\PowerShell\1\ShellIds\Microsoft.PowerShell", ("ExecutionPolicy",)),
+    )
+    for hive in ("HKEY_LOCAL_MACHINE", "HKEY_CURRENT_USER")
+    for value in values
+)
+_policy_query = threading.Lock()
+_known_policies: dict[tuple, str] = {}
+
+
+def _execution_policy_sources(shell: Path) -> tuple | None:
+    """Everything the answer of the policy query depends on, or None if that can't be read."""
+    if os.name != "nt":
+        return None
+    import winreg
+
+    try:
+        program = shell.stat()
+    except OSError:
+        return None
+    found: list[Any] = [
+        str(shell),
+        program.st_size,
+        program.st_mtime_ns,
+        os.environ.get("PSExecutionPolicyPreference"),
+    ]
+    for hive, key, value in _POLICY_VALUES:
+        try:
+            with winreg.OpenKey(
+                getattr(winreg, hive), key, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY
+            ) as opened:
+                found.append(winreg.QueryValueEx(opened, value))
+        except FileNotFoundError:
+            found.append(None)
+        except OSError:
+            return None
+    return tuple(map(repr, found))
+
+
+def host_execution_policy(shell: Path) -> str:
+    """The host's policy, asked again only once something it depends on has changed.
+
+    Starting PowerShell for the question takes seconds on a busy computer, for
+    every command. The settings behind the answer are read each time, so a policy
+    that somebody tightens counts from the next command on. A failed query is
+    never remembered.
+    """
+    sources = _execution_policy_sources(shell)
+    if sources is None:
+        return _powershell_execution_policy(shell)
+    if known := _known_policies.get(sources):
+        return known
+    # Commands that start together share one query.
+    while not _policy_query.acquire(timeout=0.1):
+        if stop_requested():
+            raise CommandCancelledError("Windows PowerShell execution policy query")
+    try:
+        if known := _known_policies.get(sources):
+            return known
+        policy = _powershell_execution_policy(shell)
+        if _execution_policy_sources(shell) == sources:
+            _known_policies.clear()
+            _known_policies[sources] = policy
+        return policy
+    finally:
+        _policy_query.release()
+
+
 def engine_capabilities() -> dict[str, Any]:
     """Static compatibility contract; never evidence of installation or readiness."""
     return {
@@ -165,13 +264,7 @@ def engine_capabilities() -> dict[str, Any]:
 
 def _helper_json(helper: Path, operation: str) -> dict[str, Any]:
     try:
-        result = subprocess.run(
-            [str(helper), operation],
-            capture_output=True,
-            stdin=subprocess.DEVNULL,
-            timeout=15,
-            check=False,
-        )
+        result = run_patiently([str(helper), operation], limit=_HELPER_LIMIT)
         # This is a strict UTF-8 machine protocol, rather than terminal output
         # eligible for the engine's legacy-code-page decoding fallback.
         stdout = (
@@ -186,6 +279,8 @@ def _helper_json(helper: Path, operation: str) -> dict[str, Any]:
         if not isinstance(value, dict):
             raise ValueError("expected an object")
         return value
+    except CommandCancelledError:
+        raise
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         raise ConfigError(f"Invalid or unavailable native sandbox {operation} response") from exc
 
@@ -422,6 +517,58 @@ def _filesystem_worker_tools(
     return installed_tools(only=required) if required else {}, excluded
 
 
+# A console starts with the code page of the computer's language, and a program there
+# writes "?" for every letter that page lacks. Nothing can bring those letters back, so
+# the console is switched to UTF-8 before the command runs. It is the console's setting,
+# so cmd and the programs the command starts follow it too. PowerShell keeps a setting
+# of its own for what it pipes into a program. A console that can't be switched leaves
+# at least PowerShell's own output. No cmdlet is used: see windows_mxc on its first lines.
+_UTF8_CONSOLE = (
+    "& { try { $e = [Text.UTF8Encoding]::new($false); $global:OutputEncoding = $e; "
+    "try { [Console]::OutputEncoding = $e } catch { "
+    "$o = [IO.StreamWriter]::new([Console]::OpenStandardOutput(), $e); $o.AutoFlush = $true; "
+    "[Console]::SetOut($o); "
+    "$o = [IO.StreamWriter]::new([Console]::OpenStandardError(), $e); $o.AutoFlush = $true; "
+    "[Console]::SetError($o); $global:Error.Clear() }; "
+    "try { [Console]::InputEncoding = $e } catch { $global:Error.Clear() } "
+    "} catch { $global:Error.Clear() } }; "
+)
+
+
+# Before it deletes, moves or renames something on the current drive, PowerShell looks at every
+# folder above it, and where those are hidden from the command it stops with "Access is denied",
+# although the command may write there. It doesn't look when the path names its provider instead of
+# a drive. So these three commands get their path that way and are the same commands otherwise:
+# PowerShell writes the wrapper itself, with the parameters its version has. If that isn't
+# possible, they stay as they are. All on one line: the command starts on the next one.
+_ITEM_COMMANDS = r"""& { try {
+function global:Get-AlysisItemPath([object[]] $Path, [bool] $Literal) {
+  $session = $ExecutionContext.SessionState.Path
+  foreach ($item in $Path) {
+    $provider = $drive = $null
+    try { $full = $session.GetUnresolvedProviderPathFromPSPath($item, [ref] $provider, [ref] $drive) } catch { $global:Error.RemoveAt(0); $item; continue }
+    if ($provider.Name -ne 'FileSystem') { $item; continue }
+    $here = $session.CurrentFileSystemLocation.ProviderPath
+    if (-not $Literal) {
+      $escape = [Management.Automation.WildcardPattern]
+      if ("$item".IndexOfAny('*?[]`'.ToCharArray()) -lt 0) { $full = $escape::Escape($full) } elseif ($full.StartsWith($here, 'OrdinalIgnoreCase')) { $full = $escape::Escape($here) + $full.Substring($here.Length) } elseif ($here -ne $escape::Escape($here)) { $item; continue }
+    }
+    "Microsoft.PowerShell.Core\FileSystem::$full"
+  }
+}
+$begin = '$scriptCmd = {& $wrappedCmd @PSBoundParameters }'
+$each = '$steppablePipeline.Process($_)'
+foreach ($name in 'Remove-Item', 'Move-Item', 'Rename-Item') {
+  $cmdlet = $ExecutionContext.InvokeCommand.GetCmdlet("Microsoft.PowerShell.Management\$name")
+  $text = [Management.Automation.ProxyCommand]::Create([Management.Automation.CommandMetadata]::new($cmdlet))
+  if (-not $text.Contains($begin) -or -not $text.Contains($each)) { continue }
+  $text = $text.Replace($begin, 'foreach ($key in ''Path'', ''LiteralPath'') { if ($PSBoundParameters.ContainsKey($key)) { $PSBoundParameters[$key] = Get-AlysisItemPath $PSBoundParameters[$key] ($key -eq ''LiteralPath'') } }; ' + $begin)
+  $text = $text.Replace($each, '$steppablePipeline.Process($(if ($_ -is [string]) { Get-AlysisItemPath $_ $false } else { $_ }))')
+  $null = $ExecutionContext.InvokeProvider.Item.Set("function:global:$name", [scriptblock]::Create($text))
+}
+} catch { $global:Error.Clear() } };""".replace("\n", "; ")
+
+
 def _powershell_workload(
     shell: Path, cwd_root: Path, cwd: Path, cmd: str, real_location: bool
 ) -> dict[str, Any]:
@@ -435,7 +582,7 @@ def _powershell_workload(
     # Unqualified command discovery scans every installed module before
     # finding these built-ins on a fresh, isolated profile. Import only our
     # bootstrap dependencies by their trusted installation paths first.
-    bootstrap = (
+    bootstrap = _UTF8_CONSOLE + (
         r"Microsoft.PowerShell.Core\Import-Module -Name "
         r'"$PSHOME\Modules\Microsoft.PowerShell.Management\Microsoft.PowerShell.Management.psd1", '
         r'"$PSHOME\Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1", '
@@ -450,7 +597,7 @@ def _powershell_workload(
         "$null = Microsoft.PowerShell.Management\\New-PSDrive -Name Alysis "
         f"-PSProvider FileSystem -Root '{ps_root}' -Scope Global -ErrorAction Stop; "
         f"Microsoft.PowerShell.Management\\Set-Location -LiteralPath '{ps_cwd}' "
-        "-ErrorAction Stop;\n"
+        "-ErrorAction Stop; " + _ITEM_COMMANDS + "\n"
     )
     # "$PWD" is then a path every program takes. On the drive it was
     # "Alysis:\", which .NET refuses ("The given path's format is not
@@ -466,7 +613,7 @@ def _powershell_workload(
         "-NoProfile",
         "-NonInteractive",
         "-ExecutionPolicy",
-        _powershell_execution_policy(shell),
+        host_execution_policy(shell),
         "-Command",
         source,
     ]
@@ -623,6 +770,8 @@ def build_request(
             )
         env[key.upper()] = value
     env["NODE_OPTIONS"] = _NODE_OPTIONS
+    # Python asks the computer's language, not the console, how to write into a pipe.
+    env["PYTHONIOENCODING"] = "utf-8"
     system_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
     shell = system_root / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
     # The isolated profile cannot discover host-user modules. Resolve built-in
@@ -823,13 +972,15 @@ class _FileWorkerTimeout(subprocess.TimeoutExpired):
     def __init__(self, expired: subprocess.TimeoutExpired, counts: tuple[int, int] | None):
         super().__init__(expired.cmd, expired.timeout, output=expired.stdout, stderr=expired.stderr)
         self.job_counts = counts
+        self.why = getattr(expired, "why", None) or f"it took longer than {self.timeout:g} seconds"
 
     def __str__(self) -> str:
-        message = f"Contained file worker exceeded its {self.timeout}-second timeout."
+        message = f"Contained file worker was stopped: {self.why}."
         if self.job_counts is not None:
             total, active = self.job_counts
             message += (
-                f" Helper job process counts before cleanup were {active} active of {total} total."
+                f" Of the {total} processes this worker had started, "
+                f"{active} were running before cleanup."
             )
         output = "present" if self.stdout else "empty"
         return (
@@ -908,7 +1059,8 @@ class WindowsNativeRunner:
         description = str(cmd)
         if cancel_check is not None and cancel_check():
             raise CommandCancelledError(description)
-        argv, request = self._prepare(root=root, cwd=cwd, cmd=cmd)
+        with stopping_with(cancel_check):
+            argv, request = self._prepare(root=root, cwd=cwd, cmd=cmd)
         execution_context = self._execution_context(argv, request)
         if cancel_check is not None and cancel_check():
             raise CommandCancelledError(description)
@@ -916,8 +1068,14 @@ class WindowsNativeRunner:
         # an engine observer job. Its private completion event proves that the
         # native process guards unwound; exit alone is never cancellation proof.
         with subprocess.Popen(
-            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=cwd,
+            **_OWN_CONSOLE,
         ) as child:
+            keep_output_bounded(child)
             job = None
             lifecycle = None
             request_may_have_started = False
@@ -948,7 +1106,11 @@ class WindowsNativeRunner:
                         stdout, stderr = child.communicate(request, timeout=timeout_s)
                     else:
                         stdout, stderr = communicate_until_cancelled(
-                            child, input=request, timeout=timeout_s, cancel_check=check_cancelled
+                            child,
+                            input=request,
+                            timeout=timeout_s,
+                            cancel_check=check_cancelled,
+                            measure=job.work_done if job is not None else None,
                         )
                 except BaseException as exc:
                     drain_error = None
@@ -990,15 +1152,15 @@ class WindowsNativeRunner:
                             child.kill()
                     stdout, stderr = child.communicate(timeout=10)
                     if isinstance(exc, (CommandCancelledError, subprocess.TimeoutExpired)):
-                        exc.stdout = stdout.decode("utf-8", errors="replace")
-                        exc.stderr = stderr.decode("utf-8", errors="replace")
+                        exc.stdout = decode_command_output(stdout)
+                        exc.stderr = decode_command_output(stderr)
                         if isinstance(exc, CommandCancelledError):
                             exc.cmd = description
                     if drain_error is not None:
                         raise CommandCleanupError(
                             description,
-                            stdout=stdout.decode("utf-8", errors="replace"),
-                            stderr=stderr.decode("utf-8", errors="replace"),
+                            stdout=decode_command_output(stdout),
+                            stderr=decode_command_output(stderr),
                         ) from drain_error
                     if file_timeout:
                         raise _FileWorkerTimeout(exc, job_counts) from exc
@@ -1011,8 +1173,8 @@ class WindowsNativeRunner:
                     except RuntimeError as error:
                         raise CommandCleanupError(
                             description,
-                            stdout=stdout.decode("utf-8", errors="replace"),
-                            stderr=stderr.decode("utf-8", errors="replace"),
+                            stdout=decode_command_output(stdout),
+                            stderr=decode_command_output(stderr),
                         ) from error
             finally:
                 if job is not None:
@@ -1025,8 +1187,8 @@ class WindowsNativeRunner:
         completed = subprocess.CompletedProcess(
             description,
             child.returncode,
-            stdout.decode("utf-8", errors="replace"),
-            stderr.decode("utf-8", errors="replace"),
+            decode_command_output(stdout),
+            decode_command_output(stderr),
         )
         if execution_context is not None:
             completed.execution_context = execution_context
@@ -1039,7 +1201,12 @@ class WindowsNativeRunner:
 
         argv, request = self._prepare(root=root, cwd=cwd, cmd=cmd, env_overrides=env_overrides)
         child = subprocess.Popen(
-            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=cwd,
+            **_OWN_CONSOLE,
         )
         try:
             assert child.stdin is not None

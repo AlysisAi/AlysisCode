@@ -9,6 +9,7 @@ import platform
 import re
 import threading
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path, PurePosixPath
@@ -46,6 +47,7 @@ from ..extensions.component_activation import (
 from ..extensions.plugin_skills import PluginSkill, plugin_skill_context
 from ..internal_artifacts import provider_history_messages
 from ..personas import DEFAULT_PERSONA, normalize_persona, persona_modes_enabled
+from ..project_folders import relative_path
 from ..repo_scan import (
     _MANIFEST_SPECS,
     _README_NAMES,
@@ -2081,17 +2083,40 @@ def _subagent_context_message(
     return payload[: max(0, max_chars - 16)].rstrip() + "\n...(truncated)\n"
 
 
-def _image_attachment_instruction_text(instruction: str, *, image_count: int) -> str:
+def _image_attachment_instruction_text(
+    instruction: str, *, image_count: int, saved_paths: Sequence[tuple[int, str]] = ()
+) -> str:
+    """The request with the line about its images. ``saved_paths``: which image (from 1) is
+    saved where, for the tools that work on the file itself."""
     count = max(0, int(image_count))
     label = f"{count} image" + ("" if count == 1 else "s")
+    saved = ""
+    if saved_paths:
+        files = ", ".join(
+            f"image {number} is {json.dumps(path, ensure_ascii=False)}"
+            for number, path in saved_paths
+        )
+        saved = f" For a tool that needs the file, such as one that changes a picture: {files}."
     note = (
         f"[Attachment context: {label} attached to this user message. "
         "Use the visual content when answering. Do not infer image details from filenames, "
-        "paths, or terminal text.]"
+        f"paths, or terminal text.{saved}]"
     )
     if not instruction:
         return note
     return f"{instruction}\n\n{note}"
+
+
+def _saved_image_paths(root: Path, images: list[Path]) -> list[tuple[int, str]]:
+    """The images a workspace tool can open, each with its number and the path to give the tool."""
+    saved = []
+    for number, image in enumerate(images, start=1):
+        try:
+            saved.append((number, relative_path(root, image)))
+        except ValueError:
+            # Outside the project's folders: a workspace tool would refuse it.
+            continue
+    return saved
 
 
 def archived_owl_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -2180,6 +2205,10 @@ def _build_user_message(
             "text": _image_attachment_instruction_text(
                 instruction,
                 image_count=len(image_entries),
+                # An owl's host says it in words of its own (acp/agent.py).
+                saved_paths=()
+                if owl_authored
+                else _saved_image_paths(root, [Path(entry["path"]) for entry in image_entries]),
             ),
         }
     )

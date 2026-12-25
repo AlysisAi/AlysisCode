@@ -232,7 +232,9 @@ class ToolOutputOffloader:
         }
         if file_preview is not None:
             payload["preview_format"] = "file_content"
-            payload["preview_utf8_bytes"] = len(str(payload["preview"]).encode("utf-8"))
+            payload["preview_utf8_bytes"] = len(
+                str(payload["preview"]).encode("utf-8", errors="surrogatepass")
+            )
         if transcript_shaped and not offloaded:
             payload["transcript_shaped"] = True
         if continuation_metadata:
@@ -259,7 +261,10 @@ class ToolOutputOffloader:
             )
         if error:
             payload["error"] = str(redact_secrets(error))
-        return json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
+        # Written as it is: escaping makes text in most scripts several times longer
+        # than the output it stands for, and the model has to read through it.
+        stub = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        return stub.encode("utf-8", errors="replace").decode("utf-8")
 
     def _artifact_path(self, *, tool_name: str, tool_call_id: str, step: int) -> Path:
         safe_tool = _safe_component(tool_name)

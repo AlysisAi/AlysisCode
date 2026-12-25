@@ -23,7 +23,7 @@ from pathlib import Path, PurePosixPath
 from typing import Protocol
 
 from .bwrap_etc import ensure_minimal_etc_dir
-from .command_text import command_text
+from .command_text import command_text, use_utf8_console
 from .config import AppConfig, ConfigError
 from .macos_sandbox import seatbelt_profile
 from .process_basics import apply_non_interactive_defaults
@@ -679,6 +679,7 @@ class HostShellRunner:
         cancel_check: Callable[[], bool] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         launcher_unavailable = _host_verification_launcher_unavailable(cmd, cwd)
+        use_utf8_console()
         result = run_in_tracked_process_group(
             cmd,
             shell=True,

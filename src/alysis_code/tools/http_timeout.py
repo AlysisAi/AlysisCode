@@ -8,6 +8,15 @@ import httpx
 TimeoutProfile = Literal["fetch", "search"]
 
 
+_SEARCH_TOTAL_SECONDS = 120.0
+
+
+def search_total_timeout(timeout_s: float) -> float:
+    """How long one hosted search may take in all. A search model can work for longer than one
+    wait allows while its server keeps the connection alive with blanks, but not without end."""
+    return max(_SEARCH_TOTAL_SECONDS, 2 * float(timeout_s))
+
+
 @dataclass(frozen=True)
 class HttpTimeoutBudget:
     overall_s: float

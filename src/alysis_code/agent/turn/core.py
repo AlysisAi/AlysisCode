@@ -3,7 +3,9 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 import sqlite3
+import unicodedata
 import uuid
 from collections import deque
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
@@ -26,7 +28,7 @@ from ...budget_policy import (
     is_clean_stop,
     resolve_budget_grace_seconds,
 )
-from ...cancellation import CooperativeCancellationError
+from ...cancellation import CooperativeCancellationError, run_interruptible_read
 from ...compaction.call_observation import observe_compactor_llm_durations
 from ...compaction.call_policy import compaction_provider_policy
 from ...compaction.owl_history import PrivateToolStep
@@ -75,6 +77,7 @@ from ...person_request import turn_tools as person_request_turn_tools
 from ...project_folders import scoped_turn
 from ...project_folders import turn_tools as project_turn_tools
 from ...request_estimation import estimate_request_tokens
+from ...run_outcome import open_requests
 from ...runtime_kind import RuntimeKind
 from ...step_budget import StepBudgetRequest, resolve_step_budget, step_budget_is_autonomous
 from ...subagents import (
@@ -281,7 +284,6 @@ from ..tools_assembly import (
 from ..turn_contract import (
     _turn_contract_v2_enabled,
     build_advisory_completion_summary,
-    build_unconfirmed_expectations_marker,
     resolve_advisory_completion,
 )
 from ..turn_path import (
@@ -298,7 +300,6 @@ from ..turn_path import (
 from ..verification import (
     ADVERSARIAL_FINALIZE_REVIEW_ADVISORY,
     EVIDENCE_REPAIR_ROUND_BOUND,
-    HONEST_UNVERIFIED_FINALIZATION_MARKER,
     REGRESSION_BASELINE_PRE_EDIT_ADVISORY,
     VENDORED_PATH_EDIT_ADVISORY,
     TurnExecutionState,
@@ -326,7 +327,7 @@ from ..verification import (
     uncovered_new_agent_modules,
 )
 from ..verification_evidence import _evidence_v2_enabled
-from ..verification_result import verification_result_for_model
+from ..verification_result import shell_result_for_model, verification_result_for_model
 from .events import (
     _emit_assistant_message_events,
     _emit_message_delta_event,
@@ -381,8 +382,12 @@ from .subagent_progress import (
     terminal_captured_duplicate_subagent_run,
     tool_result_advances_root_objective_state,
 )
+from .timed_out_commands import TimedOutCommands
 
 MAX_IDENTICAL_TOOL_CALL_FAILURES = 2
+# Steps in a row in which every call was one already blocked for failing the same way. The model
+# has been told each time; past this it is not going to change course, and each step costs usage.
+MAX_BLOCKED_STEPS_IN_A_ROW = 6
 MAX_NON_FINAL_CONTINUATIONS_PER_TURN = 1
 MAX_EXPLORATION_ONLY_STEPS_BEFORE_NUDGE = 6
 MAX_IDENTICAL_EXPLORATION_ATTEMPTS = 3
@@ -445,6 +450,9 @@ def _display_only_reply(response: Any) -> str:
 
 MAX_EMPTY_RESPONSE_ANOMALY_RECOVERIES = 2
 MAX_OUTPUT_LIMIT_RECOVERIES = 2
+# How often one turn shortens the conversation again because the shortened
+# request was refused too. Each time has to free something first.
+MAX_REPEATED_OVERFLOW_RECOVERIES = 4
 
 
 def _child_tool_outcome_fingerprint(
@@ -1297,8 +1305,51 @@ def _emit_surface_warning(
         fallback(message)
 
 
+#: How many files the reply of a turn that ends at an approval names.
+_MAX_KEPT_FILES = 10
+
+
+def _kept_file_names(changed: Sequence[str], *, root: Path, declined: Any) -> list[str]:
+    """The files a turn changed, as its reply names them.
+
+    A workspace file goes by its relative path. When the declined call was about another file of
+    the same name, that would leave open which of the two is meant: then it gets its full path.
+    """
+
+    asked = json.dumps(declined, ensure_ascii=False, default=str)
+    asked = unicodedata.normalize("NFC", re.sub(r"[\\/]+", "/", asked)).casefold()
+
+    def mentioned_elsewhere(name: str) -> bool:
+        relative = unicodedata.normalize("NFC", name.replace("\\", "/")).casefold()
+        full = unicodedata.normalize("NFC", (root / name).as_posix()).casefold()
+
+        def is_own(end: int) -> bool:
+            # Only the characters right before the name count. The call can hold a whole document
+            # that names the file thousands of times.
+            if asked.startswith(full, max(0, end - len(full)), end):
+                return True
+            start = end - len(relative)
+            return asked.startswith(relative, max(0, start), end) and not (
+                start > 0 and re.match(r"[\w/.-]", asked[start - 1])
+            )
+
+        last = re.escape(relative.rsplit("/", 1)[-1])
+        return any(
+            not is_own(found.end()) for found in re.finditer(rf"(?<![\w.-]){last}(?![\w.-])", asked)
+        )
+
+    return [
+        str(root / name) if not Path(name).is_absolute() and mentioned_elsewhere(name) else name
+        for name in changed
+    ]
+
+
 def _approval_declined_final_text(
-    *, tool_name: str, approval_kind: str, status: str = "declined"
+    *,
+    tool_name: str,
+    approval_kind: str,
+    status: str = "declined",
+    changed_files: Sequence[str] = (),
 ) -> str:
     from ...ide.activity_events import tool_activity
 
@@ -1309,14 +1360,28 @@ def _approval_declined_final_text(
         if approval_kind == "file_metadata"
         else tool_activity(call_id="", name=named).display_title.lower()
     )
+    # The model gets no say after this, so what it had already done must be said here.
+    kept = ""
+    if changed_files:
+        more = len(changed_files) - _MAX_KEPT_FILES
+        kept = (
+            " What I had already changed before that stays: "
+            # As code: a name with underscores or stars would otherwise read as formatting.
+            + ", ".join(
+                f"`{name.replace('`', chr(39))}`" for name in changed_files[:_MAX_KEPT_FILES]
+            )
+            + (f" and {more} more" if more > 0 else "")
+            + "."
+        )
     if status == "expired":
         return (
             f"Nobody answered the request to {label} in time. That action did not run, and I "
-            "stopped without trying another way. Send a message when you want me to continue."
+            f"stopped without trying another way.{kept} Send a message when you want me to "
+            "continue."
         )
     return (
         f"The request to {label} was declined. That action did not run. "
-        "I stopped without retrying it."
+        f"I stopped without retrying it.{kept}"
     )
 
 
@@ -1543,12 +1608,14 @@ def run_turn(
         binder = getattr(self.surface, "bind_main_provider_request_phases", None)
         phases = binder() if callable(binder) and self.subagent_depth == 0 else None
         if phases is not None:
-            return _main_agent_chat(
-                **kwargs,
-                on_request_phase=phases,
-                request_phase_failures=request_phase_failures,
-            )
-        return _main_agent_chat(**kwargs)
+            kwargs["on_request_phase"] = phases
+            kwargs["request_phase_failures"] = request_phase_failures
+        try:
+            return _main_agent_chat(**kwargs)
+        except LLMEmptyResponseError:
+            # Some clients raise for a finished reply that holds nothing and others return it.
+            # The turn recovers from it the same way for every model (see response_contentless).
+            return LLMResponse(content="", tool_calls=[], raw={})
 
     turn_retained_isolated_material_run_ids: set[str] = set()
 
@@ -3092,6 +3159,7 @@ def run_turn(
         )
 
     failed_tool_call_counts: dict[str, int] = {}
+    timed_out_commands = TimedOutCommands()
     owl_progress = None
     # How often each step was proposed in its context (_owl_step_in_context), and in all.
     owl_step_counts: dict[str, int] = {}
@@ -4056,6 +4124,7 @@ def run_turn(
     root_shell_observation_user: dict[str, Any] | None = None
     root_shell_recovery_sent = False
     stagnation_nudges_sent = 0
+    blocked_steps_in_a_row = 0
     exploration_attempt_call_counts: dict[str, int] = {}
     exploration_attempt_similarity_counts: dict[str, int] = {}
     consecutive_exploration_success_count = 0
@@ -4105,6 +4174,7 @@ def run_turn(
     finalization_empty_anomaly_recovery_pending = False
     tool_markup_recoveries = 0
     output_limit_recoveries = 0
+    repeated_overflow_recoveries = 0
     output_limit_recovery_pending = False
     tool_contract_recoveries = 0
     tool_contract_recovery_pending = False
@@ -5321,10 +5391,29 @@ def run_turn(
 
         streamed_text_emitted = False
         tool_markup_filter = ToolCallMarkupFilter()
+        # What the person has seen of this response. If they stop it, the session keeps this
+        # (AgentSession._keep_stopped_reply). Private material never leaves the step this way.
+        self._forget_recorded_reply()
+        shown_reply: list[str] = []
+        keep_shown_reply = not (
+            owl_mode
+            or self.subagent_depth > 0
+            or sensitive_material_in_request
+            or ephemeral_tools_exposed
+            or sensitive_response_taints
+        )
 
-        def _emit_filtered_text_delta(delta: str) -> None:
+        def _emit_filtered_text_delta(
+            delta: str,
+            _shown: list[str] = shown_reply,
+            _keep: bool = keep_shown_reply,
+        ) -> None:
             nonlocal streamed_text_emitted
             if delta:
+                if _keep:
+                    if not _shown:
+                        self._shown_reply = (len(self.messages), _shown)
+                    _shown.append(delta)
                 _emit_message_delta_event(self.surface, delta)
                 streamed_text_emitted = True
                 if _legacy_message_tool_events_required(self.surface):
@@ -5344,9 +5433,13 @@ def run_turn(
             _emit_filtered_text_delta(visible)
             return bool(visible.strip())
 
-        def _on_stream_restart(_filter: ToolCallMarkupFilter = tool_markup_filter) -> None:
+        def _on_stream_restart(
+            _filter: ToolCallMarkupFilter = tool_markup_filter,
+            _shown: list[str] = shown_reply,
+        ) -> None:
             nonlocal streamed_text_emitted
             _filter.reset()
+            _shown.clear()
             if live_reasoning_sink is not None:
                 live_reasoning_sink.restart()
             had_visible_text = streamed_text_emitted
@@ -5473,6 +5566,7 @@ def run_turn(
                 )
             else:
                 if steered_messages:
+                    timed_out_commands.clear()
                     self.messages.extend(steered_messages)
                     if delivery is not None and len(steered_messages) == len(steered_texts):
                         delivery.read = True
@@ -5496,6 +5590,14 @@ def run_turn(
                     return True
             return False
 
+        def _user_message_waiting() -> bool:
+            inbox = steer_inbox_for(self)
+            return (
+                inbox is not None
+                and not defer_steering_until_turn_end
+                and inbox.pending_count() > 0
+            )
+
         _deliver_pending_user_steering(steer_inbox, step)
 
         # Streaming is a per-step setting. Read it only after staged operations
@@ -5513,7 +5615,9 @@ def run_turn(
                     self.refresh_compactor_calibration_filters()
                     with (
                         observe_compactor_llm_durations(_record_compactor_llm_duration),
-                        compaction_provider_policy(_compaction_provider_request),
+                        compaction_provider_policy(
+                            _compaction_provider_request, cancellation_token=cancellation_token
+                        ),
                     ):
                         compacted_messages, compacted = self.conversation_compactor.maybe_compact(
                             messages=self.messages,
@@ -5700,24 +5804,16 @@ def run_turn(
                     main_model_request_started = True
                     for _, visual_receipt in ephemeral_sensitive_visual_deliveries:
                         self.store.append("asset_visual_delivered", visual_receipt)
-                    try:
-                        resp = _main_chat_with_memory_receipts(
-                            client=self.client,
-                            messages=request_messages,
-                            tools=turn_tool_list,
-                            stream=provider_stream,
-                            on_text_delta=_on_text_delta if provider_stream else None,
-                            on_reasoning_delta=reasoning_sink,
-                            cancellation_token=cancellation_token,
-                            tool_choice=request_tool_choice,
-                        )
-                    except LLMEmptyResponseError:
-                        if not display_only_reply:
-                            raise
-                        # Nothing more after a reply given beside next steps: that reply is
-                        # the answer, as if it had come without the call.
-                        resp = LLMResponse(content=display_only_reply, tool_calls=[], raw={})
-                        self.store.append("display_only_reply_kept", {"step": step})
+                    resp = _main_chat_with_memory_receipts(
+                        client=self.client,
+                        messages=request_messages,
+                        tools=turn_tool_list,
+                        stream=provider_stream,
+                        on_text_delta=_on_text_delta if provider_stream else None,
+                        on_reasoning_delta=reasoning_sink,
+                        cancellation_token=cancellation_token,
+                        tool_choice=request_tool_choice,
+                    )
             except Exception as request_error:
                 redact_sensitive_exception_taints(request_error, sensitive_response_taints)
                 raise
@@ -5801,7 +5897,9 @@ def run_turn(
                 try:
                     with (
                         observe_compactor_llm_durations(_record_compactor_llm_duration),
-                        compaction_provider_policy(_compaction_provider_request),
+                        compaction_provider_policy(
+                            _compaction_provider_request, cancellation_token=cancellation_token
+                        ),
                     ):
                         compacted_messages, compacted = compact_for_overflow(
                             messages=self.messages,
@@ -5852,12 +5950,17 @@ def run_turn(
                                     request_messages_builder=_provider_request_messages_builder,
                                 )
                             ):
-                                compacted = False
+                                # A local estimate over the budget is not a refusal, and the
+                                # request did get smaller. Without the retry the turn is lost,
+                                # while a refused request costs nothing. An owl's plan limit is
+                                # a rule of the host, so it does stop here.
+                                compacted = not owl_mode
                                 self.store.append(
                                     "compaction_warning",
                                     {
                                         "warning": "context_overflow_retry_still_oversized",
                                         "step": step,
+                                        "retry": compacted,
                                     },
                                 )
                 except DeadlineExhausted:
@@ -5969,6 +6072,26 @@ def run_turn(
                                 "deadline": _deadline_snapshot(),
                             },
                         )
+                        if (
+                            not owl_mode
+                            and not streamed_text_emitted
+                            and is_context_window_exceeded_error(retry_err)
+                            and repeated_overflow_recoveries < MAX_REPEATED_OVERFLOW_RECOVERIES
+                            and _step_limit_allows_more(step)
+                        ):
+                            # The real limit is lower than anything known here. The next step
+                            # starts from the shortened conversation and shortens it further;
+                            # with nothing left to remove it ends with this same error.
+                            repeated_overflow_recoveries += 1
+                            self.store.append(
+                                "warning",
+                                {
+                                    "warning": "provider_context_overflow_repeated",
+                                    "step": step,
+                                    "attempt": repeated_overflow_recoveries,
+                                },
+                            )
+                            continue
                         preserved_exit = (
                             _preserve_gate_clear_answer_after_optional_finalization_failure(
                                 trigger="main_llm_overflow_retry_failed",
@@ -6464,8 +6587,8 @@ def run_turn(
         # turn recovers once against a compacted context, then salvages.
         response_contentless = response_is_contentless(resp)
         if response_contentless and display_only_reply:
-            # A provider that returns a finished empty response (rather than an error) after a
-            # reply given beside next steps: that reply is the answer, the same as above.
+            # Nothing more after a reply given beside next steps: that reply is the answer, as
+            # if it had come without the call.
             resp = LLMResponse(content=display_only_reply, tool_calls=[], raw={})
             response_contentless = False
             self.store.append("display_only_reply_kept", {"step": step})
@@ -6498,7 +6621,10 @@ def run_turn(
         if not resp.tool_calls and user_questions is not None and user_questions.outstanding:
             _on_stream_restart()
             _phase_update("Waiting for your answer…")
-            answer = user_questions.collect_outstanding(cancellation_token=cancellation_token)
+            answer = user_questions.collect_outstanding(
+                cancellation_token=cancellation_token,
+                user_wrote_instead=_user_message_waiting,
+            )
             _throw_if_cancelled()
             if answer is not None:
                 answer_message = {
@@ -6891,6 +7017,7 @@ def run_turn(
             step_reported_blocker_call_id: str | None = None
             step_terminal_captured_duplicate: dict[str, Any] | None = None
             step_tool_names = [tc.name for tc in tool_calls]
+            step_blocked_calls = 0
             for step_tool_call in tool_calls:
                 step_tool_name = step_tool_call.name
                 normalized_step_tool_name = step_tool_name.strip().casefold()
@@ -6955,6 +7082,29 @@ def run_turn(
                 with approval_review_cancellation_scope(cancellation_token):
                     return _run_tool_with_turn_cancellation_impl(*args, **kwargs)
 
+            def _ask_before_unseen_writer(tool: ToolDef, normalized_tool_name: str) -> None:
+                """File tools and commands ask before they reach a requested outside file, and
+                its check waits for that. Another tool may write it unasked: check it first."""
+                contract = execution_state.acceptance_contract
+                observer = contract.artifact_output_observer if contract is not None else None
+                if observer is None or not observer.deferred:
+                    return
+                metadata = getattr(tool, "metadata", None) or {}
+                if (
+                    metadata.get("tool_type") != "builtin"
+                    or normalized_tool_name.startswith("subagent_")
+                ) and not _owl_step_reads(metadata):
+                    observer.ask_deferred()
+
+            def _run_read_tool(
+                tool: ToolDef, normalized_tool_name: str, arguments: dict[str, Any]
+            ) -> dict[str, Any]:
+                if normalized_tool_name not in WEB_TOOL_NAMES:
+                    return tool.run(arguments)
+                # A slow site must not hold up Stop: nothing on this computer or the site
+                # changes, so the read can be left behind.
+                return run_interruptible_read(lambda: tool.run(arguments), cancellation_token)
+
             def _run_tool_with_turn_cancellation_impl(
                 tool: ToolDef,
                 *,
@@ -6969,6 +7119,7 @@ def run_turn(
                 ):
                     return connector_verification_blocked_result()
                 normalized_tool_name = tool_name.strip().casefold()
+                _ask_before_unseen_writer(tool, normalized_tool_name)
                 if (getattr(tool, "metadata", None) or {}).get("tool_type") == "mcp":
                     from ...mcp.cancellation import mcp_cancellation_scope
 
@@ -6978,7 +7129,10 @@ def run_turn(
                     from ...owls_recovery import READS, run_read
 
                     if tool_name in READS:
-                        return run_read(lambda: tool.run(arguments), cancellation_token)
+                        return run_read(
+                            lambda: _run_read_tool(tool, normalized_tool_name, arguments),
+                            cancellation_token,
+                        )
                     if (
                         tool_name in FILE_CHANGE_TOOLS
                         and (getattr(tool, "metadata", None) or {}).get("tool_type") == "builtin"
@@ -6988,9 +7142,18 @@ def run_turn(
                         record = owl_file_changes[source_call.id] = FileChangeRecord()
                         arguments = {**arguments, FILE_CHANGE_RECORD_ARG: record}
                 if normalized_tool_name == "wait_user_input":
-                    from ...user_questions import QUESTION_CANCELLATION_TOKEN
+                    from ...user_questions import (
+                        QUESTION_CANCELLATION_TOKEN,
+                        QUESTION_USER_WROTE_INSTEAD,
+                    )
 
-                    return tool.run({**arguments, QUESTION_CANCELLATION_TOKEN: cancellation_token})
+                    return tool.run(
+                        {
+                            **arguments,
+                            QUESTION_CANCELLATION_TOKEN: cancellation_token,
+                            QUESTION_USER_WROTE_INSTEAD: _user_message_waiting,
+                        }
+                    )
                 if (
                     normalized_tool_name in _SHELL_CANCELLABLE_WAIT_TOOL_NAMES
                     and cancellation_token is not None
@@ -7003,6 +7166,8 @@ def run_turn(
                     wait_arguments: dict[Any, Any] = dict(arguments)
                     wait_arguments[_SHELL_CANCELLATION_TOKEN_ARG] = cancellation_token
                     return tool.run(wait_arguments)
+                if normalized_tool_name in WEB_TOOL_NAMES:
+                    return _run_read_tool(tool, normalized_tool_name, arguments)
                 if normalized_tool_name not in {
                     "subagent_run",
                     "subagent_spawn",
@@ -7666,6 +7831,23 @@ def run_turn(
                         "dispatched": False,
                         "dispatch_state": "not_dispatched",
                     }
+                elif (
+                    not owl_mode
+                    and (
+                        time_out_refusal := timed_out_commands.refusal(
+                            effective_tool_name, effective_tool_arguments
+                        )
+                    )
+                    is not None
+                ):
+                    result = time_out_refusal
+                    step_blocked_calls += 1
+                    _record_controller_intervention(
+                        "repeated_failure_block",
+                        "repeated_time_out",
+                        step=step,
+                        metadata={"tool": tc.name, "tool_call_id": tc.id},
+                    )
                 elif prior_failures >= (
                     3
                     if owl_mode and retry_key in owl_retry_at
@@ -7689,6 +7871,7 @@ def run_turn(
                             "failures": prior_failures,
                         },
                     )
+                    step_blocked_calls += 1
                     result = {
                         "error_code": "repeated_tool_failure_guard",
                         "error": (
@@ -8612,6 +8795,7 @@ def run_turn(
                         repo_read_only_tool_activity_observed = True
                     else:
                         repo_unknown_tool_activity_observed = True
+                timed_out_commands.note(effective_tool_name, effective_tool_arguments, result_dict)
                 if status == "failed":
                     meta["error"] = str(
                         result.get("error")
@@ -8642,6 +8826,17 @@ def run_turn(
                     failed_tool_call_counts.pop(retry_key, None)
                     last_failed_tool_call_results.pop(retry_key, None)
                     owl_retry_at.pop(retry_key, None)
+                    if (
+                        touched_workspace_paths
+                        and not owl_mode
+                        and not root_subagent_semantic_no_progress
+                        and not root_subagent_isolated_candidate
+                    ):
+                        # A call that failed because of what a file held may succeed now that
+                        # files changed, though its own arguments are the same.
+                        failed_tool_call_counts.clear()
+                        last_failed_tool_call_results.clear()
+                        timed_out_commands.clear()
                     if (
                         not tool_unavailable
                         and not root_subagent_semantic_no_progress
@@ -9272,6 +9467,18 @@ def run_turn(
                     )
                     # A call held back before it reached its tool has no record: it changed nothing.
                     file_changes = owl_file_changes.pop(tc.id, None) or FileChangeRecord()
+                    # A file for the person is saved whole, or not at all and the tool says why.
+                    owl_file_step = (
+                        effective_tool_name == "make_owl_file"
+                        and tool_metadata.get("tool_type") != "mcp"
+                        and (failure is None or result_dict.get("dispatched") is False)
+                    )
+                    if owl_file_step:
+                        named = file_changes.names(
+                            [str(effective_tool_arguments.get("name") or "file")]
+                        )
+                        if failure is None:
+                            file_changes.changed |= named
                     uncertain = (
                         failure is not None
                         and not read_only
@@ -9324,7 +9531,7 @@ def run_turn(
                             arguments=tc.arguments,
                             result=_owl_step_message(result_dict),
                         )
-                    elif file_step:
+                    elif file_step or owl_file_step:
                         owl_file_outcomes.record(
                             call_id=tc.id,
                             tool=tc.name,
@@ -9333,6 +9540,7 @@ def run_turn(
                             result=_owl_step_message(result_dict)
                             or json.dumps(result_dict, ensure_ascii=False),
                             changes=file_changes,
+                            handed_over=owl_file_step,
                         )
                     if not owl_step_produced and (failure is None or uncertain):
                         from ...acp.updates import shown_owl_step
@@ -9358,7 +9566,14 @@ def run_turn(
                     if effective_tool_name == "image_generate" and failure is None:
                         owl_files = getattr(self, "owl_file_tools", None)
                         if owl_files is not None:
-                            owl_files.remember_images(self.root, result_dict)
+                            # The person sees the picture as soon as it is made: no second step
+                            # has to hand it over.
+                            emit_file = getattr(self.surface, "emit_owl_file_receipt", None)
+                            for picture in owl_files.show_pictures(
+                                self.root, result_dict, effective_tool_arguments.get("summary")
+                            ):
+                                if callable(emit_file):
+                                    emit_file(picture["name"], {"artifact": picture})
                     if effective_tool_name == "make_owl_file":
                         emit_file = getattr(self.surface, "emit_owl_file_receipt", None)
                         artifact = result_dict.pop("_owl_artifact", None)
@@ -9567,7 +9782,11 @@ def run_turn(
                             # An input on its own computer whose outcome is unknown: whether it
                             # happened shows in the owl's next look at its screen (owl_turn.py).
                             host_receipt = {"kind": "ownComputerInput"}
-                        elif failure is not None and file_step and file_changes.nothing_changed:
+                        elif (
+                            failure is not None
+                            and (file_step or owl_file_step)
+                            and file_changes.nothing_changed
+                        ):
                             host_receipt = {"kind": FILE_UNCHANGED_RECEIPT}
                         elif (
                             failure is not None
@@ -9701,6 +9920,8 @@ def run_turn(
                 model_result = (
                     verification_result_for_model(parent_result)
                     if effective_tool_name == "verify_run" and isinstance(parent_result, dict)
+                    else shell_result_for_model(parent_result, effective_tool_arguments.get("cmd"))
+                    if effective_tool_name == "shell_run" and isinstance(parent_result, dict)
                     else parent_result
                 )
                 content_for_message = json.dumps(
@@ -9774,7 +9995,7 @@ def run_turn(
                             }
                         # Verification's full evidence remains durable even
                         # when its concise model message is further offloaded.
-                        if model_result is parent_result:
+                        if effective_tool_name != "verify_run" or model_result is parent_result:
                             persisted_tool_result = offloaded_tool_result
                         raw_observation_payload = {
                             "name": tc.name,
@@ -10182,6 +10403,11 @@ def run_turn(
                 )
                 if terminal_approval_declined_error is not None:
                     _shutdown_parallel_subagent_executor()
+                    changed_files = _kept_file_names(
+                        execution_state.files_changed_this_turn(),
+                        root=self.root,
+                        declined=effective_tool_arguments,
+                    )
                     approval_payload = {
                         "tool_name": effective_tool_name,
                         "requested_tool_name": tc.name,
@@ -10191,6 +10417,8 @@ def run_turn(
                             terminal_approval_declined_error, "status", "declined"
                         ),
                         "step": step,
+                        "changed_files": changed_files[:_MAX_KEPT_FILES],
+                        "changed_files_total": len(changed_files),
                     }
                     self.store.append("approval_declined", approval_payload)
                     _diagnostic_event("approval_declined", approval_payload, durable=True)
@@ -10198,6 +10426,7 @@ def run_turn(
                         tool_name=effective_tool_name,
                         approval_kind=terminal_approval_declined_error.approval_kind,
                         status=approval_payload["approval_status"],
+                        changed_files=changed_files,
                     )
                     _record_controller_intervention(
                         "local_final",
@@ -10308,6 +10537,46 @@ def run_turn(
                     0,
                     reason="captured_duplicate_subagent_result",
                     final_text=final_text,
+                )
+
+            blocked_steps_in_a_row = (
+                blocked_steps_in_a_row + 1 if step_blocked_calls >= len(tool_calls) else 0
+            )
+            # A turn with a step limit already ends there, and reports that limit.
+            if (
+                blocked_steps_in_a_row >= MAX_BLOCKED_STEPS_IN_A_ROW
+                and _current_turn_step_limit() is None
+            ):
+                blocked_payload = {
+                    "step": step,
+                    "blocked_steps": blocked_steps_in_a_row,
+                    "tools": sorted({tc.name for tc in tool_calls}),
+                    "termination_kind": "execution_guard_stagnation",
+                }
+                self.store.append("repeated_blocked_call_backstop", blocked_payload)
+                _record_controller_intervention(
+                    "local_final",
+                    "repeated_blocked_call_backstop",
+                    step=step,
+                    metadata=blocked_payload,
+                )
+                final_text = self._emit_forced_final_summary_before_termination(
+                    reason="repeated_blocked_call_backstop",
+                    termination_cause=(
+                        "the same failing step was repeated without trying anything else"
+                    ),
+                    termination_kind="execution_guard_stagnation",
+                    max_steps=_current_turn_step_limit(),
+                    language=turn_language,
+                    script=turn_script,
+                    explicit_language_override=turn_language_explicit,
+                    latest_assistant_text=last_visible_assistant_text,
+                    implementation_workflow_active=_controller_execution_pressure_authorized(),
+                    final_event_payload=blocked_payload,
+                )
+                assistant_message_emitted = True
+                return _finish_turn(
+                    1, reason="repeated_blocked_call_backstop", final_text=final_text
                 )
 
             if root_subagent_stagnation_payload is not None:
@@ -10834,6 +11103,8 @@ def run_turn(
 
         final_text = resp.content.strip() if resp.content else ""
         finalization_notes: list[str] = []
+        # What the closing note names instead of saying that something is open.
+        open_points: dict[str, Any] = {}
 
         if final_text and _deliver_completed_children(
             step=step, draft_message=assistant_message_from_response(resp, content=final_text)
@@ -12218,6 +12489,17 @@ def run_turn(
                             **decision_fields,
                         },
                     )
+                    if "expectations_unaddressed" in gate_problems:
+                        # Named in the closing note whatever else is open: a failed check
+                        # says nothing about which of the requested files is missing.
+                        open_points["not_shown"] = open_requests(
+                            _expectation_texts(
+                                list(
+                                    execution_state.latest_expectation_assessment.get("unaddressed")
+                                    or []
+                                )
+                            )
+                        )
                     if honest_unverified_finalization:
                         # Fail honest: an evidence deficit that a rerun could have
                         # resolved was not silently swallowed. Emit a distinct
@@ -12247,8 +12529,7 @@ def run_turn(
                                 **_acceptance_contract_fields(),
                             },
                         )
-                        if HONEST_UNVERIFIED_FINALIZATION_MARKER not in (final_text or ""):
-                            finalization_notes.append(HONEST_UNVERIFIED_FINALIZATION_MARKER)
+                        open_points["change_untested"] = True
                     if regressions_unresolved_finalization:
                         # Fail honest: regressions the change introduced that a
                         # bounded action-only repair could not resolve are not
@@ -12360,13 +12641,6 @@ def run_turn(
                                 **_acceptance_contract_fields(),
                             },
                         )
-                        expectations_marker = build_unconfirmed_expectations_marker(
-                            _expectation_texts(unaddressed_expectation_ids)
-                        )
-                        if expectations_marker.strip() and expectations_marker not in (
-                            final_text or ""
-                        ):
-                            finalization_notes.append(expectations_marker)
                     if repro_unconfirmed_finalization:
                         # Fail honest (reproduction-first): the reported symptom
                         # was never validated by a reproduction that failed
@@ -12996,7 +13270,9 @@ def run_turn(
                 **_acceptance_contract_fields(),
             },
         )
-        outcome = self._record_task_outcome(exit_code=0, reason="completed")
+        outcome = self._record_task_outcome(
+            exit_code=0, reason="completed", open_points=open_points
+        )
         did_work = bool(
             execution_state.material_edit_count or execution_state.verification_attempt_count
         )
@@ -13018,6 +13294,7 @@ def run_turn(
                 and not outcome["verified_success"]
                 and (notice_problems or did_work)
             )
+            or bool(open_points and not outcome["verified_success"])
         )
         final_text = self._emit_final_assistant_text(
             final_text=final_text,

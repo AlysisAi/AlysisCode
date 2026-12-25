@@ -111,7 +111,8 @@ class OwlFileOutcomes:
 
     Only the same step again settles one that left a file as it was. Whether another change did
     what it was to do (the right text this time, another tool), or something else beside it, is the
-    outcome check's to read: it gets every step in order.
+    outcome check's to read: it gets every step in order. A file handed to the person is another
+    matter: saved whole under its name, it is what an earlier try at that name was for.
     """
 
     def __init__(self) -> None:
@@ -127,13 +128,21 @@ class OwlFileOutcomes:
         arguments: dict[str, Any],
         result: str,
         changes: FileChangeRecord,
+        handed_over: bool = False,
     ) -> None:
         asked = {"tool": tool, **{k: v for k, v in arguments.items() if k != "description"}}
         # The shortest values first, so that a cut leaves out no path.
         brief = sorted(_brief(asked).items(), key=lambda item: len(str(item[1])))
         entry = json.dumps(dict(brief), ensure_ascii=False)[:MAX_ASKED_CHARS]
         if changes.settled:
-            self._undone = [item for item in self._undone if item[0] != asked]
+            self._undone = [
+                (earlier, step)
+                for earlier, step in self._undone
+                if earlier != asked
+                and not (
+                    handed_over and step.tool == tool and changes.changed.issuperset(step.files)
+                )
+            ]
         if changes.undone or changes.nothing_changed:
             step = UnconfirmedStep(
                 call_id,

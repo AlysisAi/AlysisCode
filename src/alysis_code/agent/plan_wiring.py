@@ -211,6 +211,13 @@ def plan_after_compaction(session: Any) -> None:
         session.messages[:] = wiring.rebuilt(session.messages)
 
 
+def plan_after_clear(session: Any) -> None:
+    """A cleared conversation takes its plan with it, as its log does."""
+    if (wiring := _wiring(session)) is not None:
+        wiring.store.reset()
+        wiring.rebuilt([])
+
+
 def plan_resume(
     session: Any, events: Iterable[Any], *, other_log: bool = False
 ) -> dict[str, Any] | None:

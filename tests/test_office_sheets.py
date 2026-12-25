@@ -6,13 +6,14 @@ import socket
 import zipfile
 from contextlib import closing
 from copy import copy
-from datetime import datetime
+from datetime import datetime, time
 from itertools import pairwise
 from pathlib import Path
 
 import openpyxl
 import pytest
 import xlsxwriter
+from openpyxl.utils.datetime import CALENDAR_MAC_1904, CALENDAR_WINDOWS_1900
 
 from alysis_code.artifact_checks import ArtifactChecks
 from alysis_code.office import sheets
@@ -456,6 +457,10 @@ def test_formulas_never_return_cached_results_as_calculated(tmp_path):
         "=Revenue[Amount]",
         "=NamedRange",
         "=SUM(A1:A10001)",
+        "=SUM(IW:IW)",
+        "=SUM(1:10001)",
+        "=SUM(A1:A)",
+        "=SUM(A:3)",
         "={1,2}",
         "=#REF!",
         "=",
@@ -533,17 +538,39 @@ def test_source_changed_during_validation_fails_without_output(tmp_path, monkeyp
 @pytest.mark.parametrize(
     "part",
     [
-        "xl/vbaProject.bin",
         "xl/drawings/drawing1.xml",
         "xl/pivotTables/pivotTable1.xml",
         "customXml/item1.xml",
+        "xl/printerSettings/printerSettings1.bin",
     ],
 )
-def test_unsupported_parts_reject_edit_without_losing_source(tmp_path, part):
+def test_parts_of_other_programs_survive_a_cell_edit(tmp_path, part):
+    source, _ = create(tmp_path)
+    kept = b"<unsupported />" if part.endswith(".xml") else bytes(range(256))
+    replace_part(source, part, lambda _: kept)
+    original = source.read_bytes()
+    output, result = edit(
+        tmp_path,
+        source,
+        hashlib.sha256(original).hexdigest(),
+        [{"sheet": "Έσοδα", "cell": "B2", "value": 10}],
+    )
+    assert original == source.read_bytes()
+    assert result["edit_profile"] == "cells_in_place"
+    with zipfile.ZipFile(source) as before, zipfile.ZipFile(output) as after:
+        assert before.namelist() == after.namelist()
+        changed = {name for name in before.namelist() if before.read(name) != after.read(name)}
+    assert changed == {"xl/workbook.xml", "xl/worksheets/sheet1.xml"}
+    with closing(openpyxl.load_workbook(output)) as book:
+        assert book["Έσοδα"]["B2"].value == 10
+
+
+@pytest.mark.parametrize("part", ["xl/vbaProject.bin", "_xmlsignatures/sig1.xml"])
+def test_macros_and_signatures_reject_edit_without_losing_source(tmp_path, part):
     source, _ = create(tmp_path)
     replace_part(source, part, lambda _: b"<unsupported />" if part.endswith(".xml") else b"macro")
     original = source.read_bytes()
-    with pytest.raises(ValueError, match="Unsupported package part"):
+    with pytest.raises(ValueError, match="safely edited"):
         edit(
             tmp_path,
             source,
@@ -565,14 +592,40 @@ def test_unsupported_parts_reject_edit_without_losing_source(tmp_path, part):
         "<unknownNewFeature />",
     ],
 )
-def test_unsupported_sheet_features_reject_edit(tmp_path, feature):
+def test_sheet_features_the_editor_does_not_know_survive_a_cell_edit(tmp_path, feature):
     source, _ = create(tmp_path)
     replace_part(
         source,
         "xl/worksheets/sheet1.xml",
         lambda raw: raw.replace(b"</worksheet>", feature.encode() + b"</worksheet>"),
     )
-    with pytest.raises(ValueError, match="safely edited"):
+    output, _ = edit(
+        tmp_path,
+        source,
+        hashlib.sha256(source.read_bytes()).hexdigest(),
+        [{"sheet": "Έσοδα", "cell": "B2", "value": 10}],
+    )
+    with zipfile.ZipFile(output) as package:
+        saved = package.read("xl/worksheets/sheet1.xml").decode()
+    assert feature.replace(" ", "") in saved.replace(" ", "")
+    # What can't be kept in place is still refused, and says so.
+    with pytest.raises(ValueError, match="Layout changes"):
+        edit(
+            tmp_path / "again",
+            source,
+            hashlib.sha256(source.read_bytes()).hexdigest(),
+            [{"sheet": "Έσοδα", "row_heights": {"2": 40}}],
+        )
+
+
+def test_a_protected_sheet_rejects_edit(tmp_path):
+    source, _ = create(tmp_path)
+    replace_part(
+        source,
+        "xl/worksheets/sheet1.xml",
+        lambda raw: raw.replace(b"</sheetData>", b'</sheetData><sheetProtection sheet="1"/>'),
+    )
+    with pytest.raises(ValueError, match="protected"):
         edit(
             tmp_path,
             source,
@@ -581,20 +634,20 @@ def test_unsupported_sheet_features_reject_edit(tmp_path, feature):
         )
 
 
-def test_external_relationship_is_reported_and_rejected(tmp_path):
+def test_a_workbook_with_web_links_is_edited_and_keeps_them(tmp_path):
     source = tmp_path / "source.xlsx"
     with xlsxwriter.Workbook(source) as book:
         book.add_worksheet("Data").write_url("A1", "https://example.com")
     result = sheets.inspect(source)
     assert not result["editable"]
     assert "External relationships are unsupported" in result["edit_blockers"]
-    with pytest.raises(ValueError, match="External relationships"):
-        edit(
-            tmp_path,
-            source,
-            result["source_sha256"],
-            [{"sheet": "Data", "cell": "B2", "value": 10}],
-        )
+    assert "cells can be changed" in result["editing"]
+    output, _ = edit(
+        tmp_path, source, result["source_sha256"], [{"sheet": "Data", "cell": "B2", "value": 10}]
+    )
+    with closing(openpyxl.load_workbook(output)) as book:
+        assert book["Data"]["B2"].value == 10
+        assert book["Data"]["A1"].hyperlink.target == "https://example.com"
 
 
 def test_macro_extension_rejected(tmp_path):
@@ -704,7 +757,38 @@ def test_empty_create_and_excel_future_function_roundtrip(tmp_path):
     assert result["editable"] and result["formula_count"] == 1
 
 
-def test_inspect_non_finite_values_stays_json_safe_and_edit_rejects(tmp_path):
+@pytest.mark.parametrize(
+    ("written", "stored"),
+    [
+        ('=IFS(A1>1,"Ναι",TRUE,"IFS(")', '=_xlfn.IFS(A1>1,"Ναι",TRUE,"IFS(")'),
+        ("=stdev.s(A1:A3)*2", "=_xlfn.STDEV.S(A1:A3)*2"),
+        ('=_xlfn.TEXTJOIN("-",TRUE,A1:A3)', '=_xlfn.TEXTJOIN("-",TRUE,A1:A3)'),
+        ("=_xlfn.VAR.S(A1:A3)+MAXIFS(A1:A3,A1:A3,2)", None),
+        ("=SUMIFS(A1:A3,A1:A3,2)+NETWORKDAYS.INTL(1,9)", None),
+    ],
+)
+def test_functions_newer_than_excel_2007_are_stored_as_excel_stores_them(tmp_path, written, stored):
+    if stored is None:
+        stored = written.replace("MAXIFS", "_xlfn.MAXIFS")
+    rows = [[1], [2], [3], [{"formula": written}]]
+    source, result = create(tmp_path, {"sheets": [{"name": "Data", "rows": rows}]})
+    with closing(openpyxl.load_workbook(source)) as book:
+        assert book.active["A4"].value == stored
+    # What inspection returns can be written back unchanged.
+    output, _ = edit(
+        tmp_path,
+        source,
+        result["source_sha256"],
+        [
+            {"sheet": "Data", "cell": "B1", "formula": written},
+            {"sheet": "Data", "cell": "B2", "formula": stored},
+        ],
+    )
+    with closing(openpyxl.load_workbook(output)) as book:
+        assert [book.active[ref].value for ref in ("A4", "B1", "B2")] == [stored] * 3
+
+
+def test_inspect_non_finite_values_stays_json_safe_and_a_cell_can_be_repaired(tmp_path):
     source, _ = create(tmp_path, {"sheets": [{"name": "Data", "rows": [[1]]}]})
     replace_part(
         source, "xl/worksheets/sheet1.xml", lambda raw: raw.replace(b"<v>1</v>", b"<v>1e999</v>")
@@ -712,10 +796,10 @@ def test_inspect_non_finite_values_stays_json_safe_and_edit_rejects(tmp_path):
     result = sheets.inspect(source)
     json.dumps(result, allow_nan=False)
     assert not result["editable"]
-    with pytest.raises(ValueError, match="Non-finite"):
-        edit(
-            tmp_path, source, result["source_sha256"], [{"sheet": "Data", "cell": "A1", "value": 1}]
-        )
+    output, _ = edit(
+        tmp_path, source, result["source_sha256"], [{"sheet": "Data", "cell": "A1", "value": 1}]
+    )
+    assert sheets.inspect(output)["editable"]
 
 
 def test_edit_table_header_and_non_anchor_merge_rejected(tmp_path):
@@ -843,7 +927,7 @@ def test_invalid_print_layout_does_not_create_output(tmp_path, setup):
         ("'Έσοδα'!$A$1:$B$4,'Έσοδα'!$D$1:$E$4", {}),
     ],
 )
-def test_print_area_exception_does_not_admit_other_defined_names(tmp_path, reference, attributes):
+def test_other_defined_names_survive_a_cell_edit_unchanged(tmp_path, reference, attributes):
     from xml.etree import ElementTree as ET
 
     spec = sheets.example_spec()
@@ -859,12 +943,106 @@ def test_print_area_exception_does_not_admit_other_defined_names(tmp_path, refer
 
     replace_part(source, "xl/workbook.xml", alter)
     original = source.read_bytes()
-    with pytest.raises(ValueError, match="unsupported|Unsupported"):
-        edit(
-            tmp_path,
-            source,
-            hashlib.sha256(original).hexdigest(),
-            [{"sheet": "Έσοδα", "cell": "B2", "value": 130}],
-        )
+    output, _ = edit(
+        tmp_path,
+        source,
+        hashlib.sha256(original).hexdigest(),
+        [{"sheet": "Έσοδα", "cell": "B2", "value": 130}],
+    )
     assert source.read_bytes() == original
-    assert not (tmp_path / "revised.xlsx").exists()
+    with zipfile.ZipFile(output) as package:
+        area = ET.fromstring(package.read("xl/workbook.xml")).find("{*}definedNames/{*}definedName")
+    assert area.text == reference
+
+
+@pytest.mark.parametrize(
+    ("value", "number_format", "shown"),
+    [
+        (46000, "dd/mm/yyyy", "09/12/2025"),
+        (46000, "[$-408]d mmmm yyyy;@", "30 Σεπτεμβρίου 2026"),
+        (1234567.891, '#,##0.00 "€"', "1,234,567.89 €"),
+        (-1234567, "€#,##0;[Red]-€#,##0", "-€1,234,567"),
+        (0.12345, '0.000% "ΦΠΑ"', "12.345% ΦΠΑ"),
+        (300012345678, None, "300012345678"),
+        ("=A2*2", "#,##0.00 zł", "2,469,135.78 zł"),
+    ],
+)
+def test_columns_without_a_width_show_their_numbers(tmp_path, value, number_format, shown):
+    formatted = {"formula" if isinstance(value, str) else "value": value}
+    if number_format:
+        formatted["format"] = {"number_format": number_format}
+    rows = [["Ποσό", "Ποσό"], [1234567.89, formatted]]
+    source, _ = create(tmp_path, {"sheets": [{"name": "Α", "header_row": True, "rows": rows}]})
+    with closing(openpyxl.load_workbook(source)) as book:
+        widths = [d.width for d in book.active.column_dimensions.values() if d.min <= 2 <= d.max]
+    assert widths and widths[0] >= len(shown) + 1
+    # A width the request gives is kept, as is the ordinary width of short numbers and text.
+    sheet = {"name": "Α", "column_widths": [5], "rows": [[formatted, 7, "Μακρύ κείμενο " * 9]]}
+    given = tmp_path / "given.xlsx"
+    if not isinstance(value, str):
+        sheets.create({"sheets": [sheet]}, given, tmp_path)
+        with closing(openpyxl.load_workbook(given)) as book:
+            assert 5 <= book.active.column_dimensions["A"].width < 6
+            assert "B" not in book.active.column_dimensions
+            assert "C" not in book.active.column_dimensions
+
+
+@pytest.mark.parametrize(
+    ("text", "number_format", "stored"),
+    [
+        ("2026-03-31", "dd/mm/yyyy", datetime(2026, 3, 31)),
+        ("2026-03-31T00:00:00", "[$-408]d mmmm yyyy", datetime(2026, 3, 31)),
+        ("2026-03-31 14:30", 'yyyy"年"m"月"d"日" hh:mm', datetime(2026, 3, 31, 14, 30)),
+        ("14:30:00", "hh:mm", time(14, 30)),
+        # Text that is not a whole date, has a time zone, or has no date format stays as written.
+        ("2026-02-30", "dd/mm/yyyy", "2026-02-30"),
+        ("31/03/2026", "dd/mm/yyyy", "31/03/2026"),
+        ("2026-03-31T14:30:00Z", "dd/mm/yyyy hh:mm", "2026-03-31T14:30:00Z"),
+        ("2026-03-31", "@", "2026-03-31"),
+        ("2026-03-31", '0 "ημέρες"', "2026-03-31"),
+        ("2026-03-31", None, "2026-03-31"),
+    ],
+)
+@pytest.mark.parametrize("epoch", [CALENDAR_WINDOWS_1900, CALENDAR_MAC_1904])
+def test_iso_text_in_a_cell_that_displays_dates_is_stored_as_a_date(
+    tmp_path, text, number_format, stored, epoch
+):
+    style = {"format": {"number_format": number_format}} if number_format else {}
+    created = tmp_path / "created.xlsx"
+    sheets.create(
+        {"sheets": [{"name": "Λήξεις", "rows": [["Λήξη"], [{"value": text, **style}]]}]},
+        created,
+        tmp_path,
+    )
+    source, edited = tmp_path / "source.xlsx", tmp_path / "edited.xlsx"
+    book = openpyxl.Workbook()
+    book.security = None
+    book.epoch = epoch
+    book.active.title = "Λήξεις"
+    book.active["A2"] = 45000
+    book.active["A2"].number_format = number_format or "General"
+    book.active["B2"] = "2026-01-01"  # Already text; an ordinary new value keeps it so.
+    book.active["B2"].number_format = "dd/mm/yyyy"
+    book.save(source)
+    changes = [
+        {"sheet": "Λήξεις", "cell": "A2", "value": text},
+        {"sheet": "Λήξεις", "cell": "B2", "value": "2026-01-02"},
+        {"sheet": "Λήξεις", "cell": "C2", "value": text, **style},
+    ]
+    sheets.edit(
+        source,
+        {"expected_source_sha256": sheets.inspect(source)["source_sha256"], "changes": changes},
+        edited,
+        tmp_path,
+    )
+    assert openpyxl.load_workbook(created).active["A2"].value == stored
+    result = openpyxl.load_workbook(edited).active
+    assert [result[ref].value for ref in ("A2", "B2", "C2")] == [stored, "2026-01-02", stored]
+
+
+def test_a_table_heading_that_is_a_date_stays_text(tmp_path):
+    heading = {"value": "2026-03-31", "format": {"number_format": "yyyy-mm-dd"}}
+    path = tmp_path / "table.xlsx"
+    sheet = {"name": "S", "rows": [[heading], [1]], "tables": [{"range": "A1:A2", "name": "T"}]}
+    sheets.create({"sheets": [sheet]}, path, tmp_path)
+    assert openpyxl.load_workbook(path).active["A1"].value == "2026-03-31"

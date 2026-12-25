@@ -39,6 +39,7 @@ from alysis_code.git_native import (
     takes_metadata_permission,
     writes_a_remote,
 )
+from alysis_code.ide.approval_binding import build_approval_binding, normalize_approval_action
 from alysis_code.runtime_kind import RuntimeKind
 from alysis_code.sandbox_runner import (
     HostShellRunner,
@@ -47,7 +48,7 @@ from alysis_code.sandbox_runner import (
     contained_backend,
 )
 from alysis_code.sandbox_settings import ShellSandboxSettings
-from alysis_code.surface import ApprovalDecision
+from alysis_code.surface import ApprovalDecision, ApprovalRequest
 from alysis_code.windows_mxc import WindowsMxcRunner, mxc_scope_bounds_command
 from alysis_code.windows_sandbox import WindowsNativeRunner
 
@@ -1280,7 +1281,8 @@ def test_a_person_decides_a_forced_recursive_delete_in_review_mode(harness):
     assert isinstance(harness.run(CONTAINED_DELETES[0], mode="review"), ApprovalDeclinedError)
     assert not harness.dispatched and not harness.client.calls
     (card,) = _person_cards(harness.surface)
-    assert card.reason.startswith("Recursive delete (Remove-Item -Recurse -Force)")
+    assert card.reason.startswith("Deletes files for good: ")
+    assert "Recursive delete (Remove-Item -Recurse -Force)" in card.reason
     assert "approved folders" in card.reason
 
 
@@ -1341,3 +1343,79 @@ def test_a_forced_recursive_delete_in_a_background_command_is_decided_too(harnes
     harness.run(CONTAINED_DELETES[0], tool="shell_background", manager=manager)
     assert manager.started == [CONTAINED_DELETES[0]]
     assert len(harness.client.calls) == 1 and not harness.surface.requests
+
+
+# ---- a card says what the command deletes ------------------------------------
+
+
+@pytest.fixture
+def outside(tmp_path):
+    folder = tmp_path / "παλιά 旧"
+    folder.mkdir()
+    for number in range(1, 10):
+        (folder / f"παλιό αρχείο {number}.txt").write_text("x", encoding="utf-8")
+    (folder / "κράτα.docx").write_text("x", encoding="utf-8")
+    return folder
+
+
+@pytest.mark.parametrize("scope", ["operation", "turn"])
+def test_the_access_card_says_what_its_command_deletes(harness, outside, scope):
+    """The access is approved with the command, so no other card says it."""
+    command = (
+        f"Get-ChildItem -LiteralPath '{outside}' -Filter 'παλιό αρχείο *.txt' | Remove-Item -Force"
+    )
+    permissions = {"write_folders": [str(outside)], "scope": scope, "reason": "Tidy up"}
+    assert harness.run(command, mode="review", permissions=permissions) is None
+    (card,) = harness.surface.requests
+    assert card.kind == "sandbox_access"
+    deletes = card.metadata["deletes"]
+    assert deletes["files"] == [str(outside / f"παλιό αρχείο {n}.txt") for n in range(1, 10)]
+    assert (deletes["count"], deletes["folders"], deletes["patterns"]) == (9, [], [])
+    assert deletes["recoverable"] is False
+    # What an app that doesn't know the field shows, unchanged after the sentence.
+    assert card.reason.startswith(deletes["sentence"] + " Extra access ")
+    assert deletes["sentence"].startswith("Deletes 9 files for good: παλιό αρχείο 1.txt")
+
+    action = build_approval_binding(
+        card, project_root=harness.root, runtime_fingerprint="r", mode="review"
+    ).renderer_payload()["action"]
+    assert action["deletes"] == deletes and action["destructive"] is True
+    assert action["files"] == [str(outside)]
+
+
+def test_access_for_a_command_that_deletes_nothing_is_as_before(harness, outside):
+    command = f"Copy-Item '{outside}/κράτα.docx' copy.docx; Write-Output 'Remove-Item x'"
+    permissions = {"write_folders": [str(outside)]}
+    assert harness.run(command, mode="review", permissions=permissions) is None
+    (card,) = harness.surface.requests
+    assert "deletes" not in card.metadata and card.reason.startswith("Extra access")
+    action = normalize_approval_action(card, project_root=harness.root)
+    assert "deletes" not in action and action["destructive"] is False
+
+
+def test_the_command_card_says_it_too_and_from_the_right_folder(harness):
+    (harness.root / "bản nháp").mkdir()
+    for name in ("черновик.tmp", "旧.tmp", "keep.txt"):
+        (harness.root / "bản nháp" / name).write_text("x", encoding="utf-8")
+    harness.run("cd 'bản nháp'; Remove-Item *.tmp", mode="review")
+    (card,) = _person_cards(harness.surface)
+    folder = harness.root / "bản nháp"
+    assert card.metadata["deletes"]["files"] == [
+        str(folder / "черновик.tmp"),
+        str(folder / "旧.tmp"),
+    ]
+    assert card.metadata["deletes"]["count"] == 2
+    assert card.allow_for_session_scope is None
+
+
+def test_a_file_tools_own_words_are_not_read_as_a_command(harness, tmp_path):
+    from alysis_code.agent.action_approval import with_deletes
+
+    request = ApprovalRequest(
+        kind="sandbox_access",
+        reason="Extra access",
+        preview="{}",
+        command='fs_write {"content": "x; Remove-Item *"}',
+        metadata={"tool": "fs_write"},
+    )
+    assert with_deletes(request, root=tmp_path, dialect=lambda _tool: "powershell") is request

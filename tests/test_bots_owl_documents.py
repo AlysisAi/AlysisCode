@@ -469,6 +469,33 @@ def real_calculator(monkeypatch):
     monkeypatch.setenv("ALYSIS_OFFICE_SOFFICE", executable)
 
 
+def test_a_workbook_with_more_pages_than_the_preview_is_saved(
+    tmp_path, real_calculator, monkeypatch
+):
+    monkeypatch.setattr("alysis_code.documents.__main__.MAX_PAGES", 2)
+    store, bot, task = owl(tmp_path)
+    runtime = BotRuntime(store, "owner", lambda _: None)
+    rows = [[number, f"Πελάτης {number}"] for number in range(1, 200)]
+    made = call(
+        runtime,
+        task,
+        "create_document",
+        {
+            "format": "xlsx",
+            "name": "Πελάτες.xlsx",
+            "spec": {"sheets": [{"name": "Φύλλο", "rows": rows}]},
+        },
+    )
+    assert made["saved"] is True
+    assert made["pages"] > 2
+    for page, note in ((3, "Only its first 2 pages"), (made["pages"] + 1, "it has no page")):
+        checked = call(
+            runtime, task, "check_document", {"file_id": made["id"], "page": page}, image_input=True
+        )
+        assert checked.observation["shown_page"] == 1
+        assert note in checked.observation["page_note"]
+
+
 def test_formulas_are_calculated_and_a_formula_error_blocks_saving(tmp_path, real_calculator):
     store, bot, task = owl(tmp_path)
     runtime = BotRuntime(store, "owner", lambda _: None)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 
 import httpx
@@ -2584,3 +2585,254 @@ def test_web_search_native_mode_failure_names_the_config_remedy(
     assert "web_search_mode" in message
     assert "'auto' or 'external'" in message
     assert "gateway rejected the request" in message
+
+
+def test_a_hosted_search_that_only_sends_blanks_ends(monkeypatch: pytest.MonkeyPatch) -> None:
+    from alysis_code.tools import web_search_provider_adapters as adapters
+
+    class _Blanks(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            while True:
+                yield b" \n"
+                await asyncio.sleep(0.02)
+
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        return httpx.Response(200, stream=_Blanks())
+
+    monkeypatch.setattr(adapters, "search_total_timeout", lambda _timeout_s: 0.3)
+    with pytest.raises(adapters.ProviderWebSearchError, match="timed out"):
+        adapters.openrouter_web_search(
+            query="ώρες λειτουργίας",
+            base_url="https://openrouter.ai/api/v1",
+            api_key="key",
+            model="m",
+            max_results=5,
+            allowed_domains=None,
+            timeout_s=20.0,
+            transport=httpx.MockTransport(handler),
+            resolver=_public_resolver,
+        )
+    # The same wait again would only double the silence before another backend is tried.
+    assert len(calls) == 1
+
+
+def _kimi_search_of(url: str, allowed_domains: list[str]) -> dict[str, object]:
+    return web_search(
+        query="q",
+        cfg=AppConfig(
+            model="kimi-k3.1-pro",
+            base_url="https://api.moonshot.cn/v1",
+            web_search_adapter="moonshot_kimi",
+        ),
+        api_key="moonshot-key",
+        allowed_domains=allowed_domains,
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200, json={"search_results": [{"title": "Page", "url": url}]}
+            )
+        ),
+        resolver=_public_resolver,
+    )
+
+
+@pytest.mark.parametrize(
+    ("domain", "url"),
+    [
+        ("https://example.com/", "https://example.com/page"),
+        ("*.example.com", "https://docs.example.com/page"),
+        ("example.com/docs", "https://example.com/docs/page"),
+        ("Example.com.", "https://www.example.com/page"),
+        (".gr", "https://www.example.gr/page"),
+        ("παράδειγμα.gr", "https://xn--hxajbheg2az3al.gr/page"),
+        ("xn--hxajbheg2az3al.gr", "https://παράδειγμα.gr/page"),
+    ],
+)
+def test_a_search_limited_to_a_site_finds_it_however_the_site_is_written(
+    domain: str, url: str
+) -> None:
+    assert [source["url"] for source in _kimi_search_of(url, [domain])["sources"]] == [url]
+
+
+def test_a_search_limited_to_a_site_leaves_out_lookalikes() -> None:
+    with pytest.raises(WebSearchError, match="did not return sources"):
+        _kimi_search_of("https://notexample.com/page", ["https://example.com/"])
+
+
+@pytest.mark.parametrize("domain", ["site:example.com", "python docs", "https://"])
+def test_a_search_says_when_a_site_is_not_a_domain_name(domain: str) -> None:
+    with pytest.raises(WebSearchError, match="not a domain name") as caught:
+        _kimi_search_of("https://example.com/page", [domain])
+    assert caught.value.recoverable
+
+
+@pytest.mark.parametrize(
+    ("status", "reply", "found_elsewhere", "tried_again"),
+    [
+        (200, {"search_results": []}, True, True),
+        (200, {"search_results": [{"title": "x", "url": "https://example.org/a"}]}, True, True),
+        (400, {"error": {"message": "no such tool"}}, False, True),
+        (400, {"error": {"message": "no such tool"}}, True, False),
+        (200, {"unexpected": True}, True, False),
+    ],
+)
+def test_one_search_without_hits_does_not_switch_the_session_to_another_engine(
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+    reply: dict[str, object],
+    found_elsewhere: bool,
+    tried_again: bool,
+) -> None:
+    monkeypatch.delenv("ALYSIS_WEB_SEARCH_PROVIDER", raising=False)
+    monkeypatch.delenv("ALYSIS_WEB_SEARCH_KEYLESS", raising=False)
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    web_search_module._reset_web_search_session_state_for_tests()
+
+    def elsewhere(**kwargs: object) -> dict[str, object]:
+        result = _fake_ddgs_result(str(kwargs["query"]))
+        return result if found_elsewhere else {**result, "sources": [], "citations": []}
+
+    monkeypatch.setattr(web_search_module, "ddgs_search", elsewhere)
+    native_queries: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        query = str(json.loads(request.content)["text_query"])
+        native_queries.append(query)
+        if query == "σπάνιο":
+            return httpx.Response(status, json=reply)
+        return httpx.Response(
+            200, json={"search_results": [{"title": "Page", "url": "https://example.com/b"}]}
+        )
+
+    def search(query: str, domains: list[str] | None = None) -> dict[str, object]:
+        return web_search(
+            query=query,
+            cfg=AppConfig(model="kimi-k3.1-pro", base_url="https://api.moonshot.cn/v1"),
+            api_key="moonshot-key",
+            allowed_domains=domains,
+            transport=httpx.MockTransport(handler),
+            resolver=_public_resolver,
+            session_id="session-without-hits",
+        )
+
+    assert search("σπάνιο", ["example.com"])["backend"] == "ddgs"
+    second = search("καιρός")
+    assert ("καιρός" in native_queries) is tried_again
+    assert second["backend"] == ("moonshot_kimi" if tried_again else "ddgs")
+    web_search_module._reset_web_search_session_state_for_tests()
+
+
+def test_a_session_leaves_an_engine_that_stopped_finding_anything(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ALYSIS_WEB_SEARCH_PROVIDER", raising=False)
+    monkeypatch.delenv("ALYSIS_WEB_SEARCH_KEYLESS", raising=False)
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    web_search_module._reset_web_search_session_state_for_tests()
+
+    def elsewhere(**kwargs: object) -> dict[str, object]:
+        result = _fake_ddgs_result(str(kwargs["query"]))
+        return result if kwargs["query"] == "ένα" else {**result, "sources": []}
+
+    monkeypatch.setattr(web_search_module, "ddgs_search", elsewhere)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if json.loads(request.content)["text_query"] == "ένα":
+            return httpx.Response(400, json={"error": {"message": "overloaded"}})
+        return httpx.Response(
+            200, json={"search_results": [{"title": "Page", "url": "https://example.com/b"}]}
+        )
+
+    backends = [
+        web_search(
+            query=query,
+            cfg=AppConfig(model="kimi-k3.1-pro", base_url="https://api.moonshot.cn/v1"),
+            api_key="moonshot-key",
+            transport=httpx.MockTransport(handler),
+            resolver=_public_resolver,
+            session_id="session-dried-up",
+        )["backend"]
+        for query in ("ένα", "δύο")
+    ]
+    assert backends == ["ddgs", "moonshot_kimi"]
+    web_search_module._reset_web_search_session_state_for_tests()
+
+
+@pytest.mark.parametrize(
+    ("query", "sent"),
+    [
+        ("GDP " + "今年第三季度经济增长情况" * 7, ("GDP " + "今年第三季度经济增长情况" * 7)[:70]),
+        ("東京 " + "桜の開花予想" * 20, ("東京 " + "桜の開花予想" * 20)[:70]),
+        ("λέξη " * 20, ("λέξη " * 14).strip()),
+        ("library hours today " * 5, "library hours today " * 3 + "library"),
+        ("short query", "short query"),
+    ],
+)
+def test_a_long_query_keeps_its_subject_when_a_provider_limits_its_length(
+    query: str, sent: str
+) -> None:
+    from alysis_code.tools.web_search_provider_adapters import zhipu_web_search
+
+    sent_queries: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent_queries.append(json.loads(request.content)["search_query"])
+        return httpx.Response(
+            200, json={"search_result": [{"title": "Page", "link": "https://example.com/a"}]}
+        )
+
+    zhipu_web_search(
+        query=query,
+        base_url="https://open.bigmodel.cn/api/paas/v4",
+        api_key="key",
+        model="search_pro",
+        max_results=5,
+        allowed_domains=None,
+        timeout_s=20.0,
+        transport=httpx.MockTransport(handler),
+        resolver=_public_resolver,
+    )
+    assert sent_queries == [sent]
+
+
+@pytest.mark.parametrize("named_in", ["title", "domain"])
+def test_a_grounded_search_limited_to_a_site_keeps_the_pages_of_that_site(named_in: str) -> None:
+    from alysis_code.tools.web_search_provider_adapters import gemini_grounding_search
+
+    def chunk(number: int, site: str) -> dict[str, object]:
+        web = {"uri": f"https://redirect.example.net/r/{number}", "title": "Σελίδα 1.0"}
+        return {"web": {**web, named_in: site}}
+
+    sites = ["example.org", "νέα.example.gr", "notexample.gr", "example.gr"]
+    result = gemini_grounding_search(
+        query="νέα",
+        base_url="https://generativelanguage.googleapis.com/v1beta",
+        api_key="key",
+        model="m",
+        max_results=5,
+        allowed_domains=["example.gr"],
+        timeout_s=20.0,
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "content": {"parts": [{"text": "Απάντηση"}]},
+                            "groundingMetadata": {
+                                "groundingChunks": [chunk(n, s) for n, s in enumerate(sites)],
+                                "groundingSupports": [
+                                    {"segment": {"endIndex": 5}, "groundingChunkIndices": [0, 3]}
+                                ],
+                            },
+                        }
+                    ]
+                },
+            )
+        ),
+        resolver=_public_resolver,
+    )
+    assert [source["url"][-1] for source in result["sources"]] == ["1", "3"]
+    assert [citation["url"][-1] for citation in result["citations"]] == ["3"]

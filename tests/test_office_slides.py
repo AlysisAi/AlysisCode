@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import socket
+from io import BytesIO
 from zipfile import ZipFile
 
 import pytest
@@ -10,8 +11,9 @@ from PIL import Image
 from pptx import Presentation
 from pptx.chart.data import CategoryChartData
 from pptx.enum.chart import XL_CHART_TYPE
+from pptx.enum.text import PP_ALIGN
 from pptx.oxml.xmlchemy import OxmlElement
-from pptx.util import Inches
+from pptx.util import Inches, Pt
 
 from alysis_code.office import slides
 
@@ -469,3 +471,131 @@ def test_default_body_reports_uncut_content_that_needs_another_slide(tmp_path):
     with pytest.raises(ValueError, match="16 pt"):
         slides.create({"slides": [{"body": [f"Decision {i}" for i in range(32)]}]}, path, tmp_path)
     assert not path.exists()
+
+
+def test_grouped_text_speaker_notes_and_hidden_slides_are_reported(tmp_path):
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[5])
+    slide.shapes.title.text = "Τίτλος"
+    slide.notes_slide.notes_text_frame.text = "Πες για τις καθυστερήσεις"
+    group = slide.shapes.add_group_shape()
+    group.shapes.add_textbox(0, 0, 900000, 300000).text_frame.text = "Βήμα 1"
+    inner = group.shapes.add_group_shape()
+    inner.shapes.add_textbox(0, 0, 900000, 300000).text_frame.text = "Step 2"
+    hidden = deck.slides.add_slide(deck.slide_layouts[5])
+    hidden.element.set("show", "0")
+    deck.save(tmp_path / "deck.pptx")
+    first, second = slides.inspect(tmp_path / "deck.pptx")["slides"]
+    assert first["shapes"][1]["texts"] == ["Βήμα 1", "Step 2"]
+    assert first["speaker_notes"] == "Πες για τις καθυστερήσεις" and "hidden" not in first
+    assert second["hidden"] is True and "speaker_notes" not in second
+
+
+@pytest.mark.parametrize("suffix", ["jpg", "png"])
+def test_a_turned_photo_is_upright_on_the_slide(tmp_path, suffix):
+    photo = Image.new("RGB", (400, 200), "red")
+    photo.paste("blue", (0, 0, 200, 200))  # Blue half to the left as stored, at the top when seen.
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    photo.save(tmp_path / f"φωτο.{suffix}", exif=exif)
+    element = {"type": "image", "path": f"φωτο.{suffix}", "x": 1, "y": 1, "width": 4, "height": 4}
+    path, _ = create_deck(tmp_path, {"slides": [{"elements": [element]}]})
+    picture = Presentation(path).slides[0].shapes[0]
+    assert picture.height == picture.width * 2
+    with Image.open(BytesIO(picture.image.blob)) as saved:
+        assert saved.size == (200, 400)
+        assert saved.getexif().get(0x0112, 1) == 1
+        top, bottom = saved.getpixel((100, 50)), saved.getpixel((100, 350))
+    assert top[2] > 200 > 50 > top[0]
+    assert bottom[0] > 200 > 50 > bottom[2]
+
+
+@pytest.mark.parametrize("orientation", [1, 8])
+def test_a_photo_with_a_second_embedded_picture_is_accepted(tmp_path, orientation):
+    photo, depth = Image.new("RGB", (300, 100), "green"), Image.new("RGB", (30, 10))
+    exif = Image.Exif()
+    exif[0x0112] = orientation
+    photo.save(tmp_path / "写真.jpg", "MPO", save_all=True, append_images=[depth], exif=exif)
+    element = {"type": "image", "path": "写真.jpg", "x": 1, "y": 1, "width": 3, "height": 3}
+    path, _ = create_deck(tmp_path, {"slides": [{"elements": [element]}]})
+    with Image.open(BytesIO(Presentation(path).slides[0].shapes[0].image.blob)) as saved:
+        assert saved.format == "JPEG"
+        assert saved.size == ((300, 100) if orientation == 1 else (100, 300))
+
+
+def test_a_placeholder_its_layout_does_not_place_can_be_inspected_edited_and_placed(tmp_path):
+    # Left behind when a slide moves to a layout, or a theme, without that placeholder.
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[1])
+    slide.shapes.title.text = "Τίτλος"
+    body = slide.placeholders[1]
+    body.text_frame.text = "Κείμενο"
+    body.text_frame.paragraphs[0].runs[0].font.size = Pt(20)
+    body._element.xpath(".//p:ph")[0].set("idx", "77")
+    path = tmp_path / "source.pptx"
+    deck.save(path)
+    result = slides.inspect(path)
+    item = result["slides"][0]["shapes"][1]
+    assert item["text"] == "Κείμενο"
+    assert item["bounds_inches"] is None
+    assert item["outside_slide"] is False
+    change = change_for(result, shape=1, text="Νέο κείμενο")
+    bounds = {"x": 1, "y": 2, "width": 6, "height": 2}
+    change["edits"].append({"slide": 1, "shape_id": item["shape_id"], "bounds": bounds})
+    edited = slides.edit(path, change, tmp_path / "edited.pptx", tmp_path)
+    item = edited["slides"][0]["shapes"][1]
+    assert item["text"] == "Νέο κείμενο"
+    assert item["bounds_inches"] == bounds
+
+
+def test_a_shape_of_no_known_kind_does_not_make_the_deck_unreadable(tmp_path):
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    shape = slide.shapes.add_textbox(Inches(1), Inches(1), Inches(4), Inches(1))
+    shape.text_frame.text = "Ετικέτα"
+    shape._element.nvSpPr.cNvSpPr.attrib.pop("txBox")
+    shape._element.spPr.remove(shape._element.spPr.prstGeom)
+    path = tmp_path / "source.pptx"
+    deck.save(path)
+    result = slides.inspect(path)
+    assert result["slides"][0]["shapes"][0]["text"] == "Ετικέτα"
+    edited = slides.edit(path, change_for(result, text="Νέα"), tmp_path / "out.pptx", tmp_path)
+    assert edited["slides"][0]["shapes"][0]["text"] == "Νέα"
+
+
+@pytest.mark.parametrize("word", ["البند", "סעיף"])
+def test_right_to_left_text_is_laid_out_from_the_right(tmp_path, word):
+    table = {"type": "table", "x": 1, "y": 3, "width": 6, "height": 2}
+    spec = {
+        "slides": [
+            {
+                "title": f"1. {word} (2026)!",
+                "body": [
+                    word,
+                    f"English ({word})",
+                    {"runs": [{"text": word}, {"text": " Alysis"}]},
+                ],
+                "elements": [
+                    {**table, "rows": [[word, word], ["Alysis", "10"]]},
+                    {**table, "rows": [["Item", "Value"], [word, "10"]]},
+                ],
+            }
+        ]
+    }
+    path, _ = create_deck(tmp_path, spec)
+    title, body, right, left = Presentation(path).slides[0].shapes
+
+    def is_marked(paragraph):
+        assert (paragraph.alignment == PP_ALIGN.RIGHT) is (paragraph._p.pPr.get("rtl") == "1")
+        return paragraph.alignment == PP_ALIGN.RIGHT
+
+    assert is_marked(title.text_frame.paragraphs[0])
+    assert [is_marked(p) for p in body.text_frame.paragraphs] == [True, False, True]
+
+    def cells(shape):
+        return [is_marked(c.text_frame.paragraphs[0]) for r in shape.table.rows for c in r.cells]
+
+    assert right.table._tbl.tblPr.get("rtl") == "1"
+    assert cells(right) == [True, True, False, True]
+    assert left.table._tbl.tblPr.get("rtl") is None
+    assert cells(left) == [False, False, True, False]

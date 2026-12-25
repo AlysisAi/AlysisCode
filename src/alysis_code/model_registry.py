@@ -31,7 +31,13 @@ from .provider_url import known_provider_key_from_base_url
 if TYPE_CHECKING:
     from .profiles import ProfileSpec
 
-_INT_FIELDS = ("context_window_tokens", "max_output_tokens", "max_tool_count")
+_INT_FIELDS = (
+    "context_window_tokens",
+    "max_output_tokens",
+    "max_tool_count",
+    "max_image_count",
+    "max_image_bytes",
+)
 _FLOAT_FIELDS = (
     "input_cost_per_token",
     "output_cost_per_token",
@@ -47,6 +53,9 @@ _TRACKED_FIELDS = (
     "max_output_tokens",
     # How many tools the provider takes in one request, when a source declares it.
     "max_tool_count",
+    # How many images, and how many bytes of them, it takes in one request, history included.
+    "max_image_count",
+    "max_image_bytes",
     "supports_vision",
     "supports_reasoning",
     "input_cost_per_token",
@@ -66,6 +75,8 @@ _FALLBACKS: dict[str, Any] = {
     "context_window_tokens": DEFAULT_UNKNOWN_MODEL_CONTEXT_WINDOW_TOKENS,
     "max_output_tokens": DEFAULT_UNKNOWN_MODEL_MAX_OUTPUT_TOKENS,
     "max_tool_count": None,
+    "max_image_count": None,
+    "max_image_bytes": None,
     "supports_vision": False,
     "supports_reasoning": None,
     "input_cost_per_token": None,
@@ -80,6 +91,8 @@ _ENV_FIELD_MAP: dict[str, str] = {
     "context_window_tokens": "ALYSIS_CONTEXT_WINDOW",
     "max_output_tokens": "ALYSIS_MAX_OUTPUT_TOKENS",
     "max_tool_count": "ALYSIS_MAX_TOOL_COUNT",
+    "max_image_count": "ALYSIS_MAX_IMAGE_COUNT",
+    "max_image_bytes": "ALYSIS_MAX_IMAGE_BYTES",
     "supports_vision": "ALYSIS_SUPPORTS_VISION",
     "supports_reasoning": "ALYSIS_SUPPORTS_REASONING",
     "input_cost_per_token": "ALYSIS_INPUT_COST_PER_TOKEN",
@@ -2492,8 +2505,14 @@ for _image_model in _HOSTED_NATIVE_IMAGE_MODELS | _HOSTED_ASSISTED_IMAGE_MODELS:
 # The Alysis gateway refuses a request that carries more than 128 tools, on every route it serves
 # (chat completions, responses and messages), whichever model it routes to.
 ALYSIS_GATEWAY_TOOL_LIMIT = 128
+# It also refuses a request whose images, those of earlier messages included, pass these limits
+# (HOSTED_IMAGE_LIMITS in the gateway).
+ALYSIS_GATEWAY_IMAGE_LIMIT = 10
+ALYSIS_GATEWAY_IMAGE_BYTES = 4 * 1024 * 1024
 for _hosted_meta in _OFFICIAL_PROVIDER_MODEL_METADATA["alysis"].values():
     _hosted_meta["max_tool_count"] = ALYSIS_GATEWAY_TOOL_LIMIT
+    _hosted_meta["max_image_count"] = ALYSIS_GATEWAY_IMAGE_LIMIT
+    _hosted_meta["max_image_bytes"] = ALYSIS_GATEWAY_IMAGE_BYTES
 
 _BUILT_IN_MODEL_METADATA: dict[str, dict[str, Any]] = {
     "deepseek-chat": {
@@ -2671,6 +2690,9 @@ class ModelMeta:
     provider_key: str | None = None
     # How many tools the provider takes in one request; None when no source declares it.
     max_tool_count: int | None = None
+    # The images it takes in one request, counting the ones of earlier messages.
+    max_image_count: int | None = None
+    max_image_bytes: int | None = None
     # An input-only limit on the current session, independent of the model's total window.
     max_input_tokens: int | None = None
     plan_output_ceiling: int | None = None
@@ -3599,6 +3621,8 @@ class ModelRegistry:
             warnings=final_warnings,
             provider_key=self._provider_hint(),
             max_tool_count=parse_positive_int(resolved_fields["max_tool_count"]),
+            max_image_count=parse_positive_int(resolved_fields["max_image_count"]),
+            max_image_bytes=parse_positive_int(resolved_fields["max_image_bytes"]),
         )
 
 

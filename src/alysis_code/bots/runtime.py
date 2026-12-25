@@ -20,11 +20,16 @@ from urllib.parse import urlsplit
 from pydantic import ValidationError
 
 from ..agent.errors import ApprovalReviewDeniedError
-from ..cancellation import CooperativeCancellationError, EventCancellationToken
+from ..cancellation import (
+    CooperativeCancellationError,
+    EventCancellationToken,
+    run_interruptible_read,
+)
 from ..cloud_connections import BoundConnections, ConnectionUnavailable
 from ..compaction.settings import resolve_compaction_settings
 from ..config import AppConfig
 from ..failure_category import is_provider_throttling_error, provider_unavailable_retry_reason
+from ..file_classification import decoded_text
 from ..llm.base import ChatClient, require_tool_calling
 from ..llm.metadata import PROVIDER_METADATA_KEY
 from ..llm.openai_compat import alysis_plan_limit_message
@@ -3393,9 +3398,13 @@ class BotRuntime:
                     elif call.name in WORKBOOK_DOCUMENT_TOOLS:
                         outcome = files.document(call.name, args, image_input=image_input)
                     elif call.name == "web_search":
-                        outcome = web_search(args.query, args.max_results)
+                        outcome = run_interruptible_read(
+                            lambda args=args: web_search(args.query, args.max_results), token
+                        )
                     elif call.name == "web_fetch":
-                        page = web_fetch(args.url, min(args.max_chars, 6000))
+                        page = run_interruptible_read(
+                            lambda args=args: web_fetch(args.url, min(args.max_chars, 6000)), token
+                        )
                         outcome = {key: page[key] for key in ("url", "title", "text")}
                         url = page["url"]
                         if page["text"].strip() and 200 <= (page["status_code"] or 0) < 300:
@@ -5774,7 +5783,7 @@ class BotRuntime:
         }
 
     def _uploaded_text(self, bot_id, file):
-        """The text of an upload stored as bytes, when it is UTF-8 text small enough to page."""
+        """The text of an upload stored as bytes, when it is Unicode text small enough to page."""
         media_type = (file.get("media_type") or "").split(";")[0].strip().lower()
         if (
             not (
@@ -5785,11 +5794,7 @@ class BotRuntime:
             or (file.get("size_bytes") or 0) > INLINE_FILE_BYTES
         ):
             return None
-        try:
-            text = self.store.file_data(self.owner, bot_id, file["id"]).decode("utf-8")
-        except UnicodeDecodeError:
-            return None
-        return None if "\x00" in text else text.removeprefix("\ufeff")
+        return decoded_text(self.store.file_data(self.owner, bot_id, file["id"]))
 
     def _release_computers(self, task_id, *, cancelled, waiting=False):
         from . import diagnostics
@@ -6041,9 +6046,9 @@ class BotRuntime:
                 if file_id:
                     require_assignment_file(self.store, self.owner, task, file_id)
         if name == "web_search":
-            return web_search(args.query, args.max_results)
+            return run_interruptible_read(lambda: web_search(args.query, args.max_results), token)
         if name == "web_fetch":
-            return web_fetch(args.url, args.max_chars)
+            return run_interruptible_read(lambda: web_fetch(args.url, args.max_chars), token)
         if name == "list_local_computers":
             return self.local_computers.devices()
         if name in {"local_command", "import_local_file", "export_local_file"}:

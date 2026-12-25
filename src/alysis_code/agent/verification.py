@@ -266,17 +266,9 @@ def _adversarial_finalize_enabled(cfg: Any | None) -> bool:
 # Maximum bounded repair rounds for a post-edit execution-evidence deficit before
 # the gate finalizes honestly-unverified rather than accepting prose in its place.
 EVIDENCE_REPAIR_ROUND_BOUND = 2
-# Visible marker appended to the final summary when the run finalizes without the
-# execution evidence the ordering rule requires (fail honest, never silent).
-HONEST_UNVERIFIED_FINALIZATION_MARKER = (
-    "\n\n---\n"
-    "⚠️ Unverified: I could not obtain a passing test execution after my last "
-    "change to the code within this run. This result is finalized as UNVERIFIED — "
-    "the change has not been confirmed by running the relevant tests."
-)
 # Visible marker appended when the run finalizes with regressions the change
 # introduced that a bounded action-only repair could not resolve (fail honest).
-# Distinct wording from the unverified marker; leads with "REGRESSIONS UNRESOLVED".
+# Leads with "REGRESSIONS UNRESOLVED".
 _REGRESSIONS_UNRESOLVED_FINALIZATION_MARKER_PREFIX = (
     "\n\n---\n"
     "⛔ REGRESSIONS UNRESOLVED: {ids}. These tests passed in the pre-edit baseline "
@@ -467,6 +459,9 @@ class TurnExecutionState:
     # restore this set: earlier edits cannot enroll this reply's attachments or
     # make inferred repository verification apply to unrelated current effects.
     turn_touched_repo_paths: set[str] = field(default_factory=set, repr=False)
+    # Pictures the image tool made this turn. They can be the reply's files, but no code changed:
+    # they start no verification.
+    turn_picture_paths: set[str] = field(default_factory=set, repr=False)
     # The paths the tool being recorded changed. The turn clears it before each tool.
     tool_touched_repo_paths: set[str] = field(default_factory=set, repr=False)
     # Workspace paths the user wrote in this chat, as the host detected them,
@@ -482,6 +477,8 @@ class TurnExecutionState:
     # Exact scoped file-tool effects can confirm a named external output, but
     # must not masquerade as project files or broaden repo test/diff scopes.
     touched_external_paths: set[str] = field(default_factory=set)
+    # The same for this turn alone, by the file itself and not by a link the request named.
+    turn_touched_external_paths: set[str] = field(default_factory=set, repr=False)
     last_diff_review_generation: int | None = None
     verification_attempt_count: int = 0
     consumer_profile_observations: list[dict[str, Any]] = field(default_factory=list)
@@ -1124,6 +1121,10 @@ class TurnExecutionState:
         self.latest_expectation_assessment = assessment.as_payload()
         self.latest_expectation_evidence = [item.as_payload() for item in evidence]
         return assessment
+
+    def files_changed_this_turn(self) -> list[str]:
+        """Every file this turn changed: from the workspace, or with its full path outside it."""
+        return [*sorted(self.turn_touched_repo_paths), *sorted(self.turn_touched_external_paths)]
 
     def missing_verification_commands(self) -> set[str]:
         return self.expected_verification_commands - self.covered_verification_commands
@@ -2783,6 +2784,10 @@ def _record_tool_effect(
         started_command = arguments.get("cmd") or arguments.get("command")
         if isinstance(started_command, str) and started_command.strip():
             state.turn_started_commands.append(started_command.strip())
+    elif normalized_tool == "image_generate" and status != "failed":
+        made = result.get("output_paths")
+        if isinstance(made, list):
+            state.turn_picture_paths.update(path for path in made if isinstance(path, str))
     external_edits: dict[str, str] = {}
     external_command_paths: set[str] = set()
     if normalized_tool == "shell_run":
@@ -2808,13 +2813,25 @@ def _record_tool_effect(
                     if item.is_material
                 }
                 external_command_paths = {str(scope_path / path) for path in external_command_paths}
-                state.touched_external_paths.update(external_command_paths)
+        # Files the request names outside the workspace that this command created or changed, seen
+        # by the engine before and after it: the name in the request, and the file it stands for.
+        named = result.get("changed_requested_files")
+        state.turn_touched_external_paths.update(external_command_paths)
+        if isinstance(named, dict):
+            state.turn_touched_external_paths.update(named.values())
+            # The request may write a path with other separators: one file is listed once.
+            external_command_paths |= {str(Path(path)) for path in (*named, *named.values())}
+        state.touched_external_paths.update(external_command_paths)
     if status != "failed" and not result.get("error"):
         external_edits = _extract_scoped_external_edits(
             root=root, tool_name=normalized_tool, arguments=arguments, result=result
         )
-        state.touched_external_paths.update(external_edits)
-        state.touched_external_paths.update(external_edits.values())
+        if normalized_tool == "shell_run":
+            external_edits.update(result.get("changed_requested_files") or {})
+        state.touched_external_paths.update(
+            str(Path(path)) for path in (*external_edits, *external_edits.values())
+        )
+        state.turn_touched_external_paths.update(external_edits.values())
     if (
         normalized_tool == "artifact_check"
         and status != "failed"

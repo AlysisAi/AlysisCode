@@ -67,6 +67,58 @@ def test_rate_limit_that_clears_within_a_minute_is_survived() -> None:
     assert timeline.attempt_started_at[-1] > 60.0  # past a per-minute window
 
 
+def _busy(seconds: float) -> LLMError:
+    error = _rate_limited()
+    error.provider_retry_after = seconds
+    return error
+
+
+def test_a_busy_account_is_asked_again_when_it_said_so() -> None:
+    # Other chats hold the account's places for two minutes; each wait it names is short.
+    timeline = _Timeline([(_busy(5), 0.3)] * 16)
+    assert timeline.run() == "ok"
+    assert all(5 <= wait <= 7.5 for wait in timeline.sleeps)
+    assert timeline.attempt_started_at[-1] > 90
+
+
+def test_a_busy_account_is_not_asked_forever() -> None:
+    timeline = _Timeline([(_busy(5), 0.3)] * 100)
+    with pytest.raises(LLMError, match="429"):
+        timeline.run()
+    assert 170 < timeline.now <= 181
+    # A long wait it names is kept too, and one that leaves no room for another try ends it.
+    timeline = _Timeline([(_busy(100), 0.3)] * 100)
+    with pytest.raises(LLMError, match="429"):
+        timeline.run()
+    assert len(timeline.sleeps) == 1
+
+
+def test_waits_a_provider_named_leave_the_other_retries_untouched() -> None:
+    down = LLMError("LLM error 503: servers are currently overloaded")
+    timeline = _Timeline([(_busy(3), 0.1)] * 8 + [(down, 0.1)] * 5)
+    assert timeline.run() == "ok"
+    assert timeline.sleeps[8:] == [2.0, 4.0, 8.0, 16.0, 32.0]
+    timeline = _Timeline([(_busy(3), 0.1)])
+    with pytest.raises(LLMError):
+        timeline.run(ProviderRetrySettings(max_retries=0))
+
+
+@pytest.mark.parametrize(
+    ("code", "message"),
+    [
+        ("plan_limit_reached", "Alpha weekly usage allowance is exhausted."),
+        ("plan_credits_exhausted", "You’ve used this month’s Alpha credits."),
+        ("rate_limit_exceeded", "Weekly fair-use limit reached (your allowance)."),
+    ],
+)
+def test_a_used_up_plan_is_told_at_once_without_a_stated_wait(code, message) -> None:
+    body = json.dumps({"error": {"code": code, "type": code, "message": message}})
+    timeline = _Timeline([(LLMError(f"LLM error 429: {body}"), 0.3)] * 20)
+    with pytest.raises(LLMError, match=code):
+        timeline.run()
+    assert timeline.sleeps == []
+
+
 def test_a_provider_that_stays_down_fails_after_about_two_minutes() -> None:
     timeline = _Timeline([(LLMError("LLM error 503: servers are currently overloaded"), 0.2)] * 20)
     with pytest.raises(LLMError, match="503"):

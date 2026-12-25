@@ -595,3 +595,86 @@ def test_offered_with_files_counted_as_reading_and_schema_is_plain():
     assert TABLE_TOOL in step_effects.READING
     schema = tool_schema(TABLE_TOOL)["function"]["parameters"]
     assert "anyOf" not in schema and schema["required"] == ["file_ids", "sql"]
+
+
+@pytest.mark.parametrize("filler", ["plain", '"Αθήνα, Greece"'])
+def test_a_quote_that_first_appears_late_in_a_long_file_keeps_its_columns(tmp_path, filler):
+    store, bot, task = owl(tmp_path)
+    runtime = BotRuntime(store, "owner", lambda _: None)
+    rows = [f"n{number},{filler},1" for number in range(8000)]
+    rows.append('last,"είπε ""ναι"", χθες",5')
+    data = "\n".join(["name,note,amount", *rows]).encode()
+    file = store.save_bytes("owner", bot["id"], "notes.csv", data)
+
+    result = query(
+        runtime, task, [file["id"]], "SELECT note, amount FROM notes WHERE name = 'last'"
+    )
+
+    assert result["rows"] == [['είπε "ναι", χθες', 5]]
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-8-sig"])
+def test_unicode_text_exported_from_excel_is_a_table(tmp_path, encoding):
+    store, bot, task = owl(tmp_path)
+    runtime = BotRuntime(store, "owner", lambda _: None)
+    text = "όνομα\tποσό\r\nΜαρία\t10\r\n山田\t5\r\n"
+    file = store.save_bytes("owner", bot["id"], "πωλήσεις.txt", text.encode(encoding))
+    result = query(runtime, task, [file["id"]], "SELECT sum(ποσό), max(όνομα) FROM πωλήσεις")
+    assert result["rows"] == [[15, "山田"]]
+
+
+@pytest.mark.parametrize(
+    ("encoding", "text"),
+    [("cp1253", "όνομα;ποσό\nΜαρία;10\n"), ("shift_jis", "名前,金額\n山田,5\n")],
+)
+def test_a_table_in_an_older_encoding_says_how_to_make_it_readable(tmp_path, encoding, text):
+    store, bot, task = owl(tmp_path)
+    runtime = BotRuntime(store, "owner", lambda _: None)
+    file = store.save_bytes("owner", bot["id"], "export.csv", text.encode(encoding))
+    with pytest.raises(Conflict, match="older text encoding.*UTF-8"):
+        query(runtime, task, [file["id"]], "SELECT 1")
+
+
+def test_long_work_does_not_ask_for_every_row_whether_it_was_stopped(tmp_path, monkeypatch):
+    store, bot, task = owl(tmp_path)
+    data = store.save_bytes(
+        "owner", bot["id"], "long.xlsx", workbook({"Φύλλο": [["n"], *([i] for i in range(3000))]})
+    )
+    runtime = BotRuntime(store, "owner", lambda _: None)
+    asked = []
+    ask = store.task
+    monkeypatch.setattr(store, "task", lambda *args: asked.append(args) or ask(*args))
+    monkeypatch.setattr(owl_tables, "STOP_CHECK_SECONDS", 3600)
+    count = "SELECT count(*) FROM long a JOIN long b ON a.n + b.n = 7"
+    result = query(runtime, task, [data["id"]], count)
+    assert result["rows"] == [[8]]
+    assert len(asked) < 20
+
+
+@pytest.mark.parametrize(
+    "written",
+    ["1.234,50", "12,5", "$1,234.50", "1 234,56 €", "1\u202f234,5", "45%", "(1,200.00)"]
+    + ["1'234.50", "₹1,23,456", "1.234.567", "٣٫٥"],
+)
+def test_numbers_written_for_people_are_named_before_a_total_is_trusted(tmp_path, written):
+    store, bot, task = owl(tmp_path)
+    runtime = BotRuntime(store, "owner", lambda _: None)
+    content = f"όνομα;ποσό;τηλ\nΑ;{written};210 1234567\nΒ;7;+30 210 1234567\nΓ;{written};x\n"
+    file = text_file(store, bot, "sales.csv", content)
+    result = query(runtime, task, [file["id"]], "SELECT ποσό FROM sales WHERE όνομα = 'Α'")
+    columns = result["tables"][0]["columns"]
+    assert [column.get("numbers_as_text") for column in columns] == [None, written, None]
+    assert owl_tables.WRITTEN_NUMBERS_NOTE in result["note"]
+    assert result["rows"] == [[written]]
+
+
+@pytest.mark.parametrize(
+    "text", ["12.05.2025", "2025-01-02", "007", "1.2.3", "10:30", "A12", "Α, Β", "1234"]
+)
+def test_dates_codes_and_names_are_not_called_written_numbers(tmp_path, text):
+    store, bot, task = owl(tmp_path)
+    runtime = BotRuntime(store, "owner", lambda _: None)
+    file = text_file(store, bot, "codes.csv", f"a;b\n{text};x\n{text};y\n")
+    result = query(runtime, task, [file["id"]], "SELECT a FROM codes")
+    assert "numbers_as_text" not in str(result)
+    assert owl_tables.WRITTEN_NUMBERS_NOTE not in result["note"]

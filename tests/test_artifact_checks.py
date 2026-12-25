@@ -206,3 +206,21 @@ def test_clipped_office_preview_is_available_to_repair_and_marked_failed(tmp_pat
     assert (tmp_path / report["preview"]["pages"][0]["image"]).is_file()
     assert (tmp_path / report["preview"]["pdf"]).is_file()
     assert source.read_bytes() == original
+
+
+def test_a_document_longer_than_the_preview_is_not_reported_as_broken(tmp_path, monkeypatch):
+    executable = os.environ.get("ALYSIS_TEST_OFFICE_SOFFICE")
+    if not executable:
+        pytest.skip("Set ALYSIS_TEST_OFFICE_SOFFICE for real rendering")
+    monkeypatch.setenv("ALYSIS_OFFICE_SOFFICE", executable)
+    monkeypatch.setattr("alysis_code.documents.__main__.MAX_PAGES", 2)
+    doc = Document()
+    for number in range(1, 4):
+        doc.add_heading(f"Κεφάλαιο {number}").paragraph_format.page_break_before = True
+    doc.save(tmp_path / "report.docx")
+    result = ArtifactChecks(tmp_path).check("report.docx")
+    render = next(item for item in result["items"] if item["id"] == "render")
+    assert render["status"] == "not_checked"
+    assert "first 2 of 3 pages" in render["detail"]
+    assert result["preview"]["pageCount"] == 3
+    assert [page["page"] for page in result["preview"]["pages"]] == [1, 2]

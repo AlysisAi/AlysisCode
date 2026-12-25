@@ -517,3 +517,21 @@ def test_actual_turn_refreshes_after_conflicting_write_without_restoring_deleted
         assert store.snapshot()["entries"] == []
     finally:
         agent.close()
+
+
+@pytest.mark.parametrize("action", ["save", "delete", "project_settings", "project_write"])
+def test_a_memory_changed_elsewhere_is_named_by_a_code_for_the_app(store, action):
+    saved = store.change({"action": "save", "content": "Προτιμά σύντομες απαντήσεις."})
+    request = {"action": action, "revision": 99, "content": "x"}
+    if action in {"save", "delete"}:
+        request["id"] = saved["id"]
+    else:
+        request |= {"project_id": str(uuid.uuid4()), "enabled": True, "include_general": True}
+
+    result = CliRunner().invoke(memory_app, ["request"], input=json.dumps(request))
+
+    assert result.exit_code == 1
+    failure = json.loads(result.stderr)
+    assert failure["code"] == "memory_changed" and failure["error"]
+    other = CliRunner().invoke(memory_app, ["request"], input='{"action":"nothing"}')
+    assert "code" not in json.loads(other.stderr)

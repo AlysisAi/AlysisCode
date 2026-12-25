@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
 
+from .command_text import use_utf8_console
 from .config import AppConfig, ConfigError
 from .macos_process_tree import MacProcessTree
 from .macos_sandbox_owner import MacSandboxOwner
@@ -95,6 +96,7 @@ class HostBackgroundRunner:
             kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         else:
             kwargs["start_new_session"] = True
+        use_utf8_console()
         popen = subprocess.Popen(
             cmd,
             shell=True,
