@@ -4143,6 +4143,7 @@ def run_turn(
     repo_action_tool_activity_observed = False
     repo_mutation_tool_activity_observed = False
     repo_parent_mutation_tool_activity_observed = False
+    picture_tool_activity_observed = False
     repo_unknown_tool_activity_observed = False
     subagent_orchestration_state: dict[str, tuple[str, int]] = {}
     last_post_explore_stagnation_payload: dict[str, Any] | None = None
@@ -4253,7 +4254,10 @@ def run_turn(
         """
         return file_change_evidence_is_owed(
             gate_turn_intent,
-            file_tool_called=repo_parent_mutation_tool_activity_observed,
+            file_tool_called=repo_parent_mutation_tool_activity_observed
+            # A picture shows for itself: its step reports the file it saved. Only a
+            # picture that was asked for and never made still owes an answer.
+            or (picture_tool_activity_observed and not execution_state.turn_picture_paths),
             turn_touched_paths=execution_state.turn_touched_repo_paths,
         )
 
@@ -4273,6 +4277,7 @@ def run_turn(
             "repo_parent_mutation_tool_activity_observed": (
                 repo_parent_mutation_tool_activity_observed
             ),
+            "picture_tool_activity_observed": picture_tool_activity_observed,
             "repo_unknown_tool_activity_observed": repo_unknown_tool_activity_observed,
             "permission_allows_mutation": permission_allows_mutation,
             "execution_pressure_authorized": _controller_execution_pressure_authorized(),
@@ -7032,7 +7037,10 @@ def run_turn(
                     "update_plan",
                 }:
                     continue
-                if normalized_step_tool_name in _DEADLINE_FINALIZATION_MUTATION_TOOL_NAMES:
+                if normalized_step_tool_name == "image_generate":
+                    picture_tool_activity_observed = True
+                    repo_mutation_tool_activity_observed = True
+                elif normalized_step_tool_name in _DEADLINE_FINALIZATION_MUTATION_TOOL_NAMES:
                     repo_parent_mutation_tool_activity_observed = True
                     repo_mutation_tool_activity_observed = True
                 elif normalized_step_tool_name == "subagent_apply":

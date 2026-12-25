@@ -75,7 +75,7 @@ def chat(tmp_path, monkeypatch, service):
     root = tmp_path / "project"
     root.mkdir()
 
-    def start(model, *, mode="auto", surface=None, images=None):
+    def start(model, *, mode="auto", surface=None, images=None, **options):
         session = create_session(
             cfg=AppConfig(
                 model="test-model",
@@ -91,6 +91,7 @@ def chat(tmp_path, monkeypatch, service):
             api_key_override="override-key",
             verification_enabled=False,
             surface=surface or _Surface(allow=False),
+            **options,
         )
         session.client = model
         return closing(session)
@@ -241,3 +242,33 @@ def test_the_step_names_the_picture_it_changes():
     new = {"prompt": "κουκουβάγια", "output_path": "α.png"}
     assert shown(new) == "α.png x1 - κουκουβάγια"
     assert shown({**new, "source_path": "β.png"}) == "β.png -> α.png x1 - κουκουβάγια"
+
+
+def test_a_picture_it_made_is_the_turns_result(chat):
+    """Asked for a picture, the picture is the result: no second round to find a change.
+
+    The app's chats and owls finish a turn with the completion check (a step budget per turn).
+    """
+    root, start = chat
+    model = _Model(lambda _: {"prompt": "a red apple", "output_path": "apple.png"})
+    with start(model, enable_chat_turn_step_budget=True) as session:
+        assert session.run_turn("Draw me a picture of a red apple") == 0
+        state = session._turn_execution_state
+        assert (root / "apple.png").exists()
+        assert state.latest_completion_certificate, "the completion check ran"
+        assert "no_material_edits" not in state.latest_completion_certificate["problems"]
+        # The picture, then the answer: no reminder that nothing changed.
+        assert len(model.requests) == 2
+        # Still no code: nothing has to be tested because of it.
+        assert state.material_edit_count == 0
+
+
+def test_a_picture_that_was_never_made_still_owes_an_answer(chat, service):
+    root, start = chat
+    service.refusal = (500, {"error": {"message": "The image service is down."}})
+    model = _Model(lambda _: {"prompt": "a red apple", "output_path": "apple.png"})
+    with start(model, enable_chat_turn_step_budget=True) as session:
+        session.run_turn("Draw me a picture of a red apple")
+        state = session._turn_execution_state
+        assert not (root / "apple.png").exists()
+        assert "no_material_edits" in state.latest_completion_certificate["problems"]

@@ -114,10 +114,12 @@ class _PictureOwl(_Owl):
         super().__init__()
         self.offered: list[dict] = []
         self.read: list[str] = []
+        self.rounds = 0
 
     def chat(self, *, messages, tools=None, **kwargs):
         if tools:
             self.offered = tools
+            self.rounds += 1
         self.read = [str(m.get("content")) for m in messages if m.get("role") == "tool"]
         return super().chat(messages=messages, tools=tools, **kwargs)
 
@@ -195,6 +197,9 @@ def test_the_person_sees_a_picture_as_soon_as_the_owl_made_it(workspace, monkeyp
     # The owl knows that its person has it.
     assert '"shown_in_chat":["λογότυπο.png"]' in owl.read[-1]
     assert owl.checked == []
+    # The picture, then the answer: the picture is the turn's result, so no reminder that
+    # nothing changed sends the owl looking for one.
+    assert owl.rounds == 2
 
 
 def test_the_owls_own_picture_tool_goes_with_its_first_request(
