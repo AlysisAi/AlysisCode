@@ -55,6 +55,16 @@ def _bounded_max_bytes(value: Any) -> int:
     return max(1, min(parsed, MAX_SESSION_ARTIFACT_READ_BYTES))
 
 
+def bounded_page_bytes(value: Any, *, context_window_tokens: int) -> int:
+    """Limit one page to about a fifth of the model's window, in any script.
+
+    Dense text carries roughly three bytes for each token. The rest of the artifact
+    stays available at next_offset.
+    """
+    share = max(8192, context_window_tokens * 5 // 8)
+    return min(_bounded_max_bytes(value), share)
+
+
 def _bounded_offset(value: Any) -> int:
     if value is None or value == "":
         return 0
@@ -164,5 +174,6 @@ __all__ = [
     "DEFAULT_SESSION_ARTIFACT_READ_BYTES",
     "MAX_SESSION_ARTIFACT_READ_BYTES",
     "SessionArtifactReadError",
+    "bounded_page_bytes",
     "session_artifact_read",
 ]

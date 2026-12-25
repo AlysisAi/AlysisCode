@@ -16,8 +16,10 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from ..acp.owl_operations import OwlOperation, parse_owl_operation
 from ..person_request import (
     tool_gives_no_website_input,
+    tool_goes_before,
     tool_only_browses,
     tool_shows_screen,
+    tool_stands_in_for,
     tool_stays_in_own_computer,
     tool_up_front_with,
 )
@@ -354,7 +356,7 @@ def _tool_base_alias(server: ResolvedMcpServer, tool_name: str) -> str:
 
 
 def _hashed_alias(base_alias: str, *, unique_key: str) -> str:
-    digest = hashlib.sha1(unique_key.encode("utf-8")).hexdigest()[:10]
+    digest = hashlib.sha1(unique_key.encode("utf-8", errors="surrogatepass")).hexdigest()[:10]
     suffix = f"__{digest}"
     prefix_len = max(1, _TOOL_ALIAS_MAX_LEN - len(suffix))
     prefix = base_alias[:prefix_len].rstrip("_")
@@ -655,6 +657,10 @@ class McpToolBinding:
     shows_screen_hint: bool = False
     # The tools of its server it says go up front with it (person_request.tool_up_front_with).
     up_front_with: tuple[str, ...] = ()
+    # The Engine's own tool it only stands in for (person_request.tool_stands_in_for).
+    stands_in_for: str = ""
+    # The Engine's own tool it goes before (person_request.tool_goes_before).
+    goes_before: str = ""
     # What the server declares for people: the tool's title and description and its own name.
     # An approval prompt carries them, so a host can say what the call does in plain words.
     declared_title: str = ""
@@ -2018,6 +2024,8 @@ class McpManager:
                             only_browses_hint=tool_only_browses(record.tool.raw_payload),
                             shows_screen_hint=tool_shows_screen(record.tool.raw_payload),
                             up_front_with=tool_up_front_with(record.tool.raw_payload),
+                            stands_in_for=tool_stands_in_for(record.tool.raw_payload),
+                            goes_before=tool_goes_before(record.tool.raw_payload),
                             declared_title=mcp_tool_declared_title(record.tool.raw_payload),
                             declared_description=mcp_tool_declared_description(
                                 record.tool.raw_payload

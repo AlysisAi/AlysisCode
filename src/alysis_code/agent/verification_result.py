@@ -56,3 +56,19 @@ def verification_result_for_model(result: dict[str, Any]) -> dict[str, Any]:
         projected["verification_evidence_records"] = projected_evidence
 
     return projected if projected != result else result
+
+
+def shell_result_for_model(result: dict[str, Any], command: Any) -> dict[str, Any]:
+    """Omit the command from its own result: the model has just written it.
+
+    A script passed as the command was repeated up to three times, before the output. That took
+    the room of a shortened result, so the error of a long command was never seen.
+    """
+    projected = dict(result)
+    if result.get("effective_cmd") == result.get("cmd"):
+        projected.pop("effective_cmd", None)
+    if result.get("cmd") == command:
+        projected.pop("cmd", None)
+        # The statuses follow the order of the command's own stages.
+        projected.pop("pipeline_stages", None)
+    return projected

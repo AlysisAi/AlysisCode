@@ -20,6 +20,7 @@ from uuid import uuid4
 MAX_ANSWER_CHARS = 4000
 QUESTION_TIMEOUT_SECONDS = 60
 QUESTION_CANCELLATION_TOKEN = object()
+QUESTION_USER_WROTE_INSTEAD = object()
 
 QUESTION_PARAMETERS = {
     "type": "object",
@@ -91,7 +92,12 @@ def _question_key(question: UserQuestion) -> tuple[str, str, tuple[str, ...]]:
 
 
 def _text(value: Any, field: str, limit: int) -> str:
-    if not isinstance(value, str) or not value.strip() or len(value) > limit:
+    # Counted like the hosts that show the text, which measure UTF-16: an emoji is two there.
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or len(value.encode("utf-16-le", "surrogatepass")) // 2 > limit
+    ):
         raise ValueError(f"{field} must be non-empty text of at most {limit} characters")
     if any(ord(char) < 32 and char not in "\n\t" for char in value):
         raise ValueError(f"{field} contains a control character")
@@ -160,7 +166,10 @@ class UserQuestionBroker:
         timeout_seconds: float = QUESTION_TIMEOUT_SECONDS,
         clock: Callable[[], float] = time.monotonic,
         on_timeout: Callable[[dict[str, Any]], None] | None = None,
+        shown_timeout_seconds: Callable[[], float] | None = None,
     ) -> None:
+        """`shown_timeout_seconds` is the limit of a request once a host has shown it. Until then
+        `timeout_seconds` applies, so a question that no host shows never holds its turn open."""
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("Question timeout must be a positive finite number")
         self._condition = threading.Condition()
@@ -176,11 +185,17 @@ class UserQuestionBroker:
         self._confirmed: dict[str, dict[str, Any]] = {}
         self._on_timeout = on_timeout or (lambda _: None)
         self._asked: dict[tuple[str, str, tuple[str, ...]], str] = {}
+        self._shown_timeout_seconds = shown_timeout_seconds
+        self._shown_limit = timeout_seconds
+        self._limit = timeout_seconds
+        self._message_read = False
+        self._collecting = False
 
     def note_user_input(self) -> None:
         """New user direction may legitimately revisit a decision; keep any active request."""
         with self._condition:
             self._asked.clear()
+            self._message_read = self._request is not None and self._result is None
 
     def _expire_locked(self) -> None:
         if self._request is None or self._result is not None or self._clock() < self._deadline:
@@ -196,12 +211,35 @@ class UserQuestionBroker:
             "skipped_question_ids": [
                 q.id for q in self._request.questions if q.id not in self._confirmed
             ],
-            "timeout_seconds": self.timeout_seconds,
+            "timeout_seconds": self._limit,
             "guidance": (
                 "The user stopped responding. Use any confirmed answers and continue the task "
                 "with your best judgment for the skipped questions; state material assumptions. "
                 "Do not repeat the same questions or wait again. No skipped choice was selected, "
                 "and a timeout never grants permission."
+            ),
+        }
+        self._condition.notify_all()
+
+    def _close_for_message_locked(self, *, already_read: bool = False) -> None:
+        assert self._request is not None
+        self._result = {
+            "request_id": self._request.id,
+            "status": "dismissed",
+            "answers": [
+                copy.deepcopy(self._confirmed[q.id])
+                for q in self._request.questions
+                if q.id in self._confirmed
+            ],
+            "skipped_question_ids": [
+                q.id for q in self._request.questions if q.id not in self._confirmed
+            ],
+            "guidance": (
+                "The user wrote a message instead of finishing the questions; "
+                + ("you have read it. " if already_read else "it follows. Read it first: ")
+                + ("It may" if already_read else "it may")
+                + " answer them or change the task. No skipped choice was selected, "
+                "and closing the questions never grants permission."
             ),
         }
         self._condition.notify_all()
@@ -214,13 +252,26 @@ class UserQuestionBroker:
                 return 0
             return max(0, math.ceil(self._deadline - self._clock()))
 
+    def shown(self) -> None:
+        """The host has the pending request, so a person can answer it from here on."""
+        with self._condition:
+            self._expire_locked()
+            if (
+                self._request is None
+                or self._result is not None
+                or self._limit == self._shown_limit
+            ):
+                return
+            self._limit = self._shown_limit
+            self._deadline = self._clock() + self._limit
+
     def touch(self, request_id: str) -> bool:
         """Give an actively answering user another idle interval; never revive expiry."""
         with self._condition:
             self._expire_locked()
             if self._request is None or self._request.id != request_id or self._result is not None:
                 return False
-            self._deadline = self._clock() + self.timeout_seconds
+            self._deadline = self._clock() + self._limit
             return True
 
     def confirm(self, request_id: str, answer: dict[str, Any]) -> bool:
@@ -233,7 +284,7 @@ class UserQuestionBroker:
             if question is None:
                 raise ValueError("Answer id must match a question")
             self._confirmed[question.id] = _normalize_answer(question, answer)
-            self._deadline = self._clock() + self.timeout_seconds
+            self._deadline = self._clock() + self._limit
             return True
 
     @property
@@ -284,19 +335,32 @@ class UserQuestionBroker:
             self._result = None
             self._delivered = False
             self._confirmed = {}
-            self._deadline = self._clock() + self.timeout_seconds
+            self._limit = self.timeout_seconds
+            self._message_read = False
+            self._shown_limit = (
+                self._shown_timeout_seconds()
+                if self._shown_timeout_seconds is not None
+                else self.timeout_seconds
+            )
+            waits = self._shown_limit > self.timeout_seconds
+            self._deadline = self._clock() + self._limit
             identifier = self._request.id
             self._asked.update({_question_key(question): identifier for question in questions})
         self._on_change()
         return {
             "request_id": identifier,
             "status": "pending",
-            "timeout_seconds": self.timeout_seconds,
+            "timeout_seconds": self._shown_limit,
             "guidance": (
                 "Continue independent work while the user answers. Only call wait_user_input "
-                "when no independent work remains or you need the answers. The request expires "
-                f"after {self.timeout_seconds:g} seconds without question-panel interaction. "
-                "On timed_out, use confirmed answers, state material assumptions for skipped "
+                "when no independent work remains or you need the answers. "
+                + (
+                    "The request waits for the user, also when they come back much later. "
+                    if waits
+                    else f"The request expires after {self._shown_limit:g} seconds without "
+                    "question-panel interaction. "
+                )
+                + "On timed_out, use confirmed answers, state material assumptions for skipped "
                 "questions, and keep going without repeating the questions."
             ),
         }
@@ -329,10 +393,18 @@ class UserQuestionBroker:
         return True
 
     def collect(
-        self, request_id: str, *, wait: bool = True, cancellation_token: Any = None
+        self,
+        request_id: str,
+        *,
+        wait: bool = True,
+        cancellation_token: Any = None,
+        user_wrote_instead: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
+        """Wait for the answer; a message the user writes instead ends the wait."""
+        wrote_instead = False
         with self._condition:
             while True:
+                self._collecting = False
                 if self._request is None or self._request.id != request_id:
                     return {"error": "Unknown or expired question request", "status": "unavailable"}
                 if self._delivered:
@@ -340,22 +412,45 @@ class UserQuestionBroker:
                 if self._is_cancelled() or bool(getattr(cancellation_token, "is_cancelled", False)):
                     self._result = {"request_id": request_id, "status": "cancelled", "answers": []}
                 self._expire_locked()
+                if self._result is None and user_wrote_instead is not None and user_wrote_instead():
+                    self._close_for_message_locked()
+                    wrote_instead = True
                 if self._result is not None:
                     self._delivered = True
                     result = copy.deepcopy(self._result)
                     break
                 if not wait:
                     return {"request_id": request_id, "status": "pending"}
+                self._collecting = True
                 self._condition.wait(timeout=max(0, min(0.1, self._deadline - self._clock())))
         if result["status"] == "timed_out":
             self._on_timeout(copy.deepcopy(result))
+        if wrote_instead:
+            self._on_change()
         return result
 
-    def collect_outstanding(self, *, cancellation_token: Any = None) -> dict[str, Any] | None:
+    def collect_outstanding(
+        self,
+        *,
+        cancellation_token: Any = None,
+        user_wrote_instead: Callable[[], bool] | None = None,
+    ) -> dict[str, Any] | None:
+        """The request a finished reply still has open. A message the user wrote since it was asked
+        closes it: whoever wrote "you choose" is not waited for again."""
         with self._condition:
             identifier = self._request.id if self._request and not self._delivered else None
+            self._expire_locked()
+            closed = identifier is not None and self._result is None and self._message_read
+            if closed:
+                self._close_for_message_locked(already_read=True)
+        if closed:
+            self._on_change()
         return (
-            self.collect(identifier, cancellation_token=cancellation_token)
+            self.collect(
+                identifier,
+                cancellation_token=cancellation_token,
+                user_wrote_instead=user_wrote_instead,
+            )
             if identifier is not None
             else None
         )
@@ -402,6 +497,8 @@ class UserQuestionBroker:
                 for q in self._request.questions
             ]
             result["remaining_seconds"] = self.remaining_seconds
+            # Whether the turn has nothing left to do until the answer comes.
+            result["waiting"] = result["status"] == "pending" and self._collecting
             return result
 
 

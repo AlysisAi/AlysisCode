@@ -109,3 +109,81 @@ def test_responses_wire_serialization_and_sse_reconstruction_preserve_opaque_uni
     assert len(result.tool_calls) == 1
     assert result.tool_calls[0].id == _responses_call_id(raw_id, fallback="call")
     assert result.tool_calls[0].arguments == {"value": argument}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("provider", ["anthropic", "gemini", "openai_compat"])
+def test_a_cut_emoji_anywhere_in_the_request_does_not_stop_the_chat(
+    provider: str, stream: bool
+) -> None:
+    from alysis_code.llm.anthropic_messages import AnthropicMessagesClient
+    from alysis_code.llm.gemini_generate_content import GeminiGenerateContentClient
+    from alysis_code.llm.openai_compat import OpenAICompatClient
+
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.content.decode("utf-8", errors="strict"))
+        if provider == "anthropic":
+            body = {
+                "id": "message-1",
+                "type": "message",
+                "role": "assistant",
+                "model": "test-model",
+                "content": [{"type": "text", "text": "Έτοιμο 🧾"}],
+                "stop_reason": "end_turn",
+            }
+        elif provider == "openai_compat":
+            message = {"role": "assistant", "content": "Έτοιμο 🧾"}
+            body = {
+                "id": "chat-1",
+                "model": "test-model",
+                "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+            }
+        else:
+            body = {
+                "candidates": [
+                    {
+                        "content": {"role": "model", "parts": [{"text": "Έτοιμο 🧾"}]},
+                        "finishReason": "STOP",
+                    }
+                ]
+            }
+        return httpx.Response(200, json=body)
+
+    client_type, base_url = {
+        "anthropic": (AnthropicMessagesClient, "https://api.anthropic.com/v1"),
+        "gemini": (
+            GeminiGenerateContentClient,
+            "https://generativelanguage.googleapis.com/v1beta",
+        ),
+        "openai_compat": (OpenAICompatClient, "https://models.example.test/v1"),
+    }[provider]
+    client = client_type(
+        base_url=base_url,
+        api_key="test-key",
+        model="test-model",
+        transport=httpx.MockTransport(handler),
+    )
+    tool = {
+        "type": "function",
+        "function": {
+            "name": "fixture",
+            "description": "Αποδείξεις \ud83e",
+            "parameters": {
+                "type": "object",
+                "properties": {"value": {"type": "string", "description": "🧾 \udc00"}},
+            },
+        },
+    }
+
+    result = client.chat(
+        messages=[{"role": "user", "content": "Γεια \ud835 🧾"}], tools=[tool], stream=stream
+    )
+
+    assert result.content == "Έτοιμο 🧾"
+    assert len(sent) == 1
+    body = json.dumps(json.loads(sent[0]), ensure_ascii=False)
+    mark = "?" if provider == "openai_compat" else "�"
+    for text in (f"Αποδείξεις {mark}", f"🧾 {mark}", f"Γεια {mark} 🧾"):
+        assert text in body

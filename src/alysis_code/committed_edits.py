@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .sensitive_paths import sensitive_path_category
+from .text_file_encoding import UTF8, encode_text_file
 
 
 @dataclass(frozen=True)
@@ -73,7 +74,9 @@ def _line_counts(old: bytes, new: bytes) -> tuple[int, int] | None:
     return added, removed
 
 
-def committed(root: Path, target: Path, path: str, before: str | None, text: str | None) -> None:
+def committed(
+    root: Path, target: Path, path: str, before: str | None, content: bytes | None
+) -> None:
     """Called only after the no-replace publication or guarded unlink has succeeded."""
     observer = _observer.get()
     if observer is None or observer.root != root:
@@ -87,8 +90,8 @@ def committed(root: Path, target: Path, path: str, before: str | None, text: str
         p.casefold() in {".git", ".alysis_images"} for p in Path(relative).parts
     ):
         return
-    data = text.encode("utf-8") if text is not None else b""
-    after = hashlib.sha256(data).hexdigest() if text is not None else None
+    data = content or b""
+    after = hashlib.sha256(data).hexdigest() if content is not None else None
     if before == after:
         return
     evidence = {"path": relative, "before": before, "after": after}
@@ -129,7 +132,8 @@ def expected_worker_edit(root: Path, name: str, args: dict[str, Any]) -> dict[st
         if not isinstance(content, str):
             return None
         try:
-            after = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            data = encode_text_file(content, str(args.get("encoding") or UTF8))
+            after = hashlib.sha256(data).hexdigest()
         except UnicodeEncodeError:
             return None
     if before == after:

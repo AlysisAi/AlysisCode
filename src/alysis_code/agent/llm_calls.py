@@ -9,7 +9,10 @@ its own provider calls.
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import inspect
+import json
 import logging
 import re
 import threading
@@ -17,10 +20,11 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from ..compaction.spans import MISSING_IMAGES_KEY
+from ..failure_category import extract_status_code, is_context_window_exceeded_error
 from ..internal_artifacts import provider_history_messages
 from ..language_policy import DEFAULT_REPLY_LANGUAGE, DEFAULT_REPLY_SCRIPT
 from ..llm.base import effective_tools_for_client
-from ..llm.image_input import reads_text_only
+from ..llm.image_input import fitted_image_url, reads_text_only, request_image_limits
 from ..llm.types import LLMError
 from .prompt_context import _INLINE_CODE_SPAN_RE
 from .turn_path import (
@@ -196,31 +200,267 @@ IMAGE_INPUT_UNSUPPORTED_CONTENT = (
     "[Image not sent: the selected model can't view images. If the image matters, tell the user "
     "to switch to a model that can view images, or to describe the image in text.]"
 )
+# Sent in place of an image once the provider refused a request that held it.
+IMAGE_REFUSED_CONTENT = (
+    "[Image not sent: the provider refused the request with it. The selected model may be unable "
+    "to view images, or the image may be too large or in a format it can't read. Tell the user "
+    "that you have not seen the image.]"
+)
+# Sent in place of an earlier image once a request holds more than its provider takes.
+IMAGE_LEFT_OUT_CONTENT = (
+    "[Earlier image not sent again: one request can carry only a limited number and size of "
+    "images, so the most recent ones are kept. Write down what you need from each image before "
+    "viewing more, and view this one again if you still need it.]"
+)
 _IMAGE_PART_TYPES = frozenset({"image_url", "input_image", "image"})
+# With more new images than this, finding the one a provider refuses takes too many requests.
+_MOST_IMAGES_TRIED_ONE_BY_ONE = 5
+# Refusals that have nothing to do with what the request holds.
+_STATUSES_UNRELATED_TO_CONTENT = frozenset({401, 402, 403, 407, 408, 429, 502, 503, 504, 529})
 
 
-def _without_image_parts(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _image_part_keys(messages: list[dict[str, Any]]) -> list[str]:
+    """The key of each different image, in the order they were first sent."""
+    return list(
+        dict.fromkeys(
+            _image_part_key(part)
+            for message in messages
+            if isinstance(message, dict) and isinstance(message.get("content"), list)
+            for part in message["content"]
+            if isinstance(part, dict) and part.get("type") in _IMAGE_PART_TYPES
+        )
+    )
+
+
+def _image_part_key(part: dict[str, Any]) -> str:
+    encoded = json.dumps(part, sort_keys=True, default=str).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+class _ImageAcceptance:
+    """Which images one client's model took, and which its provider refused.
+
+    What a model not in the registry can view is known only to its provider. A refused image
+    would otherwise stay in the history and fail every later request of the chat.
+    """
+
+    def __init__(self, model: Any) -> None:
+        self.model = model
+        self.accepted: set[str] = set()
+        self.refused: set[str] = set()
+        # Sent in a request that ended in a server error, which may have nothing to do with them.
+        self.failed: set[str] = set()
+        # Learned when a request is taken only once its earlier images are left out.
+        self.most_images: int | None = None
+
+    @classmethod
+    def of(cls, client: Any) -> _ImageAcceptance:
+        model = getattr(client, "model", None)
+        known = getattr(client, "_image_acceptance", None)
+        if isinstance(known, cls) and known.model == model:
+            return known
+        fresh = cls(model)
+        try:
+            client._image_acceptance = fresh
+        except AttributeError:
+            pass  # a client without room for it learns again on each request
+        return fresh
+
+
+def _chat_without_refused_images(client: Any, kwargs: dict[str, Any]) -> Any:
+    """``client.chat`` that leaves out images the provider refuses, instead of failing."""
+    messages = kwargs["messages"]
+    if not _image_part_keys(messages):
+        return client.chat(**kwargs)
+    acceptance = _ImageAcceptance.of(client)
+    messages = _within_image_limits(client, messages, most=acceptance.most_images)
+    in_order = _image_part_keys(messages)
+    images = set(in_order)
+
+    def send(left_out: set[str]) -> Any:
+        projected = _without_image_parts(messages, only=left_out, note=IMAGE_REFUSED_CONTENT)
+        response = client.chat(**{**kwargs, "messages": projected})
+        acceptance.accepted |= images - left_out
+        acceptance.failed -= images - left_out
+        return response
+
+    left_out = images & acceptance.refused
+    try:
+        return send(left_out)
+    except LLMError as error:
+        status = extract_status_code(error)
+        sent = images - left_out
+        if (
+            not sent
+            or status is None
+            or status in _STATUSES_UNRELATED_TO_CONTENT
+            or is_context_window_exceeded_error(error)
+        ):
+            raise
+        # Images the model already took are kept, unless there is nothing else to leave out.
+        suspects = (sent - acceptance.accepted) or sent
+        if status >= 500 and not suspects <= acceptance.failed:
+            # Some local servers answer 500 to every image, but most of these errors pass. The
+            # images are doubted only when the next request with them fails as well.
+            acceptance.failed |= suspects
+            raise
+        refusal = error
+    # Outside the handler, so that a retry's error doesn't carry this one's status along.
+    if earlier := sent - suspects:
+        # Each was taken before, so the request may only hold too many of them together.
+        with contextlib.suppress(LLMError):
+            response = send(left_out | earlier)
+            acceptance.most_images = max(1, len(sent) - 1)
+            return response
+    # One unreadable picture among several is found by leaving out each in turn, the newest
+    # first, so that the model still sees the others.
+    tries = [{key} for key in reversed(in_order) if key in suspects]
+    if not 1 < len(tries) <= _MOST_IMAGES_TRIED_ONE_BY_ONE:
+        tries = []
+    for doubted in [*tries, suspects]:
+        try:
+            response = send(left_out | doubted)
+        except LLMError as again:
+            refused_with = extract_status_code(again)
+            if refused_with is None:
+                raise  # the request was taken, and something else went wrong
+            if refused_with != status:
+                break
+            continue
+        acceptance.refused |= doubted
+        acceptance.accepted -= doubted
+        return response
+    # The images were not the reason.
+    raise refusal
+
+
+def _within_image_limits(
+    client: Any, messages: list[dict[str, Any]], *, most: int | None = None
+) -> list[dict[str, Any]]:
+    """Leave out the earliest images when a request would hold more than its provider takes.
+
+    They go several at a time, so that the requests in between still begin the same way and the
+    provider's prompt cache keeps working.
+    """
+    count_limit, bytes_limit = request_image_limits(client)
+    count_limit = min((limit for limit in (count_limit, most) if limit), default=None)
+    if count_limit is None and bytes_limit is None:
+        return messages
+    if bytes_limit is not None:
+        messages = _with_fitted_images(
+            messages, _bytes_per_image(_image_sizes(messages), count_limit, bytes_limit)
+        )
+    sizes = _image_sizes(messages)
+
+    def fits(first: int) -> bool:
+        kept = sizes[first:]
+        return (count_limit is None or len(kept) <= count_limit) and (
+            bytes_limit is None or sum(kept) <= bytes_limit
+        )
+
+    step = max(1, (count_limit or len(sizes)) // 2)
+    first = next((n for n in range(0, len(sizes), step) if fits(n)), None)
+    if first is None:
+        first = next((n for n in range(len(sizes)) if fits(n)), len(sizes))
+    if not first:
+        return messages
+    return _without_image_parts(messages, first=first, note=IMAGE_LEFT_OUT_CONTENT)
+
+
+def _image_sizes(messages: list[dict[str, Any]]) -> list[int]:
+    return [
+        _image_part_bytes(part)
+        for message in messages
+        if isinstance(message, dict) and isinstance(message.get("content"), list)
+        for part in message["content"]
+        if isinstance(part, dict) and part.get("type") in _IMAGE_PART_TYPES
+    ]
+
+
+def _bytes_per_image(sizes: list[int], count_limit: int | None, bytes_limit: int) -> int:
+    """How large each image may be for the request to hold as many as it can.
+
+    One photo alone keeps the detail its small print needs. The size is only ever halved, so that
+    images sent before stay the same from one request to the next, as the prompt cache needs."""
+    least = bytes_limit // (count_limit or 1)
+    kept = sizes[-count_limit:] if count_limit else sizes
+    most = bytes_limit
+    while most > least and sum(min(size, most) for size in kept) > bytes_limit:
+        most //= 2
+    return max(most, least)
+
+
+def _with_fitted_images(messages: list[dict[str, Any]], most_bytes: int) -> list[dict[str, Any]]:
+    """The messages with each inline image small enough for ``most_bytes``. The session keeps the
+    originals."""
+
+    def fitted(part: Any) -> Any:
+        image = part.get("image_url") if isinstance(part, dict) else None
+        url = image.get("url") if isinstance(image, dict) else None
+        if not isinstance(url, str):
+            return part
+        smaller = fitted_image_url(url, most_bytes)
+        return part if smaller == url else {**part, "image_url": {**image, "url": smaller}}
+
+    return [
+        {**message, "content": [fitted(part) for part in message["content"]]}
+        if isinstance(message, dict) and isinstance(message.get("content"), list)
+        else message
+        for message in messages
+    ]
+
+
+def _image_part_bytes(part: dict[str, Any]) -> int:
+    """The decoded size of an inline image; 0 for one that is only linked."""
+    source = part.get("source")
+    if isinstance(source, dict):
+        data = source.get("data")
+    else:
+        url = part.get("image_url")
+        url = url.get("url") if isinstance(url, dict) else url
+        _, _, data = url.partition(";base64,") if isinstance(url, str) else ("", "", "")
+    return len(data) * 3 // 4 if isinstance(data, str) else 0
+
+
+def _without_image_parts(
+    messages: list[dict[str, Any]],
+    *,
+    only: set[str] | None = None,
+    first: int | None = None,
+    note: str = IMAGE_INPUT_UNSUPPORTED_CONTENT,
+) -> list[dict[str, Any]]:
     """Replace image parts with one text note per message, for the request only.
 
     A provider rejects the whole request when a text-only model receives an image, and the image
     stays in the history, so every later turn of that chat failed too. The session keeps its
     messages: a later switch to a model with vision still sends the image. A history without
-    images comes back unchanged.
+    images comes back unchanged. ``only`` limits this to the images with those keys, and
+    ``first`` to that many images from the start of the conversation.
     """
+    remaining = first
+
+    def replaced(part: Any) -> bool:
+        return (
+            isinstance(part, dict)
+            and part.get("type") in _IMAGE_PART_TYPES
+            and (remaining is None or remaining > 0)
+            and (only is None or _image_part_key(part) in only)
+        )
+
     projected: list[dict[str, Any]] = []
     for message in messages:
         content = message.get("content") if isinstance(message, dict) else None
-        if not isinstance(content, list) or not any(
-            isinstance(part, dict) and part.get("type") in _IMAGE_PART_TYPES for part in content
-        ):
+        if not isinstance(content, list) or not any(replaced(part) for part in content):
             projected.append(message)
             continue
         parts: list[Any] = []
         noted = False
         for part in content:
-            if isinstance(part, dict) and part.get("type") in _IMAGE_PART_TYPES:
+            if replaced(part):
+                if remaining is not None:
+                    remaining -= 1
                 if not noted:
-                    parts.append({"type": "text", "text": IMAGE_INPUT_UNSUPPORTED_CONTENT})
+                    parts.append({"type": "text", "text": note})
                     noted = True
                 continue
             parts.append(part)
@@ -291,7 +531,7 @@ def _main_agent_chat(
             if parameter is None or parameter.kind not in keyword_kinds:
                 kwargs.pop(name, None)
     if on_request_phase is None:
-        return client.chat(**kwargs)
+        return _chat_without_refused_images(client, kwargs)
 
     failures = (
         request_phase_failures if request_phase_failures is not None else RequestPhaseFailures()
@@ -317,7 +557,7 @@ def _main_agent_chat(
         kwargs["on_text_delta"] = visible_delta
     notify("started")
     try:
-        return client.chat(**kwargs)
+        return _chat_without_refused_images(client, kwargs)
     finally:
         notify("settled")
 
@@ -596,6 +836,7 @@ def _non_repo_chat(
 ) -> Any:
     if reads_text_only(client):
         messages = _without_image_parts(messages)
+    messages = _within_image_limits(client, messages)
     tools = effective_tools_for_client(client, tools)
     base: dict[str, Any] = {"messages": messages, "tools": tools, "stream": stream}
     try:

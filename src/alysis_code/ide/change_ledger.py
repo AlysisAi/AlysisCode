@@ -1165,7 +1165,11 @@ class ChangeLedger:
         for rel_path in candidates:
             path = self.workspace_root / rel_path
             if (
-                _is_runtime_or_sensitive(rel_path)
+                # Git lists a repository inside the project as one folder and never the
+                # files in it. A checkpoint could hold no more than the commit it is on,
+                # which restores nothing, and cannot hold even that before its first one.
+                rel_path.endswith("/")
+                or _is_runtime_or_sensitive(rel_path)
                 or _path_is_non_revertible(rel_path, protected)
                 or not os.path.lexists(path)
             ):

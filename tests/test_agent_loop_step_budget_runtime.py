@@ -109,7 +109,7 @@ class _CompletesAfterToolCallsClient:
                 ToolCall(
                     id=f"call-{self.tool_enabled_calls}",
                     name="fs_list",
-                    arguments={"path": "."},
+                    arguments={"root_path": "."},
                 )
             ],
             raw={},

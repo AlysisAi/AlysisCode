@@ -178,8 +178,9 @@ def _path_from_normalized_pytest_nodeid(nodeid: str) -> str:
 
 
 def _git_changed_paths(root: Path) -> list[str]:
+    """Changed files below this folder, named from it and exactly as on disk."""
     # A diff can rewrite the index, which runs the project's hooks.
-    command = build_git_cmd(root, ["diff", "--name-only", "HEAD", "--"])
+    command = build_git_cmd(root, ["diff", "--name-only", "--relative", "-z", "HEAD", "--"])
     try:
         cp = subprocess.run(
             command,
@@ -194,7 +195,7 @@ def _git_changed_paths(root: Path) -> list[str]:
         return []
     if cp.returncode != 0:
         return []
-    return _dedupe([line.strip() for line in cp.stdout.splitlines() if line.strip()])
+    return _dedupe([path for path in cp.stdout.split("\0") if path])
 
 
 def _paths_from_failure_summary(

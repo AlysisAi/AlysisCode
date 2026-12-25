@@ -4,7 +4,7 @@ import shlex
 from collections.abc import Collection
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from ..branding import env_get
@@ -262,16 +262,27 @@ def _is_repo_local_path(path: str) -> bool:
     return not pure.is_absolute() and ".." not in pure.parts
 
 
+def _is_outside_windows_path(path: str, *, root: Path | None) -> bool:
+    """Whether a path with a drive, such as ``C:\\tools\\run.exe``, lies outside ``root``."""
+    named = PureWindowsPath(path)
+    return bool(named.drive) and not (
+        root is not None and named.is_relative_to(PureWindowsPath(str(root)))
+    )
+
+
 def _is_repo_local_executable_path(path: str) -> bool:
     normalized = path.replace("\\", "/")
     return _is_repo_local_path(path) and ("/" in normalized or normalized.startswith("."))
 
 
+def _name_has_validation_signal(name: str) -> bool:
+    return any(marker in name.casefold() for marker in _VALIDATION_NAME_MARKERS)
+
+
 def _path_has_validation_signal(path: str) -> bool:
     pure = PurePosixPath(path.replace("\\", "/"))
     parts = tuple(part.casefold() for part in pure.parts if part not in {"", "."})
-    name = pure.stem.casefold()
-    if any(marker in name for marker in _VALIDATION_NAME_MARKERS):
+    if _name_has_validation_signal(pure.stem):
         return True
     return bool(set(parts[:-1]) & _VALIDATION_DIR_MARKERS)
 
@@ -279,7 +290,7 @@ def _path_has_validation_signal(path: str) -> bool:
 def _interpreter_script_path(parts: list[str]) -> str | None:
     if not parts:
         return None
-    head = Path(parts[0]).name.casefold()
+    head = PureWindowsPath(parts[0]).name.casefold()
     if head.endswith(".exe"):
         head = head[:-4]
     if head not in _INTERPRETER_HEADS:
@@ -345,8 +356,9 @@ def _task_specific_reason(
 ) -> str | None:
     if not parts:
         return None
-    head = Path(parts[0]).name.casefold()
-    if head.endswith(".exe"):
+    head = PureWindowsPath(parts[0]).name.casefold()
+    installed_program = head.endswith(".exe")
+    if installed_program:
         head = head[:-4]
     if head in _OBSERVATION_HEADS:
         return None
@@ -356,7 +368,7 @@ def _task_specific_reason(
         return "real_output_comparison"
 
     script_path = _interpreter_script_path(parts)
-    if script_path:
+    if script_path and not _is_outside_windows_path(script_path, root=root):
         script_key = _path_key(script_path, root=root)
         changed_keys = {_path_key(item, root=root) for item in changed_paths}
         if script_key in changed_keys:
@@ -366,6 +378,11 @@ def _task_specific_reason(
         return None
 
     executable = parts[0]
+    if head in _INTERPRETER_HEADS or _is_outside_windows_path(executable, root=root):
+        return None  # what it runs could be a check; the program itself isn't one
+    if installed_program and PureWindowsPath(executable).parent.name.casefold() == "scripts":
+        # Windows keeps every program of a Python environment there, whatever it does.
+        return "repo_local_validation_executable" if _name_has_validation_signal(head) else None
     if _is_repo_local_executable_path(executable) and _path_has_validation_signal(executable):
         return "repo_local_validation_executable"
     return None

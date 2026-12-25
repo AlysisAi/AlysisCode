@@ -55,6 +55,10 @@ class PermissionRules:
 
     def asks_first(self, request: Any) -> bool:
         """Whether the person wants to be asked about this action, whatever the approval level."""
+        if request.kind == "image_generate" and self.ask_rules:
+            # An owl's picture shows no card by itself, and only an open request lets the host
+            # check whether one of these rules covers it.
+            return True
         metadata = request.metadata if isinstance(request.metadata, dict) else {}
         server = metadata.get("mcp_server_id")
         tool = metadata.get(

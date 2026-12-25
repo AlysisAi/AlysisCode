@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import io
 import os
+import sys
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -372,3 +374,97 @@ def file_semantics_without_os_backend(monkeypatch):
     # These unit tests isolate approval, stale-file and ledger behavior.
     # Native/WSL containment is exercised by the installed-runtime qualifier.
     monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_MODE", "off")
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {},
+        {"content": None},
+        {"content": {"τίτλος": True}},
+        {"content": ["γραμμή 1", "γραμμή 2"]},
+    ],
+    ids=["missing", "null", "object", "list"],
+)
+def test_fs_write_without_text_leaves_the_file_alone(tmp_path: Path, arguments: dict) -> None:
+    target = tmp_path / "σημειώσεις.txt"
+    target.write_text("keep\n", encoding="utf-8")
+    tools = _build_tools(tmp_path)
+
+    with pytest.raises(FsError, match="Nothing was written"):
+        tools["fs_write"].run({"path": target.name, **arguments})
+    assert target.read_text(encoding="utf-8") == "keep\n"
+
+    # An empty file is still a thing one can ask for.
+    tools["fs_write"].run({"path": "empty.txt", "content": ""})
+    assert (tmp_path / "empty.txt").read_bytes() == b""
+
+
+@pytest.mark.parametrize("name", ["Αναφορά έτους.txt", "Résumé.txt", "Điện thoại.txt", "が.txt"])
+@pytest.mark.parametrize(("stored", "written"), [("NFD", "NFC"), ("NFC", "NFD")])
+def test_file_tools_find_a_name_in_its_other_unicode_form(
+    tmp_path: Path, name: str, stored: str, written: str
+) -> None:
+    folder = tmp_path / unicodedata.normalize(stored, "Φάκελος")
+    folder.mkdir()
+    (folder / unicodedata.normalize(stored, name)).write_text("a", encoding="utf-8")
+    asked = unicodedata.normalize(written, f"Φάκελος/{name}")
+    tools = _build_tools(tmp_path)
+
+    assert tools["fs_read"].run({"path": asked})["content"] == "a"
+    # Writing changes that file; it does not put a second one beside it that looks the same.
+    assert tools["fs_write"].run({"path": asked, "content": "β"})["created"] is False
+    assert [path.read_text(encoding="utf-8") for path in folder.iterdir()] == ["β"]
+    assert len(list(tmp_path.iterdir())) == 1
+    tools["fs_delete"].run({"path": asked})
+    assert list(folder.iterdir()) == []
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="needs names kept as written")
+def test_two_files_that_differ_only_in_unicode_form_stay_apart(tmp_path: Path) -> None:
+    for form in ("NFC", "NFD"):
+        (tmp_path / unicodedata.normalize(form, "έ.txt")).write_text(form, encoding="utf-8")
+    tools = _build_tools(tmp_path)
+    for form in ("NFC", "NFD"):
+        path = unicodedata.normalize(form, "έ.txt")
+        assert tools["fs_read"].run({"path": path})["content"] == form
+
+
+@pytest.mark.skipif(os.name == "nt", reason="requires unprivileged symlink creation")
+def test_a_name_in_another_unicode_form_cannot_leave_the_workspace(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    (tmp_path / "secret.txt").write_text("secret", encoding="utf-8")
+    (root / unicodedata.normalize("NFD", "έξω.txt")).symlink_to(tmp_path / "secret.txt")
+    tools = _build_tools(root)
+    with pytest.raises((AgentRuntimeError, FsError), match="escapes"):
+        tools["fs_read"].run({"path": unicodedata.normalize("NFC", "έξω.txt")})
+
+
+def test_one_locked_file_does_not_hide_which_files_were_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import alysis_code.tools.fs as fs_module
+
+    names = ["α.txt", "ανοιχτό.docx", "γ.txt"]
+    for name in names:
+        (tmp_path / name).write_text("x", encoding="utf-8")
+    tools = _build_tools(tmp_path)
+    original = fs_module.rename_host_file_no_replace if os.name == "nt" else os.replace
+
+    def locked(source: object, destination: object) -> None:
+        if Path(source).name == names[1]:
+            raise PermissionError(13, "Το αρχείο χρησιμοποιείται", str(source))
+        original(source, destination)
+
+    if os.name == "nt":
+        monkeypatch.setattr(fs_module, "rename_host_file_no_replace", locked)
+    else:
+        monkeypatch.setattr(os, "replace", locked)
+
+    result = tools["fs_delete"].run({"paths": names})
+
+    assert (result["ok"], result["deleted_count"]) == (False, 2)
+    assert [entry["ok"] for entry in result["results"]] == [True, False, True]
+    assert result["results"][1]["error"] == "Το αρχείο χρησιμοποιείται"
+    assert [path.name for path in tmp_path.iterdir()] == [names[1]]

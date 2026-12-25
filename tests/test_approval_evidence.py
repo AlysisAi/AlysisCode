@@ -212,3 +212,24 @@ def test_authentication_review_preserves_explicit_selector(effect, tmp_path):
     result = policy.evaluate(request, review_external=True, review_authentication=True)
     assert result.matched_rule_id == (rule.id if effect == "deny" else "override:sensitive")
     assert result.decision.value == effect
+
+
+@pytest.mark.parametrize(
+    ("kind", "access"),
+    [
+        ("fs_read", "read"),
+        ("fs_list", "read"),
+        ("asset_view", "read"),
+        ("artifact_check", "read"),
+        ("consumer_verification", "read"),
+        ("fs_write", "write"),
+        ("fs_edit", "write"),
+        ("fs_delete", "delete"),
+        ("shell_run", "execute"),
+    ],
+)
+def test_a_card_for_reading_a_file_does_not_say_that_it_is_changed(tmp_path, kind, access):
+    request = ApprovalRequest(
+        kind, "This file can hold passwords or keys", "", files=["κλειδί.env"]
+    )
+    assert normalize_approval_action(request, project_root=tmp_path)["access"] == access

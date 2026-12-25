@@ -34,6 +34,12 @@ def _matches(left, right):
     return type(left) is type(right) and left == right
 
 
+def _shows(cell, expected):
+    if cell.data_type == "d":
+        expected = sheets._dated(expected, cell.number_format)
+    return _matches(sheets._json_value(cell.value), sheets._json_value(expected))
+
+
 def _substitute(cell, value):
     for child in list(cell):
         if child.tag in {f"{{{NS}}}is", f"{{{NS}}}v"}:
@@ -127,9 +133,11 @@ def verify(
             raise ValueError("The calculator could not read the selected baseline cells")
         new_value = spec["input"]["value"]
         old_value = before[source_key].value
+        if before[source_key].data_type == "d":
+            new_value = sheets._dated(new_value, before[source_key].number_format)
         if _matches(old_value, new_value):
             raise ValueError("The hypothetical input must differ from the authoritative value")
-        _substitute(input_cell, new_value)
+        _substitute(input_cell, sheets._serial(new_value, before[source_key].parent.parent.epoch))
         part, tree = worksheets[source_key[0]]
         changed, calculated = stage / "input.xlsx", stage / "output.xlsx"
         calculation._write_parts(
@@ -145,8 +153,8 @@ def verify(
             passed = (
                 previous.data_type != "e"
                 and current.data_type != "e"
-                and _matches(sheets._json_value(previous.value), expected["before"])
-                and _matches(sheets._json_value(current.value), expected["after"])
+                and _shows(previous, expected["before"])
+                and _shows(current, expected["after"])
             )
             checks.append(
                 {
@@ -167,7 +175,7 @@ def verify(
             "sheet": source_key[0],
             "cell": source_key[1],
             "original": sheets._evidence_cell(before[source_key]),
-            "test_value": new_value,
+            "test_value": sheets._json_value(new_value),
         },
         "outputs": checks,
         "detail": "Only the declared source input was changed in a disposable copy. The delivered workbook retains the actual data.",

@@ -10,14 +10,16 @@ import hashlib
 import io
 import math
 import re
+import sys
 import warnings
 import zipfile
+from collections.abc import Collection
 from copy import copy
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-from . import SpreadsheetAuthoringError, charts
+from . import SpreadsheetAuthoringError, cell_editing, cell_ranges, charts
 
 MAX_SHEETS = 16
 MAX_CELLS = 50_000
@@ -29,8 +31,12 @@ MAX_PREVIEW_CELLS = 1_000
 MAX_PREVIEW_TEXT = 64 * 1024
 MAX_CHANGE_EXAMPLES = 12
 _WORKBOOK_CREATE_KEYS = frozenset({"sheets"})
-_CELL = re.compile(r"([A-Z]{1,3})([1-9][0-9]{0,4})\Z")
+_CELL = re.compile(r"([A-Z]{1,3})([1-9][0-9]{0,6})\Z")
 _COLOR = re.compile(r"#[0-9a-fA-F]{6}\Z")
+_ISO_MOMENT = re.compile(
+    r"(?:[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]{1,6})?)?)?"
+    r"|[0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]{1,6})?)?)"
+)
 _BAD_TEXT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]|[\ud800-\udfff]")
 _FORMAT_KEYS = {
     "bold",
@@ -98,9 +104,9 @@ _ROOT_CHILDREN = {
 }
 
 GUIDE = {
-    "preserve_package_cells": "Explicit edit spec: {profile: 'preserve_package_cells', expected_source_sha256: inspect.source_sha256, changes: [{sheet, cell, value OR formula}]}. Existing cells only. Preflight admits bounded local expression conditional formatting and empty workbookProtection, not active locks, macros, unsupported features or layout edits. Ordinary editable=false does not promise this narrower profile will pass. Unavailable calculation means cached results are cleared, not verified.",
-    "create": "sheets: list of {name, rows, cells?, header_row?, column_widths?, row_heights?, merge_ranges?, freeze_panes?, tables?, charts?, page_setup?}",
-    "cell": "JSON scalar is literal; {value: scalar, format?: {...}} or {formula: '=SUM(B2:B3)', format?: {...}}",
+    "create": "sheets: list of {name, rows OR rows_from, cells?, header_row?, column_widths?, row_heights?, merge_ranges?, freeze_panes?, tables?, charts?, page_setup?}",
+    "rows_from": "{source: 'data.xlsx', cells: 'Sheet1!A1:F900'} in place of rows copies those cells of an existing workbook into the new sheet, from A1 on, with their dates and number formats (formulas as their saved results). Use it to total or analyse existing data: one sheet with rows_from, another with formulas such as SUMIFS over it. Do not copy rows into the spec by hand.",
+    "cell": "JSON scalar is literal; {value: scalar, format?: {...}} or {formula: '=SUM(B2:B3)', format?: {...}}. For a real date or time that formulas can use, give ISO text (2026-03-31, 2026-03-31T14:30 or 14:30) in a cell with a date or time number_format, such as dd/mm/yyyy. Editing a cell that already holds a date takes ISO text too. Without such a format it stays text.",
     "format": "bold/italic/wrap booleans; font_size 6..72 points; font_color/fill #RRGGBB; number_format text; align left/center/right. On creation, a header with a custom fill gets contrasting text unless font_color is set. Long bold headings and table headers wrap within their available columns unless wrap is explicitly false.",
     "layout": "Optional merge_ranges: ['A1:D1'] spans a heading, note or formula across adjacent empty cells on one row, outside tables. Put its content and format in the leftmost cell. row_heights: {'1': 36} sets row height in points (1..409). For a meeting or decision, lead the first visible sheet with the most important supported finding in the reader's language, then its evidence and relevant exception or next action. Give that finding visual prominence; keep working data in a sortable grid.",
     "table": "{range: 'A1:B3', name: 'Revenue', style?: 'Table Style Medium 2'}; first row must be distinct literal text headers",
@@ -132,6 +138,8 @@ GUIDE = {
         },
     },
     "edit": "{expected_source_sha256: inspect.source_sha256, changes: [{sheet, cell: 'B2', value OR formula, format?}]}. To change only formatting, supply format without value or formula. To lay out a note, include a separate change such as {sheet, merge_ranges: ['A5:D5'], row_heights: {'5': 34}} after setting the note's anchor. Its optional extend_print_area: 'A1:D5' expands an existing print area to encompass the note. Set the height needed for a wrapped merged note. For print settings on an existing sheet, add {sheet, page_setup: {orientation: 'landscape', fit_to_pages: [1, 1]}} with either or both fields. The print area is unchanged unless you also include extend_print_area in the same change to expand it. Inspect the render for legibility. When print_coverage identifies omitted rows that belong in the report, use {sheet, extend_printed_table: 'TableName'} as a change to include them in the table, filter and print area.",
+    "fill": cell_ranges.GUIDE,
+    "preserve_package_cells": "Only for a workbook whose ordinary edit was refused; leave profile out otherwise. Explicit edit spec: {profile: 'preserve_package_cells', expected_source_sha256: inspect.source_sha256, changes: [{sheet, cell, value OR formula}]}. Existing cells only. Preflight admits bounded local expression conditional formatting and empty workbookProtection, not active locks, macros, unsupported features or layout edits. Ordinary editable=false does not promise this narrower profile will pass. Unavailable calculation means cached results are cleared, not verified.",
     "revision": "When the reader asks what changed, put the source identifier and previous and new values beside the affected result on the first relevant sheet. Include the previous and new result and the difference in its own unit where meaningful. Use the edit receipt's revision_evidence to check saved values and recalculated effects. Never infer a previous value from a missing cache. Keep identifiers, units, formulas and unrelated rows intact.",
     "limits": {
         "sheets": MAX_SHEETS,
@@ -156,9 +164,9 @@ GUIDE = {
     "delivery_workflow": "Create, recalculate, check and visually review working copies outside final deliverables. Repair layout and formulas there, then use fs_copy to copy the reviewed workbook to the requested new final filename and check that exact delivered file. Every operation requires a new output path. Reserve the final name until review is complete; do not delete a draft to replace it. Keep specifications and drafts separate from delivered workbooks.",
     "limitations": [
         "Create and edit recalculate formulas in the delivered workbook when LibreOffice is configured. See calculation.state. Inspecting formulas alone does not verify cached results. No macros or external workbook references.",
-        "Formula references use local A1 ranges and English functions; named/structured/array formulas are unsupported.",
-        "Ordinary edit only supports simple XLSX workbooks. Unsupported parts, charts, rich text, protected sheets, validation and conditional formatting are rejected by ordinary edit. The explicit preserved-cells profile can retain a narrower validated kind of conditional formatting; it still refuses active protections and charts.",
-        "Edits change existing sheet cells; no row/column insertion, renaming or formula-reference rewriting.",
+        "Formula references use local A1 ranges, including whole columns (B:B) and rows (1:1), and English functions; named/structured/array formulas are unsupported.",
+        "In a workbook with charts, filters, conditional formats, validations, pivot tables or other features of its own program, cell values, formulas and formats can be changed and everything else is kept; layout changes, protected sheets, macros and signed workbooks are refused.",
+        "Edits change cells of existing sheets and add cells beside or below the data. They do not insert rows or columns between existing ones, rename sheets or rewrite existing formula references.",
         "Inspection returns bounded cell text previews, complete counts and an editability report; caches are not returned.",
     ],
 }
@@ -205,6 +213,10 @@ def _text(value, where: str, limit: int = 32767) -> str:
     return value
 
 
+class WorkbookBeyondEditing(ValueError):
+    """The workbook holds more cells than an edit admits. They can still be read."""
+
+
 def _position(value: str) -> tuple[int, int]:
     if not isinstance(value, str) or not (match := _CELL.fullmatch(value)):
         raise ValueError("Cell references must use uppercase A1 notation")
@@ -213,7 +225,7 @@ def _position(value: str) -> tuple[int, int]:
         column = column * 26 + ord(char) - 64
     row = int(match[2])
     if row > MAX_ROWS or column > MAX_COLUMNS:
-        raise ValueError(f"Cell exceeds {MAX_ROWS} rows / {MAX_COLUMNS} columns")
+        raise WorkbookBeyondEditing(f"Cell exceeds {MAX_ROWS} rows / {MAX_COLUMNS} columns")
     return row, column
 
 
@@ -280,7 +292,44 @@ def _is_local_print_area(element, workbook) -> bool:
         return False
 
 
-def _formula(value: str) -> str:
+class UnsupportedFormula(ValueError):
+    """A formula these tools can't take, which may be perfectly right in the workbook."""
+
+
+def local_names(workbook, tables) -> set[str]:
+    """The names formulas may use for cells of this workbook: its defined names and its tables.
+
+    Takes the parsed workbook part and table parts. A name that leads outside the workbook, or
+    that rests on such a name, is left out. Names are casefolded, as formulas ignore their case.
+    """
+    names = {
+        name.casefold()
+        for table in tables
+        for name in (table.get("displayName"), table.get("name"))
+        if name
+    }
+    open_names: dict[str, list[str]] = {}
+    for item in workbook.iterfind("{*}definedNames/{*}definedName"):
+        # One name can have a meaning for the workbook and another for a sheet; all must be local.
+        open_names.setdefault((item.get("name") or "").casefold(), []).append(item.text or "")
+    found = True
+    while found:
+        found = set()
+        for name, meanings in open_names.items():
+            try:
+                for meaning in meanings:
+                    _formula("=" + meaning, names)
+            except ValueError:
+                continue
+            found.add(name)
+        names |= found
+        for name in found:
+            del open_names[name]
+    return names
+
+
+def _formula(value: str, names: Collection[str] = ()) -> str:
+    """Check a formula. names are the names the workbook gives its own cells, from local_names."""
     from openpyxl.formula import Tokenizer
 
     _text(value, "Formula", 8192)
@@ -294,25 +343,69 @@ def _formula(value: str) -> str:
         raise ValueError("Invalid formula syntax") from exc
     for token in tokens:
         if token.type == "ARRAY" or token.subtype == "ROW":
-            raise ValueError("Array formulas are unsupported")
+            raise UnsupportedFormula("Array formulas are unsupported")
         if token.type == "OPERAND" and token.subtype == "RANGE":
             ref = token.value
+            if ref.split("[", 1)[0].casefold() in names:
+                continue  # A name, or a table and the column taken from it: Table[Column].
             if any(char in ref for char in "[]|\\"):
-                raise ValueError(
-                    "External, named and structured formula references are unsupported"
+                raise UnsupportedFormula(
+                    f"Formula operand {token.value!r} refers to a table or to another workbook, "
+                    "which is unsupported here. Name a table's cells by their range. To calculate "
+                    "from another workbook, bring its rows into a sheet of this one with rows_from"
                 )
             if "!" in ref:
                 sheet, ref = ref.rsplit("!", 1)
                 if sheet.startswith("'") and sheet.endswith("'"):
                     sheet = sheet[1:-1].replace("''", "'")
                 _sheet_name(sheet)
-            for cell in ref.split(":"):
-                _position(cell.replace("$", "").upper())
-            if len(ref.split(":")) > 2:
-                raise ValueError("Unsupported formula range")
+                if ref.casefold() in names:
+                    continue  # A name that belongs to one sheet.
+            ends = ref.replace("$", "").upper().split(":")
+            if len(ends) > 2:
+                raise UnsupportedFormula("Unsupported formula range")
+            if len(ends) == 2 and all(end.isascii() and end.isalpha() for end in ends):
+                ends = [end + "1" for end in ends]  # Whole columns, such as B:B or A:D.
+            elif len(ends) == 2 and all(end.isascii() and end.isdigit() for end in ends):
+                ends = ["A" + end for end in ends]  # Whole rows, such as 1:1.
+            for cell in ends:
+                if not _CELL.fullmatch(cell):
+                    raise UnsupportedFormula(
+                        f"Formula operand {token.value!r} is not a cell reference or a name this "
+                        "workbook gives its own cells. A sheet name with spaces or symbols needs single "
+                        "quotes: 'Sheet name'!A1"
+                    )
+                _position(cell)
         if token.type == "OPERAND" and token.subtype == "ERROR":
             raise ValueError("Formula contains an Excel error reference")
     return value
+
+
+def _stored_formula(value: str) -> str:
+    """The formula as an XLSX file stores it.
+
+    Functions newer than Excel 2007 are saved with a prefix that Excel hides (IFS is stored as
+    _xlfn.IFS); without it Excel and LibreOffice both show #NAME?. A sheet name that reads as
+    a number or as a cell (2026, Q1) only works in quotes.
+    """
+    from openpyxl.formula import Tokenizer
+    from xlsxwriter.utility import quote_sheetname
+    from xlsxwriter.worksheet import Worksheet
+
+    tokens = Tokenizer(value)
+    for token in tokens.items:
+        if (
+            token.type == "FUNC"
+            and token.subtype == "OPEN"
+            and not token.value.upper().startswith("_XLFN.")
+        ):
+            # XlsxWriter knows which functions need it. It gets one name at a time, so text
+            # inside a string stays as written.
+            token.value = Worksheet()._prepare_formula(token.value.upper(), True)
+        elif token.type == "OPERAND" and token.subtype == "RANGE" and "!" in token.value:
+            sheet, reference = token.value.rsplit("!", 1)
+            token.value = f"{quote_sheetname(sheet)}!{reference}"
+    return tokens.render()
 
 
 def _format(value) -> dict:
@@ -337,7 +430,7 @@ def _format(value) -> dict:
     return value
 
 
-def _cell(value) -> tuple[object, bool, dict]:
+def _cell(value, names: Collection[str] = ()) -> tuple[object, bool, dict]:
     style = {}
     if isinstance(value, dict):
         _object(value, {"value", "formula", "format"}, "cell")
@@ -345,7 +438,7 @@ def _cell(value) -> tuple[object, bool, dict]:
         if ("value" in value) == ("formula" in value):
             raise ValueError("Cell object requires exactly one of value or formula")
         if "formula" in value:
-            return _formula(value["formula"]), True, style
+            return _stored_formula(_formula(value["formula"], names)), True, style
         value = value["value"]
     if isinstance(value, str):
         _text(value, "Cell value")
@@ -361,6 +454,56 @@ def _cell(value) -> tuple[object, bool, dict]:
         if isinstance(value, int) and abs(value) > 999_999_999_999_999:
             raise ValueError("Integers longer than 15 digits must be supplied as literal strings")
     return value, False, style
+
+
+def _dated(value, number_format: str | None):
+    """Return the date or time that ISO text stands for in a cell that displays dates.
+
+    JSON has no dates, and inspection reports a stored date as ISO text. Kept as text, that
+    would look right while every calculation that uses the cell ignored it.
+    """
+    from openpyxl.styles.numbers import is_date_format
+
+    if (
+        not isinstance(value, str)
+        or not _ISO_MOMENT.fullmatch(value)
+        or not is_date_format(number_format)
+    ):
+        return value
+    try:
+        if "-" not in value:
+            return time.fromisoformat(value)
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return value
+    # Excel counts a day that never existed before this one, so earlier dates are ambiguous.
+    return moment if moment >= datetime(1900, 3, 1) else value
+
+
+def _serial(value, epoch=None):
+    from openpyxl.utils.datetime import WINDOWS_EPOCH, to_excel
+
+    if isinstance(value, (datetime, time)):
+        return to_excel(value, epoch or WINDOWS_EPOCH)
+    return value
+
+
+def shown_moment(value, number_format: str, epoch):
+    """A stored number as the date or time its cell shows, in the form new dates are given in."""
+    from openpyxl.styles.numbers import is_date_format, is_timedelta_format
+    from openpyxl.utils.datetime import from_excel
+
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not is_date_format(number_format)
+        or is_timedelta_format(number_format)
+    ):
+        return value
+    try:
+        return _json_value(from_excel(value, epoch))
+    except (ValueError, OverflowError):
+        return value
 
 
 def _sheet_name(value: str) -> str:
@@ -381,7 +524,7 @@ def _bounded(cells: dict) -> tuple[int, int]:
     max_row = max((r for r, _ in cells), default=0)
     max_col = max((c for _, c in cells), default=0)
     if len(cells) > MAX_CELLS or max_row * max_col > MAX_CELLS:
-        raise ValueError(f"Sheet bounding area exceeds {MAX_CELLS} cells")
+        raise WorkbookBeyondEditing(f"Sheet bounding area exceeds {MAX_CELLS} cells")
     return max_row, max_col
 
 
@@ -604,6 +747,17 @@ def _create_spec(spec: dict) -> list[dict]:
                     "headers": [v for v, _, _ in headers],
                 }
             )
+        headings = {
+            (r1, column)
+            for r1, c1, _, c2 in (table["bounds"] for table in normalized_tables)
+            for column in range(c1, c2 + 1)
+        }
+        cells = {
+            pos: (value, formula, style)
+            if formula or pos in headings
+            else (_serial(_dated(value, style.get("number_format"))), formula, style)
+            for pos, (value, formula, style) in cells.items()
+        }
         # Resolve explicit formula sheet references before creating an output in a later pass.
         result.append(
             {
@@ -619,8 +773,10 @@ def _create_spec(spec: dict) -> list[dict]:
                 "charts": sheet_charts,
                 "chart_column": next_column,
                 "chart_widths": chart_widths,
+                "number_widths": {},
             }
         )
+    _fit_number_columns(result)
     for sheet in result:
         for value, formula, _ in sheet["cells"].values():
             if formula:
@@ -628,6 +784,89 @@ def _create_spec(spec: dict) -> list[dict]:
         _size_merged_rows(sheet)
     _chart_ranges(result)
     return result
+
+
+# The parts of a number format whose characters do not stand for a digit or a date field.
+_FORMAT_LITERAL = re.compile(r'"[^"]*"|\\.|\[[^\]]*\]|_.|\*.')
+_DATE_FIELD = re.compile(r"(?i)am/pm|a/p|y+|m+|d+|h+|s+")
+
+
+def _number_characters(value: float, number_format: str) -> int:
+    """About how many characters Excel shows for a number in a number format."""
+    if number_format.strip().casefold() in {"", "general", "@"}:
+        # Excel rounds the decimals of a General number to the column, but not its whole part.
+        text = charts.general(value)
+        return len(text) if abs(value) < 1e15 and float(value).is_integer() else min(len(text), 11)
+    literals = 0
+
+    def literal(match) -> str:
+        nonlocal literals
+        text = match[0]
+        if text[0] == '"':
+            literals += len(text) - 2
+        elif text.startswith("[$"):
+            literals += len(text[2:-1].split("-")[0])
+        elif text[0] in "\\_":
+            literals += 1
+        elif text[0] == "[" and text[1:-1].lower().strip("hms") == "":
+            literals += 3  # Hours beyond a day.
+            return "h"
+        return ""
+
+    sections = _FORMAT_LITERAL.sub(lambda match: match[0].replace(";", ","), number_format)
+    sections = sections.split(";")
+    own_negative = value < 0 and len(sections) > 1 and sections[1]
+    pattern = _FORMAT_LITERAL.sub(literal, sections[1] if own_negative else sections[0])
+    pattern = pattern.replace("General", "0")
+    if _DATE_FIELD.search(pattern):
+
+        def field(match) -> str:
+            text = match[0].lower()
+            if len(text) >= 4 and text[0] in "md":
+                return "x" * 11  # A full month or day name; "Σεπτεμβρίου" is a long one.
+            return text if len(text) > 1 else text * 2
+
+        return literals + len(_DATE_FIELD.sub(field, pattern))
+    whole, _, decimals = pattern.partition(".")
+    if "%" in pattern:
+        value *= 100
+    digits = max(len(str(int(abs(value)))), whole.count("0"))
+    if re.search(r"[0#?],[0#?]", whole):
+        digits += (digits - 1) // 3
+    others = len(re.sub(r"[0#?,.]", "", pattern))
+    fraction = len(re.sub(r"[^0#?]", "", decimals))
+    return literals + others + digits + (fraction + 1 if fraction else 0) + (value < 0)
+
+
+def _fit_number_columns(sheets: list[dict]) -> None:
+    """Widen columns without a given width so that their numbers and dates can be read.
+
+    Text can run into the next cell or wrap, but Excel shows ### for a number that does not fit.
+    """
+    numbers = [
+        abs(value)
+        for sheet in sheets
+        for value, formula, style in sheet["cells"].values()
+        if not formula and type(value) in (int, float)
+    ]
+    # Results are not known yet. A total of every number is about the largest to expect.
+    largest = min(sum(numbers), 1000 * max(numbers, default=0), 1e15)
+    for sheet in sheets:
+        for (row, column), (value, formula, style) in sheet["cells"].items():
+            if column <= len(sheet["widths"]) or (row, column) in sheet["merges"]:
+                continue
+            number_format = style.get("number_format", "")
+            if formula:
+                if not number_format:
+                    continue
+                value = 10 if "%" in number_format else largest
+            elif type(value) not in (int, float):
+                continue
+            bold = style.get("bold", sheet["header"] and row == 1)
+            size = style.get("font_size", 11) / 11 * (1.1 if bold else 1)
+            width = min(60, math.ceil(_number_characters(value, number_format) * size) + 2)
+            if width > max(DEFAULT_COLUMN_CHARACTERS, sheet["number_widths"].get(column, 0)):
+                sheet["number_widths"][column] = width
 
 
 def _size_merged_rows(sheet: dict) -> None:
@@ -775,7 +1014,7 @@ def _column_pixels(sheet: dict, column: int, digit: float = EXCEL_DIGIT) -> int:
     if width is None and column <= len(sheet["widths"]):
         width = sheet["widths"][column - 1]
     if width is None:
-        width = DEFAULT_COLUMN_CHARACTERS
+        width = sheet["number_widths"].get(column, DEFAULT_COLUMN_CHARACTERS)
     return int(width * (digit + 5) + 0.5) if width < 1 else int(width * digit + 0.5) + 5
 
 
@@ -916,6 +1155,8 @@ def create(spec: dict, output: Path, workspace: Path) -> dict:
                     ws.print_area(page_setup["print_area"])
                 for index, width in enumerate(sheet["widths"]):
                     ws.set_column(index, index, width)
+                for column, width in sheet["number_widths"].items():
+                    ws.set_column(column - 1, column - 1, width)
                 for row, height in sheet["heights"].items():
                     ws.set_row(row - 1, height)
                 if sheet["freeze"]:
@@ -1099,7 +1340,10 @@ def _package(data: bytes, *, preservation_profile: bool = False) -> list[str]:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             infos = archive.infolist()
             if len(infos) > 512 or sum(i.file_size for i in infos) > MAX_ZIP_BYTES:
-                raise ValueError("Workbook exceeds package expansion limit")
+                raise ValueError(
+                    "Workbook exceeds package expansion limit. Its cells can still be read: "
+                    "inspect it with cells set to a sheet's name."
+                )
             if len({i.filename for i in infos}) != len(infos):
                 raise ValueError("Workbook contains duplicate package parts")
             if preservation_profile:
@@ -1120,7 +1364,7 @@ def _package(data: bytes, *, preservation_profile: bool = False) -> list[str]:
                     "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}dxfs"
                 )
                 dxf_count = len(dxfs) if dxfs is not None else 0
-            sheet_count = cell_count = total_area = total_text = 0
+            sheet_count = cell_count = total_area = filled_area = total_text = 0
             merged_area = element_count = 0
             for info in infos:
                 if info.flag_bits & 1:
@@ -1170,7 +1414,7 @@ def _package(data: bytes, *, preservation_profile: bool = False) -> list[str]:
                         blockers.add("Macro-enabled content is unsupported")
                 sheet = bool(re.fullmatch(r"xl/worksheets/sheet[0-9]+\.xml", name))
                 positions = {}
-                extent_row = extent_col = 0
+                extent_row = extent_col = row_number = column_number = 0
                 if sheet:
                     sheet_count += 1
                 for element in root.iter():
@@ -1201,8 +1445,17 @@ def _package(data: bytes, *, preservation_profile: bool = False) -> list[str]:
                                 _formula("=" + element.text)
                             except ValueError:
                                 blockers.add("Workbook contains unsupported formulas")
+                    if sheet and tag == "row":
+                        row_number = int(element.get("r") or row_number + 1)
+                        column_number = 0
                     if sheet and tag == "c":
-                        pos = _position(element.get("r", ""))
+                        # The format lets a writer leave the reference out: the next cell then.
+                        pos = (
+                            _position(element.get("r"))
+                            if element.get("r")
+                            else (row_number, column_number + 1)
+                        )
+                        column_number = pos[1]
                         if pos in positions:
                             raise ValueError("Worksheet contains duplicate cells")
                         positions[pos] = None
@@ -1229,7 +1482,10 @@ def _package(data: bytes, *, preservation_profile: bool = False) -> list[str]:
                 if sheet:
                     max_row, max_col = _bounded(positions)
                     total_area += max(max_row, extent_row) * max(max_col, extent_col)
+                    filled_area += max_row * max_col
                     cell_count += len(positions)
+            if filled_area > MAX_CELLS:
+                raise WorkbookBeyondEditing(f"Workbook holds more than {MAX_CELLS} cells")
             if (
                 not 1 <= sheet_count <= MAX_SHEETS
                 or cell_count > MAX_CELLS
@@ -1417,7 +1673,7 @@ def _inspection(data: bytes, book, blockers: list[str]) -> dict:
     for ws in book.worksheets:
         # Preflight bounded both dimensions and area; iter_rows cannot expand an
         # adversarial A1:XFD1048576 worksheet here.
-        cells, count, formulas = [], 0, 0
+        cells, count, formulas, next_row = [], 0, 0, None
         widths = _stored_column_pixels(ws)
         check_colors = not ws.conditional_formatting
         print_continuations.extend(_printed_table_continuations(ws))
@@ -1452,6 +1708,7 @@ def _inspection(data: bytes, book, blockers: list[str]) -> dict:
                     if len(heading_examples) < 20:
                         heading_examples.append({"sheet": ws.title, "cell": cell.coordinate})
                 if preview_left <= 0 or text_left <= 0:
+                    next_row = next_row or cell.row
                     continue
                 value = _json_value(cell.value)
                 truncated = isinstance(value, str) and len(value) > min(512, text_left)
@@ -1488,6 +1745,8 @@ def _inspection(data: bytes, book, blockers: list[str]) -> dict:
                 "formula_count": formulas,
                 "cells": cells,
                 "cells_truncated": len(cells) < count,
+                # What to pass as cells to read on.
+                **({"next_cells": f"{ws.title}!{next_row}:{ws.max_row}"} if next_row else {}),
                 "tables": [{"name": t.name, "range": t.ref} for t in ws.tables.values()],
                 "charts": sheet_charts.get(ws.title, []),
                 "layout": {
@@ -1512,6 +1771,7 @@ def _inspection(data: bytes, book, blockers: list[str]) -> dict:
         "sheets": sheets,
         "editable": not blockers,
         "edit_blockers": sorted(set(blockers)),
+        **({"editing": cell_editing.CELLS_ONLY} if blockers and _cells_editable(data) else {}),
         "needs_recalculation": bool(formula_count),
         "formula_results": "not_calculated",
         "cached_values": "not_read_or_trusted",
@@ -1519,9 +1779,20 @@ def _inspection(data: bytes, book, blockers: list[str]) -> dict:
     }
 
 
+def _cells_editable(data: bytes) -> bool:
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        return cell_editing.problem(archive.namelist()) is None
+
+
 def inspect(source: Path) -> dict:
+    from .cell_reading import overview
+
     data = _snapshot(source)
-    blockers = _package(data)
+    try:
+        blockers = _package(data)
+    except WorkbookBeyondEditing as exc:
+        # The limits are those of an edit. Reading goes a part at a time and has none on length.
+        return overview(data, str(exc))
     book, notes = _load(data)
     try:
         return {**_inspection(data, book, blockers + notes), "status": "inspected"}
@@ -1604,7 +1875,15 @@ def formula_changes(source: Path, output: Path, calculation: dict) -> dict:
         if previous is None or previous.value is None:
             missing += 1
             continue
-        if previous.data_type == current.data_type and previous.value == current.value:
+        if previous.data_type == current.data_type and (
+            previous.value == current.value
+            # Excel and LibreOffice can differ in the last digit of a number they save.
+            or (
+                type(previous.value) in (int, float)
+                and type(current.value) in (int, float)
+                and math.isclose(previous.value, current.value, rel_tol=1e-12)
+            )
+        ):
             continue
         changed += 1
         if len(examples) < MAX_CHANGE_EXAMPLES:
@@ -1686,6 +1965,132 @@ def _edit_layout(ws, change: dict) -> None:
         ws.page_setup.fitToWidth, ws.page_setup.fitToHeight = setup["fit_to_pages"]
 
 
+def epoch(from_1904: bool):
+    from openpyxl.utils.datetime import MAC_EPOCH, WINDOWS_EPOCH
+
+    return MAC_EPOCH if from_1904 else WINDOWS_EPOCH
+
+
+def wants_calculation(workbook) -> bool:
+    """Whether the workbook has its results worked out again as it opens."""
+    settings = workbook.find("{*}calcPr")
+    return settings is not None and settings.get("fullCalcOnLoad") in ("1", "true")
+
+
+def cell_change(change, names: Collection[str] = ()) -> tuple[object, bool, dict]:
+    """The checked value, whether it is a formula, and the format of one cell's change."""
+    _object(change, {"sheet", "cell", "value", "formula", "format", "format_like"}, "change")
+    _position(change.get("cell"))
+    if "value" in change or "formula" in change:
+        return _cell(
+            {k: v for k, v in change.items() if k not in {"sheet", "cell", "format_like"}}, names
+        )
+    style = _format(change.get("format", {}))
+    if not style and "format_like" not in change:
+        raise ValueError("A formatting-only change requires a nonempty format")
+    return None, False, style
+
+
+def written_cells(changes: list) -> list[tuple[str, str]]:
+    """The (sheet, cell) pairs that checked changes gave a value or a formula."""
+    return [
+        (change["sheet"], change["cell"])
+        for change in cell_ranges.expand(changes, _position, MAX_CELLS)
+        if "cell" in change and ("value" in change or "formula" in change)
+    ]
+
+
+def _feature(blocker: str) -> str | None:
+    """The feature a blocker names, without package parts, which say nothing to a reader."""
+    if not blocker.startswith("Unsupported ") or ": " not in blocker:
+        return None
+    name = blocker.rsplit(": ", 1)[1]
+    return None if "/" in name else name
+
+
+def _edit_in_place(
+    source: Path, data: bytes, expected: str, changes: list, output: Path, blockers: list
+) -> dict:
+    """Change only the cells of a workbook that a resave through openpyxl would damage."""
+    changes_by_cell = cell_ranges.expand(changes, _position, MAX_CELLS)
+    refused = sorted(
+        {
+            str(key)
+            for change in changes_by_cell
+            if isinstance(change, dict) and "cell" not in change
+            for key in change
+            if key != "sheet"
+        }
+    )
+    if refused:
+        features = sorted({name for item in blockers if (name := _feature(item))})
+        raise ValueError(
+            f"Leave {', '.join(refused)} out of the spec and run the edit again. "
+            f"{cell_editing.CELLS_ONLY} Rows written directly below a table join it by "
+            f"themselves. It has: {', '.join(features) or 'features of its own program'}."
+        )
+    result, evidence = cell_editing.edit(data, changes_by_cell, sys.modules[__name__])
+    _package(result)
+    if hashlib.sha256(_snapshot(source)).hexdigest() != expected:
+        raise ValueError("Source is stale: changed during edit")
+    with output.open("xb") as stream:
+        stream.write(result)
+    return {
+        **inspect(output),
+        "status": "edited",
+        "edit_profile": cell_editing.PROFILE,
+        "original_sha256": expected,
+        "changes_applied": len(changes),
+        "formula_count": evidence["formula_count"],
+        "results_kept": evidence["results_kept"],
+        **{
+            key: evidence[key]
+            for key in ("extended_tables", "rows_outside_tables")
+            if evidence[key]
+        },
+        "revision_evidence": {"source_sha256": expected, "cell_edits": evidence["cell_edits"]},
+    }
+
+
+def _extend_tables(book, before: dict) -> tuple[list[dict], list[dict]]:
+    """Take rows written directly below a table into it, as the in-place edit does. The second
+    list names rows of totals that stay outside."""
+    from openpyxl.utils import get_column_letter
+
+    extended, left_out = [], []
+    for ws in book.worksheets:
+
+        def now(row: int, column: int, ws=ws):
+            # Reading ws.cell would create the cell, and with it a longer sheet.
+            cell = ws._cells.get((row, column))
+            return None if cell is None else cell.value
+
+        def held_before(row: int, column: int, ws=ws, now=now):
+            key = (ws.title, row, column)
+            return before[key] if key in before else now(row, column)
+
+        for table in ws.tables.values():
+            if table.totalsRowCount or table.tableType == "queryTable":
+                continue
+            top, left, bottom, right = _range(table.ref)
+            last, total = cell_ranges.rows_joining_table(
+                (left, top, right, bottom),
+                held_before,
+                now,
+                lambda row, column, ws=ws: (ws.title, row, column) in before,
+                sheet=ws.title,
+            )
+            if total:
+                left_out.append(cell_ranges.outside(ws.title, table.name, last + 1))
+            if last > bottom:
+                first = table.ref.partition(":")[0]
+                table.ref = f"{first}:{get_column_letter(right)}{last}"
+                if table.autoFilter:
+                    table.autoFilter.ref = table.ref
+                extended.append({"sheet": ws.title, "table": table.name, "range": table.ref})
+    return extended, left_out
+
+
 def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
     from openpyxl.cell.cell import MergedCell
     from openpyxl.workbook.properties import CalcProperties
@@ -1706,20 +2111,24 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
 
         return preserved_cells.edit(source, data, expected, spec.get("changes"), output)
     blockers = _package(data)
-    if blockers:
-        raise ValueError("Workbook cannot be safely edited: " + "; ".join(blockers[:8]))
     changes = spec.get("changes")
     if not isinstance(changes, list) or not 1 <= len(changes) <= MAX_CELLS:
         raise ValueError("changes must be a nonempty bounded list")
+    looks = {"sheet", "cell", "range", "format", "format_like"}
+    only_looks = all(isinstance(change, dict) and set(change) <= looks for change in changes)
+    if blockers or only_looks:
+        # A change of look keeps every result, which saving through openpyxl would drop.
+        return _edit_in_place(source, data, expected, changes, output, blockers)
     book, notes = _load(data)
     try:
         if notes:
-            raise ValueError("Workbook cannot be safely edited: " + "; ".join(notes))
+            return _edit_in_place(source, data, expected, changes, output, notes)
         names = {s.casefold() for s in book.sheetnames}
         normalized, touched = [], set()
         layouts = {}
         extended_tables = set()
-        for change in changes:
+        extents = {ws.title: (ws.max_row, ws.max_column) for ws in book.worksheets}
+        for change in cell_ranges.expand(changes, _position, MAX_CELLS):
             if isinstance(change, dict) and {
                 "merge_ranges",
                 "row_heights",
@@ -1773,24 +2182,14 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
                 ws.print_area = match["extended_print_area"]
                 extended_tables.add(name)
                 continue
-            _object(change, {"sheet", "cell", "value", "formula", "format"}, "change")
+            value, formula, style = cell_change(change)
             sheet, ref = change.get("sheet"), change.get("cell")
             if not isinstance(sheet, str) or sheet not in book.sheetnames:
                 raise ValueError("Change must name an existing worksheet exactly")
-            _position(ref)
             if (sheet, ref) in touched:
                 raise ValueError("Specify each changed cell once")
             touched.add((sheet, ref))
             style_only = "value" not in change and "formula" not in change
-            if style_only:
-                style = _format(change.get("format", {}))
-                if not style:
-                    raise ValueError("A formatting-only change requires a nonempty format")
-                value, formula = None, False
-            else:
-                value, formula, style = _cell(
-                    {k: v for k, v in change.items() if k not in {"sheet", "cell"}}
-                )
             if formula:
                 _formula_sheets(value, names)
             ws = book[sheet]
@@ -1803,13 +2202,23 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
                     raise ValueError(
                         "Editing table header cells is unsupported; keep table metadata consistent"
                     )
+            if "format_like" in change:
+                cell_ranges.copy_look(cell, change["format_like"], extents[sheet])
             normalized.append((cell, value, formula, style, style_only))
         changed = 0
         examples = []
+        before = {
+            (cell.parent.title, cell.row, cell.column): cell.value
+            for cell, _, _, _, style_only in normalized
+            if not style_only
+        }
         for cell, value, formula, style, style_only in normalized:
             if not style_only:
                 old_value, old_type = cell.value, cell.data_type
                 previous = _evidence_cell(cell) if len(examples) < MAX_CHANGE_EXAMPLES else None
+                # Text already kept in a cell with a date format stays text unless asked.
+                if not formula and (old_type != "s" or "number_format" in style):
+                    value = _dated(value, style.get("number_format", cell.number_format))
                 cell.value = value
                 if isinstance(value, str) and not formula:
                     cell.data_type = "s"
@@ -1825,6 +2234,7 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
                             "current": _evidence_cell(cell),
                         }
                     )
+        grown, left_out = _extend_tables(book, before)
         for name, layout in layouts.items():
             _edit_layout(book[name], layout)
         if sum(ws.max_row * ws.max_column for ws in book.worksheets) > MAX_CELLS:
@@ -1853,6 +2263,8 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
         "status": "edited",
         "original_sha256": expected,
         "changes_applied": len(changes),
+        **({"extended_tables": grown} if grown else {}),
+        **({"rows_outside_tables": left_out} if left_out else {}),
         "revision_evidence": {
             "source_sha256": expected,
             "cell_edits": {

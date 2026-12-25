@@ -1909,15 +1909,19 @@ _APPROVAL_FIXED_ROWS = 6
 def _approval_body_budget(screen_rows: int) -> int:
     """Body lines that still leave the ``[y]/[a]/[n]`` legend on screen.
 
-    The modal deliberately does not scroll, so any row past the window height is
-    simply unreachable — and the legend sits at the BOTTOM. Without a budget a
+    Only the body can be paged through, and the legend sits at the BOTTOM. Without a budget a
     long command silently pushes it out and the user is asked to consent to
     something with no visible way to answer.
     """
     return max(2, int(screen_rows) - 4 - _FRAME_COLS - _APPROVAL_FIXED_ROWS)
 
 
-def _elide_middle(lines: list[str], budget: int) -> list[str]:
+def _approval_page_size(budget: int) -> int:
+    """How many lines of a request one page shows; the rest says what lies above and below."""
+    return budget - 2 if budget > 3 else budget
+
+
+def _elide_middle(lines: list[str], budget: int, *, hint: str = "") -> list[str]:
     """Trim ``lines`` to ``budget`` rows, dropping the MIDDLE and saying so.
 
     Both ends are kept on purpose: this renders shell commands for a consent
@@ -1933,7 +1937,7 @@ def _elide_middle(lines: list[str], budget: int) -> list[str]:
     head = budget // 2
     tail = budget - 1 - head
     kept_tail = lines[len(lines) - tail :] if tail > 0 else []
-    return [*lines[:head], f"… {hidden} more lines hidden …", *kept_tail]
+    return [*lines[:head], f"… {hidden} more lines hidden{hint} …", *kept_tail]
 
 
 def _approval_is_destructive(kind: str, command: str) -> bool:
@@ -1950,14 +1954,38 @@ def _approval_can_be_remembered(request: Any) -> bool:
     return approval_session_scope_for_request(request).supported
 
 
+def _approval_body(request: Any, inner: int, folder: str) -> tuple[list[str], list[str]]:
+    """What is being consented to and the reason, wrapped to ``inner`` columns."""
+    command = str(getattr(request, "command", "") or "")
+    files = list(getattr(request, "files", []) or [])
+    preview = str(getattr(request, "preview", "") or "")
+    # Without a command or files the preview is the only exact description there is.
+    target = command or ", ".join(files)
+    title = approval_title(str(getattr(request, "kind", "") or ""), files=files, preview=preview)
+    rows = [target] if target else redact_secrets(preview).splitlines() or [title]
+    reason = approval_reason_text(getattr(request, "reason", ""))
+    reason_lines = _wrap_line(reason, inner) if reason else []
+    if folder:
+        # The end of a path is what tells two projects apart.
+        place = f"in {folder}"
+        reason_lines.insert(0, place if len(place) <= inner else f"…{place[-(inner - 1) :]}")
+    return [line for row in rows for line in _wrap_line(row, inner)], reason_lines
+
+
 def _render_approval_rows(
-    request: Any, width: int, *, max_body_lines: int | None = None, folder: str = ""
+    request: Any,
+    width: int,
+    *,
+    max_body_lines: int | None = None,
+    folder: str = "",
+    first_line: int | None = None,
 ) -> list[list[tuple[str, str]]]:
     """Render the approval modal body: a headline (amber, red if destructive), the
     target command/files (bright), the reason (dim), and the colour-coded keys.
 
     ``max_body_lines`` bounds the target/reason block so the key legend below it
-    stays inside the (unscrollable) modal; see :func:`_approval_body_budget`.
+    stays inside the modal; see :func:`_approval_body_budget`. What doesn't fit is reached
+    with the page keys: ``first_line`` is where the page starts, ``None`` before any was pressed.
     ``None`` leaves the body unbounded. ``folder`` is the project the chat works in, so a
     card says where the action happens.
     """
@@ -1965,13 +1993,10 @@ def _render_approval_rows(
     kind = str(getattr(request, "kind", "") or "")
     command = str(getattr(request, "command", "") or "")
     files = list(getattr(request, "files", []) or [])
-    reason = approval_reason_text(getattr(request, "reason", ""))
     preview = str(getattr(request, "preview", "") or "")
     title = approval_title(kind, files=files, preview=preview)
-    # Without a command or files the preview is the only exact description there is.
-    target = command or ", ".join(files)
-    target_rows = [target] if target else redact_secrets(preview).splitlines() or [title]
-    danger = _approval_is_destructive(kind, command)
+    metadata = getattr(request, "metadata", None) or {}
+    danger = bool(metadata.get("deletes")) or _approval_is_destructive(kind, command)
 
     base = "class:tui.approve"
     head_style = "class:tui.approve.head.danger" if danger else "class:tui.approve.head"
@@ -1985,23 +2010,32 @@ def _render_approval_rows(
     head = f"⚠ {title}"
     out.append(_pad([(base, " " * indent), (head_style, head)], indent + len(head)))
     out.append([(base, " " * width)])
-    target_lines = [line for row in target_rows for line in _wrap_line(row, inner)]
-    reason_lines = _wrap_line(reason, inner) if reason else []
-    if folder:
-        # The end of a path is what tells two projects apart.
-        place = f"in {folder}"
-        reason_lines.insert(0, place if len(place) <= inner else f"…{place[-(inner - 1) :]}")
-    if max_body_lines is not None:
+    target_lines, reason_lines = _approval_body(request, inner, folder)
+    fits = max_body_lines is None or len(target_lines) + len(reason_lines) <= max_body_lines
+    above: list[str] = []
+    below: list[str] = []
+    if not fits and first_line is not None:
+        size = _approval_page_size(max_body_lines)
+        split, last = len(target_lines), first_line + size
+        rest = max(0, split + len(reason_lines) - last)
+        if size < max_body_lines:
+            above, below = [f"↑ {first_line} lines above"], [f"↓ {rest} lines below"]
+        reason_lines = reason_lines[max(0, first_line - split) : max(0, last - split)]
+        target_lines = target_lines[first_line:last]
+    elif not fits:
         # The target is what is being consented to, so it keeps the lion's share;
         # the reason is capped at a third and elided first.
         if reason_lines:
-            reason_lines = _elide_middle(reason_lines, max(1, max_body_lines // 3))
-        target_lines = _elide_middle(target_lines, max(1, max_body_lines - len(reason_lines)))
-    for chunk in target_lines:
+            reason_lines = _elide_middle(
+                reason_lines, max(1, max_body_lines // 3), hint=", PgDn shows them"
+            )
+        room = max(1, max_body_lines - len(reason_lines))
+        target_lines = _elide_middle(target_lines, room, hint=", PgDn shows them")
+    for chunk in (*above, *target_lines):
         out.append(
             _pad([(base, " " * indent), ("class:tui.approve.target", chunk)], indent + len(chunk))
         )
-    for chunk in reason_lines:
+    for chunk in (*reason_lines, *below):
         out.append(
             _pad([(base, " " * indent), ("class:tui.approve.reason", chunk)], indent + len(chunk))
         )
@@ -2584,6 +2618,7 @@ def run_tui(
         approval_box["event"] = event
         approval_box["decision"] = None
         approval_box["request"] = request  # drives the approval Float
+        approval_box["first_line"] = None
         _safe_invalidate()
         # Bounded wait so the worker leaves event.wait() if the app is torn down
         # (EOF/exception) before the user (or the exit hook) resolves it.
@@ -5956,6 +5991,7 @@ def run_tui(
             _approval_content_width_for(_current_width()),
             max_body_lines=_approval_body_budget(_current_rows()),
             folder=_approval_folder(),
+            first_line=approval_box.get("first_line"),
         )
         fragments: list[tuple[str, str]] = []
         for index, row in enumerate(rows):
@@ -6790,6 +6826,28 @@ def run_tui(
             return
         _press_decision_key(event, lambda: _resolve_approval(allow=True, always=True))
 
+    _approval_in_front = (
+        _approval_pending
+        & ~_help_open
+        & ~_picker_open
+        & ~_editor_open
+        & ~_completing
+        & ~_config_open
+    )
+
+    @kb.add("pageup", filter=_approval_in_front, eager=True)
+    @kb.add("pagedown", filter=_approval_in_front, eager=True)
+    def _approval_page(event: Any) -> None:
+        first = approval_box.get("first_line")
+        page = _approval_page_size(_approval_body_budget(_current_rows()))
+        inner = max(8, max(20, _approval_content_width_for(_current_width())) - 4)
+        lines = sum(map(len, _approval_body(approval_box["request"], inner, _approval_folder())))
+        move = page if event.key_sequence[0].key == Keys.PageDown else -page
+        approval_box["first_line"] = (
+            0 if first is None else max(0, min(max(0, lines - page), first + move))
+        )
+        event.app.invalidate()
+
     @kb.add("enter", filter=_approval_pending, eager=True)
     def _approval_enter(event: Any) -> None:
         # "y" then Enter confirms at once. On its own Enter decides nothing, and it must not
@@ -6823,12 +6881,7 @@ def run_tui(
     # panel, menu or editor in front of the card closes first.
     @kb.add(
         "escape",
-        filter=_approval_pending
-        & ~_help_open
-        & ~_picker_open
-        & ~_editor_open
-        & ~_completing
-        & ~_config_open,
+        filter=_approval_in_front,
         eager=False,
     )
     def _approve_no_escape(event: Any) -> None:

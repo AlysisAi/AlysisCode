@@ -1278,7 +1278,13 @@ class SubagentLauncher:
         This is configuration/credential resolution only, with no model calls.
         """
         from ..config import _is_profile_scoped_api_key_source, resolve_api_key
-        from ..profiles import get_active_profile, get_profile, set_active_profile
+        from ..profiles import (
+            get_active_profile,
+            get_profile,
+            resolve_effective_base_url,
+            set_active_profile,
+        )
+        from ..provider_url import is_loopback_endpoint
 
         child_cfg = cfg.model_copy(deep=True)
         child_api_key = str(api_key or "").strip() or None
@@ -1304,7 +1310,12 @@ class SubagentLauncher:
                 child_api_key = None
                 if not child_profile.auth_provider:
                     resolved = resolve_api_key(child_cfg)
-                    if not resolved.key or not _is_profile_scoped_api_key_source(resolved.source):
+                    keyless_local = not resolved.key and is_loopback_endpoint(
+                        child_profile.base_url
+                    )
+                    if not keyless_local and (
+                        not resolved.key or not _is_profile_scoped_api_key_source(resolved.source)
+                    ):
                         raise ConfigError(
                             f"Subagent profile '{child_profile.name}' needs its own stored key "
                             "or profile-scoped API-key environment variable; parent and legacy "
@@ -1312,7 +1323,14 @@ class SubagentLauncher:
                         )
                     child_api_key = resolved.key
         active_child_profile = get_active_profile(child_cfg)
-        if not child_api_key and not active_child_profile.auth_provider:
+        # A local runtime takes requests without a key, for a child as for its parent.
+        if (
+            not child_api_key
+            and not active_child_profile.auth_provider
+            and not is_loopback_endpoint(
+                resolve_effective_base_url(cfg=child_cfg, profile=active_child_profile)
+            )
+        ):
             raise ConfigError(
                 f"Subagent profile '{active_child_profile.name}' needs an API key "
                 "or provider authentication."

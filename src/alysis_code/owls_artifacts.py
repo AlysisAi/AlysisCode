@@ -891,7 +891,7 @@ def _document(spec: dict, suffix: str) -> tuple[Callable[[Path], None], Callable
         from docx import Document
         from docx.table import Table
 
-        from .office.word import add_table
+        from .office.word import add_table, set_text_direction
 
         blocks = _word_blocks(text)
 
@@ -914,6 +914,7 @@ def _document(spec: dict, suffix: str) -> tuple[Callable[[Path], None], Callable
                     for row, values in zip(table.rows, block, strict=True):
                         for cell, value in zip(row.cells, values, strict=True):
                             fill(cell.paragraphs[0], value)
+            set_text_direction(doc)
             doc.save(path)
 
         def read(paragraph) -> _WordLine:
@@ -957,7 +958,9 @@ def _document(spec: dict, suffix: str) -> tuple[Callable[[Path], None], Callable
     def verify(path: Path) -> dict:
         import pypdfium2
 
-        with closing(pypdfium2.PdfDocument(path)) as pdf:
+        from .documents import PDFIUM_LOCK
+
+        with PDFIUM_LOCK, closing(pypdfium2.PdfDocument(path)) as pdf:
             if not len(pdf):
                 raise OutputError("The PDF has no readable pages.")
             # The generated page number sits below the body at y=30. It

@@ -10,6 +10,7 @@ import typer
 from rich.text import Text
 
 from ...agent.llm_calls import _request_messages_with_volatile_suffix
+from ...agent.plan_wiring import plan_after_compaction
 from ...config import AppConfig, ConfigError
 from ...llm.base import effective_tools_for_client
 from ...personas import is_persona_name, normalize_persona, persona_modes_enabled
@@ -667,6 +668,7 @@ def _handle_chat_command(
                 if read_ledger is not None:
                     read_ledger.reset()
         if changed:
+            plan_after_compaction(session)
             invalidate_request_context = getattr(session, "invalidate_request_context", None)
             if callable(invalidate_request_context):
                 invalidate_request_context(reason="manual_compaction")

@@ -16,6 +16,7 @@ from ..mcp import github_policy_json
 from ..mcp.github_policy_json import arguments as github_policy_arguments
 from ..provider_telemetry import ProviderCallTelemetryRecorder
 from ..request_estimation import estimate_provider_payload_tokens
+from ..unicode_text import well_formed_json
 from ..web_search_adapters import ANTHROPIC_MESSAGES_ADAPTER, AUTO_WEB_SEARCH_ADAPTER
 from .base import (
     input_token_count_request,
@@ -59,20 +60,28 @@ from .protocols import reasoning_trace_callback
 from .provider_limits import (
     DEFAULT_PROVIDER_CONCURRENCY_CAPS,
     ProviderRetrySettings,
+    StreamedOutput,
     best_effort_provider_key,
-    mark_provider_call_non_retryable,
     run_provider_limited_call,
 )
 from .rate_limit_metadata import provider_error_detail
+from .request_headers import sendable_headers
 from .request_plan import LLMRequestPlan, RequestCachePlan, WireRequestDiagnostics
 from .request_shape import build_request_shape_report
-from .streaming import SSEFrame, WatchedStreamLines, iter_sse_frames, parse_sse_json_frame
+from .streaming import (
+    SSEFrame,
+    WatchedStreamLines,
+    iter_response_lines,
+    iter_sse_frames,
+    parse_sse_json_frame,
+)
 from .temperature_compat import documented_temperature_omit_reason
 from .tool_call_ids import ANTHROPIC_TOOL_CALL_IDS, RequestToolCallIds
 from .types import (
     InputTokenCount,
     LLMEmptyResponseError,
     LLMError,
+    LLMMalformedReplyError,
     LLMOutputLimitError,
     LLMResponse,
     LLMStreamInterruptedError,
@@ -350,7 +359,7 @@ def _anthropic_thinking_plan(
 
 
 def _headers_with_default_accept_encoding(headers: dict[str, str]) -> dict[str, str]:
-    request_headers = dict(headers)
+    request_headers = sendable_headers(headers)
     if not any(key.lower() == "accept-encoding" for key in request_headers):
         request_headers["accept-encoding"] = _DEFAULT_ACCEPT_ENCODING
     return request_headers
@@ -1538,7 +1547,8 @@ class _AnthropicStreamAccumulator:
             self._handle_content_block_stop({"index": index})
         if self.unparsed_tool_inputs and not anthropic_reply_hit_output_limit(self.message):
             index, message = min(self.unparsed_tool_inputs.items())
-            raise LLMError(
+            # The reply can't be used and nothing in it ran, so it is asked for again.
+            raise LLMMalformedReplyError(
                 "Anthropic Messages stream emitted malformed tool input JSON "
                 f"for content block {index}: {message}"
             )
@@ -1808,7 +1818,9 @@ class AnthropicMessagesClient:
                 with provider_httpx_client(
                     timeout=self.timeout_s, transport=self._transport
                 ) as client:
-                    response = client.post(url, headers=self._headers(), json=payload)
+                    response = client.post(
+                        url, headers=self._headers(), json=well_formed_json(payload)
+                    )
             except httpx.HTTPError as exc:
                 raise LLMError(
                     "Anthropic input token count request failed: "
@@ -2118,36 +2130,16 @@ class AnthropicMessagesClient:
         )
         telemetry_on_text_delta = telemetry.wrap_text_delta(on_text_delta)
         telemetry_on_reasoning_delta = telemetry.wrap_reasoning_delta(on_reasoning_delta)
-        public_output_emitted = False
+        output = StreamedOutput(on_text_delta)
 
         def _tracked_text_delta(delta: str) -> None:
-            nonlocal public_output_emitted
-            if delta:
-                public_output_emitted = True
-            if telemetry_on_text_delta is not None:
-                telemetry_on_text_delta(delta)
+            output.emit(telemetry_on_text_delta, delta)
 
         def _tracked_reasoning_delta(delta: str) -> None:
-            nonlocal public_output_emitted
-            if delta:
-                public_output_emitted = True
-            if telemetry_on_reasoning_delta is not None:
-                telemetry_on_reasoning_delta(delta)
-
-        # As for the other protocols: a surface that can erase a reply it was already showing
-        # (the delta callback's stream_restart channel) lets a broken-off reply be asked again
-        # after output reached it. The partial reply is erased right before the retry.
-        restart_surface = getattr(on_text_delta, "stream_restart", None)
-        surface_can_reset = callable(restart_surface)
+            output.emit(telemetry_on_reasoning_delta, delta)
 
         def _on_provider_retry(attempt: int, reason: str, wait_seconds: float) -> None:
-            nonlocal public_output_emitted
-            if public_output_emitted and surface_can_reset:
-                public_output_emitted = False
-                try:
-                    restart_surface()
-                except Exception:  # noqa: BLE001 - rendering must not change the retry
-                    _LOGGER.debug("stream_restart_hook_failed", exc_info=True)
+            output.erase_before_retry()
             telemetry.on_retry(attempt, reason, wait_seconds)
 
         def _activate_reasoning_summary_fallback(
@@ -2225,7 +2217,7 @@ class AnthropicMessagesClient:
                                 url=url,
                                 stream=True,
                                 headers=self._headers(),
-                                json=request_payload,
+                                json=well_formed_json(request_payload),
                             ) as response:
                                 if response.status_code >= 400:
                                     response.read()
@@ -2375,7 +2367,7 @@ class AnthropicMessagesClient:
                             method="POST",
                             url=url,
                             headers=self._headers(),
-                            json=request_payload,
+                            json=well_formed_json(request_payload),
                         )
                         if response.status_code < 400:
                             break
@@ -2491,20 +2483,20 @@ class AnthropicMessagesClient:
                 err = LLMError(
                     f"Anthropic Messages decompression failed: {sanitize_error_text_for_output(e)}"
                 )
-                if stream and public_output_emitted and not surface_can_reset:
-                    mark_provider_call_non_retryable(err)
+                if stream:
+                    output.settle_failure(err)
                 raise err from e
             except Exception as e:  # noqa: BLE001
                 raise_if_cancelled(cancellation_token)
                 if isinstance(e, LLMError):
-                    if stream and public_output_emitted and not surface_can_reset:
-                        mark_provider_call_non_retryable(e)
+                    if stream:
+                        output.settle_failure(e)
                     raise
                 err = LLMError(
                     f"Anthropic Messages request failed: {sanitize_error_text_for_output(e)}"
                 )
-                if stream and public_output_emitted and not surface_can_reset:
-                    mark_provider_call_non_retryable(err)
+                if stream:
+                    output.settle_failure(err)
                 raise err from e
             if response.status_code >= 400:
                 raise self._llm_error_from_response(response)
@@ -2566,7 +2558,7 @@ class AnthropicMessagesClient:
             on_reasoning_delta=on_reasoning_delta,
             reasoning_is_summary=reasoning_is_summary,
         )
-        lines = WatchedStreamLines(response.iter_lines())
+        lines = WatchedStreamLines(iter_response_lines(response))
         for frame in iter_sse_frames(lines):
             raw_event = parse_sse_json_frame(frame, stream_name="Anthropic Messages stream")
             if github_policy_json.active():
@@ -2623,7 +2615,10 @@ class AnthropicMessagesClient:
 
         stop_reason = str(data.get("stop_reason") or "").strip()
         if stop_reason == "refusal":
-            raise LLMError("Anthropic Messages refusal")
+            raise LLMError(
+                "Anthropic Messages refusal: the model declined to answer this request. "
+                "Rephrase it, or choose another model."
+            )
 
         for block in content:
             if isinstance(block, dict) and str(block.get("type") or "") == "refusal":

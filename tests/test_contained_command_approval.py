@@ -87,6 +87,7 @@ def harness(tmp_path, monkeypatch):
     root = tmp_path / "project"
     root.mkdir()
     monkeypatch.setenv("ALYSIS_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("ALYSIS_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("ALYSIS_MEMORY_HOME", str(tmp_path / "memory"))
     monkeypatch.setenv("ALYSIS_TERMINAL_OWNERSHIP_DIR", str(tmp_path / "terminal"))
     monkeypatch.setattr("alysis_code.agent.tools_assembly.sys.platform", "darwin")
@@ -444,6 +445,7 @@ def verify_harness(tmp_path, monkeypatch):
     root = tmp_path / "project"
     root.mkdir()
     monkeypatch.setenv("ALYSIS_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("ALYSIS_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("ALYSIS_MEMORY_HOME", str(tmp_path / "memory"))
     monkeypatch.setenv("ALYSIS_TERMINAL_OWNERSHIP_DIR", str(tmp_path / "terminal"))
     monkeypatch.setattr("alysis_code.command_review_rules.host_dialect", lambda: "posix")

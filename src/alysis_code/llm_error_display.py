@@ -7,12 +7,19 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .error_text import sanitize_error_text_for_output
-from .failure_category import is_provider_billing_error
+from .failure_category import is_context_window_exceeded_error, is_provider_billing_error
 from .llm.rate_limit_metadata import provider_error_detail, requires_provider_billing
+from .llm.types import LLMMalformedReplyError, LLMStreamInterruptedError
+from .transport_retry import is_connection_drop_message
 
 _BILLING_GUIDANCE = (
     "The model provider requires credits or an active plan for this connection. "
     "Check the balance and subscription for the configured key, or choose another model."
+)
+_CONTEXT_GUIDANCE = (
+    "This request is longer than the selected model can read at once. "
+    "Send a shorter message, put long text in a file and ask about the file, "
+    "start a new chat, or choose a model with a larger context window."
 )
 # A wait longer than this is worth a clock time instead of "wait a moment".
 _LONG_WAIT_SECONDS = 120
@@ -62,6 +69,14 @@ _TOOL_TRANSCRIPT_SIGNAL_GROUPS = (
 )
 
 
+# The error page of a proxy, gateway or web server that stands where the model should answer.
+_WEB_PAGE = re.compile(r"\s*(?:<!doctype\s+html|<html|<head|<body|<\?xml)\b", re.IGNORECASE)
+
+_OS_ERROR_CODE = re.compile(r"\[(?:winerror|errno)\s+(-?\d+)\]", re.IGNORECASE)
+# Refused, unreachable, timed out while connecting, and unknown host.
+_UNREACHABLE_CODES = frozenset({10051, 10060, 10061, 10065, 11001, 11002, 11004})
+
+
 @dataclass(frozen=True)
 class LLMErrorDisplay:
     title: str
@@ -108,9 +123,12 @@ def friendly_llm_error_message(error: Any) -> str:
         )
     ):
         return _BILLING_GUIDANCE
+    if status not in {401, 403} and is_context_window_exceeded_error(error):
+        return _CONTEXT_GUIDANCE
     lowered = f"{text}\n{detail}".casefold()
     url = _first_url(detail)
     url_suffix = f" See: {url}" if url else ""
+    status_suffix = f" ({status})" if status is not None else ""
 
     if status is not None and status >= 500:
         # The provider was reached and failed on its side. Its words ("upstream connection
@@ -123,9 +141,18 @@ def friendly_llm_error_message(error: Any) -> str:
 
     # A 403 also refuses a region, a model or a plan. It is the key's only when the provider says
     # so or gives no reason at all.
-    if status == 401 or (status == 403 and not detail) or _looks_like_auth_error(lowered):
-        status_suffix = f" ({status})" if status is not None else ""
+    if (
+        status == 401
+        or (status == 403 and not detail)
+        or _looks_like_auth_error(detail.casefold() if status == 403 else lowered)
+    ):
         return f"Your API key was rejected{status_suffix}. Update it with /config.{url_suffix}"
+
+    if status is None and "certificate verify failed" in lowered:
+        return (
+            "The secure connection to the model provider could not be verified. A proxy, VPN or "
+            "antivirus on this network may be replacing its certificate."
+        )
 
     if status is None and _looks_like_connection_error(error, lowered):
         host = _provider_host_from_error(error) or _provider_host_from_text(text)
@@ -141,8 +168,19 @@ def friendly_llm_error_message(error: Any) -> str:
             "Check the base URL/network, or increase the model timeout in /config."
         )
 
+    if any(isinstance(exc, LLMMalformedReplyError) for exc in _exception_chain(error)):
+        return (
+            "The model's answer could not be read, also after asking for it again. "
+            "Try again, or choose another model."
+        )
+
+    if status is None and _looks_like_interrupted_reply(error, text):
+        return (
+            "The connection to the model provider ended before the answer was complete. "
+            "Check your network and try again."
+        )
+
     if "tool_choice" in lowered:
-        status_suffix = f" ({status})" if status is not None else ""
         return (
             f"The provider rejected the tool_choice parameter{status_suffix}. "
             "Use a tool-compatible model/provider, or retry with provider compatibility enabled."
@@ -150,7 +188,6 @@ def friendly_llm_error_message(error: Any) -> str:
 
     unsupported_model = _unsupported_model_name(detail) or _unsupported_model_name(text)
     if unsupported_model:
-        status_suffix = f" ({status})" if status is not None else ""
         return (
             f"The provider rejected model '{unsupported_model}' for this request"
             f"{status_suffix}. Check the model id or provider profile in /config."
@@ -181,6 +218,8 @@ def friendly_llm_error_message(error: Any) -> str:
 def classify_llm_error_display(text: str) -> LLMErrorDisplay:
     if text == _BILLING_GUIDANCE:
         return LLMErrorDisplay(title="Model Account", guidance_lines=())
+    if text == _CONTEXT_GUIDANCE or is_context_window_exceeded_error(text):
+        return LLMErrorDisplay(title="Request Too Long", guidance_lines=())
     # Transcript integrity errors often arrive inside a generic "LLM error 400" wrapper,
     # so classify them before broader network/model guidance.
     if is_tool_transcript_error(text):
@@ -245,7 +284,7 @@ def _provider_error_detail(text: str) -> str:
 
 
 def _is_web_page(detail: str) -> bool:
-    return re.match(r"<(?:!doctype html|html|head|body)\b", detail, re.IGNORECASE) is not None
+    return _WEB_PAGE.match(detail) is not None
 
 
 def _single_line(text: str) -> str:
@@ -282,6 +321,9 @@ def _looks_like_connection_error(error: Any, lowered: str) -> bool:
         type_name = type(exc).__name__.casefold()
         if type_name in {"connecterror", "connecttimeout"}:
             return True
+    # Windows words these in its own language; the number is the same everywhere.
+    if any(int(code) in _UNREACHABLE_CODES for code in _OS_ERROR_CODE.findall(lowered)):
+        return True
     return any(
         token in lowered
         for token in (
@@ -290,10 +332,22 @@ def _looks_like_connection_error(error: Any, lowered: str) -> bool:
             "connect timeout",
             "connecttimeout",
             "dns",
+            "getaddrinfo failed",
+            "name or service not known",
             "name resolution",
             "network is unreachable",
+            "no route to host",
+            "nodename nor servname",
             "temporary failure in name resolution",
         )
+    )
+
+
+def _looks_like_interrupted_reply(error: Any, text: str) -> bool:
+    return (
+        any(isinstance(exc, LLMStreamInterruptedError) for exc in _exception_chain(error))
+        or is_connection_drop_message(text)
+        or "stream truncated" in text.casefold()
     )
 
 

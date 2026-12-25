@@ -221,9 +221,11 @@ def test_a_request_never_passes_a_declared_tool_limit(limit: int) -> None:
         tools["tool_search"].run({"query": query, "limit": SEARCH_RESULT_MAX_TOOLS})
         # A turn may still add its own tools on top of what search loaded.
         assert sent() + TURN_ADDED_MAX_TOOLS <= limit
-    # Only the latest result's schemas stay loaded: the browser's, which wait behind search.
+    # Every tool of the latest result is loaded: the browser's, which wait behind search.
     loaded = [n for n, t in tools.items() if t.metadata.get("schema_loaded")]
-    assert loaded and all(name.startswith("mcp__browser__") for name in loaded)
+    waiting = [n for n in tools if n.startswith("mcp__browser__") and not model_visible(tools[n])]
+    assert any(name.startswith("mcp__browser__") for name in loaded)
+    assert not waiting or all(name.startswith("mcp__browser__") for name in loaded)
     assert len(loaded) <= SEARCH_RESULT_MAX_TOOLS
 
 
@@ -327,7 +329,7 @@ def test_default_owl_discovers_optional_tools_and_keeps_team_actions_up_front():
     assert all(model_visible(tools[name]) for name in names)
     assert tools[names[0]].metadata["host_mcp_tool"] == "tool_39"
     search.run({"names": ["mcp__agents__tool_38"]})
-    assert all(not model_visible(tools[name]) for name in names)
+    assert all(model_visible(tools[name]) for name in names)
     # Every name from the original catalog is either immediately callable or
     # discoverable with the same handler, even after cycling through pages.
     for name in before:

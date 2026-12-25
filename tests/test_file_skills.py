@@ -607,7 +607,10 @@ def test_filesystem_list_move_conflict_and_verify(tmp_path):
 
 @pytest.mark.parametrize("mode", ["readonly", "review", "auto", "fullaccess"])
 @pytest.mark.parametrize("path_kind", ["absolute", "tilde", "traversal", "symlink"])
-def test_fs_reads_do_not_expand_root_in_any_mode(tmp_path, mode, path_kind):
+def test_fs_reads_leave_the_root_only_with_full_access(tmp_path, mode, path_kind):
+    # The owner decided on 24 December 2026 that with Full access, where commands reach the whole
+    # computer, the file tools do too. "~/" stays a folder name: only a shell expands it.
+    reached = mode == "fullaccess" and path_kind != "tilde"
     root = tmp_path / "workspace"
     root.mkdir()
     source = tmp_path / "private.txt"
@@ -626,8 +629,8 @@ def test_fs_reads_do_not_expand_root_in_any_mode(tmp_path, mode, path_kind):
     )
     try:
         assert session.run_turn(f"Read only {paths[path_kind]}.") == 0
-        assert "error" in results(client)[0]
-        assert "OUTSIDE_CONTENT_CANARY" not in json.dumps(client.requests)
+        assert ("error" in results(client)[0]) is not reached
+        assert ("OUTSIDE_CONTENT_CANARY" in json.dumps(client.requests)) is reached
         assert not surface.approvals and host == []
     finally:
         session.close()

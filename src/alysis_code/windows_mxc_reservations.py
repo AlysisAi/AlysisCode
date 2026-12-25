@@ -1,4 +1,4 @@
-"""Taking back the names a background command reserved in a project.
+"""Taking back the names a command reserved in a project.
 
 The Windows sandbox can protect only a name that exists, so an empty entry is
 made for every protected name a project does not have (``AGENTS.md``, ``.git``,
@@ -17,6 +17,11 @@ record that can be renamed belongs to a command that has ended, or to an
 engine process that is gone. When no record in a project is held any more,
 every recorded entry that is still the empty object that was made is removed.
 
+A foreground command removes its entries itself, but an app that stops a task may
+end the engine before it gets there. It therefore leaves the same kind of
+record while it runs, and the next engine takes the entries back
+(``take_back_after_ended_engines``).
+
 Everything here runs while the caller holds the project's lease
 (``GitLease``), the mutex every command takes before it makes or removes
 entries, so no command is starting or ending in the project meanwhile.
@@ -28,6 +33,8 @@ import hashlib
 import json
 import os
 import secrets
+import stat
+import time
 from pathlib import Path
 
 from .config import ConfigError
@@ -46,9 +53,9 @@ def records_folder(workspace: Path) -> Path:
 
 
 class BackgroundRecord:
-    """The entries one running background command made in one project."""
+    """The entries one running command made in one project."""
 
-    def __init__(self, workspace: Path, entries: list[_Entry]) -> None:
+    def __init__(self, workspace: Path, entries: list[_Entry], *, durable: bool = True) -> None:
         self.workspace = workspace
         folder = records_folder(workspace)
         folder.mkdir(parents=True, exist_ok=True)
@@ -57,7 +64,8 @@ class BackgroundRecord:
         self._handle: int | None = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         try:
             os.write(self._handle, _encode(workspace, entries))
-            os.fsync(self._handle)
+            if durable:
+                os.fsync(self._handle)
         except BaseException:
             # A record that may be incomplete must not be acted on later.
             self.discard()
@@ -79,6 +87,36 @@ class BackgroundRecord:
             self.path.unlink()
         except OSError:
             pass
+
+
+class ForegroundRecords:
+    """The records of one command that the engine waits for.
+
+    Not flushed to the disk: they are for an engine that is ended, not for a
+    computer that loses power, and every command writes them.
+    """
+
+    def __init__(self, workspaces: list[Path]) -> None:
+        self.workspaces = workspaces
+        self._records: list[BackgroundRecord] = []
+
+    def remember(self, entries: list[_Entry]) -> None:
+        """Called with the entries as soon as they are made. Never fails the command."""
+        for workspace, made in by_project(self.workspaces, entries).items():
+            if made:
+                try:
+                    self._records.append(BackgroundRecord(workspace, made, durable=False))
+                except (OSError, ConfigError):
+                    pass
+
+    def close(self, busy: list[_Entry]) -> None:
+        """The command has removed its entries, except ``busy``: those are tried again later."""
+        for record in self._records:
+            if any(path.is_relative_to(record.workspace) for path, _, _ in busy):
+                record.let_go()
+            else:
+                record.discard()
+        self._records.clear()
 
 
 def _encode(workspace: Path, entries: list[_Entry]) -> bytes:
@@ -253,3 +291,122 @@ def remove_unheld_reservations(workspace: Path) -> list[Path]:
     except OSError:
         pass
     return removed
+
+
+def take_back_after_ended_engines(pauses_s: tuple[float, ...] = (5.0, 30.0)) -> None:
+    """Take back what commands of engines that are gone left, in every project on record.
+
+    For the start of an engine: the app starts one after it ended another, and the
+    person may never run a command in that project again. The processes of the ended
+    engine can hold an entry for a moment longer, so what is left is tried again.
+    """
+    for pause in (*pauses_s, None):
+        if not _take_back_in_every_project() or pause is None:
+            return
+        time.sleep(pause)
+
+
+def _take_back_in_every_project() -> bool:
+    """One round. Whether a project still has a record."""
+    from ._windows_git_reservations import GitLease
+
+    left = False
+    try:
+        folders = list(records_folder(Path()).parent.iterdir())
+    except (OSError, ConfigError):
+        return False
+    for folder in folders:
+        try:
+            workspace = next(
+                Path(json.loads(file.read_text(encoding="utf-8"))["workspace"])
+                for file in folder.iterdir()
+                if file.suffix in {".json", ".ended"}
+            )
+            if records_folder(workspace) != folder:
+                continue
+            # Busy means that a command runs there, which does the same when it ends.
+            lease = GitLease(workspace, 0, None)
+        except TimeoutError:
+            left = True
+            continue
+        except (StopIteration, OSError, ValueError, KeyError, TypeError):
+            continue
+        try:
+            remove_unheld_reservations(workspace)
+        except Exception:  # noqa: BLE001 - one project never keeps the others from their turn
+            pass
+        finally:
+            lease.close()
+        left = left or _on_record(workspace)
+    return left
+
+
+# Empty entries made in one go are at most this far apart.
+_MADE_TOGETHER_S = 5.0
+# Folders only Alysis uses. Nobody makes all of them by hand and leaves them empty.
+_ONLY_ALYSIS = (".alysis", ".sylliptor", ".alysis_skills")
+
+
+def unrecorded_leftovers(workspace: Path, names: list[tuple[str, ...]]) -> list[Path]:
+    """Reservations of an engine that kept no records yet, parents first.
+
+    Their names alone prove nothing: a ``.git`` or a ``CLAUDE.md`` is usually the
+    person's. They count only when they are empty and when the folders only Alysis
+    uses were left there empty in the same few seconds.
+    """
+
+    def untouched_since(path: Path, inside: tuple[Path, ...] = ()) -> float | None:
+        """When an entry without content was made, or ``None`` when it is anything else."""
+        try:
+            info = path.lstat()
+            if stat.S_ISDIR(info.st_mode) and not path.is_junction():
+                empty = set(path.iterdir()) <= set(inside)
+            else:
+                empty = stat.S_ISREG(info.st_mode) and info.st_size == 0 and info.st_nlink == 1
+        except OSError:
+            return None
+        # Making our own entry in the person's folder changes when that folder was last
+        # changed, not when it was made.
+        made = getattr(info, "st_birthtime", info.st_mtime) if inside else info.st_mtime
+        return made if empty else None
+
+    marks = [untouched_since(workspace / name) for name in _ONLY_ALYSIS]
+    if None in marks or max(marks) - min(marks) > _MADE_TOGETHER_S:
+        return []
+    found: list[Path] = []
+    # Longest first, so that a folder is judged by what else is in it.
+    entries = {parts[:end] for parts in names for end in range(1, len(parts) + 1)}
+    for parts in sorted(entries, key=len, reverse=True):
+        path = workspace.joinpath(*parts)
+        made = untouched_since(path, tuple(child for child in found if child.parent == path))
+        if made is not None and all(abs(made - mark) <= _MADE_TOGETHER_S for mark in marks):
+            found.append(path)
+    return found[::-1]
+
+
+_looked_for_leftovers: set[Path] = set()
+
+
+def remove_unrecorded_leftovers(workspace: Path) -> list[Path]:
+    """Once per engine and project. The caller holds the project's lease."""
+    if workspace in _looked_for_leftovers:
+        return []
+    _looked_for_leftovers.add(workspace)
+    from .windows_sandbox import protected_project_names
+
+    found = unrecorded_leftovers(workspace, protected_project_names())
+    if not found or _on_record(workspace):
+        return []
+    theirs = _added_to_git(workspace, [path for path in found if path.is_file()])
+    from ._windows_git_reservations import identify, remove_reservations
+
+    entries = [identify(path) for path in found if path not in theirs]
+    # A program that still relies on one holds it, and Windows then refuses.
+    return remove_reservations([entry for entry in entries if entry], announce=True)[0]
+
+
+def _on_record(workspace: Path) -> bool:
+    try:
+        return any(records_folder(workspace).iterdir())
+    except (OSError, ConfigError):
+        return False

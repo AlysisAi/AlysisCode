@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
 import threading
 from http import HTTPStatus
@@ -587,3 +588,12 @@ def oauth_fixture_server(monkeypatch: pytest.MonkeyPatch) -> Any:
         yield server
     finally:
         server.close()
+
+
+@pytest.fixture(autouse=True)
+def forget_windows_host_answers():
+    """On Windows the engine remembers the host's PowerShell policy; tests replace the query."""
+    yield
+    native = sys.modules.get("alysis_code.windows_sandbox")
+    if native is not None:
+        native._known_policies.clear()

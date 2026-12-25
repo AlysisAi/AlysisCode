@@ -8,11 +8,13 @@ from zipfile import ZipFile
 
 import pytest
 from docx import Document
+from docx.enum.table import WD_TABLE_DIRECTION
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from lxml import etree
 
 from alysis_code.office import word
+from alysis_code.office.word_links import annotated_paragraph
 
 
 def digest(value):
@@ -299,13 +301,35 @@ def test_invalid_edits_publish_no_output(tmp_path, kind, message):
 
 
 @pytest.mark.parametrize(
-    "complex_xml",
+    "marked_xml",
     [
         '<w:hyperlink w:anchor="target"><w:r><w:t>Complex</w:t></w:r></w:hyperlink>',
-        '<w:r><w:fldChar w:fldCharType="begin"/><w:t>Complex</w:t></w:r>',
-        "<w:r><w:t>Complex</w:t><w:drawing/></w:r>",
         '<w:bookmarkStart w:id="0" w:name="keep"/><w:r><w:t>Complex</w:t></w:r><w:bookmarkEnd w:id="0"/>',
         "<w:r><w:t>Complex</w:t><w:tab/></w:r>",
+    ],
+)
+def test_text_beside_a_mark_is_edited_and_the_mark_stays(tmp_path, marked_xml):
+    source = make_docx(tmp_path, ("Simple", "Complex"))
+    parts = package(source)
+    root = etree.fromstring(parts[word.DOC_PART])
+    old = root.xpath("//w:p", namespaces=word.NS)[1]
+    old.getparent().replace(old, etree.fromstring(f'<w:p xmlns:w="{word.W}">{marked_xml}</w:p>'))
+    mutate_package(source, {word.DOC_PART: etree.tostring(root)})
+    assert word.inspect(source)["paragraphs"][1]["editable"]
+    selected = selections(source, (2, "Complex", "Απλό"))
+    output = tmp_path / "good.docx"
+    word.edit(source, selected, output, tmp_path)
+    saved = etree.fromstring(package(output)[word.DOC_PART]).xpath("//w:p", namespaces=word.NS)[1]
+    before = etree.fromstring(f'<w:p xmlns:w="{word.W}">{marked_xml}</w:p>')
+    assert [node.tag for node in saved.iter()] == [node.tag for node in before.iter()]
+    assert "Απλό" in word.inspect(output)["paragraphs"][1]["text"]
+
+
+@pytest.mark.parametrize(
+    "complex_xml",
+    [
+        '<w:r><w:fldChar w:fldCharType="begin"/><w:t>Complex</w:t></w:r>',
+        "<w:r><w:t>Complex</w:t><w:drawing/></w:r>",
         '<w:r><w:t>Complex</w:t></w:r><m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:r><m:t>x</m:t></m:r></m:oMath>',
     ],
 )
@@ -420,3 +444,117 @@ def test_inspection_preserves_tabs_breaks_and_does_not_repeat_nested_paragraph_t
     assert [p["text"] for p in result["paragraphs"]] == ["A\tB\nC", "Nested"]
     assert not any(p["editable"] for p in result["paragraphs"])
     assert result["coverage"]["status"] == "partial"
+
+
+def test_a_nonbreaking_hyphen_is_part_of_the_text(tmp_path):
+    source = make_docx(tmp_path, ("Τηλ. 210", "x"))
+    document = Document(source)
+    for paragraph in document.paragraphs:
+        run = paragraph.add_run()._r
+        run.append(OxmlElement("w:noBreakHyphen"))
+        text = OxmlElement("w:t")
+        text.text = "555"
+        run.append(text)
+    document.save(source)
+    assert [p["text"] for p in word.inspect(source)["paragraphs"]] == [
+        "Τηλ. 210-555",
+        "x-555",
+    ]
+    assert annotated_paragraph(document.paragraphs[0]._p, {}) == "Τηλ. 210-555"
+
+
+MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+
+
+def test_text_in_a_text_box_is_listed_once(tmp_path):
+    source = make_docx(tmp_path, ("Πριν", "Μετά"))
+    root = etree.fromstring(package(source)[word.DOC_PART])
+    box = "<w:txbxContent><w:p><w:r><w:t>Πλαίσιο</w:t></w:r></w:p></w:txbxContent>"
+    root.find("w:body/w:p", word.NS).append(
+        etree.fromstring(
+            f'<w:r xmlns:w="{word.W}" xmlns:mc="{MC}"><mc:AlternateContent>'
+            f'<mc:Choice Requires="wps"><w:drawing>{box}</w:drawing></mc:Choice>'
+            f"<mc:Fallback><w:pict>{box}</w:pict></mc:Fallback></mc:AlternateContent></w:r>"
+        )
+    )
+    mutate_package(source, {word.DOC_PART: etree.tostring(root)})
+    assert [p["text"] for p in word.inspect(source)["paragraphs"]] == ["Πριν", "Πλαίσιο", "Μετά"]
+    output = tmp_path / "revised.docx"
+    word.edit(source, selections(source, (3, "Μετά", "Τέλος")), output, tmp_path)
+    assert package(output)[word.DOC_PART].count("Πλαίσιο".encode()) == 2
+
+
+def test_a_paragraph_word_marked_for_spelling_or_page_breaks_can_be_edited(tmp_path):
+    source = make_docx(tmp_path, ("x",))
+    root = etree.fromstring(package(source)[word.DOC_PART])
+    paragraph = root.find("w:body/w:p", word.NS)
+    paragraph.getparent().replace(
+        paragraph,
+        etree.fromstring(
+            f'<w:p xmlns:w="{word.W}"><w:r><w:lastRenderedPageBreak/><w:t xml:space="preserve">Η '
+            'εταιρεία </w:t></w:r><w:proofErr w:type="spellStart"/><w:r><w:rPr><w:b/></w:rPr>'
+            '<w:t>Ακμη</w:t></w:r><w:proofErr w:type="spellEnd"/><w:r><w:t>.</w:t></w:r></w:p>'
+        ),
+    )
+    mutate_package(source, {word.DOC_PART: etree.tostring(root)})
+    assert word.inspect(source)["paragraphs"][0]["editable"]
+    output = tmp_path / "revised.docx"
+    word.edit(source, selections(source, (1, "Ακμη.", "Ακμή Α.Ε.")), output, tmp_path)
+    paragraph = Document(output).paragraphs[0]
+    assert paragraph.text == "Η εταιρεία Ακμή Α.Ε."
+    assert [run.bold for run in paragraph.runs if run.text] == [None, True]
+
+
+def test_titles_and_headings_use_the_font_of_the_text(tmp_path):
+    output = tmp_path / "created.docx"
+    blocks = [{"kind": "heading", "text": "Επισκόπηση", "level": level} for level in range(1, 10)]
+    word.create({"title": "Αναφορά", "blocks": blocks}, output, tmp_path)
+    paragraphs = Document(output).paragraphs
+    assert len(paragraphs) == 10
+    for paragraph in paragraphs:
+        fonts = paragraph.style.element.rPr.rFonts
+        assert fonts.get(qn("w:ascii")) == fonts.get(qn("w:hAnsi")) == "Arial"
+        # Word ignores the named font where a theme font is also given.
+        assert fonts.get(qn("w:asciiTheme")) is None
+        assert fonts.get(qn("w:hAnsiTheme")) is None
+
+
+@pytest.mark.parametrize(
+    ("sentence", "word_", "label"),
+    [
+        ("السعر (150 يورو) يشمل Alysis. انتهى!", "البند", "السجل"),
+        ('2. המחיר הוא 25% (כולל מע"מ).', "סעיף", "Alysis"),
+    ],
+)
+def test_right_to_left_text_is_laid_out_from_the_right(tmp_path, sentence, word_, label):
+    output = tmp_path / "created.docx"
+    blocks = [
+        {"kind": "heading", "text": word_},
+        {"kind": "paragraph", "text": sentence},
+        {
+            "kind": "paragraph",
+            "runs": [{"text": f"{word_}: "}, {"text": label, "url": "https://example.invalid"}],
+        },
+        {"kind": "paragraph", "text": f"English (with {word_})."},
+        {"kind": "table", "rows": [[word_, word_], [word_, "10"]]},
+        {"kind": "table", "rows": [["Item", "Value"], [word_, "10"]]},
+    ]
+    result = word.create({"title": word_, "blocks": blocks}, output, tmp_path)
+    assert result["paragraphs"][2]["text"] == sentence
+    document = Document(output)
+
+    def is_marked(paragraph):
+        return paragraph._p.pPr is not None and paragraph._p.pPr.find(qn("w:bidi")) is not None
+
+    paragraphs = document.paragraphs
+    assert [is_marked(paragraph) for paragraph in paragraphs] == [True] * 4 + [False]
+    assert paragraphs[2].runs[0].font.rtl
+    link = paragraphs[3].hyperlinks[0].runs[0]
+    assert bool(link.font.rtl) is (label == "السجل")
+    assert not paragraphs[4].runs[0].font.rtl
+    for table, right in zip(document.tables, (True, False), strict=True):
+        assert (table.table_direction == WD_TABLE_DIRECTION.RTL) is right
+        header, number = table.cell(0, 0).paragraphs[0], table.cell(1, 1).paragraphs[0]
+        assert is_marked(header) is is_marked(number) is right
+        assert bool(header.runs[0].font.cs_bold) is right
+        assert is_marked(table.cell(1, 0).paragraphs[0])

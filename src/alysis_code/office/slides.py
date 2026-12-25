@@ -16,21 +16,25 @@ import warnings
 from itertools import combinations
 from pathlib import Path
 from typing import NamedTuple
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile
 
-from PIL import Image
+from PIL import ExifTags, Image, ImageOps
 from pptx import Presentation
 from pptx.dml.color import RGBColor
 from pptx.enum.shapes import MSO_SHAPE_TYPE
-from pptx.enum.text import MSO_ANCHOR, MSO_AUTO_SIZE
+from pptx.enum.text import MSO_ANCHOR, MSO_AUTO_SIZE, PP_ALIGN
 from pptx.util import Inches, Pt
 
-from . import charts
+from . import charts, slide_structure
+from .digests import require_digest
 from .slide_layout import preset_font_size
-from .slide_links import click_url, run_url, shape_url
+from .slide_links import annotated_frame, click_url, run_url, shape_url
 from .source_links import source_url
+from .text_direction import right_to_left
 
 MAX_SLIDES = 50
+# Decks people have are longer than the ones made here in one go.
+MAX_EXISTING_SLIDES = 300
 MAX_SHAPES = 100
 MAX_OVERLAP_EXAMPLES = 20
 MAX_TEXT = 20_000
@@ -112,6 +116,7 @@ GUIDE = {
             },
         ],
     },
+    "add_move_or_remove_slides": slide_structure.GUIDE,
     "locators": "slide, paragraph, run, row and column are 1-based; shape_id is the PPTX shape ID. Include both paragraph and run for precise run edits. Include both row and column for a table cell.",
     "text_editing": TEXT_EDITING,
     "source_links": "Use short clickable labels for observed sources. Body paragraphs and table "
@@ -123,6 +128,7 @@ GUIDE = {
     "with positioned elements. Positioned text keeps its requested font size. Render to verify fit.",
     "limits": {
         "slides": MAX_SLIDES,
+        "slides_of_an_existing_deck": MAX_EXISTING_SLIDES,
         "shapes_per_slide": MAX_SHAPES,
         "characters_per_text": MAX_TEXT,
         "characters_total": MAX_TOTAL_TEXT,
@@ -130,7 +136,7 @@ GUIDE = {
         "table_columns": 10,
         "inspection": "At most 5000 table cells, 20000 paragraph/run nodes, 8 group levels; imported tables at most 100 rows and 100 columns.",
         "images": "Local workspace PNG/JPEG only, <=20 MiB, <=25 million pixels; contain-fit preserves aspect ratio.",
-        "editing": "Whole-target replacement requires one paragraph and at most one plain run. Rich text requires a paragraph/run locator. Grouped shapes, fields, merged cells and non-text shapes cannot be edited.",
+        "editing": "Text, layout, and adding, removing or moving slides. Whole-target replacement requires one paragraph and at most one plain run. Rich text requires a paragraph/run locator. Grouped shapes, fields, merged cells and non-text shapes cannot be edited.",
         "layout": "New decks use a 16:9 slide. Positions and sizes use inches. Inspect reports intersecting text boxes for visual review. To move or resize an unrotated, top-level text box, edit its bounds on the inspected file. The text and formatting are preserved. Review the rendered page after a layout edit.",
     },
 }
@@ -145,7 +151,10 @@ def _keys(value: object, allowed: set[str], label: str) -> dict:
         raise ValueError(f"{label} must be an object")
     unknown = value.keys() - allowed
     if unknown:
-        raise ValueError(f"Unsupported {label} fields: {', '.join(sorted(map(str, unknown)))}")
+        raise ValueError(
+            f"Unsupported {label} fields: {', '.join(sorted(map(str, unknown)))}. "
+            f"Allowed: {', '.join(sorted(allowed))}"
+        )
     return value
 
 
@@ -244,7 +253,9 @@ def _write_text(
     *,
     bold: bool = False,
     color: str = "243247",
+    from_right: bool = False,
 ) -> None:
+    """Write paragraphs; from_right places text without a direction of its own, such as numbers."""
     frame.clear()
     frame.word_wrap = True
     frame.auto_size = MSO_AUTO_SIZE.NONE
@@ -255,6 +266,10 @@ def _write_text(
         paragraph = frame.paragraphs[0] if index == 0 else frame.add_paragraph()
         paragraph.line_spacing = 1.2
         paragraph.space_before = paragraph.space_after = Pt(0)
+        direction = right_to_left("".join(text for text, _ in contents))
+        if from_right if direction is None else direction:
+            paragraph.alignment = PP_ALIGN.RIGHT
+            paragraph._p.get_or_add_pPr().set("rtl", "1")
         for text, url in contents:
             run = paragraph.add_run()
             run.text = text
@@ -292,11 +307,21 @@ def _image_bytes(value: object, workspace: Path) -> tuple[bytes, int, int]:
             warnings.simplefilter("error", Image.DecompressionBombWarning)
             with Image.open(io.BytesIO(data)) as image:
                 width, height = image.size
-                if image.format not in {"PNG", "JPEG"} or width * height > MAX_IMAGE_PIXELS:
+                # Phone photos with extra data (depth, HDR) are JPEG files Pillow names MPO.
+                if image.format not in {"PNG", "JPEG", "MPO"} or width * height > MAX_IMAGE_PIXELS:
                     raise ValueError("Image must be PNG/JPEG with at most 25 million pixels")
                 image.verify()
             with Image.open(io.BytesIO(data)) as image:
                 image.load()
+                if image.format == "MPO" or image.getexif().get(ExifTags.Base.Orientation, 1) != 1:
+                    # Cameras store a turned photo as a note beside unturned pixels. Slides
+                    # show the pixels, so turn them.
+                    upright = io.BytesIO()
+                    icc = image.info.get("icc_profile")
+                    turned = ImageOps.exif_transpose(image)
+                    file_format = "PNG" if image.format == "PNG" else "JPEG"
+                    turned.save(upright, file_format, quality=95, icc_profile=icc)
+                    data, (width, height) = upright.getvalue(), turned.size
     except (
         OSError,
         SyntaxError,
@@ -427,9 +452,22 @@ def create(spec: dict, output: Path, workspace: Path, *, read_guard=None) -> dic
                 size = _number(element.get("font_size", 16), "font_size", 10, 36)
                 header = _bool(element.get("header", True), "header")
                 table = slide.shapes.add_table(len(rows), columns, x, y, width, height).table
-                for r, row in enumerate(rows):
-                    for c, value in enumerate(row):
-                        paragraphs, characters = _text_content([value], "table cell")
+                contents = [[_text_content([value], "table cell") for value in row] for row in rows]
+                from_right = bool(
+                    right_to_left(
+                        "".join(
+                            text
+                            for row in contents
+                            for paragraphs, _ in row
+                            for paragraph in paragraphs
+                            for text, _ in paragraph
+                        )
+                    )
+                )
+                if from_right:
+                    table._tbl.tblPr.set("rtl", "1")
+                for r, row in enumerate(contents):
+                    for c, (paragraphs, characters) in enumerate(row):
                         _check_text_frame(width // columns, height // len(rows))
                         cell = table.cell(r, c)
                         _write_text(
@@ -438,6 +476,7 @@ def create(spec: dict, output: Path, workspace: Path, *, read_guard=None) -> dic
                             size,
                             bold=header and r == 0,
                             color="FFFFFF" if header and r == 0 else "243247",
+                            from_right=from_right,
                         )
                         cell.fill.solid()
                         cell.fill.fore_color.rgb = RGBColor.from_string(
@@ -510,11 +549,22 @@ def _frame_info(frame) -> dict:
     }
 
 
-def _load(source: Path):
+def _load(source: Path, members: dict | None = None):
+    """Open a deck. `members` receives the package part of each slide, by slide id: python-pptx
+    renames the slide parts after their order as soon as the slides are read, and a deck whose
+    slides were moved has them in another order in the file."""
     try:
         presentation = Presentation(str(source))
-        if not 1 <= len(presentation.slides) <= MAX_SLIDES:
-            raise ValueError(f"Presentation must contain 1 to {MAX_SLIDES} slides")
+        if members is not None:
+            main = presentation.part
+            members.update(
+                {
+                    entry.id: str(main.related_part(entry.rId).partname).lstrip("/")
+                    for entry in presentation._element.get_or_add_sldIdLst()
+                }
+            )
+        if not 1 <= len(presentation.slides) <= MAX_EXISTING_SLIDES:
+            raise ValueError(f"Presentation must contain 1 to {MAX_EXISTING_SLIDES} slides")
         characters, text_nodes, cells = 0, 0, 0
         for slide in presentation.slides:
             queue = [(shape, 0) for shape in slide.shapes]
@@ -541,7 +591,7 @@ def _load(source: Path):
                         for link in frame._txBody.xpath(".//a:hlinkClick")
                     )
                 characters += len(shape_url(shape) or "")
-                if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+                if _shape_type(shape) == MSO_SHAPE_TYPE.GROUP:
                     queue.extend((child, depth + 1) for child in shape.shapes)
                 if characters > MAX_TOTAL_TEXT or text_nodes > 20_000:
                     raise ValueError("Presentation exceeds text inspection limits")
@@ -563,27 +613,32 @@ def inspect(source: Path) -> dict:
         shapes = []
         text_boxes = []
         for shape in slide.shapes:
+            bounds = _saved_bounds(shape)
             item = {
                 "shape_id": shape.shape_id,
                 "name": shape.name,
-                "type": str(shape.shape_type),
-                "bounds_inches": {
+                "type": str(_shape_type(shape) or "OTHER"),
+                "bounds_inches": bounds
+                and {
                     "x": shape.left / EMU_PER_INCH,
                     "y": shape.top / EMU_PER_INCH,
                     "width": shape.width / EMU_PER_INCH,
                     "height": shape.height / EMU_PER_INCH,
                 },
-                "outside_slide": shape.left < 0
-                or shape.top < 0
-                or shape.left + shape.width > presentation.slide_width
-                or shape.top + shape.height > presentation.slide_height,
+                "outside_slide": bounds is not None
+                and (
+                    shape.left < 0
+                    or shape.top < 0
+                    or shape.left + shape.width > presentation.slide_width
+                    or shape.top + shape.height > presentation.slide_height
+                ),
                 "text_editable": bool(shape.has_text_frame),
             }
             if target := shape_url(shape):
                 item["url"] = target
             if shape.has_text_frame:
                 item.update(_frame_info(shape.text_frame))
-                if _is_text_box(shape) and item["text"].strip():
+                if bounds and _is_text_box(shape) and item["text"].strip():
                     text_boxes.append(
                         _TextBounds(
                             shape.shape_id,
@@ -604,7 +659,8 @@ def inspect(source: Path) -> dict:
                     for r, row in enumerate(shape.table.rows, 1)
                     for c, cell in enumerate(row.cells, 1)
                 ]
-            elif shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+            elif _shape_type(shape) == MSO_SHAPE_TYPE.GROUP:
+                item["texts"] = _group_texts(shape)
                 item["unsupported_edit_reason"] = (
                     "Grouped shapes are preserved; text editing inside groups is unsupported"
                 )
@@ -631,7 +687,14 @@ def inspect(source: Path) -> dict:
                             "height_inches": height / EMU_PER_INCH,
                         }
                     )
-        slides.append({"slide": index, "slide_id": slide.slide_id, "shapes": shapes})
+        record = {"slide": index, "slide_id": slide.slide_id, "shapes": shapes}
+        if slide.element.get("show") in ("0", "false"):
+            record["hidden"] = True
+        if slide.has_notes_slide:
+            frame = slide.notes_slide.notes_text_frame
+            if frame is not None and frame.text.strip():
+                record["speaker_notes"] = frame.text
+        slides.append(record)
     return {
         "format": "pptx",
         "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
@@ -648,12 +711,63 @@ def inspect(source: Path) -> dict:
     }
 
 
+def _group_texts(group) -> list[str]:
+    """The text inside a group, in order; grouping shapes doesn't hide what they say."""
+    texts = []
+    for shape in group.shapes:
+        if _shape_type(shape) == MSO_SHAPE_TYPE.GROUP:
+            texts.extend(_group_texts(shape))
+        elif shape.has_text_frame and shape.text_frame.text.strip():
+            texts.append(annotated_frame(shape.text_frame))
+    return texts
+
+
+def _shape_type(shape):
+    try:
+        return shape.shape_type
+    except NotImplementedError:
+        # A drawing without a stated outline is valid, and python-pptx has no kind for it.
+        return None
+
+
+def _saved_bounds(shape) -> tuple[int, int, int, int] | None:
+    """A shape's place, or None when neither it nor its slide layout gives one."""
+    bounds = (shape.left, shape.top, shape.width, shape.height)
+    return None if None in bounds else bounds
+
+
 def _is_text_box(shape) -> bool:
     return (
         shape.has_text_frame
         and not shape.rotation
-        and shape.shape_type in (MSO_SHAPE_TYPE.TEXT_BOX, MSO_SHAPE_TYPE.PLACEHOLDER)
+        and _shape_type(shape) in (MSO_SHAPE_TYPE.TEXT_BOX, MSO_SHAPE_TYPE.PLACEHOLDER)
     )
+
+
+def _object_keys(value) -> set:
+    return set(value) if isinstance(value, dict) else set()
+
+
+def _restructure(parts: dict[str, bytes], structure: list) -> dict:
+    """Add, move and remove slides, by their numbers in the inspected deck."""
+    deck = slide_structure.Deck(parts, _text)
+    originals = {number: parts[member] for number, member in enumerate(deck.members, 1)}
+    added, moved, removed = [], [], []
+    for action, value in structure:
+        if action == "add_slide":
+            source = value.get("copy_of", value.get("after")) if isinstance(value, dict) else None
+            slide = originals.get(source or 1) if type(source) is int else None
+            if slide is None:
+                raise ValueError("add_slide needs after, and copy_of when after is not a slide")
+            added.append(deck.add(value, slide))
+        elif action == "move_slide":
+            moved.append(deck.move(value))
+    # Last, so a slide can be the pattern for a new one and be removed in the same revision.
+    for action, value in structure:
+        if action == "remove_slide":
+            removed.append(deck.remove(value))
+    deck.finish()
+    return {"added_slides": added, "moved_slides": moved, "removed_slides": removed}
 
 
 def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
@@ -661,17 +775,37 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
     del workspace  # No asset reads or external operations during edits.
     if source.resolve() == output.resolve() or (output.exists() and source.samefile(output)):
         raise ValueError("Editing requires a new output file; the original must be preserved")
+    misplaced = sorted(_object_keys(spec) & set(slide_structure.ACTIONS))
+    if misplaced:
+        raise ValueError(
+            f"{', '.join(misplaced)} must be entries of the edits list, each in its own object: "
+            f'{{"edits": [{{"{misplaced[0]}": ...}}]}}'
+        )
     _keys(spec, {"expected_source_sha256", "edits"}, "edit specification")
     original = source.read_bytes()
-    if spec.get("expected_source_sha256") != hashlib.sha256(original).hexdigest():
-        raise ValueError("Stale source: expected_source_sha256 does not match")
+    require_digest(
+        spec.get("expected_source_sha256"),
+        hashlib.sha256(original).hexdigest(),
+        "expected_source_sha256",
+        "Stale source: expected_source_sha256 does not match",
+    )
     edits = spec.get("edits")
     if not isinstance(edits, list) or not 1 <= len(edits) <= 200:
         raise ValueError("edits must contain 1 to 200 changes")
-    presentation = _load(source)
+    members: dict[int, str] = {}
+    presentation = _load(source, members)
     changed_parts = {}
     targets = set()
+    structure = []
     for change in edits:
+        action = next((a for a in slide_structure.ACTIONS if a in _object_keys(change)), None)
+        if action:
+            _keys(change, {action}, "slide edit")
+            structure.append((action, change[action]))
+            continue
+        if isinstance(change, dict) and change.get("action") in slide_structure.ACTIONS:
+            name = change["action"]
+            raise ValueError(f'Write this change as {{"{name}": ...}}, without an action field')
         _keys(
             change,
             {
@@ -705,14 +839,14 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
             shape.left, shape.top, shape.width, shape.height = _bounds(
                 bounds, presentation.slide_width, presentation.slide_height
             )
-            changed_parts[str(slide.part.partname).lstrip("/")] = slide.part
+            changed_parts[members[slide.slide_id]] = slide.part
             continue
         text = _text(change.get("text"), "replacement text")
         if ("row" in change) != ("column" in change) or ("paragraph" in change) != (
             "run" in change
         ):
             raise ValueError("row/column and paragraph/run locators must be supplied in pairs")
-        width, height = shape.width, shape.height
+        width, height = (_saved_bounds(shape) or (None,) * 4)[2:]
         if "row" in change:
             if not shape.has_table:
                 raise ValueError("row/column requires a table")
@@ -751,33 +885,47 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
             paragraph = frame.paragraphs[0]
             run = paragraph.runs[0] if paragraph.runs else None
             previous = frame.text
-        if change.get("expected_text_sha256") != _hash(previous):
-            raise ValueError("Stale text: expected_text_sha256 does not match the selected target")
+        require_digest(
+            change.get("expected_text_sha256"),
+            _hash(previous),
+            f"expected_text_sha256 of slide {slide_index}, shape {shape_id}",
+            "Stale text: expected_text_sha256 does not match the selected target",
+        )
         if run is None:
             run = paragraph.add_run()
         font_size = run.font.size or paragraph.font.size
         run.text = text
-        if _plain_frame(frame) and font_size is not None:
+        if width is not None and _plain_frame(frame) and font_size is not None:
             _check_text_frame(width, height)
-        changed_parts[str(slide.part.partname).lstrip("/")] = slide.part
+        changed_parts[members[slide.slide_id]] = slide.part
     # Recheck the source before output creation. Publication is the caller's job.
     if source.read_bytes() != original:
         raise ValueError("Source changed while preparing edits")
-    with ZipFile(io.BytesIO(original)) as source_zip, ZipFile(output, "w") as target_zip:
-        for member in source_zip.infolist():
-            payload = (
-                changed_parts[member.filename].blob
-                if member.filename in changed_parts
-                else source_zip.read(member)
-            )
-            target_zip.writestr(member, payload)
-        target_zip.comment = source_zip.comment
+    with ZipFile(io.BytesIO(original)) as source_zip:
+        infos = source_zip.infolist()
+        comment = source_zip.comment
+        parts = {member.filename: source_zip.read(member) for member in infos}
+    before = dict(parts)
+    parts.update({name: part.blob for name, part in changed_parts.items()})
+    receipt = _restructure(parts, structure) if structure else {}
+    known = {member.filename for member in infos}
+    with ZipFile(output, "w", ZIP_DEFLATED) as target_zip:
+        for member in infos:
+            if member.filename in parts:
+                target_zip.writestr(member, parts[member.filename])
+        for name in parts:
+            if name not in known:
+                target_zip.writestr(name, parts[name])
+        target_zip.comment = comment
     result = inspect(output)
     result.update(
         status="edited",
         edits_applied=len(edits),
         edited_slides=sorted({target[0] for target in targets}),
-        changed_package_parts=sorted(changed_parts),
+        changed_package_parts=sorted(
+            name for name in {*before, *parts} if before.get(name) != parts.get(name)
+        ),
         preservation="Unchanged ZIP member payloads copied verbatim; selected slide XML reserialized",
+        **receipt,
     )
     return result

@@ -17,6 +17,7 @@ import httpx
 from .. import __version__
 from ..cancellation import raise_if_cancelled
 from ..http_env import EnvProxyClient
+from ..llm.streaming import iter_response_lines
 from .cancellation import current_mcp_cancellation_token
 from .errors import (
     McpAuthError,
@@ -305,16 +306,7 @@ def _format_http_error(
 
 def _iter_sse_events(response: httpx.Response) -> Iterator[_SseEvent]:
     parser = _SseEventParser()
-    try:
-        raw_lines = response.iter_lines()
-    except Exception as exc:  # noqa: BLE001
-        raise McpHttpTransportProtocolError("failed to read HTTP event stream") from exc
-
-    for raw_line in raw_lines:
-        if isinstance(raw_line, bytes):
-            line = raw_line.decode("utf-8")
-        else:
-            line = str(raw_line)
+    for line in iter_response_lines(response):
         event = parser.feed_line(line)
         if event is not None:
             yield event

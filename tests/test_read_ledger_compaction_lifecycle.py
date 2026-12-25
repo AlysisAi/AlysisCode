@@ -15,6 +15,7 @@ from test_batching_guidance_delivery import (
     _isolated_offline_environment as _isolated_offline_environment,
 )
 from test_compactor_prefix_reuse import SUMMARY, _compactor
+from test_ide_stdio_bridge import _send_bridge_request
 from test_read_ledger_delivery_boundary import _Client, _read, _response, _session
 from test_subagents import _build_main_tools
 
@@ -22,9 +23,14 @@ from alysis_code import agent_loop
 from alysis_code import cli as cli_mod
 from alysis_code.agent import empty_response_stall
 from alysis_code.agent import session as session_mod
+from alysis_code.agent.plan_context import is_plan_message
+from alysis_code.agent.plan_tool import PLAN_TOOL_ENV, PLAN_TOOL_NAME
 from alysis_code.agent.turn import core as turn_core
 from alysis_code.cli_impl.chat.loop import _handle_chat_command_impl
+from alysis_code.cli_impl.commands.welcome import _rebuild_session_tools_for_mode
 from alysis_code.config import AppConfig
+from alysis_code.ide import stdio_bridge
+from alysis_code.ide.stdio_bridge import StdioBridge
 from alysis_code.llm.openai_compat import LLMError
 from alysis_code.llm.types import LLMResponse
 from alysis_code.subagents import SubagentDefinition
@@ -294,3 +300,145 @@ def test_ordinary_child_resume_retains_actual_read_text_and_checks_freshness(
         scheduler.shutdown(cancel_pending=True)
         for child in children:
             child.close()
+
+
+@pytest.mark.parametrize("surface", ["terminal", "app"])
+def test_a_compaction_the_person_asks_for_leaves_the_same_working_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, surface: str
+) -> None:
+    """What the model may read again and what it plans to do do not depend on the surface."""
+    monkeypatch.setenv(PLAN_TOOL_ENV, "on")
+    client = _Client(
+        [
+            _response(_read("old-read", {"path": "σημειώσεις.txt"})),
+            _final(),
+            _response(_read("recent-read", {"path": "retained.txt"})),
+            _final(),
+        ]
+    )
+    session = _session(tmp_path, monkeypatch, client)
+    original = "Ακριβές απόσπασμα από το αρχείο.\n" * 100
+    (session.root / "σημειώσεις.txt").write_bytes(original.encode("utf-8"))
+    (session.root / "retained.txt").write_bytes(b"Recent source evidence.\n")
+    compactor = _compactor(
+        tmp_path / "compactor",
+        main_client=client,
+        compactor_client=_Client(
+            [LLMResponse(content=json.dumps(SUMMARY), tool_calls=[], raw={})] * 2
+        ),
+    )
+    compactor._settings = replace(compactor._settings, max_chunk_messages=4)
+    session.tools[PLAN_TOOL_NAME].run(
+        {"items": [{"text": "Πότισε τον κήπο", "status": "in_progress"}]}
+    )
+    monkeypatch.setattr(stdio_bridge, "load_config", lambda: session.cfg)
+    out = io.StringIO()
+    bridge = StdioBridge(stdout=out, create_session_fn=lambda **_: session)
+    try:
+        for name in ("σημειώσεις.txt", "retained.txt"):
+            assert session.run_turn(f"Inspect {name} without editing or execution.") == 0
+        assert session.read_ledger.snapshot()
+        session.messages.append({"role": "user", "content": "Explain the prior inspection."})
+        compactor.state.pinned_prefix_len = session.pinned_prefix_len
+        session.conversation_compactor = compactor
+        if surface == "terminal":
+            _handle_chat_command_impl(
+                cli_mod,
+                input_text="/compact",
+                root=session.root,
+                session=session,
+                pending_images=[],
+                console=Console(file=io.StringIO(), force_terminal=False),
+            )
+        else:
+            created = _send_bridge_request(
+                bridge, out, "session.create", {"workspace": str(session.root), "mode": "auto"}
+            )
+            reply = _send_bridge_request(
+                bridge, out, "session.compact", {"session_id": created["result"]["session_id"]}
+            )
+            assert reply["result"]["changed"] is True
+        assert "old-read" not in _tool_results(session.messages)
+        reread = session.tools["fs_read"].run({"path": "σημειώσεις.txt"})
+        assert not reread.get("read_ledger_skipped")
+        assert reread["content"] == original
+        assert session.request_context_measurement is None
+        assert is_plan_message(session.messages[-1])
+        assert "Πότισε τον κήπο" in session.messages[-1]["content"]
+    finally:
+        session.close()
+        compactor._store.close()
+
+
+def test_reads_are_still_tracked_after_a_mode_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    names = ["πρώτο.txt", "δεύτερο.txt"]
+    session = _session(
+        tmp_path,
+        monkeypatch,
+        _Client(
+            [
+                _response(_read("before", {"path": names[0]})),
+                _final(),
+                _response(_read("again", {"path": names[0]}), _read("new", {"path": names[1]})),
+                _final(),
+                _response(_read("new-again", {"path": names[1]})),
+                _final(),
+            ]
+        ),
+    )
+    for name in names:
+        (session.root / name).write_bytes("Σημειώσεις για τον κήπο.\n".encode() * 40)
+    try:
+        assert session.run_turn("Inspect the first file.") == 0
+        for mode in ("review", "auto"):
+            _rebuild_session_tools_for_mode(session=session, mode=mode)
+        assert session.run_turn("Inspect both files.") == 0
+        assert session.run_turn("Inspect the second file again.") == 0
+        results = _tool_results(session.messages)
+        # Only text that is not in the conversation yet is sent.
+        assert {
+            key: bool(result.get("read_ledger_skipped")) for key, result in results.items()
+        } == {
+            "before": False,
+            "again": True,
+            "new": False,
+            "new-again": True,
+        }
+        # And what removes text from the conversation reaches the current tools.
+        session.read_ledger.reset()
+        reread = session.tools["fs_read"].run({"path": names[1]})
+        assert not reread.get("read_ledger_skipped")
+    finally:
+        session.close()
+
+
+def test_a_stopped_turn_takes_what_it_read_with_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from alysis_code.acp.agent import _Prompt
+
+    session = _session(
+        tmp_path,
+        monkeypatch,
+        _Client(
+            [
+                _response(_read("stopped", {"path": "πρόγραμμα.txt"})),
+                _final(),
+                _response(_read("asked-again", {"path": "πρόγραμμα.txt"})),
+                _final(),
+            ]
+        ),
+    )
+    text = "Τρίτη: πότισμα.\n" * 40
+    (session.root / "πρόγραμμα.txt").write_bytes(text.encode("utf-8"))
+    prompt = _Prompt(1, "job", {}, history_start=len(session.messages))
+    try:
+        assert session.run_turn("Inspect the schedule.") == 0
+        prompt.rollback_stopped(session, "first")
+        assert _tool_results(session.messages) == {}
+        assert session.run_turn("Inspect the schedule once more.") == 0
+        assert _tool_results(session.messages)["asked-again"]["content"] == text
+    finally:
+        session.close()

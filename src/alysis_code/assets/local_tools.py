@@ -18,6 +18,7 @@ from ..config import AppConfig
 from ..execution_deadline import ExecutionDeadline, deadline_timeout_or_raise
 from ..host_file_handles import open_host_file_read
 from ..model_registry import ModelRegistry
+from ..project_folders import containing_root, relative_path
 from .models import AssetError
 from .untrusted_content import build_untrusted_asset_text_block
 
@@ -121,7 +122,7 @@ class LocalAssetViewer:
                 "asset_view requires a workspace filesystem path, not an artifact handle or locator."
             )
         source = (self.root / raw_path).resolve()
-        source.relative_to(self.root)
+        containing_root(self.root, source)  # raises for a path outside every open folder
         is_video = source.suffix.lower() in _VIDEO_FORMATS
         size = source.stat().st_size
         limit = _MAX_VIDEO_BYTES if is_video else _MAX_IMAGE_BYTES
@@ -270,7 +271,7 @@ class LocalAssetViewer:
         delivery_id = uuid.uuid4().hex
         metadata = {
             "asset_id": asset_id,
-            "source_path": source.relative_to(self.root).as_posix(),
+            "source_path": relative_path(self.root, source),
             "source_sha256": source_sha256,
             "rendered_sha256": hashlib.sha256(png).hexdigest(),
             "source_dimensions": source_dimensions,

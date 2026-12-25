@@ -2,7 +2,7 @@
 
 Two places hold saved keys:
 
-* ``saved_keys.json``: the protected store. Every key saved now goes there, encrypted like the
+* ``saved_keys.json``: the protected store. A key saved for a provider goes there, encrypted like the
   subscription and app sign-ins (``mcp/token_store.py``: the system's keyring, Windows' own
   protection, or a key file only this user can read).
 * ``credentials.json``: the plain file earlier versions wrote, still read, because an earlier
@@ -13,8 +13,10 @@ Two places hold saved keys:
 A plain key wins over a protected one of the same name: saving a key here removes its plain copy,
 so a plain copy that is there was written later, by an earlier version.
 
-The Alysis account's own sign-in stays in ``credentials.json``: every version on the computer
-shares it.
+Two stay in ``credentials.json``, which only this user can read, because every version on the
+computer shares them: the Alysis account's own sign-in, and the one general key that ``alysis
+config set-api-key`` saves without naming a provider (``api_key``). ``alysis profile set-key``
+saves a key in the protected store.
 
 Nothing is moved on its own. ``protect_plain_keys`` copies the plain keys into the protected
 store when a person asks for it, checks every copy, and leaves the plain file as it is unless it

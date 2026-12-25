@@ -75,6 +75,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -88,6 +89,7 @@ from alysis_code.agent.prompt_context import (
     _NON_REPO_MAX_RECENT_VISIBLE_HISTORY_TOTAL_CHARS,
 )
 from alysis_code.agent_loop import ToolDef, create_session
+from alysis_code.cancellation import CooperativeCancellationError, EventCancellationToken
 from alysis_code.config import AppConfig
 from alysis_code.llm.metadata import (
     GEMINI_GENERATE_CONTENT_PROVIDER_METADATA_KEY,
@@ -107,7 +109,7 @@ from alysis_code.skills.models import DiscoveredSkills
 from alysis_code.surface.noop_surface import NoopSurface
 from alysis_code.surface.types import ToolEndEvent
 from alysis_code.tools.availability import WEB_UNAVAILABLE_OBSERVATION
-from alysis_code.tools.web import WebFetchError
+from alysis_code.tools.web import WebFetchError, web_fetch
 from alysis_code.tools.web_search import WebSearchError
 
 
@@ -1354,6 +1356,73 @@ def test_web_fetch_remote_site_outcome_is_named_and_keeps_web_fetch(tmp_path: Pa
     assert stalled.meta["remote_site_reason"] == "site didn't respond"
     assert fetched.status == "done"
     assert "remote_site_reason" not in fetched.meta
+
+
+@pytest.mark.parametrize("owl", [False, True])
+def test_stop_ends_a_turn_that_is_waiting_for_a_slow_page(tmp_path: Path, owl: bool) -> None:
+    cfg = AppConfig(model="test-model")
+    session = _session(tmp_path, cfg=cfg.for_owl() if owl else cfg, mode="readonly")
+    reading, release = threading.Event(), threading.Event()
+
+    def _fetch(args: dict[str, Any]) -> dict[str, Any]:
+        reading.set()
+        release.wait(30)
+        return {"url": str(args["url"]), "status_code": 200, "content": "ok"}
+
+    _replace_web_fetch_run(session, _fetch)
+    client = _two_fetch_client("https://slow.example.com/", "https://docs.example.com/")
+    session.client = client  # type: ignore[assignment]
+    token = EventCancellationToken(threading.Event())
+    outcome: list[BaseException | int] = []
+
+    def _turn() -> None:
+        try:
+            outcome.append(session.run_turn("Διάβασε τη σελίδα.", cancellation_token=token))
+        except BaseException as exc:  # noqa: BLE001 - how the turn ended is the assertion
+            outcome.append(exc)
+
+    turn = threading.Thread(target=_turn, daemon=True)
+    turn.start()
+    try:
+        assert reading.wait(20)
+        token._event.set()
+        turn.join(5)
+        assert not turn.is_alive()
+    finally:
+        release.set()
+        turn.join(20)
+        session.close()
+    assert isinstance(outcome[0], CooperativeCancellationError)
+    assert len(client.call_records) == 1
+
+
+@pytest.mark.parametrize(
+    "address", ["http://localhost:3000/", "http://192.168.1.1/", "http://169.254.169.254/latest/"]
+)
+def test_a_refused_private_address_leaves_public_pages_readable(
+    tmp_path: Path, address: str
+) -> None:
+    session = _session(tmp_path, cfg=AppConfig(model="test-model"), mode="readonly")
+
+    def fetch(args: dict[str, Any]) -> dict[str, Any]:
+        if args["url"] == address:
+            return web_fetch(url=args["url"])
+        return {"url": args["url"], "status_code": 200, "content": "Report"}
+
+    _replace_web_fetch_run(session, fetch)
+    client = _two_fetch_client(address, "https://docs.example.com/")
+    session.client = client  # type: ignore[assignment]
+    try:
+        assert session.run_turn("Άνοιξε τις δύο σελίδες.") == 0
+        assert "web_fetch" in _tool_schema_names(client.call_records[1]["tools"])
+        refused, read = (
+            event["result"] for event in _event_payloads(session.store.path, "tool_result")
+        )
+        assert "Blocked URL host" in refused["error"]
+        assert "public web pages only" in refused["error"]
+        assert read["content"] == "Report"
+    finally:
+        session.close()
 
 
 @pytest.mark.parametrize("raises", [True, False])

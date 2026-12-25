@@ -176,6 +176,9 @@ def installed(tmp_path, monkeypatch):
         root.joinpath(*parts).mkdir(parents=True, exist_ok=True)
     for name in native._PROTECTED_FILES:
         (root / name).write_text("protected-original")
+    # A folder in use. With every one of Alysis's own folders empty and made in the same
+    # moment, the first command takes the empty ones for leftovers of an earlier engine.
+    (root / ".sylliptor" / "note.txt").write_text("in use")
     node = Path(shutil.which("node") or "").resolve(strict=True)
     settings = ShellSandboxSettings(backend="windows-mxc", windows_read_roots=(str(node.parent),))
     return root, settings, node
@@ -705,6 +708,45 @@ def test_native_commands_location_is_a_real_path_every_program_takes(installed):
     assert (root / "sub folder" / "made.txt").read_text() == "x"
 
 
+@pytest.mark.parametrize(
+    "command, left",
+    [
+        ("Remove-Item a.txt", {"b γ.txt": "b", "sub": None}),
+        ("Remove-Item *.txt -Force", {"sub": None}),
+        ("'a.txt' | Remove-Item", {"b γ.txt": "b", "sub": None}),
+        ("Remove-Item sub -Recurse", {"a.txt": "a", "b γ.txt": "b"}),
+        ("Rename-Item a.txt 報告.txt", {"報告.txt": "a", "b γ.txt": "b", "sub": None}),
+        ("Move-Item a.txt sub", {"b γ.txt": "b", "sub": None}),
+        (
+            "$f = Join-Path (Get-Location).ProviderPath 'a.txt'; "
+            "Set-Location $env:SystemRoot\\System32; Remove-Item $f",
+            {"b γ.txt": "b", "sub": None},
+        ),
+    ],
+)
+def test_native_task_in_the_applications_data_can_delete_move_and_rename(
+    installed, monkeypatch, command, left
+):
+    """PowerShell looks at the folders above, which are hidden there, and said "Access is denied"."""
+    root, settings, _ = installed
+    data = root.parent / "Alysis data"
+    task = data / "work-tasks" / "task"
+    (task / "sub").mkdir(parents=True)
+    (task / "a.txt").write_text("a")
+    (task / "b γ.txt").write_text("b")
+    monkeypatch.setenv("ALYSIS_DESKTOP_USER_DATA", str(data))
+    done = build_shell_runner_from_settings(settings, task).run(
+        root=task, cwd=task, cmd=command, timeout_s=25
+    )
+    assert done.returncode == 0 and not done.stderr.strip(), (done.stdout, done.stderr)
+    found = {
+        path.name: path.read_text() if path.is_file() else None
+        for path in task.iterdir()
+        if not path.name.startswith(".") and path.name not in native._PROTECTED_FILES
+    }
+    assert found == left
+
+
 def _link(target, link):
     import _winapi
 
@@ -1058,16 +1100,26 @@ def test_native_persons_git_works_while_commands_run_in_the_repository(installed
     foreground = threading.Thread(
         target=lambda: results.append(
             build_shell_runner_from_settings(settings, root).run(
-                root=root, cwd=root, cmd="Start-Sleep -Seconds 8; 'FOREGROUND_DONE'", timeout_s=60
+                root=root,
+                cwd=root,
+                cmd=(
+                    "Set-Content started.txt x; "
+                    "while (-not (Test-Path go-on.txt)) { Start-Sleep -Milliseconds 100 }; "
+                    "'FOREGROUND_DONE'"
+                ),
+                timeout_s=60,
             )
         )
     )
     foreground.start()
     try:
-        time.sleep(3)
+        # A busy computer can need many seconds before the command itself runs.
+        while foreground.is_alive() and not (root / "started.txt").exists():
+            time.sleep(0.05)
         assert foreground.is_alive()
         stage_commit_branch("foreground")
     finally:
+        (root / "go-on.txt").touch()
         foreground.join()
     assert "FOREGROUND_DONE" in results[0].stdout, (results[0].stdout, results[0].stderr)
     assert host_git("log", "--oneline")[1].count("\n") == 2

@@ -183,11 +183,24 @@ def test_owls_search_and_read_in_a_chat_turn_without_a_computer(tmp_path, monkey
     assert "web_fetch" in tool_schema("web_fetch")["function"]["name"]
 
 
+@pytest.mark.parametrize(("pages", "cut"), [(60, False), (61, True)])
+def test_a_long_pdf_on_the_web_says_which_pages_were_read(pages, cut):
+    canvas = pytest.importorskip("reportlab.pdfgen.canvas")
+    buffer = __import__("io").BytesIO()
+    pdf = canvas.Canvas(buffer)
+    for number in range(1, pages + 1):
+        pdf.drawString(72, 720, f"Sheet {number}.")
+        pdf.showPage()
+    pdf.save()
+    text = web_tool._pdf_text(buffer.getvalue(), truncated=False)
+    assert "Sheet 60." in text and "Sheet 61." not in text
+    assert (f"the first 60 of this PDF's {pages} pages" in text[:80]) is cut
+
+
 def test_a_pdf_is_read_as_its_pages_text():
     canvas = pytest.importorskip("reportlab.pdfgen.canvas")
-    import io
 
-    buffer = io.BytesIO()
+    buffer = __import__("io").BytesIO()
     pdf = canvas.Canvas(buffer)
     pdf.drawString(72, 720, "Opening hours 9:00-17:00")
     pdf.showPage()

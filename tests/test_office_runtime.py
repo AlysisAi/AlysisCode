@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -136,6 +138,56 @@ def test_missing_renderer_does_not_modify_editable_file(tmp_path, monkeypatch):
     assert not list(tmp_path.glob(".alysis-office-*"))
 
 
+@pytest.mark.parametrize("part", ["source", "text"])
+@pytest.mark.parametrize("slip", ["swapped", "dropped", "other"])
+def test_a_digest_copied_with_a_slip_is_not_called_a_changed_file(tmp_path, part, slip):
+    """A model swapped two characters of the digest, was told that the file had changed, and
+    copied the same slip after each new inspection until it gave up."""
+    from alysis_code.office import word
+
+    source = tmp_path / "Αναφορά.docx"
+    document = Document()
+    document.add_paragraph("Σύνολο")
+    document.save(source)
+    read = word.inspect(source)
+    digests = {"source": read["source_sha256"], "text": read["paragraphs"][0]["text_sha256"]}
+    right = digests[part]
+    at = next(n for n in range(30, 60) if right[n] != right[n + 1])
+    digests[part] = {
+        "swapped": right[:at] + right[at + 1] + right[at] + right[at + 2 :],
+        "dropped": right[:at] + right[at + 1 :],
+        "other": hashlib.sha256(b"something else").hexdigest(),
+    }[slip]
+    spec = {
+        "expected_source_sha256": digests["source"],
+        "edits": [
+            {
+                "locator": "paragraph:1",
+                "expected_text_sha256": digests["text"],
+                "find": "Σύνολο",
+                "replace": "Total",
+            }
+        ],
+    }
+    (tmp_path / "request.json").write_text(json.dumps(spec))
+    with pytest.raises(ValueError) as failed:
+        run(
+            SimpleNamespace(
+                workspace=str(tmp_path),
+                command="edit",
+                source=source.name,
+                spec="request.json",
+                output="new.docx",
+            )
+        )
+    message = str(failed.value)
+    if slip == "other":  # Content the model has not read: it has to look again.
+        assert right not in message and ("changed" in message or "Stale" in message)
+    else:
+        assert "copied with a mistake" in message and right in message
+    assert not (tmp_path / "new.docx").exists()
+
+
 def test_stale_edit_fails_before_adapter_and_leaves_original(tmp_path):
     source = tmp_path / "original.docx"
     Document().save(source)
@@ -163,6 +215,41 @@ def test_invalid_office_package_rejected(name):
         archive.writestr(name, "<data/>")
     with pytest.raises(ValueError):
         _package(data.getvalue())
+
+
+@pytest.mark.parametrize("extension", ["docx", "xlsx", "pptx"])
+@pytest.mark.parametrize(
+    ("kind", "message"),
+    [
+        ("older format", "older or password-protected Office"),
+        ("empty", "is empty"),
+        ("web page", "not the Office format its name says"),
+        ("cut short", "damaged or incomplete"),
+        ("damaged", "damaged or incomplete"),
+    ],
+)
+def test_a_file_that_cannot_be_opened_says_why(tmp_path, extension, kind, message):
+    whole = io.BytesIO()
+    with zipfile.ZipFile(whole, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", "<Types/>" * 200)
+    whole = whole.getvalue()
+    source = tmp_path / f"αρχείο.{extension}"
+    source.write_bytes(
+        {
+            "older format": bytes.fromhex("D0CF11E0A1B11AE1") + bytes(2000),
+            "empty": b"",
+            "web page": b"<html><table></table></html>",
+            "cut short": whole[:100],
+            "damaged": whole[:52] + bytes(20) + whole[72:],
+        }[kind]
+    )
+    with pytest.raises(ValueError, match=message):
+        run(SimpleNamespace(workspace=str(tmp_path), command="inspect", source=source.name))
+
+
+def test_request_saved_with_a_utf8_mark_is_read(tmp_path):
+    (tmp_path / "request.json").write_text('{"title":"Αναφορά"}', encoding="utf-8-sig")
+    assert _spec(tmp_path / "request.json") == {"title": "Αναφορά"}
 
 
 @pytest.mark.parametrize("text", ['{"value":NaN}', '{"a":1,"a":2}', "[]"])
@@ -377,3 +464,72 @@ def test_signal_during_preview_publication_leaves_no_partial_result(tmp_path, mo
     assert not (tmp_path / "preview").exists()
     assert not list(tmp_path.glob(".alysis-office-*"))
     assert source.read_bytes() == original
+
+
+@pytest.fixture
+def no_links(monkeypatch):
+    """A USB drive or network folder that cannot hold hard links."""
+
+    def link(*_args, **_kwargs):
+        raise OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP))
+
+    monkeypatch.setattr(os, "link", link)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows publishes by renaming")
+def test_files_are_published_to_drives_without_hard_links(tmp_path, no_links):
+    (tmp_path / "request.json").write_text(
+        '{"blocks":[{"kind":"paragraph","text":"Δοκιμή"}]}', encoding="utf-8"
+    )
+    result = run(args(tmp_path))
+    output = tmp_path / "result.docx"
+    assert hashlib.sha256(output.read_bytes()).hexdigest() == result["sha256"]
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["request.json", "result.docx"]
+    with pytest.raises(ValueError, match="new output path"):
+        run(args(tmp_path))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows publishes by renaming")
+def test_a_drive_without_hard_links_never_gets_a_replaced_or_partial_file(
+    tmp_path, no_links, monkeypatch
+):
+    from alysis_code.documents.__main__ import _publish_file
+
+    staged, output = tmp_path / "staged", tmp_path / "output"
+    staged.write_bytes(b"new")
+    output.write_bytes(b"already there")
+    with pytest.raises(FileExistsError):
+        _publish_file(staged, output)
+    assert output.read_bytes() == b"already there"
+    output.unlink()
+
+    def full_disk(source, target):
+        target.write(b"n")
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    monkeypatch.setattr("shutil.copyfileobj", full_disk)
+    with pytest.raises(OSError, match=re.escape(os.strerror(errno.ENOSPC))):
+        _publish_file(staged, output)
+    assert not output.exists()
+
+
+@pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="Native directory rename")
+def test_previews_are_published_to_drives_without_an_exclusive_rename(tmp_path, monkeypatch):
+    from alysis_code.office import rendering
+
+    class Library:
+        @staticmethod
+        def rename(*_args):
+            return -1
+
+        renameat2 = renamex_np = rename
+
+    monkeypatch.setattr(rendering.ctypes, "CDLL", lambda *_args, **_kwargs: Library)
+    monkeypatch.setattr(rendering.ctypes, "get_errno", lambda: errno.EINVAL)
+    stage, destination = tmp_path / "stage", tmp_path / "preview"
+    stage.mkdir()
+    (stage / "page.png").write_bytes(b"complete")
+    rendering._publish_directory(stage, destination)
+    assert (destination / "page.png").read_bytes() == b"complete"
+    with pytest.raises(FileExistsError):
+        rendering._publish_directory(stage, destination)

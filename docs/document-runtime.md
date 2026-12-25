@@ -14,6 +14,11 @@ It is hidden in read-only sessions. Start with `{"action":"describe","format":"p
 then write the editable Markdown source and call
 `{"action":"create","format":"pdf","source":"draft.md","output":"report.pdf"}`.
 
+To read an existing PDF, call `{"action":"inspect","source":"report.pdf","pages":"1-20"}`.
+It accepts PDFs of any length up to 50 MiB, returns the text of the pages that fit in one
+read (including form answers and notes), and names the rest in `next_pages`. Pages without
+text come back as images under `Task reviews/`, at most 10 per call.
+
 The CLI remains available in a host terminal with the engine's interpreter. Its
 absolute interpreter path is not necessarily accessible inside a shell container:
 
@@ -36,8 +41,9 @@ may have hardlinks, including attachment snapshots; outputs still reject hardlin
 The PDF helper downloads nothing, executes no subprocesses and never installs
 dependencies. Native operations retain filesystem authorization; direct CLI commands
 retain their shell authorization.
-It supports at most 1 MiB of Markdown, 50 PDF pages, 50 MiB for PDF review, and
-20-inch page dimensions. Unsupported images, font glyphs and complex scripts fail
+It supports at most 1 MiB of Markdown, 50 PDF pages and 50 MiB for PDF review. A page
+longer than 20 inches is drawn at a smaller scale, so a preview is at most 2160 pixels
+on its longer side. Unsupported images, font glyphs and complex scripts fail
 explicitly. Raw HTML is literal text. This renderer does not replace image-led
 design, Word conversion or complex-script shaping.
 

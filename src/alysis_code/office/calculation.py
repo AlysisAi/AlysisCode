@@ -9,8 +9,10 @@ from __future__ import annotations
 import copy
 import io
 import posixpath
+import re
 import tempfile
 import zipfile
+from collections.abc import Collection
 from pathlib import Path
 
 from lxml import etree as ET
@@ -39,26 +41,78 @@ def _worksheets(archive: zipfile.ZipFile) -> dict[str, tuple[str, object]]:
     return result
 
 
-def _formulas(tree) -> dict[str, object]:
+def _names(archive: zipfile.ZipFile) -> set[str]:
+    tables = [
+        _xml(archive.read(part))
+        for part in archive.namelist()
+        if re.fullmatch(r"xl/tables/[^/]+\.xml", part)
+    ]
+    return sheets.local_names(_xml(archive.read("xl/workbook.xml")), tables)
+
+
+def _formulas(tree, names: Collection[str] = (), *, shared: bool = False) -> dict[str, object]:
+    """The cells with a formula. With shared, also those that repeat another cell's formula."""
+    kinds = {"normal", "shared"} if shared else {"normal"}
     result = {}
     for cell in tree.iter(f"{{{NS}}}c"):
         formula = cell.find(f"{{{NS}}}f")
         if formula is not None:
             if (
-                formula.get("t", "normal") != "normal"
-                or set(formula.attrib) - {"t", "ca", "aca"}
+                formula.get("t", "normal") not in kinds
+                or set(formula.attrib)
+                - {"t", "ca", "aca"}
+                - ({"si", "ref"} if formula.get("t") == "shared" else set())
                 or any(
                     formula.get(flag, "false") not in {"0", "1", "false", "true"}
                     for flag in ("ca", "aca")
                 )
-                or not formula.text
+                # Only the first of the cells that share a formula spells it out.
+                or not (formula.text or formula.get("t") == "shared")
             ):
-                raise ValueError(
-                    "Recalculation currently requires ordinary cell formulas; shared/array formulas are unsupported."
+                raise sheets.UnsupportedFormula(
+                    "Recalculation takes formulas of single cells; array formulas and data tables are unsupported."
                 )
-            sheets._formula("=" + formula.text)
+            if formula.text:
+                sheets._formula("=" + formula.text, names)
             result[cell.get("r")] = cell
     return result
+
+
+def _formulas_without_error(data: bytes, *, without_result: bool) -> dict[tuple[str, str], str]:
+    """The formula of each cell whose saved result is a value and not an error. It is empty for
+    a cell that repeats another cell's formula. A workbook that asks to be calculated on opening
+    has none to go by: a program that can't calculate writes a placeholder. `without_result` adds
+    the cells that hold no result at all, as after an edit that couldn't be calculated."""
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        trusted = not sheets.wants_calculation(_xml(archive.read("xl/workbook.xml")))
+        trees = _worksheets(archive)
+    return {
+        (name, cell.get("r")): formula.text or ""
+        for name, (_, tree) in trees.items()
+        for cell in tree.iter(f"{{{NS}}}c")
+        if cell.get("t") != "e"
+        and (formula := cell.find(f"{{{NS}}}f")) is not None
+        and (without_result if cell.find(f"{{{NS}}}v") is None else trusted)
+    }
+
+
+_SHEET = re.compile(r"'[^']*'")
+_COLUMNS = re.compile(r"\[(?:[^\[\]']|'.)*\]")  # Table[net(eur)]
+_CALLED = re.compile(r"((?:_xlfn\.|_xlws\.)*)([^\W\d][\w.]*)\(")
+
+
+def _unknown_functions(formula: str) -> dict[str, bool]:
+    """The functions the calculator doesn't know, from the formula as it saved it, and whether
+    the workbook marks them as functions of a newer program. It writes those it knows in
+    capitals, and leaves the others in small letters. An IFERROR around one hides its error."""
+    plain = re.sub(r"\"[^\"]*\"", "", formula)
+    while (without := _COLUMNS.sub("", plain)) != plain:
+        plain = without
+    return {
+        match[2]: bool(match[1])
+        for match in _CALLED.finditer(_SHEET.sub("", plain))
+        if match[2] != match[2].upper()
+    }
 
 
 def _write_parts(original: bytes, changed: dict[str, bytes], output: Path) -> None:
@@ -68,7 +122,14 @@ def _write_parts(original: bytes, changed: dict[str, bytes], output: Path) -> No
             target.writestr(entry, changed.get(entry.filename, source.read(entry.filename)))
 
 
-def recalculate(source: Path, output: Path, root: Path, **conversion_options) -> dict:
+class UnknownToCalculator(ValueError):
+    """The calculator doesn't know something in a formula that worked where the file was made."""
+
+
+def recalculate(
+    source: Path, output: Path, root: Path, *, made_from: Path | None = None, **conversion_options
+) -> dict:
+    """`made_from` is the workbook an edit started from, when `source` is the edited one."""
     executable = renderer_path()
     if executable is None:
         raise ValueError(
@@ -83,11 +144,12 @@ def recalculate(source: Path, output: Path, root: Path, **conversion_options) ->
     _check_renderable(source)
     with zipfile.ZipFile(io.BytesIO(original)) as archive:
         originals = _worksheets(archive)
-    expected = {name: _formulas(tree) for name, (_, tree) in originals.items()}
+        local = _names(archive)
+    expected = {name: _formulas(tree, local, shared=True) for name, (_, tree) in originals.items()}
     cleared = {}
     for part, tree in originals.values():
         clone = copy.deepcopy(tree)
-        for cell in _formulas(clone).values():
+        for cell in _formulas(clone, local, shared=True).values():
             for value in cell.findall(f"{{{NS}}}v"):
                 cell.remove(value)
         cleared[part] = ET.tostring(clone, xml_declaration=True, encoding="UTF-8")
@@ -115,6 +177,7 @@ def recalculate(source: Path, output: Path, root: Path, **conversion_options) ->
         if set(results) != set(originals):
             raise ValueError("Calculation changed the worksheet set; output was not published.")
         changed, failures, values = {}, [], []
+        unknown: dict[tuple[str, str], dict[str, bool]] = {}
         formula_count = 0
         for name, (part, tree) in originals.items():
             result_tree = results[name][1]
@@ -136,6 +199,9 @@ def recalculate(source: Path, output: Path, root: Path, **conversion_options) ->
                     raise ValueError(
                         f"Calculation returned an empty result for {name}!{reference}; output was not published."
                     )
+                functions = _unknown_functions(result.find(f"{{{NS}}}f").text or "")
+                if functions or (result.get("t") == "e" and value.text == "#NAME?"):
+                    unknown[name, reference] = functions
                 for old_value in cell.findall(f"{{{NS}}}v"):
                     cell.remove(old_value)
                 cell.append(copy.deepcopy(value))
@@ -155,6 +221,23 @@ def recalculate(source: Path, output: Path, root: Path, **conversion_options) ->
                     values.append(record)
             if expected[name]:
                 changed[part] = ET.tostring(tree, xml_declaration=True, encoding="UTF-8")
+        # A name it doesn't know says something about this calculator, which lacks functions of
+        # other programs, and nothing about the workbook, unless the edit brought the name.
+        if unknown:
+            before = _formulas_without_error(
+                original if made_from is None else sheets._snapshot(made_from),
+                without_result=made_from is not None,
+            )
+            for place, functions in unknown.items():
+                now, then = expected[place[0]][place[1]], before.get(place)
+                text = now.find(f"{{{NS}}}f").text or ""
+                stood = then is not None and (then == text or not then or not text)
+                if stood or any(functions.values()):
+                    name = f": {', '.join(sorted(functions)).upper()}" if functions else ""
+                    raise UnknownToCalculator(
+                        f"The calculator here doesn't know a function or name in {place[0]}!"
+                        f"{place[1]}{name}. The formula itself can be right."
+                    )
         _write_parts(original, changed, output)
     return {
         "state": "failed" if failures else "passed",

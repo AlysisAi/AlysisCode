@@ -53,6 +53,7 @@ T = TypeVar("T")
 
 _LOGGER = logging.getLogger(__name__)
 _JITTER_RATIO = 0.25
+_PACED_SPREAD = 0.5
 _OWL_RATE_LIMIT_DELAYS = (1.0, 4.0)
 # An owl waits for its turn under the hosted account's own request limits, which free up by
 # themselves within a minute. Without a stated time the gateway asks for five seconds, and the
@@ -285,6 +286,10 @@ def run_provider_limited_call(
     ``max(general, DEFAULT_CONNECTION_DROP_MAX_RETRIES)``. Both maxima are
     recorded in the config snapshot (``provider_retry_snapshot_values``).
 
+    A throttled answer that names its wait is asked again after that wait for as
+    long as ``retry_wall_clock_cap_seconds`` allows, without using that budget,
+    unless the budget was set below the default.
+
     ``retry_wall_clock_cap_seconds`` bounds how long the throttled,
     no-progress, unavailable, truncated-stream and connection-drop classes may
     keep retrying. It applies by default, so every adapter is bounded; pass
@@ -314,6 +319,9 @@ def run_provider_limited_call(
     # stays the call's start and only feeds the observer's ``elapsed_ms``.
     cap_window_started_at: float | None = None
     retries_used = 0
+    # Waits a provider named itself don't count against the retry budget.
+    named_waits = 0
+    named_wait_seconds = 0.0
     # Waits under the account's own request limits, which no retry budget counts.
     limit_waits = 0
     named_limit = ""
@@ -382,20 +390,36 @@ def run_provider_limited_call(
                     )
                 ):
                     retry_reason = "provider_unavailable"
-            if owl_throttled:
+            if owl_throttled or retry_reason == "provider_throttled":
                 from .openai_compat import alysis_plan_limit_message, alysis_request_limit
 
+                # A used-up plan answers the same until its window moves on or the
+                # person acts, so asking again would only keep them waiting for it.
                 if alysis_plan_limit_message(exc):
                     raise
-                request_limit = alysis_request_limit(exc)
+                if owl_throttled:
+                    request_limit = alysis_request_limit(exc)
             if retry_reason is None or _is_provider_call_non_retryable(exc):
                 raise
-            budget_used = retries_used - limit_waits
+            minimum_wait = bounded_seconds(getattr(exc, "provider_retry_after", 0))
+            # A busy provider that says when to ask again is asked again then, until the time for
+            # retries is over. Growing pauses would let every free moment go by: other chats on the
+            # same account take it, and this one gives up although each of them moves on.
+            paced = (
+                retry_reason == "provider_throttled"
+                and not owl
+                and minimum_wait > 0
+                # A smaller budget someone chose is a decision to give up sooner.
+                and retries_allowed >= DEFAULT_PROVIDER_RETRY_MAX_RETRIES
+                and retry_wall_clock_cap_seconds is not None
+                and named_wait_seconds < retry_wall_clock_cap_seconds
+            )
+            budget_used = retries_used - named_waits - limit_waits
             if request_limit is not None and settings.max_retries > 0:
                 limit_waits += 1
                 # The gateway's short pause after a refusal is still about the limit it named.
                 named_limit = request_limit or named_limit
-            elif connection_drop_budget_exhausted(budget_used, retries_allowed):
+            elif not paced and connection_drop_budget_exhausted(budget_used, retries_allowed):
                 if connection_drop:
                     # Still a genuine error -- nothing was accomplished -- but
                     # a named one, so a campaign can tell a dead route from a
@@ -409,6 +433,11 @@ def run_provider_limited_call(
             elif connection_drop:
                 retry_reason = RETRY_REASON_TRANSPORT_CONNECTION_DROP
                 wait_seconds = connection_drop_delay_seconds(budget_used, jitter_sample=jitter())
+            elif paced:
+                wait_seconds = max(minimum_wait, settings.base_delay_seconds)
+                if named_waits:
+                    # Spread out, so waiting chats don't keep asking in the same moment.
+                    wait_seconds *= 1 + _PACED_SPREAD * jitter()
             else:
                 wait_seconds = _retry_delay_seconds(
                     settings, budget_used, jitter, connection_setup=connection_setup
@@ -420,7 +449,6 @@ def run_provider_limited_call(
             failed_at = clock() if cap_seconds is not None else None
             if cap_window_started_at is None:
                 cap_window_started_at = failed_at
-            minimum_wait = bounded_seconds(getattr(exc, "provider_retry_after", 0))
             # Never shorten the server's minimum delay to fit our retry cap.
             # Return the timing to the caller if the wait exceeds this turn's budget.
             max_wait = settings.max_delay_seconds
@@ -510,6 +538,9 @@ def run_provider_limited_call(
             if semaphore is not None:
                 semaphore.release()
         retries_used += 1
+        if paced:
+            named_waits += 1
+            named_wait_seconds += wait_seconds
         raise_if_cancelled(cancellation_token)
         if sleep_fn is not None:
             # Injected sleepers are an intentional test/host compatibility
@@ -694,6 +725,44 @@ def _is_provider_call_non_retryable(exc: BaseException) -> bool:
         ):
             return True
     return False
+
+
+class StreamedOutput:
+    """What one streamed call has shown, and whether the call may still be asked again.
+
+    Asking again after output was shown would double it, unless the surface can erase that
+    output: the ``stream_restart`` attribute of the text callback, called right before the retry.
+    """
+
+    def __init__(self, on_text_delta: Callable[[str], Any] | None) -> None:
+        self.shown = False
+        self._restart = getattr(on_text_delta, "stream_restart", None)
+        self.erasable = callable(self._restart)
+
+    def emit(self, callback: Callable[[str], Any] | None, delta: str) -> None:
+        if delta:
+            self.shown = True
+        if callback is None:
+            return
+        try:
+            callback(delta)
+        except Exception as exc:
+            # A failure on this side of the connection: asking the provider again can't repair it.
+            mark_provider_call_non_retryable(exc)
+            raise
+
+    def settle_failure(self, error: BaseException) -> None:
+        if self.shown and not self.erasable:
+            mark_provider_call_non_retryable(error)
+
+    def erase_before_retry(self) -> None:
+        if not (self.shown and self.erasable):
+            return
+        self.shown = False
+        try:
+            self._restart()
+        except Exception:  # noqa: BLE001 - rendering must not change the retry
+            _LOGGER.debug("stream_restart_hook_failed", exc_info=True)
 
 
 PROVIDER_ATTEMPT_COUNT_ATTR = "_provider_attempt_count"

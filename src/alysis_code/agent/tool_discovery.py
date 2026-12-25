@@ -8,9 +8,11 @@ import os
 import re
 import unicodedata
 from collections import Counter
+from collections.abc import Iterable
 from typing import Any
 
 from ..context.tool_schema_budgeter import tool_schema_token_total
+from .owl_pictures import fit_owl_pictures
 
 _EAGER_BUILTIN_TOOLS = frozenset(
     {
@@ -251,6 +253,9 @@ _OWL_AGENT_PRIORITY = (
 )
 # The most tools one tool_search result loads.
 SEARCH_RESULT_MAX_TOOLS = 20
+# What the tools of earlier searches may take of every request, beside a new result's own, when the
+# session sets no budget for its schemas.
+LOADED_SCHEMA_TOKENS = 2_000
 # The most tools a turn adds to the session's own: the four memory tools and the tool that binds
 # a turn's deliverables (agent/turn/core.py).
 TURN_ADDED_MAX_TOOLS = 5
@@ -271,6 +276,10 @@ def _schema_chars(tool: Any) -> int:
     return len(json.dumps(getattr(tool, "parameters", {}) or {}, sort_keys=True)) + len(
         str(getattr(tool, "description", "") or "")
     )
+
+
+def _schema_tokens(tools: dict[str, Any], names: list[str]) -> int:
+    return tool_schema_token_total([tools[name].as_openai_tool() for name in names])
 
 
 def _server_of(name: str, tool: Any) -> str:
@@ -462,6 +471,7 @@ def install_tool_discovery(
             "web_fetch",
             "asset_view",
             "session_artifact_read",
+            *fit_owl_pictures(tools),
         }
     if eager_schema_budget_tokens is not None and not defer_builtin_schemas:
         eager_schemas = [
@@ -524,9 +534,10 @@ def install_tool_discovery(
         compact_owl_catalog,
     )
     same_policy = scope is not None and previous_state.get("policy") == policy
-    state = {"generation": 0, "policy": policy}
-    # Under a declared tool limit only the latest result's schemas stay loaded, so a request
-    # never carries more than the up-front budget left room for.
+    # "recent" names the loaded tools, the latest first.
+    state: dict[str, Any] = {"generation": 0, "policy": policy, "recent": []}
+    # Under a declared tool limit no more schemas stay loaded than one search result can hold, so
+    # a request never carries more than the up-front budget left room for.
     page_schemas = defer_builtin_schemas or declared_tool_limit is not None
     for name, tool in connected.items():
         previous = previous_tools.get(name) if same_policy else None
@@ -537,6 +548,9 @@ def install_tool_discovery(
             and bool(previous.metadata.get("schema_loaded"))
             and previous.as_openai_tool() == tool.as_openai_tool()
         )
+    still_loaded = [name for name, tool in connected.items() if tool.metadata["schema_loaded"]]
+    earlier = [name for name in previous_state.get("recent", ()) if name in still_loaded]
+    state["recent"] = [*earlier, *(name for name in still_loaded if name not in earlier)]
 
     def search(arguments: dict[str, Any]) -> dict[str, Any]:
         query, names, offset, limit = search_arguments(arguments)
@@ -565,14 +579,28 @@ def install_tool_discovery(
             available = _named_by(query, _offered(current, connected))[:limit]
         selected = matches[offset : offset + limit]
         changed = False
+        unloaded: list[str] = []
         # An empty result, or asking only for tools already offered, changes nothing loaded before.
         if page_schemas and selected:
-            # Bound this route's working catalog across repeated searches too.
-            # Handlers remain registered and guarded; only schemas are paged.
-            for name, tool in connected.items():
-                if name not in selected and tool.metadata.get("schema_loaded"):
-                    tool.metadata["schema_loaded"] = False
-                    changed = True
+            # Tools found earlier stay: a model that looks up one more is still working with
+            # them, and one that lost the tool it needs calls a wrong one instead. The oldest
+            # make room, so repeated searches stay within this route's limit. Handlers remain
+            # registered and guarded; only schemas are paged.
+            kept = list(selected)
+            room = loaded_room - _schema_tokens(connected, selected)
+            for name in state["recent"]:
+                if name in kept:
+                    continue
+                size = _schema_tokens(connected, [name])
+                if len(kept) >= SEARCH_RESULT_MAX_TOOLS or size > room:
+                    break
+                room -= size
+                kept.append(name)
+            unloaded = [name for name in state["recent"] if name not in kept]
+            for name in unloaded:
+                connected[name].metadata["schema_loaded"] = False
+                changed = True
+            state["recent"] = kept
         for name in selected:
             if not connected[name].metadata["schema_loaded"]:
                 connected[name].metadata["schema_loaded"] = True
@@ -588,9 +616,11 @@ def install_tool_discovery(
         )
         if page_schemas:
             guidance += (
-                " Only this result's optional schemas remain loaded; search again to switch tools."
-                if selected
-                else " The current optional tools remain loaded after an empty result."
+                " Tools found earlier remain loaded too."
+                if not unloaded
+                else " To make room, these are no longer loaded: "
+                + ", ".join(unloaded)
+                + ". Search for one by its exact name to use it again."
             )
         result: dict[str, Any] = {
             "tools": [_summary(connected[name]) for name in selected],
@@ -644,4 +674,88 @@ def install_tool_discovery(
         run=search,
         metadata={"tool_type": "builtin", "discovery_state": state},
     )
+    # What the session's schema budget leaves beside the tools that go with every request.
+    always = [name for name, tool in tools.items() if name not in connected and model_visible(tool)]
+    loaded_room = (
+        LOADED_SCHEMA_TOKENS
+        if eager_schema_budget_tokens is None
+        else eager_schema_budget_tokens - _schema_tokens(tools, always)
+    )
+    # A reopened chat's tools have to fit the same room; None is no limit.
+    state["room"] = loaded_room if page_schemas else None
     return up_front
+
+
+# Written when a chat is reopened: the found tools it goes on with, the latest first. A chat that
+# is reopened again from that log keeps them, also when the search itself is in an older log.
+TOOLS_RESTORED_EVENT = "found_tools_restored"
+
+
+def _found_tools(events: Iterable[Any]) -> list[str]:
+    """The tools a chat's log shows it had found or used, the latest first."""
+    found: list[str] = []
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        kind, payload = event.get("type"), event.get("payload")
+        if kind == "conversation_cleared":
+            found = []
+        if not isinstance(payload, dict):
+            continue
+        names: list[Any] = []
+        if kind == TOOLS_RESTORED_EVENT:
+            found = []
+            names = payload.get("names") if isinstance(payload.get("names"), list) else []
+        elif kind == "tool_call":
+            names = [payload.get("name")]
+        elif kind == "tool_result" and payload.get("name") == "tool_search":
+            result = payload.get("result")
+            listed = result.get("tools") if isinstance(result, dict) else None
+            names = [entry.get("name") for entry in listed or () if isinstance(entry, dict)]
+        names = [name for name in dict.fromkeys(names) if isinstance(name, str)]
+        found = [*names, *(name for name in found if name not in names)]
+    return found
+
+
+def restore_found_tools(session: Any, events: Iterable[Any]) -> list[str]:
+    """Load the tools a reopened chat had found with tool_search.
+
+    What is loaded lives in the engine process, while the conversation comes back from its log. A
+    new process that offered only the first tools would leave the model without ones its own
+    conversation shows it using, and it makes do with a wrong one. Only tools this session
+    registered behind tool_search are loaded, the latest first, within the room a search has."""
+    tools = getattr(session, "tools", None)
+    if not isinstance(tools, dict):
+        return []
+    state = (getattr(tools.get("tool_search"), "metadata", None) or {}).get("discovery_state")
+    if not isinstance(state, dict):
+        return []
+    deferred = {name: tool for name, tool in tools.items() if tool.metadata.get("deferred_schema")}
+    found = [name for name in _found_tools(events) if name in deferred]
+    room = state.get("room")
+    kept = [name for name in state["recent"] if name in deferred]
+    if room is not None:
+        room -= _schema_tokens(deferred, kept)
+    restored: list[str] = []
+    for name in found:
+        if name in kept:
+            continue
+        if room is not None:
+            size = _schema_tokens(deferred, [name])
+            if len(kept) + len(restored) >= SEARCH_RESULT_MAX_TOOLS or size > room:
+                break
+            room -= size
+        restored.append(name)
+    if not restored:
+        return []
+    for name in restored:
+        deferred[name].metadata["schema_loaded"] = True
+    state["recent"] = [*kept, *restored]
+    state["generation"] += 1
+    from .llm_calls import _registered_tool_schema_list
+
+    session.tool_list = _registered_tool_schema_list(tools, getattr(session, "tool_list", None))
+    store = getattr(session, "store", None)
+    if store is not None:
+        store.append(TOOLS_RESTORED_EVENT, {"names": state["recent"]})
+    return restored

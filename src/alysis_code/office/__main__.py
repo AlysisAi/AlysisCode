@@ -11,13 +11,18 @@ import os
 import sys
 import tempfile
 import zipfile
+import zlib
 from pathlib import Path, PurePosixPath
 
-from alysis_code.documents.__main__ import _path
+from alysis_code.documents.__main__ import _path, _publish_file, _shown_path, _source_path
+from alysis_code.file_classification import binary_content_description
 from alysis_code.office import FORMATS, office_capability_status
+from alysis_code.office.digests import require_digest
+from alysis_code.office.strict import is_strict
 
 MAX_SPEC = 2 * 1024 * 1024
 MAX_FILE = 50 * 1024 * 1024
+MAX_PART = 20 * 1024 * 1024
 MAX_EXPANDED = 100 * 1024 * 1024
 
 
@@ -46,7 +51,7 @@ def _spec(path: Path) -> dict:
         raise ValueError("Request JSON must use finite numbers.")
 
     value = json.loads(
-        _read(path, MAX_SPEC).decode("utf-8"),
+        _read(path, MAX_SPEC).decode("utf-8-sig"),  # Windows programs may add a UTF-8 mark.
         object_pairs_hook=unique,
         parse_constant=invalid_constant,
     )
@@ -57,6 +62,15 @@ def _spec(path: Path) -> dict:
 
 def _package(data: bytes) -> None:
     """Bound package expansion before passing a snapshot to format libraries."""
+    if not zipfile.is_zipfile(io.BytesIO(data)):
+        raise ValueError(_not_a_package(data))
+    try:
+        _check_package(data)
+    except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError) as exc:
+        raise ValueError("This file is damaged or incomplete, so it can't be opened.") from exc
+
+
+def _check_package(data: bytes) -> None:
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         entries = archive.infolist()
         if len(entries) > 5000 or sum(entry.file_size for entry in entries) > MAX_EXPANDED:
@@ -72,8 +86,15 @@ def _package(data: bytes) -> None:
             ):
                 raise ValueError("Office package contains duplicate or invalid entries.")
             names.add(name)
-            if entry.flag_bits & 1 or entry.file_size > 20 * 1024 * 1024:
-                raise ValueError("Encrypted or oversized Office parts are unsupported.")
+            if entry.flag_bits & 1:
+                raise ValueError("Encrypted Office parts are unsupported.")
+            if entry.file_size > MAX_PART:
+                raise ValueError(
+                    f"This file is too large to open here: {name} is "
+                    f"{entry.file_size / 2**20:.0f} MB unpacked, over the limit of "
+                    f"{MAX_PART // 2**20} MB for one part (a sheet, slide or picture). Nothing is "
+                    "wrong with the file."
+                )
             if "vbaproject" in name.lower():
                 raise ValueError("Macro-enabled Office files are unsupported.")
             if name.endswith((".xml", ".rels")):
@@ -82,6 +103,91 @@ def _package(data: bytes) -> None:
                     raise ValueError("Office XML entities are unsupported.")
         if "[Content_Types].xml" not in names:
             raise ValueError("Input is not an Office Open XML package.")
+    if is_strict(data):
+        raise ValueError(
+            "This file was saved in Office's \"Strict Open XML\" variant, which can't be read here. "
+            "In Office, Save As the ordinary Word, Excel or PowerPoint format makes a copy that can."
+        )
+
+
+def _bring_in_rows(root: Path, spec: dict, *, read_guard, **execution) -> None:
+    """Replace each sheet's rows_from with the rows it names in another workbook."""
+    from alysis_code.documents.__main__ import _check_execution
+
+    from .cell_reading import copied_rows
+
+    sheets = spec.get("sheets")
+    for sheet in sheets if isinstance(sheets, list) else ():
+        if not isinstance(sheet, dict) or "rows_from" not in sheet:
+            continue
+        wanted = sheet.pop("rows_from")
+        if "rows" in sheet:
+            raise ValueError("Give a sheet rows or rows_from, not both.")
+        if (
+            not isinstance(wanted, dict)
+            or set(wanted) != {"source", "cells"}
+            or not all(isinstance(value, str) and value for value in wanted.values())
+        ):
+            raise ValueError("rows_from needs source, a workbook's path, and cells, a range in it.")
+        path = _source_path(root, wanted["source"])
+        if _format(path) != "xlsx":
+            raise ValueError("rows_from reads .xlsx workbooks.")
+        if read_guard is not None:
+            read_guard(wanted["source"])
+        data = _read(path, MAX_FILE)
+        _package(data)
+        sheet["rows"] = copied_rows(
+            data, wanted["cells"], check=lambda: _check_execution(**execution)
+        )
+
+
+def read_cells(root: Path, source: str, cells: str, output: str | None, **execution) -> dict:
+    """Part of a workbook's cells, or all of the named ones as a CSV file."""
+    from alysis_code.documents.__main__ import _check_execution
+
+    from .cell_reading import read_part, save_csv
+
+    path = _source_path(root, source)
+    data = _read(path, MAX_FILE)
+    _package(data)
+
+    def check() -> None:
+        _check_execution(**execution)
+
+    if output is None:
+        found = {"status": "inspected", **read_part(data, cells, check=check)}
+    else:
+        found = {
+            "status": "created",
+            "output": output,
+            **save_csv(data, cells, _path(root, output), check=check),
+        }
+    return {
+        "format": "xlsx",
+        "source": _shown_path(root, path),
+        "source_sha256": hashlib.sha256(data).hexdigest(),
+        **found,
+    }
+
+
+def _not_a_package(data: bytes) -> str:
+    """Why bytes under an Office name can't be opened, in the person's terms."""
+    from alysis_code.bots.documents import ENCRYPTED_PACKAGE_STREAMS, compound_stream_names
+
+    if not data:
+        return "This file is empty."
+    if ENCRYPTED_PACKAGE_STREAMS <= compound_stream_names(data):
+        return (
+            "This file is protected with a password, so it can't be opened. A copy saved without "
+            "the password works."
+        )
+    kind = binary_content_description(data)
+    if data.startswith(b"PK"):
+        return "This file is damaged or incomplete, so it can't be opened."
+    return (
+        f"This file is {kind or 'plain text'}, not the Office format its name says, so it can't be "
+        "opened. Use a copy saved in that format, or its real extension."
+    )
 
 
 def _adapter(format_name: str):
@@ -106,7 +212,7 @@ def run(args) -> dict:
             else adapter.GUIDE["create"],
         }
     root = Path(args.workspace).resolve(strict=True)
-    source = _path(root, args.source) if getattr(args, "source", None) else None
+    source = _source_path(root, args.source) if getattr(args, "source", None) else None
     spec_path = _path(root, args.spec) if getattr(args, "spec", None) else None
     spec = _spec(spec_path) if spec_path else None
     format_name = args.format if args.command == "create" else _format(source)
@@ -115,6 +221,14 @@ def run(args) -> dict:
         input_check = spec.pop("input_check")
         if not isinstance(input_check, dict):
             raise ValueError("input_check must be an object")
+    if args.command == "create" and format_name == "xlsx":
+        _bring_in_rows(
+            root,
+            spec,
+            read_guard=getattr(args, "read_guard", None),
+            execution_deadline=getattr(args, "execution_deadline", None),
+            cancel_check=getattr(args, "cancel_check", None),
+        )
     if args.command == "inspect" and spec_path and (input_check is None or spec):
         raise ValueError("An XLSX inspect spec accepts only input_check")
 
@@ -144,8 +258,18 @@ def run(args) -> dict:
     if data is not None:
         _package(data)
     source_hash = hashlib.sha256(data).hexdigest() if data is not None else None
-    if args.command == "edit" and spec.get("expected_source_sha256") != source_hash:
-        raise ValueError("Source changed: inspect it again and use its expected_source_sha256.")
+    if args.command == "edit" and not spec.get("expected_source_sha256"):
+        raise ValueError(
+            "The spec needs expected_source_sha256: copy source_sha256 from inspect, which shows "
+            "which version of the file the changes are for."
+        )
+    if args.command == "edit":
+        require_digest(
+            spec["expected_source_sha256"],
+            source_hash,
+            "expected_source_sha256",
+            "Source changed: inspect it again and use its expected_source_sha256.",
+        )
     with tempfile.TemporaryDirectory(prefix=".alysis-office-", dir=root) as temp:
         stage = Path(temp)
         snapshot = stage / ("source." + format_name)
@@ -160,7 +284,7 @@ def run(args) -> dict:
             return {
                 "status": "inspected",
                 "format": format_name,
-                "source": str(source.relative_to(root)),
+                "source": _shown_path(root, source),
                 "source_sha256": source_hash,
                 "content": adapter.inspect(snapshot),
                 **(
@@ -182,27 +306,54 @@ def run(args) -> dict:
         else:
             details = {}
 
-        calculation = None
+        calculation, attention = None, []
         has_formulas = format_name == "xlsx" and details.get("formula_count", 0) > 0
-        if args.command == "recalculate" or (
+        if details.pop("results_kept", False) and has_formulas:
+            calculation = {
+                "state": "unchanged",
+                "formula_count": details["formula_count"],
+                "guidance": "Only the look of cells changed, so every formula keeps the result "
+                "that was saved with the file.",
+            }
+        elif args.command == "recalculate" or (
             has_formulas and office_capability_status()["calculation"]["state"] == "configured"
         ):
             from alysis_code.execution_deadline import deadline_timeout_or_raise
-            from alysis_code.office.calculation import recalculate
+            from alysis_code.office.calculation import UnknownToCalculator, recalculate
 
             calculated = stage / "calculated.xlsx"
-            calculation = recalculate(
-                snapshot if args.command == "recalculate" else staged_output,
-                calculated,
-                root,
-                timeout_seconds=deadline_timeout_or_raise(
-                    getattr(args, "execution_deadline", None),
-                    90.0,
-                    reserve_seconds=1.0,
-                    operation="document_operation",
-                ),
-                cancel_check=getattr(args, "cancel_check", None),
-            )
+            try:
+                calculation = recalculate(
+                    snapshot if args.command == "recalculate" else staged_output,
+                    calculated,
+                    root,
+                    made_from=snapshot if args.command == "edit" else None,
+                    timeout_seconds=deadline_timeout_or_raise(
+                        getattr(args, "execution_deadline", None),
+                        90.0,
+                        reserve_seconds=1.0,
+                        operation="document_operation",
+                    ),
+                    cancel_check=getattr(args, "cancel_check", None),
+                )
+            except ValueError as error:
+                # The edit itself is sound: a workbook made in Excel may use formulas this
+                # calculator doesn't take, and Excel works them out when it opens the file.
+                if args.command != "edit" or (
+                    details.get("edit_profile") != "cells_in_place"
+                    and not isinstance(error, UnknownToCalculator)
+                ):
+                    raise
+                calculated = staged_output
+                calculation = {
+                    "state": "unavailable",
+                    "formula_count": details["formula_count"],
+                    "reason": str(error),
+                    "guidance": (
+                        "The workbook keeps its formulas, and Excel works them out when it opens "
+                        "the file. Results may look blank in previews until then. Say so."
+                    ),
+                }
             if (
                 details.get("edit_profile") == "preserve_package_cells"
                 and calculation["state"] != "passed"
@@ -243,8 +394,12 @@ def run(args) -> dict:
                 "detail": "Recalculation checks current results. To verify an editable report, try one authoritative input change with input_check.",
             }
         if format_name == "xlsx" and args.command == "edit":
+            # Imported here: it brings openpyxl, and every engine start imports this module.
+            from alysis_code.office import edit_review
+
             evidence = details["revision_evidence"]
             evidence["output_sha256"] = inspected["source_sha256"]
+            attention = edit_review.findings(produced, adapter.written_cells(spec["changes"]))
             if calculation and calculation["state"] == "passed":
                 evidence["formula_displays"] = adapter.formula_changes(
                     snapshot, staged_output, calculation
@@ -253,7 +408,7 @@ def run(args) -> dict:
                 evidence["formula_displays"] = {
                     "state": calculation["state"] if calculation else "no_formulas"
                 }
-        if calculation and calculation["state"] != "unavailable":
+        if calculation and calculation["state"] not in {"unavailable", "unchanged"}:
             inspected.update(
                 formula_results="recalculated",
                 cached_values="recalculated_this_operation",
@@ -266,17 +421,13 @@ def run(args) -> dict:
             raise ValueError("Source changed during the operation; output was not published.")
         _path(root, str(output))
         output.parent.mkdir(parents=True, exist_ok=True)
-        # Both publish an already complete file atomically and fail if the name was taken.
-        # Restricted Windows processes can rename files even when hard links are denied.
-        if os.name == "nt":
-            os.rename(staged_output, output)
-        else:
-            os.link(staged_output, output)
+        _publish_file(staged_output, output)
         return {
             "status": {"create": "created", "edit": "edited", "recalculate": "recalculated"}[
                 args.command
             ],
             "format": format_name,
+            **({"check_before_answering": attention} if attention else {}),
             "output": str(output.relative_to(root)),
             "sha256": hashlib.sha256(produced).hexdigest(),
             "source_sha256": source_hash,

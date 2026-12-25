@@ -75,11 +75,13 @@ from .provider_limits import (
     DEFAULT_PROVIDER_CONCURRENCY_CAPS,
     DEFAULT_PROVIDER_RETRY_WALL_CLOCK_CAP_SECONDS,
     ProviderRetrySettings,
+    StreamedOutput,
     best_effort_provider_key,
     mark_provider_call_non_retryable,
     run_provider_limited_call,
 )
 from .rate_limit_metadata import HARD_QUOTA_CODES, provider_error_detail
+from .request_headers import sendable_headers
 from .request_plan import LLMRequestPlan, RequestCachePlan, WireRequestDiagnostics
 from .request_shape import build_request_shape_report
 from .streaming import (
@@ -363,7 +365,7 @@ def _without_responses_reasoning_summary(payload: dict[str, Any]) -> bool:
 
 
 def _headers_with_default_accept_encoding(headers: dict[str, str]) -> dict[str, str]:
-    request_headers = dict(headers)
+    request_headers = sendable_headers(headers)
     if not any(key.lower() == "accept-encoding" for key in request_headers):
         request_headers["accept-encoding"] = _DEFAULT_ACCEPT_ENCODING
     return request_headers
@@ -2779,37 +2781,16 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
         )
         telemetry_on_text_delta = telemetry.wrap_text_delta(on_text_delta)
         telemetry_on_reasoning_delta = telemetry.wrap_reasoning_delta(on_reasoning_delta)
-        public_output_emitted = False
+        output = StreamedOutput(on_text_delta)
 
         def _tracked_text_delta(delta: str) -> None:
-            nonlocal public_output_emitted
-            if delta:
-                public_output_emitted = True
-            if telemetry_on_text_delta is not None:
-                telemetry_on_text_delta(delta)
+            output.emit(telemetry_on_text_delta, delta)
 
         def _tracked_reasoning_delta(delta: str) -> None:
-            nonlocal public_output_emitted
-            if delta:
-                public_output_emitted = True
-            if telemetry_on_reasoning_delta is not None:
-                telemetry_on_reasoning_delta(delta)
-
-        # A surface that can erase a reply it was already showing (the delta callback's
-        # stream_restart channel, as for Chat Completions) lets a reply that a dropped connection,
-        # a busy provider or a cut-off stream broke off be asked again after output reached it: the
-        # partial reply is erased right before the retry.
-        restart_surface = getattr(on_text_delta, "stream_restart", None)
-        surface_can_reset = callable(restart_surface)
+            output.emit(telemetry_on_reasoning_delta, delta)
 
         def _on_provider_retry(attempt: int, reason: str, wait_seconds: float) -> None:
-            nonlocal public_output_emitted
-            if public_output_emitted and surface_can_reset:
-                public_output_emitted = False
-                try:
-                    restart_surface()
-                except Exception:  # noqa: BLE001 - rendering must not change the retry
-                    _LOGGER.debug("stream_restart_hook_failed", exc_info=True)
+            output.erase_before_retry()
             telemetry.on_retry(attempt, reason, wait_seconds)
 
         def _finalize_response(response: LLMResponse) -> LLMResponse:
@@ -3025,22 +3006,22 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
                         "OpenAI Responses decompression failed: "
                         f"{sanitize_error_text_for_output(e)}"
                     )
-                    if stream and public_output_emitted and not surface_can_reset:
-                        mark_provider_call_non_retryable(err)
+                    if stream:
+                        output.settle_failure(err)
                     raise err from e
                 except DeadlineExhausted:
                     raise
                 except Exception as e:  # noqa: BLE001
                     raise_if_cancelled(cancellation_token)
                     if isinstance(e, LLMError):
-                        if stream and public_output_emitted and not surface_can_reset:
-                            mark_provider_call_non_retryable(e)
+                        if stream:
+                            output.settle_failure(e)
                         raise
                     err = LLMError(
                         f"OpenAI Responses request failed: {sanitize_error_text_for_output(e)}"
                     )
-                    if stream and public_output_emitted and not surface_can_reset:
-                        mark_provider_call_non_retryable(err)
+                    if stream:
+                        output.settle_failure(err)
                     raise err from e
                 if response.status_code >= 400:
                     if (
@@ -3186,6 +3167,9 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
                 if value.get("error"):
                     raise _responses_stream_error(value, "error", headers=response.headers)
                 whole = self._parse_chat_response(httpx.Response(200, text=text))
+                if on_reasoning_delta is not None:
+                    for reasoning in whole.reasoning:
+                        on_reasoning_delta(reasoning.text)
                 if on_text_delta is not None and whole.content:
                     on_text_delta(whole.content)
                 return whole

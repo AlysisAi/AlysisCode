@@ -71,6 +71,11 @@ _WSL_UNC_RE = re.compile(
 _DEFAULT_WSL_MOUNT_ROOT = "/mnt"
 
 
+# What ordinary text raises when it is tried as a path: a "word" too long for a file name, a ~name
+# with no such person, or a character no path can hold.
+NOT_A_PATH = (OSError, RuntimeError, ValueError)
+
+
 class AttachmentError(ValueError):
     """A path the composer cannot turn into an attachment chip."""
 
@@ -130,7 +135,10 @@ def normalize_dropped_path(raw: str) -> str | None:
     if len(text) >= 2 and text[0] == text[-1] and text[0] in {'"', "'"}:
         text = text[1:-1].strip()
     elif text.lower().startswith("file://"):
-        parsed = urlparse(text)
+        try:
+            parsed = urlparse(text)
+        except ValueError:
+            return None  # ordinary text that only starts like an address
         decoded = unquote(parsed.path)
         if parsed.netloc and parsed.netloc.lower() not in {"", "localhost"}:
             decoded = f"//{parsed.netloc}{decoded}"
@@ -146,12 +154,25 @@ def normalize_dropped_path(raw: str) -> str | None:
 
 
 def _split_quoted(text: str) -> list[str]:
-    """Split a single line on whitespace while keeping quoted runs together."""
+    """Split a single line on whitespace while keeping quoted runs together.
+
+    A POSIX path dropped among others escapes its own spaces and quotes with a backslash, so
+    those belong to the path; in a Windows path the backslash only separates.
+    """
 
     tokens: list[str] = []
     current: list[str] = []
     quote: str | None = None
+    escaped = False
     for char in text:
+        if escaped:
+            current.append(char)
+            escaped = False
+            continue
+        if char == "\\" and quote is None and current and current[0] in "/~":
+            current.append(char)
+            escaped = True
+            continue
         if quote is not None:
             current.append(char)
             if char == quote:
@@ -247,15 +268,12 @@ def _resolve_existing(candidate: str) -> Path | None:
     if not normalized:
         return None
     for text in _location_candidates(normalized):
-        path = Path(text).expanduser()
-        if not path.is_absolute():
-            continue
         try:
-            resolved = path.resolve()
-        except OSError:
+            path = Path(text).expanduser()
+            if path.is_absolute() and (resolved := path.resolve()).exists():
+                return resolved
+        except NOT_A_PATH:
             continue
-        if resolved.exists():
-            return resolved
     return None
 
 
@@ -401,19 +419,20 @@ class AttachmentRegistry:
             text = normalize_dropped_path(str(path)) or str(path)
         # A typed "/image C:\Users\me\a.png" inside WSL deserves the same
         # translation a dropped path gets.
-        for candidate in _location_candidates(text):
-            probe = Path(candidate).expanduser()
-            if probe.is_absolute() and probe.exists():
-                text = candidate
-                break
-        resolved = Path(text).expanduser()
-        if not resolved.is_absolute() and root is not None:
-            resolved = Path(root) / resolved
         try:
+            for candidate in _location_candidates(text):
+                probe = Path(candidate).expanduser()
+                if probe.is_absolute() and probe.exists():
+                    text = candidate
+                    break
+            resolved = Path(text).expanduser()
+            if not resolved.is_absolute() and root is not None:
+                resolved = Path(root) / resolved
             resolved = resolved.resolve()
-        except OSError as exc:  # noqa: BLE001 - surfaced inline
+            found = resolved.exists()
+        except NOT_A_PATH as exc:  # surfaced inline
             raise AttachmentError(f"Could not resolve {path}: {exc}") from exc
-        if not resolved.exists():
+        if not found:
             raise AttachmentError(f"File not found: {path}")
         kind = classify_attachment(resolved, max_image_bytes=self._max_image_bytes)
         size: int | None = None

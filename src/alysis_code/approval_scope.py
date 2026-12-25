@@ -6,6 +6,7 @@ import os
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
+from pathlib import PureWindowsPath
 from typing import Any
 
 SCOPE_EXACT_COMMAND_HASH = "exact_command_hash"
@@ -60,8 +61,13 @@ def dir_grants_enabled() -> bool:
 
 
 def _plain_relative_file_path(text: str) -> bool:
-    """A workspace-relative path with no absolute prefix and no dot segments."""
-    if not text or text.startswith("/"):
+    """A workspace-relative path with no absolute prefix and no dot segments.
+
+    A Windows path is absolute in more ways: with a drive (``C:/x``), relative to a
+    drive (``C:x``) or on a server (``//server/share``). They are refused on every
+    system. A name with a colon elsewhere then only loses the folder-wide offer.
+    """
+    if not text or text.startswith("/") or PureWindowsPath(text).drive:
         return False
     return all(segment not in {"", ".", ".."} for segment in text.split("/"))
 
@@ -72,7 +78,8 @@ def approval_dir_grant_candidate(request: Any) -> str | None:
     Returns the workspace-relative directory (posix, trailing ``/``) when the
     request is a dir-grantable kind whose files all live in one directory that
     is not the workspace root; ``None`` otherwise (including for approvals
-    marked ``allow_for_session_disabled`` - sensitive-file prompts never widen).
+    marked ``allow_for_session_disabled`` - sensitive-file prompts never widen, and
+    for files in a folder outside the workspace: those are asked about each time).
     """
     if not dir_grants_enabled():
         return None
@@ -81,6 +88,8 @@ def approval_dir_grant_candidate(request: Any) -> str | None:
         return None
     metadata = getattr(request, "metadata", None)
     if isinstance(metadata, dict) and metadata.get("allow_for_session_disabled"):
+        return None
+    if getattr(request, "outside_folder", None):
         return None
     files = getattr(request, "files", None) or ()
     normalized = _normalize_files(files if isinstance(files, list | tuple) else ())
@@ -108,6 +117,8 @@ def request_matches_dir_grants(request: Any, grants: Iterable[tuple[str, str]]) 
         return False
     metadata = getattr(request, "metadata", None)
     if isinstance(metadata, dict) and metadata.get("allow_for_session_disabled"):
+        return False
+    if getattr(request, "outside_folder", None):
         return False
     files = getattr(request, "files", None) or ()
     normalized = _normalize_files(files if isinstance(files, list | tuple) else ())
@@ -369,7 +380,9 @@ def approval_request_is_destructive(request: Any) -> bool:
     if kind in _DESTRUCTIVE_APPROVAL_KINDS:
         return True
     metadata = getattr(request, "metadata", None)
-    if isinstance(metadata, dict) and metadata.get("destructive") is True:
+    if isinstance(metadata, dict) and (
+        metadata.get("destructive") is True or metadata.get("deletes")
+    ):
         return True
     command = getattr(request, "command", None)
     return bool(command and _DESTRUCTIVE_COMMAND_PATTERN.search(str(command)))

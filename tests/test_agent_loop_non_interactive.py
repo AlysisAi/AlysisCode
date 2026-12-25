@@ -95,6 +95,30 @@ def test_fullaccess_mode_still_requires_person_approval_for_unknown_effects(tmp_
         tools["shell_run"].run({"cmd": "rm -rf /definitely-not-a-real-path-for-tests"})
 
 
+@pytest.mark.parametrize(
+    ("arguments", "given"),
+    [({"command": "echo καλημέρα"}, "command"), ({"cmd": "  ", "cwd": "."}, "cwd"), ({}, None)],
+)
+def test_a_shell_call_without_a_command_says_which_argument_is_missing(
+    tmp_path: Path, arguments: dict[str, str], given: str | None
+) -> None:
+    tools = build_tools(
+        root=tmp_path,
+        console=Console(file=io.StringIO()),
+        store=_store(tmp_path),
+        mode="auto",
+        yes=True,
+        non_interactive=True,
+    )
+
+    with pytest.raises(AgentRuntimeError, match="Missing required argument: cmd") as caught:
+        tools["shell_run"].run(arguments)
+
+    assert "Blocked" not in str(caught.value)
+    if given:
+        assert f"arguments given: {given}" in str(caught.value)
+
+
 def test_git_apply_patch_strict_scope_blocks_out_of_scope_patch(tmp_path: Path) -> None:
     tools = build_tools(
         root=tmp_path,

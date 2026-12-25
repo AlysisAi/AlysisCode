@@ -105,6 +105,9 @@ The approval capability is advertised as:
 }
 ```
 
+`features.user_questions` carries the same two limits for questions: `timeout_seconds_default`
+(1209600) once the host has read a question, and `timeout_seconds_unattended` (60).
+
 IDE clients should separate baseline protocol viability from feature availability. For the VS Code
 extension, baseline Cockpit compatibility requires only `initialize`, `health`, and
 `getCapabilities`. Chat/run, management domains, and artifacts each
@@ -210,6 +213,13 @@ Supported event types are the existing surface event types, including `message_d
 `tool_call_started` names a tool by its public operation; a tool from an MCP server is
 `external_tool`, and its payload also carries the tool's full name in `mcp_tool`
 (`mcp__<server>__<tool>`). Other tools' payloads have no `mcp_tool`.
+
+A reply whose result is open ends with one English line that says why, such as "Not verified:
+required or observed checks failed." A host that says this itself names the notes it can show in
+`session.create.outcome_notes`, from the list in `features.outcome_notes.notes`. When it names every
+note of a reply, the reply comes without the line, and the `assistant_message` and `final` records of
+the session log carry `outcome_notes`: a list of `{note, count?, items?}`. `items` are the words of the request that `not_shown` quotes, up to
+10 of at most 80 characters. Otherwise the line stays.
 
 Hosts can opt in to `session.create.stream_reset` if `features.run_chat_options.stream_reset` is true.
 When a provider restarts an unfinished streamed response, a `message_delta` with
@@ -403,7 +413,9 @@ Only one prompt runs per session. Additional sends remain durable and ordered un
 turn finishes. `chat.queue.list` returns a bounded, redacted queue summary, `chat.queue.get` returns
 one redacted prompt record, and `chat.queue.delete` cancels a pending prompt. Running prompts use
 fenced leases so a stale bridge process cannot complete a prompt claimed by a replacement process.
-Pending and expired-running prompts are recovered when a retained session is resumed.
+Pending and expired-running prompts are recovered when a retained session is resumed. A session
+created under the id of a saved chat does not start them before `session.resume` has loaded its
+conversation (or, without a resume, before the next `chat.send`).
 
 ### chat.steer, chat.steer.take
 
@@ -933,8 +945,9 @@ the CLI session helpers.
 
 ### session.clear
 
-Clears live in-memory conversation messages when the session runtime exposes a mutable message
-list.
+Clears the conversation: the live messages and what a later `session.resume` of the same chat
+loads. The engine's own starting messages (its instructions and the workspace context) stay, and
+`messages_after` counts them. The log on disk keeps every record.
 
 ```json
 {"protocol_version":"1","id":"clear-1","method":"session.clear","params":{"session_id":"20260519T100000Z_abcd1234"}}
@@ -1410,8 +1423,8 @@ allowance is stored.
 An approval waits until the person answers it, stops the task or closes the host. `expires_at` is 14
 days ahead: clients need a valid expiry time, and a JavaScript timer set to it holds 24.8 days at most. A host that starts a turn with nobody at
 the screen, such as a scheduled task, sends `unattended: true` with `chat.send` or `run.start`; the
-approvals of that turn expire after 300 seconds. An approval requested after the turn was cancelled
-or the bridge began to close is denied without an event. Timeout is fail-closed: the agent receives
+approvals of that turn expire after 300 seconds, and it goes on without an answer to a question after
+60. An approval requested after the turn was cancelled or the bridge began to close is denied without an event. Timeout is fail-closed: the agent receives
 `ApprovalDecision(allow=False)`, the bridge emits `kind: "approval_result"` with
 `"status": "expired"`, and the pending registry entry is cleaned up.
 
@@ -1438,8 +1451,15 @@ broker's `{session_id, job_id, questions}` snapshots. It can inspect an active j
 that session's last job. `session.userQuestions.answer` additionally requires
 `request_id` and `answers` (one `{id, selected: string[], text}` object for each question).
 `session.userQuestions.touch` requires the same identifiers and renews the pending
-question's interaction lease. Neither answer nor touch accepts a finished, cancelled,
-mismatched or expired turn. A preselected option is not an answer. The desktop presents
+question's interaction lease. A question the host has read waits for the person like an approval
+(`user_questions.timeout_seconds_default` in the capabilities, renewed by touch); in a turn sent
+with `unattended: true` it ends after `timeout_seconds_unattended` without a touch, and so does
+one that no host reads. Its status is `pending`, `answered`, `timed_out` or `cancelled`, and
+`waiting` says that the turn has nothing left to do until the answer comes. Neither answer nor touch
+accepts a finished, cancelled,
+mismatched or expired turn. A preselected option is not an answer. A `chat.steer` message sent
+while the turn waits for an answer closes the question as `cancelled`, keeps the answers already
+confirmed, and is read next. The desktop presents
 these questions; the VS Code client exposes typed methods but has no presenter yet.
 
 `host.action.dispatched` is a host-only acknowledgement for negotiated

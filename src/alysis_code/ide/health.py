@@ -13,7 +13,9 @@ from ..host_actions import (
 )
 from ..mcp.connector_host import MAX_CONNECTOR_PLUGINS, VERIFIED_CONNECTOR_PLUGIN_IDS
 from ..mcp.plugin_hub import MAX_HUB_APPS, MAX_HUB_TOOLS
+from ..run_outcome import OUTCOME_NOTES
 from ..surface.events import EVENT_REGISTRY
+from ..user_questions import QUESTION_TIMEOUT_SECONDS
 from .activity_events import activity_capabilities
 from .approval_binding import (
     APPROVAL_ACTION_SCHEMA,
@@ -33,6 +35,10 @@ from .protocol import EXPLICIT_SKILL_INVOCATION, PROTOCOL_VERSION
 DEFAULT_APPROVAL_TIMEOUT_SECONDS = 14 * 24 * 60 * 60
 # Where nobody may be there to answer, a task ends instead of staying open.
 UNATTENDED_APPROVAL_TIMEOUT_SECONDS = 5 * 60
+# A question the host shows waits like an approval. Where nobody may be there, the task goes on
+# with its best judgment after this long without anyone touching the question.
+DEFAULT_QUESTION_TIMEOUT_SECONDS = DEFAULT_APPROVAL_TIMEOUT_SECONDS
+UNATTENDED_QUESTION_TIMEOUT_SECONDS = QUESTION_TIMEOUT_SECONDS
 
 SUPPORTED_METHODS = (
     "initialize",
@@ -260,8 +266,18 @@ def capabilities_payload() -> dict[str, Any]:
             "embedded_browser": {"version": 1, "interactions_version": 1},
             "open_panels": {"version": 1, "workspace_files": 1},
             "desktop_terminal": {"version": 1, "mutation_mode": "fullaccess"},
-            "user_questions": {"version": 1, "opt_in": "session.create.user_questions"},
+            "user_questions": {
+                "version": 1,
+                "opt_in": "session.create.user_questions",
+                "timeout_seconds_default": DEFAULT_QUESTION_TIMEOUT_SECONDS,
+                "timeout_seconds_unattended": UNATTENDED_QUESTION_TIMEOUT_SECONDS,
+            },
             "next_steps": {"version": 1, "opt_in": "session.create.next_steps"},
+            "outcome_notes": {
+                "version": 1,
+                "opt_in": "session.create.outcome_notes",
+                "notes": list(OUTCOME_NOTES),
+            },
             # plan_updated events, when the engine's plan tool setting is on.
             "plan": {"version": 1, "opt_in": "session.create.plan"},
             "desktop_session_controls": {

@@ -291,17 +291,19 @@ def test_displacement_collision_preserves_other_writers_file(tmp_path, monkeypat
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows guarded image publication")
 def test_image_does_not_bypass_denied_publication(tmp_path, monkeypatch):
+    import alysis_code.tools.fs as fs
     import alysis_code.tools.image_generation as images
 
     def refuse(*args, **kwargs):
         raise PermissionError("guarded rename refused")
 
-    monkeypatch.setattr(images, "rename_host_file_no_replace", refuse)
+    # A picture is published by the file tools' own no-replace step.
+    monkeypatch.setattr(fs, "rename_host_file_no_replace", refuse)
     target = tmp_path / "image.bin"
     with pytest.raises(PermissionError, match="guarded rename refused"):
         images._atomic_create_bytes(target, b"synthetic image")
     assert not target.exists()
-    assert not list(tmp_path.glob(".*.tmp"))
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_tool_edit_returns_stale_file_when_approval_wait_races(tmp_path: Path) -> None:

@@ -570,5 +570,6 @@ def test_ddgs_uses_the_isolated_gate_and_verifies_the_site(
     assert isolated == []
 
     monkeypatch.setattr(ENGINES["text"]["mojeek"], "search_url", "https://other.example.test/")
-    assert _default_text_search("Public news", max_results=3, timeout_s=6) == []
+    with pytest.raises(web_search_ddgs.DdgsUnreachableError):
+        _default_text_search("Public news", max_results=3, timeout_s=6)
     assert handler.seen[-1] == "CONNECT other.example.test:443"

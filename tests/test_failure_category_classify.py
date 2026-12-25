@@ -123,13 +123,35 @@ def test_extract_status_code_walks_exception_chain() -> None:
         "maximum context length is 128000 tokens",
         "prompt is too long: 200000 tokens > 180000 maximum",
         "input token count exceeds the model context window",
-        "The input token count (1196265) exceeds the maximum number of tokens allowed (1048575).",
-        "input length and `max_tokens` exceed context limit: 190000 + 21333 > 200000",
+        # The same refusal as other services word it, with their own numbers inside.
+        "LLM error 400: The input token count (1200000) exceeds the maximum number of tokens "
+        "allowed (1048576).",
+        "input length and `max_tokens` exceed context limit: 188240 + 21333 > 200000, "
+        "decrease input length or `max_tokens` and try again",
         "This model's maximum prompt length is 131072 but the request contains 537812 tokens.",
-        "Invalid request: Your request exceeded model token limit: 262144",
-        "invalid params, context window exceeds limit (2013)",
-        "the request exceeds the available context size, try increasing it",
+        'LLM error 400: {"error":{"message":"too big","type":"exceed_context_size_error"}}',
+        "request (40210 tokens) exceeds the available context size (32768 tokens), try increasing it",
+        "Trying to keep the first 6170 tokens when context the overflows. However, the model is "
+        "loaded with context length of only 4096 tokens, which is not enough.",
         "The number of tokens to keep from the initial prompt is greater than the context length.",
+        "the input length exceeds the context length",
+        "The decoder prompt (length 5000) is longer than the maximum model length of 4096.",
+        "Prompt exceeds max length",
+        "invalid params, context window exceeds limit (2013)",
+        "Invalid request: Your request exceeded model token limit: 262144 (requested: 270000)",
+        "InvalidParameter: Range of input length should be [1, 129024]",
+        "prompt token count of 140000 exceeds the limit of 128000",
+        "too many tokens: total number of tokens in the request (140000) exceeds the limit of "
+        "128000",
+        "the request exceeds the available context size, try increasing it",
+        "LLM error 400: model_context_window_exceeded",
+        "LLM error 400: context_size_limit_exceeded",
+        "LLM error 400: context_token_limit_exceeded",
+        "LLM error 400: max_context_tokens_exceeded",
+        pytest.param(
+            "LLM error 400: prompt is too long. " + "παράθεση " * 900,
+            id="quotes-a-long-text",
+        ),
     ],
 )
 def test_context_window_classifier_recognizes_provider_variants(message: str) -> None:
@@ -142,6 +164,27 @@ def test_context_window_classifier_recognizes_provider_variants(message: str) ->
         "LLM error 400: unsupported tool choice",
         "rate limit exceeded",
         "output token limit exceeded",
+        "LLM error 400: max_tokens is too large: 32000. This model supports at most 16384 "
+        "completion tokens, whereas you provided 32000.",
+        "LLM error 400: The request's max_tokens (64000) exceeds the maximum of 8192 output tokens.",
+        "LLM error 429: This request would exceed your organization's rate limit of 30,000 input "
+        "tokens per minute.",
+        "Request too large on tokens per min (TPM): Limit 30000, Requested 40000. The input or "
+        "output tokens must be reduced.",
+        "LLM error 400: Invalid 'input[3].call_id': string too long. Expected a string with "
+        "maximum length 64, but got a string with length 80 instead.",
+        "LLM error 400: Invalid 'tools[0].function.description': string too long. Expected a "
+        "string with maximum length 1024.",
+        "LLM error 400: image input exceeds the maximum size of 20MB",
+        "LLM error 401: the request token is invalid",
+        "LLM error 400: too many images in the request",
+        "LLM error 500: context_deadline_exceeded",
+        pytest.param(
+            "LLM error 422: Input should be a valid list. "
+            + "άσχετο " * 900
+            + "prompt is too long",
+            id="quotes-a-long-text",
+        ),
     ],
 )
 def test_context_window_classifier_rejects_unrelated_failures(message: str) -> None:

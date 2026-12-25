@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import zipfile
+from datetime import datetime
 from types import SimpleNamespace
 from xml.etree import ElementTree as ET
 
@@ -211,13 +212,15 @@ def test_profile_keeps_package_blockers(book_path, part):
 
 def test_explicit_and_never_overwrite(book_path, monkeypatch):
     _without_converter(monkeypatch)
+    # Without the profile the cells are changed in place, and other changes are refused by name.
+    merge = [{"sheet": "Work", "merge": "A1:B1"}]
     with pytest.raises(ValueError, match="conditionalFormatting"):
-        native.run(_args(book_path, profile=None))
+        native.run(_args(book_path, profile=None, changes=merge))
     with pytest.raises(ValueError, match="Unknown XLSX edit profile"):
         native.run(_args(book_path, profile="unknown"))
     with pytest.raises(ValueError, match="Source changed"):
         native.run(_args(book_path, expected_source_sha256="0" * 64))
-    with pytest.raises(ValueError, match="Only existing"):
+    with pytest.raises(ValueError, match="only existing"):
         native.run(_args(book_path, changes=[{"sheet": "Work", "cell": "E3", "value": 1}]))
     assert not (book_path.parent / "new.xlsx").exists()
     with pytest.raises(ValueError, match="existing files"):
@@ -394,3 +397,19 @@ def test_relationship_role_root_and_targets_are_validated(table_source, part, ac
     with pytest.raises(ValueError, match=message):
         native.run(_args(p))
     assert not (p.parent / "new.xlsx").exists()
+
+
+def test_a_date_written_over_a_date_stays_a_date(tmp_path, monkeypatch):
+    _without_converter(monkeypatch)
+    source = tmp_path / "source.xlsx"
+    book = Workbook()
+    book.active.title = "Λήξεις"
+    book.active["A1"] = datetime(2026, 1, 9)
+    book.active["A1"].number_format = "dd/mm/yyyy"
+    book.active["B1"] = "=A1+1"
+    book.save(source)
+    changes = [{"sheet": "Λήξεις", "cell": "A1", "value": "2026-02-20"}]
+    receipt = native.run(_args(source, changes=changes))
+    assert load_workbook(tmp_path / receipt["output"]).active["A1"].value == datetime(2026, 2, 20)
+    example = receipt["details"]["revision_evidence"]["cell_edits"]["examples"][0]
+    assert example["current"]["value"] == "2026-02-20T00:00:00"

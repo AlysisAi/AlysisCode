@@ -34,13 +34,15 @@ def test_minimal_environment_matches_production_query(tmp_path, monkeypatch, pre
         return subprocess.CompletedProcess(argv, 0, b"Restricted", b"")
 
     monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(native, "run_patiently", run)
     assert native._powershell_execution_policy(shell) == "Restricted"
     environment = diagnostics.minimal_environment(shell, dict(os.environ))
     assert environment == calls[0][1]["env"]
     result = diagnostics.query(shell, environment, "policy")
     assert result["category"] == "success"
     assert calls[1][0] == calls[0][0]
-    assert calls[1][1] == {**calls[0][1], "timeout": 30}
+    production = {key: value for key, value in calls[0][1].items() if key != "limit"}
+    assert calls[1][1] == {**production, "timeout": 30, "capture_output": True, "check": False}
     assert "private-value" not in json.dumps(result)
 
 

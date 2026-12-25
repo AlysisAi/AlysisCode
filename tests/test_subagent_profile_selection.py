@@ -379,3 +379,29 @@ def test_bad_profile_fails_before_background_registration_or_session_creation(
 def test_inherited_profile_still_requires_credentials() -> None:
     with pytest.raises(ConfigError, match="API key|authentication"):
         SubagentLauncher._resolve_subagent_config(built_in_subagents()["explorer"], profiles())
+
+
+@pytest.mark.parametrize("profile", [None, "child"], ids=["inherited", "own-profile"])
+@pytest.mark.parametrize("endpoint", ["http://localhost:11434/v1", "http://[::1]:8123/v1"])
+def test_a_local_endpoint_needs_no_key_for_a_child_either(
+    profile: str | None, endpoint: str
+) -> None:
+    cfg = profiles()
+    cfg.extra_fields["profiles"][profile or "parent"]["base_url"] = endpoint
+    child, key, _ = SubagentLauncher._resolve_subagent_config(
+        replace(built_in_subagents()["explorer"], profile=profile), cfg, api_key=""
+    )
+    assert get_active_profile(child).base_url == endpoint
+    assert key is None
+
+
+def test_a_local_child_profile_never_receives_a_key_meant_for_another(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = profiles()
+    cfg.extra_fields["profiles"]["child"]["base_url"] = "http://localhost:11434/v1"
+    monkeypatch.setattr(config, "load_persisted_api_key", lambda: "parent-legacy-key")
+    with pytest.raises(ConfigError, match="needs its own stored key"):
+        SubagentLauncher._resolve_subagent_config(
+            replace(built_in_subagents()["explorer"], profile="child"), cfg, api_key="parent-key"
+        )

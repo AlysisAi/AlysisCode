@@ -64,6 +64,8 @@ class SimpleCommand:
     words: tuple[str, ...]
     redirects: tuple[Redirect, ...] = ()
     separator_before: str = ""
+    #: Every separator and grouping bracket since the command before, in order (not ``strict``).
+    between: tuple[str, ...] = field(default=(), compare=False)
 
 
 @dataclass
@@ -128,6 +130,7 @@ def _lex(text: str, *, dialect: ShellDialect, strict: bool) -> list[SimpleComman
     commands: list[SimpleCommand] = []
     state = _State()
     separator_before = ""
+    between: list[str] = []
     quote = ""
     quote_chars = '"' if dialect == "cmd" else "'\""
     i = 0
@@ -158,8 +161,12 @@ def _lex(text: str, *, dialect: ShellDialect, strict: bool) -> list[SimpleComman
             if strict and not state.words:
                 raise _Unsupported("redirect without a command")
             commands.append(
-                SimpleCommand(tuple(state.words), tuple(state.redirects), separator_before)
+                SimpleCommand(
+                    tuple(state.words), tuple(state.redirects), separator_before, tuple(between)
+                )
             )
+            between.clear()
+        between.append(next_separator)
         separator_before = next_separator
         state = _State()
 
@@ -223,6 +230,7 @@ def _lex(text: str, *, dialect: ShellDialect, strict: bool) -> list[SimpleComman
             if strict:
                 raise _Unsupported("grouping or script block")
             end_command(";")
+            between[-1] = ch
             i += 1
             continue
         if ch == "&" and i + 1 < n and text[i + 1] == ">" and dialect == "posix":

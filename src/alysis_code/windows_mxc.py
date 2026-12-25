@@ -7,6 +7,7 @@ import json
 import os
 import platform
 import sys
+import time
 from contextlib import ExitStack
 from contextvars import ContextVar
 from dataclasses import replace
@@ -14,6 +15,7 @@ from pathlib import Path
 
 from .branding import env_get
 from .config import ConfigError
+from .patient_wait import FILE_WORK
 from .windows_mxc_contract import UPSTREAM_COMMIT as UPSTREAM_COMMIT
 from .windows_mxc_contract import WINDOWS_RUNTIME_DIRECTORIES, helper_contract
 from .windows_sandbox import (
@@ -96,6 +98,10 @@ def _directory_discovery_roots() -> list[str]:
     return roots
 
 
+# Path and digest of the helpers whose contract and host support were confirmed.
+_qualified_helpers: set[tuple[str, str]] = set()
+
+
 def resolve_helper() -> Path:
     if platform.system() != "Windows":
         raise ConfigError("windows-mxc requires native Windows; in WSL use the Linux backend.")
@@ -129,12 +135,17 @@ def resolve_helper() -> Path:
         raise ConfigError("Cannot read the pinned MXC helper") from exc
     if actual != digest.lower():
         raise ConfigError("MXC helper integrity check failed; no command was launched.")
+    # These exact bytes answered both questions before. The answers can't change while
+    # the engine runs, and the helper checks its host again at every launch.
+    if (str(candidate), actual) in _qualified_helpers:
+        return candidate
     metadata = _helper_json(candidate, "mxc-protocol")
     expected = helper_contract()
     if any(type(metadata.get(k)) is not type(v) or metadata[k] != v for k, v in expected.items()):
         raise ConfigError("Incompatible MXC helper policy contract; no command was launched.")
     if _helper_json(candidate, "mxc-probe").get("available") is not True:
         raise ConfigError("This Windows host does not support strict MXC; no fallback is allowed.")
+    _qualified_helpers.add((str(candidate), actual))
     return candidate
 
 
@@ -257,11 +268,12 @@ def _free_repositories(request: dict, workspaces: list[str]) -> None:
 
 def _take_back_reservations(workspaces) -> None:
     """Remove recorded reservations no running command holds. The caller holds the leases."""
-    from .windows_mxc_reservations import remove_unheld_reservations
+    from .windows_mxc_reservations import remove_unheld_reservations, remove_unrecorded_leftovers
 
     for workspace in workspaces:
         try:
             remove_unheld_reservations(Path(workspace))
+            remove_unrecorded_leftovers(Path(workspace))
         except Exception:  # noqa: BLE001 - taking back never fails the command that tried
             pass
 
@@ -344,22 +356,25 @@ class WindowsMxcRunner(WindowsNativeRunner):
                 root=root, cwd=cwd, cmd=cmd, timeout_s=timeout_s, cancel_check=cancel_check
             )
         from ._windows_git_reservations import GitLease, GitReservations
+        from .windows_mxc_reservations import ForegroundRecords
         from .windows_mxc_scratch import create_scratch, remove_scratch
 
         roots = self._projects(root)
+        started = time.monotonic()
         with ExitStack() as resources:
             for workspace in roots:
                 lease = GitLease(workspace, timeout_s, cancel_check)
                 resources.callback(lease.close)
-            # Names a background command reserved and could not take back
+            # Names a command reserved and could not take back
             # itself: its engine process ended, or a command was running here
             # when it stopped. That command may be this one, so the same is
             # done once more when this command has ended, still under the
             # leases (registered first, it runs after the reservations close).
             _take_back_reservations(roots)
             resources.callback(_take_back_reservations, roots)
-            reservations = GitReservations()
-            resources.callback(reservations.close)
+            records = ForegroundRecords(roots)
+            reservations = GitReservations(on_made=records.remember)
+            resources.callback(lambda: records.close(reservations.close()))
             token = _foreground_reservations.set(reservations)
             resources.callback(_foreground_reservations.reset, token)
             # The base class returns once every process of the command has
@@ -370,6 +385,11 @@ class WindowsMxcRunner(WindowsNativeRunner):
             resources.callback(_command_scratch.reset, scratch_token)
             # Prepared file mutations share write leases and scratch space with a
             # shell command, but run the engine's fixed worker with its own grants.
+            if isinstance(cmd, FileWorkerCommand):
+                # Waiting for the folder counts, but never leaves the worker less
+                # time than a quiet step gets.
+                left = timeout_s - (time.monotonic() - started)
+                timeout_s = max(left, min(timeout_s, FILE_WORK.quiet_s))
             person_token = _person_command.set(isinstance(cmd, str))
             resources.callback(_person_command.reset, person_token)
             return super().run(

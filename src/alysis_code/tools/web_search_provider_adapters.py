@@ -13,12 +13,36 @@ from ..llm.provider_limits import (
 )
 from ..safety import SafeHttpError, safe_http_request
 from ..safety.safe_http import Resolver
-from ..web_research import extract_public_web_urls, normalize_web_url
-from .http_timeout import build_http_timeout_budget, format_http_timeout_error
+from ..web_research import (
+    extract_public_web_urls,
+    normalize_web_url,
+    url_in_domains,
+    valid_web_host,
+)
+from .http_timeout import (
+    build_http_timeout_budget,
+    format_http_timeout_error,
+    search_total_timeout,
+)
 
 
 class ProviderWebSearchError(RuntimeError):
     pass
+
+
+class NoSearchHitsError(ProviderWebSearchError):
+    """The provider did search; nothing it found can be used for this query."""
+
+
+def _no_sources_error(
+    label: str, found: list[dict[str, Any]], *, results: Any = None
+) -> ProviderWebSearchError:
+    # Hits outside the wanted sites, or an empty result list, show a search that works. A reply
+    # without either may come from a model or gateway that never searched.
+    searched = bool(found) or isinstance(results, list)
+    return (NoSearchHitsError if searched else ProviderWebSearchError)(
+        f"{label} did not return sources"
+    )
 
 
 _MAX_SNIPPET_CHARS = 500
@@ -88,6 +112,7 @@ def _post_json(
                     "POST",
                     url,
                     timeout=timeout_s,
+                    total_timeout=search_total_timeout(timeout_s),
                     headers=headers,
                     json=payload,
                     _transport=transport,  # type: ignore[arg-type]
@@ -131,20 +156,6 @@ def _post_json(
     if not isinstance(data, dict):
         raise ProviderWebSearchError(f"Unexpected {provider_label} payload: expected JSON object")
     return data
-
-
-def _host_matches_allowed_domains(url: str, allowed_domains: list[str] | None) -> bool:
-    if not allowed_domains:
-        return True
-    try:
-        host = (urlsplit(url).hostname or "").rstrip(".").lower()
-    except ValueError:
-        return False
-    for domain in allowed_domains:
-        normalized = str(domain or "").strip().rstrip(".").lower()
-        if host == normalized or host.endswith(f".{normalized}"):
-            return True
-    return False
 
 
 def _normalize_source(raw: Any) -> dict[str, Any] | None:
@@ -193,7 +204,7 @@ def _dedupe_sources(
         url = str(normalized.get("url") or "").strip()
         if not url or url in seen:
             continue
-        if not _host_matches_allowed_domains(url, allowed_domains):
+        if not url_in_domains(url, allowed_domains):
             continue
         seen.add(url)
         deduped.append(normalized)
@@ -484,7 +495,7 @@ def minimax_coding_plan_search(
         max_sources=max_results,
     )
     if not sources:
-        raise ProviderWebSearchError("MiniMax Token Plan web_search did not return sources")
+        raise _no_sources_error("MiniMax Token Plan web_search", raw_sources, results=organic)
 
     related = data.get("related_searches")
     if not isinstance(related, list) and isinstance(data.get("data"), dict):
@@ -578,7 +589,7 @@ def cohere_web_search(
         max_sources=max_results,
     )
     if not sources:
-        raise ProviderWebSearchError("Cohere web-search connector did not return sources")
+        raise _no_sources_error("Cohere web-search connector", raw_documents, results=documents)
 
     citations: list[dict[str, Any]] = []
     raw_citations = data.get("citations")
@@ -687,7 +698,7 @@ def moonshot_kimi_search(
         max_sources=max_results,
     )
     if not sources:
-        raise ProviderWebSearchError("Kimi web search did not return sources")
+        raise _no_sources_error("Kimi web search", raw_sources, results=raw_results)
     return {
         "query": query,
         "answer": "",
@@ -701,6 +712,16 @@ def moonshot_kimi_search(
         "response_id": None,
         "sources_truncated": sources_truncated,
     }
+
+
+def _shortened_query(query: str, *, limit: int) -> str:
+    """The start of a long query, whole words where the script has spaces between them."""
+    head = query[:limit]
+    if len(query) <= limit or query[limit].isspace():
+        return head.strip()
+    words, _space, _cut_word = head.rpartition(" ")
+    # A lone early space ("GDP 今年第三季度…") is no word end near the limit.
+    return (words if len(words) * 2 >= limit else head).strip()
 
 
 def zhipu_web_search(
@@ -717,9 +738,7 @@ def zhipu_web_search(
     provider_concurrency_caps: dict[str, int] | None = None,
     provider_retry_settings: ProviderRetrySettings | None = None,
 ) -> dict[str, Any]:
-    provider_query = query[:70].rsplit(" ", 1)[0].strip() if len(query) > 70 else query
-    if not provider_query:
-        provider_query = query[:70]
+    provider_query = _shortened_query(query, limit=70)
     payload: dict[str, Any] = {
         "search_query": provider_query,
         "search_engine": "search_pro",
@@ -759,7 +778,7 @@ def zhipu_web_search(
         max_sources=max_results,
     )
     if not sources:
-        raise ProviderWebSearchError("Zhipu web_search did not return sources")
+        raise _no_sources_error("Zhipu web_search", raw_sources, results=raw_results)
     return {
         "query": query,
         "answer": "",
@@ -813,13 +832,14 @@ def volcengine_web_search(
         operation="volcengine_web_search",
     )
     answer = _responses_answer(data)
+    raw_sources = _collect_source_dicts(data)
     sources, sources_truncated = _dedupe_sources(
-        [*_collect_source_dicts(data), *_sources_from_answer_urls(answer)],
+        [*raw_sources, *_sources_from_answer_urls(answer)],
         allowed_domains=allowed_domains,
         max_sources=max_results,
     )
     if not sources:
-        raise ProviderWebSearchError("Volcengine web_search did not return sources")
+        raise _no_sources_error("Volcengine web_search", raw_sources)
     return {
         "query": query,
         "answer": answer,
@@ -894,6 +914,7 @@ def anthropic_messages_search(
     raw_sources: list[dict[str, Any]] = []
     citations: list[dict[str, Any]] = []
     queries: list[str] = []
+    results: Any = None
     for block in content:
         if not isinstance(block, dict):
             continue
@@ -926,8 +947,8 @@ def anthropic_messages_search(
                 if raw_query:
                     queries.append(raw_query)
         elif block_type == "web_search_tool_result":
-            results = block.get("content")
-            if isinstance(results, list):
+            if isinstance(block.get("content"), list):
+                results = block["content"]
                 raw_sources.extend(result for result in results if isinstance(result, dict))
 
     answer = "".join(text_parts).strip()
@@ -937,7 +958,7 @@ def anthropic_messages_search(
         max_sources=max_results,
     )
     if not sources:
-        raise ProviderWebSearchError("Anthropic web_search did not return sources")
+        raise _no_sources_error("Anthropic web_search", raw_sources, results=results)
     citations = _finalize_citations(citations, sources, max_results=max_results)
     return {
         "query": query,
@@ -959,6 +980,17 @@ def _gemini_native_base_url(base_url: str) -> str:
     if normalized.endswith("/openai"):
         return normalized.removesuffix("/openai")
     return normalized
+
+
+def _grounding_chunk_in_domains(chunk: dict[str, Any], allowed_domains: list[str] | None) -> bool:
+    # A chunk's address is a redirect on the search provider's own host. The site it leads to is
+    # named beside it: in "domain" where there is one, otherwise as the title.
+    web = chunk.get("web") if isinstance(chunk.get("web"), dict) else chunk
+    names = [str(web.get(key) or "").strip() for key in ("domain", "title")]
+    site = next((name for name in names if "." in name and valid_web_host(name)), "")
+    return url_in_domains(str(web.get("uri") or ""), allowed_domains) or (
+        bool(site) and url_in_domains(f"https://{site}/", allowed_domains)
+    )
 
 
 def gemini_grounding_search(
@@ -1019,8 +1051,7 @@ def gemini_grounding_search(
         else []
     )
     sources, sources_truncated = _dedupe_sources(
-        raw_sources,
-        allowed_domains=allowed_domains,
+        [chunk for chunk in raw_sources if _grounding_chunk_in_domains(chunk, allowed_domains)],
         max_sources=max_results,
     )
     citations: list[dict[str, Any]] = []
@@ -1038,8 +1069,6 @@ def gemini_grounding_search(
                 source = _normalize_source(chunk)
                 if source is None:
                     continue
-                if not _host_matches_allowed_domains(str(source.get("url") or ""), allowed_domains):
-                    continue
                 citations.append(
                     {
                         "title": str(source.get("title") or "").strip(),
@@ -1053,7 +1082,7 @@ def gemini_grounding_search(
     if isinstance(raw_queries, list):
         queries = [str(item).strip() for item in raw_queries if str(item).strip()]
     if not sources:
-        raise ProviderWebSearchError("Gemini grounding did not return sources")
+        raise _no_sources_error("Gemini grounding", raw_sources)
     citations = _finalize_citations(citations, sources, max_results=max_results)
     return {
         "query": query,
@@ -1124,7 +1153,7 @@ def openrouter_web_search(
         max_sources=max_results,
     )
     if not sources:
-        raise ProviderWebSearchError("OpenRouter web_search did not return sources")
+        raise _no_sources_error("OpenRouter web_search", annotation_sources)
     citations = _finalize_citations(citations, sources, max_results=max_results)
     return {
         "query": query,
@@ -1205,7 +1234,7 @@ def perplexity_sonar_search(
         max_sources=max_results,
     )
     if not sources:
-        raise ProviderWebSearchError("Perplexity did not return sources")
+        raise _no_sources_error("Perplexity", raw_sources)
     return {
         "query": query,
         "answer": answer,
@@ -1342,7 +1371,7 @@ def groq_compound_search(
         max_sources=max_results,
     )
     if not sources:
-        raise ProviderWebSearchError("Groq Compound did not return sources")
+        raise _no_sources_error("Groq Compound", raw_sources)
     citations = _finalize_citations(citations, sources, max_results=max_results)
     return {
         "query": query,
@@ -1425,7 +1454,7 @@ def mistral_conversations_search(
         max_sources=max_results,
     )
     if not sources:
-        raise ProviderWebSearchError("Mistral web_search did not return sources")
+        raise _no_sources_error("Mistral web_search", raw_sources)
     return {
         "query": query,
         "answer": answer,

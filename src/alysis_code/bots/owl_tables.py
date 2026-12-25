@@ -35,6 +35,8 @@ from typing import Annotated, Any
 from pydantic import Field
 
 from ..cancellation import EventCancellationToken
+from ..file_classification import binary_content_description, decoded_text
+from ..office.strict import transitional
 from . import documents
 from .files import MAX_FILE_BYTES
 from .models import FileInput, Input, NewSeries
@@ -60,6 +62,9 @@ MAX_COUNTED_ROWS = 1_000_000
 QUERY_SECONDS = 20.0
 # SQLite calls the progress handler every this many virtual-machine steps.
 PROGRESS_STEPS = 2_000
+# Asking whether the task was stopped reads the Library's database, which costs far more than a
+# row or a progress step, so long work asks this often instead of each time.
+STOP_CHECK_SECONDS = 0.25
 # The longest text or blob value a query may build (SQLite's own default is 1,000,000,000).
 MAX_VALUE_BYTES = 10_000_000
 SQLITE_MIN_INTEGER = -(2**63)
@@ -80,6 +85,10 @@ NOT_A_TABLE = (
     "{name} isn't a table this tool can read: it takes CSV, TSV or other delimited text, a JSON "
     "list of objects, or an Excel workbook (.xlsx)."
 )
+OTHER_ENCODING = (
+    "{name} is saved in an older text encoding, so its letters can't be read safely. A copy saved "
+    "as UTF-8 (in Excel: CSV UTF-8) or as an Excel workbook (.xlsx) can be queried."
+)
 NO_WORKBOOKS = "Reading Excel workbooks isn't available in this setup; a CSV copy can be queried."
 PROTECTED = "{name} is password-protected, so it can't be read."
 EMPTY = "{name} has no rows to query."
@@ -94,6 +103,12 @@ TOO_SLOW = (
     "simpler: filter earlier, avoid joining every row with every row."
 )
 FAILED = "The query failed: {error}. The tables and their columns are: {tables}"
+WRITTEN_NUMBERS_NOTE = (
+    "Some columns hold numbers written for people (listed as numbers_as_text with an example), "
+    "such as with a decimal comma, thousands separators or a currency sign. They are text here: "
+    "SUM, AVG, comparisons and sorting read them wrongly without any error. If this query uses "
+    "one, convert it first with REPLACE and CAST to match how the file writes numbers."
+)
 TRUNCATED = (
     "Only the first {shown} rows are shown. Narrow the query (WHERE, GROUP BY, LIMIT, fewer "
     "columns) to see the rest."
@@ -115,6 +130,13 @@ _ALLOWED = frozenset(
 )
 _NOT_NAME = re.compile(r"[^\w]+", re.UNICODE)
 _INTEGER = re.compile(r"[+-]?\d+")
+# A number as people write it, once currency and percent signs are gone: groups of digits with one
+# separator (thousands, or lakhs and crores), then perhaps a fraction. Dates and codes don't match.
+_WRITTEN_NUMBER = re.compile(
+    r"[+\-\u2212(]?\s?"
+    r"(?:\d+|\d{1,3}([.,'\s\u2019\u066c])\d{3}(?:\1\d{3})*|\d{1,2}(?:,\d{2})+,\d{3})"
+    r"(?:[.,\u066b]\d+)?[-)]?"
+)
 _DECIMAL = re.compile(r"[+-]?(\d+\.\d*|\.\d+|\d+)([eE][+-]?\d+)?")
 
 
@@ -168,13 +190,18 @@ class Table:
     formula_only: bool = False
     columns: list[str] = field(default_factory=list)
     types: list[str] = field(default_factory=list)
+    # Column position to an example, for text columns whose values are mostly written numbers.
+    written_numbers: dict[int, str] = field(default_factory=dict)
     uncalculated_count: int = 0
     uncalculated_cells: list[str] = field(default_factory=list)
 
     def listing(self) -> dict:
         columns = []
-        for name, header, kind in zip(self.columns, self.headers, self.types, strict=True):
+        named = zip(self.columns, self.headers, self.types, strict=True)
+        for index, (name, header, kind) in enumerate(named):
             column = {"name": name, "type": kind}
+            if index in self.written_numbers:
+                column["numbers_as_text"] = _shown(self.written_numbers[index])
             if header and header != name:
                 column["header"] = header
             columns.append(column)
@@ -219,6 +246,19 @@ class OwlTables:
         self.store = store
         self.owner = owner
         self.token = token
+        self._stop_asked = 0.0
+
+    def _stopped(self) -> bool:
+        now = time.monotonic()
+        if now - self._stop_asked < STOP_CHECK_SECONDS:
+            return False
+        stopped = self.token.is_cancelled
+        self._stop_asked = time.monotonic()
+        return stopped
+
+    def _continue(self) -> None:
+        if self._stopped():
+            self.token.throw_if_cancelled()
 
     def present(self, task: dict, args: PresentedQuery) -> dict:
         result = self.call(task, args)
@@ -333,6 +373,10 @@ class OwlTables:
                 _column_type(row[index] for row in table.rows)
                 for index in range(len(table.headers))
             ]
+            for index, kind in enumerate(table.types):
+                example = _written_number([row[index] for row in table.rows], kind)
+                if example is not None:
+                    table.written_numbers[index] = example
         with closing(sqlite3.connect(":memory:", isolation_level=None)) as database:
             for table in tables:
                 self._load(database, table)
@@ -353,7 +397,7 @@ class OwlTables:
             except documents.DocumentError:
                 kind = None
             if kind == "xlsx":
-                return self._workbook_tables(file, data)
+                return self._workbook_tables(file, transitional(data))
             raise Conflict(NOT_A_TABLE.format(name=name))
         if kind == "cfb" and documents.ENCRYPTED_PACKAGE_STREAMS <= (
             documents.compound_stream_names(data)
@@ -361,10 +405,10 @@ class OwlTables:
             raise Conflict(PROTECTED.format(name=name))
         if kind is not None:
             raise Conflict(NOT_A_TABLE.format(name=name))
-        try:
-            text = data.decode("utf-8")
-        except UnicodeDecodeError:
-            raise Conflict(NOT_A_TABLE.format(name=name)) from None
+        text = decoded_text(data)
+        if text is None:
+            message = NOT_A_TABLE if binary_content_description(data) else OTHER_ENCODING
+            raise Conflict(message.format(name=name))
         return self._text_tables(file, text)
 
     def _bytes(self, bot_id: str, file: dict) -> bytes:
@@ -373,7 +417,7 @@ class OwlTables:
         parts, size, digest = [], 0, hashlib.sha256()
         with closing(self.store.file_chunks(self.owner, bot_id, file["id"])) as chunks:
             for chunk in chunks:
-                self.token.throw_if_cancelled()
+                self._continue()
                 size += len(chunk)
                 if size > MAX_FILE_BYTES:
                     raise Conflict(TOO_LARGE)
@@ -420,7 +464,7 @@ class OwlTables:
                 count, examples = 0, []
                 first_stored_row = None
                 for number, values in stored_rows(sheet):
-                    self.token.throw_if_cancelled()
+                    self._continue()
                     row = []
                     for column, value in enumerate(values, 1):
                         if isinstance(value, FormulaValue):
@@ -498,7 +542,7 @@ class OwlTables:
         stopped: list[str] = []
 
         def progress() -> int:
-            if self.token.is_cancelled:
+            if self._stopped():
                 stopped.append("cancelled")
                 return 1
             if time.monotonic() > deadline:
@@ -559,6 +603,8 @@ class OwlTables:
         notes = [ANSWER]
         if any(table.uncalculated_count for table in tables):
             notes.insert(0, UNCALCULATED_NOTE)
+        if any(table.written_numbers for table in tables):
+            notes.insert(0, WRITTEN_NUMBERS_NOTE)
         if more:
             notes.insert(0, TRUNCATED.format(shown=len(rows)))
         result["note"] = " ".join(notes)
@@ -616,6 +662,9 @@ def _delimited_rows(name: str, text: str) -> list[list[Any]]:
         dialect = csv.Sniffer().sniff(sample, delimiters=DELIMITERS)
     except csv.Error:
         dialect = csv.excel
+    # The sniffer only allows a quote inside a quoted value ("") when its sample has one; later
+    # rows can hold the first, and reading them otherwise splits the value into wrong columns.
+    dialect.doublequote = True
     try:
         rows = [list(row) for row in csv.reader(io.StringIO(text, newline=""), dialect)]
     except csv.Error as error:
@@ -713,6 +762,30 @@ def _column_type(values: Iterable[Any]) -> str:
         # NUMERIC affinity preserves integer storage for these rows alongside fractional rows.
         return "NUMERIC"
     return kind or "TEXT"
+
+
+def _written_number(values: list[Any], kind: str) -> str | None:
+    """The first value SQL can't read as the number it shows, when most of a text column is
+    numbers. Leading zeroes and the like, which only make a value text, are not that."""
+    if kind != "TEXT":
+        return None
+    filled = numbers = 0
+    example = None
+    for value in values:
+        if value is _UNCALCULATED or not _filled(value):
+            continue
+        filled += 1
+        if _number(value) is not None:
+            numbers += 1
+        elif isinstance(value, str) and len(value) <= 64:
+            bare = "".join(
+                char for char in value if char != "%" and unicodedata.category(char) != "Sc"
+            ).strip()
+            if bare.isdigit() and bare == value.strip() or not _WRITTEN_NUMBER.fullmatch(bare):
+                continue
+            numbers += 1
+            example = example or value
+    return example if numbers * 2 > filled else None
 
 
 def _stored(value: Any, kind: str) -> Any:

@@ -19,6 +19,7 @@ from ..llm.provider_limits import ProviderRetrySettings, resolve_provider_retry_
 from ..profiles import get_active_profile
 from ..provider_telemetry import record_web_search_call
 from ..safety.safe_http import Resolver
+from ..web_research import normalize_search_domain
 from ..web_search_adapters import (
     web_search_adapter_is_external,
     web_search_adapter_is_native,
@@ -30,9 +31,11 @@ from .web_search_dashscope import (
 from .web_search_ddgs import (
     DDGS_RETRY_GUIDANCE,
     DdgsSearchError,
+    DdgsUnreachableError,
     ddgs_search,
 )
 from .web_search_provider_adapters import (
+    NoSearchHitsError,
     ProviderWebSearchError,
     anthropic_messages_search,
     cohere_web_search,
@@ -302,8 +305,9 @@ _WEB_SEARCH_MAX_PROVIDER_RETRIES = 1
 
 
 # After a native backend hard-fails in ``auto`` mode and an external backend
-# serves the result, remember that per session: re-attempting the broken native
+# finds sources, remember that per session: re-attempting the broken native
 # backend on every call wastes a full failed round-trip before each fallback.
+# A native search that worked and found nothing is no such failure.
 # The preference is dropped as soon as the remembered backend stops working or
 # the native runtime it shadowed is reconfigured (fingerprint mismatch), so a
 # recovered or fixed native backend is retried on the next call after that.
@@ -404,13 +408,20 @@ def _validate_allowed_domains(raw_allowed_domains: Any) -> list[str] | None:
         )
     cleaned: list[str] = []
     for item in raw_allowed_domains:
-        domain = str(item or "").strip().lower()
-        if not domain:
+        given = str(item or "").strip()
+        if not given:
             raise WebSearchError(
                 "allowed_domains must contain only non-empty domain strings.",
                 recoverable=True,
             )
-        cleaned.append(domain)
+        domain = normalize_search_domain(given)
+        if domain is None:
+            raise WebSearchError(
+                f"allowed_domains has {given!r}, which is not a domain name such as example.com.",
+                recoverable=True,
+            )
+        if domain not in cleaned:
+            cleaned.append(domain)
     return cleaned
 
 
@@ -683,11 +694,12 @@ def web_search(
                     failures.append(f"tavily: {tavily_error}")
                     last_error = tavily_error
                 else:
-                    _record_session_fallback_preference(
-                        session_id,
-                        _TAVILY_PROVIDER,
-                        failed_runtime_fingerprint=_web_search_runtime_fingerprint(runtime),
-                    )
+                    if not isinstance(error, NoSearchHitsError) and result.get("sources"):
+                        _record_session_fallback_preference(
+                            session_id,
+                            _TAVILY_PROVIDER,
+                            failed_runtime_fingerprint=_web_search_runtime_fingerprint(runtime),
+                        )
                     return result
         if provider != _DDGS_PROVIDER:
             ddgs_runtime = _resolve_ddgs_readiness(cfg=cfg).runtime
@@ -703,11 +715,12 @@ def web_search(
                     failures.append(f"ddgs: {ddgs_error}")
                     last_error = ddgs_error
                 else:
-                    _record_session_fallback_preference(
-                        session_id,
-                        _DDGS_PROVIDER,
-                        failed_runtime_fingerprint=_web_search_runtime_fingerprint(runtime),
-                    )
+                    if not isinstance(error, NoSearchHitsError) and result.get("sources"):
+                        _record_session_fallback_preference(
+                            session_id,
+                            _DDGS_PROVIDER,
+                            failed_runtime_fingerprint=_web_search_runtime_fingerprint(runtime),
+                        )
                     return result
         if len(failures) == 1:
             raise WebSearchError(str(error)) from error
@@ -736,7 +749,7 @@ def web_search(
             _clear_session_fallback_preference(session_id)
         else:
             try:
-                return _with_web_search_observability(
+                preferred_result = _with_web_search_observability(
                     result=(
                         _run_tavily(preferred_runtime)
                         if preferred_fallback == _TAVILY_PROVIDER
@@ -747,9 +760,12 @@ def web_search(
                     fallback_occurred=True,
                 )
             except (TavilySearchError, DdgsSearchError):
-                # The remembered fallback stopped working; forget it and give
-                # the configured backend another chance on this call.
-                _clear_session_fallback_preference(session_id)
+                preferred_result = {}
+            if preferred_result.get("sources"):
+                return preferred_result
+            # The remembered fallback stopped working or found nothing; forget it
+            # and give the configured backend another chance on this call.
+            _clear_session_fallback_preference(session_id)
 
     if runtime.provider == _TAVILY_PROVIDER:
         try:
@@ -768,6 +784,8 @@ def web_search(
                 runtime=runtime,
                 cfg=cfg,
             )
+        except DdgsUnreachableError as e:
+            raise WebSearchError(str(e), recoverable=True) from e
         except DdgsSearchError as e:
             raise WebSearchError(DDGS_RETRY_GUIDANCE, recoverable=True) from e
 

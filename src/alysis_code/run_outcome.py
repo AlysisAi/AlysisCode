@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from enum import StrEnum
 from typing import Any
 
@@ -124,6 +125,7 @@ def task_outcome_record(
         "empty_response_anomaly_retry_exhausted",
         "empty_response_stall_salvaged",
         "root_subagent_semantic_repetition_backstop",
+        "repeated_blocked_call_backstop",
         "subagent_repetition_backstop",
     }:
         outcome = TaskOutcome.INCOMPLETE
@@ -171,25 +173,84 @@ def task_outcome_record(
     }
 
 
-def task_outcome_notice(record: dict[str, Any], *, owl: bool = False) -> str:
-    """Surface a concrete host concern, not the absence of formal certification.
+# The lines a reply ends with when its result is open, by what they say. A host that shows them in
+# the person's language gets the names (``outcome_note_payload``) instead of the English line.
+OUTCOME_NOTES = {
+    "cancelled": "Task cancelled; completion was not confirmed.",
+    "deadline_exceeded": "The run limit was reached; task completion was not confirmed.",
+    "provider_failure": "The model service failed; task completion was not confirmed.",
+    "blocked": "The task is blocked; completion was not confirmed.",
+    "incomplete": "The task is incomplete.",
+    "checks_failed": "Not verified: required or observed checks failed.",
+    "observed_checks_failed": "The result is unverified. {count} observed checks failed and remain unresolved.",
+    "links_unchecked": "Link availability has not been verified.",
+    "other_checks_open": "Required checks also failed or could not be confirmed.",
+    "requirements_open": "Observed checks passed; complete task requirements remain unconfirmed.",
+    "unconfirmed": "Not verified: some task requirements or checks remain unconfirmed.",
+    # What exactly is open, when the engine knows it. These take the place of the general lines
+    # that only say that something is.
+    "not_shown": "Not confirmed in this turn, although the request asks for it: {items}.",
+    "change_untested": (
+        "Not verified: no test passed after the last change to the code, so the change has not "
+        "been confirmed by the relevant tests."
+    ),
+}
+_SOMETHING_IS_OPEN = frozenset({"other_checks_open", "requirements_open", "unconfirmed"})
+_MAX_NOTE_ITEMS = 10
+_MAX_NOTE_ITEM_CHARS = 80
+_ONE_CHECK_FAILED = "The result is unverified. One observed check failed and remains unresolved."
 
-    COMPLETED_UNVERIFIED is conservative accounting, not evidence that no check
-    ran or that a requested Git/file operation failed. Keep that classification
-    in the structured outcome without attaching a blanket negative to the reply.
-    Never promote an uncertified result to VERIFIED_SUCCESS to remove a notice.
-    """
+
+def open_requests(texts: Iterable[str]) -> list[str]:
+    """The words of a request that a note quotes, short enough for one line."""
+    quoted = []
+    for text in texts:
+        clean = " ".join(str(text).split())
+        if len(clean) > _MAX_NOTE_ITEM_CHARS:
+            # The middle goes: a sentence is known by its start and a path by its file name.
+            start = _MAX_NOTE_ITEM_CHARS // 3
+            end = _MAX_NOTE_ITEM_CHARS - start - 1
+            clean = f"{clean[:start].rstrip()}…{clean[-end:].lstrip()}"
+        if clean:
+            quoted.append(clean)
+    return list(dict.fromkeys(quoted))[:_MAX_NOTE_ITEMS]
+
+
+def _outcome_notes(record: dict[str, Any], *, owl: bool) -> list[dict[str, Any]]:
+    notes = [
+        {"note": name, **({"count": count} if count is not None else {})}
+        for name, count in _general_notes(record, owl=owl)
+    ]
+    known: list[dict[str, Any]] = []
+    if not record.get("verified_success"):
+        if items := open_requests(record.get("not_shown") or []):
+            known.append({"note": "not_shown", "items": items})
+        if record.get("change_untested"):
+            known.append({"note": "change_untested"})
+    if known:
+        notes = [note for note in notes if note["note"] not in _SOMETHING_IS_OPEN]
+    return [*notes, *known]
+
+
+def _note_line(note: dict[str, Any]) -> str:
+    if note.get("count") == 1:
+        return _ONE_CHECK_FAILED
+    items = "; ".join(f"“{item}”" for item in note.get("items", ()))
+    return OUTCOME_NOTES[note["note"]].format(count=note.get("count"), items=items)
+
+
+def _general_notes(record: dict[str, Any], *, owl: bool) -> list[tuple[str, int | None]]:
     if record.get("verified_success"):
-        return ""
-    terminal_notices = {
-        TaskOutcome.CANCELLED: "Task cancelled; completion was not confirmed.",
-        TaskOutcome.DEADLINE_EXCEEDED: "The run limit was reached; task completion was not confirmed.",
-        TaskOutcome.PROVIDER_FAILURE: "The model service failed; task completion was not confirmed.",
-        TaskOutcome.BLOCKED: "The task is blocked; completion was not confirmed.",
-        TaskOutcome.INCOMPLETE: "The task is incomplete.",
-    }
-    if notice := terminal_notices.get(record.get("outcome")):
-        return "\n\n" + notice
+        return []
+    outcome = str(record.get("outcome") or "")
+    if outcome in {
+        TaskOutcome.CANCELLED,
+        TaskOutcome.DEADLINE_EXCEEDED,
+        TaskOutcome.PROVIDER_FAILURE,
+        TaskOutcome.BLOCKED,
+        TaskOutcome.INCOMPLETE,
+    }:
+        return [(outcome, None)]
     problems = record.get("problems") or []
     if owl:
         # An owl's reply carries no note about its links: the links it gives stand as it gives
@@ -199,7 +260,10 @@ def task_outcome_notice(record: dict[str, Any], *, owl: bool = False) -> str:
     # inspection and validation tasks can intentionally leave every file alone.
     # Keep the record unchanged; explicit missing/failed requirements still warn.
     if not problems or set(problems) == {"no_material_edits"}:
-        return ""
+        return []
+    links: list[tuple[str, int | None]] = (
+        [("links_unchecked", None)] if "connector_links_unverified" in problems else []
+    )
     # A passing check never cancels contradictory evidence from another check.
     failure_problems = set(problems).intersection(
         {
@@ -212,37 +276,37 @@ def task_outcome_notice(record: dict[str, Any], *, owl: bool = False) -> str:
         }
     )
     if failure_problems:
-        message = "Not verified: required or observed checks failed."
         failures = record.get("verification_failures")
         if failure_problems == {"verification_failed"} and isinstance(failures, dict):
             observed = failures.get("observed_count")
             if type(observed) is int and observed > 0 and failures.get("required_count") == 0:
-                message = (
-                    "The result is unverified. One observed check failed and remains unresolved."
-                    if observed == 1
-                    else f"The result is unverified. {observed} observed checks failed and remain unresolved."
-                )
-        return (
-            "\n\n"
-            + message
-            + (
-                " Link availability has not been verified."
-                if "connector_links_unverified" in problems
-                else ""
-            )
-        )
-    if "connector_links_unverified" in problems:
-        other_problems = [
-            problem for problem in problems if problem != "connector_links_unverified"
-        ]
-        return "\n\nLink availability has not been verified." + (
-            " Required checks also failed or could not be confirmed." if other_problems else ""
-        )
+                return [("observed_checks_failed", observed), *links]
+        return [("checks_failed", None), *links]
+    if links:
+        others = [problem for problem in problems if problem != "connector_links_unverified"]
+        return [*links, ("other_checks_open", None)] if others else links
     if record.get("observed_passing_checks", 0) > 0 and not set(problems).intersection(
         {"verification_failed", "verification_incomplete", "verification_stale"}
     ):
-        return "\n\nObserved checks passed; complete task requirements remain unconfirmed."
-    return "\n\nNot verified: some task requirements or checks remain unconfirmed."
+        return [("requirements_open", None)]
+    return [("unconfirmed", None)]
+
+
+def task_outcome_notice(record: dict[str, Any], *, owl: bool = False) -> str:
+    """Surface a concrete host concern, not the absence of formal certification.
+
+    COMPLETED_UNVERIFIED is conservative accounting, not evidence that no check
+    ran or that a requested Git/file operation failed. Keep that classification
+    in the structured outcome without attaching a blanket negative to the reply.
+    Never promote an uncertified result to VERIFIED_SUCCESS to remove a notice.
+    """
+    lines = [_note_line(note) for note in _outcome_notes(record, owl=owl)]
+    return "\n\n" + " ".join(lines) if lines else ""
+
+
+def outcome_note_payload(record: dict[str, Any]) -> list[dict[str, Any]]:
+    """What ``task_outcome_notice`` says, for a host that says it itself."""
+    return _outcome_notes(record, owl=False)
 
 
 def task_outcome_fields(

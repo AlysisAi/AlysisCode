@@ -117,6 +117,7 @@ def harness(tmp_path, monkeypatch, linux):
     root = tmp_path / "project"
     root.mkdir()
     monkeypatch.setenv("ALYSIS_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("ALYSIS_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("ALYSIS_MEMORY_HOME", str(tmp_path / "memory"))
     monkeypatch.setenv("ALYSIS_TERMINAL_OWNERSHIP_DIR", str(tmp_path / "terminal"))
     monkeypatch.setattr("alysis_code.agent.tools_assembly.sys.platform", "linux")

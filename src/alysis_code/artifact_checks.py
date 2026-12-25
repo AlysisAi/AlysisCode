@@ -4,16 +4,26 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import math
+import re
 import tempfile
 import threading
 import uuid
 import zipfile
 from collections.abc import Callable
+from contextlib import closing
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from .documents.__main__ import _check_execution, _path, _publish_preview, _render
+from .documents.__main__ import (
+    _check_execution,
+    _path,
+    _publish_preview,
+    _render,
+    _shown_path,
+    _source_path,
+)
 from .execution_deadline import DeadlineExhausted, ExecutionDeadline, deadline_timeout_or_raise
 from .office import office_capability_status
 from .office.__main__ import MAX_FILE, _adapter, _package, _read
@@ -46,6 +56,43 @@ def _cached_formula_values(path: Path) -> dict[tuple[str, str], tuple[str, objec
                         pass
                 result[name, cell.get("r")] = (kind, text)
     return result
+
+
+def _same_result(left: tuple[str, object] | None, right: tuple[str, object] | None) -> bool:
+    """Equal results; two calculators may differ in the last digit of a number they save."""
+    if left is None or right is None or left[0] != right[0]:
+        return left == right
+    if isinstance(left[1], Decimal) and isinstance(right[1], Decimal):
+        return math.isclose(left[1], right[1], rel_tol=1e-12)
+    return left[1] == right[1]
+
+
+# Where a # stands for a digit and is never shown itself: number formats, and formulas with one.
+_DIGIT_PLACES = re.compile(
+    rb"""formatCode=(?:"[^"]*"|'[^']*')|<(?:\w+:)?(f|formatCode)\b[^>]*>[^<]*"""
+)
+
+
+def _pages_with_hidden_numbers(workbook: Path, pdf_path: Path) -> list[int]:
+    """The rendered pages of a workbook where a number shows as ### because it does not fit."""
+    import pypdfium2
+
+    from .documents import PDFIUM_LOCK
+
+    with zipfile.ZipFile(workbook) as archive:
+        if any(
+            b"###" in _DIGIT_PLACES.sub(b"", archive.read(name))
+            for name in archive.namelist()
+            if name.endswith(".xml")
+        ):
+            return []  # The workbook holds such text itself.
+    found = []
+    with PDFIUM_LOCK, pypdfium2.PdfDocument(pdf_path) as pdf:
+        for index in range(len(pdf)):
+            with closing(pdf[index]) as page, closing(page.get_textpage()) as text:
+                if "###" in text.get_text_range().split():
+                    found.append(index + 1)
+    return found
 
 
 class ArtifactChecks:
@@ -83,7 +130,7 @@ class ArtifactChecks:
         retain_report: Callable[[], bool] | None = None,
     ) -> dict:
         _check_execution(self.execution_deadline, self.cancel_check)
-        source = _path(self.root, path)
+        source = _source_path(self.root, path)
         data = _read(source, MAX_FILE)
         sha = hashlib.sha256(data).hexdigest()
         if expected_sha256 is not None and expected_sha256 != sha:
@@ -94,7 +141,7 @@ class ArtifactChecks:
         if format_name not in SUPPORTED_FORMATS:
             raise ValueError("Artifact checks support DOCX, XLSX, PPTX and PDF files.")
         report = {
-            "path": str(source.relative_to(self.root)),
+            "path": _shown_path(self.root, source),
             "documentSha256": sha,
             "format": format_name,
             "checkedAt": datetime.now(timezone.utc).isoformat(),
@@ -208,15 +255,33 @@ class ArtifactChecks:
                     )
                 else:
                     from .office.calculation import recalculate
+                    from .office.sheets import UnsupportedFormula
 
                     try:
                         calculated = stage / "calculated.xlsx"
                         result = recalculate(
                             snapshot, calculated, self.root, **self._conversion_options()
                         )
-                        matching = _cached_formula_values(snapshot) == _cached_formula_values(
-                            calculated
-                        )
+                        saved = _cached_formula_values(snapshot)
+                        fresh = _cached_formula_values(calculated)
+                        differing = {
+                            cell
+                            for cell in saved.keys() | fresh.keys()
+                            if not _same_result(saved.get(cell), fresh.get(cell))
+                        }
+                        if differing and all(cell in saved for cell in differing):
+                            # A result such as the current time or a random number is new at
+                            # every calculation, so a saved one that differs is not stale.
+                            repeated = stage / "calculated-again.xlsx"
+                            recalculate(snapshot, repeated, self.root, **self._conversion_options())
+                            again = _cached_formula_values(repeated)
+                            differing = {
+                                cell
+                                for cell in differing
+                                if saved[cell] in (("n", None), ("n", ""))  # Never calculated.
+                                or _same_result(fresh.get(cell), again.get(cell))
+                            }
+                        matching = not differing
                         passed = result["state"] == "passed" and matching
                         record(
                             "calculation",
@@ -233,6 +298,14 @@ class ArtifactChecks:
                         }
                     except DeadlineExhausted:
                         raise
+                    except UnsupportedFormula as exc:
+                        record(
+                            "calculation",
+                            "Formula results",
+                            "not_checked",
+                            f"{exc} This says nothing against the workbook: keep the formulas it "
+                            "has, and mention that their results were not checked here.",
+                        )
                     except (ValueError, OSError, ImportError, RuntimeError) as exc:
                         record("calculation", "Formula results", "failed", str(exc))
 
@@ -268,14 +341,36 @@ class ArtifactChecks:
                             **self._conversion_options(),
                         )
                     outside = sum(page["characters_outside_page"] for page in result["pages"])
-                    record(
-                        "render",
-                        "Rendered pages",
-                        "failed" if outside else "passed",
-                        "Text extends outside page bounds."
-                        if outside
-                        else "Every page rendered; inspect the images for layout quality.",
-                    )
+                    if outside:
+                        rendered = "failed", "Text extends outside page bounds."
+                    elif result.get("pages_not_rendered"):
+                        rendered = (
+                            "not_checked",
+                            f"The first {len(result['pages'])} of {result['page_count']} pages "
+                            "rendered; the others were not checked. Inspect the images for layout "
+                            "quality.",
+                        )
+                    else:
+                        rendered = (
+                            "passed",
+                            "Every page rendered; inspect the images for layout quality.",
+                        )
+                    record("render", "Rendered pages", *rendered)
+                    if format_name == "xlsx" and (
+                        hidden := _pages_with_hidden_numbers(
+                            snapshot, _path(self.root, result["pdf"])
+                        )
+                    ):
+                        report["hiddenNumbers"] = {"pages": hidden}
+                        record(
+                            "number_fit",
+                            "Workbook numbers",
+                            "not_checked",
+                            f"Numbers or dates show as ### on rendered page {hidden[0]}"
+                            + (f" and {len(hidden) - 1} more" if len(hidden) > 1 else "")
+                            + ". Their column is too narrow. Use a wider column or a shorter "
+                            "number format and check the new file.",
+                        )
                     report["preview"] = {
                         "documentSha256": sha,
                         "pageCount": result["page_count"],
@@ -290,14 +385,12 @@ class ArtifactChecks:
                             0
                         ]["slide"]
                     pdf_path = (
-                        str(source.relative_to(self.root))
-                        if format_name == "pdf"
-                        else result["pdf"]
+                        _shown_path(self.root, source) if format_name == "pdf" else result["pdf"]
                     )
                     report["preview"].update(
                         pdf=pdf_path,
                         pdfSha256=hashlib.sha256(
-                            _read(_path(self.root, pdf_path), MAX_FILE)
+                            _read(_source_path(self.root, pdf_path), MAX_FILE)
                         ).hexdigest(),
                     )
                 except DeadlineExhausted:
@@ -310,7 +403,7 @@ class ArtifactChecks:
         self, source: Path, sha: str, report: dict, *, retain_report: Callable[[], bool] | None
     ) -> dict:
         _check_execution(self.execution_deadline, self.cancel_check)
-        if hashlib.sha256(_read(_path(self.root, str(source)), MAX_FILE)).hexdigest() != sha:
+        if hashlib.sha256(_read(_source_path(self.root, str(source)), MAX_FILE)).hexdigest() != sha:
             raise ValueError("The artifact changed while checking; no evidence was recorded.")
         report["next"] = (
             "Inspect every returned page image with asset_view before claiming layout review. Fix failed checks and check the new file again."
@@ -319,7 +412,8 @@ class ArtifactChecks:
             # Evaluate after the read and preview guards: either can classify the
             # result as sensitive. Never retain it for a later public bridge read.
             self._reports.pop(report["path"], None)
-            if retain_report is None or retain_report():
+            # What is kept is for the workspace's own files, which a host finds by these names.
+            if source.is_relative_to(self.root) and (retain_report is None or retain_report()):
                 self._reports[report["path"]] = copy.deepcopy(report)
             while len(self._reports) > 50:
                 self._reports.pop(next(iter(self._reports)))

@@ -12,6 +12,7 @@ from typing import Any
 
 import typer
 
+from ...agent.plan_wiring import plan_after_clear
 from ...agent.steering import ResolvedOperation
 from ...agent.task_evidence import clear_conversation_evidence
 from ...agent.turn.subagent_progress import render_subagent_lifecycle_capsule
@@ -1402,6 +1403,13 @@ def _apply_config_menu_changes_to_session_mutating(*, session: Any, cfg: AppConf
     )
     refresh_session_environment_context_message(session)
     _refresh_chat_hud_context_cache(session)
+    # The size a chat is shortened to comes from the model it now runs on. Set after
+    # everything that can fail, so a refused change leaves the old limits in place.
+    update_compaction_limits = getattr(
+        getattr(session, "conversation_compactor", None), "update_model_registry", None
+    )
+    if callable(update_compaction_limits):
+        update_compaction_limits(session.model_registry)
     if refresh_session_prompt_guidance(session):
         append = getattr(getattr(session, "store", None), "append", None)
         if callable(append):
@@ -1476,6 +1484,7 @@ def _reset_chat_conversation(
     if reset_evidence:
         clear_conversation_evidence(session)
     session.messages = [*startup_messages, *retained_messages]
+    plan_after_clear(session)
     invalidate_request_context = getattr(session, "invalidate_request_context", None)
     if callable(invalidate_request_context):
         invalidate_request_context(reason="conversation_cleared")

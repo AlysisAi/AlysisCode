@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -809,3 +810,33 @@ def test_restart_restores_source_displaced_before_replacement_publish(
     assert target.read_text(encoding="utf-8") == "agent\n"
     assert not tuple(workspace.glob(".app.py.*.displaced"))
     assert not restarted.pending_operation_path.exists()
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_a_repository_inside_the_project_does_not_stop_checkpoints(
+    tmp_path: Path, committed: bool
+) -> None:
+    workspace = tmp_path / "workspace"
+    inner = workspace / "υλικό" / "資料"
+    inner.mkdir(parents=True)
+    git = ["git", "-C", os.fspath(inner), "-c", "user.name=t", "-c", "user.email=t@example.test"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    if committed:
+        subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "first"], check=True)
+    nested = inner / "inner.txt"
+    nested.write_text("inner before", encoding="utf-8")
+    file = workspace / "sample.txt"
+    file.write_text("before", encoding="utf-8")
+    ledger = _ledger(workspace, tmp_path / "storage")
+
+    ledger.ensure_baseline("nested")
+    file.write_text("after", encoding="utf-8")
+    nested.write_text("inner after", encoding="utf-8")
+    turn = ledger.capture("nested", turn_id="turn-1", paths=["sample.txt", "υλικό/資料/inner.txt"])
+
+    assert [change.path for change in turn.changes] == ["sample.txt"]
+    # The part Undo cannot bring back is named, not passed over in silence.
+    assert "υλικό/資料/" in turn.non_revertible_paths
+    ledger.revert("nested", turn.checkpoint_id)
+    assert file.read_text(encoding="utf-8") == "before"
+    assert nested.read_text(encoding="utf-8") == "inner after"

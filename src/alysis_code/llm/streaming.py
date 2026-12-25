@@ -4,9 +4,12 @@ import codecs
 import json
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .types import LLMError, LLMStreamInterruptedError
+
+if TYPE_CHECKING:  # the settings read this module's names before any request is made
+    import httpx
 
 # How streamed chat-completions chunks are assembled into content and tool-call
 # arguments. "concat" appends each chunk as received: the OpenAI streaming
@@ -89,6 +92,19 @@ def decode_text_chunks(chunks: Iterator[bytes], *, encoding: str) -> Iterator[st
     trailing = decoder.decode(b"", final=True)
     if trailing:
         yield trailing
+
+
+def iter_response_lines(response: httpx.Response) -> Iterator[str]:
+    """Lines of a streamed response body, without their endings.
+
+    Only CR, LF and CRLF end an event-stream line. ``httpx.Response.iter_lines`` also splits at
+    U+2028, U+2029, U+0085 and other separators ``str.splitlines`` knows, all of which are valid
+    unescaped inside a JSON string: text holding one cut its event in two and failed the reply.
+    """
+
+    chunks = decode_text_chunks(response.iter_bytes(), encoding=response.encoding or "utf-8")
+    for line in iter_lines_from_text_chunks(chunks):
+        yield line.rstrip("\r\n")
 
 
 @dataclass(frozen=True)

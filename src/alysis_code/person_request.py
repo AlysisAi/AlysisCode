@@ -83,9 +83,18 @@ _ROUTINE_CHANGES = frozenset({"create", "update", "pause", "resume", "run_now"})
 _SETTINGS_RECEIPT = "settingsStep"
 # The receipt of the tool that hangs up the person's live call with the owl.
 _CALL_ENDED_RECEIPT = "callEnded"
-#: Receipt kinds that confirm a step of the host's Email, automation, settings or call tools (owl_turn.py).
+# The receipt of the host's own picture tools, which draw with the person's own image key: the picture is in their chat.
+_PICTURE_RECEIPT = "pictureMade"
+_PICTURE_TOOLS = frozenset({"generate_image", "edit_image"})
+#: Receipt kinds that confirm a step of the host's Email, automation, settings, call or picture tools (owl_turn.py).
 HOST_STEP_RECEIPTS = frozenset(
-    {*_EMAIL_RECEIPTS.values(), _ROUTINE_RECEIPT, _SETTINGS_RECEIPT, _CALL_ENDED_RECEIPT}
+    {
+        *_EMAIL_RECEIPTS.values(),
+        _ROUTINE_RECEIPT,
+        _SETTINGS_RECEIPT,
+        _CALL_ENDED_RECEIPT,
+        _PICTURE_RECEIPT,
+    }
 )
 
 #: The Engine's own tools that change files in the owl's folder.
@@ -98,6 +107,7 @@ FILE_CHANGE_TOOLS = frozenset(
         "fs_move",
         "fs_write",
         "git_apply_patch",
+        "image_generate",
     }
 )
 #: The receipt of such a step that ended: the Engine made the changes itself, so it attests to them.
@@ -533,6 +543,9 @@ def owl_host_action(
     if called == "end_call":
         # The host hangs up only the live call its own person has with this owl.
         return _CALL_ENDED_RECEIPT
+    if called in _PICTURE_TOOLS:
+        # A receipt can verify these, but the normal approval rules still apply.
+        return _PICTURE_RECEIPT
     action = inner.get("action") if isinstance(inner, Mapping) else None
     if called == "delete_trigger" or (
         called == "trigger" and isinstance(action, str) and action in _ROUTINE_CHANGES
@@ -627,6 +640,27 @@ def tool_up_front_with(raw_tool: Any) -> tuple[str, ...]:
             if isinstance(name, str) and 0 < len(name) <= 64 and name.isprintable()
         )
     )
+
+
+def _engine_tool_named(raw_tool: Any, mark: str) -> str:
+    meta = raw_tool.get("_meta") if isinstance(raw_tool, Mapping) else None
+    alysis = meta.get("alysis") if isinstance(meta, Mapping) else None
+    name = alysis.get(mark) if isinstance(alysis, Mapping) else None
+    return name if isinstance(name, str) and 0 < len(name) <= 64 and name.isprintable() else ""
+
+
+def tool_stands_in_for(raw_tool: Any) -> str:
+    """The Engine's own tool a listed tool does the job of where a session has none
+    (``_meta.alysis.standsInFor: "<name>"``): a host's tool that needs something set up first, so
+    a session with that tool of its own leaves this one out. Empty for any other tool."""
+    return _engine_tool_named(raw_tool, "standsInFor")
+
+
+def tool_goes_before(raw_tool: Any) -> str:
+    """The Engine's own tool a listed tool goes before (``_meta.alysis.goesBefore: "<name>"``): the
+    person set up a way of their own to do that job, so the Engine's own waits behind tool_search.
+    Empty for any other tool."""
+    return _engine_tool_named(raw_tool, "goesBefore")
 
 
 def tool_gives_no_website_input(raw_tool: Any) -> bool:

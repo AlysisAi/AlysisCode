@@ -33,10 +33,16 @@ _counts: OrderedDict[tuple[object, bytes], int] = OrderedDict()
 _counts_lock = threading.Lock()
 
 
-def warm_token_encoder() -> None:
-    """Let ACP use the offline estimate while the first vocabulary loads."""
+# The vocabulary is read from disk in well under a second. The first time it is
+# downloaded, and that request has no time limit of its own: a network that takes
+# the connection and never answers must not hold up the person's message.
+_ENCODER_WAIT_SECONDS = 5.0
+
+
+def warm_token_encoder() -> threading.Thread | None:
+    """Use the offline estimate while the first vocabulary loads."""
     if _warming.is_set() or _token_encoder.cache_info().currsize:
-        return
+        return None
 
     def load() -> None:
         try:
@@ -45,7 +51,20 @@ def warm_token_encoder() -> None:
             _warming.clear()
 
     _warming.set()
-    threading.Thread(target=load, name="alysis-token-encoder", daemon=True).start()
+    thread = threading.Thread(target=load, name="alysis-token-encoder", daemon=True)
+    thread.start()
+    return thread
+
+
+def _ready_token_encoder() -> object | None:
+    """The encoder, or None while its vocabulary is still on the way."""
+    if hasattr(_token_encoder, "cache_info"):
+        loading = warm_token_encoder()
+        if loading is not None:
+            loading.join(_ENCODER_WAIT_SECONDS)
+        if _warming.is_set():
+            return None
+    return _token_encoder()
 
 
 def _fallback_estimate_tokens(text: str) -> int:
@@ -56,7 +75,7 @@ def _fallback_estimate_tokens(text: str) -> int:
     total = 0
     for piece in pieces:
         if _WORD_RE.fullmatch(piece):
-            total += max(1, math.ceil(len(piece.encode("utf-8")) / 4))
+            total += max(1, math.ceil(len(piece.encode("utf-8", errors="surrogatepass")) / 4))
         else:
             total += 1
     return total
@@ -66,7 +85,7 @@ def estimate_tokens(text: str) -> int:
     if not text:
         return 0
 
-    encoder = None if _warming.is_set() else _token_encoder()
+    encoder = None if _warming.is_set() else _ready_token_encoder()
     if encoder is not None:
         key = None
         if len(text) >= 256 and isinstance(encoder, Hashable):
@@ -78,7 +97,11 @@ def estimate_tokens(text: str) -> int:
                     _counts.move_to_end(key)
                     return cached
         try:
-            count = len(encoder.encode(text))  # type: ignore[attr-defined]
+            try:
+                count = len(encoder.encode(text))  # type: ignore[attr-defined]
+            except ValueError:
+                # The text names a control token of the vocabulary; here it is only text.
+                count = len(encoder.encode(text, disallowed_special=()))  # type: ignore[attr-defined]
         except Exception:
             return _fallback_estimate_tokens(text)
         if key is not None:

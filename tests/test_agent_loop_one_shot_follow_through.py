@@ -35,6 +35,7 @@ from alysis_code.config import AppConfig
 from alysis_code.execution_deadline import ExecutionDeadline
 from alysis_code.llm.openai_compat import LLMResponse, ToolCall
 from alysis_code.llm.types import AssistantResponsePhase
+from alysis_code.run_outcome import outcome_note_payload
 from alysis_code.session_store import read_session_events
 from alysis_code.surface import ApprovalDecision
 from alysis_code.surface.noop_surface import NoopSurface
@@ -2406,6 +2407,52 @@ def test_one_shot_question_uses_normal_evidence_gate_for_explicit_artifact(
     assert "clarification_requested" not in payload["problems"]
     assert "clarification_response" not in payload
     assert "clarification_allows_completion" not in payload
+
+
+def test_the_missing_file_is_named_also_when_a_check_failed(tmp_path: Path) -> None:
+    """A failed check says nothing about which of the requested files is not there."""
+    (tmp_path / "data.txt").write_text("alpha\nbeta\n", encoding="utf-8")
+    session = create_session(
+        cfg=AppConfig(
+            model="test-model", routing_mode="code_only", verify_commands=[_VERIFY_FAIL_COMMAND]
+        ),
+        root=tmp_path,
+        mode="auto",
+        yes=True,
+        max_steps=30,
+        no_log=False,
+        api_key_override="override-key",
+        one_shot_execution=True,
+        session_log_dir_override=tmp_path / "sessions",
+        session_id_override="missing-file-named",
+    )
+    roles = {"data.txt": "existing_input", "Ergebnis – Größe.txt": "required_output"}
+    paths = [{"name": name, "directory": "", "role": role} for name, role in roles.items()]
+    steps = [
+        ("task_artifacts", {"paths": paths}),
+        ("fs_write", {"path": "count.py", "content": "print(2)\n"}),
+        ("verify_run", {"commands": [_VERIFY_FAIL_COMMAND]}),
+    ]
+    session.client = _ScriptedClient(  # type: ignore[assignment]
+        [
+            LLMResponse(
+                content="", tool_calls=[ToolCall(id=f"tc{n}", name=name, arguments=args)], raw={}
+            )
+            for n, (name, args) in enumerate(steps)
+        ]
+        + [LLMResponse(content="The check still fails.", tool_calls=[], raw={})] * 20
+    )
+    try:
+        session.run_turn(
+            "Zähle die Zeilen in `data.txt` und speichere sie in `Ergebnis – Größe.txt`. "
+            f"Run `{_VERIFY_FAIL_COMMAND}` afterwards."
+        )
+        outcome = session.last_turn_outcome
+    finally:
+        session.close()
+    notes = {note["note"]: note for note in outcome_note_payload(outcome)}
+    assert notes["not_shown"]["items"] == ["Ergebnis – Größe.txt"], outcome
+    assert "checks_failed" in notes or "observed_checks_failed" in notes
 
 
 @pytest.mark.parametrize("one_shot_execution", [False, True])
@@ -8647,7 +8694,9 @@ def test_one_shot_prose_cannot_clear_evidence_deficit_and_finalizes_honestly_unv
     # The visible final summary carries the UNVERIFIED marker.
     final_events = [event for event in events if event.get("type") == "final"]
     assert final_events
-    assert "UNVERIFIED" in str((final_events[-1].get("payload") or {}).get("content") or "")
+    assert "Not verified: no test passed after the last change" in str(
+        (final_events[-1].get("payload") or {}).get("content") or ""
+    )
 
 
 def test_one_shot_multicommand_verification_becomes_stale_after_code_edit(

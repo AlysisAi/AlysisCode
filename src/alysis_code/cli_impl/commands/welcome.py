@@ -706,6 +706,7 @@ def _rebuild_session_tools_for_mode(*, session: Any, mode: str) -> None:
     coordinator_holder: dict[str, Any] = {}
     scheduler_holder: dict[str, Any] = {}
     availability_holder: dict[str, Any] = {}
+    ledger_holder: dict[str, Any] = {}
     from ...agent.session import prepare_session_execution
 
     # Where commands run changes with the mode, together with the tools that start them.
@@ -723,6 +724,7 @@ def _rebuild_session_tools_for_mode(*, session: Any, mode: str) -> None:
     build_kwargs["tool_availability_sink"] = lambda snapshot: availability_holder.__setitem__(
         "snapshot", copy_tool_availability_snapshot(snapshot)
     )
+    build_kwargs["read_ledger_sink"] = lambda ledger: ledger_holder.__setitem__("ledger", ledger)
     tools = build_tools(**build_kwargs)
     tools.update(plan_tool_defs_for(session))
     for name, tool in getattr(session, "owl_tools", {}).items():
@@ -756,6 +758,14 @@ def _rebuild_session_tools_for_mode(*, session: Any, mode: str) -> None:
     replacement_scheduler = scheduler_holder.get("scheduler", previous_scheduler)
     replacement_availability = availability_holder["snapshot"]
     execution.adopt(session)
+    replacement_ledger = ledger_holder.get("ledger")
+    if replacement_ledger is not None:
+        # The new tools ask this ledger what the conversation already holds, so what was
+        # read before the switch and later resets have to reach it.
+        previous_ledger = getattr(session, "read_ledger", None)
+        if previous_ledger is not None:
+            replacement_ledger.seed_from_snapshot(previous_ledger.snapshot())
+        session.read_ledger = replacement_ledger
     session.tools = tools
     session.tool_list = tool_list
     session.tool_availability_snapshot = replacement_availability

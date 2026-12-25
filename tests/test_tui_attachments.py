@@ -469,3 +469,39 @@ def test_a_quoted_word_typed_by_hand_stays_text(monkeypatch, tmp_path):
 
     assert user_echoes == ['he said "hello" today']
     assert delivered[0] == ('he said "hello" today', [])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "/goal " + "φτιάξε την αναφορά πωλήσεων " * 12,
+        "~κανείς/notes.txt",
+        "~nobody-with-this-name",
+        "file://[not an address",
+        "/a\x00b",
+    ],
+    ids=["long command", "no such person", "no such person alone", "broken address", "nul"],
+)
+def test_text_that_only_starts_like_a_path_is_pasted_as_text(text):
+    assert attach.detect_dropped_paths(text) == []
+
+
+def test_a_path_that_cannot_exist_is_refused_in_words(tmp_path):
+    for text in ("~nobody-with-this-name/a.png", "a" * 300 + ".png"):
+        with pytest.raises(attach.AttachmentError):
+            attach.AttachmentRegistry().add_path(text, root=tmp_path)
+
+
+def test_several_files_dropped_with_escaped_names_all_become_chips(tmp_path):
+    names = ["η φωτογραφία μου.png", "it's (2).png", "plain.pdf"]
+    for name in names:
+        (tmp_path / name).write_bytes(b"x")
+    dropped = " ".join(
+        str(tmp_path / name)
+        .replace(" ", "\\ ")
+        .replace("'", "\\'")
+        .replace("(", "\\(")
+        .replace(")", "\\)")
+        for name in names
+    )
+    assert [path.name for path in attach.detect_dropped_paths(dropped)] == names

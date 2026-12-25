@@ -225,8 +225,13 @@ def test_small_hosted_context_uses_discovery_without_disabling_registered_tools(
     assert first["tools"][0]["name"] == "optional_operation_0"
     assert model_visible(tools["optional_operation_0"])
     search.run({"names": ["optional_operation_1"]})
-    assert not model_visible(tools["optional_operation_0"])
+    assert model_visible(tools["optional_operation_0"])
     assert model_visible(tools["optional_operation_1"])
+    # Looking up every operation in turn never fills the small context.
+    for index in range(2, 88):
+        search.run({"names": [f"optional_operation_{index}"]})
+        assert c.request_capacity_ratio(messages=messages, tools=visible()) < 1
+    assert not model_visible(tools["optional_operation_0"])
     assert tools["optional_operation_0"].run({"test": "guarded handler retained"}) == {"ok": True}
     assert calls == [{"test": "guarded handler retained"}]
     assert c.request_capacity_ratio(messages=messages, tools=visible()) < 1

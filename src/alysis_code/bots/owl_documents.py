@@ -94,6 +94,9 @@ NOT_VISIBLE = (
 )
 NOT_RENDERED = "No page could be rendered here, so none is shown; see the render check."
 NO_SUCH_PAGE = "It has {pages} pages, so it has no page {page}; page {shown} is shown."
+PAGE_NOT_RENDERED = (
+    "Only its first {pages} pages are rendered, not page {page}; page {shown} is shown."
+)
 SAVED = (
     "Saved in the Library as {what}; it shows as a file card with your reply. Look at the shown "
     "page for layout problems before calling it done (check_document with page shows another "
@@ -686,7 +689,12 @@ class OwlDocuments:
                 preview.get("suggestedPage", 1),
             )
         elif shown > len(pages):
-            view["page_note"] = NO_SUCH_PAGE.format(pages=len(pages), page=shown, shown=1)
+            total = preview["pageCount"]
+            view["page_note"] = (
+                NO_SUCH_PAGE.format(pages=total, page=shown, shown=1)
+                if shown > total
+                else PAGE_NOT_RENDERED.format(pages=len(pages), page=shown, shown=1)
+            )
             shown = 1
         if not image_input:
             return {**view, "page_image": NOT_VISIBLE}, None

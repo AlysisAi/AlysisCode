@@ -481,7 +481,7 @@ def test_a_tool_the_turn_left_out_is_unavailable_to_a_search():
     ("tool_type", "policy"),
     [("builtin", {"defer_builtin_schemas": True}), ("mcp", {"declared_tool_limit": 128})],
 )
-def test_empty_search_keeps_the_bounded_page_until_another_tool_is_selected(tool_type, policy):
+def test_a_search_for_another_tool_keeps_the_ones_found_before(tool_type, policy):
     tools = {name: tool(name, tool_type=tool_type) for name in ("inventory", "mapping")}
     install_tool_discovery(tools, **policy)
     search = tools["tool_search"]
@@ -494,8 +494,49 @@ def test_empty_search_keeps_the_bounded_page_until_another_tool_is_selected(tool
     assert search.metadata["discovery_state"]["generation"] == generation
 
     search.run({"names": ["mapping"]})
-    assert set(names(tools)) == {"tool_search", "mapping"}
+    assert set(names(tools)) == {"tool_search", "inventory", "mapping"}
     assert search.metadata["discovery_state"]["generation"] == generation + 1
+
+
+@pytest.mark.parametrize(
+    ("tool_type", "policy"),
+    [("builtin", {"defer_builtin_schemas": True}), ("mcp", {"declared_tool_limit": 128})],
+)
+def test_the_tools_found_longest_ago_make_room_and_the_model_is_told(tool_type, policy):
+    from alysis_code.agent.tool_discovery import SEARCH_RESULT_MAX_TOOLS
+
+    # Descriptions in more than one script: the room is measured, not the number of letters.
+    texts = ("Look at a picture. ", "Προβολή εικόνας. ", "画像を見る。")
+    tools = {
+        f"step_{i:02d}": tool(f"step_{i:02d}", texts[i % 3], tool_type=tool_type) for i in range(40)
+    }
+    install_tool_discovery(tools, **policy)
+    search = tools["tool_search"]
+    for i in range(SEARCH_RESULT_MAX_TOOLS):
+        search.run({"names": [f"step_{i:02d}"]})
+    # Found again, so it is the latest now and the next search doesn't take it away.
+    search.run({"names": ["step_00"]})
+    result = search.run({"names": ["step_30"]})
+    loaded = set(names(tools)) - {"tool_search"}
+    assert len(loaded) == SEARCH_RESULT_MAX_TOOLS
+    assert {"step_00", "step_30"} <= loaded and "step_01" not in loaded
+    assert "no longer loaded: step_01." in result["guidance"]
+
+
+def test_tools_found_before_stay_only_within_the_sessions_schema_budget():
+    from alysis_code.context.tool_schema_budgeter import tool_schema_token_total
+
+    tools = {
+        f"step_{i}": tool(f"step_{i}", "Reference text. " * 60, tool_type="builtin")
+        for i in range(30)
+    }
+    budget = 1_500
+    install_tool_discovery(tools, eager_schema_budget_tokens=budget)
+    for i in range(30):
+        tools["tool_search"].run({"names": [f"step_{i}"]})
+        sent = [t.as_openai_tool() for t in tools.values() if t.name in names(tools)]
+        assert tool_schema_token_total(sent) <= budget
+    assert len(names(tools)) > 2
 
 
 def test_discovery_rebuild_uses_the_new_filtered_catalog_and_handler():
@@ -778,3 +819,160 @@ def test_an_owl_reaches_app_settings_by_the_name_its_rules_give(offered, query):
     else:
         assert [entry["name"] for entry in result["tools"]][:1] == [name]
         assert tools[name].metadata["schema_loaded"]
+
+
+def _log(kind, **payload):
+    return {"type": kind, "payload": payload}
+
+
+def _search_result(*names):
+    return _log("tool_result", name="tool_search", result={"tools": [{"name": n} for n in names]})
+
+
+def _reopened(tools, **policy):
+    from types import SimpleNamespace
+
+    install_tool_discovery(tools, **policy)
+    written = []
+    session = SimpleNamespace(
+        tools=tools,
+        tool_list=_registered_tool_schema_list(tools, None),
+        store=SimpleNamespace(append=lambda kind, payload: written.append(_log(kind, **payload))),
+    )
+    return session, written
+
+
+@pytest.mark.parametrize(
+    ("tool_type", "policy"),
+    [
+        ("builtin", {"defer_builtin_schemas": True}),
+        ("mcp", {"declared_tool_limit": 128}),
+        ("mcp", {}),
+    ],
+)
+def test_a_reopened_chat_goes_on_with_the_tools_it_had_found(tool_type, policy):
+    from alysis_code.agent.tool_discovery import restore_found_tools
+
+    def catalog():
+        return {
+            name: tool(name, tool_type=tool_type) for name in ("inventory", "προβολή", "mapping")
+        }
+
+    events = [
+        _search_result("inventory", "gone_since"),
+        _log("tool_call", name="προβολή", arguments={}),
+        _log("tool_call", name="not_registered", arguments={}),
+    ]
+    session, written = _reopened(catalog(), **policy)
+    assert restore_found_tools(session, events) == ["προβολή", "inventory"]
+    expected = {"tool_search", "inventory", "προβολή"}
+    assert set(names(session.tools)) == expected
+    assert {schema["function"]["name"] for schema in session.tool_list} == expected
+
+    # Reopened once more, now from the log of the chat that went on.
+    again, _ = _reopened(catalog(), **policy)
+    restore_found_tools(again, written)
+    assert set(names(again.tools)) == expected
+    # A search afterwards keeps them, as in a chat that was never closed.
+    again.tools["tool_search"].run({"names": ["mapping"]})
+    assert set(names(again.tools)) == expected | {"mapping"}
+
+
+def test_a_reopened_chat_finds_nothing_in_a_log_without_searches_or_after_clearing():
+    from alysis_code.agent.tool_discovery import restore_found_tools
+
+    for events in (
+        [],
+        [None, _log("tool_result", name="tool_search", result="Σφάλμα")],
+        [_search_result("inventory"), _log("conversation_cleared", trigger="user_command")],
+    ):
+        session, written = _reopened({"inventory": tool("inventory")})
+        assert restore_found_tools(session, events) == []
+        assert names(session.tools) == ["tool_search"] and written == []
+
+
+def test_a_reopened_chat_stays_within_the_sessions_schema_budget_and_keeps_the_latest():
+    from alysis_code.agent.tool_discovery import restore_found_tools
+
+    tools = {
+        f"step_{i}": tool(f"step_{i}", "Κείμενο αναφοράς. " * 60, tool_type="builtin")
+        for i in range(30)
+    }
+    session, _ = _reopened(tools, eager_schema_budget_tokens=2_500)
+    restored = restore_found_tools(session, [_search_result(f"step_{i}") for i in range(30)])
+    assert restored and restored == [f"step_{29 - i}" for i in range(len(restored))]
+    assert tool_schema_token_total(session.tool_list) <= 2_500
+
+
+def test_a_new_engine_offers_the_tools_the_chat_had_found(tmp_path, monkeypatch):
+    """After Stop the desktop app may go on with a new engine, which reads the chat's log."""
+
+    class RecordingClient(_Client):
+        prefers_deferred_tool_schemas = True
+
+        def __init__(self, responses):
+            super().__init__(responses)
+            self.offered = []
+
+        def chat(self, **kwargs):
+            self.offered.append({schema["function"]["name"] for schema in kwargs["tools"]})
+            return super().chat(**kwargs)
+
+    config = AppConfig(model="test-model", routing_mode="code_only", skills_enabled=False)
+    monkeypatch.setattr(stdio_bridge, "load_config", lambda: config)
+
+    workspace = tmp_path / "έργο"
+    workspace.mkdir()
+
+    def run(client, message, resume=None):
+        monkeypatch.setattr(session_module, "_make_session_llm_client", lambda **_kwargs: client)
+        out = io.StringIO()
+        bridge = stdio_bridge.StdioBridge(
+            stdout=out,
+            create_session_fn=lambda **kwargs: session_module.create_session(
+                **{**kwargs, "api_key_override": "unused-local-key"}, enable_compaction=False
+            ),
+        )
+        try:
+            created = _send_bridge_request(
+                bridge, out, "session.create", {"workspace": str(workspace), "mode": "review"}
+            )
+            assert created["ok"] is True, created
+            session_id = created["result"]["session_id"]
+            if resume:
+                resumed = _send_bridge_request(
+                    bridge,
+                    out,
+                    "session.resume",
+                    {"session_id": session_id, "target_session_id": resume},
+                )
+                assert resumed["ok"] is True, resumed
+            sent = _send_bridge_request(
+                bridge, out, "chat.send", {"session_id": session_id, "message": message}
+            )
+            assert sent["ok"] is True, sent
+            _wait_for_job_workers(bridge)
+            return session_id
+        finally:
+            bridge.close()
+
+    def answer(text):
+        return LLMResponse(content=text, tool_calls=[], raw={})
+
+    first = RecordingClient(
+        [
+            _response(
+                ToolCall(id="f", name="tool_search", arguments={"names": ["shell_background"]})
+            ),
+            answer("Έτοιμο."),
+        ]
+    )
+    chat = run(first, "Ξεκίνα τον διακομιστή.")
+    assert "shell_background" not in first.offered[0]
+    assert "shell_background" in first.offered[1]
+
+    # Twice: the second new engine reads the log the first one wrote.
+    for _ in range(2):
+        later = RecordingClient([answer("Τρέχει.")])
+        chat = run(later, "Ξεκίνα τον πάλι.", resume=chat)
+        assert "shell_background" in later.offered[0]

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import codecs
 import contextlib
 import logging
 import os
@@ -11,7 +10,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Literal
 
@@ -20,12 +19,16 @@ from .background_runner import (
     BackgroundShellRunner,
     BackgroundTerminationMode,
 )
+from .command_text import decode_command_output
 from .sandbox_settings import ShellSandboxSettings
 from .terminal_ownership import TerminalOwnershipHandle, TerminalOwnershipLedger
 
 _LOGGER = logging.getLogger("alysis_code.terminal_manager")
 _STREAM_READ_CHUNK_SIZE = 8192
 _POST_SIGKILL_WAIT_TIMEOUT_S = 1.0
+_PARTIAL_LINE_IDLE_S = 0.2
+_PARTIAL_LINE_MAX_S = 1.0
+_MAX_OUTPUT_PIECE_BYTES = 8192
 
 ProcessStatus = Literal["running", "exited", "killed", "failed"]
 OutputStream = Literal["stdout", "stderr"]
@@ -68,6 +71,29 @@ class ProcessSummary:
     exit_code: int | None
     runtime_s: float
     started_at_wall: float
+
+
+@dataclass
+class _PartialLine:
+    data: bytearray = field(default_factory=bytearray)
+    started_at: float = 0.0
+    updated_at: float = 0.0
+
+    def due_at(self) -> float:
+        """When text that has no line break yet is delivered all the same."""
+        return min(self.updated_at + _PARTIAL_LINE_IDLE_S, self.started_at + _PARTIAL_LINE_MAX_S)
+
+
+def _whole_utf8_length(data: bytes | bytearray) -> int:
+    """The length of ``data`` without a UTF-8 character that is still arriving at its end."""
+    for back in range(1, min(3, len(data)) + 1):
+        byte = data[-back]
+        if byte >= 0xC0:
+            expected = 4 if byte >= 0xF0 else 3 if byte >= 0xE0 else 2
+            return len(data) - back if expected > back else len(data)
+        if byte < 0x80:
+            break
+    return len(data)
 
 
 class _OutputBuffer:
@@ -142,6 +168,10 @@ class BackgroundProcess:
         self._termination_mode: BackgroundTerminationMode = spawn.termination_mode
         self._output = _OutputBuffer(max_lines=output_max_lines, max_bytes=output_max_bytes)
         self._condition = threading.Condition()
+        self._partials: dict[OutputStream, _PartialLine] = {
+            "stdout": _PartialLine(),
+            "stderr": _PartialLine(),
+        }
         self._cleanup_lock = threading.Lock()
         self._kill_lock = threading.Lock()
         self._cleanup_called = False
@@ -188,8 +218,10 @@ class BackgroundProcess:
         self._waiter.start()
 
     def read(self, since: int = 0) -> ProcessOutputSnapshot:
-        lines, next_seq, dropped_lines, total_bytes = self._output.snapshot_since(since)
         with self._condition:
+            for stream in self._partials:
+                self._publish_partial_locked(stream)
+            lines, next_seq, dropped_lines, total_bytes = self._output.snapshot_since(since)
             status = self.status
             exit_code = self.exit_code
             failure_reason = self.failure_reason
@@ -235,6 +267,9 @@ class BackgroundProcess:
                 remaining = deadline - time.perf_counter()
                 if remaining <= 0:
                     return snapshot, True
+                partial_due = self._next_partial_due_locked()
+                if partial_due is not None:
+                    remaining = min(remaining, max(partial_due, 0.01))
                 self._condition.wait(remaining)
 
     def kill(self, timeout_s: float) -> ProcessOutputSnapshot:
@@ -298,25 +333,12 @@ class BackgroundProcess:
         if stream is None:
             done.set()
             return
-        pending = ""
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         try:
-            while True:
-                chunk = os.read(stream.fileno(), _STREAM_READ_CHUNK_SIZE)
-                if not chunk:
-                    break
-                pending = self._append_decoded_chunk(
-                    stream_name=stream_name,
-                    pending=pending,
-                    decoded=decoder.decode(chunk),
-                )
-            pending = self._append_decoded_chunk(
-                stream_name=stream_name,
-                pending=pending,
-                decoded=decoder.decode(b"", final=True),
-            )
-            if pending:
-                self._append_output_line(stream=stream_name, text=pending)
+            while chunk := os.read(stream.fileno(), _STREAM_READ_CHUNK_SIZE):
+                self._append_output(stream_name, chunk)
+            with self._condition:
+                self._publish_partial_locked(stream_name, final=True)
+                self._condition.notify_all()
         except OSError as exc:
             if not self._kill_requested:
                 self._fail_reader_and_request_kill(f"{stream_name} reader failed: {exc}")
@@ -338,26 +360,61 @@ class BackgroundProcess:
                 stream.close()
             done.set()
 
-    def _append_decoded_chunk(
-        self,
-        *,
-        stream_name: OutputStream,
-        pending: str,
-        decoded: str,
-    ) -> str:
-        pending += decoded
-        while True:
-            newline_idx = pending.find("\n")
-            if newline_idx < 0:
-                return pending
-            line = pending[: newline_idx + 1]
-            pending = pending[newline_idx + 1 :]
-            self._append_output_line(stream=stream_name, text=line)
-
-    def _append_output_line(self, *, stream: OutputStream, text: str) -> None:
-        self._output.append_line(stream=stream, text=text)
+    def _append_output(self, stream: OutputStream, chunk: bytes) -> None:
         with self._condition:
+            partial = self._partials[stream]
+            searched = len(partial.data)
+            now = time.perf_counter()
+            if not searched:
+                partial.started_at = now
+            partial.data += chunk
+            start = 0
+            while (newline := partial.data.find(b"\n", max(start, searched))) >= 0:
+                self._publish_text(stream, partial.data[start : newline + 1])
+                start = newline + 1
+            del partial.data[:start]
+            while len(partial.data) >= _MAX_OUTPUT_PIECE_BYTES:
+                # A line this long is delivered in pieces: kept whole it would grow without
+                # bound, and then be dropped for being larger than the output buffer.
+                self._publish_piece_locked(stream, _MAX_OUTPUT_PIECE_BYTES)
+            if start:
+                partial.started_at = now
+            partial.updated_at = now
             self._condition.notify_all()
+
+    def _publish_text(self, stream: OutputStream, data: bytes | bytearray) -> None:
+        self._output.append_line(stream=stream, text=decode_command_output(data))
+
+    def _publish_piece_locked(self, stream: OutputStream, size: int) -> None:
+        partial = self._partials[stream]
+        size = _whole_utf8_length(partial.data[:size])
+        if size:
+            self._publish_text(stream, partial.data[:size])
+            del partial.data[:size]
+
+    def _publish_partial_locked(self, stream: OutputStream, *, final: bool = False) -> None:
+        """Publish text that has no line break yet.
+
+        A prompt or a progress line may never get one. It is delivered once the command has
+        paused after it, or after a second, so a line still being written is rarely split.
+        """
+        partial = self._partials[stream]
+        if not partial.data:
+            return
+        if final:
+            self._publish_text(stream, partial.data)
+            partial.data.clear()
+        elif time.perf_counter() >= partial.due_at():
+            self._publish_piece_locked(stream, len(partial.data))
+
+    def _next_partial_due_locked(self) -> float | None:
+        """Seconds until text without a line break may be delivered, if there is any."""
+        due = [
+            partial.due_at() - time.perf_counter()
+            for partial in self._partials.values()
+            if _whole_utf8_length(partial.data)
+        ]
+        return max(0.0, min(due)) if due else None
 
     def _wait_for_process(self) -> None:
         try:

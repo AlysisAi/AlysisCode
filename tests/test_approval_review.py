@@ -123,6 +123,82 @@ def test_reviewer_distinguishes_user_authority_from_untrusted_evidence(tmp_path:
     assert "hidden reasoning" not in user["content"]
 
 
+def test_a_person_can_reserve_the_approval_of_a_kind_of_action(tmp_path: Path) -> None:
+    """Someone who asked to approve every file change got none of the cards: the policy listed
+    when to ask, and their wish was not in it."""
+    wish = "Θέλω να εγκρίνω εγώ κάθε αλλαγή αρχείου."
+    reviewer, client, store = _reviewer(tmp_path, [{"decision": "ask_person"}], user_message=wish)
+    store.append("user_message", {"content": "Δημιούργησε το αρχείο."})
+    assert reviewer.review(_request(), workspace_root=tmp_path).outcome == "ask_person"
+
+    system, sent = client.calls[0][0]["content"], json.loads(client.calls[0][1]["content"])
+    # An earlier message still reaches the check, and the outcome rules say what it means.
+    assert wish in json.dumps(sent["user_instructions"], ensure_ascii=False)
+    outcome = system[system.index("\nOUTCOME\n") :]
+    assert "want to be asked, or to approve, confirm or check, before it happens" in outcome
+    assert "also in an earlier one" in outcome
+    assert "a request for the work is never the approval" in outcome
+    assert "withdraws the wish" in outcome
+    assert "they say in user_instructions" in outcome
+    # A question about a name or a colour is no such wish (bug 64).
+    assert "what the work needs to know" in outcome
+    assert "keeps no action for themselves" in outcome
+
+
+@pytest.mark.parametrize("name", ["Angebot.docx", "Προσφορά.docx"])
+def test_the_reviewer_is_told_which_files_lie_outside_the_task_folder(
+    tmp_path: Path, name: str
+) -> None:
+    """Asked to be consulted about files outside the task folder, a person got no card: the
+    reviewer took the folder of the named file for the task's."""
+    from dataclasses import replace
+
+    root = tmp_path / "tasks" / "task-1"
+    root.mkdir(parents=True)
+    outside, inside = str(tmp_path / "Office" / name), str(root / name)
+    near = str(tmp_path / "tasks" / "task-10" / name)
+    reviewer, client, _ = _reviewer(root, [{"decision": "ask_person"}] * 3)
+
+    def told(files):
+        reviewer.review(replace(_request(), files=files), workspace_root=root)
+        system, user = client.calls[-1][0]["content"], json.loads(client.calls[-1][1]["content"])
+        return system, user["action"]
+
+    system, action = told([inside, name, outside, near, "../other.txt"])
+    assert action["files_outside_workspace"] == [outside, near, "../other.txt"]
+    assert action["workspace"] == str(root)
+    assert "action.files_outside_workspace" in system and "the task folder" in system
+    assert told([inside])[1]["files_outside_workspace"] == []
+    # Paths of another computer say nothing here.
+    remote = ApprovalReviewer(timeout_seconds=5, local_inspection=False)
+    remote.bind(reviewer._session)
+    remote.review(replace(_request(), files=[outside]), workspace_root=root)
+    assert "files_outside_workspace" not in json.loads(client.calls[-1][1]["content"])["action"]
+
+
+def test_an_answer_to_a_question_counts_as_having_been_asked(tmp_path: Path) -> None:
+    """A person said yes to a question and was asked again by a card for the same save."""
+    wish = "Frag mich, bevor du auf eine Datei außerhalb des Aufgabenordners zugreifst."
+    reviewer, client, store = _reviewer(tmp_path, [{"decision": "allow"}], user_message=wish)
+    question = "Darf ich Angebot.docx ändern und speichern?"
+    store.append(
+        "user_question_response",
+        {
+            "request_id": "q1",
+            "status": "answered",
+            "answers": [{"question_id": "access", "answer": "Ja, erlauben"}],
+            "question_evidence": [{"id": "access", "question": question}],
+        },
+    )
+    assert reviewer.review(_request(), workspace_root=tmp_path).outcome == "allow"
+    system, sent = client.calls[0][0]["content"], json.loads(client.calls[0][1]["content"])
+    answer = sent["user_instructions"][-1]
+    assert "Ja, erlauben" in answer["text"] and question in answer["question_evidence"]
+    outcome = system[system.index("\nOUTCOME\n") :]
+    assert "do not ask again for what the reply allows" in outcome
+    assert "allowing to read or open a file does not cover changing or saving it" in outcome
+
+
 def test_errors_and_unreadable_answers_hand_over_to_the_person(tmp_path: Path) -> None:
     reviewer, _client, _store_ = _reviewer(tmp_path, [RuntimeError("provider down"), "no json"])
     assert reviewer.review(_request(), workspace_root=tmp_path).outcome == "ask_person"
@@ -697,3 +773,38 @@ def test_durable_task_intent_and_correction_remain_complete(tmp_path):
         intent,
         "Use the corrected date.",
     ]
+
+
+@pytest.mark.parametrize(
+    ("answer", "failure", "text"),
+    [
+        (
+            {"decision": "ask_person", "reason": "Der Umfang ist unklar"},
+            "",
+            "Der Umfang ist unklar",
+        ),
+        (TimeoutError(), "timed_out", None),
+    ],
+)
+def test_a_card_says_apart_why_the_check_leaves_it_to_the_person(tmp_path, answer, failure, text):
+    from alysis_code.agent.action_approval import decide_action_approval
+    from alysis_code.ide.approval_binding import build_approval_binding
+
+    reviewer, _, _ = _reviewer(tmp_path, [answer])
+    surface = _Surface(allow=False)
+    decide_action_approval(
+        _request(),
+        mode="auto",
+        surface=surface,
+        reviewer=reviewer,
+        root=tmp_path,
+        can_ask_person=True,
+    )
+    card = surface.requests[0]
+    action = build_approval_binding(
+        card, project_root=tmp_path, runtime_fingerprint="r", mode="auto"
+    ).renderer_payload()["action"]
+    assert action["review"]["failure"] == failure and action["review"]["reason"]
+    assert text is None or action["review"]["reason"] == text
+    # An app cuts it off the reason and says it in the person's language.
+    assert card.reason.endswith("leaves it to you: " + action["review"]["reason"])

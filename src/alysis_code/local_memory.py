@@ -75,6 +75,12 @@ def _regular(path: Path) -> None:
             raise ValueError("Memory storage must use private regular files.")
 
 
+class MemoryChangedError(ValueError):
+    """The memory is no longer the one the caller read. ``code`` lets an app say so in its language."""
+
+    code = "memory_changed"
+
+
 class MemoryStore:
     def __init__(self, home: Path | None = None):
         self.home = home or memory_home()
@@ -229,7 +235,7 @@ class MemoryStore:
                 if settings["enabled"] != "true" or (project and not project["enabled"]):
                     raise ValueError("Memory is disabled.")
                 if request.get("generation") != int(settings["generation"]):
-                    raise ValueError(
+                    raise MemoryChangedError(
                         "Memory changed. Read current memory before saving; never restore deleted or superseded facts from old context."
                     )
                 if action not in {"save", "delete", "project_write"}:
@@ -247,7 +253,7 @@ class MemoryStore:
                 if not project:
                     raise ValueError("A project is required.")
                 if request.get("revision") != project["policy_revision"]:
-                    raise ValueError("Project memory settings changed. Refresh and retry.")
+                    raise MemoryChangedError("Project memory settings changed. Refresh and retry.")
                 if any(type(request.get(k)) is not bool for k in ("enabled", "include_general")):
                     raise ValueError("Project memory settings must be booleans.")
                 db.execute(
@@ -269,7 +275,9 @@ class MemoryStore:
                 if request.get("id"):
                     revision = _entry_revision(request.get("revision"))
                     if not previous or previous["deleted"] or revision != previous["revision"]:
-                        raise ValueError("Memory changed or was deleted. Refresh before editing.")
+                        raise MemoryChangedError(
+                            "Memory changed or was deleted. Refresh before editing."
+                        )
                     db.execute(
                         "UPDATE entries SET content=?, device_id=?, updated_at=?, revision=revision+1 WHERE id=?",
                         (content, device, _now(), entry_id),
@@ -308,12 +316,14 @@ class MemoryStore:
                     (_now(), _id(request.get("id")), settings["owner"], revision),
                 ).rowcount
                 if not changed:
-                    raise ValueError("Memory changed or was deleted. Refresh before deleting.")
+                    raise MemoryChangedError(
+                        "Memory changed or was deleted. Refresh before deleting."
+                    )
             elif action == "project_write":
                 if not project:
                     raise ValueError("A project is required.")
                 if request.get("revision") != project["revision"]:
-                    raise ValueError("Project MEMORY.md changed. Read it before saving.")
+                    raise MemoryChangedError("Project MEMORY.md changed. Read it before saving.")
                 content = _text(request.get("content"), MAX_PROJECT)
                 path = self._project_path(project_id)
                 path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)

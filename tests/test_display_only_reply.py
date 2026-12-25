@@ -17,7 +17,7 @@ from alysis_code.agent.turn.core import _display_only_reply
 from alysis_code.agent_loop import create_session
 from alysis_code.config import AppConfig
 from alysis_code.llm.openai_compat import LLMResponse, ToolCall
-from alysis_code.llm.types import LLMEmptyResponseError, LLMError
+from alysis_code.llm.types import LLMEmptyResponseError
 from alysis_code.session_store import read_session_events
 
 REPLY = "The CSV is ready: orders.csv has 12 orders."
@@ -105,15 +105,19 @@ def test_reply_beside_next_steps_is_kept_when_the_model_then_says_nothing(
     assert _finals(session) == [REPLY]
 
 
-def test_an_empty_response_after_real_work_is_still_an_error(tmp_path: Path) -> None:
+def test_an_empty_response_after_real_work_is_never_answered_with_the_earlier_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("time.sleep", lambda _seconds: None)
     (tmp_path / "a.txt").write_text("alpha\n", encoding="utf-8")
     session = _session(tmp_path)
     read = ToolCall(id="read", name="fs_read", arguments={"path": "a.txt"})
-    client = _Client([_response("Reading the file first.", read), LLMEmptyResponseError("empty")])
+    client = _Client([_response(REPLY, read), *[LLMEmptyResponseError("empty")] * 12])
     session.client = client
     try:
-        with pytest.raises(LLMError):
-            session.run_turn("Summarise a.txt.")
+        session.run_turn("Summarise a.txt.")
+        stop_reason = session.stop_reason
     finally:
         session.close()
-    assert REPLY not in _finals(session)
+    assert stop_reason == "empty_response_anomaly_retry_exhausted"
+    assert _finals(session) and REPLY not in _finals(session)

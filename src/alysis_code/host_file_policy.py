@@ -10,8 +10,8 @@ from __future__ import annotations
 
 import json
 import os
-import stat
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,12 +20,21 @@ from .branding import env_get
 from .config import ConfigError
 from .host_file_handles import admit_host_path
 from .host_runtime_policy import desktop_runtime_roots
+from .linked_folders import LeftOut, has_second_name, shapes_a_search, walk_without_links
 from .local_memory import memory_home
+from .sensitive_paths import in_key_folder
 from .tools.errors import ToolError
+
+# Checking comes before the search itself, which has its own time limit.
+SEARCH_CHECK_LONGEST_S = 120
 
 
 class HostFilePolicyError(ToolError):
     denial_code = "host_file_policy_denied"
+
+
+class SecondPlaceError(HostFilePolicyError):
+    """The refusal is about a link or hard link: what is there may belong to another place."""
 
 
 def _path_names(path: Path) -> tuple[Path, ...]:
@@ -109,6 +118,25 @@ class HostFilePolicy:
         self.guard_read(root, path)
 
     def guard_read(self, root: Path, path: str, *, recursive: bool = False) -> None:
+        self._guard_read(root, path, recursive=recursive)
+        if recursive:
+            self._walk(root, path, None)
+
+    def guard_folder(self, root: Path, path: str) -> None:
+        """Refuse a folder that is, holds or lies in protected state, without looking inside.
+
+        For access a file tool gets: it checks every file and link itself when it uses one.
+        """
+        self._guard_read(root, path, recursive=True)
+
+    def guard_search(self, root: Path, path: str, *, one_level: bool = False) -> LeftOut:
+        """``guard_read`` for a reader that enters no link and reads no hard-linked file."""
+        self._guard_read(root, path, recursive=True)
+        left = LeftOut()
+        self._walk(root, path, left, one_level=one_level)
+        return left
+
+    def _guard_read(self, root: Path, path: str, *, recursive: bool) -> None:
         admit_host_path(root / path)
         targets = self._targets(root, path)
         if any(
@@ -121,32 +149,52 @@ class HostFilePolicy:
             )
         # A hardlink can give private state an unrelated name without a symlink to
         # resolve. Reject multiply-linked files before previews/copies return bytes.
-        for target in targets:
-            try:
-                metadata = target.stat()
-            except FileNotFoundError:
-                continue
-            if stat.S_ISREG(metadata.st_mode) and metadata.st_nlink > 1:
-                raise HostFilePolicyError(f"Blocked read through a hard-linked file: {path}")
-        if recursive:
-            # Recursive tools do not accept an immutable exclusion callback. Check
-            # aliases before dispatch rather than filtering already-read secrets.
-            def unreadable(error: OSError) -> None:
-                raise HostFilePolicyError(
-                    "The recursive read scope could not be inspected."
-                ) from error
+        if any(has_second_name(target) for target in targets):
+            raise SecondPlaceError(f"Blocked read through a hard-linked file: {path}")
 
-            for current, directories, files in os.walk(
-                root / path, followlinks=False, onerror=unreadable
-            ):
-                for name in directories:
-                    directory = Path(current) / name
-                    if directory.is_symlink() or getattr(directory, "is_junction", lambda: False)():
-                        raise HostFilePolicyError(
-                            "Blocked recursive read through a linked directory."
-                        )
-                for name in files:
-                    self.guard_read(root, str(Path(current) / name))
+    def _walk(
+        self, root: Path, path: str, left: LeftOut | None, *, one_level: bool = False
+    ) -> None:
+        """Check aliases before a recursive reader starts rather than filtering read secrets.
+
+        Without ``left`` the first link or hard-linked file refuses the read.
+        """
+        top = root / path
+
+        def unreadable(error: OSError) -> None:
+            raise HostFilePolicyError("The recursive read scope could not be inspected.") from error
+
+        def linked(directory: Path) -> None:
+            if left is None:
+                raise SecondPlaceError("Blocked recursive read through a linked directory.")
+            left.links.append(directory.relative_to(top).as_posix())
+
+        ends = time.monotonic() + SEARCH_CHECK_LONGEST_S
+        for current, folders, files in walk_without_links(top, onerror=unreadable, on_link=linked):
+            if left is not None:
+                here = Path(current).relative_to(top)
+                left.key_folders += [
+                    (here / name).as_posix()
+                    for name in folders
+                    if name != ".git" and in_key_folder(name)  # no reader shows Git's own files
+                ]
+            for name in files:
+                if left is not None and not one_level and time.monotonic() > ends:
+                    raise HostFilePolicyError(
+                        f"{path} holds too many files to look through in "
+                        f"{SEARCH_CHECK_LONGEST_S} seconds. Nothing was searched. Name a folder "
+                        'inside it as root_path; fs_list with globs ["*"] shows the files directly '
+                        "in a folder at once."
+                    )
+                file = Path(current) / name
+                try:
+                    self._guard_read(root, str(file), recursive=False)
+                except SecondPlaceError:
+                    if left is None or shapes_a_search(file):
+                        raise
+                    left.second_names.append(file.relative_to(top).as_posix())
+            if one_level:
+                return
 
     def guard_opened_read(self, path: Path) -> None:
         """Check the actual no-follow handle name without recursively opening it."""

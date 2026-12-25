@@ -124,8 +124,9 @@ class _FakeCompactorClient:
         tools: list[dict[str, Any]] | None = None,
         stream: bool = False,
         on_text_delta=None,  # type: ignore[no-untyped-def]
+        cancellation_token: Any | None = None,
     ) -> LLMResponse:
-        _ = tools, stream, on_text_delta
+        _ = tools, stream, on_text_delta, cancellation_token
         self.calls += 1
         if messages:
             payload_raw = str(messages[-1].get("content") or "")

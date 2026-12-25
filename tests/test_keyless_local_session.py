@@ -6,7 +6,7 @@ import pytest
 
 from alysis_code.agent.session import create_session
 from alysis_code.config import AppConfig, ConfigError
-from alysis_code.llm.types import BillingMode
+from alysis_code.llm.types import BillingMode, LLMResponse
 from alysis_code.profiles import ProfileSpec, add_profile, set_active_profile
 
 
@@ -86,5 +86,29 @@ def test_loopback_session_keeps_configured_credentials(
         assert session.client.api_key == session.api_key
         assert session.api_key_source == "env:LOCAL_TEST_CREDENTIAL"
         assert session.client.usage_contract.billing_mode != BillingMode.LOCAL
+    finally:
+        session.close()
+
+
+def test_keyless_local_session_can_hand_work_to_a_subagent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[str] = []
+
+    class Client:
+        model = "local-model"
+        temperature = 0.2
+
+        def chat(self, *, messages, **_kwargs):
+            asked.append(str([m for m in messages if m["role"] == "user"][-1]["content"]))
+            return LLMResponse(content="Βρέθηκαν τρία αρχεία.", tool_calls=[], raw={})
+
+    monkeypatch.setattr("alysis_code.agent.session._make_session_llm_client", lambda **_: Client())
+    session = start(config("http://localhost:11434/v1"), tmp_path)
+    try:
+        result = session.tools["subagent_run"].run({"name": "explorer", "task": "Μέτρησε αρχεία."})
+        assert "error" not in result, result
+        assert "Βρέθηκαν τρία αρχεία." in str(result)
+        assert any("Μέτρησε αρχεία." in message for message in asked)
     finally:
         session.close()

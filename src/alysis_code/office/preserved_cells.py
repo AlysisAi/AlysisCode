@@ -17,6 +17,7 @@ from openpyxl.formula.tokenizer import Token, TokenizerError
 from openpyxl.utils.cell import column_index_from_string
 
 from . import calculation, input_checks, sheets
+from .cell_editing import Areas
 
 PROFILE = "preserve_package_cells"
 _NS = "{" + calculation.NS + "}"
@@ -350,6 +351,13 @@ def _build(data: bytes, changes: list[dict], expected: str) -> tuple[dict[str, b
             for cell in calculation._formulas(tree).values():
                 _check_formula("=" + cell.findtext(_NS + "f"), names)
 
+        # Collected once: looking through a sheet for every change makes many changes very slow.
+        cells, merged = {}, {}
+        for name, (_, tree) in worksheets.items():
+            listed = cells[name] = {}
+            for found in tree.iterfind(f"./{_NS}sheetData/{_NS}row/{_NS}c"):
+                listed.setdefault(found.get("r"), []).append(found)
+            merged[name] = Areas(span.bounds for span in book[name].merged_cells.ranges)
         for record in changes:
             sheets._object(record, {"sheet", "cell", "value", "formula"}, "preserved-cell change")
             name, ref = record.get("sheet"), record.get("cell")
@@ -358,19 +366,20 @@ def _build(data: bytes, changes: list[dict], expected: str) -> tuple[dict[str, b
                 raise ValueError("Specify each existing target sheet and cell once")
             targets.add((name, ref))
             part, tree = worksheets[name]
-            candidates = tree.findall(f"./{_NS}sheetData/{_NS}row/{_NS}c[@r='{ref}']")
+            candidates = cells[name].get(ref, [])
             ws = book[name]
             row, col = sheets._position(ref)
             if (
                 len(candidates) != 1
-                or any(ref in merged for merged in ws.merged_cells.ranges)
+                or merged[name].at(row, col) is not None
                 or any(
                     r1 == row and c1 <= col <= c2
                     for r1, c1, _, c2 in (sheets._range(table.ref) for table in ws.tables.values())
                 )
             ):
                 raise ValueError(
-                    "Only existing nonmerged cells outside table headers can be changed"
+                    "This profile changes only existing, unmerged cells outside table headers. "
+                    "To add cells, leave profile out of the specification."
                 )
             cell = candidates[0]
             if cell.get("t") == "s":
@@ -389,6 +398,8 @@ def _build(data: bytes, changes: list[dict], expected: str) -> tuple[dict[str, b
             typed_cell = ws[ref]
             before = (typed_cell.data_type, typed_cell.value)
             previous = sheets._evidence_cell(typed_cell)
+            if not formula and typed_cell.data_type != "s":
+                value = sheets._dated(value, typed_cell.number_format)
             typed_cell.value = value
             if isinstance(value, str) and not formula:
                 typed_cell.data_type = "s"
@@ -401,7 +412,7 @@ def _build(data: bytes, changes: list[dict], expected: str) -> tuple[dict[str, b
                 input_checks._substitute(cell, None)
                 ET.SubElement(cell, _NS + "f").text = value[1:]
             else:
-                input_checks._substitute(cell, value)
+                input_checks._substitute(cell, sheets._serial(value, book.epoch))
             dirty[part] = tree
             actual += 1
             if len(examples) < sheets.MAX_CHANGE_EXAMPLES:

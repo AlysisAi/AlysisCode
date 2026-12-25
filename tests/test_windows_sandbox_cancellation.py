@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from alysis_code import command_text
 from alysis_code import windows_sandbox as native
 from alysis_code.process_reaping import CommandCancelledError, CommandCleanupError
 from alysis_code.sandbox_runner import LazyShellRunner
@@ -27,7 +28,7 @@ request = json.load(sys.stdin)
 assert request['nonce'] == 'request-sent-once'
 sys.stdout.buffer.write('partial caf\\u00e9\\n'.encode('utf-8'))
 sys.stdout.buffer.flush()
-sys.stderr.buffer.write(b'partial stderr \\xff\\n')
+sys.stderr.buffer.write(b'partial stderr \\x87\\n')
 sys.stderr.buffer.flush()
 pathlib.Path('ready').write_text(str(os.getpid()))
 if request['cmd'] == 'unacknowledged-exit':
@@ -72,6 +73,9 @@ def runner(request, monkeypatch: pytest.MonkeyPatch):
         ).encode()
 
     monkeypatch.setattr(runner_type, "_prepare", prepare)
+    # Bytes that aren't UTF-8 are read in the console's code page, which differs by
+    # computer. Here it is the Greek one, where the helper's 0x87 is a letter.
+    monkeypatch.setattr(command_text, "legacy_output_encoding", lambda: "cp737")
     # This portable fixture exercises the helper stdin/cancellation protocol.
     # Writable MXC additionally owns native Windows Git reservation handles,
     # which are outside this synthetic helper's contract.
@@ -102,7 +106,7 @@ def test_sliced_wait_sends_one_complete_request_and_keeps_output(runner, process
     )
     assert result.returncode == 0
     assert result.stdout == "partial caf\u00e9\ncomplete\n"
-    assert result.stderr == "partial stderr \ufffd\n"
+    assert result.stderr == "partial stderr \u0398\n"
     assert len(processes) == 1 and processes[0].poll() == 0
     assert int((tmp_path / "ready").read_text()) == processes[0].pid
 
@@ -120,7 +124,7 @@ def test_lazy_runner_cancellation_reports_decoded_partial_output(runner, process
     assert payload is not None and payload["cancelled"] is True
     assert payload["cmd"] == "wait"
     assert payload["stdout"] == "partial caf\u00e9\n"
-    assert payload["stderr"] == "partial stderr \ufffd\n"
+    assert payload["stderr"] == "partial stderr \u0398\n"
     assert isinstance(caught.value.__cause__, CommandCancelledError)
     assert caught.value.__cause__.cmd == "wait"
     assert len(processes) == 1 and processes[0].poll() is not None
@@ -133,7 +137,7 @@ def test_timeout_with_cancellation_enabled_reaps_helper_and_keeps_output(
         runner.run(root=tmp_path, cwd=tmp_path, cmd="wait", timeout_s=1, cancel_check=lambda: False)
     assert caught.value.timeout == 1
     assert caught.value.stdout == "partial caf\u00e9\n"
-    assert caught.value.stderr == "partial stderr \ufffd\n"
+    assert caught.value.stderr == "partial stderr \u0398\n"
     assert len(processes) == 1 and processes[0].poll() is not None
 
 
@@ -195,7 +199,9 @@ def test_file_worker_timeout_observes_owned_job_before_drain(
     assert "File operation outcome unknown" in str(error)
     assert ("before cleanup" in str(error)) is counts_available
     if counts_available:
-        assert error.job_counts == ((2, 2) if descendant else (1, 1))
+        # Windows may add a console host of its own to the job, so there can be more.
+        total, active = error.job_counts
+        assert total == active >= (2 if descendant else 1)
     assert len(processes) == 1 and processes[0].poll() is not None
 
 
@@ -286,7 +292,7 @@ def test_failed_drain_reaps_helper_without_acknowledging_cancellation(
         )
     assert isinstance(caught.value.__cause__, OSError)
     assert caught.value.stdout == "partial caf\u00e9\n"
-    assert caught.value.stderr == "partial stderr \ufffd\n"
+    assert caught.value.stderr == "partial stderr \u0398\n"
     assert len(processes) == 1 and processes[0].poll() is not None
 
 
@@ -299,7 +305,7 @@ def test_native_helper_exit_without_completion_signal_is_not_cleanup_proof(
     with pytest.raises(CommandCleanupError) as caught:
         runner.run(root=tmp_path, cwd=tmp_path, cmd="unacknowledged-exit", timeout_s=5)
     assert caught.value.stdout == "partial caf\u00e9\n"
-    assert caught.value.stderr == "partial stderr \ufffd\n"
+    assert caught.value.stderr == "partial stderr \u0398\n"
     assert len(processes) == 1 and processes[0].poll() == 125
 
 
@@ -354,7 +360,7 @@ def test_failed_drain_surfaces_output_without_acknowledging_cleanup(
     assert payload["cancelled"] is False and payload["cleanup_confirmed"] is False
     assert "cleanup could not be confirmed" in payload["error"]
     assert payload["stdout"] == "partial caf\u00e9\n"
-    assert payload["stderr"] == "partial stderr \ufffd\n"
+    assert payload["stderr"] == "partial stderr \u0398\n"
     assert payload["cmd"] == "wait"
     assert payload["cwd"] == str(tmp_path.resolve())
     assert isinstance(caught.value.__cause__, CommandCleanupError)
@@ -378,7 +384,10 @@ def test_cleanup_failure_payload_is_bounded_on_explicit_commands(tmp_path, comma
     payload = caught.value.result_payload
     assert payload is not None
     assert payload["cancelled"] is False and payload["cleanup_confirmed"] is False
-    assert payload["stdout"] == "x" * 20_000 + "...(truncated)"
+    # Bounded, with the start and the end of the output, where the error is.
+    assert payload["stdout"].count("x") == 20_000
+    assert payload["stdout"].startswith("x" * 10_000) and payload["stdout"].endswith("x" * 10_000)
+    assert "characters omitted" in payload["stdout"]
     assert payload["stderr"] == "partial caf\u00e9"
     assert payload["truncated"] is True
     assert payload["cmd"] == command

@@ -13,6 +13,12 @@ from typing import Any, Literal
 
 from alysis_code.cancellation import CooperativeCancellationError
 from alysis_code.execution_deadline import DeadlineExhausted
+from alysis_code.failure_category import (
+    FailureCategory,
+    classify_failure_category,
+    is_context_window_exceeded_error,
+    is_provider_billing_error,
+)
 from alysis_code.internal_artifacts import provider_history_messages
 from alysis_code.llm.base import ChatClient, count_input_tokens_if_supported
 from alysis_code.llm.cache_control_blocks import cacheable_prefix_message_count
@@ -55,7 +61,7 @@ from alysis_code.usage_tracker import (
 )
 
 from .call_observation import measure_compactor_llm_call
-from .call_policy import compaction_provider_call
+from .call_policy import compaction_cancellation_options, compaction_provider_call
 from .owl_history import PrivateToolStep, pin_sources, retained_history
 from .settings import CompactionSettings
 from .spans import (
@@ -468,6 +474,40 @@ def _extract_first_json_object(text: str) -> str | None:
     return None
 
 
+_SUMMARY_LIST_KEYS = ("constraints", "decisions", "work_done", "open_threads", "next_steps")
+
+
+def _states_a_summary(value: Any) -> bool:
+    """Whether a parsed reply states any part of the summary it was asked for."""
+    if not isinstance(value, dict):
+        return False
+    return isinstance(value.get("goal"), str) or any(
+        isinstance(value.get(key), list) for key in _SUMMARY_LIST_KEYS
+    )
+
+
+def _find_summary_object(text: str) -> dict[str, Any] | None:
+    """The summary in a model's reply, or None when the reply holds none.
+
+    Models put reasoning, a code fence or a sentence around the JSON, and that
+    text can hold braces and drafts of its own. The last complete object that
+    states a summary is the answer.
+    """
+    decoder = json.JSONDecoder()
+    found: dict[str, Any] | None = None
+    start = text.find("{")
+    while start >= 0:
+        try:
+            value, end = decoder.raw_decode(text, start)
+        except (json.JSONDecodeError, RecursionError):
+            start = text.find("{", start + 1)
+            continue
+        if _states_a_summary(value):
+            found = value
+        start = text.find("{", end)
+    return found
+
+
 def _normalize_string_list(value: Any, *, max_items: int = 10) -> list[str]:
     if not isinstance(value, list):
         return []
@@ -536,7 +576,7 @@ def _normalize_summary(summary: Any, previous: dict[str, Any]) -> dict[str, Any]
     # Unioning arrays makes completed work and superseded decisions impossible
     # to retire. Explicit [] clears a field; omission/malformed types preserve
     # the last valid field rather than silently erasing it.
-    for key in ("constraints", "decisions", "work_done", "open_threads", "next_steps"):
+    for key in _SUMMARY_LIST_KEYS:
         value = summary.get(key)
         valid = isinstance(value, list) and all(
             isinstance(item, str) or (key == "work_done" and isinstance(item, dict))
@@ -578,6 +618,21 @@ _PINS_MAX_BUDGET_SHARE = 0.05
 # after every compaction.
 _RECENT_TAIL_BUDGET_SHARE = 0.15
 _PIN_CHARS_PER_TOKEN = 4
+# Below this a summary request holds little more than its own instructions.
+_MIN_SUMMARY_REQUEST_TOKENS = 512
+
+
+def _shared_limit(sizes: list[int], room: int) -> int:
+    """The largest size each text may keep so that all of them together fit the room."""
+    left = len(sizes)
+    for size in sorted(sizes):
+        if size * left > room:
+            break
+        room -= size
+        left -= 1
+    else:
+        return max(sizes, default=0)
+    return room // left
 
 
 def _trim_snippet(text: str, limit: int) -> str:
@@ -597,6 +652,14 @@ class CompactionState:
     pinned_prefix_len: int
     pins: list[dict[str, Any]]
     pins_message_index: int | None
+
+
+def _provider_cannot_answer_now(error: BaseException) -> bool:
+    return is_provider_billing_error(error) or classify_failure_category(error) in {
+        FailureCategory.INFRA_UNAVAILABLE,
+        FailureCategory.PROVIDER_UNAVAILABLE,
+        FailureCategory.PROVIDER_THROTTLED,
+    }
 
 
 class ConversationCompactor:
@@ -642,6 +705,13 @@ class ConversationCompactor:
         self._profile = _resolve_compaction_profile(profile=profile, settings=settings)
         # Input ceilings a provider has proven by refusing a request as too long, per model.
         self._learned_input_ceilings: dict[str, int] = {}
+        # After a summary failed: the model and budget it was for, and the size the
+        # conversation has to reach before another one is requested ahead of need.
+        self._summary_postponed: tuple[str, int, int] | None = None
+        self._compactor_unavailable = False
+        # The same for summary requests: the size that was taken after a refusal.
+        self._compactor_input_ceilings: dict[str, int] = {}
+        self._compactor_request_refused_as_too_long = False
         self._stage_made_no_progress = False
         # How many times this session's conversation has been compacted since it started, so a
         # host can tell a summary from the numbers it is shown (ide session.context).
@@ -667,13 +737,15 @@ class ConversationCompactor:
         """Use the session's current route and input limits for compaction and retry checks."""
         # A refusal under the previous input grant cannot establish the new one.
         # Preserve evidence for unchanged models, including across catalog refreshes.
-        if registry is not self._model_registry and self._learned_input_ceilings:
-            self._learned_input_ceilings = {
-                model: ceiling
-                for model, ceiling in self._learned_input_ceilings.items()
-                if self._model_registry.get(model, include_provider_auth=False).max_input_tokens
-                == registry.get(model, include_provider_auth=False).max_input_tokens
-            }
+        if registry is not self._model_registry:
+            for name in ("_learned_input_ceilings", "_compactor_input_ceilings"):
+                ceilings = {
+                    model: ceiling
+                    for model, ceiling in getattr(self, name).items()
+                    if self._model_registry.get(model, include_provider_auth=False).max_input_tokens
+                    == registry.get(model, include_provider_auth=False).max_input_tokens
+                }
+                setattr(self, name, ceilings)
         self._model_registry = registry
 
     def update_main_client(self, client: ChatClient, *, stream: bool = True) -> None:
@@ -1402,6 +1474,96 @@ class ConversationCompactor:
             },
         ]
 
+    def _build_budgeted_compactor_messages(
+        self,
+        *,
+        chunk_messages: list[dict[str, Any]],
+        focus: str | None,
+        max_tokens: int,
+    ) -> list[dict[str, str]]:
+        """The summary request for a chunk, sized as a whole to `max_tokens`.
+
+        The request also carries the summary so far and the current request as
+        a hint. A long pasted message would otherwise fill it on its own.
+        """
+        if focus:
+            focus, _ = trim_text_to_budget(focus, max(32, max_tokens // 10))
+        empty = self._build_compactor_messages(
+            existing_summary=self.state.summary, prepared_chunk_messages=[], focus=focus
+        )
+        chunk_tokens = max(256, max_tokens - estimate_request_tokens(empty, None))
+        while True:
+            messages = self._build_compactor_messages(
+                existing_summary=self.state.summary,
+                prepared_chunk_messages=self._prepare_chunk_messages_for_compactor(
+                    chunk_messages, chunk_tokens
+                ),
+                focus=focus,
+            )
+            # The payload is JSON inside a message, so its quotes and line
+            # breaks are escaped once more than the chunk was measured with.
+            over = estimate_request_tokens(messages, None) - max_tokens
+            if over <= 0 or chunk_tokens <= 256:
+                return messages
+            chunk_tokens = max(256, chunk_tokens - over - chunk_tokens // 20)
+
+    def _request_chunk_summary(
+        self,
+        *,
+        chunk_messages: list[dict[str, Any]],
+        focus: str | None,
+        prefix_request: tuple[list[dict[str, Any]], list[dict[str, Any]] | None] | None,
+    ) -> dict[str, Any] | None:
+        """Ask for the updated summary, with less text when the model refuses the size.
+
+        A model whose window is not known, or is smaller than its catalog
+        entry, refuses the summary request as it refused the conversation.
+        Nothing could be removed then, so each refusal halves the request.
+        """
+        if prefix_request is not None:
+            prompt_messages, tools = prefix_request
+        else:
+            tools = None
+            prompt_messages = self._build_budgeted_compactor_messages(
+                chunk_messages=chunk_messages,
+                focus=focus,
+                max_tokens=self._compactor_request_budget(ratio=0.85),
+            )
+        summary = self._call_compactor(prompt_messages=prompt_messages, tool_list=tools)
+        # The transport has already repeated a request the provider could not serve.
+        if summary is not None or self._compactor_unavailable:
+            return summary
+        retry_tokens = self._compactor_request_budget(ratio=0.60)
+        sent_tokens = estimate_request_tokens(prompt_messages, tools)
+        refused = self._compactor_request_refused_as_too_long
+        while True:
+            if refused:
+                retry_tokens = max(_MIN_SUMMARY_REQUEST_TOKENS, min(retry_tokens, sent_tokens // 2))
+            prompt_messages = self._build_budgeted_compactor_messages(
+                chunk_messages=chunk_messages, focus=focus, max_tokens=retry_tokens
+            )
+            previous_tokens = sent_tokens
+            sent_tokens = estimate_request_tokens(prompt_messages, None)
+            if refused and sent_tokens >= previous_tokens:
+                return None  # the summary so far is all that is left
+            summary = self._call_compactor(prompt_messages=prompt_messages)
+            if summary is not None:
+                if refused:
+                    self._compactor_input_ceilings[self.compactor_client.model] = sent_tokens
+                return summary
+            if not self._compactor_request_refused_as_too_long:
+                return None
+            refused = True
+
+    def _postpone_summary(self, main_model: str, budget: int, used_tokens: int) -> None:
+        """Wait until half of the remaining room is used before the next attempt."""
+        room = max(0, budget - used_tokens)
+        self._summary_postponed = (
+            main_model,
+            budget,
+            min(budget, used_tokens + max(budget // 20, room // 2)),
+        )
+
     def _build_prefix_compactor_request(
         self,
         *,
@@ -1589,32 +1751,31 @@ class ConversationCompactor:
             ),
         )
         safe_ratio = min(0.95, max(0.1, float(ratio)))
-        return max(256, int(budget * safe_ratio))
+        sized = max(256, int(budget * safe_ratio))
+        # The size this model last took after refusing a larger summary request.
+        accepted = self._compactor_input_ceilings.get(self.compactor_client.model)
+        return min(sized, accepted) if accepted else sized
 
-    def _trim_message_content_to_tokens(self, content: Any, token_budget: int) -> Any:
-        if token_budget <= 0:
-            return ""
-        if isinstance(content, str):
-            trimmed, _ = trim_text_to_budget(content, token_budget)
-            return trimmed
-        if isinstance(content, list):
-            out: list[Any] = []
-            parts = [part for part in content]
-            per_part_budget = max(16, token_budget // max(1, len(parts)))
-            for part in parts:
-                if not isinstance(part, dict):
-                    out.append(part)
-                    continue
-                copied = dict(part)
-                if copied.get("type") == "text":
-                    text = str(copied.get("text") or "")
-                    trimmed_text, _ = trim_text_to_budget(text, per_part_budget)
-                    copied["text"] = trimmed_text
-                elif copied.get("type") == "image_url":
-                    copied["image_url"] = {"url": "<image>"}
-                out.append(copied)
-            return out
-        return content
+    @staticmethod
+    def _message_texts(messages: list[dict[str, Any]]) -> list[tuple[dict[str, Any], str]]:
+        """Every place in the messages that holds text, tool call arguments included."""
+        texts: list[tuple[dict[str, Any], str]] = []
+        for message in messages:
+            content = message.get("content")
+            if isinstance(content, str):
+                texts.append((message, "content"))
+            elif isinstance(content, list):
+                texts.extend(
+                    (part, "text")
+                    for part in content
+                    if isinstance(part, dict) and isinstance(part.get("text"), str)
+                )
+            calls = message.get("tool_calls")
+            for call in calls if isinstance(calls, list) else ():
+                function = call.get("function") if isinstance(call, dict) else None
+                if isinstance(function, dict) and isinstance(function.get("arguments"), str):
+                    texts.append((function, "arguments"))
+        return texts
 
     def _prepare_chunk_messages_for_compactor(
         self,
@@ -1633,23 +1794,37 @@ class ConversationCompactor:
         if estimate_tokens(payload) <= max_tokens:
             return prepared
 
-        working = [dict(msg) for msg in prepared]
-        rounds = 3
-        for _ in range(rounds):
-            current = json.dumps(working, ensure_ascii=False, sort_keys=True)
-            current_tokens = estimate_tokens(current)
-            if current_tokens <= max_tokens:
-                break
-            per_message_budget = max(32, max_tokens // max(1, len(working)))
-            next_messages: list[dict[str, Any]] = []
-            for msg in working:
-                copied = dict(msg)
-                copied["content"] = self._trim_message_content_to_tokens(
-                    copied.get("content"),
-                    per_message_budget,
+        # Short texts stay whole and the longest ones give up the difference,
+        # each keeping its start and its end.
+        working = deepcopy(prepared)
+        for message in working:
+            for part in message["content"] if isinstance(message.get("content"), list) else ():
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    part["image_url"] = {"url": "<image>"}
+        texts = self._message_texts(working)
+        originals = [holder[key] for holder, key in texts]
+        raw_sizes = [estimate_tokens(text) for text in originals]
+        # The payload is JSON: quotes and line breaks cost more there.
+        sizes = [
+            max(raw, estimate_tokens(json.dumps(text, ensure_ascii=False)))
+            for text, raw in zip(originals, raw_sizes, strict=True)
+        ]
+        room = max(0, max_tokens - max(0, estimate_tokens(payload) - sum(sizes)))
+        for _ in range(8):
+            limit = _shared_limit(sizes, room)
+            for (holder, key), text, size, raw in zip(
+                texts, originals, sizes, raw_sizes, strict=True
+            ):
+                holder[key] = (
+                    text if size <= limit else trim_text_to_budget(text, limit * raw // size)[0]
                 )
-                next_messages.append(copied)
-            working = next_messages
+            over = (
+                estimate_tokens(json.dumps(working, ensure_ascii=False, sort_keys=True))
+                - max_tokens
+            )
+            if over <= 0 or room <= 0:
+                break
+            room = max(0, room - over - room // 20)
         return working
 
     def _call_compactor(
@@ -1664,6 +1839,8 @@ class ConversationCompactor:
             and getattr(self.compactor_client, "preserves_tool_choice_none", False) is True
             else {}
         )
+        self._compactor_request_refused_as_too_long = False
+        self._compactor_unavailable = False
         try:
             with compaction_provider_call(self.compactor_client), measure_compactor_llm_call():
                 response = self.compactor_client.chat(
@@ -1671,8 +1848,13 @@ class ConversationCompactor:
                     tools=tool_list,
                     stream=False,
                     **choice_options,
+                    **compaction_cancellation_options(self.compactor_client),
                 )
         except LLMError as exc:
+            self._compactor_request_refused_as_too_long = is_context_window_exceeded_error(exc)
+            self._compactor_unavailable = (
+                not self._compactor_request_refused_as_too_long and _provider_cannot_answer_now(exc)
+            )
             self._store.append(
                 "compaction_warning",
                 {"warning": "compactor_llm_error", "error": str(exc)},
@@ -1694,31 +1876,14 @@ class ConversationCompactor:
             return None
 
         text = (response.content or "").strip()
-        parsed: Any
-        try:
-            parsed = json.loads(text)
-        except json.JSONDecodeError:
-            extracted = _extract_first_json_object(text)
-            if extracted is None:
-                self._store.append(
-                    "compaction_warning",
-                    {"warning": "compactor_invalid_json", "preview": text[:4000]},
-                )
-                return None
-            try:
-                parsed = json.loads(extracted)
-            except json.JSONDecodeError:
-                self._store.append(
-                    "compaction_warning",
-                    {"warning": "compactor_invalid_json", "preview": text[:4000]},
-                )
-                return None
-
+        parsed = _find_summary_object(text)
         normalized = _normalize_summary(parsed, self.state.summary)
         if normalized is None:
+            # An object without any summary field says nothing about the
+            # conversation; taking it would erase what it was meant to keep.
             self._store.append(
                 "compaction_warning",
-                {"warning": "compactor_json_not_object"},
+                {"warning": "compactor_invalid_json", "preview": text[:4000]},
             )
             return None
         return normalized
@@ -2210,16 +2375,6 @@ class ConversationCompactor:
         hard_pressure: bool = False,
     ) -> _ExecutionCompactionPreview | None:
         self._stage_made_no_progress = False
-        compactor_budget = self._compactor_request_budget(ratio=0.85)
-        prepared_chunk = self._prepare_chunk_messages_for_compactor(
-            chunk_messages,
-            compactor_budget,
-        )
-        prompt_messages = self._build_compactor_messages(
-            existing_summary=self.state.summary,
-            prepared_chunk_messages=prepared_chunk,
-            focus=focus,
-        )
         prefix_request = (
             None
             if hard_pressure
@@ -2233,23 +2388,9 @@ class ConversationCompactor:
                 focus=focus,
             )
         )
-        first_tools = None
-        if prefix_request is not None:
-            prompt_messages, first_tools = prefix_request
-        new_summary = self._call_compactor(prompt_messages=prompt_messages, tool_list=first_tools)
-
-        if new_summary is None:
-            retry_budget = self._compactor_request_budget(ratio=0.60)
-            retry_chunk = self._prepare_chunk_messages_for_compactor(
-                chunk_messages,
-                retry_budget,
-            )
-            retry_prompt_messages = self._build_compactor_messages(
-                existing_summary=self.state.summary,
-                prepared_chunk_messages=retry_chunk,
-                focus=focus,
-            )
-            new_summary = self._call_compactor(prompt_messages=retry_prompt_messages)
+        new_summary = self._request_chunk_summary(
+            chunk_messages=chunk_messages, focus=focus, prefix_request=prefix_request
+        )
 
         if new_summary is None:
             self._store.append(
@@ -2950,6 +3091,18 @@ class ConversationCompactor:
                 and capacity_ratio <= adjusted_trigger_ratio
             ):
                 return working, changed
+            if (
+                not force
+                and not hard_pressure
+                and not self.owl_input_over_budget
+                and capacity_ratio < 1.0
+                and self._summary_postponed is not None
+                and self._summary_postponed[:2] == (main_model, budget)
+                and comparison_tokens < self._summary_postponed[2]
+            ):
+                # The request still fits, and the last summary failed a moment ago.
+                # Asking again at every step only keeps the person waiting.
+                return working, changed
 
             # A pending private batch is indivisible until the main model sees it.
             # Even under hard pressure only earlier bundles are eligible for a fold.
@@ -3080,7 +3233,9 @@ class ConversationCompactor:
                         # candidate removes more.
                         tried += 1
                         continue
+                    self._postpone_summary(main_model, budget, comparison_tokens)
                     return working, changed
+                self._summary_postponed = None
 
                 artifact_commit = self._commit_execution_artifacts(
                     chunk_messages=selected_chunk_messages,
@@ -3116,7 +3271,7 @@ class ConversationCompactor:
                     "conversation_summary_updated",
                     {
                         **({"owl_retention": retention} if retention else {}),
-                        "summary_bytes": len(summary_json.encode("utf-8")),
+                        "summary_bytes": len(summary_json.encode("utf-8", errors="surrogatepass")),
                         "history_chunk_index": self.state.history_chunk_index,
                         "history_path": history_rel_path,
                         "chunk_strategy": selected_plan.strategy,
@@ -3143,20 +3298,17 @@ class ConversationCompactor:
             next_history_path = self._history_path(self.state.history_chunk_index + 1)
             predicted_history_rel_path = self.artifact_display_reference(next_history_path)
 
-            compactor_budget = self._compactor_request_budget(ratio=0.85)
-            while True:
-                prepared_chunk = self._prepare_chunk_messages_for_compactor(
-                    chunk_messages, 0 if self.owned_owl else compactor_budget
-                )
+            prompt_messages: list[dict[str, Any]] = []
+            while self.owned_owl:
+                compactor_budget = self._compactor_request_budget(ratio=0.85)
                 prompt_messages = self._build_compactor_messages(
                     existing_summary=self.state.summary,
-                    prepared_chunk_messages=prepared_chunk,
+                    prepared_chunk_messages=self._prepare_chunk_messages_for_compactor(
+                        chunk_messages, 0
+                    ),
                     focus=focus,
                 )
-                if (
-                    not self.owned_owl
-                    or estimate_request_tokens(prompt_messages, None) <= compactor_budget
-                ):
+                if estimate_request_tokens(prompt_messages, None) <= compactor_budget:
                     break
                 # A switch to a smaller window can make the old turns too large even
                 # for the summarizer. Shorten the range, never the evidence inside it.
@@ -3181,29 +3333,18 @@ class ConversationCompactor:
                     focus=focus,
                 )
             )
-            first_tools = None
-            if prefix_request is not None:
-                prompt_messages, first_tools = prefix_request
-            new_summary = self._call_compactor(
-                prompt_messages=prompt_messages, tool_list=first_tools
-            )
-
-            if new_summary is None:
-                retry_budget = self._compactor_request_budget(ratio=0.60)
-                retry_chunk = (
-                    prepared_chunk
-                    if self.owned_owl
-                    else self._prepare_chunk_messages_for_compactor(
-                        chunk_messages,
-                        retry_budget,
-                    )
+            if self.owned_owl:
+                # The evidence is sent whole or not at all, so a retry is the same request.
+                first_messages, first_tools = prefix_request or (prompt_messages, None)
+                new_summary = self._call_compactor(
+                    prompt_messages=first_messages, tool_list=first_tools
                 )
-                retry_prompt_messages = self._build_compactor_messages(
-                    existing_summary=self.state.summary,
-                    prepared_chunk_messages=retry_chunk,
-                    focus=focus,
+                if new_summary is None and not self._compactor_unavailable:
+                    new_summary = self._call_compactor(prompt_messages=prompt_messages)
+            else:
+                new_summary = self._request_chunk_summary(
+                    chunk_messages=chunk_messages, focus=focus, prefix_request=prefix_request
                 )
-                new_summary = self._call_compactor(prompt_messages=retry_prompt_messages)
 
             if new_summary is None:
                 self._store.append(
@@ -3213,7 +3354,9 @@ class ConversationCompactor:
                         "history_path": predicted_history_rel_path,
                     },
                 )
+                self._postpone_summary(main_model, budget, comparison_tokens)
                 return working, changed
+            self._summary_postponed = None
 
             new_pins = self._extract_pins_for_chunk(
                 history_rel_path=predicted_history_rel_path,
@@ -3224,6 +3367,10 @@ class ConversationCompactor:
             # request would not get smaller with all the new pins, the older
             # half of them is left to the summary, then half again, down to
             # none.
+            # What the person is waiting for is not given up that way: a cut that
+            # reaches the current request keeps its words or is not made.
+            active = self._active_request_index(working, scan_start=chunk_plan.start)
+            keeps_request = active is not None and active < chunk_plan.end
             pin_options: list[list[dict[str, Any]]] = []
             keep_new = len(new_pins)
             while keep_new > 0:
@@ -3232,8 +3379,11 @@ class ConversationCompactor:
                         [*self.state.pins, *new_pins[-keep_new:]], budget_tokens=budget
                     )
                 )
+                if keeps_request:
+                    break
                 keep_new //= 2
-            pin_options.append(self._bounded_pins(list(self.state.pins), budget_tokens=budget))
+            if not pin_options or not keeps_request:
+                pin_options.append(self._bounded_pins(list(self.state.pins), budget_tokens=budget))
             next_pins: list[dict[str, Any]] = []
             for next_pins in pin_options:
                 trial_state = self._clone_state()
@@ -3280,7 +3430,7 @@ class ConversationCompactor:
                 "conversation_summary_updated",
                 {
                     **({"owl_retention": retention} if retention else {}),
-                    "summary_bytes": len(summary_json.encode("utf-8")),
+                    "summary_bytes": len(summary_json.encode("utf-8", errors="surrogatepass")),
                     "history_chunk_index": self.state.history_chunk_index,
                     "history_path": history_rel_path,
                     "chunk_strategy": chunk_plan.strategy,

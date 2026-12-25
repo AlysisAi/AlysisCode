@@ -4,8 +4,8 @@ import copy
 import json
 import logging
 import re
+import secrets
 import threading
-import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -133,6 +133,7 @@ from .rate_limit_metadata import (
 )
 from .reasoning_trace import CompatibleReasoningTrace
 from .reflection_history import reflection_history_for_transport
+from .request_headers import sendable_headers
 from .request_plan import LLMRequestPlan, RequestCachePlan, WireRequestDiagnostics
 from .request_shape import build_request_shape_report
 from .streaming import (
@@ -372,7 +373,7 @@ _ERROR_BODY_DISPLAY_LIMIT = 1000
 
 
 def _headers_with_default_accept_encoding(headers: dict[str, str]) -> dict[str, str]:
-    request_headers = dict(headers)
+    request_headers = sendable_headers(headers)
     if not any(key.lower() == "accept-encoding" for key in request_headers):
         request_headers["accept-encoding"] = _DEFAULT_ACCEPT_ENCODING
     return request_headers
@@ -1400,11 +1401,17 @@ def _parse_arguments(args_s: str) -> dict[str, Any]:
     return args
 
 
+def _missing_tool_call_id() -> str:
+    """An id for a call the provider sent without one, unique in the whole conversation: the
+    result is paired with its call by id, and a later step may hold another such call."""
+    return f"call_{secrets.token_hex(12)}"
+
+
 def _parse_tool_calls(tool_calls_raw: list[dict[str, Any]]) -> list[ToolCall]:
     tool_calls: list[ToolCall] = []
     for tc in tool_calls_raw:
         try:
-            tc_id = tc.get("id") or f"call_{uuid.uuid4().hex}"
+            tc_id = str(tc.get("id") or "").strip() or _missing_tool_call_id()
             fn = tc["function"]
             name = fn["name"]
             args_s = fn.get("arguments") or "{}"
@@ -1430,14 +1437,76 @@ def _parse_tool_calls(tool_calls_raw: list[dict[str, Any]]) -> list[ToolCall]:
 _MIN_RAISED_OUTPUT_ALLOWANCE = 16_384
 
 
-def _parse_stream_tool_calls(tool_chunks: dict[int, dict[str, Any]]) -> list[ToolCall]:
+class _StreamToolCalls:
+    """Assemble streamed tool-call fragments into calls.
+
+    A fragment names its call by ``index``. Some compatible servers leave the index out, or send
+    every parallel call whole under index 0; a fragment that opens another call is then told
+    apart by its own id or name, once the call before it is complete.
+    """
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self._by_index: dict[int, dict[str, Any]] = {}
+        self._last: dict[str, Any] | None = None
+
+    def entry(self, fragment: dict[str, Any]) -> dict[str, Any]:
+        """The call this fragment belongs to, opened when the fragment starts a new one."""
+        raw_index = fragment.get("index")
+        index = raw_index if type(raw_index) is int else None
+        call_id = fragment.get("id")
+        call_id = call_id if isinstance(call_id, str) else ""
+        function = fragment.get("function")
+        name = function.get("name") if isinstance(function, dict) else None
+
+        if index is not None:
+            current = self._by_index.get(index)
+            if current is not None and name and call_id and call_id != current["id"]:
+                if current["id"] and _is_json_object(current["arguments"]):
+                    current = None
+        elif call_id and (known := next((c for c in self.calls if c["id"] == call_id), None)):
+            current = known
+        else:
+            current = self._last
+            if current is not None and name and current["name"]:
+                if call_id or _is_json_object(current["arguments"] or "{}"):
+                    current = None
+
+        if current is None:
+            current = {
+                "index": index,
+                "id": "",
+                "name": "",
+                "arguments": "",
+                "provider_metadata": None,
+            }
+            self.calls.append(current)
+            if index is not None:
+                self._by_index[index] = current
+        self._last = current
+        return current
+
+    def ordered(self) -> list[dict[str, Any]]:
+        """The calls in the provider's order; those without an index stay where they arrived."""
+        if any(call["index"] is None for call in self.calls):
+            return self.calls
+        return sorted(self.calls, key=lambda call: call["index"])
+
+
+def _is_json_object(text: str) -> bool:
+    try:
+        return isinstance(json.loads(text), dict)
+    except json.JSONDecodeError:
+        return False
+
+
+def _parse_stream_tool_calls(calls: list[dict[str, Any]]) -> list[ToolCall]:
     out: list[ToolCall] = []
-    for idx in sorted(tool_chunks):
-        chunk = tool_chunks[idx]
+    for chunk in calls:
         name = chunk.get("name") or ""
         if not name:
             continue
-        tc_id = chunk.get("id") or f"call_{uuid.uuid4().hex}"
+        tc_id = chunk.get("id") or _missing_tool_call_id()
         args_s = chunk.get("arguments") or "{}"
         metadata = chunk.get("provider_metadata")
         restricted_args = github_policy_arguments(args_s, name)
@@ -2151,6 +2220,15 @@ def _error_from_stream_error_event(
         detail=_compat_error_detail(error, provider, status=None),
         headers=headers,
     )
+
+
+def _raise_if_withheld(finish_reason: Any, *, has_output: bool) -> None:
+    """A filtered reply with nothing in it is a refusal, not an empty answer to ask for again."""
+    if finish_reason == "content_filter" and not has_output:
+        raise LLMError(
+            "The model provider withheld its answer (finish_reason=content_filter). "
+            "Rephrase the request, or choose another model."
+        )
 
 
 def _response_with_stream_restart_metadata(
@@ -3648,12 +3726,12 @@ class OpenAICompatClient(DeclaredOutputLimit):
         if not isinstance(data, dict):
             raise LLMError("Unexpected LLM response shape: expected a JSON object")
         choices = data.get("choices")
+        if data.get("error") and not choices:
+            # Some gateways answer 200 with the error in the body.
+            raise _error_from_stream_error_event(
+                data["error"], provider=provider_key, headers=resp.headers
+            )
         if not isinstance(choices, list) or not choices:
-            # LM Studio answers an unknown path this way, and gateways report an upstream failure.
-            if data.get("error"):
-                raise _error_from_stream_error_event(
-                    data["error"], provider=provider_key, headers=resp.headers
-                )
             raise LLMError("Unexpected LLM response shape: missing choices[0]")
         choice0 = choices[0]
         if not isinstance(choice0, dict) or not isinstance(choice0.get("message"), dict):
@@ -3664,6 +3742,7 @@ class OpenAICompatClient(DeclaredOutputLimit):
         content = _normalize_assistant_content_to_text(msg.get("content"))
         tool_calls_raw = msg.get("tool_calls") or []
         tool_calls = _parse_tool_calls(tool_calls_raw)
+        _raise_if_withheld(choice0.get("finish_reason"), has_output=bool(content or tool_calls))
         response_model = data.get("model") if isinstance(data.get("model"), str) else None
         return LLMResponse(
             content=content,
@@ -3789,7 +3868,7 @@ class OpenAICompatClient(DeclaredOutputLimit):
     ) -> LLMResponse:
         attempt = attempt or _HTTPAttempt(stream=True)
         content_parts: list[str] = []
-        tool_chunks: dict[int, dict[str, Any]] = {}
+        tool_calls = _StreamToolCalls()
         event_count = 0
         response_model: str | None = None
         # Streaming chunks carry system_fingerprint the same way they carry
@@ -3966,19 +4045,8 @@ class OpenAICompatClient(DeclaredOutputLimit):
                         for raw_tc in tc_delta:
                             if not isinstance(raw_tc, dict):
                                 continue
-                            idx = raw_tc.get("index")
-                            if not isinstance(idx, int):
-                                continue
                             attempt.increment("tool_delta_count")
-                            entry = tool_chunks.setdefault(
-                                idx,
-                                {
-                                    "id": "",
-                                    "name": "",
-                                    "arguments": "",
-                                    "provider_metadata": None,
-                                },
-                            )
+                            entry = tool_calls.entry(raw_tc)
 
                             tc_id = raw_tc.get("id")
                             if isinstance(tc_id, str) and tc_id and tc_id != entry["id"]:
@@ -4006,6 +4074,9 @@ class OpenAICompatClient(DeclaredOutputLimit):
                                 entry["name"] = name
                                 event_progress = True
                             args_piece = fn.get("arguments")
+                            if isinstance(args_piece, dict):
+                                # Whole arguments sent as an object instead of JSON text.
+                                args_piece = json.dumps(args_piece, ensure_ascii=False)
                             if isinstance(args_piece, str):
                                 args_suffix = _chunk_suffix(entry["arguments"], args_piece)
                                 if args_suffix:
@@ -4020,7 +4091,8 @@ class OpenAICompatClient(DeclaredOutputLimit):
 
         # A transport abort can end the stream as clean EOF instead of raising.
         _check_stream_liveness(check_progress=False)
-        if not saw_done:
+        # Some servers close a whole reply without the marker: its finish reason also ends it.
+        if not saw_done and not (finish_reason and finish_reason.strip()):
             if not event_count:
                 raise_if_web_page(resp)
                 unstreamed = self._parse_unstreamed_response(
@@ -4035,8 +4107,9 @@ class OpenAICompatClient(DeclaredOutputLimit):
                     return unstreamed
             attempt.values["terminal_reason"] = "stream_truncated"
             raise LLMError("LLM stream truncated before [DONE]")
-        streamed_tool_calls = _parse_stream_tool_calls(tool_chunks)
+        streamed_tool_calls = _parse_stream_tool_calls(tool_calls.ordered())
         streamed_content = "".join(content_parts)
+        _raise_if_withheld(finish_reason, has_output=bool(streamed_content or streamed_tool_calls))
         reasoning_message = {
             _DEEPSEEK_REASONING_CONTENT_KEY: "".join(reasoning_parts),
             _OPENROUTER_REASONING_KEY: "".join(reasoning_parts),

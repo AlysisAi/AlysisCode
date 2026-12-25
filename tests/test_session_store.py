@@ -522,6 +522,59 @@ def test_read_session_last_event_ts_skips_trailing_partial_line(tmp_path: Path) 
     assert read_session_last_event_ts(p) == "2026-01-01T10:09:00+00:00"
 
 
+def _saved_log(tmp_path: Path, *texts: str) -> tuple[SessionStore, Path]:
+    store = SessionStore(
+        enabled=True, sessions_dir=tmp_path, session_id="cut-off", cwd=".", repo_root="."
+    )
+    for text in texts:
+        store.append("user_message", {"content": text})
+    return store, tmp_path / "cut-off.jsonl"
+
+
+def _contents(path: Path) -> list[str]:
+    return [event["payload"]["content"] for event in read_session_events(path)]
+
+
+@pytest.mark.parametrize("damage", [b"\xff\xfe\x80", b"\xce", "γειά".encode("utf-16")])
+@pytest.mark.parametrize("where", ["start", "middle", "end"])
+def test_bytes_that_are_not_text_cost_only_their_own_line(
+    tmp_path: Path, damage: bytes, where: str
+) -> None:
+    store, path = _saved_log(tmp_path, "πρώτο 🦉", "δεύτερο", "third")
+    store.close()
+    lines = path.read_bytes().splitlines(keepends=True)
+    lines.insert({"start": 0, "middle": 1, "end": 3}[where], damage + b"\n")
+    path.write_bytes(b"".join(lines))
+
+    assert _contents(path) == ["πρώτο 🦉", "δεύτερο", "third"]
+    assert [info.owner is not None for info in list_sessions(tmp_path)] == [True]
+
+
+@pytest.mark.parametrize("tail", [b'{"type": "final", "payl', b"\0" * 64, b"\xff"])
+def test_a_reopened_log_keeps_its_first_new_record_after_a_cut_off_line(
+    tmp_path: Path, tail: bytes
+) -> None:
+    store, path = _saved_log(tmp_path, "πρώτο")
+    store.close()
+    path.write_bytes(path.read_bytes() + tail)
+
+    reopened, _ = _saved_log(tmp_path, "δεύτερο 🦉", "third")
+    reopened.close()
+
+    assert _contents(path) == ["πρώτο", "δεύτερο 🦉", "third"]
+
+
+def test_a_complete_last_record_without_its_newline_is_kept(tmp_path: Path) -> None:
+    store, path = _saved_log(tmp_path, "πρώτο", "δεύτερο")
+    store.close()
+    path.write_bytes(path.read_bytes().rstrip(b"\n"))
+
+    reopened, _ = _saved_log(tmp_path, "third")
+    reopened.close()
+
+    assert _contents(path) == ["πρώτο", "δεύτερο", "third"]
+
+
 def test_read_session_first_event_workspace_toplevel_and_payload(tmp_path: Path) -> None:
     from alysis_code.session_store import read_session_first_event_workspace
 

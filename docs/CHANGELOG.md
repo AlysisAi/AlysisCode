@@ -1,5 +1,103 @@
 # Changelog
 
+## 0.18.12 - 2026-12-25
+
+### PDFs, Office files and pictures
+
+- Alysis reads PDFs of any page count up to 50 MiB. It takes a page range, says which pages come next, and gives page images for scanned pages. Reading also works on Windows, where it always failed before.
+- Text in PDF forms and notes, words split at a line's end, and Hebrew and Arabic pages are read as printed. Landscape, cropped and poster-size pages can be previewed and checked.
+- A PDF, Office file or picture attached from outside the task's folder can be read directly. Alysis asks once for its folder.
+- Password-protected, older-format, empty and damaged Office files get an explanation instead of "File is not a zip file".
+- Word: form answers, ticks, footnotes, comments, headers, tracked moves, equations and joined phone numbers are read as written, and right-to-left text reads correctly in new documents.
+- Excel: whole-column formulas, IFS, TEXTJOIN and similar functions, and sheets named like a year or a cell work. Dates are real dates, and the check says when a column is too narrow to show its values.
+- PowerPoint: speaker notes, grouped shapes and chart numbers are read. Presentations with a placeholder that has no position open, and phone photos appear upright.
+- Changing text in a presentation whose slides another program had reordered no longer writes the change over another slide.
+- PowerPoint: slides can be added in the look of an existing one, moved and removed, in decks of up to 300 slides.
+- Word: paragraphs and table rows can be added and removed in the document's own look, and text beside links, bookmarks, comments and tabs can be changed.
+- Word: reading a document says which table, row and cell each paragraph is in, and an edit says where a new row or paragraph went, so a row meant for the end of a table no longer lands in the middle unnoticed.
+- Word, Excel and PowerPoint: when a model copies a file's checksum with a slip, it is told so and given the right one. Before, it was told that the file had changed and could give up on the edit.
+- Excel: workbooks saved by Excel, with their charts, filters, links and conditional colours, can be edited while everything else in them stays as it was. A new column or row can be filled down in the look of its neighbour.
+- Excel: filling a column or changing many cells of a long sheet takes a second or two instead of minutes.
+- Excel: a row added directly below a table joins it, so its totals and filters include the row.
+- Excel: a row of totals written directly below a table stays outside it, when it is a formula over the table's cells, so nothing is counted twice, and the result of the edit names it. A share of the total or a rank is a row like any other. A change of look only keeps every saved result, also of functions that the calculator here doesn't know. Such a function no longer counts as a mistake or as 0 inside IFERROR: the results are left for the person's own program to work out.
+- Word: a paragraph or row that also holds a picture, a footnote or part of a table of contents is not removed unseen; a whole table of contents or commented passage can go in one edit. New words on a link say that its address stays. PowerPoint: the chart data and files of a removed slide leave the file with it.
+- Excel: names given to cells work in the formula check and in new formulas, and formulas with table columns and formulas that Excel shares between cells are calculated too. Formulas the check can't take, such as array formulas, are reported as not checked instead of failed, so models no longer rewrite correct ones.
+- Excel: when part of a sheet is read, every value comes with its column letter, so formulas no longer land one column too far. After an edit, formulas that calculate with text and a new column that leaves an empty one before it are pointed out to the model.
+- Reading a Word, Excel or PowerPoint file, or part of a sheet, shows how to change it, so more models use the editor that keeps the rest of the file instead of rewriting it by hand.
+- After a long command, the model sees the command's output and errors instead of its own command repeated, so it corrects a failed script at once.
+- When an account is busy and the model service says how soon to try again, a chat tries again then, for up to 3 minutes. Before, its pauses grew past a minute, so it could give up while other chats on the same account went on.
+- Excel: any part of a long sheet can be read, and a new workbook can take all rows of an existing one. Workbooks that leave out cell references or claim a million rows open.
+- Long PDFs can be searched for a word, which returns the pages it is on.
+- A search in a PDF also finds words split at a line's end and names the pages where a word is spelled without its accents. Ranges, phone numbers and percentages in Arabic lines read the right way round; beside a Latin word on the same line, which way is meant can stay unclear.
+- A command that never stops printing no longer fills the memory of the computer until Alysis is ended. The start and the end of very long output are kept, and the model sees how much was left out between them.
+- A chat goes on after more or larger pictures than one request may carry: the oldest are left out with a note, and large ones are made smaller. A picture the model can't take, or a passing server error, no longer ends the chat.
+- One unreadable picture among several is found and left out alone, and a single photo keeps its detail instead of being shrunk to a tenth of what a request may carry.
+- Owls make pictures again with the person's Alysis plan, and can change one: a picture they made or one the person sent. On an Alysis Cloud server every picture request failed. The picture shows in the chat as soon as it is made, with one line under it in the language of the latest message. At Ask first an owl draws without a card, unless the person's own rule says to ask.
+- Work, Code and the terminal can change a picture too: one Alysis made, one in the project or one attached to the message. The result is a new file, and the picture itself stays as it is. The question before a picture is about writing a file.
+
+### Long chats and stopping
+
+- Shortening a long chat no longer fails because the summary request is itself too long, never drops the message being answered, and stops at once when asked.
+- Switching to a smaller model shortens the chat to fit it. A chat that is still too long says so and what to do.
+- The part of a reply seen before Stop stays in the conversation, and a message typed while Alysis waits for an answer is read at once.
+- Stop ends a turn at once while it waits for a slow page or web search.
+- After Deny, the answer comes at once, however long the declined document is. Before, one that names a changed file thousands of times took minutes. Stop in a chat that was just shortened no longer repeats words from earlier in it.
+- A model answer that can't be read is called that, not a network problem, and a time limit at the model's service no longer shortens the chat as if it were too long.
+- A chat that goes on in a new engine, as after Stop or when the app was closed, keeps the tools it had looked up. Before, a model asked to start a server again could lack the tool that keeps one running, and started it over and over as a command that was stopped at its time limit.
+- A command that never ends, such as a server, is no longer started over and over: after two time-outs it is started again only with a longer limit than before or after a file changed or you answered or wrote something, and a task that does nothing else ends with a reply. Before, trying it with another limit counted as a new command, so a task could go on like this for as long as you let it.
+- The automatic approval check is told clearly that needing access to a folder outside the task is not by itself a reason to ask you. What it may approve is unchanged.
+- When you name a file outside the task's folder, the automatic approval check lets Alysis read the folder that directly holds it, with its subfolders, until your next message. Before, it sometimes asked you and sometimes not. A wider or different folder, and unneeded write access, are not covered.
+- The request for reading a file that can hold passwords or keys is described to the app as reading. Before, it was described as a change to the file.
+- When Alysis notes the size and date of a file you named, to see later whether it was saved, the automatic approval check no longer asks you only because it couldn't look into the file itself.
+- When you ask Alysis to check with you before it touches files outside the task's folder, the automatic approval check is now told which files lie outside. Before, it sometimes took the folder of the file you named for the task's folder and didn't ask. A question you already answered counts as asked, for what you allowed, and a wish about deleting no longer brings a card for only listing files.
+- Asking Alysis for a question about something it needs to know, such as a file name or a colour, no longer makes the automatic approval check ask you about every later change in that chat. When you do want to be asked before a kind of step, the check keeps to that more reliably, also when you name the exact file later.
+- A card for a file outside the project names that file with its full path. Before, it had only the file's name, which looked like a file in the project, and allowing a step "for this chat" or by a rule could also count for a file of the same name in another folder.
+- In the terminal on Windows, the choice to allow deleting in a folder for the rest of the session is no longer offered for a folder outside the project.
+- A long text saved to a file outside the task's folder, or a long list of files deleted there, is shown whole on its card. Before, anything over about 3,500 characters was refused. In the full-screen terminal, Page Up and Page Down go through a request that doesn't fit.
+- Alysis no longer asks for access for a command that it then refuses because of the folder the command starts in.
+- When a command would delete files and you are asked about it, the request says so: which files, how many, in which folder, and that they can't be brought back. This includes a request for access to a folder, which is approved together with its command. This also works for a command that picks the files by their names. Where the names can't be known beforehand, it says which folder some files are deleted from and how many are in it, and never that the folder itself goes. In a command that changes folder, each file is named in the folder its delete runs in, and where that depends on something only known later, the request says that the folder isn't certain. That holds for a delete in a function too. Comments and texts that a command only writes are not taken for commands, and a list that can't name everything says so. Such a command is asked about each time.
+- A question that Alysis asks in Work and Code waits until you answer it, also hours or days later, instead of ending after a minute. You can still write a message instead: that closes the question, and Alysis goes on with what you wrote. A task that starts with nobody there still goes on by itself after a minute without an answer.
+- In Ask if risky, a person who asks to approve a kind of action themselves, such as every file change, gets the permission card for it. Before, the automatic check could allow it because the work itself had been asked for.
+- The line below a reply that says its result is open, such as "Not verified: required or observed checks failed.", can be shown by the app in its own language. Other apps and the terminal show it as before.
+- That line is there once and names what is still open: what the request asks for and the turn didn't show, or a code change that no test confirmed. Before, a general line and a second, English one could stand below the same reply.
+- A file outside the task's folder that a command created or changed at the place you named counts as done. Before, the reply could call it not confirmed although it was there. This also holds on a busy computer, where the look at the file could run out of time.
+- On Windows, a change to your own Word, Excel or PowerPoint file outside the task's folder is saved there when you ask for that. Before, Alysis could be led to a copy command that doesn't work on Windows, ask twice for nothing and then leave your file as it was.
+- A program that merely failed, such as a copy, is no longer counted as a failed check on Windows, and the line below the reply also names a requested file that is missing when a check failed.
+- The check of a finished Word, Excel, PowerPoint or PDF file also takes a file outside the task's folder, with the same access as reading it.
+- In Ask first, making a new file outside the task's folder takes one permission card instead of four. The card shows the full path, the folder and the whole text, and covers only that file. Changing a file that already exists still asks as before, but once you allowed the change, Alysis reads that same file back without another card, as long as nobody else changed it and until your next message. Files with passwords or keys are not covered.
+- In Ask first, deleting files outside the task's folder takes one permission card instead of two. The card names each file and says it will be deleted. If one of them changes while the card is open, Alysis asks again.
+- In Full access, Alysis opens, searches, changes, copies, moves and deletes files outside the task's folder directly, without asking, as commands already could there. Before, its file tools refused them, and it sometimes gave up. Alysis's own data, folders with keys, `.git` and agent settings, and whatever a deny rule covers stay closed to them, also when a step names several files; a search of an outside folder leaves folders with keys out and says so. Commands in Full access can still reach those places. With the sandbox kept on in Full access, nothing changes.
+- A folder that holds links to other folders, as Documents does on Windows, can be listed and searched, and its files opened and changed. What lies behind a link, and in a file that also exists under another name (as in many code projects), is left out of a search, and the answer names both. Before, one of them anywhere inside had the whole folder refused. Listing the files directly in a folder no longer looks through everything below it. A command still can't be given such a folder, and the model is told which tools can use it.
+- A chat reopens after a crash or with damaged bytes in its log, with its messages in place. Clearing a chat keeps Alysis's instructions and stays cleared.
+
+### Search and web pages
+
+- Pages in Greek, Japanese, Chinese, Russian and other older encodings are readable, code keeps its indentation, and the whole text is returned. A page that can't be read says so.
+- A web search limited to a site works however the site is written, and one search without hits no longer changes the search engine for the whole chat.
+- When no search site can be reached, web search says so instead of reporting no results.
+- File search finds folder patterns such as `src/**/*.py` and accented words however their accents are stored, and no longer skips large files or stalls on them.
+
+### Files, commands and model connections
+
+- Editing a file keeps its encoding, its line endings and every line the edit did not name. A write that arrives without its text no longer empties the file, and deleting a link leaves its target.
+- Undo works in a project that has another Git repository inside it.
+- On a very busy computer, reading, saving and commands no longer give up after a fixed time: a file step goes on while it is getting somewhere, for up to 5 minutes, and stops when it is stuck or you press Stop. A file step that was stopped half-way puts the original back and says whether anything was saved. This also happens when Alysis itself was closed in the middle. What someone else has written in the file since is never replaced: the version from before is kept beside it, and Alysis says where.
+- Pressing Stop while Alysis saves a file no longer leaves things behind in your folder. When the app closes the engine before it has tidied up, the next one removes the copy of the file, and on Windows the empty folders and files such as `.git` and `CLAUDE.md` that protect the project while a step runs. If your file was still under another name, it gets its own name back. On Windows, empty entries left by an earlier version go too; anything with content in it, or made at another time, stays.
+- Changing a line no longer fails when the model gives the old text without the line break at its end, and a model that copied the line's number along with its text is told so.
+- On Windows, commands in a Work task can delete, move and rename files in the task's own folder. Before, they ended with "Access is denied", so helper files stayed behind.
+- On Windows, file names and text in every alphabet arrive intact from commands. Before, letters that the computer's old console code page lacks, such as Greek or Chinese ones on an English Windows, came back as question marks. A command started in your own terminal without the sandbox still uses the terminal's setting.
+- On Windows, commands start sooner: the PowerShell policy of the computer is asked again only after it changed, not for every command.
+- The end of a long command output is kept, and a background command that asks a question or shows progress is no longer silent. A command call without a command says what is missing.
+- A dropped connection, an overloaded provider or an empty answer is asked again, and half an answer is no longer passed off as a whole one. An API key pasted with a line break in it is explained at once.
+- Looking up another tool no longer takes away the ones in use. A task that only repeats a blocked step stops and says so, and a step that failed because of a file can be tried again once the file is changed.
+- When a plan's usage limit is reached, Alysis says so at once instead of trying again for up to two minutes.
+- Tool calls and whole replies from local and self-hosted servers that differ from the usual format are used. Subagents work with a local model that needs no key.
+- `ALYSIS_MAX_IMAGE_COUNT` and `ALYSIS_MAX_IMAGE_BYTES` set how many pictures, and how many bytes of them, one request may carry.
+- When you press Deny, or nobody answers a request, the reply also names the files that the task had already changed before that. It used to say only that the request was declined, so those changes were easy to miss. When the declined file and a changed one have the same name, the changed one is named with its full path.
+- A cut-off emoji in a message, a file or a tool's description no longer stops every message of a chat.
+- `alysis config set base_url` says when the address belongs to another provider that is now selected, and when that provider has no API key yet.
+- `alysis memory request` gives a conflict the code `memory_changed`, so an app can explain it in its own language.
+
 ## 0.18.11 - 2026-12-24
 
 - An owl that looks at the same page again and again without doing anything is told which look it repeats, so it can go on. Before, the note didn't say, and the owl could ask for the same look until its turn ended with "I couldn't establish a result".

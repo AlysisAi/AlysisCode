@@ -97,3 +97,37 @@ def test_pdf_dependency_unavailable_is_specific_in_production_turn(tmp_path, mon
         assert len(client.requests) == 2 and host == []
     finally:
         session.close()
+
+
+def test_a_range_cut_short_says_which_page_comes_next(tmp_path):
+    canvas = Canvas(str(tmp_path / "test.pdf"))
+    for number in range(1, 13):
+        canvas.drawString(30, 700, f"page {number} " + "word " * 40)
+        canvas.showPage()
+    canvas.save()
+
+    seen, following, parts = [], 1, 0
+    while following:
+        result = run(arguments(tmp_path, first_page=following, max_chars=500))
+        pages = result["pages"]
+        assert result["last_page"] == pages[-1]["page"]
+        seen += [page["page"] for page in pages if not page["truncated"]]
+        following = result.get("next_page")
+        assert (f"--first-page {following} " in result["guidance"]) is bool(following)
+        parts += 1
+
+    assert parts > 1
+    assert seen == list(range(1, 13))
+
+
+def test_pages_without_text_are_said_to_be_possible_scans(tmp_path):
+    canvas = Canvas(str(tmp_path / "test.pdf"))
+    canvas.rect(100, 100, 300, 300, fill=1)
+    canvas.showPage()
+    canvas.save()
+
+    result = run(arguments(tmp_path))
+
+    assert result["pages"][0]["no_text"] is True
+    assert "scans or pictures" in result["guidance"]
+    assert "next_page" not in result

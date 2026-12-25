@@ -294,6 +294,14 @@ class AcceptanceContract:
     baseline_available: bool = True
     artifact_output_observer: ArtifactOutputObserver | None = field(default=None, repr=False)
 
+    def outside_files(self) -> list[str]:
+        """The full paths outside the workspace that the request names."""
+        return [
+            ref.absolute_path
+            for ref in self.path_refs
+            if ref.path_kind == AcceptancePathKind.ABSOLUTE_EXTERNAL and ref.absolute_path
+        ]
+
     def next_evidence_id(self) -> str:
         return f"ev{len(self.evidence) + 1:03d}"
 

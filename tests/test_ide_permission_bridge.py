@@ -15,7 +15,7 @@ from alysis_code.ide import stdio_bridge
 from alysis_code.ide.prompt_queue import DurablePromptQueue
 from alysis_code.ide.stdio_bridge import ApprovalScopeRecord, BridgeJob, StdioBridge
 from alysis_code.permission_policy import PermissionPolicyError, PermissionPolicyStore
-from alysis_code.surface.types import ApprovalRequest
+from alysis_code.surface.types import ApprovalDecision, ApprovalRequest
 
 
 def _request(method: str, params: dict[str, Any], request_id: str) -> str:
@@ -438,6 +438,55 @@ def test_standing_approval_applies_the_rules_the_card_would(
 
     monkeypatch.setattr(store, "evaluate", fail)
     assert bridge._standing_approval(session, command).outcome == "deny"
+
+
+@pytest.mark.parametrize("name", ["notes.txt", "Σημειώσεις.txt"])
+def test_a_rule_or_answer_for_a_project_file_does_not_allow_an_outside_one(
+    approval_bridge, tmp_path_factory, name
+) -> None:
+    from dataclasses import replace
+
+    bridge, session, store = approval_bridge
+    folder = tmp_path_factory.mktemp("outside")
+    inside = ApprovalRequest(kind="fs_write", reason="w", preview="p", files=[name])
+    outside = replace(inside, files=[str(folder / name)], outside_folder=str(folder))
+    scope, key, _ = stdio_bridge._approval_scope_for_request("fs_write", inside)
+    session.approved_approval_scopes.append(
+        ApprovalScopeRecord(kind="fs_write", scope=scope, key=key)
+    )
+    assert bridge._standing_approval(session, inside).outcome == "allow"
+    assert bridge._standing_approval(session, outside) is None
+    session.approved_approval_scopes.clear()
+    # A rule can't name a path outside the project: one that restricts still counts there.
+    for effect, expected in (("deny", "deny"), ("ask", "ask_person")):
+        rule = store.grant(effect, tool_pattern="fs_write", path_pattern=name)
+        assert bridge._standing_approval(session, inside).outcome == expected
+        assert bridge._standing_approval(session, outside).outcome == expected
+        store.revoke(rule.id)
+    store.grant("allow", tool_pattern="fs_write", path_pattern=name)
+    assert bridge._standing_approval(session, inside).outcome == "allow"
+    assert bridge._standing_approval(session, outside) is None
+
+    cards = []
+
+    def answer(event):
+        payload = getattr(event, "payload", {})
+        if payload.get("kind") != "approval" or "preview" not in payload:
+            return
+        cards.append(payload)
+        pending = session.pending_approvals[payload["approval_id"]]
+        pending.decision = ApprovalDecision(allow=False)
+        pending.done.set()
+
+    assert bridge._request_approval(session, inside, answer).allow and not cards
+    assert not bridge._request_approval(session, outside, answer).allow
+    assert cards[0]["files"] == [str(folder / name)] == cards[0]["action"]["files"]
+    # An answer for the chat covers that same file from then on.
+    assert cards[0]["allow_for_session_supported"]
+    session.approved_approval_scopes.append(
+        ApprovalScopeRecord(kind="fs_write", scope=cards[0]["scope"], key="outside")
+    )
+    assert bridge._request_approval(session, outside, answer).allow and len(cards) == 1
 
 
 def test_validated_authentication_requires_person_and_never_bypasses_deny(approval_bridge):

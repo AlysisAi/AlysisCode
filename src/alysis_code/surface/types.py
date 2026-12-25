@@ -128,6 +128,9 @@ class ApprovalRequest:
     command: str | None = None
     metadata: dict[str, object] = field(default_factory=dict)
     allow_for_session_scope: dict[str, object] | None = None
+    # The folder outside the project that a file tool works in for this step. ``files`` then
+    # has full paths: a name alone would mean a file of the project.
+    outside_folder: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

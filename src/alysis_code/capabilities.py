@@ -60,7 +60,8 @@ _CAPABILITY_DEFINITIONS: tuple[CapabilityDefinition, ...] = (
     CapabilityDefinition(
         name="image_generation",
         description=(
-            "Create production raster images and save validated image files in the workspace."
+            "Create production raster images, or change existing ones, and save validated image "
+            "files in the workspace."
         ),
         config_path=("image_generation", "enabled"),
         required_tool_names=("image_generate",),
@@ -68,8 +69,9 @@ _CAPABILITY_DEFINITIONS: tuple[CapabilityDefinition, ...] = (
         materializes_artifacts=True,
         disabled_reason="Image generation is disabled for this session.",
         disabled_resolution=(
-            "Set an image-provider credential, run "
-            "`alysis config set image_generation.enabled true`, then start a new chat session."
+            "Sign in to an Alysis account, whose plan's usage covers pictures, or set an "
+            "image-provider credential and run "
+            "`alysis config set image_generation.enabled true`; then start a new chat session."
         ),
         unavailable_in_mode_reason=(
             "Image generation is not available in the current session mode."

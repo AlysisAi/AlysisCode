@@ -151,7 +151,7 @@ def test_desktop_context_is_not_treated_as_user_execution_contract(tmp_path: Pat
         for event in events
     )
     final = next(event for event in events if event.get("type") == "final")
-    assert "Not confirmed:" not in str((final.get("payload") or {}).get("content"))
+    assert "Not confirmed" not in str((final.get("payload") or {}).get("content"))
 
 
 # ---------------------------------------------------------------------------

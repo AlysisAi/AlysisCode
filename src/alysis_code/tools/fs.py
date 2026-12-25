@@ -11,14 +11,21 @@ import secrets
 import stat
 import subprocess
 import sys
-from collections.abc import Iterator
+import unicodedata
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from fnmatch import fnmatch
-from pathlib import Path
+from fnmatch import fnmatch, fnmatchcase
+from pathlib import Path, PurePath
 from typing import Any, BinaryIO
 
 from .. import committed_edits
-from ..file_classification import derived_artifact_reason
+from ..file_classification import (
+    binary_content_description,
+    derived_artifact_reason,
+    is_utf16_text,
+)
 from ..host_file_handles import (
     admit_host_path,
     chmod_host_fd,
@@ -28,9 +35,17 @@ from ..host_file_handles import (
     open_host_file_read,
     rename_host_file_no_replace,
 )
+from ..linked_folders import walk_without_links
 from ..project_folders import containing_root
 from ..runtime_artifacts import RUNTIME_ARTIFACT_DIR_NAMES
-from ..sensitive_paths import sensitive_path_category
+from ..sensitive_paths import in_key_folder, sensitive_path_category
+from ..text_file_encoding import (
+    UNKNOWN_ENCODING,
+    UTF8,
+    decode_text_file,
+    encode_text_file,
+)
+from ..unicode_text import well_formed_text
 from .errors import ToolError
 
 
@@ -62,6 +77,7 @@ _DEFAULT_IGNORE_DIRS = {
 } | set(RUNTIME_ARTIFACT_DIR_NAMES)
 _DEFAULT_READ_WINDOW_MAX_LINES = 200
 _READ_CHUNK_BYTES = 8_192
+_MAX_FILE_NAME_BYTES = 255
 _PHYSICAL_NEWLINES = re.compile(rb"\r\n|\r|\n")
 # Derived artifacts smaller than this are returned whole; the stub would not
 # save anything meaningful.
@@ -74,6 +90,7 @@ _DERIVED_ARTIFACT_NOTE = (
     "genuinely the subject of the task, re-call fs_read with "
     "allow_derived=true, or set start_line on fs_read for a bounded range."
 )
+_NO_HARD_LINK_ERRNOS = frozenset({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS})
 _FS_EDIT_OPERATIONS = {
     "replace_exact",
     "insert_before_exact",
@@ -131,6 +148,16 @@ class PreparedFsEdit:
     updated_content: str
     applied_edits: int
     precondition: FilePrecondition
+    encoding: str = UTF8
+
+    @property
+    def original_text(self) -> str:
+        """The text before the edit as it can be shown; undecodable bytes are replaced."""
+        return well_formed_text(self.original_content)
+
+    @property
+    def updated_text(self) -> str:
+        return well_formed_text(self.updated_content)
 
     @property
     def original_content_sha256(self) -> str:
@@ -256,6 +283,86 @@ def _physical_line_chunks(handle: BinaryIO) -> Iterator[tuple[bytes, bool]]:
         yield b"", True
 
 
+class _Replayed:
+    """A file read from its start again after its first bytes were looked at."""
+
+    def __init__(self, head: bytes, handle: BinaryIO) -> None:
+        self._head = head
+        self._handle = handle
+
+    def read(self, size: int) -> bytes:
+        data, self._head = self._head[:size], self._head[size:]
+        return data + self._handle.read(size - len(data)) if len(data) < size else data
+
+
+class _Utf16AsUtf8:
+    """A UTF-16 file's text as a bounded stream of UTF-8 bytes."""
+
+    def __init__(self, raw: _Replayed) -> None:
+        self._raw = raw
+        self._decoder = codecs.getincrementaldecoder("utf-16")(errors="replace")
+        self._pending = b""
+        self._ended = False
+
+    def read(self, size: int) -> bytes:
+        while len(self._pending) < size and not self._ended:
+            chunk = self._raw.read(_READ_CHUNK_BYTES)
+            self._ended = not chunk
+            self._pending += self._decoder.decode(chunk, final=self._ended).encode("utf-8")
+        data, self._pending = self._pending[:size], self._pending[size:]
+        return data
+
+
+@contextmanager
+def _open_text_read(
+    path_obj: Path, user_path: str, *, head_bytes: int = _READ_CHUNK_BYTES
+) -> Iterator[tuple[Any, dict[str, Any]]]:
+    """A file's text as UTF-8 bytes, with what to tell the reader about its encoding.
+
+    Decoding a document or picture as text gives pages of noise that look like a finished
+    read, so a file that isn't text is refused by what it is.
+    """
+    with open_host_file_read(path_obj) as handle:
+        head = handle.read(min(head_bytes, _READ_CHUNK_BYTES))
+        stream = _Replayed(head, handle)
+        description = binary_content_description(head)
+        if description is not None:
+            raise FsError(
+                f"{user_path} is {description}, not text, so fs_read cannot show its content. "
+                "Use document_operation with action inspect for PDF, DOCX, XLSX and PPTX files, "
+                "or asset_view for images, when they are available."
+            )
+        if is_utf16_text(head):
+            yield (
+                _Utf16AsUtf8(stream),
+                {
+                    "encoding": "utf-16",
+                    "encoding_note": "This file is saved as UTF-16; its text is shown converted.",
+                },
+            )
+        else:
+            yield stream, {}
+
+
+_UNKNOWN_ENCODING = {
+    "encoding": "unknown",
+    "encoding_note": (
+        "This file is not UTF-8. Characters shown as \ufffd were not read: they are not in the "
+        "file, and their real letters are missing here. Read it again with its own encoding "
+        "before using or changing its text."
+    ),
+}
+
+
+def _is_utf8(data: bytes, *, complete: bool) -> bool:
+    """Whether data is UTF-8; an incomplete head may end inside a character."""
+    try:
+        codecs.getincrementaldecoder("utf-8")().decode(data, final=complete)
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
 def _head_line_metadata(text: str) -> tuple[int, bool]:
     count = sum(1 for _line in io.StringIO(text, newline=""))
     # A trailing CR may be the first half of CRLF; repeat that line safely.
@@ -346,8 +453,9 @@ def fs_read(
             if size_bytes is None or size_bytes > _DERIVED_ARTIFACT_STUB_MIN_BYTES:
                 # The head sample honors an explicit smaller max_bytes: the
                 # caller's ceiling bounds every read shape, stub included.
-                with open_host_file_read(p) as fh:
-                    head = fh.read(min(_DERIVED_ARTIFACT_HEAD_BYTES, max(0, max_bytes)))
+                head_bytes = min(_DERIVED_ARTIFACT_HEAD_BYTES, max(0, max_bytes))
+                with _open_text_read(p, path, head_bytes=head_bytes) as (fh, encoding):
+                    head = fh.read(head_bytes)
                 content = head.decode("utf-8", errors="ignore")
                 returned_end_line, line_clipped = _head_line_metadata(content)
                 # ``truncated`` is always True for a stub so downstream caches
@@ -362,6 +470,7 @@ def fs_read(
                     "derived_artifact_reason": derived_reason,
                     "size_bytes": size_bytes,
                     "note": _DERIVED_ARTIFACT_NOTE,
+                    **encoding,
                 }
                 if line_clipped:
                     result["line_clipped"] = True
@@ -377,12 +486,15 @@ def fs_read(
                 return result
 
     # Read only what we need (+1 byte lookahead for truncation detection).
-    with open_host_file_read(p) as fh:
+    with _open_text_read(p, path, head_bytes=max_bytes + 1) as (fh, encoding):
         data = fh.read(max_bytes + 1)
     truncated = len(data) > max_bytes
     if truncated:
         data = data[:max_bytes]
-    text = data.decode("utf-8", errors="replace")
+    if not _is_utf8(data, complete=not truncated):
+        encoding = _UNKNOWN_ENCODING
+    # A character the byte ceiling cut in half is left out, not shown as damage.
+    text = codecs.getincrementaldecoder("utf-8")(errors="replace").decode(data, final=not truncated)
     # Replacement glyphs and a split multibyte character must not expand the
     # returned UTF-8 text past the advertised byte ceiling.
     encoded_text = text.encode("utf-8")
@@ -394,6 +506,7 @@ def fs_read(
         "truncated": truncated,
         "bytes_read": len(data),
         "max_bytes": max_bytes,
+        **encoding,
     }
     if truncated:
         returned_end_line, line_clipped = _head_line_metadata(text)
@@ -461,7 +574,7 @@ def _read_line_window(
     # Locating a later line still scans its prefix, but skipped and minified
     # lines never grow memory beyond a chunk. Selected lines are accumulated
     # only up to the remaining output budget. At most one chunk is read ahead.
-    with open_host_file_read(p) as fh:
+    with _open_text_read(p, path) as (fh, encoding):
         for fragment, ends_line in _physical_line_chunks(fh):
             if lineno > effective_end_line:
                 truncated = requested_end_line is None or lineno <= requested_end_line
@@ -474,7 +587,10 @@ def _read_line_window(
                 decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
                 if include_line_numbers:
                     line_buffer.extend(f"{lineno}: ".encode())
-            decoded = decoder.decode(fragment, final=ends_line).encode("utf-8")
+            text = decoder.decode(fragment, final=ends_line)
+            decoded = text.encode("utf-8")
+            if "\ufffd" in text and b"\xef\xbf\xbd" not in fragment:
+                encoding = _UNKNOWN_ENCODING
             remaining = max_bytes - bytes_used
             if len(line_buffer) + len(decoded) > remaining:
                 if not content_lines:
@@ -509,6 +625,7 @@ def _read_line_window(
         "total_lines": total_lines,
         "content": "".join(content_lines),
         "truncated": truncated,
+        **encoding,
     }
     if byte_truncated:
         result["byte_truncated"] = True
@@ -534,14 +651,52 @@ def _read_line_window(
     return result
 
 
-def _atomic_replace_text(
+PATCH_WORK_PREFIX = "alysis-patch-index-"  # Scratch folder of one patch
+# Identity of the prepared change this process carries out. It is part of every
+# name the change uses, so the host can find what an ended worker left behind.
+_operation: ContextVar[str] = ContextVar("file_operation", default="")
+
+
+@contextmanager
+def file_operation(identity: str | None) -> Iterator[None]:
+    token = _operation.set(identity or "")
+    try:
+        yield
+    finally:
+        _operation.reset(token)
+
+
+def patch_work_prefix() -> str:
+    identity = _operation.get()
+    return PATCH_WORK_PREFIX + (f"{identity}-" if identity else "")
+
+
+def _private_name(name: str, ending: str) -> str:
+    room = _MAX_FILE_NAME_BYTES - len(ending) - 1
+    stem = os.fsencode(name)[:room].decode("utf-8", errors="ignore")
+    return f".{stem}{ending}"
+
+
+def _private_sibling(path_obj: Path, suffix: str) -> Path:
+    """A fresh hidden name beside a file, within the length a file name may have."""
+    ending = f".{_operation.get()}{secrets.token_hex(8)}{suffix}"
+    return path_obj.parent / _private_name(path_obj.name, ending)
+
+
+def private_sibling_of(name: str, candidate: str, *, operation: str) -> bool:
+    """Whether ``candidate`` is a name that ``operation`` gave a copy of ``name``."""
+    ending = re.search(rf"\.{re.escape(operation)}[0-9a-f]{{16}}\.(tmp|displaced)\Z", candidate)
+    return ending is not None and candidate == _private_name(name, ending.group())
+
+
+def _atomic_replace_bytes(
     path_obj: Path,
-    content: str,
+    data: bytes,
     *,
     root: Path,
     precondition: FilePrecondition,
 ) -> None:
-    """Durably stage text and commit it without clobbering a racing writer.
+    """Durably stage the bytes and commit it without clobbering a racing writer.
 
     ``os.replace`` is atomic, but it is not compare-and-swap: a writer can
     change the destination after our final comparison and before the replace.
@@ -556,7 +711,7 @@ def _atomic_replace_text(
     fd = -1
     temp_path: Path | None = None
     for _attempt in range(20):
-        candidate = path_obj.parent / f".{path_obj.name}.{secrets.token_hex(8)}.tmp"
+        candidate = _private_sibling(path_obj, ".tmp")
         try:
             fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
         except FileExistsError:
@@ -569,9 +724,9 @@ def _atomic_replace_text(
     try:
         if precondition.mode is not None:
             chmod_host_fd(fd, precondition.mode)
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+        with os.fdopen(fd, "wb") as handle:
             fd = -1
-            handle.write(content)
+            handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
         # Keep the cheap early comparison for a useful stale error before any
@@ -651,9 +806,7 @@ def _displace_regular_file_if_matches(
                 # A sibling rename through the opened source preserves MXC's
                 # directory pins. Never replace or remove a colliding name.
                 for _attempt in range(20):
-                    candidate = target_path.parent / (
-                        f".{target_path.name}.{secrets.token_hex(8)}.displaced"
-                    )
+                    candidate = _private_sibling(target_path, ".displaced")
                     try:
                         rename_host_file_no_replace(target_path, candidate)
                     except FileExistsError:
@@ -683,7 +836,7 @@ def _displace_regular_file_if_matches(
 
 def _reserve_displaced_path(target_path: Path) -> Path:
     for _attempt in range(20):
-        candidate = target_path.parent / (f".{target_path.name}.{secrets.token_hex(8)}.displaced")
+        candidate = _private_sibling(target_path, ".displaced")
         try:
             fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except FileExistsError:
@@ -727,8 +880,30 @@ def _publish_regular_file_no_replace(source: Path, destination: Path) -> None:
             code = ctypes.get_errno()
             raise OSError(code, os.strerror(code), str(source), None, str(destination))
     else:
-        os.link(source, destination, follow_symlinks=False)
+        try:
+            os.link(source, destination, follow_symlinks=False)
+        except OSError as exc:
+            # FAT and exFAT drives, and some mounted folders, have no hard links.
+            if exc.errno not in _NO_HARD_LINK_ERRNOS or not _rename_no_replace(source, destination):
+                raise
+            return
         source.unlink()
+
+
+def _rename_no_replace(source: Path, destination: Path) -> bool:
+    """Linux's atomic no-replace rename. False when this system or drive has none."""
+    rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if rename is None:
+        return False
+    at_fdcwd, no_replace = -100, 1
+    if not rename(
+        at_fdcwd, os.fsencode(source), at_fdcwd, os.fsencode(destination), ctypes.c_uint(no_replace)
+    ):
+        return True
+    code = ctypes.get_errno()
+    if code == errno.EEXIST:
+        raise FileExistsError(code, os.strerror(code), str(source), None, str(destination))
+    return False
 
 
 def _stage_bytes_sibling(target: Path, data: bytes, *, mode: int | None) -> Path:
@@ -737,7 +912,7 @@ def _stage_bytes_sibling(target: Path, data: bytes, *, mode: int | None) -> Path
     fd = -1
     staged: Path | None = None
     for _attempt in range(20):
-        candidate = target.parent / f".{target.name}.{secrets.token_hex(8)}.tmp"
+        candidate = _private_sibling(target, ".tmp")
         try:
             fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
         except FileExistsError:
@@ -816,9 +991,10 @@ def prepare_fs_write(*, root: Path, path: str, content: str) -> PreparedFsWrite:
 
 
 def write_prepared_fs_write(prepared: PreparedFsWrite, *, root: Path) -> dict[str, Any]:
-    _atomic_replace_text(
+    data = prepared.content.encode("utf-8")
+    _atomic_replace_bytes(
         prepared.path_obj,
-        prepared.content,
+        data,
         root=root,
         precondition=prepared.precondition,
     )
@@ -827,11 +1003,11 @@ def write_prepared_fs_write(prepared: PreparedFsWrite, *, root: Path) -> dict[st
         prepared.path_obj,
         prepared.path,
         prepared.precondition.content_sha256,
-        prepared.content,
+        data,
     )
     return {
         "path": prepared.path,
-        "bytes": len(prepared.content.encode("utf-8")),
+        "bytes": len(data),
         "created": not prepared.precondition.exists,
     }
 
@@ -908,6 +1084,22 @@ def _optional_expected_match_count(edit: dict[str, Any], *, index: int, op: str)
     return value
 
 
+def _numbered_hint(given: str, fits: Callable[[str], bool]) -> str:
+    """Said when text would fit without the numbers fs_read puts in front of lines."""
+    lines = [re.match(r"([0-9]+): (.*)", line, re.DOTALL) for line in _content_lines(given)]
+    if not lines or None in lines:
+        return ""
+    numbers = [int(line.group(1)) for line in lines]
+    if numbers != list(range(numbers[0], numbers[0] + len(numbers))):
+        return ""
+    if not fits("".join(line.group(2) for line in lines)):
+        return ""
+    return (
+        f'. The "{numbers[0]}: " that fs_read shows in front of a line is its number, not part '
+        "of the file. Give the text without it."
+    )
+
+
 def _count_matches(content: str, target: str, *, index: int, op: str) -> int:
     if not target:
         raise FsError(f"Edit {index} ({op}) requires a non-empty target")
@@ -920,24 +1112,59 @@ def _validate_match_count(
     expected_count: int | None,
     index: int,
     op: str,
+    hint: str = "",
 ) -> None:
     if expected_count is None:
         if count == 1:
             return
         if count == 0:
-            raise FsError(f"Edit {index} ({op}) target matched 0 times; expected exactly 1")
+            raise FsError(f"Edit {index} ({op}) target matched 0 times; expected exactly 1{hint}")
         raise FsError(
             f"Edit {index} ({op}) target matched {count} times; expected exactly 1. "
             "Set expected_match_count to allow this."
         )
     if count != expected_count:
         raise FsError(
-            f"Edit {index} ({op}) target matched {count} times; expected {expected_count}"
+            f"Edit {index} ({op}) target matched {count} times; expected {expected_count}{hint}"
         )
 
 
 def _content_lines(content: str) -> list[str]:
-    return content.splitlines(keepends=True)
+    # The same line breaks fs_read counts. str.splitlines also breaks at form feeds and
+    # Unicode separators, which would shift every later line number.
+    return list(io.StringIO(content, newline=""))
+
+
+def _uses_crlf_only(content: str) -> bool:
+    crlf = content.count("\r\n")
+    return crlf > 0 and crlf == content.count("\n") == content.count("\r")
+
+
+def _edit_for_file(
+    edit: dict[str, Any], *, index: int, encoding: str, crlf: bool
+) -> dict[str, Any]:
+    """Express the edit's text the way the file spells it."""
+    texts = {
+        key: value
+        for key in ("target", "replacement", "content", "expected_old")
+        if isinstance(value := edit.get(key), str)
+    }
+    if encoding == UNKNOWN_ENCODING and not all(value.isascii() for value in texts.values()):
+        raise FsError(
+            f"Edit {index}: this file is not UTF-8 text, so only ASCII text can be edited in it "
+            "without damaging it. Convert the file to UTF-8 from its real encoding first, or edit "
+            "it with a script that opens it in that encoding."
+        )
+    if encoding != UTF8:
+        # The byte order mark is kept apart from the text.
+        texts = {key: value.removeprefix("\ufeff") for key, value in texts.items()}
+    if crlf and not any("\r" in value for value in texts.values()):
+        texts = {key: value.replace("\n", "\r\n") for key, value in texts.items()}
+    return {**edit, **texts}
+
+
+def _ended_line(text: str, newline: str) -> str:
+    return text if not text or text.endswith(("\n", "\r")) else text + newline
 
 
 def _validate_line_range(
@@ -972,6 +1199,19 @@ def _canonical_line_text(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
+def _same_lines(selected: str, expected: str) -> bool:
+    """Whether both are the same lines, also when only one of them ends its last line.
+
+    A reader shows lines without their break. Text that does end with one is taken at its
+    word: after "a\n\n", "a\n" is one line, and an empty line is missing.
+    """
+    if selected == expected:
+        return True
+    if not expected.endswith("\n"):
+        return selected == expected + "\n"
+    return not selected.endswith("\n") and selected + "\n" == expected
+
+
 def _validate_expected_old(
     *,
     selected: str,
@@ -984,20 +1224,23 @@ def _validate_expected_old(
         return
     if not isinstance(expected_old, str):
         raise FsError(f"Edit {index} ({op}) expected_old must be a string when provided")
-    if selected != expected_old and _canonical_line_text(selected) != _canonical_line_text(
-        expected_old
-    ):
+    if not _same_lines(_canonical_line_text(selected), _canonical_line_text(expected_old)):
         selected_preview = selected[:500].replace("\n", "\\n")
         expected_preview = expected_old[:500].replace("\n", "\\n")
         raise FsError(
             f"Edit {index} ({op}) selected line text did not match expected_old. "
             f"selected={selected_preview!r} expected={expected_preview!r}"
+            + _numbered_hint(
+                _canonical_line_text(expected_old),
+                lambda text: _same_lines(_canonical_line_text(selected), text),
+            )
         )
 
 
 def _apply_line_edit(content: str, edit: dict[str, Any], *, index: int, op: str) -> str:
     lines = _content_lines(content)
     total_lines = len(lines)
+    newline = "\r\n" if _uses_crlf_only(content) else "\n"
 
     if op == "replace_lines":
         start_line = _require_edit_line_number(edit, "start_line", index=index, op=op)
@@ -1012,6 +1255,8 @@ def _apply_line_edit(content: str, edit: dict[str, Any], *, index: int, op: str)
         selected = _line_selection(lines, start_line=start_line, end_line=end_line)
         _validate_expected_old(selected=selected, edit=edit, index=index, op=op)
         replacement = _require_edit_string(edit, "replacement", index=index, op=op)
+        if selected.endswith(("\n", "\r")):
+            replacement = _ended_line(replacement, newline)
         return "".join(lines[: start_line - 1]) + replacement + "".join(lines[end_line:])
 
     line = _require_edit_line_number(edit, "line", index=index, op=op)
@@ -1021,8 +1266,14 @@ def _apply_line_edit(content: str, edit: dict[str, Any], *, index: int, op: str)
         )
     insert_content = _require_edit_string(edit, "content", index=index, op=op)
     if op == "insert_before_line":
+        insert_content = _ended_line(insert_content, newline)
         return "".join(lines[: line - 1]) + insert_content + "".join(lines[line - 1 :])
-    return "".join(lines[:line]) + insert_content + "".join(lines[line:])
+    if line < total_lines:
+        insert_content = _ended_line(insert_content, newline)
+    before = "".join(lines[:line])
+    if insert_content:
+        before = _ended_line(before, newline)
+    return before + insert_content + "".join(lines[line:])
 
 
 def _apply_single_fs_edit(content: str, edit: dict[str, Any], *, index: int) -> str:
@@ -1050,7 +1301,8 @@ def _apply_single_fs_edit(content: str, edit: dict[str, Any], *, index: int) -> 
         insert_content = _require_edit_string(edit, "content", index=index, op=op)
     expected_count = _optional_expected_match_count(edit, index=index, op=op)
     count = _count_matches(content, target, index=index, op=op)
-    _validate_match_count(count=count, expected_count=expected_count, index=index, op=op)
+    hint = "" if count else _numbered_hint(target, lambda text: text in content)
+    _validate_match_count(count=count, expected_count=expected_count, index=index, op=op, hint=hint)
     if count == 0:
         return content
 
@@ -1076,12 +1328,14 @@ def prepare_fs_edit(*, root: Path, path: str, edits: list[dict[str, Any]]) -> Pr
         raise FsError(f"Is a directory: {path}")
 
     original_bytes, precondition = _snapshot_existing_file(path_obj, path)
-    original_content = original_bytes.decode("utf-8", errors="replace")
+    original_content, encoding = decode_text_file(original_bytes)
     updated_content = original_content
+    crlf = _uses_crlf_only(original_content)
     for index, raw_edit in enumerate(edits, start=1):
         if not isinstance(raw_edit, dict):
             raise FsError(f"Edit {index} must be an object")
-        updated_content = _apply_single_fs_edit(updated_content, raw_edit, index=index)
+        edit = _edit_for_file(raw_edit, index=index, encoding=encoding, crlf=crlf)
+        updated_content = _apply_single_fs_edit(updated_content, edit, index=index)
 
     return PreparedFsEdit(
         root_obj=root.resolve(),
@@ -1091,14 +1345,16 @@ def prepare_fs_edit(*, root: Path, path: str, edits: list[dict[str, Any]]) -> Pr
         updated_content=updated_content,
         applied_edits=len(edits),
         precondition=precondition,
+        encoding=encoding,
     )
 
 
 def write_prepared_fs_edit(prepared: PreparedFsEdit, *, root: Path | None = None) -> dict[str, Any]:
     effective_root = (root or prepared.root_obj).resolve()
-    _atomic_replace_text(
+    data = encode_text_file(prepared.updated_content, prepared.encoding)
+    _atomic_replace_bytes(
         prepared.path_obj,
-        prepared.updated_content,
+        data,
         root=effective_root,
         precondition=prepared.precondition,
     )
@@ -1107,13 +1363,13 @@ def write_prepared_fs_edit(prepared: PreparedFsEdit, *, root: Path | None = None
         prepared.path_obj,
         prepared.path,
         prepared.precondition.content_sha256,
-        prepared.updated_content,
+        data,
     )
     return {
         "path": prepared.path,
         "applied_edits": prepared.applied_edits,
         "changed": prepared.updated_content != prepared.original_content,
-        "bytes": len(prepared.updated_content.encode("utf-8")),
+        "bytes": len(data),
     }
 
 
@@ -1459,6 +1715,56 @@ def _fallback_gitignore_ignored(repo_root: Path, rel_paths: list[str]) -> set[st
     return ignored
 
 
+def _same_name(name: str) -> str:
+    """A name as the system's own lookup compares it."""
+    name = unicodedata.normalize("NFC", name)
+    return name.casefold() if os.name == "nt" or sys.platform == "darwin" else name
+
+
+def _parts_match(parts: tuple[str, ...], pattern: tuple[str, ...]) -> bool:
+    if not pattern:
+        return not parts
+    if pattern[0] == "**":
+        if len(pattern) == 1:
+            return bool(parts)
+        return any(_parts_match(parts[skip:], pattern[1:]) for skip in range(len(parts)))
+    return (
+        bool(parts) and fnmatchcase(parts[0], pattern[0]) and _parts_match(parts[1:], pattern[1:])
+    )
+
+
+def _files_beside_links(base: Path, pattern: str) -> Iterator[Path]:
+    """The files ``base.glob(pattern)`` finds without entering a link or Windows junction."""
+    if not pattern or PurePath(pattern).anchor:
+        raise FsError(f"globs must be patterns below root_path: {pattern!r}")
+    wanted = tuple(map(_same_name, PurePath(os.path.normpath(pattern)).parts))
+    for current, folders, files in walk_without_links(base):
+        if "**" not in wanted and len(Path(current).relative_to(base).parts) + 1 >= len(wanted):
+            folders.clear()  # Nothing below can match.
+        for name in files:
+            path = Path(current) / name
+            if os.path.isjunction(path):
+                continue  # Its place can't be read, so it did not count as a folder.
+            if _parts_match(tuple(map(_same_name, path.relative_to(base).parts)), wanted):
+                yield path
+
+
+def lists_one_level(globs: Any) -> bool:
+    """Whether every pattern of a listing names files directly in its folder."""
+    return (
+        isinstance(globs, list)
+        and bool(globs)
+        and all(
+            isinstance(glob, str)
+            and glob
+            and "**" not in glob
+            and PurePath(glob).parts == (glob,)
+            and glob != os.pardir
+            for glob in globs
+        )
+    )
+
+
 def fs_list(
     *,
     root: Path,
@@ -1466,6 +1772,8 @@ def fs_list(
     globs: list[str] | None = None,
     ignore: list[str] | None = None,
     max_results: int = _DEFAULT_FS_LIST_MAX_RESULTS,
+    without_links: bool = False,
+    without_keys: bool = False,
 ) -> dict[str, Any]:
     base = _resolve_under_root(root, root_path)
     patterns = globs or ["**/*"]
@@ -1509,7 +1817,7 @@ def fs_list(
         return False
 
     for pat in patterns:
-        for p in base.glob(pat):
+        for p in _files_beside_links(base, pat) if without_links else base.glob(pat):
             rel_path = p.relative_to(base)
             traverse_parent = os.pardir in rel_path.parts
             # A lexical exclusion cannot become visible unless the pattern traverses "..".
@@ -1528,7 +1836,7 @@ def fs_list(
                 rel_path = resolved_rel
                 if not excluded_parts.isdisjoint(rel_path.parts):
                     continue
-            if p.is_dir():
+            if p.is_dir() or (without_keys and in_key_folder(resolved_rel)):
                 continue
 
             rel = rel_path.as_posix()

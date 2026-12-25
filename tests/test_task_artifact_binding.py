@@ -65,6 +65,14 @@ def interpret(root, instruction, entries, **requirements):
     )
 
 
+def test_the_model_is_told_to_leave_out_a_format_the_host_cannot_check():
+    """A Word file was declared with format docx, and the refusal cost a step."""
+    from alysis_code.agent.task_artifact_binding import TOOL_PARAMETERS
+
+    field = TOOL_PARAMETERS["properties"]["paths"]["items"]["properties"]["format"]
+    assert "Leave it out for every other file type" in field["description"]
+
+
 @pytest.mark.parametrize("name", ["reports/input.txt", "資料/δεδομένα.txt", r"reports\input.txt"])
 @pytest.mark.parametrize("ending", [".", "!", ")"])
 def test_sentence_punctuation_does_not_make_an_exact_binding_look_omitted(tmp_path, name, ending):

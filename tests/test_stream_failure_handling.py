@@ -160,6 +160,66 @@ def test_a_stream_that_never_finishes_fails_as_truncated_after_its_retry() -> No
     assert _attempt_reasons() == ["stream_truncated", "stream_truncated"]
 
 
+@pytest.mark.parametrize("finish_reason", ["stop", "tool_calls", "length"])
+def test_a_whole_reply_closed_without_done_is_used(finish_reason: str) -> None:
+    requests: list[httpx.Request] = []
+    call = {"index": 0, "id": "a", "function": {"name": "fs_read", "arguments": "{}"}}
+    last = {"choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}]}
+    body = _event({"content": "Όλη η απάντηση", "tool_calls": [call]})
+    client = _client([body + f"data: {json.dumps(last)}\n\n".encode()], requests)
+
+    response = _chat(client)
+
+    assert response.content == "Όλη η απάντηση"
+    assert [call.name for call in response.tool_calls] == ["fs_read"]
+    assert response.raw["finish_reason"] == finish_reason
+    assert len(requests) == 1
+
+
+# --- a server that answers with JSON instead of a stream --------------------------
+
+
+def _json_client(bodies: list[dict], requests: list[httpx.Request]) -> OpenAICompatClient:
+    client = _client([], requests)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=bodies[min(len(requests), len(bodies)) - 1])
+
+    client._transport = httpx.MockTransport(handler)
+    return client
+
+
+def test_a_whole_json_reply_to_a_streaming_request_is_shown_once() -> None:
+    requests: list[httpx.Request] = []
+    shown: list[str] = []
+    body = {"choices": [{"message": {"content": "Γεια σου"}, "finish_reason": "stop"}]}
+
+    response = _json_client([body], requests).chat(
+        messages=[{"role": "user", "content": "Γεια"}], stream=True, on_text_delta=shown.append
+    )
+
+    assert response.content == "Γεια σου"
+    assert shown == ["Γεια σου"]
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_an_error_in_a_json_body_with_status_200_keeps_its_cause(stream: bool) -> None:
+    requests: list[httpx.Request] = []
+    busy = {"error": {"code": 503, "message": "Μοντέλο κατειλημμένο"}}
+    reply = {"choices": [{"message": {"content": "ok"}}]}
+    client = _json_client([busy, reply], requests)
+    messages = [{"role": "user", "content": "Γεια"}]
+    assert client.chat(messages=messages, stream=stream).content == "ok"
+    assert len(requests) == 2
+
+    refused = {"error": {"code": 404, "message": "Δεν υπάρχει τέτοιο μοντέλο"}}
+    client = _json_client([refused], requests)
+    with pytest.raises(LLMError, match="LLM error 404: .*Δεν υπάρχει τέτοιο μοντέλο"):
+        client.chat(messages=messages, stream=stream)
+
+
 # --- a secret inside a streamed chunk --------------------------------------------
 
 _PLANTED_KEY = "sk-plantedStream7Qm4Zr9Xw2Lp8Kd3Vn6Ht1Bc5"

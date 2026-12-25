@@ -692,8 +692,9 @@ def built_in_subagents(
             name="visual-designer",
             description=(
                 "Use this to create production raster assets such as illustrations, "
-                "textures, hero art, or transparent cutouts through the configured image "
-                "provider. It can read repository context and generate new image files, but "
+                "textures, hero art, or transparent cutouts, or to change an existing picture into "
+                "a new file, through the configured image provider. It can read repository context "
+                "and write new image files, but "
                 "cannot edit source code or overwrite existing assets. This agent is available "
                 "only when `image_generation.enabled=true`. In `task`, provide intended use, "
                 "style/brand references, subject and composition, dimensions/aspect ratio, "
@@ -733,6 +734,9 @@ def built_in_subagents(
                 "camera/perspective when relevant, hierarchy, palette, lighting, material, style, "
                 "background, negative constraints, safe margins, and exclusion of unwanted text "
                 "or logos. Do not rely on vague adjectives alone.\n"
+                "- To change an existing picture, give its path to image_generate as source_path "
+                "and say in the prompt what to change and what to keep. The result is a new file; "
+                "the picture itself stays as it is.\n"
                 "- Choose a new repo-root-relative output path that follows the existing asset "
                 "convention. Never overwrite a file. Prefer one image; request variants only when "
                 "the brief asks for them or comparison materially improves the decision.\n"

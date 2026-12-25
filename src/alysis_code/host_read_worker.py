@@ -49,6 +49,7 @@ FILESYSTEM_ONLY_TOOLS = frozenset(
         "fs_copy",
         "fs_delete",
         "fs_mkdir",
+        "fs_settle",
     }
 )
 
@@ -93,6 +94,7 @@ WRITE_TOOLS = frozenset(
         "fs_delete",
         "fs_mkdir",
         "image_create_bytes",
+        "fs_settle",
     }
 )
 
@@ -123,6 +125,10 @@ def execute_write(name: str, arguments: dict[str, Any], root: Path) -> dict[str,
         containing_root(root, target)
         _atomic_create_bytes(target, base64.b64decode(args["payload"], validate=True))
         return {"created": True}
+    if name == "fs_settle":
+        from .interrupted_writes import settle
+
+        return settle(root=root, **args)
     for key in ("precondition", "source_precondition", "destination_precondition"):
         if key in args:
             args[key] = FilePrecondition(**args[key])
@@ -161,8 +167,11 @@ def execute(name: str, arguments: dict[str, Any], root: Path) -> dict[str, Any]:
     # keywords or a caller-supplied host root into a reader.
     accepted = set(inspect.signature(function).parameters) - {"root"}
     supplied = {key: value for key, value in arguments.items() if key != "path_base"}
-    if set(supplied) - accepted:
-        raise ValueError("Unsupported contained read argument")
+    if unknown := sorted(map(str, set(supplied) - accepted)):
+        raise ValueError(
+            f"Unsupported argument: {', '.join(unknown)}. "
+            f"{name} accepts: {', '.join(sorted(accepted))}"
+        )
     return function(root=root, **supplied)
 
 
@@ -241,13 +250,22 @@ def main() -> int:
 
                 from . import committed_edits
                 from .host_file_handles import windows_workspace_paths
+                from .interrupted_writes import operation_of_packet
+                from .tools.fs import file_operation
 
+                operation = (
+                    operation_of_packet(Path(sys.argv[2]).name) if len(sys.argv) == 4 else None
+                )
                 observe = (
                     committed_edits.observe(root, receipts.append)
                     if request["tool"] in committed_edits.TRACKED_WORKER_TOOLS
                     else nullcontext()
                 )
-                with observe, windows_workspace_paths(root, additional=allowed_roots(root)[1:]):
+                with (
+                    observe,
+                    file_operation(operation),
+                    windows_workspace_paths(root, additional=allowed_roots(root)[1:]),
+                ):
                     result = execute_write(request["tool"], request["arguments"], root)
             else:
                 result = execute(request["tool"], request["arguments"], root)

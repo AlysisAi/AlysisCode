@@ -16,16 +16,21 @@ from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
 from docx import Document
+from docx.enum.table import WD_TABLE_DIRECTION
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor, Twips
+from docx.text.run import Run
 from lxml import etree
 
-from . import charts
+from . import charts, word_structure
+from .digests import require_digest
 from .source_links import source_url
-from .word_links import HYPERLINK_REL, paragraph_sources
+from .text_direction import right_to_left
+from .word_links import HYPERLINK_REL, RUN_CHARACTERS, paragraph_sources
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 NS = {"w": W}
 CHART_TYPE = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml"
 DOC_PART = "word/document.xml"
@@ -69,6 +74,7 @@ GUIDE = {
             }
         ],
     },
+    "add_or_remove": word_structure.GUIDE,
     "limits": [
         "Create: 1-200 blocks; heading levels 1-9; tables 1-200 rows and 1-8 columns; charts as in chart.",
         "The optional title is inserted as the first paragraph.",
@@ -77,7 +83,7 @@ GUIDE = {
         "or mailto URL. Use labels and URLs observed in the supplied material. Inspect lists "
         "each supported external source with its visible label.",
         "Inspect: main-body/table paragraphs only; headers, footers, notes and images are not extracted. Charts are listed with their kind, title and series.",
-        "Edit: 1-100 inline replacements, one per editable paragraph, each find occurs exactly once.",
+        "Edit: 1-100 changes: inline replacements, one per editable paragraph, each find occurring exactly once, and paragraphs or table rows to add or remove (add_or_remove).",
         "Edits require both source and paragraph SHA-256; unsupported complex selections fail.",
         "Replacement inherits formatting at the match start; pagination can change.",
         "DOCX only; no macros, embedded files other than chart data, active controls, signatures or external links other than hyperlinks.",
@@ -107,7 +113,10 @@ def _object(value: object, allowed: set[str], name: str) -> dict:
     if not isinstance(value, dict):
         raise ValueError(f"{name} must be an object")
     if value.keys() - allowed:
-        raise ValueError(f"Unsupported {name} fields: {', '.join(sorted(value.keys() - allowed))}")
+        raise ValueError(
+            f"Unsupported {name} fields: {', '.join(sorted(value.keys() - allowed))}. "
+            f"Allowed: {', '.join(sorted(allowed))}"
+        )
     return value
 
 
@@ -259,26 +268,17 @@ def _charts(parts: dict[str, bytes], root, paragraphs: list) -> list[dict]:
 
 
 def _paragraphs(root) -> list:
-    paragraphs = root.xpath("/w:document/w:body//w:p", namespaces=NS)
+    # Word saves a text box twice: as it is, and as a fallback for programs from before 2010.
+    paragraphs = root.xpath(
+        "/w:document/w:body//w:p[not(ancestor::mc:Fallback)]", namespaces={**NS, "mc": MC}
+    )
     if len(paragraphs) > MAX_PARAGRAPHS:
         raise ValueError("DOCX exceeds 10000 main-body paragraphs")
     return paragraphs
 
 
 def _paragraph_text(paragraph) -> str:
-    values = []
-    for node in paragraph.iter():
-        # Do not duplicate text from a nested text-box paragraph in its parent.
-        parent = next((p for p in node.iterancestors() if p.tag == qn("w:p")), None)
-        if parent is not paragraph:
-            continue
-        if node.tag == qn("w:t"):
-            values.append(node.text or "")
-        elif node.tag == qn("w:tab"):
-            values.append("\t")
-        elif node.tag in (qn("w:br"), qn("w:cr")):
-            values.append("\n")
-    return "".join(values)
+    return paragraph_sources(paragraph, {})[0]
 
 
 def _document_edit_restriction(parts: dict, root) -> str | None:
@@ -295,7 +295,37 @@ def _document_edit_restriction(parts: dict, root) -> str | None:
     return None
 
 
-def _plain_nodes(paragraph) -> list:
+# Notes Word leaves for itself while a person works: where a spelling or grammar mark starts and
+# ends, and where a page last broke. They hold no content, and Word makes them again.
+PROOFING_MARKS = {qn("w:proofErr"), qn("w:lastRenderedPageBreak")}
+
+
+def _require_text(original: str, digest: object, locator: str) -> None:
+    require_digest(
+        digest,
+        _digest(original.encode("utf-8")),
+        f"expected_text_sha256 of {locator}",
+        f"Stale selection: {locator} differs from its expected_text_sha256",
+    )
+
+
+def _paragraph_index(locator: str, count: int) -> int:
+    if not re.fullmatch(r"paragraph:[1-9][0-9]*", locator):
+        raise ValueError("An edit must identify a one-based paragraph:N locator")
+    index = int(locator[10:]) - 1
+    if index >= count:
+        raise ValueError("Selected paragraph is unavailable")
+    return index
+
+
+def _inline_text(value: object) -> str:
+    text = _text(value, "text", empty=True)
+    if any(char in text for char in "\r\n\t"):
+        raise ValueError("Each new paragraph or cell takes one line of text; list the paragraphs")
+    return text
+
+
+def _plain_ancestors(paragraph) -> None:
     for ancestor in paragraph.iterancestors():
         if ancestor.tag not in {
             qn("w:document"),
@@ -305,39 +335,72 @@ def _plain_nodes(paragraph) -> list:
             qn("w:tc"),
         }:
             raise ValueError("Selected paragraph is inside unsupported complex content")
-    nodes = []
-    for child in paragraph:
-        if child.tag == qn("w:pPr"):
-            continue
-        if child.tag != qn("w:r"):
-            raise ValueError("Selected paragraph has complex content")
-        for node in child:
-            if node.tag == qn("w:rPr"):
+
+
+# Marks inside a paragraph that hold no text: the ends of bookmarks (every heading a table of
+# contents lists has them) and of commented or restricted passages.
+_ANCHORS = {
+    qn(f"w:{name}")
+    for name in (
+        *("bookmarkStart", "bookmarkEnd", "commentRangeStart", "commentRangeEnd"),
+        *("permStart", "permEnd"),
+    )
+}
+
+
+def _text_nodes(paragraph) -> list[tuple[object, str]]:
+    """The paragraph's text in order: each text element with what it holds, and what stands for a
+    character (a tab, a line break) or a note without an element whose text could be changed."""
+    _plain_ancestors(paragraph)
+    nodes: list[tuple[object, str]] = []
+
+    def read_run(run) -> None:
+        for node in run:
+            if node.tag in PROOFING_MARKS or node.tag == qn("w:rPr"):
                 continue
-            if node.tag != qn("w:t"):
+            if node.tag == qn("w:t"):
+                nodes.append((node, node.text or ""))
+            elif node.tag in RUN_CHARACTERS:
+                nodes.append((None, RUN_CHARACTERS[node.tag]))
+            elif node.tag != qn("w:commentReference"):
                 raise ValueError("Selected paragraph has non-text run content")
-            nodes.append(node)
+
+    for child in paragraph:
+        if child.tag in PROOFING_MARKS or child.tag in _ANCHORS or child.tag == qn("w:pPr"):
+            continue
+        if child.tag == qn("w:r"):
+            read_run(child)
+        elif child.tag == qn("w:hyperlink") and all(run.tag == qn("w:r") for run in child):
+            for run in child:
+                read_run(run)
+        else:
+            raise ValueError("Selected paragraph has complex content")
+    if "".join(text for _, text in nodes) != _paragraph_text(paragraph):
+        raise ValueError("Selected paragraph has complex content")
     return nodes
+
+
+def _link_targets(parts: dict) -> dict[str, str]:
+    rels = parts.get("word/_rels/document.xml.rels")
+    if not rels:
+        return {}
+    return {
+        rel.get("Id"): rel.get("Target")
+        for rel in _xml(rels)
+        if rel.get("Type") == HYPERLINK_REL and rel.get("TargetMode") == "External"
+    }
 
 
 def _metadata(data: bytes, parts: dict | None = None) -> dict:
     parts = _parts(data) if parts is None else parts
     root = _xml(parts[DOC_PART])
     restriction = _document_edit_restriction(parts, root)
-    rels = parts.get("word/_rels/document.xml.rels")
-    targets = (
-        {
-            rel.get("Id"): rel.get("Target")
-            for rel in _xml(rels)
-            if rel.get("Type") == HYPERLINK_REL and rel.get("TargetMode") == "External"
-        }
-        if rels
-        else {}
-    )
+    targets = _link_targets(parts)
     records = []
     characters = 0
     url_characters = 0
     paragraphs = _paragraphs(root)
+    places = word_structure.TablePlaces(paragraphs)
     for index, paragraph in enumerate(paragraphs, 1):
         text = _paragraph_text(paragraph)
         links = []
@@ -354,7 +417,7 @@ def _metadata(data: bytes, parts: dict | None = None) -> dict:
         reason = restriction
         if reason is None:
             try:
-                _plain_nodes(paragraph)
+                _text_nodes(paragraph)
             except ValueError as error:
                 reason = str(error)
         records.append(
@@ -364,6 +427,7 @@ def _metadata(data: bytes, parts: dict | None = None) -> dict:
                 "text_sha256": _digest(text.encode("utf-8")),
                 "editable": reason is None,
                 "edit_restriction": reason,
+                **({"in_table": place} if (place := places.cell(paragraph)) else {}),
                 **({"links": links} if links else {}),
             }
         )
@@ -597,6 +661,39 @@ def add_table(document, texts: list[list[str]]):
     return table
 
 
+def set_text_direction(document) -> None:
+    """Mark right-to-left paragraphs and tables of a new document, which Word does not infer.
+
+    Without the marks their sentences are laid out from the left, with punctuation, brackets and
+    words of another script in the wrong places.
+    """
+
+    def mark(paragraph, default: bool = False) -> None:
+        text = _paragraph_text(paragraph._p)
+        direction = right_to_left(text)
+        if not (default if direction is None else direction):
+            return
+        paragraph._p.get_or_add_pPr().append(OxmlElement("w:bidi"))
+        for element in paragraph._p.iter(qn("w:r")):
+            run = Run(element, paragraph)
+            if right_to_left(run.text) is False and not any(map(right_to_left, run.text)):
+                continue  # A name or address in a left-to-right script.
+            run.font.rtl = True
+            # Word gives right-to-left text its own bold and size settings.
+            if run.font.bold:
+                run.font.cs_bold = True
+
+    for paragraph in document.paragraphs:
+        mark(paragraph)
+    for table in document.tables:
+        cells = [paragraph for cell in table._cells for paragraph in cell.paragraphs]
+        direction = bool(right_to_left("".join(paragraph.text for paragraph in cells)))
+        if direction:
+            table.table_direction = WD_TABLE_DIRECTION.RTL
+        for paragraph in cells:
+            mark(paragraph, direction)
+
+
 def create(spec: dict, output: Path, workspace: Path) -> dict:
     """Create an editable, text-led DOCX at a new staged output path."""
     _spec(spec, {"title", "blocks"})
@@ -681,8 +778,17 @@ def create(spec: dict, output: Path, workspace: Path) -> dict:
     section.left_margin = section.right_margin = Inches(0.85)
     for name in ("Normal", "Title", *(f"Heading {i}" for i in range(1, 10))):
         document.styles[name].font.name = "Arial"
+        fonts = document.styles[name].element.rPr.rFonts
+        for theme_font in ("w:asciiTheme", "w:hAnsiTheme"):
+            # A theme font takes precedence over the named one, and the theme's is Calibri.
+            fonts.attrib.pop(qn(theme_font), None)
         document.styles[name].font.color.rgb = RGBColor(0, 0, 0)
-    document.styles["Normal"].font.size = Pt(10.5)
+    normal = document.styles["Normal"]
+    normal.font.size = Pt(10.5)
+    # Right-to-left text has its own size setting; left out, it would be 11 pt.
+    complex_size = OxmlElement("w:szCs")
+    complex_size.set(qn("w:val"), "21")
+    normal.element.rPr.find(qn("w:sz")).addnext(complex_size)
     document.styles["Normal"].paragraph_format.space_after = Pt(8)
     if title:
         document.add_paragraph(title, "Title")
@@ -709,6 +815,7 @@ def create(spec: dict, output: Path, workspace: Path) -> dict:
                     if row_index == 0:
                         for run in cell.paragraphs[0].runs:
                             run.bold = True
+    set_text_direction(document)
     stream = BytesIO()
     document.save(stream)
     data = stream.getvalue()
@@ -722,8 +829,12 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
     """Apply guarded inline edits while retaining all other package-part bytes."""
     _spec(spec, {"expected_source_sha256", "edits"})
     data = _read(source)
-    if spec.get("expected_source_sha256") != _digest(data):
-        raise ValueError("Stale source: expected_source_sha256 must match the inspected DOCX")
+    require_digest(
+        spec.get("expected_source_sha256"),
+        _digest(data),
+        "expected_source_sha256",
+        "Stale source: expected_source_sha256 must match the inspected DOCX",
+    )
     before = _parts(data)
     root = _xml(before[DOC_PART])
     restriction = _document_edit_restriction(before, root)
@@ -736,42 +847,83 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
     seen = set()
     changed = []
     expected_texts = {}
+    link_targets = _link_targets(before)
+    links_kept = []
+    structure = []
     for selection in edits:
+        action = next(
+            (a for a in word_structure.ACTIONS if isinstance(selection, dict) and a in selection),
+            None,
+        )
+        if action:
+            extra = {"insert_row_after": {"cells"}, "remove": set(), "remove_row": set()}
+            _object(
+                selection,
+                {action, "expected_text_sha256"} | extra.get(action, {"text", "like"}),
+                "edit",
+            )
+            structure.append((action, selection))
+            continue
         _object(selection, {"locator", "expected_text_sha256", "find", "replace"}, "edit")
         locator = _text(selection.get("locator"), "locator", limit=80)
-        if not re.fullmatch(r"paragraph:[1-9][0-9]*", locator):
-            raise ValueError("An edit must identify a one-based paragraph:N locator")
+        index = _paragraph_index(locator, len(paragraphs))
         if locator in seen:
             raise ValueError("Use one edit per paragraph in a revision")
         seen.add(locator)
-        index = int(locator[10:]) - 1
-        if index >= len(paragraphs):
-            raise ValueError("Selected paragraph is unavailable")
-        nodes = _plain_nodes(paragraphs[index])
-        original = "".join(node.text or "" for node in nodes)
-        if selection.get("expected_text_sha256") != _digest(original.encode("utf-8")):
-            raise ValueError("Stale selection: paragraph differs from its expected_text_sha256")
+        nodes = _text_nodes(paragraphs[index])
+        original = "".join(text for _, text in nodes)
+        _require_text(original, selection.get("expected_text_sha256"), locator)
         find = _text(selection.get("find"), "find")
         replacement = _text(selection.get("replace"), "replace", empty=True)
         if any(char in replacement for char in "\r\n\t"):
             raise ValueError("Edits support inline text replacements only")
         if original.count(find) != 1:
             raise ValueError("Find text must match exactly once in the selected paragraph")
+        links = paragraph_sources(paragraphs[index], link_targets)[1]
         start = original.index(find)
         end = start + len(find)
         position = 0
-        for node in nodes:
-            value = node.text or ""
+        for node, value in nodes:
             next_position = position + len(value)
             if position < end and next_position > start:
+                if node is None:
+                    raise ValueError(
+                        "The text to replace runs across a tab or line break; replace the text "
+                        "on each side of it"
+                    )
                 prefix = value[: max(0, start - position)]
                 suffix = value[max(0, end - position) :]
                 insert = replacement if position <= start < next_position else ""
                 node.text = prefix + insert + suffix
                 node.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
             position = next_position
+        links_kept += [
+            {"locator": locator, "replaced": original[ref.start : ref.end], "url": ref.url}
+            for ref in links
+            if ref.start < end and start < ref.end
+        ]
         changed.append(locator)
         expected_texts[locator] = original[:start] + replacement + original[end:]
+    structure_changes = []
+    # What the saved document must hold: every paragraph that isn't new exactly as it was.
+    kept = {id(paragraph): f"paragraph:{n}" for n, paragraph in enumerate(paragraphs, 1)}
+    if structure:
+        source_paragraphs = _paragraphs(_xml(before[DOC_PART]))
+
+        def paragraph_at(locator: object, digest: object):
+            index = _paragraph_index(_text(locator, "locator", limit=80), len(paragraphs))
+            _plain_ancestors(paragraphs[index])
+            original = _paragraph_text(source_paragraphs[index])
+            if digest is not None:
+                _require_text(original, digest, locator)
+            return paragraphs[index]
+
+        if any("expected_text_sha256" not in change for _, change in structure):
+            raise ValueError("Each edit needs the paragraph's expected_text_sha256")
+        structure_changes = word_structure.apply(
+            structure, paragraph_at, _inline_text, lambda: _paragraphs(root)
+        )
+    planned = _paragraphs(root)
     updated_xml = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
     stream = BytesIO()
     with ZipFile(BytesIO(data)) as original, ZipFile(stream, "w") as revised:
@@ -786,15 +938,21 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
         after[name] != value for name, value in before.items() if name != DOC_PART
     ):
         raise ValueError("Preservation failed: an unrelated package part changed")
-    old_paragraphs = _paragraphs(_xml(before[DOC_PART]))
     new_paragraphs = _paragraphs(_xml(after[DOC_PART]))
-    if len(old_paragraphs) != len(new_paragraphs):
+    if len(planned) != len(new_paragraphs):
         raise ValueError("Preservation failed: paragraph count changed")
-    for index, (old, new) in enumerate(zip(old_paragraphs, new_paragraphs, strict=True), 1):
-        locator = f"paragraph:{index}"
-        if locator not in seen and etree.tostring(old) != etree.tostring(new):
+    old_xml = {
+        f"paragraph:{index}": etree.tostring(paragraph)
+        for index, paragraph in enumerate(_paragraphs(_xml(before[DOC_PART])), 1)
+    }
+    for plan, new in zip(planned, new_paragraphs, strict=True):
+        locator = kept.get(id(plan))
+        if locator is None:
+            if _paragraph_text(new) != _paragraph_text(plan):
+                raise ValueError("Edit verification failed: a new paragraph's text differs")
+        elif locator not in seen and etree.tostring(new) != old_xml[locator]:
             raise ValueError("Preservation failed: an unrelated paragraph changed")
-        if locator in seen and _paragraph_text(new) != expected_texts[locator]:
+        elif locator in seen and _paragraph_text(new) != expected_texts[locator]:
             raise ValueError(
                 "Edit verification failed: resulting text differs from the requested edit"
             )
@@ -808,10 +966,20 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
         "output_sha256": result["source_sha256"],
         "preservation": {
             "changed_paragraphs": changed,
+            **({"added_or_removed": structure_changes} if structure_changes else {}),
             "unchanged_package_parts": len(before) - 1,
             "package_parts_preserved": True,
             "unrelated_paragraphs_preserved": True,
             "replacement_formatting": "inherits the formatting at the match start",
             "pagination": "not_verified",
         },
+        **(
+            {
+                "link_addresses_unchanged": links_kept,
+                "link_note": "Only the words of these links changed; each still opens the address "
+                "shown. If the address should change too, this edit can't do it: tell the person.",
+            }
+            if links_kept
+            else {}
+        ),
     }

@@ -9,7 +9,7 @@ from typing import Any
 
 import typer
 
-from ...local_memory import MemoryStore, validate_scope
+from ...local_memory import MemoryChangedError, MemoryStore, validate_scope
 
 memory_app = typer.Typer(help="Manage local general memory shared with the desktop app.")
 
@@ -48,7 +48,10 @@ def emit(value: dict[str, Any]) -> None:
     try:
         typer.echo(json.dumps(memory_request(value), ensure_ascii=False))
     except (ValueError, OSError, sqlite3.Error) as exc:
-        typer.echo(json.dumps({"error": str(exc)}, ensure_ascii=False), err=True)
+        failure = {"error": str(exc)}
+        if isinstance(exc, MemoryChangedError):
+            failure["code"] = exc.code
+        typer.echo(json.dumps(failure, ensure_ascii=False), err=True)
         raise typer.Exit(1) from exc
 
 

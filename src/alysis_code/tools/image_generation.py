@@ -7,7 +7,6 @@ import io
 import ipaddress
 import os
 import socket
-import tempfile
 import time
 from collections.abc import Callable
 from contextlib import suppress
@@ -21,9 +20,11 @@ import httpx
 from ..branding import env_get
 from ..config import IMAGE_QUALITIES, AppConfig, ImageGenerationConfig
 from ..error_text import sanitize_error_summary
-from ..host_file_handles import guard_host_mutation, mkdir_host_path, rename_host_file_no_replace
+from ..host_file_handles import open_host_file_read
 from ..http_env import EnvProxyClient
+from ..llm.managed_gateway_tls import managed_pictures_trust
 from ..profiles import get_active_profile, resolve_effective_base_url
+from ..project_folders import containing_root
 
 _OUTPUT_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 # The sizes the image request takes: square, landscape and portrait, or the provider's choice.
@@ -232,12 +233,14 @@ def generate_images(
         count * (((settings.max_image_bytes + 2) // 3) * 4) + 1_000_000,
         160_000_000,
     )
+    trust = managed_pictures_trust(endpoint) if transport is None else None
     started = time.perf_counter()
     try:
         with EnvProxyClient(
             timeout=httpx.Timeout(effective_timeout),
             follow_redirects=False,
             transport=transport,
+            **({"verify": trust.context} if trust is not None else {}),
         ) as client:
             with client.stream("POST", endpoint, headers=headers, **body) as streamed:
                 response = _bounded_response(
@@ -421,6 +424,20 @@ def _images_endpoint(base_url: str, operation: str = "generations") -> str:
             clean = clean[: -len(named)]
             break
     return f"{clean}/images/{operation}"
+
+
+def read_source_image(root: Path, path: str, *, max_bytes: int) -> bytes:
+    """A workspace picture's bytes for an edit request; generate_images checks what they hold."""
+    target = (root / path).resolve()
+    try:
+        containing_root(root, target)
+        with open_host_file_read(target) as file:
+            data = file.read(max_bytes + 1)
+    except (OSError, ValueError) as exc:
+        raise ImageGenerationError(f"{path} couldn't be read") from exc
+    if len(data) > max_bytes:
+        raise ImageGenerationError(f"{path} is larger than {max_bytes} bytes")
+    return data
 
 
 def _source_image(data: bytes, *, max_bytes: int, max_pixels: int) -> tuple[str, str, bytes]:
@@ -667,24 +684,12 @@ def _normalize_and_validate_image(
 
 
 def _atomic_create_bytes(path: Path, payload: bytes) -> None:
-    guard_host_mutation(path)
-    mkdir_host_path(path.parent)
-    fd, temp_name = tempfile.mkstemp(
-        dir=path.parent,
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-    )
-    temp_path = Path(temp_name)
+    from .fs import _publish_regular_file_no_replace, _stage_bytes_sibling
+
+    temp_path = _stage_bytes_sibling(path, payload, mode=None)
     try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
         try:
-            if os.name == "nt":
-                rename_host_file_no_replace(temp_path, path)
-            else:
-                os.link(temp_path, path)
+            _publish_regular_file_no_replace(temp_path, path)
         except FileExistsError as exc:
             raise ImageGenerationError(
                 f"Refusing to overwrite existing image file: {path.name}"
@@ -693,8 +698,8 @@ def _atomic_create_bytes(path: Path, payload: bytes) -> None:
             if os.name == "nt":
                 # A denied guarded rename must not reopen a rejected pathname.
                 raise
-            # Filesystems without hard-link support still get an exclusive,
-            # fully-written target. The fallback never overwrites an existing path.
+            # Filesystems with neither hard links nor a rename that can't replace
+            # still get an exclusive, fully-written target. The fallback never overwrites an existing path.
             try:
                 target_fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
             except FileExistsError as exc:

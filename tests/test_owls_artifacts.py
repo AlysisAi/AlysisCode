@@ -655,6 +655,16 @@ def test_payment_checks_do_not_split_or_truncate_identifiers():
         owls_artifacts.safe_content(text + " 備考4111\u202f1111\u202f1111\u202f1111完了")
 
 
+def test_word_right_to_left_text_and_table_are_laid_out_from_the_right(tmp_path):
+    from docx import Document
+
+    text = "التقرير (2026).\n\n**البند** | القيمة\n---|---\nشاي | 10\n\nEnglish."
+    artifact = create_output(tmp_path, "owl", {"name": "t.docx", "summary": "x", "text": text})
+    xml = Document(tmp_path / artifact["path"])._element.xml
+    assert xml.count("<w:bidi/>") == 5
+    assert xml.count("<w:bidiVisual/>") == 1
+
+
 def chart_book(charts, *, extra_sheet=None, chart_sheet="Ventas"):
     sheets = [
         {

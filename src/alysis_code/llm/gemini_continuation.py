@@ -14,7 +14,7 @@ from .error_metadata import apply_provider_error_metadata, stream_error_status
 from .gemini_generate_content import GeminiGenerateContentClient, error_body_text
 from .http_cancellation import cancellable_httpx_request, raise_if_cancelled
 from .rate_limit_metadata import provider_error_detail
-from .streaming import SSEFrame, iter_sse_frames
+from .streaming import SSEFrame, iter_response_lines, iter_sse_frames
 from .types import LLMError
 
 # A 1 Mi-token window needs 103 hosted slices of 10,240. Allow shorter
@@ -41,7 +41,7 @@ def _frames(response: httpx.Response, stream: bool) -> Iterator[tuple[SSEFrame, 
             ),
         )
         return
-    for frame in iter_sse_frames(response.iter_lines()):
+    for frame in iter_sse_frames(iter_response_lines(response)):
         yield (
             frame,
             (

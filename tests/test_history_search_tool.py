@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -202,3 +203,54 @@ def test_history_search_rejects_unscoped_root_and_symlink_escape(tmp_path: Path)
         include_memory=False,
     )
     assert escaped["matches"] == []
+
+
+def _history_line(index: int, text: str) -> str:
+    return json.dumps(
+        {"idx": index, "message": {"role": "user", "content": text}}, ensure_ascii=False
+    )
+
+
+@pytest.mark.parametrize(
+    ("pattern", "said"),
+    [
+        ("order number", "the order number is QX-771"),
+        ("αριθμός παραγγελίας", "ο αριθμός παραγγελίας είναι QX-771"),
+        ("订单号", "订单号是 QX-771"),
+    ],
+)
+def test_history_search_shows_the_match_inside_a_long_message(
+    tmp_path: Path, pattern: str, said: str
+) -> None:
+    lines = [_history_line(0, "kept " * 60_000), _history_line(1, "α " * 900 + said + " β" * 900)]
+    _write(
+        tmp_path / ".alysis" / "sessions" / "s1" / "history" / "chunk_0001.jsonl", "\n".join(lines)
+    )
+    result = history_search(root=tmp_path, session_id="s1", pattern=pattern)
+    (match,) = result["matches"]
+    assert said in match["text"]
+    assert match["line"] == 2
+    assert len(match["text"]) <= 260
+    assert result["truncated"] is False
+
+
+def test_history_search_finds_composed_and_decomposed_text(tmp_path: Path) -> None:
+    import unicodedata
+
+    path = tmp_path / ".alysis" / "sessions" / "s1" / "history" / "chunk_0001.jsonl"
+    word = "résumé κωδικός"
+    for stored, asked in (("NFC", "NFD"), ("NFD", "NFC")):
+        _write(path, _history_line(0, unicodedata.normalize(stored, word)))
+        pattern = unicodedata.normalize(asked, word)
+        assert len(history_search(root=tmp_path, session_id="s1", pattern=pattern)["matches"]) == 1
+
+
+def test_history_search_masks_a_secret_whose_name_is_outside_the_snippet(tmp_path: Path) -> None:
+    secret = "aB3" * 100
+    _write(
+        tmp_path / ".alysis" / "sessions" / "s1" / "history" / "chunk_0001.jsonl",
+        _history_line(0, f"api_key={secret} and the marker follows"),
+    )
+    result = history_search(root=tmp_path, session_id="s1", pattern="marker")
+    assert "marker" in result["matches"][0]["text"]
+    assert "aB3aB3" not in json.dumps(result)

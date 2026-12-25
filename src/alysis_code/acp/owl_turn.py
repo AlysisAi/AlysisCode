@@ -717,7 +717,9 @@ class OwlTurnStream:
             if self.guarded:
                 summary = self.checked_text(summary)
             self.artifacts.append(str(artifact["artifactId"]))
+            self.making_file = True
             if artifact.get("kind") == "image":
+                # The picture itself is there to see, whichever step handed it over.
                 self.unverified_other_tools = {
                     step_id: name
                     for step_id, name in self.unverified_other_tools.items()
@@ -1023,7 +1025,7 @@ class OwlTurnStream:
                         and (
                             failure.cause == ErrorCause.TOOL_FAILED
                             or failure.cause == ErrorCause.FILE_FAILED
-                            and failure.step.name in FILE_CHANGE_TOOLS
+                            and failure.step.name in {*FILE_CHANGE_TOOLS, CREATE_TOOL}
                         )
                         # Seeing the headings is not evidence that grouping
                         # succeeded. Wait for a corrected read or calculation.
@@ -1191,6 +1193,20 @@ class OwlTurnStream:
             return
         if self.making_file and not denied:
             self.end_answer()
+            if (
+                self.file_failures
+                and self.guarded
+                and status == "completed"
+                and result in (None, TaskOutcome.VERIFIED_SUCCESS, TaskOutcome.COMPLETED_UNVERIFIED)
+                and self.answer_follows()
+                and not self.unverified_other_tools
+                and all(failure.nothing_done for failure in self.failed_steps.values())
+            ):
+                # Nothing was saved for these, and the owl's answer was read against that
+                # (agent/owl_outcome_check.py): it says what went wrong better than a card can.
+                self.file_failures.clear()
+                self.making_file = bool(self.artifacts)
+                self.work_needs_verification = self.making_file
             if self.file_failures:
                 if not self.artifacts and self.has_confirmed_actions:
                     self.fail(ErrorCause.FILE_FAILED, uncertain=bool(self.unverified_other_tools))

@@ -300,3 +300,21 @@ def test_exhaustion_is_bounded_and_recoverable(monkeypatch):
     result = ddgs_search(query="news")
     assert result["sources"] == [] and result["recoverable"]
     assert client.text.call_count == 4
+
+
+@pytest.mark.parametrize("query", ["news", "τελευταία νέα", "速報"])
+def test_a_search_that_reached_no_site_is_not_reported_as_no_results(monkeypatch, query):
+    from ddgs.exceptions import DDGSException
+
+    from alysis_code.tools.web_search_ddgs import DdgsUnreachableError
+
+    unreachable = DDGSException(ConnectionError("tunnel error"))
+    _scripted_backends(monkeypatch, [unreachable] * 4)
+    with pytest.raises(DdgsUnreachableError, match="did not run"):
+        ddgs_search(query=query)
+
+    # One site that answered without hits makes it a real search again.
+    _scripted_backends(
+        monkeypatch, [unreachable, DDGSException("No results found."), unreachable, unreachable]
+    )
+    assert ddgs_search(query=query)["sources"] == []

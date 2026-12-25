@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 
@@ -116,5 +117,109 @@ def test_the_real_windows_code_page_is_used() -> None:
     import ctypes
 
     kernel32 = ctypes.windll.kernel32
-    expected = kernel32.GetConsoleOutputCP() or kernel32.GetOEMCP()
+    expected = kernel32.GetConsoleOutputCP()
+    if expected in (0, 65001):
+        expected = kernel32.GetOEMCP()
     assert ct.legacy_output_encoding() == ct.codecs.lookup(f"cp{expected}").name
+
+
+class _Console:
+    """The console functions of Windows, for a console with this code page."""
+
+    def __init__(self, page: int, window: int = 0) -> None:
+        self.output = self.input = page
+        self.window = window
+
+    def GetConsoleWindow(self) -> int:  # noqa: N802
+        return self.window
+
+    def GetConsoleOutputCP(self) -> int:  # noqa: N802
+        return self.output
+
+    def SetConsoleOutputCP(self, page: int) -> int:  # noqa: N802
+        self.output = page
+        return 1
+
+    def SetConsoleCP(self, page: int) -> int:  # noqa: N802
+        self.input = page
+        return 1
+
+
+@pytest.mark.parametrize(
+    ("page", "window", "after"),
+    [
+        (437, 0, 65001),
+        (936, 0, 65001),
+        (65001, 0, 65001),
+        (737, 1, 737),  # a person's own terminal would stay changed
+        (0, 0, 0),  # no console
+    ],
+)
+def test_a_hidden_console_is_switched_before_a_command(monkeypatch, page, window, after) -> None:
+    console = _Console(page, window)
+    monkeypatch.setattr(ct, "_console_api", lambda: console)
+    ct.use_utf8_console()
+    assert (console.output, console.input) == (after, after)
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_every_command_starts_in_a_switched_console(tmp_path, monkeypatch, background) -> None:
+    from alysis_code.background_runner import HostBackgroundRunner
+    from alysis_code.sandbox_runner import HostShellRunner
+
+    console = _Console(437)
+    monkeypatch.setattr(ct, "_console_api", lambda: console)
+    for _ in range(2):
+        if background:
+            started = HostBackgroundRunner().start(root=tmp_path, cwd=tmp_path, cmd="exit 7")
+            started.popen.communicate(timeout=60)
+            code = started.popen.returncode
+        else:
+            code = (
+                HostShellRunner()
+                .run(root=tmp_path, cwd=tmp_path, cmd="exit 7", timeout_s=60)
+                .returncode
+            )
+        assert code == 7 and console.output == 65001
+        console.output = 850  # as after a command that ran chcp itself
+
+
+_NAME = "παλιό 旧文件 старый.txt"
+_IN_A_HIDDEN_CONSOLE = """
+import json, sys
+from pathlib import Path
+from alysis_code.background_runner import HostBackgroundRunner
+from alysis_code.command_text import decode_command_output
+from alysis_code.sandbox_runner import HostShellRunner
+folder = Path(sys.argv[1])
+found = []
+for command in json.loads(sys.argv[2]):
+    result = HostShellRunner().run(root=folder, cwd=folder, cmd=command, timeout_s=60)
+    found.append([result.stdout, result.returncode])
+    started = HostBackgroundRunner().start(root=folder, cwd=folder, cmd=command)
+    output, _ = started.popen.communicate(timeout=60)
+    found.append([decode_command_output(output), started.popen.returncode])
+print(json.dumps(found))
+"""
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="runs cmd in a real Windows console")
+def test_cmd_shows_other_alphabets_and_keeps_the_exit_code(tmp_path) -> None:
+    (tmp_path / _NAME).write_text("x", encoding="utf-8")
+    commands = {
+        "dir /b": (_NAME, 0),
+        "dir /b & exit 7": (_NAME, 7),
+        "for %f in (*.txt) do @echo %f": (_NAME, 0),
+        f'echo "a & b" ^& 100% {_NAME}': (f'"a & b" & 100% {_NAME}', 0),
+        "chcp 437 >nul": ("", 0),
+        f'if exist "{_NAME}" (dir /b "{_NAME}") else exit 3': (_NAME, 0),
+    }
+    result = subprocess.run(
+        [sys.executable, "-c", _IN_A_HIDDEN_CONSOLE, str(tmp_path), json.dumps(list(commands))],
+        capture_output=True,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+        **command_text(),
+    )
+    assert result.returncode == 0, result.stderr
+    found = [(text.strip(), code) for text, code in json.loads(result.stdout)]
+    assert found == [answer for answer in commands.values() for _ in range(2)]

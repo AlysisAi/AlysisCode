@@ -1191,6 +1191,41 @@ def test_http_client_post_sse_open_ended_response_completes_after_matching_resul
         server.close()
 
 
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\x85"])
+def test_http_client_reads_sse_text_with_unicode_line_separators(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, separator: str
+) -> None:
+    text = f"Πρώτη{separator}δεύτερη"
+
+    def handler(_server: _ThreadedMcpHttpServer, request: _RecordedRequest) -> _ResponseSpec:
+        payload = request.json() if request.method == "POST" else {}
+        method = str(payload.get("method") or "")
+        if request.method == "DELETE":
+            return _empty_response(status=204)
+        if method == "initialize":
+            return _json_response(_jsonrpc_response(request, _initialize_result()))
+        if method == "notifications/initialized":
+            return _empty_response()
+        if method == "tools/list":
+            tools = _tools_payload()
+            tools[0]["description"] = text
+            message = json.dumps(_jsonrpc_response(request, {"tools": tools}), ensure_ascii=False)
+            return _ResponseSpec(
+                status=200,
+                headers={"Content-Type": "text/event-stream"},
+                body=f"event: message\ndata: {message}\n\n".encode(),
+            )
+        raise AssertionError(f"unexpected method: {method}")
+
+    server = _ThreadedMcpHttpServer(handler=handler)
+    client = _client(tmp_path, monkeypatch, server)
+    try:
+        assert [tool.description for tool in client.list_tools()] == [text]
+    finally:
+        client.close()
+        server.close()
+
+
 def test_http_client_post_sse_open_ended_response_handles_gzip_content_encoding(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

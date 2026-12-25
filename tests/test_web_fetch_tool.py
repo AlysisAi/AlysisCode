@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import socket
 import ssl
+import time
 from typing import Any
 
 import httpx
@@ -1037,3 +1040,227 @@ def test_fetch_an_international_search_result(monkeypatch):
 
     result = web_mod.web_fetch(url="https://例子.测试/新闻", transport=httpx.MockTransport(read))
     assert result["content"] == "記事"
+
+
+def _fetch_body(monkeypatch: pytest.MonkeyPatch, body: bytes, content_type: str | None, **kwargs):
+    monkeypatch.setattr(web_mod, "_resolve_host_addresses", lambda *_: ["93.184.216.34"])
+    headers = {} if content_type is None else {"content-type": content_type}
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, headers=headers, content=body)
+    )
+    return web_mod.web_fetch(url="https://docs.example.com/page", transport=transport, **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        # An apostrophe in a comment used to swallow the page up to the next apostrophe.
+        (
+            "<!-- don't cache --><p>Το εισιτήριο κοστίζει 12 €</p><p>it's open</p><p>τέλος</p>",
+            "Το εισιτήριο κοστίζει 12 €\nit's open\nτέλος",
+        ),
+        ("<!-- <p>Old price 99</p> --><p>New price 5</p>", "New price 5"),
+        ("<p>Stop if t < 5 and p > 3, 温度 < 5 度</p>", "Stop if t < 5 and p > 3, 温度 < 5 度"),
+        ("<p title=it's>Hello</p><p>World's best</p>", "Hello\nWorld's best"),
+        # A script cut off by the reading limit is not page text.
+        ("<p>Hi</p><script>var a = 'secret", "Hi"),
+        (
+            "<pre><span>def</span> f<span>(</span>x<span>)</span>:\n    if x:\n"
+            "        return np<span>.</span>array\n</pre><p>a\n   b</p>",
+            "def f(x):\n    if x:\n        return np.array\na\nb",
+        ),
+    ],
+)
+def test_web_fetch_reads_all_of_a_page_and_only_its_text(monkeypatch, body, expected):
+    page = f"<html><head><title>T</title></head><body>{body}"
+    out = _fetch_body(monkeypatch, page.encode(), "text/html; charset=utf-8")
+    assert out["title"] == "T"
+    assert out["content"] == expected
+
+
+@pytest.mark.parametrize("piece", ["<script ", "<a '", "<nav>x", "<main>x", "<title>x"])
+def test_web_fetch_reads_malformed_markup_without_stalling(monkeypatch, piece):
+    started = time.monotonic()
+    body = (piece * 12_000).encode()
+    _fetch_body(monkeypatch, body, "text/html", main_content=True, include_links=True)
+    assert time.monotonic() - started < 3
+
+
+@pytest.mark.parametrize(
+    ("content_type", "encoding", "before", "text"),
+    [
+        ("text/html", "cp1253", '<meta charset="windows-1253">', "Ώρες λειτουργίας"),
+        (
+            "text/html",
+            "cp932",
+            '<!-- charset=utf-8 --><meta http-equiv="Content-Type" '
+            'content="text/html; charset=Shift_JIS">',
+            "営業時間①",
+        ),
+        ("text/xml", "cp1251", '<?xml version="1.0" encoding="windows-1251"?>', "Время работы"),
+        (None, "cp1253", '<html><meta charset="windows-1253">', "Ώρες"),
+        # The older label means the wider encoding that contains it.
+        ("text/html; charset=gb2312", "gb18030", "", "朱镕基"),
+        ("text/html; charset=iso-8859-1", "cp1252", "", "“5 €”"),
+        # What the server says wins over what the page says.
+        ("text/html; charset='utf-8'", "utf-8", '<meta charset="shift_jis">', "Ώρες"),
+        ("text/html", "utf-16", "", "Ώρες"),
+        ("text/html; charset=idna", "utf-8", "", "Ώρες"),
+        ("text/html; charset=no-such-charset", "utf-8", "", "Ώρες"),
+    ],
+)
+def test_web_fetch_reads_a_page_in_its_own_encoding(
+    monkeypatch, content_type, encoding, before, text
+):
+    out = _fetch_body(monkeypatch, f"{before}<p>{text}</p>".encode(encoding), content_type)
+    assert text in out["content"]
+
+
+@pytest.mark.parametrize("text", ["Ώρες λειτουργίας", "営業時間のお知らせ", "Часы работы"])
+def test_web_fetch_reads_text_without_a_content_type_in_any_language(monkeypatch, text):
+    assert _fetch_body(monkeypatch, text.encode(), None)["content"] == text
+
+
+def test_web_fetch_json_with_a_byte_order_mark_is_json(monkeypatch):
+    out = _fetch_body(monkeypatch, b'\xef\xbb\xbf{"a":"\xce\xb1"}', "application/json")
+    assert json.loads(out["content"]) == {"a": "α"}
+
+
+@pytest.mark.parametrize("body", [b"\x89PNG\r\n\x1a\n" + b"a" * 90, b"%PDF-1.7\n" + b"text " * 9])
+def test_web_fetch_without_a_content_type_still_refuses_binary(monkeypatch, body):
+    with pytest.raises(web_mod.WebFetchError, match="(?i)unsupported") as error:
+        _fetch_body(monkeypatch, body, None)
+    assert error.value.recoverable
+
+
+class _SlowBody(httpx.AsyncByteStream):
+    """A server that never stops sending, a little at a time."""
+
+    def __init__(self, piece: bytes) -> None:
+        self.piece = piece
+
+    async def __aiter__(self):
+        while True:
+            yield self.piece
+            await asyncio.sleep(0.02)
+
+
+def test_web_fetch_keeps_what_an_endless_page_sent_in_time(monkeypatch):
+    monkeypatch.setattr(web_mod, "_resolve_host_addresses", lambda *_: ["93.184.216.34"])
+    monkeypatch.setattr(web_mod, "_TOTAL_TIMEOUT_SECONDS", 0.3)
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200, headers={"content-type": "text/plain"}, stream=_SlowBody("Ώρα ".encode())
+        )
+    )
+    out = web_mod.web_fetch(url="https://docs.example.com/live", transport=transport)
+    assert out["content"].startswith("Ώρα Ώρα") and out["truncated"]
+
+
+def test_web_fetch_gives_up_on_a_page_that_never_begins(monkeypatch):
+    monkeypatch.setattr(web_mod, "_resolve_host_addresses", lambda *_: ["93.184.216.34"])
+    monkeypatch.setattr(web_mod, "_TOTAL_TIMEOUT_SECONDS", 0.2)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(30)
+        raise AssertionError("not reached")
+
+    with pytest.raises(web_mod.WebFetchError, match="without finishing") as error:
+        web_mod.web_fetch(
+            url="https://docs.example.com/live", transport=httpx.MockTransport(handler)
+        )
+    assert error.value.recoverable
+    assert error.value.remote_site_reason == "site didn't respond"
+
+
+_COMPRESSED = bytes.fromhex("28b52ffd") + bytes(range(256)) * 8
+
+
+@pytest.mark.parametrize(
+    ("body", "headers"),
+    [
+        (_COMPRESSED, {"content-type": "text/html", "content-encoding": "zstd"}),
+        (_COMPRESSED, {"content-type": "text/plain; charset=utf-8"}),
+        (b"\x89PNG\r\n\x1a\n" + _COMPRESSED, {"content-type": "text/html"}),
+        ("Ώρες λειτουργίας της βιβλιοθήκης".encode("cp1253"), {"content-type": "text/plain"}),
+        ("図書館の開館時間".encode("euc_jp"), {"content-type": "text/plain"}),
+    ],
+)
+def test_web_fetch_says_so_when_a_response_is_not_readable(
+    monkeypatch: pytest.MonkeyPatch, body: bytes, headers: dict[str, str]
+) -> None:
+    monkeypatch.setattr(web_mod, "_resolve_host_addresses", lambda *_: ["93.184.216.34"])
+    with pytest.raises(web_mod.WebFetchError, match="not readable text") as caught:
+        web_mod.web_fetch(
+            url="https://example.com/a",
+            transport=httpx.MockTransport(
+                lambda _request: httpx.Response(200, headers=headers, content=body)
+            ),
+        )
+    assert caught.value.recoverable
+
+
+@pytest.mark.parametrize(
+    ("body", "status", "empty"),
+    [
+        (b"", 200, True),
+        (b"", 204, True),
+        (b"<title>App</title><div id=root></div><script src=a.js></script>", 200, True),
+        ("<p>Καλημέρα\x00 \x0b\ufffd</p>".encode(), 200, False),
+    ],
+)
+def test_web_fetch_says_when_a_page_shows_no_text(
+    monkeypatch: pytest.MonkeyPatch, body: bytes, status: int, empty: bool
+) -> None:
+    monkeypatch.setattr(web_mod, "_resolve_host_addresses", lambda *_: ["93.184.216.34"])
+    page = web_mod.web_fetch(
+        url="https://example.com/a",
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(
+                status, headers={"content-type": "text/html"}, content=body
+            )
+        ),
+    )
+    assert ("no readable text" in page.get("note", "")) is empty
+    assert bool(page["content"]) is not empty
+
+
+@pytest.mark.parametrize(
+    ("body", "text"),
+    [
+        ("<p>東<b>京</b>は<a href=x>日本</a>の首都</p>", "東京は日本の首都"),
+        ("<p>Η <a href=x>Αθήνα</a>, <em>πρωτεύουσα</em>.</p>", "Η Αθήνα, πρωτεύουσα."),
+        ("<p>un<strong>believ</strong>able</p>", "unbelievable"),
+        ("<a href=a>Αρχική</a><a href=b>Επικοινωνία</a>", "Αρχική Επικοινωνία"),
+        ("<p>10<sup>6</sup></p>", "10 6"),
+        ("<ul><li>Ένα<li>Δύο<li>Τρία</ul>", "Ένα\nΔύο\nΤρία"),
+        ("<p>First<p>Second", "First\nSecond"),
+        ("<dl><dt>Δευτέρα<dd>9-5<dt>Τρίτη<dd>9-2</dl>", "Δευτέρα\n9-5\nΤρίτη\n9-2"),
+        ("before<hr>after", "before\nafter"),
+    ],
+)
+def test_web_fetch_keeps_words_whole_and_items_apart(
+    monkeypatch: pytest.MonkeyPatch, body: str, text: str
+) -> None:
+    monkeypatch.setattr(web_mod, "_resolve_host_addresses", lambda *_: ["93.184.216.34"])
+    page = web_mod.web_fetch(
+        url="https://example.com/a",
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(
+                200,
+                headers={"content-type": "text/html; charset=utf-8"},
+                content=f"<body>{body}</body>".encode(),
+            )
+        ),
+    )
+    assert page["content"] == text
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["https://example.com/my report.txt", "https://example.com/?q=ώρες λειτουργίας"],
+)
+def test_web_fetch_names_the_space_in_an_address(url: str) -> None:
+    with pytest.raises(web_mod.WebFetchError, match="%20") as caught:
+        web_mod.web_fetch(url=url)
+    assert caught.value.recoverable

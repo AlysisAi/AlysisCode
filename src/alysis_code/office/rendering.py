@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import io
 import json
 import os
@@ -19,7 +20,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 
-from alysis_code.documents.__main__ import _check_execution, _path, _render
+from alysis_code.documents.__main__ import _check_execution, _path, _publish_preview, _render
 from alysis_code.office import renderer_path
 
 
@@ -100,6 +101,10 @@ def _publish_directory(source: Path, destination: Path) -> None:
         raise ValueError("Atomic Office preview publication is not supported on this platform.")
     if result:
         code = ctypes.get_errno()
+        if code not in (errno.EEXIST, errno.ENOTEMPTY):
+            # USB drives, network folders and folders on another disk may not take this rename.
+            _publish_preview(source, destination)
+            return
         raise OSError(code, os.strerror(code), str(destination))
 
 
@@ -295,7 +300,8 @@ def _render_office(
         pages = stage / "preview"
         pages.mkdir()
         shutil.copyfile(pdf, pages / "preview.pdf")
-        result = _render(pages / "preview.pdf", pages, **execution_options)
+        # A long table or report is a good file, even when its preview cannot hold every page.
+        result = _render(pages / "preview.pdf", pages, first_pages=True, **execution_options)
         # A rendering defect is precisely when the caller needs these images.
         # Preserve the observations and publish the preview; artifact_check
         # records the failed bounds check separately from conversion success.

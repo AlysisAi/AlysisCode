@@ -21,8 +21,10 @@ from ...config import (
     set_config_value,
 )
 from ...llm.metadata import credential_scope_fingerprint
+from ...profiles import get_profile
 from . import _patchable
 from ._shared import _console
+from .profile import _profile_requires_api_key
 
 config_app = typer.Typer(add_completion=False, help="Configuration commands.")
 
@@ -70,11 +72,23 @@ def config_set(
     try:
         with config_transaction(loader=_patchable("load_config", load_config)) as cfg:
             ensure_subscription_menu_managed_key(cfg, key)
+            previous = (cfg.extra_fields or {}).get("active_profile")
             set_config_value(cfg, key, value)
+            active = (cfg.extra_fields or {}).get("active_profile")
+            profile = get_profile(cfg, active) if active else None
     except ConfigError as e:
         console.print(f"[red]Config error:[/red] {e}")
         raise typer.Exit(code=2) from e
     console.print(f"Saved {key} in {config_path()}")
+    if active and active != previous:
+        # A known provider's address selects that provider, which has a key of its own.
+        console.print(f"Active profile: {active}")
+        if (
+            profile is not None
+            and _profile_requires_api_key(cfg, profile)
+            and not resolve_api_key(cfg).key
+        ):
+            console.print(f"It has no API key yet. Add one with `alysis profile set-key {active}`.")
 
 
 @config_app.command("set-api-key")

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 import hashlib
+import io
 import os
 import ssl
 import urllib.error
@@ -378,8 +380,11 @@ def test_another_regions_server_trusts_the_root_for_its_own_service_only(region)
             managed_gateway_tls.managed_gateway_trust(f"{service}/account/llm/v1/responses"),
             managed_gateway_tls.managed_account_trust(f"{service}/account/account-status"),
             managed_gateway_tls.managed_computers_trust(f"{service}/v1/computers"),
+            managed_gateway_tls.managed_pictures_trust(
+                f"{service}/account/images/v1/images/generations"
+            ),
         )
-        assert [trust is not None for trust in found] == [trusted] * 3
+        assert [trust is not None for trust in found] == [trusted] * 4
         assert all(trust is None or trust.digest == region for trust in found)
     assert managed_gateway_tls.managed_gateway_trust(f"https://{_REGION}/healthz") is None
     assert managed_gateway_tls.managed_search_verify() is not True
@@ -406,3 +411,100 @@ def test_a_receipt_that_names_any_other_host_trusts_nothing(region, monkeypatch,
             is None
         )
     assert managed_gateway_tls.managed_search_verify() is True
+
+
+_PICTURES = _ACCOUNT + "/images/v1/images"
+
+
+@pytest.mark.parametrize("path", ["/generations", "/edits"])
+def test_a_picture_request_trusts_the_attested_root(ca, path):
+    _, digest, der = ca
+    trusted = managed_gateway_tls.managed_pictures_trust(_PICTURES + path)
+    assert trusted is not None and trusted.digest == digest
+    assert trusted.context.check_hostname and trusted.context.verify_mode == ssl.CERT_REQUIRED
+    assert der in trusted.context.get_ca_certs(binary_form=True)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        _PICTURES,
+        _PICTURES + "/generations/",
+        _PICTURES + "/variations",
+        _PICTURES + "/../capabilities",
+        _ACCOUNT + "/images/v1/capabilities",
+        _ACCOUNT + "/images/v1/generations",
+        _MANAGED_URL + "/responses",
+        _COMPUTERS_SERVICE + "/v1/computers",
+        "http://cloud.alysisai.com/account/images/v1/images/generations",
+        "https://cloud.alysisai.com:444/account/images/v1/images/generations",
+        "https://cloud.alysisai.com.evil.example/account/images/v1/images/generations",
+        "https://user@cloud.alysisai.com/account/images/v1/images/generations",
+        "https://pictures.example/v1/images/generations",
+    ],
+)
+def test_picture_trust_is_not_consulted_outside_the_two_picture_requests(monkeypatch, ca, url):
+    monkeypatch.setattr(
+        managed_gateway_tls, "_read_runtime_ca", lambda: pytest.fail("read the managed CA")
+    )
+    assert managed_gateway_tls.managed_pictures_trust(url) is None
+
+
+def test_the_picture_requests_do_not_widen_the_other_routes(monkeypatch, ca):
+    monkeypatch.setattr(
+        managed_gateway_tls, "_read_runtime_ca", lambda: pytest.fail("read the managed CA")
+    )
+    for trust in (
+        managed_gateway_tls.managed_gateway_trust,
+        managed_gateway_tls.managed_account_trust,
+        managed_gateway_tls.managed_computers_trust,
+    ):
+        assert trust(_PICTURES + "/generations") is None
+
+
+@pytest.mark.parametrize("editing", [False, True])
+def test_a_cloud_owls_picture_is_asked_for_through_the_attested_root(
+    monkeypatch, ca, tmp_path, editing
+):
+    # What a Cloud owl's account may draw is read through the platform's TLS-inspecting proxy;
+    # the picture itself has to be asked for the same way, or the request never leaves the server.
+    from PIL import Image
+
+    from alysis_code.config import AppConfig
+    from alysis_code.tools import image_generation
+
+    _, _, der = ca
+    drawn = io.BytesIO()
+    Image.new("RGB", (8, 8), "teal").save(drawn, "PNG")
+    asked = []
+
+    class Record(image_generation.EnvProxyClient):
+        def __init__(self, **options):
+            def answer(request):
+                asked.append((str(request.url), options.get("verify")))
+                return httpx.Response(
+                    200, json={"data": [{"b64_json": base64.b64encode(drawn.getvalue()).decode()}]}
+                )
+
+            super().__init__(**{**options, "transport": httpx.MockTransport(answer)})
+
+    monkeypatch.setattr(image_generation, "EnvProxyClient", Record)
+    monkeypatch.setenv("ALYSIS_IMAGE_API_KEY", "fixture")
+    for number, base in enumerate((_ACCOUNT + "/images/v1", "https://pictures.example/v1")):
+        cfg = AppConfig()
+        cfg.image_generation = cfg.image_generation.model_copy(
+            update={"enabled": True, "base_url": base}
+        )
+        image_generation.generate_images(
+            root=tmp_path,
+            cfg=cfg,
+            fallback_api_key=None,
+            prompt="μια κουκουβάγια",
+            output_path=f"owl-{number}.png",
+            source_image=drawn.getvalue() if editing else None,
+        )
+    operation = "edits" if editing else "generations"
+    (first_url, first), (other_url, other) = asked
+    assert first_url == f"{_PICTURES}/{operation}"
+    assert der in first.get_ca_certs(binary_form=True)
+    assert other_url == f"https://pictures.example/v1/images/{operation}" and other is None
