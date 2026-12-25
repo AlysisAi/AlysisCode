@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.18.13 - 2026-12-26
+
+### Pictures
+
+- A picture is the result of the request that asked for it. Before, every picture made in a chat or by an owl was followed by a reminder that nothing had changed: one more round with the model, about ten seconds, and an owl that went looking for proof could end under its finished picture with "I couldn't complete this step".
+
 ## 0.18.12 - 2026-12-25
 
 ### PDFs, Office files and pictures
