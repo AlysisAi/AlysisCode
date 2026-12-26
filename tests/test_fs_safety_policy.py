@@ -731,6 +731,51 @@ def test_every_sensitive_mutation_rejects_human_edit_during_explicit_approval(
     assert [request.kind for request in surface.requests] == [tool_name]
 
 
+@pytest.mark.parametrize("tool_name", ["fs_move", "fs_copy"])
+@pytest.mark.parametrize(
+    ("source", "destination"), [(".env", "public/settings.txt"), (".env.example", ".env")]
+)
+def test_the_question_about_a_sensitive_file_says_where_it_comes_from_and_goes_to(
+    tmp_path: Path, tool_name: str, source: str, destination: str
+) -> None:
+    (tmp_path / "public").mkdir()
+    (tmp_path / source).write_text("credential-canary\n", encoding="utf-8")
+    surface = _RecordingSurface()
+    tools = _tools(tmp_path, surface=surface, mode="review", yes=False)
+
+    tools[tool_name].run({"source_path": source, "destination_path": destination})
+
+    [request] = surface.requests
+    assert request.files == [source, destination]
+    assert f"source: {source}\ndestination: {destination}\n" in request.preview
+    assert "credential-canary" not in request.preview
+
+
+@pytest.mark.parametrize("sensitive", [".env", "keys/id_rsa"])
+def test_the_question_about_a_sensitive_file_names_every_file_of_the_patch(
+    tmp_path: Path, sensitive: str
+) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / "keys").mkdir()
+    patch = ""
+    for name in ("app.py", sensitive, "notes.md"):
+        (tmp_path / name).write_text("before\n", encoding="utf-8", newline="\n")
+        patch += (
+            f"diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n"
+            "@@ -1 +1 @@\n-before\n+credential-canary\n"
+        )
+    surface = _RecordingSurface()
+    tools = _tools(tmp_path, surface=surface, mode="review", yes=False)
+
+    assert tools["git_apply_patch"].run({"patch": patch})["applied"]
+
+    [request] = surface.requests
+    # A card shows the first few of many files, and this is the one it asks about.
+    assert request.files == [sensitive, "app.py", "notes.md"]
+    assert "- app.py\n- notes.md\n" in request.preview
+    assert "credential-canary" not in request.preview
+
+
 def test_sensitive_create_rejects_file_created_during_explicit_approval(tmp_path: Path) -> None:
     target = tmp_path / ".env.local"
     surface = _RecordingSurface(

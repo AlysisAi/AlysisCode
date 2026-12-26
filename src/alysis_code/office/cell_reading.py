@@ -27,7 +27,8 @@ _RANGE = re.compile(
 )
 NOTE = (
     "Each row gives its number and its filled cells by column letter: {row: 2, E: 5} is E2. A formula "
-    "shows the result saved with the file, which may be out of date. next_cells, when given, is "
+    "shows the result saved with the file, which may be out of date. A number shown digit by digit, "
+    "such as a postcode, comes as {value: 1067, shown: '01067'}. next_cells, when given, is "
     "what is left: call inspect again with cells set to it. To add up or compare many rows, set "
     "output to a new .csv file, which gets the whole range, and calculate from that file."
 )
@@ -91,10 +92,62 @@ def _target(book, cells: str) -> tuple[str, tuple[int, int, int | None, int | No
     )
 
 
+_BETWEEN_DIGITS = " -()/"
+
+
+class _Code(int):
+    """A whole number that its cell shows digit by digit, such as a postcode or a tax number."""
+
+    shown: str
+    # What a file of values holds: without the words beside an amount, which is calculated with.
+    plain: str
+
+
+def _code(value: object, number_format: str) -> _Code | None:
+    """The number when its format has only digits and what stands between or beside them, and
+    shows more than the number itself."""
+    from .sheets import _FORMAT_LITERAL
+
+    if type(value) is not int or value < 0 or "00" not in number_format:
+        return None
+    pattern: list[str | None] = []  # None is a digit
+    own_look_of_zero = _FORMAT_LITERAL.sub("", number_format).count(";") > 1
+    for part in re.finditer(rf"{_FORMAT_LITERAL.pattern}|.", number_format, re.DOTALL):
+        text = part[0]
+        if text == ";":
+            break  # What follows is for negative numbers, zero and text.
+        if text == "0":
+            pattern.append(None)
+        elif text[0] in '"\\':
+            pattern.append(text.strip('"') if text[0] == '"' else text[1:])
+        elif text.startswith("[$-"):
+            continue  # The language of the format.
+        elif text in _BETWEEN_DIGITS and text != "/":  # By itself it makes a fraction.
+            pattern.append(text)
+        else:
+            return None
+    digits = pattern.count(None)
+    figures = str(value).zfill(digits)
+    words = any(text and text.strip(_BETWEEN_DIGITS) for text in pattern)
+    if (words and figures == str(value)) or (value == 0 and own_look_of_zero):
+        return None
+    # The first digit of the format takes all that a longer number has more.
+    rest = iter([figures[: len(figures) - digits + 1], *figures[len(figures) - digits + 1 :]])
+    shown = "".join(next(rest) if text is None else text for text in pattern)
+    if shown == str(value):
+        return None
+    number = _Code(value)
+    number.shown, number.plain = shown, figures if words else shown
+    return number
+
+
 def _saved(cell):
     """A cell's saved value. A formula's empty text is a result too, not a missing one."""
     value = cell.value
-    return "" if value is None and cell.data_type in ("s", "str") else value
+    if value is None:
+        return "" if cell.data_type in ("s", "str") else None
+    code = _code(value, cell.number_format or "")
+    return value if code is None else code
 
 
 def _rows(data: bytes, cells: str) -> Iterator:
@@ -123,7 +176,9 @@ def _shown(saved, written):
     from .sheets import _json_value
 
     value = _json_value(saved)
-    if isinstance(value, str) and len(value) > MAX_CELL_TEXT:
+    if isinstance(saved, _Code):
+        value = {"value": int(saved), "shown": saved.shown}
+    elif isinstance(value, str) and len(value) > MAX_CELL_TEXT:
         value = value[:MAX_CELL_TEXT] + " [cut]"
     if _is_formula(written, saved):
         text = written if isinstance(written, str) else getattr(written, "text", None)
@@ -253,7 +308,10 @@ def save_csv(
                     saved is None and _is_formula(formula, saved)
                     for saved, formula in zip(values, formulas, strict=False)
                 )
-                plain = (_json_value(value) for value in values)
+                plain = (
+                    value.plain if isinstance(value, _Code) else _json_value(value)
+                    for value in values
+                )
                 writer.writerow("" if value is None else value for value in plain)
     except BaseException:
         if created:
@@ -263,7 +321,8 @@ def save_csv(
         "sheet": name,
         "csv_rows": written_rows,
         **({"formulas_without_a_saved_result": missing} if missing else {}),
-        "note": "UTF-8, comma-separated, dates as YYYY-MM-DD. Formulas are given as their saved results.",
+        "note": "UTF-8, comma-separated, dates as YYYY-MM-DD, postcodes and other codes with the "
+        "zeros and dashes they are shown with. Formulas are given as their saved results.",
     }
 
 

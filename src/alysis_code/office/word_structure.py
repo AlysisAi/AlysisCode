@@ -39,7 +39,8 @@ GUIDE = {
     "paragraph it is placed next to, or of the optional like (for example an existing heading or "
     "list item). A new row takes the formatting of the row above it and one text per cell. "
     "A paragraph's in_table says which table, row and cell holds it: for a row at the end of a "
-    "table, take a paragraph of its last row, not one of a table inside a cell. The result's "
+    "table, take a paragraph of its last row, not one of a table inside a cell. A paragraph with "
+    "page_break starts a new page, also when it looks empty: removing it joins two pages. The result's "
     "added_or_removed says where each change went; check it against the request.",
 }
 
@@ -159,6 +160,17 @@ def _paragraph_like(pattern, text: str):
     source = _first_run(pattern)
     paragraph.append(_run(source if source is not None else properties, text))
     return paragraph
+
+
+def breaks_page(element) -> bool:
+    """Whether a new page starts here. In the text it looks like any other line break, or like
+    nothing at all."""
+    if any(node.get(qn("w:type")) == "page" for node in element.iter(qn("w:br"))):
+        return True
+    return any(
+        node.get(qn("w:val"), "1") not in ("0", "false", "off")
+        for node in element.iter(qn("w:pageBreakBefore"))
+    )
 
 
 def _row_of(paragraph):
@@ -338,6 +350,7 @@ def apply(changes: list[tuple[str, dict]], paragraph_at, read_text, listed) -> l
     for action, target, locator in removals:
         place = before.cell(target)
         comments = len(list(target.iter(qn("w:commentReference"))))
+        new_page = action == "remove" and breaks_page(target)
         if action == "remove":
             _remove_paragraph(target, kept)
         elif (row := _row_of(target)) not in rows:
@@ -351,6 +364,7 @@ def apply(changes: list[tuple[str, dict]], paragraph_at, read_text, listed) -> l
             f"{action} {locator}"
             + (f": was in {place}" if place else "")
             + (f"; {comments} comment(s) on it went with it, tell the person" if comments else "")
+            + ("; its page break went with it, so what follows moves up" if new_page else "")
         )
     paragraphs = listed()
     after = TablePlaces(paragraphs)

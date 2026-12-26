@@ -17,8 +17,10 @@ alone, and an engine that says ``owlPermissionRules`` 1 in ``initialize`` does t
 
 from __future__ import annotations
 
+import json
+import time
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -53,12 +55,14 @@ class PermissionRules:
             if effect == "ask"
         ]
 
-    def asks_first(self, request: Any) -> bool:
-        """Whether the person wants to be asked about this action, whatever the approval level."""
+    def asks_first(self, request: Any, covered: Callable[[Any], bool] | None = None) -> bool:
+        """Whether the person wants to be asked about this action, whatever the approval level.
+
+        ``covered`` says whether one of their own-word rules may be about a step that shows no card
+        by itself; without it, every such step asks.
+        """
         if request.kind == "image_generate" and self.ask_rules:
-            # An owl's picture shows no card by itself, and only an open request lets the host
-            # check whether one of these rules covers it.
-            return True
+            return covered is None or covered(request)
         metadata = request.metadata if isinstance(request.metadata, dict) else {}
         server = metadata.get("mcp_server_id")
         tool = metadata.get(
@@ -99,6 +103,47 @@ class PermissionRules:
             )
         )
         return "\n".join(lines)
+
+
+class OwnWords:
+    """One turn's reading of the "Ask first" rules in the person's own words.
+
+    The host holds them against an open card (``_alysis/permissions/check``). A step that shows no
+    card by itself is read here, by the same model and in the same way.
+    """
+
+    def __init__(
+        self, rules: PermissionRules, engine: Any, *, request: str, time_zone: str
+    ) -> None:
+        self._rules = [
+            {"id": identifier, "text": text}
+            for identifier, effect, text in rules.rules
+            if effect == "ask"
+        ]
+        self._engine = engine
+        self._request = request[:_MAX_CONTEXT_CHARS]
+        self._time_zone = time_zone
+        self._read: dict[str, bool] = {}
+
+    def cover(self, request: Any) -> bool:
+        """Whether one of them covers this step, or may: only a clear no lets it go without a card."""
+        from ..agent.approval_rules import RuleReader
+        from ..bots.time_zone import local_time
+
+        payload = {"approval_kind": request.kind, "preview": request.preview}
+        inputs = approval_arguments(payload, {"rawInput": request.metadata.get("inputs")})
+        step = step_of(payload, None, inputs)
+        # One approval asks more than once, and the same step gets the same answer.
+        key = json.dumps(step, sort_keys=True, default=str)
+        if key not in self._read:
+            context = {"now": local_time(time.time(), self._time_zone), "request": self._request}
+            reader = RuleReader()
+            reader.bind(self._engine)
+            matches = reader.matches(
+                self._rules, step, {name: text for name, text in context.items() if text}
+            )
+            self._read[key] = any(match != "no_match" for match in matches.values())
+        return self._read[key]
 
 
 def read_rules(value: Any) -> PermissionRules:

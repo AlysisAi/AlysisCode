@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from contextlib import closing
 
 import pytest
@@ -261,6 +262,66 @@ def test_only_marked_workspace_files_survive_as_earlier_references(workspace, mo
             "PRIVATE MAP",
         ):
             assert absent not in str(request)
+
+
+@pytest.mark.parametrize("ending", ["turn.failed", "turn.blocked", "turn.stopped"])
+def test_a_turn_that_ends_badly_keeps_the_places_of_the_persons_files(
+    workspace, monkeypatch, ending
+):
+    """ "Try again" after such a turn has no attachment of its own: the owl must still know
+    where the file is, live and after the conversation is opened again."""
+    named = workspace / "attached-files" / "0a1b2c3d" / "Σύμβαση Φεβρουαρίου.docx"
+    named.parent.mkdir(parents=True)
+    named.write_bytes(b"PK")
+    place = named.relative_to(workspace).as_posix()
+    started = threading.Event()
+
+    class Model(_Model):
+        def chat(self, *, messages, **kwargs):
+            if self.requests:
+                return super().chat(messages=messages, **kwargs)
+            if ending == "turn.stopped":
+                self.requests.append(messages)
+                started.set()
+                token = kwargs["cancellation_token"]
+                assert token.wait(10)
+                token.throw_if_cancelled("cancelled_by_user")
+            super().chat(messages=messages, **kwargs)
+            if ending == "turn.failed":
+                raise ValueError("The service answered with something unreadable.")
+            # Its answer is the raw output of a tool, which the person is never shown.
+            answer = "```owl-source document_operation\n{}\n```"
+            return LLMResponse(content=answer, tool_calls=[], raw={})
+
+    model = Model("Το διάβασα.")
+    with closing(_Engine(workspace, monkeypatch, model)) as first:
+        sid, _ = _open(first)
+        prompt = _owl_prompt(sid, "read", "Διάβασέ το.")
+        prompt["prompt"].append(
+            {
+                **_context(json.dumps({"files": [{"path": place, "name": named.name}]})),
+                "_meta": {"alysis": {"owlAttachments": True}},
+            }
+        )
+        job = first.request("session/prompt", prompt)
+        if ending == "turn.stopped":
+            assert started.wait(10)
+            stop = {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}}
+            first._to_agent.write(json.dumps(stop) + "\n")
+            first._to_agent.flush()
+        first.answer(job)
+        assert _terminal(first, sid)["type"] == ending
+        before = len(model.requests)
+        first.call("session/prompt", _owl_prompt(sid, "again", "Δοκίμασε ξανά."))
+    with closing(_Engine(workspace, monkeypatch, model)) as second:
+        _resume(second, sid)
+        second.call("session/prompt", _owl_prompt(sid, "later", "Και τώρα;"))
+        assert place not in str(second.updates(sid))
+    assert len(model.requests) == before + 2
+    for request in model.requests[before:]:
+        found = [m for m in request if place in str(m.get("content"))]
+        assert len(found) == 1
+        assert found[0]["content"].startswith("```owl-source Earlier workspace references")
 
 
 def test_descriptors_cannot_grant_file_access(workspace, monkeypatch):

@@ -39,8 +39,9 @@ operations below. The host still checks permissions before committing. Their rec
 (``structuredContent.owlHostAction``) confirm the steps they name.
 
 ``receiptServers`` names servers the host itself runs for the request whose word that a step ran
-to its end (``_meta.alysis.completed``, a command that exited 0) it vouches for. Any other
-server's such mark is ignored: a connector can't make its own step count as seen through.
+to its end (``_meta.alysis.completed``, a command that exited 0) it vouches for. The word of a
+server in ``hostServers`` counts the same way, on every turn. Any other server's such mark is
+ignored: a connector can't make its own step count as seen through.
 
 ``askingServers`` names servers the host itself runs for the request that put their calls to the
 person themselves, in a place no owl can answer: the desktop app's own window, with Allow, Always
@@ -114,10 +115,16 @@ FILE_CHANGE_TOOLS = frozenset(
 FILE_CHANGE_RECEIPT = "fileChange"
 #: The receipt of such a step that failed and left every file as it was: the Engine looked.
 FILE_UNCHANGED_RECEIPT = "fileUnchanged"
+# A command or program on the owl's own computer, or a file there: its own answer, which the owl
+# read, says what came of it, whether it went well or not.
+OWN_COMPUTER_COMMAND = "ownComputerCommand"
 
 #: The agents server's own way to run one of its tools that a turn does not list: the call runs that
 #: tool exactly as a direct call would, and its result comes back unchanged.
 _AGENTS_CALL_THROUGH = "use_tool"
+#: The agents server's tools that act on the owl's computer. Its other tools are steps of the host's
+#: own.
+_AGENTS_COMPUTER_TOOLS = frozenset({"vm_exec"})
 
 
 def is_call_through(server_id: str | None, tool_name: str) -> bool:
@@ -175,6 +182,37 @@ class OwnComputerGrant:
             return True
         return stays_inside and server_id in self.declared_servers
 
+    def computer_command(
+        self,
+        server_id: str | None,
+        tool_name: str,
+        arguments: Mapping[str, Any] | None = None,
+        *,
+        stays_inside: bool,
+        tells_outcome: bool,
+    ) -> bool:
+        """Whether a call runs a command or a program on the owl's own computer, or handles a file
+        there, directly or through ``use_tool``: its own answer says what came of it
+        (``tool_tells_outcome``), which a look at the screen wouldn't."""
+        if server_id == "agents":
+            name = called_through(server_id, tool_name, arguments) or tool_name
+            return name in _AGENTS_COMPUTER_TOOLS and (server_id, name) in self.tools
+        return tells_outcome and self.permits(server_id, tool_name, stays_inside)
+
+    def has_computer(self) -> bool:
+        """Whether the owl has a computer of its own on this turn. A place named outside of the
+        chat's own folder is on that computer, not on the host the Engine runs on."""
+        return bool(self.declared_servers) or any(
+            server != "agents" or name in _AGENTS_COMPUTER_TOOLS for server, name in self.tools
+        )
+
+    def runs(self, server_id: Any) -> bool:
+        """Whether the host vouches for this built-in server as its own on this turn: for the
+        person's request (``owlHostActions``) or on every turn (``hostServers``)."""
+        return isinstance(server_id, str) and (
+            server_id in self.owl_host_actions or server_id in self.host_servers
+        )
+
     def merged(self, other: OwnComputerGrant | None) -> OwnComputerGrant:
         """This grant together with another one for the same turn."""
         if other is None:
@@ -200,8 +238,11 @@ class OwnComputerGrant:
         }
 
     def vouches_completion(self, server_id: Any) -> bool:
-        """Whether the host vouches for this server's word that a step ran to its end."""
-        return isinstance(server_id, str) and server_id in self.receipt_servers
+        """Whether the host vouches for this server's word that a step ran to its end: it named
+        the server for that, or runs it itself (``hostServers``)."""
+        return isinstance(server_id, str) and (
+            server_id in self.receipt_servers or server_id in self.host_servers
+        )
 
     def host_asks(self, server_id: Any) -> bool:
         """Whether the host puts every call of this server to the person itself."""
@@ -403,9 +444,7 @@ def mounted_owl_server(server_id: str) -> bool:
     """The host explicitly vouched for this built-in server as its own on this turn: for the
     person's request (``owlHostActions``) or on every turn (``hostServers``)."""
     grant = _current.get()
-    return grant is not None and (
-        server_id in grant.owl_host_actions or server_id in grant.host_servers
-    )
+    return grant is not None and grant.runs(server_id)
 
 
 def ambiguous_owl_binding(server_id: str | None, tool_name: str, *, host: bool) -> bool:
@@ -481,12 +520,17 @@ def host_call_reads(grant: Any, metadata: Any, arguments: Any) -> bool:
 def owl_host_action_by_request(
     server_id: str | None, tool_name: str, arguments: Mapping[str, Any]
 ) -> bool:
-    """Allow scoped built-in actions that the host independently validates and records."""
-    return owl_host_action(_current.get(), server_id, tool_name, arguments) in {
-        "read_data",
-        "memory",
-        "schedule",
-    }
+    """Allow scoped built-in actions that the host independently validates and records.
+
+    Only the person's own request allows them: a server the host names on every turn is known, and
+    its tools follow the approval level."""
+    grant = _current.get()
+    return (
+        grant is not None
+        and server_id in grant.owl_host_actions
+        and owl_host_action(grant, server_id, tool_name, arguments)
+        in {"read_data", "memory", "schedule"}
+    )
 
 
 def owl_host_action(
@@ -495,8 +539,10 @@ def owl_host_action(
     tool_name: str,
     arguments: Mapping[str, Any],
 ) -> str | None:
-    """Classify operations only on the built-in servers the host mounted for this request."""
-    if grant is None or server_id not in grant.owl_host_actions:
+    """What a call on a built-in server the host runs itself does, whoever started the turn.
+
+    It says which step the host's receipt can confirm, never that the step may run."""
+    if grant is None or not grant.runs(server_id):
         return None
     if server_id == "data" and tool_name == "data_describe":
         # Looking up saved data is safe. A supplied SELECT needs the normal policy.
@@ -577,6 +623,7 @@ __all__ = [
     "FILE_CHANGE_TOOLS",
     "FILE_UNCHANGED_RECEIPT",
     "OWL_HOST_ACTION_SERVERS",
+    "OWN_COMPUTER_COMMAND",
     "OwnComputerGrant",
     "PersonRequestError",
     "called_through",
@@ -609,6 +656,27 @@ def tool_only_browses(raw_tool: Any) -> bool:
         and alysis.get("noWebsiteInput") is True
         and alysis.get("onlyBrowses") is True
     )
+
+
+def tool_tells_outcome(raw_tool: Any) -> bool:
+    """Whether a listed tool of the owl's own computer says that its own answer tells what came of
+    the step (``_meta.alysis.tellsOutcome: true``): a command, a program or a file there, never
+    pointer or keyboard input, whose effect only a look at the screen shows."""
+    meta = raw_tool.get("_meta") if isinstance(raw_tool, Mapping) else None
+    alysis = meta.get("alysis") if isinstance(meta, Mapping) else None
+    return (
+        isinstance(alysis, Mapping)
+        and alysis.get("ownComputer") is True
+        and alysis.get("noWebsiteInput") is True
+        and alysis.get("tellsOutcome") is True
+    )
+
+
+def tool_only_starts(raw_tool: Any) -> bool:
+    """Whether a listed tool that tells its outcome only starts a program
+    (``_meta.alysis.onlyStarts: true``): its answer says that it runs, or why it doesn't. What the
+    program did is told by a later step there, or by a look at the screen."""
+    return tool_tells_outcome(raw_tool) and raw_tool["_meta"]["alysis"].get("onlyStarts") is True
 
 
 def tool_shows_screen(raw_tool: Any) -> bool:

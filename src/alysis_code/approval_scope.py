@@ -6,7 +6,7 @@ import os
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 SCOPE_EXACT_COMMAND_HASH = "exact_command_hash"
@@ -143,12 +143,27 @@ class ApprovalSessionScope:
     warning: str | None
 
 
-def exact_command_scope(command: str, *, kind: str | None = None) -> dict[str, Any]:
+def command_folder(cwd: object, project: str | Path) -> str:
+    """The folder a command runs in, named from the project's root when it lies in it.
+
+    Files are named that way too, so an answer also holds in a helper's copy of the project.
+    """
+    root = Path(project).resolve()
+    folder = Path(str(cwd)) if cwd else root
+    return (folder.relative_to(root) if folder.is_relative_to(root) else folder).as_posix()
+
+
+def exact_command_scope(
+    command: str, *, kind: str | None = None, cwd: str | None = None
+) -> dict[str, Any]:
+    """``cwd`` is the folder it runs in: in another one the same words are another action."""
     scope: dict[str, Any] = {
         "type": SCOPE_EXACT_COMMAND_HASH,
         "algorithm": "sha256",
         "command_hash": _sha256_text(command),
     }
+    if cwd:
+        scope["cwd"] = str(cwd)
     if kind:
         scope["kind"] = str(kind)
     return scope
@@ -254,6 +269,8 @@ def _command_hash_scope(
         "kind": kind,
         "command_hash": command_hash,
     }
+    if raw_scope.get("cwd"):
+        scope["cwd"] = str(raw_scope["cwd"])
     return _supported(scope)
 
 

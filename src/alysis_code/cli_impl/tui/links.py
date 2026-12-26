@@ -253,10 +253,15 @@ def link_segments(line: str, chunks: Sequence[str]) -> list[Segments]:
     return list(_link_segments(line, tuple(chunks)))
 
 
+def wrapped_source(line: str) -> str:
+    """``line`` with tabs and line breaks as the spaces that wrapping makes of them."""
+    return line.expandtabs().translate(_WRAP_WHITESPACE)
+
+
 # Memoized: the transcript redraws the same rows on every frame.
 @lru_cache(maxsize=4096)
 def _link_segments(line: str, chunks: tuple[str, ...]) -> tuple[Segments, ...]:
-    source = line.expandtabs().translate(_WRAP_WHITESPACE)
+    source = wrapped_source(line)
     matches = find_urls(source)
     if not matches:
         return tuple([(chunk, None)] for chunk in chunks)

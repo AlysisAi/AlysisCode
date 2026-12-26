@@ -197,11 +197,9 @@ class _Sheet:
                 self.rows[self.row_order[place]].addprevious(line)
             self.row_order.insert(place, row)
             self.rows[row] = line
-        found = etree.Element(NS + "c", r=f"{get_column_letter(column)}{row}")
         # A new cell shows its row's or its column's look, as it does when a person types in it.
-        style = line.get("s") if line.get("customFormat") in ("1", "true") else None
-        if style is None and (dimension := self.column(column)) is not None:
-            style = dimension.get("style")
+        style = self.look(row, column)
+        found = etree.Element(NS + "c", r=f"{get_column_letter(column)}{row}")
         if style:
             found.set("s", style)
         columns = self.column_order.setdefault(row, [])
@@ -216,7 +214,18 @@ class _Sheet:
         self.cells[row, column] = found
         return found
 
-    def check(self, row: int, column: int, *, value: bool) -> None:
+    def look(self, row: int, column: int) -> str | None:
+        """The style of a cell, or the one a new cell there gets from its row or column."""
+        found = self.cells.get((row, column))
+        if found is not None:
+            return found.get("s")
+        line = self.rows.get(row)
+        if line is not None and line.get("customFormat") in ("1", "true") and line.get("s"):
+            return line.get("s")
+        dimension = self.column(column)
+        return None if dimension is None else dimension.get("style")
+
+    def check(self, row: int, column: int, *, value: bool, unlocked: bool) -> None:
         merged = self.merged.at(row, column)
         if merged is not None and (column, row) != merged[:2]:
             raise ValueError("Cannot change a merged cell except its top-left cell")
@@ -227,9 +236,11 @@ class _Sheet:
                 "Editing table header cells is unsupported; keep table metadata consistent"
             )
         protection = self.root.find(NS + "sheetProtection")
-        if protection is not None and protection.get("sheet") in ("1", "true"):
+        if protection is not None and protection.get("sheet") in ("1", "true") and not unlocked:
             raise ValueError(
-                f"The sheet {self.name} is protected; its owner has to unlock it first"
+                f"The sheet {self.name} is protected, and {get_column_letter(column)}{row} is locked; "
+                "its owner has to unlock it first. Only the contents of cells left open for input "
+                "can be changed, without format or format_like"
             )
 
     def release_formula(self, row: int, column: int) -> None:
@@ -288,6 +299,11 @@ class _Styles:
 
     def _look(self, index: int):
         return self.listed[index] if 0 <= index < len(self.listed) else self.listed[0]
+
+    def unlocked(self, index: int) -> bool:
+        """Whether a protected sheet leaves cells with this look open for input."""
+        protection = self._look(index).find(NS + "protection")
+        return protection is not None and protection.get("locked") in ("0", "false")
 
     def number_format(self, index: int) -> str:
         if index not in self.formats:
@@ -402,6 +418,7 @@ def _extend_table(sheet: _Sheet, table, texts: list[str]) -> tuple[dict | None, 
         before,
         now,
         lambda row, column: (row, column) in sheet.before,
+        lambda row, column: sheet.merged.at(row, column) is not None,
         sheet=sheet.name,
     )
     name = table.get("displayName") or table.get("name")
@@ -581,7 +598,13 @@ def edit(data: bytes, changes: list, tools) -> tuple[bytes, dict]:
         if (name, reference) in touched:
             raise ValueError("Specify each changed cell once")
         touched.add((name, reference))
-        sheet.check(row, column, value=not style_only)
+        only_value = not style_only and not {"format", "format_like"} & set(change)
+        sheet.check(
+            row,
+            column,
+            value=not style_only,
+            unlocked=only_value and styles.unlocked(int(sheet.look(row, column) or 0)),
+        )
         if is_formula:
             tools._formula_sheets(value, names)
         if not style_only:
@@ -611,8 +634,9 @@ def edit(data: bytes, changes: list, tools) -> tuple[bytes, dict]:
         if style_only:
             continue
         number_format = styles.number_format(look)
-        kept_as_text = isinstance(previous, str) and not previous.startswith("=")
-        if not is_formula and (not kept_as_text or "number_format" in style):
+        new_look = "number_format" in style or "format_like" in change
+        # A date already kept as text in a cell with a date format stays text unless asked.
+        if not is_formula and (new_look or not tools._keeps_text(previous, number_format)):
             value = tools._dated(value, number_format)
         shown = tools._json_value(value)
         _write(cell, tools._serial(value, epoch), is_formula)
@@ -625,8 +649,10 @@ def edit(data: bytes, changes: list, tools) -> tuple[bytes, dict]:
                 {
                     "sheet": name,
                     "cell": reference,
-                    "previous": _evidence(tools.shown_moment(previous, looked, epoch), looked),
-                    "current": _evidence(shown, number_format),
+                    "previous": _evidence(
+                        previous, tools.shown_moment(previous, looked, epoch), looked
+                    ),
+                    "current": _evidence(value, shown, number_format),
                 }
             )
     extended, left_out = [], []
@@ -660,6 +686,12 @@ def edit(data: bytes, changes: list, tools) -> tuple[bytes, dict]:
     return stream.getvalue(), {
         "formula_count": formulas,
         "results_kept": kept,
+        "added_cells": [
+            (sheet.name, row, column)
+            for sheet in sheets.values()
+            for (row, column), value in sheet.before.items()
+            if value is None
+        ],
         "extended_tables": extended,
         "rows_outside_tables": left_out,
         "cell_edits": {
@@ -670,10 +702,13 @@ def edit(data: bytes, changes: list, tools) -> tuple[bytes, dict]:
     }
 
 
-def _evidence(value, number_format: str) -> dict:
+def _evidence(stored, value, number_format: str) -> dict:
+    """What a receipt says of a cell. `value` shows what is `stored`, a date as ISO text."""
     kind = "f" if isinstance(value, str) and re.match(r"=.", value) else "s"
     if not isinstance(value, str):
         kind = "b" if isinstance(value, bool) else "n"
+    elif not isinstance(stored, str):
+        kind = "d"
     entry = {"type": kind, "value": value[:160] if isinstance(value, str) else value}
     if isinstance(value, str) and len(value) > 160:
         entry["text_truncated"] = True

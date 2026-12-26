@@ -84,9 +84,10 @@ def _best(term: str, words: list[str]) -> float:
     return max((_word_match(term, word) for word in words), default=0.0)
 
 
-def _rank(query: str, connected: dict[str, Any]) -> list[str]:
+def _rank(query: str, connected: dict[str, Any], *, owl: bool = False) -> list[str]:
     """Tools ordered by how well they match the query's words. A word found in few tools counts
     more than one found in most, so common words don't drown the useful ones. Names count double.
+    An owl searches in whole phrases, so for it a word that most tools have counts for little.
     Without a match, diacritics are ignored; without one again, any substring of the name or
     description matches (scripts written without spaces)."""
     for marks in (True, False):
@@ -104,7 +105,10 @@ def _rank(query: str, connected: dict[str, Any]) -> list[str]:
         found = Counter(i for scores in per_tool.values() for i, s in enumerate(scores) if s)
         if not found:
             continue
-        weight = {i: math.log(1 + len(connected) / count) for i, count in found.items()}
+        weight = {
+            i: math.log((1 + len(connected)) / count if owl else 1 + len(connected) / count)
+            for i, count in found.items()
+        }
         scored = [
             (-sum(s * weight.get(i, 0.0) for i, s in enumerate(scores)), name)
             for name, scores in per_tool.items()
@@ -158,14 +162,32 @@ def offer_turn_tools(search_tool: Any, turn_tools: dict[str, Any]) -> None:
         state["offered"] = _TurnTools(turn_tools)
 
 
-def _named_by(query: str, tools: dict[str, Any]) -> list[str]:
+def _named_by(query: str, tools: dict[str, Any], *, owl: bool = False) -> list[str]:
     """Of these tools, the ones a word of the query names (its own name has that word, or that
     word with another ending), best match first."""
     terms = list(dict.fromkeys(_words(query)))
     named = {
         name for name in tools if any(_best(term, _words(_own_name(name))) >= 0.8 for term in terms)
     }
-    return [name for name in _rank(query, tools) if name in named]
+    return [name for name in _rank(query, tools, owl=owl) if name in named]
+
+
+# How many tools the model already has a search names for their descriptions alone.
+_FITTING_MAX = 3
+
+
+def _fitting(query: str, tools: dict[str, Any], named: list[str]) -> list[str]:
+    """Of an owl's tools, the few besides the named ones whose descriptions fit the query best. A word
+    that most of them have ("a", "to") says nothing of any."""
+    fields = {name: _words(f"{name} {tool.description}") for name, tool in tools.items()}
+    having = [
+        {name for name, words in fields.items() if _best(term, words)} for term in _words(query)
+    ]
+    ranked = [name for name in _rank(query, tools, owl=True) if name not in named]
+    if any(having):
+        telling = [names for names in having if len(names) <= max(_FITTING_MAX, len(tools) / 2)]
+        ranked = [name for name in ranked if any(name in names for names in telling)]
+    return ranked[:_FITTING_MAX]
 
 
 _OWL_OVERVIEW_READS = frozenset({"list_bots", "trigger_info", "list_unread_notifications"})
@@ -186,6 +208,19 @@ def _owl_host_name(tools: dict[str, Any], short: str) -> str:
     ):
         return name
     return short
+
+
+def _owl_command_tool(tools: dict[str, Any]) -> str | None:
+    """The tool that runs commands on the owl's own computer, when it has one."""
+    for name, tool in tools.items():
+        metadata = getattr(tool, "metadata", None) or {}
+        if (
+            metadata.get("mcp_server_id") == "agents"
+            and metadata.get("host_mcp_tool") == "vm_exec"
+            and model_visible(tool)
+        ):
+            return name
+    return None
 
 
 def _summary(tool: Any) -> dict[str, Any]:
@@ -234,9 +269,12 @@ FALLBACK_UP_FRONT_MCP_TOOLS = 64
 FALLBACK_UP_FRONT_SCHEMA_CHARS = 120_000
 # The general assistant receives a broad catalog before it knows the person's
 # task. Reserve the full schemas of common operations, including team actions.
-# Other registered operations are discoverable by name on the first request.
-_OWL_UP_FRONT_MCP_TOOLS = 20
+# Other registered operations are discoverable by name on the first request. The room
+# includes the commands on an owl's own computer: with only the screen in view, an owl clicks
+# through windows for what one command says.
+_OWL_UP_FRONT_MCP_TOOLS = 21
 _OWL_AGENT_PRIORITY = (
+    "vm_exec",
     "list_bots",
     "create_bot",
     "coordinate_bots",
@@ -573,10 +611,14 @@ def install_tool_discovery(
         if names:
             matches = [name for name in dict.fromkeys(names) if name in connected]
         else:
-            matches = _rank(query, connected)
+            matches = _rank(query, connected, owl=compact_owl_catalog)
             # The tools it already has whose own names the query's words name, as for exact
             # names above: told only of others, a model concludes what it asked for can't be done.
-            available = _named_by(query, _offered(current, connected))[:limit]
+            have = _offered(current, connected)
+            available = _named_by(query, have, owl=compact_owl_catalog)[:limit]
+            if compact_owl_catalog and query.strip():
+                # An owl also hears of the few whose descriptions fit best.
+                available += _fitting(query, have, available)
         selected = matches[offset : offset + limit]
         changed = False
         unloaded: list[str] = []
@@ -633,6 +675,14 @@ def install_tool_discovery(
             result["guidance"] += (
                 " The tools under already_available were offered to you from the start:"
                 " call them directly, no search needed."
+            )
+        # An owl looks for its files in many words and languages, few of which are in any tool's
+        # description, and then says that it can't open them.
+        command = _owl_command_tool(current) if compact_owl_catalog else None
+        if command and command not in available:
+            result["guidance"] += (
+                f" You also have {command}: it runs commands on your own computer, so it lists,"
+                " opens and changes the files you keep there."
             )
         return result
 

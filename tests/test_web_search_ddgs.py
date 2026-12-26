@@ -318,3 +318,37 @@ def test_a_search_that_reached_no_site_is_not_reported_as_no_results(monkeypatch
         monkeypatch, [unreachable, DDGSException("No results found."), unreachable, unreachable]
     )
     assert ddgs_search(query=query)["sources"] == []
+
+
+@pytest.mark.parametrize("status", [202, 403, 429, 503])
+def test_a_search_that_every_site_refused_is_not_reported_as_no_results(monkeypatch, status):
+    from types import SimpleNamespace
+
+    from ddgs.http_client import HttpClient
+    from ddgs.http_client2 import HttpClient2
+
+    from alysis_code.tools import web_search_ddgs as adapter
+
+    statuses: list[int] = []
+
+    def answer(_client, *_args, **_kwargs):
+        statuses.append(status if refusing or len(statuses) % 2 else 200)
+        return SimpleNamespace(status_code=statuses[-1], text="<html><body>-</body></html>")
+
+    # ddgs asks one of the sites through a client of its own.
+    monkeypatch.setattr(HttpClient, "request", answer)
+    monkeypatch.setattr(HttpClient2, "request", answer)
+    monkeypatch.setattr(adapter, "_default_text_search", _default_text_search)
+    monkeypatch.setattr(adapter.time, "sleep", lambda _seconds: None)
+
+    refusing = True
+    with pytest.raises(adapter.DdgsUnreachableError, match="refused it") as excinfo:
+        ddgs_search(query="ώρες λειτουργίας")
+    assert "not a search without results" in str(excinfo.value)
+    assert set(statuses) == {status} and len(statuses) >= len(adapter._BACKENDS)
+
+    # One site that took the search and had no hits makes it a real search again.
+    refusing = False
+    statuses.clear()
+    assert ddgs_search(query="ώρες λειτουργίας")["sources"] == []
+    assert {200, status} <= set(statuses)

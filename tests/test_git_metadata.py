@@ -8,7 +8,7 @@ from alysis_code.tools.git import GitError
 
 
 @pytest.fixture
-def repository(tmp_path):
+def repository(tmp_path, empty_home):
     def git(*args):
         return (
             subprocess.check_output(

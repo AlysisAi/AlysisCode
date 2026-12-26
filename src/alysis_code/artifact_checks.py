@@ -254,7 +254,7 @@ class ArtifactChecks:
                         "No compatible calculation route is available for this workbook.",
                     )
                 else:
-                    from .office.calculation import recalculate
+                    from .office.calculation import UnknownToCalculator, recalculate
                     from .office.sheets import UnsupportedFormula
 
                     try:
@@ -298,13 +298,36 @@ class ArtifactChecks:
                         }
                     except DeadlineExhausted:
                         raise
-                    except UnsupportedFormula as exc:
+                    except (UnsupportedFormula, UnknownToCalculator) as exc:
+                        # Errors saved in the file are there for whoever opens it.
+                        saved = [
+                            f"{sheet}!{cell} {text}"
+                            for (sheet, cell), (kind, text) in _cached_formula_values(
+                                snapshot
+                            ).items()
+                            if kind == "e"
+                        ]
+                        if saved:
+                            said = (
+                                "But the file is saved with errors as results: "
+                                f"{', '.join(saved[:5])} ({len(saved)} in all). Correct those that "
+                                "are not meant to be there, and keep the other formulas."
+                            )
+                        elif getattr(exc, "errors", None):
+                            said = (
+                                "Look at what those calculate with. Keep the other formulas, and "
+                                "mention that the results were not checked here."
+                            )
+                        else:
+                            said = (
+                                "This says nothing against the workbook: keep the formulas it has, "
+                                "and mention that their results were not checked here."
+                            )
                         record(
                             "calculation",
                             "Formula results",
-                            "not_checked",
-                            f"{exc} This says nothing against the workbook: keep the formulas it "
-                            "has, and mention that their results were not checked here.",
+                            "failed" if saved else "not_checked",
+                            f"{exc} {said}",
                         )
                     except (ValueError, OSError, ImportError, RuntimeError) as exc:
                         record("calculation", "Formula results", "failed", str(exc))

@@ -552,7 +552,9 @@ class OwlConnections:
                 "additionalProperties": False,
             },
             self.search,
-            {"eager_schema": True, "read_only_context": True},
+            # The owl's own directory search, under the name of the desktop's: that one is
+            # unavailable here, and its mark must not refuse this one (host_owned).
+            {"eager_schema": True, "read_only_context": True, "host_owned": True},
         )
 
     def tool(self) -> ToolDef:

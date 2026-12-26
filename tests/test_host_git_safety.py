@@ -113,12 +113,16 @@ def test_safety_configuration_is_appended_once_and_wins():
             "GIT_CONFIG_VALUE_1": "fixture",
         }
     )
-    assert env["GIT_CONFIG_COUNT"] == "4"
+    assert env["GIT_CONFIG_COUNT"] == "5"
     assert (env["GIT_CONFIG_KEY_1"], env["GIT_CONFIG_VALUE_1"]) == ("user.name", "fixture")
-    pairs = {(env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"]) for i in (2, 3)}
-    assert pairs == {("safe.bareRepository", "explicit"), ("core.fsmonitor", "false")}
+    pairs = {(env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"]) for i in (2, 3, 4)}
+    assert pairs == {
+        ("safe.bareRepository", "explicit"),
+        ("core.fsmonitor", "false"),
+        ("log.showSignature", "false"),
+    }
     assert build_git_process_env(env) == env  # idempotent
-    assert build_git_process_env({"GIT_CONFIG_COUNT": "not-a-number"})["GIT_CONFIG_COUNT"] == "2"
+    assert build_git_process_env({"GIT_CONFIG_COUNT": "not-a-number"})["GIT_CONFIG_COUNT"] == "3"
 
 
 def test_explicitly_named_git_directory_still_works(tmp_path, monkeypatch):

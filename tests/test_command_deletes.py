@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ntpath
 import os
 import time
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -60,6 +62,18 @@ KNOWN = [
         ["sub/x.txt", "sub/y.txt"],
     ),
     ("powershell", "[System.IO.File]::Delete('α.txt')", ["α.txt"]),
+    ("powershell", "$f = 'α.txt'; [IO.File]::Delete($f)", ["α.txt"]),
+    (
+        "powershell",
+        "foreach ($f in Get-ChildItem sub) { [System.IO.File]::Delete($f.FullName) }",
+        ["sub/x.txt", "sub/y.txt"],
+    ),
+    ("powershell", "gci *.log | % { [IO.File]::Delete($_.FullName) }", ["日志.log"]),
+    ("powershell", "(Get-ChildItem sub).FullName | Remove-Item", ["sub/x.txt", "sub/y.txt"]),
+    ("powershell", "(Get-Item α.txt).Delete()", ["α.txt"]),
+    ("powershell", "Get-ChildItem -Name *.log | Remove-Item", ["日志.log"]),
+    ("powershell", "cd sub; $n = gci . -Name; ri $n", ["sub/x.txt", "sub/y.txt"]),
+    ("powershell", "[IO.File]::Delete((Resolve-Path α.txt))", ["α.txt"]),
     ("powershell", 'powershell -Command "Remove-Item β.txt"', ["β.txt"]),
     ("posix", "rm -f α.txt 日志.log", ["α.txt", "日志.log"]),
     ("posix", "cd sub && rm *", ["sub/x.txt", "sub/y.txt"]),
@@ -82,6 +96,30 @@ def test_the_files_are_named_and_counted(folder, dialect, command, expected) -> 
     assert result is not None and names(result.files, folder) == expected
     assert result.count == len(expected) and not result.patterns and not result.folders
     assert result.recoverable is False
+
+
+@pytest.mark.parametrize(
+    "command, expected",
+    [
+        ("rm -rf sub/{x.txt,y.txt}", ["sub/x.txt", "sub/y.txt"]),
+        ("rm -f ./{α.txt,'日志.log'}", ["α.txt", "日志.log"]),
+        ('rm -f "$PWD"/{"a,b.txt",sub/{x.txt,y.txt}}', ["a,b.txt", "sub/x.txt", "sub/y.txt"]),
+        ("d=sub; rm -rf $d/{x.txt,y.txt}", ["sub/x.txt", "sub/y.txt"]),
+        ("rm {α,β}.txt", ["α.txt", "β.txt"]),
+    ],
+)
+def test_a_list_in_braces_names_its_files_and_not_the_folder_they_are_in(
+    folder, command, expected
+) -> None:
+    result = found(command, folder, "posix")
+    assert names(result.files, folder) == expected and result.count == len(expected)
+    assert not result.folders and not result.patterns and not result.others
+
+
+def test_braces_that_stand_for_unknown_names_name_no_folder(folder) -> None:
+    for command in ("rm -rf sub/{1..3}", "rm -rf sub/{x.txt,$other}"):
+        result = found(command, folder, "posix")
+        assert not result.files and not result.folders and result.others and result.count is None
 
 
 @pytest.mark.parametrize(
@@ -282,13 +320,96 @@ def test_a_name_that_systems_compare_differently_is_not_decided(test, name, pick
 
 
 @pytest.mark.parametrize(
+    "command",
+    [
+        "Remove-Item -LiteralPath (Join-Path sub x.txt) -Force",
+        'Remove-Item -Path ($folder + "/x.txt") -Recurse',
+        "$p = Join-Path (Get-Location) 'sub'; Remove-Item $p -Recurse",
+        '$here = Get-Location; Remove-Item "$here/sub" -Recurse',
+        "$f = if ($x) { 'α.txt' } else { 'β.txt' }; Remove-Item $f",
+        "(Get-ChildItem sub).Name | Remove-Item",
+        "Get-ChildItem sub -Name | Remove-Item",
+        "Get-ChildItem sub/*.txt -Name | Remove-Item",
+        "$n = Get-ChildItem -Name; Set-Location sub; Remove-Item $n",
+        "[IO.File]::Delete([IO.Path]::Combine($PWD, 'α.txt'))",
+        "[IO.Directory]::GetFiles('sub') | % { [IO.File]::Delete($_) }",
+        "[IO.Directory]::EnumerateFiles($PWD, '*.log') | Remove-Item",
+        "[IO.File]::ReadAllLines('α.txt') | ForEach-Object { Remove-Item $_ }",
+        "'α.txt'.Replace('α', 'β') | Remove-Item",
+        "$p = @{ Path = 'sub'; Recurse = $true }; Remove-Item @p",
+        "$p = @{ Path = 'sub' }; Get-ChildItem @p | Remove-Item",
+    ],
+)
+def test_words_of_the_command_are_not_named_as_files(folder, command) -> None:
+    result = found(command, folder, "powershell")
+    assert result.others and result.count is None
+    assert not result.files and not result.folders and not result.patterns
+
+
+@pytest.mark.parametrize(
+    "dialect, command, folders",
+    [
+        ("posix", "mv sub/* . && rmdir sub", ["sub"]),
+        ("posix", "mv α.txt β.txt sub/ && rm -rf sub", ["sub"]),
+        ("powershell", "Move-Item sub/* .; Remove-Item sub -Recurse", ["sub"]),
+        ("cmd", "move sub\\* . & rd /s /q sub", ["sub"]),
+        ("posix", "mv α.txt sub/ && rm sub/*.txt", []),
+    ],
+)
+def test_after_a_move_nobody_counts_what_a_folder_holds(folder, dialect, command, folders) -> None:
+    result = found(command, folder, dialect)
+    assert result.count is None and names(result.folders, folder) == folders
+    assert result.others is not bool(folders)
+
+
+def test_a_move_leaves_a_file_deleted_by_its_name_alone(folder) -> None:
+    result = found("mv α.txt sub/ && rm β.txt", folder, "posix")
+    assert names(result.files, folder) == ["β.txt"] and result.count == 1 and not result.others
+
+
+@pytest.mark.parametrize(
+    "command, expected",
+    [
+        ("$o = @{ Force = $true }; Remove-Item α.txt @o", ["α.txt"]),
+        ("$o = @{ Force = $true }; gci *.log | Remove-Item @o", ["日志.log"]),
+        ("Remove-Item '@types'", ["@types"]),
+    ],
+)
+def test_options_kept_in_a_variable_are_not_named_as_a_file(folder, command, expected) -> None:
+    (folder / "@types").write_text("x", encoding="utf-8")
+    result = found(command, folder, "powershell")
+    assert names(result.files, folder) == expected and result.count == 1 and not result.others
+
+
+def test_a_filter_that_is_worked_out_does_not_name_the_whole_folder(folder) -> None:
+    result = found('gci sub -Filter ("*." + $ending) | Remove-Item', folder, "powershell")
+    assert result.count is None and not result.files
+
+
+@pytest.mark.parametrize(
     "dialect, command",
     [
         ("powershell", "Remove-Item (Get-Content list.txt)"),
+        ("powershell", "[IO.File]::Delete($unknown)"),
+        ("powershell", "gci sub | % { [IO.File]::Delete($_.Name) }"),
         ("powershell", 'foreach ($n in 1..9) { Remove-Item "f$n.txt" }'),
         ("posix", "rm $(cat list)"),
         ("posix", "cat list | xargs rm"),
         ("posix", "git clean -fdx"),
+        ("posix", 'eval "rm -rf $folder"'),
+        ("powershell", 'Invoke-Expression "Remove-Item $folder -Recurse"'),
+        ("posix", 'c="rm -rf sub"; eval "$c"'),
+        ("posix", 'c="rm -rf sub"; $c'),
+        ("posix", 'RM="rm -rf"; $RM sub'),
+        ("posix", 'for c in "rm α.txt" "rm β.txt"; do $c; done'),
+        ("powershell", "$c = 'Remove-Item sub -Recurse'; Invoke-Expression $c"),
+        ("powershell", "$c = 'Remove-Item sub -Recurse'; Invoke-Expression -Command $c"),
+        ("posix", 'c="rm -rf sub"; bash -c "$c"'),
+        ("posix", 'c="git clean -fdx"; $c'),
+        ("posix", 'for c in "git clean" ls; do $c -fdx; done'),
+        ("posix", "for c in shred ls; do $c -u α.txt; done"),
+        ("posix", 'c="find . -name x.txt -delete"; eval "$c"'),
+        ("powershell", "$c = 'del a.txt'; cmd /c $c"),
         ("posix", "python3 -c 'import os; os.remove(open(\"list\").read())'"),
         ("posix", "node -e 'require(\"fs\").rmSync(process.env.X)'"),
     ],
@@ -302,12 +423,108 @@ def test_a_delete_that_cannot_be_followed_is_still_said(folder, dialect, command
 @pytest.mark.parametrize(
     "dialect, command",
     [
+        ("posix", "n=1; while [ $n -le 3 ]; do rm f$n.txt; n=$((n+1)); done"),
+        ("posix", "n=1\nuntil [ $n -gt 3 ]; do\n  rm f$n.txt\n  ((n++))\ndone"),
+        ("posix", "n=1; while [ $n -le 3 ]; do rm f$n.txt; let n+=1; done"),
+        ("posix", "f=f1.txt; for n in 2 3; do for m in 1; do rm $f; done; f=f$n.txt; done"),
+        ("powershell", '$n = 1; while ($n -le 3) { Remove-Item "f$n.txt"; $n++ }'),
+        ("powershell", '$n = 1; do { Remove-Item "f$n.txt"; $n += 1 } while ($n -le 3)'),
+        ("powershell", 'for ($n = 1; $n -le 3; $n++) { Remove-Item "f$n.txt" }'),
+        ("powershell", "$f = 'f1.txt'; 2..3 | % { if (Test-Path $f) { ri $f }; $f = \"f$_.txt\" }"),
+        ("powershell", '$n = 1; ++$n; Remove-Item "f$n.txt"'),
+        ("posix", 'f=f1.txt; while [ -n "$f" ]; do rm $f; read -r f; done < list'),
+        ("posix", "n=1; up() { ((n++)); }; for x in a b c; do rm f$n.txt; up; done"),
+        ("posix", "n=1; while [ $n -le 3 ]; do rm f$n.txt; n=`expr $n + 1`; done"),
+        ("posix", "n=1; time while [ $n -le 3 ]; do rm f$n.txt; n=$((n+1)); done"),
+        ("posix", "f=f1.txt; for x in 1 2; do rm $f; for f in f2.txt f3.txt; do ls; done; done"),
+        ("posix", "n=1; ((n++)); rm f$n.txt"),
+        ("posix", 'n=1; echo "$((x = 5, n++))"; rm f$n.txt'),
+        ("posix", "f=f1.txt; printf -v f f2.txt; rm $f"),
+        ("posix", "f=f1.txt; unset f; rm -f $f"),
+        ("posix", 'f=f1.txt; g=f2.txt; eval "f=$g"; rm $f'),
+        ("powershell", '$n = 1; while ($n -le 3) { Remove-Item "f$n.txt"; $script:n++ }'),
+        (
+            "powershell",
+            '$n = 1; :all while ($true) { ri "f$n.txt"; if ($n++ -ge 3) { break all } }',
+        ),
+        ("powershell", '$n = 1; (1..3).ForEach({ Remove-Item "f$n.txt"; $n++ })'),
+        ("powershell", "$f = 'f1.txt'; $f, $g = 'f2.txt', 'f3.txt'; Remove-Item $f"),
+        ("powershell", "$f = 'f1.txt'; $global:f = 'f2.txt'; Remove-Item $f"),
+        ("powershell", "$f = 'f1.txt'; Set-Variable -Name f -Value f2.txt; Remove-Item $f"),
+        ("powershell", "$f = 'f1.txt'; Set-Variable -Name:f -Value:f2.txt; Remove-Item $f"),
+        ("powershell", "$f = 'f1.txt'; gc list.txt | Tee-Object -Variable f; Remove-Item $f"),
+    ],
+)
+def test_a_variable_that_a_loop_changes_is_not_taken_for_its_first_value(
+    folder, dialect, command
+) -> None:
+    for name in ("f1.txt", "f2.txt", "f3.txt"):
+        (folder / name).write_text("x", encoding="utf-8")
+    result = found(command, folder, dialect)
+    assert result.others and result.count is None and not result.files
+
+
+@pytest.mark.parametrize(
+    "dialect, command, expected",
+    [
+        ("posix", "d=sub; for n in x y; do ls; done; rm $d/x.txt; d=x", ["sub/x.txt"]),
+        ("posix", "while read n; do f=α.txt; rm $f; done", ["α.txt"]),
+        (
+            "posix",
+            "sub=sub; for n in 1 2; do ls --sub=$n; done; rm $sub/*",
+            ["sub/x.txt", "sub/y.txt"],
+        ),
+        (
+            "powershell",
+            "$d = 'sub'; foreach ($n in 1..2) { $n }; ri $d/x.txt; $d = 'x'",
+            ["sub/x.txt"],
+        ),
+        ("powershell", "$f = 'α.txt'; 1..2 | % { (Get-Date).Year; ri $f }", ["α.txt"]),
+        ("posix", "cd . && f=α.txt && g=β.txt && rm $f $g", ["α.txt", "β.txt"]),
+        ("posix", "f=α.txt; (f=β.txt; ls); ((n = 2)); rm $f", ["α.txt"]),
+        ("posix", "rm `pwd`/α.txt", ["α.txt"]),
+        ("powershell", "$f = 'α.txt'; Write-Host \"--- $f ---\"; Remove-Item $f", ["α.txt"]),
+        ("powershell", "$f = 'α.txt'; git checkout -- $f; Remove-Item $f", ["α.txt"]),
+        ("powershell", 'gci sub | % { Write-Host "-- $_"; ri $_ }', ["sub/x.txt", "sub/y.txt"]),
+    ],
+)
+def test_a_variable_that_a_loop_leaves_alone_keeps_its_value(
+    folder, dialect, command, expected
+) -> None:
+    result = found(command, folder, dialect)
+    assert names(result.files, folder) == expected and not result.others
+
+
+@pytest.mark.parametrize(
+    "dialect, command",
+    [
+        ("powershell", "$f = 'α.txt'\n@('β.txt') | Out-File log\nRemove-Item $f"),
+        ("powershell", "$f = 'α.txt'\n[Console]::WriteLine('β.txt')\nRemove-Item $f"),
+        ("powershell", "$f = 'α.txt'; (Get-Item β.txt); Remove-Item $f"),
+        ("powershell", "$f = 'α.txt'; $n = 'β.txt'; Remove-Item $f"),
+        ("powershell", "$f = gci . | ? { $_.Name -eq 'α.txt'\n}\n'β.txt'\n$f | Remove-Item"),
+        ("posix", 'f=α.txt\n[ -f "$f" ] && rm "$f"'),
+    ],
+)
+def test_what_follows_an_assignment_is_not_taken_for_its_value(folder, dialect, command) -> None:
+    result = found(command, folder, dialect)
+    assert names(result.files, folder) == ["α.txt"] and result.count == 1 and not result.patterns
+
+
+@pytest.mark.parametrize(
+    "dialect, command",
+    [
         ("powershell", "Write-Output 'Remove-Item α.txt'; Get-ChildItem | Select-Object Name"),
         ("powershell", "Remove-Item *.txt -WhatIf"),
         ("posix", "echo rm α.txt; grep -r 'rm -rf' ."),
         ("posix", "git clean -n; git status"),
         ("posix", "rsync -a a/ b/"),
         ("cmd", "echo del α.txt"),
+        ("posix", 'G=git; $G commit -m "Clean up; rm old notes from the guide"'),
+        ("posix", 'G="git -C sub"; $G commit -m "Shorter setup\n\nrm and mv are explained now"'),
+        ("posix", "A=awk; $A '{ rm += $1 } END { print rm }' α.txt"),
+        ("posix", 'note="Clean up; rm old notes"; eval "echo \'$note\'"; bash -c "echo \'$note\'"'),
+        ("posix", 'c="grep -rn rm sub"; $c; eval "$c"; bash -c "$c"'),
         ("posix", ""),
     ],
 )
@@ -329,6 +546,32 @@ def test_folders_that_may_not_be_read_and_network_paths_are_not_looked_at(folder
     monkeypatch.setattr(os, "lstat", lambda path, **k: looked.append(str(path)) or real(path, **k))
     result = found(r"Remove-Item \\\\server\\share\\*.txt, \\\\server\\a.txt", folder, "powershell")
     assert len(result.patterns) == 2 and not any("server" in path for path in looked)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        r"\\server\share\a.txt",
+        "//server/share/a.txt",
+        r"/\server\share\a.txt",
+        r"\/server/share/a.txt",
+        r"\??\UNC\server\share\a.txt",
+    ],
+)
+def test_a_network_path_is_not_looked_at_with_either_slash(monkeypatch, path) -> None:
+    looked: list[str] = []
+    windows = ModuleType("ntpath")
+    vars(windows).update(vars(ntpath), lexists=lambda name: looked.append(name))
+    system = ModuleType("os")
+    vars(system).update(vars(os), name="nt", path=windows)
+    monkeypatch.setattr("alysis_code.command_deletes.os", system)
+
+    result = command_deletes(f"Remove-Item '{path}'", cwd=None, dialect="powershell")
+    assert result is not None and result.patterns == (path,)
+    assert not looked
+
+    command_deletes(r"Remove-Item 'C:\share\a.txt'", cwd=None, dialect="powershell")
+    assert looked
 
 
 def test_a_very_large_folder_stays_bounded(folder, monkeypatch) -> None:
@@ -358,6 +601,7 @@ FOLDER_CHANGES = [
     ("powershell", "$f = Get-Item α.txt; Set-Location sub; Remove-Item $f", ["α.txt"]),
     ("powershell", "$f = 'x.txt'; Set-Location sub; Remove-Item $f", ["sub/x.txt"]),
     ("powershell", "Set-Location sub; [IO.File]::Delete('α.txt')", ["α.txt"]),
+    ("powershell", "Set-Location sub; $f = 'α.txt'; [IO.File]::Delete($f)", ["α.txt"]),
     ("cmd", "del α.txt & cd sub", ["α.txt"]),
     # A change that ends with its group, shell, pipe or background job.
     ("posix", "(cd sub && ls); rm α.txt", ["α.txt"]),
@@ -578,6 +822,17 @@ def test_text_is_no_command_and_every_spelling_of_one_is(
         'bash -c "$(cat <<E\nrm α.txt\nE\n)"',
         "cat > σημ.txt <<E\n$(rm α.txt)\nE",
         "cat > run.sh <<'E'\nrm α.txt\nE\nsh run.sh",
+        # Run on the document's own line, behind another program, or found by the program itself
+        "cat > run.sh <<'E' && bash run.sh\nrm α.txt\nE",
+        "cat > run.sh <<E; sh run.sh\nrm α.txt\nE",
+        "cat <<'E' > run.sh && ./run.sh\nrm α.txt\nE",
+        "cat > run.sh <<'E'\nrm α.txt\nE\nenv ./run.sh",
+        "cat > run.sh <<'E'\nrm α.txt\nE\ntimeout 60 ./run.sh",
+        "cat > run.sh <<'E'\nrm α.txt\nE\nsudo -u ana ./run.sh",
+        "cat > run.sh <<'E'\nrm α.txt\nE\nexec ./run.sh",
+        "cat > run.sh <<'E'\nrm α.txt\nE\nnice -n 5 bash run.sh",
+        "cat > Makefile <<'E'\nclean:\n\trm α.txt\nE\nmake clean",
+        "cat > .git/hooks/pre-commit <<'E'\nrm α.txt\nE\ngit commit -m listo",
         "echo `rm α.txt`",
         'echo "$(rm α.txt)"',
         "f() { d=sub; }; d=.; f; rm $d/x.txt",
@@ -597,6 +852,8 @@ def test_text_that_only_goes_to_a_file_is_no_delete(folder) -> None:
         "cat > run.sh <<'E'\nrm α.txt\nE",
         "tee run.sh <<E >/dev/null\nrm α.txt\nE",
         "cat > LÉEME.md <<'E'\nrm α.txt\nE\ngit add LÉEME.md",
+        "cat > σημ.md <<'E'\nrm α.txt\nE\ncat σημ.md && git add σημ.md && git status",
+        "cat <<'E' > σημ.md && echo έτοιμο\nrm α.txt\nE",
         "cat > σημ.md <<E\nrm α.txt costs $(date)\nE",
         "git commit -m \"$(cat <<'E'\nArregla el título del informe, drop the rm call\nE\n)\"",
         "python3 - <<'E'\nprint('Resumen del mes')\nE",
@@ -727,5 +984,12 @@ def test_a_very_long_command_is_answered_soon_and_never_as_complete(folder) -> N
     rows = (f"$x{n} = gci | ? {{$_.Length -gt {n}}}\n$x{n} | ri\n" for n in range(20_000))
     started = time.monotonic()
     deletes = found("".join(rows), folder, "powershell")
+    assert time.monotonic() - started < 20
+    assert deletes is not None and deletes.count is None and deletes.others
+
+
+def test_very_many_open_braces_are_read_soon(folder) -> None:
+    started = time.monotonic()
+    deletes = found("rm " + "{α," * 60_000, folder, "posix")
     assert time.monotonic() - started < 20
     assert deletes is not None and deletes.count is None and deletes.others

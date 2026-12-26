@@ -1,3 +1,4 @@
+import os
 import subprocess
 
 import pytest
@@ -88,7 +89,21 @@ def test_show_and_status_match_fixture_without_writes(tmp_path):
     } == before
 
 
-@pytest.mark.skipif(__import__("os").name != "nt", reason="Windows runner routing")
+def test_a_commit_in_a_test_starts_no_upkeep_that_goes_on_after_it(tmp_path):
+    """What lets a test compare a repository byte by byte (see conftest.py)."""
+    git = ["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    commit = subprocess.run(
+        [*git, "commit", "--allow-empty", "-m", "first"],
+        env={**os.environ, "GIT_TRACE": "1"},
+        capture_output=True,
+        check=True,
+    ).stderr
+    assert b"built-in: git commit" in commit
+    assert b"git maintenance run" not in commit and b"git gc" not in commit
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows runner routing")
 @pytest.mark.parametrize("lazy", [False, True])
 def test_shell_inspection_uses_readonly_worker_before_writable_runner(tmp_path, monkeypatch, lazy):
     from alysis_code.contained_read_tools import ContainedReadTools
@@ -123,7 +138,7 @@ def test_shell_inspection_uses_readonly_worker_before_writable_runner(tmp_path, 
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.skipif(__import__("os").name != "nt", reason="Windows runner routing")
+@pytest.mark.skipif(os.name != "nt", reason="Windows runner routing")
 def test_history_graph_selects_native_readonly_before_limited_adapter(tmp_path, monkeypatch):
     import subprocess
 

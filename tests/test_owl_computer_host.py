@@ -462,6 +462,50 @@ def test_typing_goes_up_front_with_the_key_that_sends_it_however_many_servers_sh
         assert set(first[: 2 if computer_last and others == 6 else 3]) <= sent
 
 
+@pytest.mark.parametrize("asking", [0, 2], ids=["none", "two that ask to go up front"])
+def test_an_owl_with_a_computer_always_sees_how_to_run_a_command_there(host, asking):
+    """The host's agents server has the command tool of the owl's computer among dozens of others.
+    It goes with every request, also beside tools that ask to, so an owl needs no search to know
+    that it can list a folder without opening a window."""
+    from types import SimpleNamespace
+
+    from alysis_code.agent.tool_discovery import install_tool_discovery
+    from alysis_code.person_request import tool_up_front_with
+
+    _, _, computers = host
+
+    def mounted(server, name, **marks):
+        metadata = {
+            "tool_type": "mcp",
+            "schema_up_front": True,
+            "mcp_server_id": server,
+            "host_mcp_tool": name,
+            **marks,
+        }
+        return SimpleNamespace(
+            parameters={}, description="", metadata=metadata, as_openai_tool=lambda: {}
+        )
+
+    agents = [f"tool{index}" for index in range(30)] + ["list_bots", "coordinate_bots", "vm_exec"]
+    tools = {
+        f"mcp__agents__{name}": mounted("agents", name, up_front=name in agents[:asking])
+        for name in agents
+    }
+    for tool in computers.tools():
+        name = tool["function"]["name"]
+        tools[f"mcp__computer__{name}"] = mounted(
+            "computer", name, up_front_with=tool_up_front_with({"_meta": tool.get("_meta")})
+        )
+    install_tool_discovery(tools, compact_owl_catalog=True)
+
+    in_view = {
+        tool.metadata.get("host_mcp_tool")
+        for tool in tools.values()
+        if tool.metadata.get("schema_up_front")
+    }
+    assert {"vm_exec", "list_bots", "coordinate_bots", "computer_observe"} <= in_view
+
+
 @pytest.mark.parametrize("query", ["Öffnungszeiten Pergamonmuseum", "故宫 开放时间"])
 def test_once_a_submission_may_have_gone_through_no_other_is_sent_in_that_turn(host, query):
     from alysis_code.bots.browser_tools import BrowserNotSent

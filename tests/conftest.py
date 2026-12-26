@@ -18,9 +18,16 @@ import pytest
 # Tests never read or write the real one; a test of the keyring brings its own.
 os.environ.setdefault("PYTHON_KEYRING_BACKEND", "keyring.backends.null.Keyring")
 
+from _chat_facade import restored_chat_modules  # noqa: E402
 from _test_shards import assign_shards, parse_shard  # noqa: E402
 
+from alysis_code.git_safe import NO_GIT_UPKEEP, with_git_config  # noqa: E402
 from alysis_code.mcp.oauth import build_pkce_challenge  # noqa: E402
+
+# After a commit or fetch Git tidies the repository in a process of its own, which goes on while
+# a test already compares the files. An xdist worker inherits the setting.
+if "maintenance.auto" not in os.environ.values():
+    os.environ.update(with_git_config(os.environ, NO_GIT_UPKEEP))
 
 _TEST_SHARD = pytest.StashKey[tuple[int, int]]()
 
@@ -123,6 +130,29 @@ def isolate_terminal_ownership_records(tmp_path_factory: pytest.TempPathFactory)
             os.environ.pop(key, None)
         else:
             os.environ[key] = previous
+
+
+@pytest.fixture(autouse=True)
+def isolate_chat_modules():
+    """No test runs with functions an earlier one put into the chat modules."""
+    with restored_chat_modules():
+        yield
+
+
+@pytest.fixture
+def monkeypatch(isolate_chat_modules: None, monkeypatch: pytest.MonkeyPatch):
+    """Set up after the chat modules are saved, so its changes are undone before they return."""
+    return monkeypatch
+
+
+@pytest.fixture
+def empty_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A home folder of the test's own, without this computer's skills and Git settings."""
+    home = tmp_path_factory.mktemp("home")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    return home
 
 
 _LOCAL_MEMORY_DIRECTORY = pytest.StashKey[tempfile.TemporaryDirectory]()

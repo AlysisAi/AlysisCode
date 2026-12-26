@@ -59,6 +59,24 @@ def test_protocol_rejects_requests_over_size_limit() -> None:
     assert exc.value.code == "request_too_large"
 
 
+def test_protocol_accepts_text_that_ends_in_half_an_emoji() -> None:
+    # What JSON.stringify writes when a host cut a file's text in the middle of an emoji.
+    line = (
+        '{"id": 1, "method": "chat.send", "protocol_version": "1", "params":'
+        ' {"message": "Καλημέρα 😀 \\ud83d", "image_paths": ["\\ude00.png"],'
+        ' "whole": "\\ud83d\\ude00"}}'
+    )
+
+    params = parse_request_line(line).params
+
+    assert params == {
+        "message": "Καλημέρα 😀 \ufffd",
+        "image_paths": ["\ufffd.png"],
+        "whole": "😀",
+    }
+    json.dumps(params, ensure_ascii=False).encode("utf-8")
+
+
 def test_protocol_version_remains_v1() -> None:
     assert PROTOCOL_VERSION == "1"
     assert capabilities_payload()["protocol_version"] == "1"

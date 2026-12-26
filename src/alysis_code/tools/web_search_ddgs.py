@@ -25,6 +25,21 @@ class DdgsUnreachableError(DdgsSearchError):
     """No search site answered, which says nothing about what can be found."""
 
 
+class SearchSiteRefusedError(RuntimeError):
+    """A search site answered that it doesn't take this search."""
+
+
+class _SaysWhenRefused:
+    """Laid over a ddgs engine, which reads a refusal (403, 429, the 202 of a robot check) as a
+    page without hits."""
+
+    def request(self, *args: Any, **kwargs: Any) -> str:
+        response = self.http_client.request(*args, **kwargs)  # type: ignore[attr-defined]
+        if response.status_code != 200:
+            raise SearchSiteRefusedError(f"HTTP {response.status_code}")
+        return response.text
+
+
 # Alysis Owls use only explicitly selected ddgs text engines. Automatic
 # selection can fill the result limit with opaque redirect paths.
 _BACKENDS = ("yahoo", "duckduckgo", "yandex", "mojeek")
@@ -36,6 +51,12 @@ DDGS_UNREACHABLE_GUIDANCE = (
     "not a search without results. Do not report that nothing was found. Try once more, or "
     "read a known public page. If that fails too, tell the person that web search can't be "
     "reached from this computer right now."
+)
+DDGS_REFUSED_GUIDANCE = (
+    "The search did not run: the search sites refused it, as they do after many searches from "
+    "one connection. This is not a search without results. Do not report that nothing was found. "
+    "Read a known public page, or tell the person that web search is being refused right now and "
+    "may work again later."
 )
 KEYLESS_WEB_SEARCH_ENV = "ALYSIS_WEB_SEARCH_KEYLESS"
 _KEYLESS_DISABLED_VALUES = frozenset({"0", "false", "off", "no", "disabled"})
@@ -149,7 +170,7 @@ def _transient(error: Exception) -> bool:
 
 def _went_unanswered(error: Exception) -> bool:
     # ddgs raises for a search without hits too, but then with only its own text.
-    # A failed request is passed along as the exception that caused it.
+    # A failed or refused request is passed along as the exception that caused it.
     return isinstance(error, TimeoutError) or any(isinstance(arg, Exception) for arg in error.args)
 
 
@@ -178,11 +199,15 @@ def _default_text_search(
         retry_left = True
         answered = False
         unanswered: Exception | None = None
+        refused = False
         for backend in _BACKENDS:
             # ddgs silently switches unknown engines to automatic selection.
             engine = ENGINES["text"].get(backend)
             if engine is None:
                 continue
+            if not issubclass(engine, _SaysWhenRefused):
+                engine = type(engine.__name__, (_SaysWhenRefused, engine), {})
+                ENGINES["text"][backend] = engine
             # The isolated Alysis Owls server has no local DNS. Pass its HTTPS
             # proxy explicitly to ddgs, including engines with native HTTP clients.
             host = urlsplit(engine.search_url).hostname
@@ -214,6 +239,7 @@ def _default_text_search(
                             continue
                     if _went_unanswered(exc):
                         unanswered = exc
+                        refused |= any(isinstance(arg, SearchSiteRefusedError) for arg in exc.args)
                     else:
                         answered = True
                     break
@@ -226,7 +252,9 @@ def _default_text_search(
                     return batch
                 break
     if unanswered is not None and not answered:
-        raise DdgsUnreachableError(DDGS_UNREACHABLE_GUIDANCE) from unanswered
+        raise DdgsUnreachableError(
+            DDGS_REFUSED_GUIDANCE if refused else DDGS_UNREACHABLE_GUIDANCE
+        ) from unanswered
     return []
 
 

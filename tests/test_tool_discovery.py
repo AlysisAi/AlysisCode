@@ -128,6 +128,81 @@ def test_owl_overview_finds_both_offered_and_deferred_reads():
     assert set(tools) == {*original, "tool_search"}
 
 
+def test_a_search_says_which_tools_it_already_has_do_what_the_words_ask():
+    # An owl searched for a way to run a command, heard only of other tools, and told its person
+    # that it couldn't open its files. The tool it had says so in its description, not its name.
+    texts = {
+        "mcp__agents__vm_exec": "Run a shell command. Your files are there: list and read them.",
+        "mcp__agents__make_file": "Make a file for the person.",
+        "mcp__mail__list_messages": "List the messages in a folder.",
+        "mcp__mail__send_message": "Send a message to a person.",
+        "mcp__mail__move_message": "Move a message to a folder.",
+        "mcp__calendar__create_event": "Put an event in a calendar.",
+        "mcp__calendar__delete_event": "Take an event out of a calendar.",
+        "mcp__notes__find": "Βρίσκει μια σημείωση.",
+    }
+    tools = {
+        name: replace(tool(name, schema_up_front=True), description=text)
+        for name, text in texts.items()
+    }
+    tools["mcp__agents__show_widget"] = tool("mcp__agents__show_widget")
+    install_tool_discovery(tools, compact_owl_catalog=True)
+
+    def told(query, **more):
+        found = tools["tool_search"].run({"query": query, **more})
+        return [entry["name"].rsplit("__", 1)[-1] for entry in found.get("already_available", [])]
+
+    assert told("command shell") == ["vm_exec"]
+    # Others whose names have a word of the search don't hide it, however many they are.
+    assert told("list files") == ["list_messages", "make_file", "vm_exec"]
+    assert "vm_exec" in told("list files", limit=1)
+    assert told("read csv file")[-1] == "vm_exec"
+    assert told("σημείωση") == ["find"]
+    # Words that no tool has don't hide the one that another word names.
+    assert told("δες το calendar μου για αύριο") == ["create_event", "delete_event"]
+    assert told("dentist appointment calendar Thursday") == ["create_event", "delete_event"]
+    assert told("ssh shell kubectl") == ["vm_exec"]
+    # A word most of them have says nothing of a tool.
+    assert told("book a flight") == []
+    assert told("ημερολόγιο") == told("") == []
+
+
+def test_an_owl_that_searches_for_its_files_in_any_words_hears_of_its_command_tool():
+    command = "mcp__agents__vm_exec"
+    tools = {
+        command: tool(
+            command,
+            "Run a shell command.",
+            schema_up_front=True,
+            mcp_server_id="agents",
+            host_mcp_tool="vm_exec",
+        ),
+        "mcp__mail__move_message": tool("mcp__mail__move_message", "Move a message to a folder."),
+    }
+    without = {name: one for name, one in tools.items() if name != command}
+    install_tool_discovery(tools, compact_owl_catalog=True)
+    install_tool_discovery(without, compact_owl_catalog=True)
+    for query in ("finance folder", "φάκελος οικονομικών", "Dateien lesen", "打开文件"):
+        assert command in tools["tool_search"].run({"query": query})["guidance"]
+        assert "your own computer" not in without["tool_search"].run({"query": query})["guidance"]
+    # One it lists isn't named twice.
+    found = tools["tool_search"].run({"query": "shell"})
+    assert found["already_available"][0]["name"] == command
+    assert command not in found["guidance"]
+
+
+def test_a_word_most_tools_have_hardly_counts_in_an_owls_search():
+    texts = {f"mcp__app__{name}": "Work with the items in the app." for name in "abcdefgh"}
+    texts["mcp__app__items_in_the_app"] = "Something else."
+    texts["mcp__app__z"] = "Archive it."
+    tools = {name: replace(tool(name), description=text) for name, text in texts.items()}
+    install_tool_discovery(tools, compact_owl_catalog=True)
+    found = tools["tool_search"].run({"query": "archive items in the app"})
+    assert found["tools"][0]["name"] == "mcp__app__z"
+    # Where every tool has it, it still finds them.
+    assert tools["tool_search"].run({"query": "app"})["matched_count"] == len(texts)
+
+
 @pytest.mark.parametrize(
     "case", ["missing", "collision", "configured", "renamed", "untrusted", "off"]
 )

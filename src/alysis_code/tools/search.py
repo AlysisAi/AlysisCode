@@ -18,6 +18,7 @@ from typing import Any, TextIO
 
 from ..command_text import command_text
 from ..file_worker_confinement import worker_is_confined
+from ..host_programs import host_program
 from ..linked_folders import has_second_name, walk_without_links
 from ..project_folders import containing_root
 from ..sensitive_paths import in_key_folder
@@ -32,12 +33,21 @@ _SEARCH_RG_MAX_CONTEXT_LINES = 5
 _SEARCH_RG_MAX_RESULTS = 500
 _RG_PROBE_TIMEOUT_S = 2.0
 _SEARCH_RG_TIMEOUT_S = 15.0
+# On a line of a few megabytes, such as a JSON file without line breaks, ``re`` can take minutes
+# or hours, and nothing can stop it. Longer lines go to ``regex``, which takes a time limit.
+_LONG_LINE_CHARS = 10_000
+# A pattern that names the carriage return itself, as a character or as an escape. "[^\r\n]" only
+# keeps it out, and "\\r" is a backslash and a letter: both are passed over.
+_CARRIAGE_RETURN_RE = re.compile(
+    r"\[\^\]?(?:\\.|\[:\^?\w+:\]|[^\]\\])*\]|\\\\|(\r|\\r|\\x0[dD]|\\u000[dD]|\\[xuU]\{0*[dD]\})",
+    re.DOTALL,
+)
 
 
 def _rg_available() -> bool:
     try:
         cp = subprocess.run(
-            ["rg", "--version"],
+            [host_program("rg"), "--version"],
             check=False,
             capture_output=True,
             **command_text(),
@@ -54,7 +64,7 @@ def _rg_supports_no_config() -> bool:
         return _RG_NO_CONFIG_SUPPORTED
     try:
         cp = subprocess.run(
-            ["rg", "--no-config", "--version"],
+            [host_program("rg"), "--no-config", "--version"],
             check=False,
             capture_output=True,
             **command_text(),
@@ -120,10 +130,6 @@ def _shown_path(rel_path: str) -> str:
     return rel_path.encode("utf-8", errors="surrogateescape").decode("utf-8", errors="replace")
 
 
-def _is_hidden_relpath(rel_path: str) -> bool:
-    return any(part.startswith(".") and part not in {"", ".", ".."} for part in rel_path.split("/"))
-
-
 def _iter_candidate_files(
     *,
     root: Path,
@@ -136,6 +142,10 @@ def _iter_candidate_files(
         yield base
         return
 
+    # As in a shell, "*" leaves a name with a leading dot out and ".eslintrc*" asks for it.
+    names_hidden = [
+        glob for glob in globs if not glob.startswith("!") and glob.rpartition("/")[2][:1] == "."
+    ]
     # Each folder's ignore rules with its ancestors', from the outermost in: (folder, patterns).
     rules_by_folder: dict[str, list[tuple[str, list[str]]]] = {}
     for current_root, dirnames, filenames in walk_without_links(base):
@@ -156,10 +166,14 @@ def _iter_candidate_files(
             path = Path(current_root) / filename
             if path.is_symlink() or not path.is_file():
                 continue
-            rel = _rel_path(root, path)
-            if not include_hidden and _is_hidden_relpath(rel):
-                continue
             base_rel = f"{folder}{filename}"
+            # Hidden folders are out already, except the searched one, which was asked for.
+            if (
+                not include_hidden
+                and filename.startswith(".")
+                and not any(glob_matches(glob, base_rel) for glob in names_hidden)
+            ):
+                continue
             if not matches_globs(base_rel, globs):
                 continue
             # As in ripgrep, a pattern that asks for a file wins over one that ignores it.
@@ -261,7 +275,7 @@ def _pattern_spellings(pattern: str, *, literal: bool) -> list[str]:
 
 def _compile_python_matchers(
     *, pattern: str, literal: bool, case_sensitive: bool
-) -> Callable[[str], int | None]:
+) -> Callable[[str, float], int | None]:
     matchers = [
         _compile_python_matcher(pattern=spelling, literal=literal, case_sensitive=case_sensitive)
         for spelling in _pattern_spellings(pattern, literal=literal)
@@ -269,20 +283,20 @@ def _compile_python_matchers(
     if len(matchers) == 1:
         return matchers[0]
 
-    def _first_match(line: str) -> int | None:
-        return min((at for m in matchers if (at := m(line)) is not None), default=None)
+    def _first_match(line: str, time_left: float) -> int | None:
+        return min((at for m in matchers if (at := m(line, time_left)) is not None), default=None)
 
     return _first_match
 
 
 def _compile_python_matcher(
     *, pattern: str, literal: bool, case_sensitive: bool
-) -> Callable[[str], int | None]:
-    """Where the first match starts in a line, or None."""
+) -> Callable[[str, float], int | None]:
+    """Where the first match starts in a line, or None. TimeoutError after ``time_left`` seconds."""
     if literal:
         needle = pattern if case_sensitive else pattern.casefold()
 
-        def _literal_match(line: str) -> int | None:
+        def _literal_match(line: str, _time_left: float) -> int | None:
             start = (line if case_sensitive else line.casefold()).find(needle)
             return start if start >= 0 else None
 
@@ -294,8 +308,20 @@ def _compile_python_matcher(
     except re.error as e:
         raise SearchError(f"Invalid regex: {e}") from e
 
-    def _regex_match(line: str) -> int | None:
-        found = rx.search(line)
+    # A brace that is no repeat count is plain text to ``re``, and has a meaning of its own there.
+    limited = re.sub(
+        r"(?s)(\\(?:N\{[^}]*\}|.))|\{(?!\d+\}|\d*,\d*\})", lambda m: m[1] or r"\{", pattern
+    )
+
+    def _regex_match(line: str, time_left: float) -> int | None:
+        if len(line) <= _LONG_LINE_CHARS:
+            found = rx.search(line)
+        else:
+            import regex  # only here: each search starts a process that would have to load it
+
+            found = regex.search(
+                limited, line, flags=int(flags), timeout=time_left, concurrent=True
+            )
         return found.start() if found is not None else None
 
     return _regex_match
@@ -524,7 +550,11 @@ def search_rg(
     if _rg_available():
         # A bounded search must not open ignore/Git files above its search scope.
         # Those parents may be outside the OS sandbox's approved workspace.
-        cmd = ["rg", "--no-ignore-parent", "--no-require-git"]
+        cmd = [host_program("rg"), "--no-ignore-parent", "--no-require-git"]
+        if not any(found[1] for found in _CARRIAGE_RETURN_RE.finditer(pattern)):
+            # Without it, "$" never matches in a file with Windows line endings. With it, ripgrep
+            # refuses a pattern that looks for those endings.
+            cmd.append("--crlf")
         if _rg_supports_no_config():
             cmd.append("--no-config")
         if worker_is_confined():
@@ -678,13 +708,16 @@ def search_rg(
 
     deadline = time.monotonic() + _SEARCH_RG_TIMEOUT_S
 
-    def _python_timed_out() -> bool:
+    def _end_out_of_time() -> None:
         nonlocal truncated, timed_out
-        if time.monotonic() < deadline:
-            return False
         if not matches:
             raise SearchError(_timeout_message(backend="python fallback"))
         truncated = timed_out = True
+
+    def _python_timed_out() -> bool:
+        if time.monotonic() < deadline:
+            return False
+        _end_out_of_time()
         return True
 
     def _search_file(p: Path) -> bool:
@@ -694,7 +727,11 @@ def search_rg(
                 if _python_timed_out():
                     return False
                 line = line.rstrip("\r\n")
-                match_start = matcher(line)
+                try:
+                    match_start = matcher(line, max(0.001, deadline - time.monotonic()))
+                except TimeoutError:
+                    _end_out_of_time()
+                    return False
                 if match_start is None:
                     continue
                 append_status = _append_match(

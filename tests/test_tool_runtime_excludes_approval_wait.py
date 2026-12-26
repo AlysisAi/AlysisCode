@@ -10,13 +10,16 @@ runtime and ``approval_wait_ms`` carries the wait for separate disclosure
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from alysis_code.agent.turn import core as turn_core
 from alysis_code.agent_loop import create_session
 from alysis_code.config import AppConfig
+from alysis_code.execution_deadline import ExecutionDeadline
 from alysis_code.llm.openai_compat import LLMResponse, ToolCall
 from alysis_code.surface import ApprovalDecision, ApprovalRequest
 from alysis_code.surface.noop_surface import NoopSurface
@@ -45,36 +48,55 @@ class _FakeClient:
         return response
 
 
-class _WaitingSurface(NoopSurface):
-    """Approves after a real sleep, accounting the wait like the interactive
-    surfaces do (TuiSurface / RichSurface both keep approval_wait_ms_total)."""
+class _Clock:
+    """Time passes only where a test says so, whatever the machine is doing."""
 
-    def __init__(self, wait_seconds: float) -> None:
-        self._wait_seconds = wait_seconds
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class _WaitingSurface(NoopSurface):
+    """Approves after a wait, accounted the way the interactive surfaces do
+    (TuiSurface / RichSurface both keep approval_wait_ms_total)."""
+
+    def __init__(self, clock: _Clock, waits: list[float]) -> None:
+        self._clock = clock
+        self._waits = iter(waits)
         self.approval_wait_ms_total = 0
         self.approvals: list[ApprovalRequest] = []
         self.tool_end_events: list[Any] = []
 
     def request_approval(self, request: ApprovalRequest) -> ApprovalDecision:
         self.approvals.append(request)
-        started = time.perf_counter()
-        time.sleep(self._wait_seconds)
-        self.approval_wait_ms_total += int((time.perf_counter() - started) * 1000)
+        wait_seconds = next(self._waits)
+        self._clock.now += wait_seconds
+        self.approval_wait_ms_total += int(wait_seconds * 1000)
         return ApprovalDecision(allow=True)
 
     def on_tool_end(self, event: Any) -> None:
         self.tool_end_events.append(event)
 
 
-def test_tool_elapsed_excludes_approval_wait(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Measure approval wait versus a host write, independent of OS worker availability/startup.
+def _write_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    waits: dict[str, float],
+    write_seconds: float,
+    run_seconds: float | None = None,
+) -> tuple[_WaitingSurface, ExecutionDeadline]:
+    """Write each file in a call of its own that first waits for the person, on the test's clock."""
+    # Independent of OS worker availability/startup.
     monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_MODE", "off")
-    surface = _WaitingSurface(wait_seconds=0.4)
-    cfg = AppConfig(model="test-model", routing_mode="code_only")
+    clock = _Clock()
+    monkeypatch.setattr(turn_core, "perf_counter", clock)
+    surface = _WaitingSurface(clock, list(waits.values()))
+    deadline = ExecutionDeadline.from_duration(run_seconds, clock=clock)
     session = create_session(
-        cfg=cfg,
+        cfg=AppConfig(model="test-model", routing_mode="code_only"),
         root=tmp_path,
         mode="review",
         yes=False,
@@ -84,41 +106,67 @@ def test_tool_elapsed_excludes_approval_wait(
         session_log_dir_override=tmp_path / "sessions",
         session_id_override="f7-approval-wait",
         surface=surface,
+        execution_deadline=deadline,
     )
-    fake_client = _FakeClient(
-        [
-            LLMResponse(
-                content="",
-                tool_calls=[
-                    ToolCall(
-                        id="tc1",
-                        name="fs_write",
-                        arguments={"path": "note.txt", "content": "hello\n"},
-                    )
-                ],
-                raw={},
-            ),
-            LLMResponse(content="Wrote the note.", tool_calls=[], raw={}),
-        ]
-    )
-    session.client = fake_client  # type: ignore[assignment]
+    write = session.tools["fs_write"]
 
+    def timed_write(arguments: dict[str, Any]) -> Any:
+        result = write.run(arguments)
+        clock.now += write_seconds
+        return result
+
+    session.tools["fs_write"] = replace(write, run=timed_write)
+    responses = [
+        LLMResponse(
+            content="",
+            tool_calls=[
+                ToolCall(
+                    id=f"tc-{name}",
+                    name="fs_write",
+                    arguments={"path": name, "content": "hello\n"},
+                )
+            ],
+            raw={},
+        )
+        for name in waits
+    ]
+    responses.append(LLMResponse(content="Wrote them.", tool_calls=[], raw={}))
+    session.client = _FakeClient(responses)  # type: ignore[assignment]
     try:
-        session.run_turn("write hello to note.txt")
+        session.run_turn("write hello to " + ", ".join(waits))
     finally:
         session.close()
+    return surface, deadline
+
+
+def test_tool_elapsed_excludes_approval_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    surface, _ = _write_files(tmp_path, monkeypatch, waits={"note.txt": 39.75}, write_seconds=0.25)
 
     assert (tmp_path / "note.txt").read_text(encoding="utf-8") == "hello\n"
     assert [request.kind for request in surface.approvals] == ["fs_write"]
-    events = [event for event in surface.tool_end_events if event.name == "fs_write"]
-    assert len(events) == 1
-    event = events[0]
-    # The wait is reported on its own, exactly as the surface counted it. Had it been counted in
-    # the tool's runtime, elapsed_ms would be at least the wait itself; a millisecond write stays far
-    # below it even on a busy machine, so no fixed bound is needed.
-    assert event.approval_wait_ms == surface.approval_wait_ms_total
-    assert event.approval_wait_ms >= 400
-    assert 0 <= event.elapsed_ms < event.approval_wait_ms
+    (event,) = [event for event in surface.tool_end_events if event.name == "fs_write"]
+    assert event.approval_wait_ms == surface.approval_wait_ms_total == 39750
+    assert event.elapsed_ms == 250
+
+
+def test_a_slow_approval_does_not_make_the_next_write_look_too_long_for_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The person takes 250 s over the first write, which leaves about 150 s of the run. Another
+    # write takes a moment, so it still fits.
+    surface, deadline = _write_files(
+        tmp_path,
+        monkeypatch,
+        waits={"one.txt": 250.0, "two.txt": 1.0},
+        write_seconds=0.25,
+        run_seconds=400.0,
+    )
+
+    assert [event.status for event in surface.tool_end_events] == ["done", "done"]
+    assert (tmp_path / "two.txt").is_file()
+    assert deadline.estimated_duration_seconds("mutation_tool") == 0.25
 
 
 def test_tui_surface_accumulates_approval_wait() -> None:

@@ -17,6 +17,7 @@ from alysis_code.llm.anthropic_messages import AnthropicMessagesClient
 from alysis_code.llm.gemini_generate_content import GeminiGenerateContentClient
 from alysis_code.llm.openai_compat import OpenAICompatClient
 from alysis_code.llm.openai_responses import OpenAIResponsesClient
+from alysis_code.llm.types import LLMError
 
 _SEPARATORS = ["\u2028", "\u2029", "\x85"]
 _CALL_ID = "call_1"
@@ -103,8 +104,7 @@ def _responses_events(text: str) -> list[dict[str, Any]]:
     ]
 
 
-@pytest.mark.parametrize("separator", _SEPARATORS)
-@pytest.mark.parametrize(
+_every_protocol = pytest.mark.parametrize(
     ("client_type", "model", "events"),
     [
         pytest.param(AnthropicMessagesClient, "claude-sonnet-4-6", _anthropic_events, id="claude"),
@@ -113,6 +113,10 @@ def _responses_events(text: str) -> list[dict[str, Any]]:
         pytest.param(OpenAIResponsesClient, "gpt-model", _responses_events, id="responses"),
     ],
 )
+
+
+@pytest.mark.parametrize("separator", _SEPARATORS)
+@_every_protocol
 def test_a_unicode_line_separator_does_not_cut_a_streamed_reply(
     client_type: Any, model: str, events: Any, separator: str
 ) -> None:
@@ -137,3 +141,58 @@ def test_a_unicode_line_separator_does_not_cut_a_streamed_reply(
 
     assert response.content == text
     assert [call.arguments for call in response.tool_calls] == [{"content": text}]
+
+
+@_every_protocol
+def test_half_an_emoji_does_not_fail_a_streamed_reply(
+    client_type: Any, model: str, events: Any
+) -> None:
+    # A server that cuts text by UTF-16 units sends half an emoji as an escape in its JSON.
+    text = "Γεια \ud83d σου"
+    body = "".join(f"data: {json.dumps(event)}\n\n" for event in events(text))
+    if client_type is OpenAICompatClient:
+        body += "data: [DONE]\n\n"
+
+    client = client_type(
+        base_url="https://example.com/v1",
+        api_key="test",
+        model=model,
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, content=body.encode("ascii")
+            )
+        ),
+    )
+    response = client.chat(messages=[{"role": "user", "content": "Γράψε το"}], stream=True)
+
+    assert response.content == text
+    assert [call.arguments for call in response.tool_calls] == [{"content": text}]
+
+
+@pytest.mark.parametrize(
+    ("client_type", "model", "events"),
+    [
+        pytest.param(AnthropicMessagesClient, "claude-sonnet-4-6", _anthropic_events, id="claude"),
+        pytest.param(GeminiGenerateContentClient, "gemini-2.5-pro", _gemini_events, id="gemini"),
+    ],
+)
+def test_a_streamed_call_with_a_number_that_is_not_json_is_not_taken(
+    client_type: Any, model: str, events: Any
+) -> None:
+    # Taken, it would be saved, and no later request of the chat could be written as JSON.
+    body = "".join(f"data: {json.dumps(event)}\n\n" for event in events("number"))
+    body = body.replace('\\"number\\"', "NaN").replace('{"content": "number"}', '{"content": NaN}')
+    assert "NaN" in body
+    client = client_type(
+        base_url="https://example.com/v1",
+        api_key="test",
+        model=model,
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, content=body.encode("ascii")
+            )
+        ),
+    )
+
+    with pytest.raises(LLMError):
+        client.chat(messages=[{"role": "user", "content": "Write it"}], stream=True)

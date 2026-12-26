@@ -18,9 +18,11 @@ from ..person_request import (
     tool_gives_no_website_input,
     tool_goes_before,
     tool_only_browses,
+    tool_only_starts,
     tool_shows_screen,
     tool_stands_in_for,
     tool_stays_in_own_computer,
+    tool_tells_outcome,
     tool_up_front_with,
 )
 from ..runtime_kind import RuntimeKind, normalize_runtime_kind
@@ -655,6 +657,10 @@ class McpToolBinding:
     # Of those, it only moves about or reads pages in its browser: a failed one changed nothing.
     only_browses_hint: bool = False
     shows_screen_hint: bool = False
+    # Of those, a command, a program or a file there: its own answer says what came of it.
+    tells_outcome_hint: bool = False
+    # Of those, it only starts a program: what the program did is told later.
+    only_starts_hint: bool = False
     # The tools of its server it says go up front with it (person_request.tool_up_front_with).
     up_front_with: tuple[str, ...] = ()
     # The Engine's own tool it only stands in for (person_request.tool_stands_in_for).
@@ -2023,6 +2029,8 @@ class McpManager:
                             ),
                             only_browses_hint=tool_only_browses(record.tool.raw_payload),
                             shows_screen_hint=tool_shows_screen(record.tool.raw_payload),
+                            tells_outcome_hint=tool_tells_outcome(record.tool.raw_payload),
+                            only_starts_hint=tool_only_starts(record.tool.raw_payload),
                             up_front_with=tool_up_front_with(record.tool.raw_payload),
                             stands_in_for=tool_stands_in_for(record.tool.raw_payload),
                             goes_before=tool_goes_before(record.tool.raw_payload),

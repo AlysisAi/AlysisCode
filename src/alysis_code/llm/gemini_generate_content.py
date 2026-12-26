@@ -1470,7 +1470,9 @@ def _camel_to_snake(value: str) -> str:
 
 
 def _response_from_json(data: dict[str, Any]) -> httpx.Response:
-    return httpx.Response(200, json=data)
+    # In ASCII, half an emoji stays an escape, and two halves from two events become one again.
+    # NaN isn't JSON: kept in the chat, it would fail every later request.
+    return httpx.Response(200, content=json.dumps(data, allow_nan=False).encode("ascii"))
 
 
 def _append_unique(target: list[Any], values: list[Any]) -> None:

@@ -7,6 +7,7 @@ No formula is evaluated here. Inspection deliberately never reads cached results
 from __future__ import annotations
 
 import hashlib
+import importlib
 import io
 import math
 import re
@@ -14,14 +15,21 @@ import sys
 import warnings
 import zipfile
 from collections.abc import Collection
+from contextvars import ContextVar
 from copy import copy
 from datetime import date, datetime, time, timedelta
+from functools import cache
 from pathlib import Path
+from types import SimpleNamespace
 from xml.etree import ElementTree as ET
 
 from . import SpreadsheetAuthoringError, cell_editing, cell_ranges, charts
 
 MAX_SHEETS = 16
+# Workbooks people have, such as one with a sheet for each day, hold more than those made here.
+MAX_EXISTING_SHEETS = 255
+# One sheet can bring a dozen parts along: its links, tables, charts, pictures and comments.
+MAX_PARTS = 12 * MAX_EXISTING_SHEETS
 MAX_CELLS = 50_000
 MAX_ROWS = 10_000
 MAX_COLUMNS = 256
@@ -143,6 +151,7 @@ GUIDE = {
     "revision": "When the reader asks what changed, put the source identifier and previous and new values beside the affected result on the first relevant sheet. Include the previous and new result and the difference in its own unit where meaningful. Use the edit receipt's revision_evidence to check saved values and recalculated effects. Never infer a previous value from a missing cache. Keep identifiers, units, formulas and unrelated rows intact.",
     "limits": {
         "sheets": MAX_SHEETS,
+        "sheets_of_an_existing_workbook": MAX_EXISTING_SHEETS,
         "cells_and_bounding_area": MAX_CELLS,
         "rows": MAX_ROWS,
         "columns": MAX_COLUMNS,
@@ -165,7 +174,7 @@ GUIDE = {
     "limitations": [
         "Create and edit recalculate formulas in the delivered workbook when LibreOffice is configured. See calculation.state. Inspecting formulas alone does not verify cached results. No macros or external workbook references.",
         "Formula references use local A1 ranges, including whole columns (B:B) and rows (1:1), and English functions; named/structured/array formulas are unsupported.",
-        "In a workbook with charts, filters, conditional formats, validations, pivot tables or other features of its own program, cell values, formulas and formats can be changed and everything else is kept; layout changes, protected sheets, macros and signed workbooks are refused.",
+        "In a workbook with charts, filters, conditional formats, validations, pivot tables or other features of its own program, cell values, formulas and formats can be changed and everything else is kept; in a protected sheet, only the contents of the cells left open for input can be changed. Layout changes, macros and signed workbooks are refused.",
         "Edits change cells of existing sheets and add cells beside or below the data. They do not insert rows or columns between existing ones, rename sheets or rewrite existing formula references.",
         "Inspection returns bounded cell text previews, complete counts and an editability report; caches are not returned.",
     ],
@@ -478,6 +487,11 @@ def _dated(value, number_format: str | None):
         return value
     # Excel counts a day that never existed before this one, so earlier dates are ambiguous.
     return moment if moment >= datetime(1900, 3, 1) else value
+
+
+def _keeps_text(previous, number_format: str | None) -> bool:
+    """Whether a cell already holds a date or time as text, so a new one is written the same way."""
+    return isinstance(previous, str) and _dated(previous, number_format) != previous
 
 
 def _serial(value, epoch=None):
@@ -1339,7 +1353,7 @@ def _package(data: bytes, *, preservation_profile: bool = False) -> list[str]:
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             infos = archive.infolist()
-            if len(infos) > 512 or sum(i.file_size for i in infos) > MAX_ZIP_BYTES:
+            if len(infos) > MAX_PARTS or sum(i.file_size for i in infos) > MAX_ZIP_BYTES:
                 raise ValueError(
                     "Workbook exceeds package expansion limit. Its cells can still be read: "
                     "inspect it with cells set to a sheet's name."
@@ -1487,7 +1501,7 @@ def _package(data: bytes, *, preservation_profile: bool = False) -> list[str]:
             if filled_area > MAX_CELLS:
                 raise WorkbookBeyondEditing(f"Workbook holds more than {MAX_CELLS} cells")
             if (
-                not 1 <= sheet_count <= MAX_SHEETS
+                not 1 <= sheet_count <= MAX_EXISTING_SHEETS
                 or cell_count > MAX_CELLS
                 or total_area > MAX_CELLS
                 or total_text > MAX_TEXT
@@ -1498,16 +1512,59 @@ def _package(data: bytes, *, preservation_profile: bool = False) -> list[str]:
     return sorted(blockers)
 
 
+# The modules that call warnings.warn about what openpyxl drops or replaces while it reads.
+_OPENPYXL_READERS = (
+    "openpyxl.packaging.custom",
+    "openpyxl.packaging.relationship",
+    "openpyxl.reader.drawings",
+    "openpyxl.reader.excel",
+    "openpyxl.reader.workbook",
+    "openpyxl.styles.stylesheet",
+    "openpyxl.workbook.child",
+    "openpyxl.worksheet._reader",
+    "openpyxl.worksheet.header_footer",
+)
+_openpyxl_notices: ContextVar[list[str] | None] = ContextVar("openpyxl_notices", default=None)
+
+
+def _openpyxl_warn(message, category=None, stacklevel=1, source=None):
+    notices = _openpyxl_notices.get()
+    if notices is None:
+        warnings.warn(message, category, stacklevel + 1, source)
+    else:
+        notices.append(str(message))
+
+
+@cache
+def _hear_openpyxl() -> None:
+    """Let ``_load`` hear openpyxl's notices about its own workbook, and nothing else.
+
+    ``warnings.catch_warnings`` changes the whole process. Recording there also catches what
+    garbage collection and other threads report, which refuses a good workbook. And another
+    thread that uses it meanwhile (FastAPI does for every answer) takes the recorder away, so
+    a notice about lost content goes unheard.
+    """
+    for name in _OPENPYXL_READERS:
+        module = importlib.import_module(name)
+        if hasattr(module, "warn"):
+            module.warn = _openpyxl_warn
+        else:
+            module.warnings = SimpleNamespace(warn=_openpyxl_warn)
+
+
 def _load(data: bytes):
     from openpyxl import load_workbook
 
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        try:
-            book = load_workbook(io.BytesIO(data), data_only=False, keep_links=False)
-        except Exception as exc:
-            raise ValueError("Workbook cannot be safely read by openpyxl") from exc
-    notes = ["openpyxl reported unsupported or lossy content"] if caught else []
+    _hear_openpyxl()
+    heard: list[str] = []
+    listening = _openpyxl_notices.set(heard)
+    try:
+        book = load_workbook(io.BytesIO(data), data_only=False, keep_links=False)
+    except Exception as exc:
+        raise ValueError("Workbook cannot be safely read by openpyxl") from exc
+    finally:
+        _openpyxl_notices.reset(listening)
+    notes = ["openpyxl reported unsupported or lossy content"] if heard else []
     if any(
         isinstance(cell.value, float) and not math.isfinite(cell.value)
         for ws in book.worksheets
@@ -2043,6 +2100,7 @@ def _edit_in_place(
         "changes_applied": len(changes),
         "formula_count": evidence["formula_count"],
         "results_kept": evidence["results_kept"],
+        "added_cells": evidence["added_cells"],
         **{
             key: evidence[key]
             for key in ("extended_tables", "rows_outside_tables")
@@ -2059,6 +2117,7 @@ def _extend_tables(book, before: dict) -> tuple[list[dict], list[dict]]:
 
     extended, left_out = [], []
     for ws in book.worksheets:
+        merged = cell_editing.Areas(area.bounds for area in ws.merged_cells.ranges)
 
         def now(row: int, column: int, ws=ws):
             # Reading ws.cell would create the cell, and with it a longer sheet.
@@ -2078,6 +2137,7 @@ def _extend_tables(book, before: dict) -> tuple[list[dict], list[dict]]:
                 held_before,
                 now,
                 lambda row, column, ws=ws: (ws.title, row, column) in before,
+                lambda row, column, merged=merged: merged.at(row, column) is not None,
                 sheet=ws.title,
             )
             if total:
@@ -2204,20 +2264,21 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
                     )
             if "format_like" in change:
                 cell_ranges.copy_look(cell, change["format_like"], extents[sheet])
-            normalized.append((cell, value, formula, style, style_only))
+            new_look = "number_format" in style or "format_like" in change
+            normalized.append((cell, value, formula, style, style_only, new_look))
         changed = 0
         examples = []
         before = {
             (cell.parent.title, cell.row, cell.column): cell.value
-            for cell, _, _, _, style_only in normalized
+            for cell, _, _, _, style_only, _ in normalized
             if not style_only
         }
-        for cell, value, formula, style, style_only in normalized:
+        for cell, value, formula, style, style_only, new_look in normalized:
             if not style_only:
                 old_value, old_type = cell.value, cell.data_type
                 previous = _evidence_cell(cell) if len(examples) < MAX_CHANGE_EXAMPLES else None
-                # Text already kept in a cell with a date format stays text unless asked.
-                if not formula and (old_type != "s" or "number_format" in style):
+                # A date already kept as text in a cell with a date format stays text unless asked.
+                if not formula and (new_look or not _keeps_text(old_value, cell.number_format)):
                     value = _dated(value, style.get("number_format", cell.number_format))
                 cell.value = value
                 if isinstance(value, str) and not formula:
@@ -2265,6 +2326,7 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
         "changes_applied": len(changes),
         **({"extended_tables": grown} if grown else {}),
         **({"rows_outside_tables": left_out} if left_out else {}),
+        "added_cells": [place for place, value in before.items() if value is None],
         "revision_evidence": {
             "source_sha256": expected,
             "cell_edits": {

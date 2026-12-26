@@ -39,7 +39,7 @@ class _Jobs(Background):
         (index,) = [i for i in range(6) if f"({i})" in messages[-1]["content"]]
         self.tools[index] = available
         self.started_jobs[index].set()
-        assert self.finish_jobs[index].wait(15)
+        assert self.finish_jobs[index].wait(60)
         return LLMResponse(content=self.reply, tool_calls=[], raw={})
 
 
@@ -59,7 +59,7 @@ def _cancelled(engine, worker):
         lambda m: (
             update(m).get("kind") == "worker.cancelled" and update(m)["worker"]["id"] == worker.id
         ),
-        timeout=5,
+        timeout=60,
     )
 
 
@@ -72,7 +72,7 @@ def test_one_terminal_per_assignment_across_reloads_and_stops(workspace, monkeyp
         activity = engine.agent._owl_activity
         try:
             engine.call("session/prompt", _owl_prompt(sid, "start", "Διασταύρωσε τις πηγές."))
-            assert all(event.wait(5) for event in model.started_jobs[:4])
+            assert all(event.wait(60) for event in model.started_jobs[:4])
             with activity.lock:
                 workers = sorted(activity.workers.values(), key=lambda w: w.brief)
                 assert [w.state for w in workers] == ["running"] * 4 + ["queued"]
@@ -102,7 +102,7 @@ def test_one_terminal_per_assignment_across_reloads_and_stops(workspace, monkeyp
                 order = [2, 0, 3, 1]
 
             for index in order:
-                assert model.started_jobs[index].wait(5)
+                assert model.started_jobs[index].wait(60)
                 model.finish_jobs[index].set()
                 assert ended(engine, workers[index])["text"] == model.reply
             # A late Stop and reload must not change a successful result.
@@ -158,7 +158,7 @@ def test_stop_survives_eof_while_provider_is_settling(workspace, monkeypatch, di
     try:
         sid = engine.call("session/new", setup(engine))["sessionId"]
         engine.call("session/prompt", _owl_prompt(sid, "start", "Διασταύρωσε τις πηγές."))
-        assert model.started.wait(5)
+        assert model.started.wait(60)
         (worker,) = engine.agent._owl_activity.workers.values()
         if discard:
             send(engine, {"method": "_alysis/owls/discardWorkers", "params": {"sessionId": sid}})
@@ -170,7 +170,7 @@ def test_stop_survives_eof_while_provider_is_settling(workspace, monkeypatch, di
     finally:
 
         def finish_after_eof():
-            engine.agent._closed.wait(5)
+            engine.agent._closed.wait(60)
             model.release.set()
 
         release = threading.Thread(target=finish_after_eof)

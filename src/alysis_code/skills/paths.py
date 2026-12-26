@@ -35,6 +35,18 @@ def global_skills_state_path(*, user_config_dir: Path | None = None) -> Path:
     return base / "skills.json"
 
 
+def user_project_skills_state_path(*, user_config_dir: Path | None = None) -> Path:
+    """Where the person's own per-project switches for their own and the built-in skills live.
+
+    A file of its own beside the global state, in the person's settings folder: a workspace
+    cannot bring it along.
+    """
+    base = (
+        user_config_dir.expanduser().resolve() if user_config_dir else canonical_user_config_dir()
+    )
+    return base / "skills-by-project.json"
+
+
 def project_managed_skill_root(workspace_root: Path) -> Path:
     return workspace_root.expanduser().resolve() / ".alysis_skills"
 

@@ -2023,6 +2023,8 @@ so a host can bind explicit source review before fetching. It checks the recorde
 the installed bundle matches its baseline; installation rechecks the baseline after review.
 
 `hooks.document.read` and `hooks.document.save` use `layer: user | project | local`, with
-revision checks and the engine's hook schema. Saving project hooks does not grant trust.
+revision checks and the engine's hook schema. Saving project hooks does not grant trust. Saving
+local hooks trusts exactly the saved content, so a host shows all of it before it confirms.
+`hooks.trust` and `hooks.untrust` use `target: project_config | local_config`.
 `hooks.trust` and `tool.trust` accept `expected_hash` to bind host review to exact content.
 `hooks.test` continues to check matches without executing commands.

@@ -79,6 +79,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 import alysis_code.agent.prompt_context as prompt_context_mod
@@ -1423,6 +1424,119 @@ def test_a_refused_private_address_leaves_public_pages_readable(
         assert read["content"] == "Report"
     finally:
         session.close()
+
+
+@pytest.mark.parametrize(
+    ("hosts", "reads", "keeps_web_fetch"),
+    [
+        (["gone.example.com", "docs.example.com"], 1, True),
+        (["docs.example.com", "gone.example.com", "old.example.com", "docs.example.com"], 2, True),
+        (["gone.example.com", "old.example.com", "docs.example.com"], 0, False),
+    ],
+    ids=["one-site-is-gone", "sites-gone-among-readable-ones", "nothing-can-be-reached"],
+)
+def test_a_site_that_is_gone_leaves_the_other_pages_readable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hosts: list[str],
+    reads: int,
+    keeps_web_fetch: bool,
+) -> None:
+    monkeypatch.setattr(
+        "alysis_code.tools.web._resolve_host_addresses", lambda _host, _port: ["93.184.216.34"]
+    )
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "gone.example.com":
+            raise httpx.ConnectTimeout("timed out", request=request)
+        if request.url.host == "old.example.com":
+            raise httpx.ConnectError("All connection attempts failed", request=request)
+        return httpx.Response(200, text="Ώρες λειτουργίας: 9 έως 5")
+
+    surface = _ToolEndCaptureSurface()
+    session = _session(
+        tmp_path, cfg=AppConfig(model="test-model"), mode="readonly", surface=surface
+    )
+    _replace_web_fetch_run(
+        session, lambda args: web_fetch(url=args["url"], transport=httpx.MockTransport(answer))
+    )
+    client = _ScriptedClient(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id=f"tc{i}", name="web_fetch", arguments={"url": f"https://{host}/{i}"}
+                    )
+                ],
+                raw={},
+            )
+            for i, host in enumerate(hosts)
+        ]
+        + [LLMResponse(content="Answered from the pages I could read.", tool_calls=[], raw={})]
+    )
+    session.client = client  # type: ignore[assignment]
+    try:
+        assert session.run_turn("Διάβασε αυτές τις σελίδες.") == 0
+        results = [event["result"] for event in _event_payloads(session.store.path, "tool_result")]
+    finally:
+        session.close()
+
+    assert sum("Ώρες" in result.get("content", "") for result in results) == reads
+    offered = _tool_schema_names(client.call_records[-1]["tools"])
+    assert ("web_fetch" in offered) is keeps_web_fetch
+    first_failure = surface.tool_ends[next(i for i, h in enumerate(hosts) if h[0] != "d")]
+    assert first_failure.status == "failed"
+    assert first_failure.meta["remote_site_reason"] == "site couldn't be reached"
+
+
+@pytest.mark.parametrize(
+    ("urls", "keeps_web_fetch"),
+    [
+        (["https://gone.example.com/a", "http://www.gone.example.com/a"], True),
+        (["https://refuses.test/", "https://gone.example.com/", "https://old.example.net/"], True),
+        (["https://gone.example.com/", "https://old.example.net/"], False),
+    ],
+    ids=["one-site-tried-again", "a-refusal-shows-the-web-is-there", "nothing-answers"],
+)
+@pytest.mark.parametrize("failure", [httpx.ConnectTimeout, httpx.ConnectError, httpx.ProxyError])
+def test_reading_the_web_ends_only_when_no_site_answers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: type[httpx.TransportError],
+    urls: list[str],
+    keeps_web_fetch: bool,
+) -> None:
+    monkeypatch.setattr(
+        "alysis_code.tools.web._resolve_host_addresses", lambda _host, _port: ["93.184.216.34"]
+    )
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "refuses.test":
+            return httpx.Response(403, text="Forbidden")
+        raise failure("no way there", request=request)
+
+    session = _session(tmp_path, cfg=AppConfig(model="test-model"), mode="readonly")
+    _replace_web_fetch_run(
+        session, lambda args: web_fetch(url=args["url"], transport=httpx.MockTransport(answer))
+    )
+    calls = [
+        LLMResponse(
+            content="",
+            tool_calls=[ToolCall(id=f"tc{i}", name="web_fetch", arguments={"url": url})],
+            raw={},
+        )
+        for i, url in enumerate(urls)
+    ]
+    client = _ScriptedClient([*calls, LLMResponse(content="Fertig.", tool_calls=[], raw={})])
+    session.client = client  # type: ignore[assignment]
+    try:
+        assert session.run_turn("Lies diese Seiten.") == 0
+    finally:
+        session.close()
+
+    offered = _tool_schema_names(client.call_records[-1]["tools"])
+    assert ("web_fetch" in offered) is keeps_web_fetch
 
 
 @pytest.mark.parametrize("raises", [True, False])

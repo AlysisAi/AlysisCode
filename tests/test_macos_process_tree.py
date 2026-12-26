@@ -15,7 +15,11 @@ from pathlib import Path
 import pytest
 
 import alysis_code.macos_process_tree as native
-from alysis_code.terminal_ownership import _cleanup_owned_resource, seatbelt_scratch_cleanup_id
+from alysis_code.terminal_ownership import (
+    TerminalOwnershipLedger,
+    _cleanup_owned_resource,
+    seatbelt_scratch_cleanup_id,
+)
 
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="native macOS process ownership")
 
@@ -100,6 +104,59 @@ def test_zombie_is_finished_without_stealing_the_popen_exit_status():
     finally:
         tree.close()
         child.wait(timeout=5)
+
+
+def test_child_of_a_dead_engine_is_recovered_before_it_is_reaped(tmp_path, monkeypatch):
+    # The stand-in parent decides when the exited child is reaped, as launchd does after the
+    # engine's death. Recovery starts before that, and only its group signal releases the child.
+    parent = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import subprocess, sys\n"
+            "child = subprocess.Popen(['/bin/sleep', '60'], start_new_session=True)\n"
+            "print(child.pid, flush=True)\n"
+            "sys.stdin.readline()\n"
+            "child.kill()\n"
+            "child.wait()\n"
+            "sys.stdin.read()\n",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        child = int(parent.stdout.readline())
+        ledger = TerminalOwnershipLedger(tmp_path)
+        record = ledger.track(
+            child_pid=child, termination_mode="process_group", posix_pgid=child
+        ).record_path
+        payload = json.loads(record.read_text())
+        record.write_text(json.dumps({**payload, "owner_start_token": "ended"}))
+        os.kill(child, signal.SIGKILL)
+
+        def exited():
+            state = subprocess.run(
+                ["ps", "-o", "stat=", "-p", str(child)], capture_output=True, text=True
+            )
+            return state.stdout.strip().startswith("Z")
+
+        wait_until(exited)
+        signal_group = os.killpg
+
+        def killpg(pgid, signum):
+            try:
+                signal_group(pgid, signum)
+            finally:
+                parent.stdin.write("\n")
+                parent.stdin.flush()
+
+        monkeypatch.setattr(os, "killpg", killpg)
+        results = ledger.scavenge_stale()
+        assert [result.action for result in results] == ["terminated"]
+        assert not record.exists()
+    finally:
+        parent.communicate(timeout=5)
 
 
 def test_recovery_removes_only_the_recorded_scratch_and_does_not_follow_links(tmp_path):

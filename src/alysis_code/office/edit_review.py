@@ -7,13 +7,21 @@ wrong. These signs are certain facts about the saved cells; whether they matter 
 from __future__ import annotations
 
 import io
+import re
 import warnings
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 
 from openpyxl import load_workbook
 from openpyxl.formula import Tokenizer
 from openpyxl.formula.tokenizer import TokenizerError
-from openpyxl.utils.cell import coordinate_to_tuple, get_column_letter
+from openpyxl.styles.numbers import is_date_format
+from openpyxl.utils.cell import (
+    column_index_from_string,
+    coordinate_to_tuple,
+    get_column_letter,
+)
+
+from . import cell_ranges, charts
 
 _ARITHMETIC = {"+", "-", "*", "/", "^"}
 _MAX_EXAMPLES = 5
@@ -71,14 +79,168 @@ def _without_error(data: bytes, cells: set[tuple[str, str]]) -> set[tuple[str, s
         book.close()
 
 
-def findings(data: bytes, written: Iterable[tuple[str, str]]) -> list[str]:
-    """What stands out about the (sheet, cell) pairs that an edit wrote."""
+_RANGE = re.compile(
+    r"(?:(?:'((?:[^']|'')+)'|([^\W\d][\w.]*))!)?"
+    r"\$?([A-Z]{1,3})\$?([0-9]+):\$?([A-Z]{1,3})\$?([0-9]+)(?![\w(])"
+)
+
+
+def _ranges(formula: str, sheet: str) -> Iterator[tuple[str, tuple[int, int, int, int]]]:
+    """The areas of several rows that a formula takes, as their sheet and their bounds."""
+    for quoted, name, left, top, right, bottom in _RANGE.findall(re.sub(r'"[^"]*"', "", formula)):
+        if int(top) < int(bottom):
+            place = quoted.replace("''", "'") or name or sheet
+            columns = column_index_from_string(left), column_index_from_string(right)
+            yield place.casefold(), (columns[0], int(top), columns[1], int(bottom))
+
+
+def _new_rows(sheet, added: set[tuple[int, int]]) -> dict[int, set[int]]:
+    """The rows written directly below rows that were there, each with the columns that go on.
+    A row of totals over the rows above it is not one more of them."""
+    found: dict[int, set[int]] = {}
+    totals = set()
+    for row, column in added:
+        value = sheet._cells[row, column].value
+        above = sheet._cells.get((row - 1, column))
+        if isinstance(value, str) and value.startswith("="):
+            own = sheet.title.casefold()
+            if any(
+                place == own and area[3] == row - 1 for place, area in _ranges(value, sheet.title)
+            ):
+                totals.add(row)
+        if (row - 1, column) not in added and above is not None and above.value is not None:
+            found.setdefault(row, set()).add(column)
+    return {row: columns for row, columns in found.items() if row not in totals}
+
+
+def _without_formula(sheet, row: int, columns: set[int], added: set[tuple[int, int]]) -> list[str]:
+    """The columns beside the new cells that hold a formula in every row but the new ones."""
+
+    def value(at: int, column: int):
+        cell = sheet._cells.get((at, column))
+        return None if cell is None else cell.value
+
+    beside = set(columns)
+    for step in (-1, 1):
+        column = min(columns) if step < 0 else max(columns)
+        while column + step > 0 and value(row - 1, column + step) is not None:
+            column += step
+            beside.add(column)
+    last = row
+    while any((last + 1, column) in added for column in beside):
+        last += 1
+    result = []
+    for column in sorted(beside):
+        letter = get_column_letter(column)
+        formula, before = value(row - 1, column), value(row - 2, column)
+        if (
+            isinstance(formula, str)
+            and isinstance(before, str)
+            and formula.startswith("=")
+            and before.startswith("=")
+            and cell_ranges._moved(before, f"{letter}{row - 2}", f"{letter}{row - 1}") == formula
+            and any(value(at, column) is None for at in range(row, last + 1))
+        ):
+            result.append(f"{sheet.title}!{letter}{row - 1} {formula[:80]}")
+    return result
+
+
+def _left_behind(book, data: bytes, added: Iterable[tuple[str, int, int]]) -> list[str]:
+    """What still ends at the row above new ones: a spreadsheet program extends some of it as the
+    row is typed, and an edit nothing."""
+    by_sheet: dict[str, set[tuple[int, int]]] = {}
+    for name, row, column in added:
+        by_sheet.setdefault(name, set()).add((row, column))
+    rows, unfilled = {}, []
+    for name, cells in by_sheet.items():
+        sheet = book[name]
+        # Emptying cells that were empty already adds no row.
+        cells = {
+            place
+            for place in cells
+            if (cell := sheet._cells.get(place)) is not None and cell.value is not None
+        }
+        rows[name.casefold()] = found = _new_rows(sheet, cells)
+        for row, columns in found.items():
+            unfilled += _without_formula(sheet, row, columns, cells)
+
+    def ends_above(formula: str, sheet: str = "", row: int = 0) -> bool:
+        return any(
+            any(area[0] <= column <= area[2] for column in rows.get(place, {}).get(area[3] + 1, ()))
+            # A running total ends at its own row.
+            and (place, area[3]) != (sheet.casefold(), row)
+            for place, area in _ranges(formula, sheet)
+        )
+
+    result = []
+    if unfilled:
+        result.append(
+            "The rows above a new row have a formula in a column where the new row has nothing: "
+            f"{'; '.join(unfilled[:_MAX_EXAMPLES])}. Fill it down if the new row is one more of them."
+        )
+    if not any(rows.values()):
+        return result
+    formulas = [
+        f"{sheet.title}!{cell.coordinate} {text[:80]}"
+        for sheet in book.worksheets
+        for cell in sheet._cells.values()
+        if cell.data_type == "f"
+        # An array formula, as a total with FILTER is saved, has its text inside.
+        and isinstance(text := getattr(cell.value, "text", cell.value), str)
+        and ends_above(text, sheet.title, cell.row)
+    ]
+    others = [
+        f"the name {item.name}"
+        for names in (book.defined_names, *(sheet.defined_names for sheet in book.worksheets))
+        for item in names.values()
+        if not item.name.startswith("_xlnm.") and ends_above(item.value or "")
+    ]
+    others += [
+        f"the drop-down list of {sheet.title}!{rule.sqref}"[:120]
+        for sheet in book.worksheets
+        for rule in sheet.data_validations.dataValidation
+        if rule.type == "list" and ends_above(rule.formula1 or "", sheet.title)
+    ]
+    others += [
+        f"the chart {chart.get('title') or 'at ' + chart.get('anchor', '?')} on {sheet}"
+        for sheet, listed in charts.xlsx_charts(data).items()
+        for chart in listed
+        if any(ends_above(series.get("values_range") or "") for series in chart["series"])
+    ]
+    if formulas:
+        result.append(
+            f"Formulas whose range ends at the row above the new rows leave them out: "
+            f"{'; '.join(formulas[:_MAX_EXAMPLES])}"
+            + (
+                f" and {len(formulas) - _MAX_EXAMPLES} more"
+                if len(formulas) > _MAX_EXAMPLES
+                else ""
+            )
+            + ". Change those that are meant to cover the whole list in one more edit of this output. "
+            "A subtotal of earlier rows, such as the last quarter's, is right as it is."
+        )
+    if others:
+        result.append(
+            f"The new rows are also not part of {'; '.join(others[:_MAX_EXAMPLES])}, which ends at the "
+            "row above them. An edit can't change that. If they belong there, tell the person."
+        )
+    return result
+
+
+def findings(
+    data: bytes,
+    written: Iterable[tuple[str, str]],
+    added_cells: Iterable[tuple[str, int, int]] = (),
+) -> list[str]:
+    """What stands out about the (sheet, cell) pairs that an edit wrote. `added_cells` are those
+    of them that were empty, as (sheet, row, column)."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # features this reading does not need
         book = load_workbook(io.BytesIO(data), keep_links=False)
     try:
         sheets = {sheet.title.casefold(): sheet for sheet in book.worksheets}
         on_text: list[tuple[str, str, str]] = []
+        undated: list[str] = []
         columns: dict[str, set[int]] = {}
         cells = set(written)
         for name, reference in sorted(
@@ -91,6 +253,12 @@ def findings(data: bytes, written: Iterable[tuple[str, str]]) -> list[str]:
                 continue
             columns.setdefault(name, set()).add(column)
             if not isinstance(value, str) or not value.startswith("="):
+                if (
+                    isinstance(value, str)
+                    and is_date_format(sheet.cell(row, column).number_format)
+                    and any(character.isnumeric() for character in value)
+                ):
+                    undated.append(f"{name}!{reference} {value[:40]!r}")
                 continue
             for operand in _calculated_with(value):
                 other, _, target = operand.rpartition("!")
@@ -120,6 +288,13 @@ def findings(data: bytes, written: Iterable[tuple[str, str]]) -> list[str]:
                 "they show an error instead of a number. Check their columns and rows against the "
                 "sheet. " + "; ".join(said for _, _, said in on_text[:_MAX_EXAMPLES]) + "."
             )
+        if undated:
+            result.append(
+                f"{len(undated)} of the cells written here have a date or time format but hold text, "
+                "which sorting and formulas don't take as a date. For a real one, give ISO text such "
+                "as 2026-03-31 or 08:15 and set number_format in the same change; more than 24 hours "
+                f"is a number of days. {'; '.join(undated[:_MAX_EXAMPLES])}."
+            )
         for name, added in columns.items():
             sheet = sheets[name.casefold()]
             held = {
@@ -137,6 +312,6 @@ def findings(data: bytes, written: Iterable[tuple[str, str]]) -> list[str]:
                     f"them: {names}. If the new column belongs directly beside the data, it is "
                     "in the wrong place."
                 )
-        return result
+        return result + _left_behind(book, data, added_cells)
     finally:
         book.close()

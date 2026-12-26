@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from ..atomic_io import atomic_write_json
 from .models import DiscoveredSkills, SkillBundle
-from .paths import global_skills_state_path, project_skills_state_path
+from .paths import (
+    global_skills_state_path,
+    project_skills_state_path,
+    user_project_skills_state_path,
+)
 
 SkillInstallSourceKind = Literal["dir", "zip", "git", "scaffold"]
 
@@ -60,6 +65,8 @@ class SkillCatalog:
     global_state: SkillLifecycleState
     project_state: SkillLifecycleState
     lifecycle_issues: tuple[SkillLifecycleIssue, ...] = ()
+    #: The person's own switches for this workspace, kept in their settings folder.
+    user_project_state: SkillLifecycleState = field(default_factory=SkillLifecycleState)
 
 
 def normalize_skill_name(raw: str) -> str:
@@ -100,6 +107,108 @@ def load_project_skill_state_tolerant(
 
 def save_project_skill_state(workspace_root: Path, state: SkillLifecycleState) -> None:
     _save_state(project_skills_state_path(workspace_root), state)
+
+
+def _user_project_skill_key(workspace_root: Path) -> str:
+    """The name the person's settings give a workspace: its resolved path."""
+    return os.path.normcase(os.fspath(workspace_root.expanduser().resolve()))
+
+
+def load_user_project_skill_state(
+    workspace_root: Path,
+    *,
+    user_config_dir: Path | None = None,
+) -> SkillLifecycleState:
+    """The person's own switches for one workspace, for their own and the built-in skills."""
+    path = user_project_skills_state_path(user_config_dir=user_config_dir)
+    projects, problem = _read_user_project_states(path)
+    if problem is not None:
+        raise SkillLifecycleError(f"{problem}: {path}")
+    return projects.get(_user_project_skill_key(workspace_root), SkillLifecycleState())
+
+
+def load_user_project_skill_state_tolerant(
+    workspace_root: Path,
+    *,
+    user_config_dir: Path | None = None,
+) -> tuple[SkillLifecycleState, tuple[SkillLifecycleIssue, ...]]:
+    path = user_project_skills_state_path(user_config_dir=user_config_dir)
+    projects, problem = _read_user_project_states(path)
+    if problem is not None:
+        return SkillLifecycleState(), (
+            SkillLifecycleIssue(source_path=path, message=f"{problem}; using defaults."),
+        )
+    return projects.get(_user_project_skill_key(workspace_root), SkillLifecycleState()), ()
+
+
+def save_user_project_skill_state(
+    workspace_root: Path,
+    state: SkillLifecycleState,
+    *,
+    user_config_dir: Path | None = None,
+) -> None:
+    """Keep the person's switches for one workspace; every other workspace's stay as they are."""
+    path = user_project_skills_state_path(user_config_dir=user_config_dir)
+    projects, problem = _read_user_project_states(path)
+    if problem is not None:
+        # Writing over a file that can't be read would drop the switches of every other workspace.
+        raise SkillLifecycleError(f"{problem}: {path}")
+    key = _user_project_skill_key(workspace_root)
+    if state.disabled_names or state.enabled_names:
+        projects[key] = SkillLifecycleState(
+            disabled_names=state.disabled_names,
+            enabled_names=state.enabled_names,
+        )
+    else:
+        projects.pop(key, None)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(
+        path,
+        {
+            "version": 1,
+            "projects": {
+                name: {
+                    "disabled_names": list(entry.disabled_names),
+                    "enabled_names": list(entry.enabled_names),
+                }
+                for name, entry in sorted(projects.items(), key=lambda item: item[0])
+            },
+        },
+    )
+
+
+def save_skill_switch_for_project(
+    *,
+    workspace_root: Path,
+    name: str,
+    enabled: bool,
+    skill: SkillBundle | None,
+    user_config_dir: Path | None = None,
+) -> None:
+    """Record the person's choice to switch a skill on or off in one workspace only.
+
+    ``skill`` is the skill the name stands for there, when one is found. The switch for a skill of
+    the person's own or a built-in one goes to their settings folder. The list inside the workspace
+    keeps the switches for the workspace's own skills: it travels with the workspace, so it is not
+    the person's word about their skills.
+    """
+    if skill is not None and skill.source_scope != "project":
+        save_user_project_skill_state(
+            workspace_root,
+            set_project_skill_override(
+                load_user_project_skill_state(workspace_root, user_config_dir=user_config_dir),
+                name=skill.name,
+                enabled=enabled,
+            ),
+            user_config_dir=user_config_dir,
+        )
+        return
+    save_project_skill_state(
+        workspace_root,
+        set_project_skill_override(
+            load_project_skill_state(workspace_root), name=name, enabled=enabled
+        ),
+    )
 
 
 def with_managed_install(
@@ -175,11 +284,21 @@ def resolve_skill_catalog(
 ) -> SkillCatalog:
     global_state, global_issues = load_global_skill_state_tolerant(user_config_dir=user_config_dir)
     project_state, project_issues = load_project_skill_state_tolerant(workspace_root)
+    user_project_state, user_project_issues = load_user_project_skill_state_tolerant(
+        workspace_root, user_config_dir=user_config_dir
+    )
     entries: list[SkillCatalogEntry] = []
     effective_skills: dict[str, SkillBundle] = {}
     effective_ordered: list[SkillBundle] = []
     for skill in discovered.ordered:
         key = normalize_skill_name(skill.name)
+        if skill.source_family == "host":
+            # The host's own switch decides about its skills, not a list the workspace holds: that
+            # list names the workspace's skills, and a downloaded project can bring one along.
+            entries.append(SkillCatalogEntry(skill=skill, enabled=True, managed=False))
+            effective_skills[key] = skill
+            effective_ordered.append(skill)
+            continue
         global_record = global_state.managed_installs.get(key)
         project_record = project_state.managed_installs.get(key)
         install_record = (
@@ -191,15 +310,23 @@ def resolve_skill_catalog(
         )
         enabled = True
         disabled_by: str | None = None
-        if skill.source_scope in {"user", "bundled"} and key in global_state.disabled_names:
-            enabled = False
-            disabled_by = "global"
-        if key in project_state.enabled_names:
-            enabled = True
-            disabled_by = None
-        if key in project_state.disabled_names:
-            enabled = False
-            disabled_by = "project"
+        if skill.source_scope == "project":
+            # The list inside the workspace names the workspace's own skills.
+            if key in project_state.disabled_names:
+                enabled = False
+                disabled_by = "project"
+        else:
+            # A skill of the person's own or a built-in one: only the person's settings decide,
+            # everywhere and for this workspace. A downloaded project can bring its list along.
+            if key in global_state.disabled_names:
+                enabled = False
+                disabled_by = "global"
+            if key in user_project_state.enabled_names:
+                enabled = True
+                disabled_by = None
+            if key in user_project_state.disabled_names:
+                enabled = False
+                disabled_by = "project"
         entry = SkillCatalogEntry(
             skill=skill,
             enabled=enabled,
@@ -220,7 +347,8 @@ def resolve_skill_catalog(
         entries=tuple(entries),
         global_state=global_state,
         project_state=project_state,
-        lifecycle_issues=(*global_issues, *project_issues),
+        lifecycle_issues=(*global_issues, *project_issues, *user_project_issues),
+        user_project_state=user_project_state,
     )
 
 
@@ -232,10 +360,16 @@ def resolve_skill_catalog_entry(
     needle = str(raw_name or "").strip().casefold()
     if not needle:
         return None
-    for entry in entries:
-        if needle in entry.skill.lookup_keys():
+    # The skill called so, then one that also answers to the name: one from outside the workspace
+    # before a workspace skill, as in resolve_skill_by_name.
+    answering = [entry for entry in entries if needle in entry.skill.lookup_keys()]
+    for entry in answering:
+        if entry.skill.name.casefold() == needle:
             return entry
-    return None
+    for entry in answering:
+        if not entry.skill.from_workspace:
+            return entry
+    return answering[0] if answering else None
 
 
 def _load_state(path: Path) -> SkillLifecycleState:
@@ -283,6 +417,36 @@ def _load_state_tolerant(path: Path) -> tuple[SkillLifecycleState, tuple[SkillLi
             ),
         )
     return _parse_state_payload_tolerant(raw, path=path)
+
+
+def _read_user_project_states(
+    path: Path,
+) -> tuple[dict[str, SkillLifecycleState], str | None]:
+    """Every workspace's switches in the person's file, or what is wrong with the file."""
+    if not path.exists():
+        return {}, None
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except OSError:
+        return {}, "Failed to read lifecycle state"
+    except UnicodeDecodeError:
+        return {}, "Invalid UTF-8 in lifecycle state"
+    try:
+        raw = json.loads(raw_text)
+    except json.JSONDecodeError:
+        return {}, "Invalid JSON in lifecycle state"
+    projects_raw = raw.get("projects", {}) if isinstance(raw, dict) else None
+    if not isinstance(projects_raw, dict) or not all(
+        isinstance(entry, dict) for entry in projects_raw.values()
+    ):
+        return {}, "Invalid lifecycle state payload"
+    return {
+        str(key): SkillLifecycleState(
+            disabled_names=_normalized_name_tuple(entry.get("disabled_names")),
+            enabled_names=_normalized_name_tuple(entry.get("enabled_names")),
+        )
+        for key, entry in projects_raw.items()
+    }, None
 
 
 def resolve_managed_bundle_path(*, managed_root: Path, bundle_dir: str) -> Path:

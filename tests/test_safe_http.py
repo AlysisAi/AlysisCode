@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import socket
+import time
 import zlib
 
 import httpx
@@ -99,6 +100,66 @@ def test_safe_http_request_connects_to_resolved_ip_and_preserves_host_header(
     assert response.status_code == 200
     assert response.url == "http://example.com/path?q=1"
     assert response.json() == {"ok": True}
+
+
+@pytest.mark.parametrize("failure", [httpx.ConnectError, httpx.ConnectTimeout])
+def test_an_address_that_cannot_be_reached_gives_way_to_the_sites_next_one(
+    monkeypatch: pytest.MonkeyPatch, failure: type[httpx.TransportError]
+) -> None:
+    _mock_getaddrinfo(monkeypatch, {"example.com": ["2606:2800:220::1", "93.184.216.34"]})
+    asked: list[tuple[str, str]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        asked.append((request.url.host, request.headers["host"]))
+        if request.url.host == "2606:2800:220::1":
+            raise failure("no way there", request=request)
+        return httpx.Response(200, text="done")
+
+    _use_transport(monkeypatch, httpx.MockTransport(handler))
+
+    response = _run(safe_http_request("GET", "http://example.com/path"))
+
+    assert response.text == "done"
+    assert response.url == "http://example.com/path"
+    assert asked == [("2606:2800:220::1", "example.com"), ("93.184.216.34", "example.com")]
+
+
+def test_a_site_that_is_gone_takes_no_longer_with_many_addresses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    addresses = [f"93.184.216.{number}" for number in range(1, 9)]
+    _mock_getaddrinfo(monkeypatch, {"example.com": addresses})
+    asked: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.host)
+        await asyncio.sleep(request.extensions["timeout"]["connect"])
+        raise httpx.ConnectTimeout("no way there", request=request)
+
+    _use_transport(monkeypatch, httpx.MockTransport(handler))
+
+    started = time.monotonic()
+    with pytest.raises(httpx.ConnectTimeout):
+        _run(safe_http_request("GET", "http://example.com/path", timeout=1.0))
+    assert time.monotonic() - started < 4
+    assert asked == addresses
+
+
+def test_a_request_the_site_received_is_not_sent_to_its_next_address(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _mock_getaddrinfo(monkeypatch, {"example.com": ["93.184.216.34", "93.184.216.35"]})
+    asked: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.host)
+        raise httpx.ReadTimeout("no answer", request=request)
+
+    _use_transport(monkeypatch, httpx.MockTransport(handler))
+
+    with pytest.raises(httpx.ReadTimeout):
+        _run(safe_http_request("POST", "http://example.com/path", content=b"once"))
+    assert asked == ["93.184.216.34"]
 
 
 def test_safe_http_request_preserves_https_hostname_for_sni(
@@ -232,6 +293,147 @@ def test_safe_http_request_validates_redirect_targets(monkeypatch: pytest.Monkey
     assert response.text == "done"
     assert response.url == "http://next.test/final"
     assert seen_hosts == ["example.com", "next.test"]
+
+
+@pytest.mark.parametrize("literal", [True, False])
+@pytest.mark.parametrize("prefix", ["::ffff:", "64:ff9b::"])
+@pytest.mark.parametrize("destination", ["127.0.0.1", "169.254.169.254", "192.168.1.1"])
+def test_a_redirect_to_a_private_address_is_refused_in_its_ipv6_spelling(
+    monkeypatch: pytest.MonkeyPatch, prefix: str, destination: str, literal: bool
+) -> None:
+    address = prefix + destination
+    _mock_getaddrinfo(
+        monkeypatch,
+        {"example.com": ["93.184.216.34"], "inside.test": [address], address: [address]},
+    )
+    asked: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request.headers["host"])
+        return httpx.Response(
+            302, headers={"Location": f"http://[{address}]/" if literal else "http://inside.test/"}
+        )
+
+    _use_transport(monkeypatch, httpx.MockTransport(handler))
+
+    with pytest.raises(SafeHttpError, match="denied address"):
+        _run(safe_http_request("GET", "http://example.com/start"))
+    assert asked == ["example.com"]
+
+
+def test_a_redirect_through_nat64_to_a_public_address_is_followed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _mock_getaddrinfo(
+        monkeypatch, {"example.com": ["93.184.216.34"], "next.test": ["64:ff9b::5db8:d823"]}
+    )
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.headers["host"] == "example.com":
+            return httpx.Response(302, headers={"Location": "http://next.test/final"})
+        return httpx.Response(200, text="done")
+
+    _use_transport(monkeypatch, httpx.MockTransport(handler))
+
+    assert _run(safe_http_request("GET", "http://example.com/start")).text == "done"
+
+
+@pytest.mark.parametrize(
+    ("location", "keeps_key"),
+    [
+        ("https://api.example.com/v2/search", True),
+        ("/v2/search", True),
+        ("https://other.test/search", False),
+        ("https://api.example.com:8443/search", False),
+        ("http://api.example.com/search", False),
+    ],
+)
+def test_a_redirect_to_another_site_does_not_get_the_key(
+    monkeypatch: pytest.MonkeyPatch, location: str, keeps_key: bool
+) -> None:
+    _mock_getaddrinfo(
+        monkeypatch, {"api.example.com": ["93.184.216.34"], "other.test": ["93.184.216.35"]}
+    )
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(307, headers={"Location": location})
+        return httpx.Response(200, text="done")
+
+    _use_transport(monkeypatch, httpx.MockTransport(handler))
+    keys = {"Authorization": "Bearer made-up", "X-API-Key": "made-up", "x-goog-api-key": "made-up"}
+
+    _run(
+        safe_http_request(
+            "GET", "https://api.example.com/search", headers={**keys, "User-Agent": "test"}
+        )
+    )
+
+    first, second = requests
+    assert all(name in first.headers for name in keys)
+    assert [name in second.headers for name in keys] == [keeps_key] * len(keys)
+    assert second.headers["user-agent"] == "test"
+
+
+@pytest.mark.parametrize(
+    ("status", "location", "repeated"),
+    [
+        (307, "https://api.example.com/v2/search", True),
+        (307, "https://other.test/search", False),
+        (308, "https://other.test/search", False),
+    ],
+)
+@pytest.mark.parametrize("body", [{"json": {"api_key": "made-up"}}, {"content": b"code=made-up"}])
+def test_a_redirect_to_another_site_does_not_get_what_the_request_holds(
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+    location: str,
+    repeated: bool,
+    body: dict[str, object],
+) -> None:
+    _mock_getaddrinfo(
+        monkeypatch, {"api.example.com": ["93.184.216.34"], "other.test": ["93.184.216.35"]}
+    )
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(status, headers={"Location": location})
+        return httpx.Response(200, text="done")
+
+    _use_transport(monkeypatch, httpx.MockTransport(handler))
+    request = safe_http_request("POST", "https://api.example.com/search", **body)  # type: ignore[arg-type]
+
+    if repeated:
+        assert _run(request).text == "done"
+        assert requests[1].content == requests[0].content
+    else:
+        with pytest.raises(SafeHttpError, match="sends this request on to another site"):
+            _run(request)
+        assert len(requests) == 1
+
+
+def test_a_redirect_from_http_to_https_keeps_the_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    _mock_getaddrinfo(monkeypatch, {"api.example.com": ["93.184.216.34"]})
+    keys: list[str | None] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        keys.append(request.headers.get("authorization"))
+        if len(keys) == 1:
+            return httpx.Response(308, headers={"Location": "https://api.example.com/search"})
+        return httpx.Response(200, text="done")
+
+    _use_transport(monkeypatch, httpx.MockTransport(handler))
+
+    _run(
+        safe_http_request(
+            "GET", "http://api.example.com/search", headers={"Authorization": "Bearer made-up"}
+        )
+    )
+    assert keys == ["Bearer made-up"] * 2
 
 
 def test_safe_http_request_enforces_redirect_cap(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -31,6 +31,11 @@ TOKEN_ENV = "ALYSIS_COMPUTER_TOKEN"
 # A command may run for 300 seconds, and its computer may first have to start.
 CALL_TIMEOUT_SECONDS = 600
 LIST_TIMEOUT_SECONDS = 30
+# What an owl's model reads of its computer before any of its tools.
+INSTRUCTIONS = (
+    "Your own private Linux computer: a desktop with its apps. Its files are in /workspace, where "
+    "commands list, read and change them. It is yours alone and starts from where you left it."
+)
 # Tools that only look: an engine need not review them before they run.
 READ_ONLY = frozenset(
     {
@@ -125,15 +130,20 @@ _PAGE_IDENTITY = ("source_kind", "source_id", "url", "title")
 
 def mcp_structured(answer: dict) -> dict | None:
     """The answer's structured content (MCP ``structuredContent``): a page observation's identity,
-    and, after a step that entered text, whether it sent it (``submitted``), which the Engine
-    reads before the owl's answer stands (agent/turn/exploration.py OwlOutcomes)."""
+    or that it shows the screen (its picture, or what its windows hold), and, after a step that
+    entered text, whether it sent it (``submitted``). The Engine reads them before the owl's
+    answer stands (agent/turn/exploration.py OwlOutcomes)."""
     result = answer.get("result")
     if not isinstance(result, dict):
         return None
     if result.get("source_kind") != "page_observation":
-        # A desktop step that pasted text says the same at the top of its receipt.
-        submitted = result.get("submitted")
-        return {"submitted": submitted} if isinstance(submitted, bool) else None
+        desktop: dict[str, object] = {}
+        if answer.get("image") or "element_view" in result:
+            desktop["source_kind"] = "screen_observation"
+        # A desktop step that pasted text says so at the top of its receipt.
+        if isinstance(submitted := result.get("submitted"), bool):
+            desktop["submitted"] = submitted
+        return desktop or None
     structured = {key: result[key] for key in _PAGE_IDENTITY if isinstance(result.get(key), str)}
     action = result.get("action")
     if isinstance(action, dict) and isinstance(action.get("submitted"), bool):
@@ -201,10 +211,7 @@ class Server:
                     else SUPPORTED_PROTOCOLS[0],
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": "alysis-owl-computer", "version": __version__},
-                    "instructions": (
-                        "Your own private Linux computer: a desktop with its apps. Its files are in "
-                        "/workspace. It is yours alone and starts from where you left it."
-                    ),
+                    "instructions": INSTRUCTIONS,
                 },
             )
         elif method == "ping":

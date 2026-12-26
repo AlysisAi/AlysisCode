@@ -12,7 +12,7 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
-from .approval_context import safe_text
+from .approval_context import safe_action, safe_text
 from .approval_review import ApprovalReviewer, _json_object
 
 RuleMatch = Literal["match", "no_match", "uncertain"]
@@ -45,9 +45,9 @@ class RuleReader(ApprovalReviewer):
     ) -> dict[str, RuleMatch]:
         """For each rule (``id`` and ``text``), whether it covers ``step``."""
         unsure: dict[str, RuleMatch] = {rule["id"]: "uncertain" for rule in rules}
-        encoded = safe_text(dict(step))
+        encoded, unclear = safe_action(dict(step))
         session = self._session
-        if not rules or session is None or len(encoded) > _MAX_STEP_CHARS:
+        if not rules or session is None or unclear or len(encoded) > _MAX_STEP_CHARS:
             return unsure
         # Short numbers: a small model copies them without a mistake.
         numbered = {str(number): rule for number, rule in enumerate(rules, 1)}

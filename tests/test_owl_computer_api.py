@@ -270,6 +270,14 @@ def test_the_mcp_server_lists_the_computer_tools_and_leaves_out_what_the_host_as
     assert browses <= looks
     assert not browses & {"computer_run", "computer_save_file", "computer_launch"}
     assert not browses & {"computer_click", "computer_type", "computer_key"}
+    # What came of a command, a program or a file there is in its own answer; what input or a page
+    # did is not.
+    tells = {t["name"] for t in listed if t["_meta"]["alysis"].get("tellsOutcome") is True}
+    assert {"computer_launch", "computer_process", "computer_save_file"} <= tells
+    assert tells <= looks - browses - screens
+    # Of those, one that only started a program doesn't say what the program did.
+    starts = {t["name"] for t in listed if t["_meta"]["alysis"].get("onlyStarts") is True}
+    assert starts == {"computer_launch"} <= tells
     if "browser_click" in names:
         assert {"browser_navigate", "browser_observe", "browser_scroll"} <= browses
         assert not browses & {"browser_click", "browser_type", "browser_fill", "browser_key"}

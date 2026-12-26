@@ -17,7 +17,7 @@ wheels = [
 
 [[package]]
 name = "alysis-code"
-version = "0.18.13"
+version = "0.18.14"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },

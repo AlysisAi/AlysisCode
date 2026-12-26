@@ -11,6 +11,7 @@ from rich.console import Console
 from typer.testing import CliRunner
 
 from alysis_code import cli as cli_mod
+from alysis_code.cli_impl import chat as chat_facade
 from alysis_code.cli_impl.chat import commands as chat_commands
 from alysis_code.config import AppConfig
 from alysis_code.skills import discover_skills
@@ -375,6 +376,8 @@ def test_tui_command_runner_dispatches_dollar_skill_without_keyword_error(
 
 
 def test_idle_bare_dollar_skill_shows_info(tmp_path: Path) -> None:
+    chat_facade._sync_cli_globals(cli_mod)
+    chat_commands._sync_command_globals(vars(chat_facade))
     discovered = discover_skills(focus_path=tmp_path, workspace_root=tmp_path)
     session = type("Session", (), {})()
     session.cfg = AppConfig(model="test-model", skills_enabled=True)

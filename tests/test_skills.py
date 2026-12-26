@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import io
+import json
 from importlib import resources
 from pathlib import Path
 from typing import Any
 
+import pytest
 from rich.console import Console
 
 from alysis_code.agent_loop import build_tools, create_session
@@ -213,7 +215,7 @@ def test_discover_skills_respects_ancestor_and_path_family_precedence(tmp_path: 
     assert lint.ancestor_distance == 1
 
 
-def test_discover_skills_project_beats_user_and_user_precedence_is_deterministic(
+def test_discover_skills_own_skill_keeps_its_name_and_user_precedence_is_deterministic(
     tmp_path: Path,
 ) -> None:
     repo = tmp_path / "repo"
@@ -283,9 +285,17 @@ def test_discover_skills_project_beats_user_and_user_precedence_is_deterministic
     useronly = resolve_skill_by_name(discovered.skills, "useronly")
     research = resolve_skill_by_name(discovered.skills, "research")
 
+    # The project's skill of the same name is not used in place of the person's own.
     assert shared is not None
-    assert shared.description == "project shared"
-    assert shared.source_scope == "project"
+    assert shared.description == "user native shared"
+    assert shared.source_scope == "user"
+    assert sum(skill.name == "shared" for skill in discovered.ordered) == 1
+    assert [(issue.source_path, issue.message) for issue in discovered.issues] == [
+        (
+            (repo / ".github/skills/shared").resolve(),
+            "not used: a skill of your own has this name",
+        )
+    ]
 
     assert useronly is not None
     assert useronly.description == "user native"
@@ -1096,6 +1106,60 @@ def test_skill_read_tool_reads_skill_bundle_and_rejects_path_escape(tmp_path: Pa
     assert entry["path"] == "SKILL.md"
     assert nested["path"] == "references/notes.txt"
     assert escaped["error"] == "skill_read path escapes the skill bundle root"
+
+
+@pytest.mark.parametrize(
+    ("steps", "whole"),
+    [
+        # Past the size at which other results become a preview, in two scripts.
+        ("Κοίταξε πρώτα τι γράφει η σελίδα. " * 300, True),
+        ("Read what the page says first. " * 1_100, True),
+        # Past what one result may hold.
+        ("Read what the page says first. " * 1_500, False),
+    ],
+    ids=["past-a-preview", "long", "past-one-result"],
+)
+def test_a_turn_gives_the_model_a_skills_instructions_to_their_end(
+    tmp_path: Path, steps: str, whole: bool
+) -> None:
+    last_rule = "Τελευταίος κανόνας: a person presses the last button."
+    _write_skill(
+        tmp_path,
+        ".alysis_skills",
+        "pytest",
+        name="pytest",
+        description="Work through a page",
+        body=f"{steps}\n\n{last_rule}",
+    )
+    session = create_session(
+        cfg=AppConfig(model="test-model", web_search_mode="off", routing_mode="code_only"),
+        root=tmp_path,
+        mode="auto",
+        yes=True,
+        max_steps=3,
+        no_log=False,
+        api_key_override="override-key",
+    )
+    client = _SkillReadThenDoneCaptureClient()
+    session.client = client  # type: ignore[assignment]
+    try:
+        assert session.tool_output_offloader is not None
+        assert session.run_turn("Work through the page.") == 0
+    finally:
+        session.close()
+
+    (answer,) = [
+        json.loads(message["content"])
+        for message in client.calls[1]["messages"]
+        if message.get("role") == "tool"
+    ]
+    if whole:
+        assert answer["content"].rstrip().endswith(last_rule)
+        assert "full_output" not in answer
+    else:
+        # Too long for one result: it says that it was cut and how to read the rest.
+        assert answer["content_truncated"] is True
+        assert "session_artifact_read" in answer["full_output"]
 
 
 def test_run_turn_explicit_skill_context_is_request_only(tmp_path: Path) -> None:

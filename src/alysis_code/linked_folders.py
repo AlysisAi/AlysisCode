@@ -51,6 +51,18 @@ def is_link(path: str | Path) -> bool:
     return os.path.islink(path) or os.path.isjunction(path)
 
 
+def link_above(root: Path, rel_path: str, known: dict[str, str | None]) -> str | None:
+    """The folder between ``root`` and ``rel_path`` that is a link. ``known`` keeps those looked at."""
+    folder = rel_path.rpartition("/")[0]
+    if not folder:
+        return None
+    if folder not in known:
+        known[folder] = link_above(root, folder, known) or (
+            folder if is_link(root / folder) else None
+        )
+    return known[folder]
+
+
 def walk_without_links(
     top: str | Path,
     *,

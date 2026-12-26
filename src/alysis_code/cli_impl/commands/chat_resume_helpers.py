@@ -11,6 +11,7 @@ from ...compaction.spans import MISSING_IMAGES_KEY
 from ...internal_artifacts import mark_message_internal
 from ...safety.subagent_report import sanitize_subagent_report
 from ...llm.metadata import RESUME_CONTEXT_MESSAGE_KEY
+from ...token_budget import input_window, trim_text_to_budget
 from ..permission_modes import DEFAULT_PERMISSION_MODE, PERMISSION_MODE_LABELS
 from .cli_common import *
 
@@ -964,6 +965,9 @@ def _load_chat_resume_messages(
                     if isinstance(message, dict)
                     and str(message.get("role") or "").strip()
                     in {"system", "user", "assistant", "tool"}
+                    # Background of an earlier resume. Every resume writes its own from the
+                    # whole log, so a kept one would only be sent beside it, once per resume.
+                    and not _is_chat_resume_context_message(message)
                 ]
                 if restored:
                     # The compaction event is an authoritative snapshot of the
@@ -1638,8 +1642,22 @@ def _is_chat_resume_context_message(message: dict[str, Any]) -> bool:
     )
 
 
+def _within_context_share(session: Any, text: str) -> str:
+    """Keep the background of a resumed chat to a twentieth of its model's window.
+
+    It is pinned, so no compaction takes it back: on a small window, all of it could leave no
+    room for the conversation itself. In tokens, because a character takes one in some scripts
+    and a quarter of one in others.
+    """
+    registry = getattr(session, "model_registry", None)
+    model = getattr(getattr(session, "cfg", None), "model", None)
+    if registry is None or not model:
+        return text
+    return trim_text_to_budget(text, input_window(registry.get(model)) // 20)[0]
+
+
 def _insert_chat_resume_context_message(session: Any, content: str) -> bool:
-    text = str(content or "").strip()
+    text = _within_context_share(session, str(content or "").strip())
     if not text:
         return False
     messages = getattr(session, "messages", None)

@@ -670,6 +670,13 @@ class AppConfig(BaseModel):
             "session that runs away from the person's own files."
         ),
     )
+    skills_folder: str | None = Field(
+        default=None,
+        description=(
+            "One more folder with skills, before the workspace's own. A host sets it for a "
+            "session whose skills are kept outside the folder it works in."
+        ),
+    )
     skills_auto_invoke: bool = Field(
         default=True,
         description=(

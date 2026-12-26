@@ -100,6 +100,35 @@ def test_a_long_text_full_of_addresses_is_read_quickly(text: str) -> None:
 
 
 @pytest.mark.parametrize(
+    ("line", "count"),
+    [
+        (
+            '<tr><td>Αθήνα</td><td><a href="https://example.com/p/{0}">Σύνδεσμος</a></td></tr>\n',
+            3000,
+        ),
+        ("- [Σύνδεσμος {0}](https://example.com/p/{0}) και https://example.com/q/{0}\n", 8000),
+    ],
+    ids=["page-source", "list-of-links"],
+)
+def test_a_long_paste_with_many_links_is_read_at_once(line: str, count: int) -> None:
+    message = "".join(line.format(number) for number in range(count))
+    started = time.monotonic()
+    found = [entry["url"] for entry in extract_public_web_urls(message)]
+    assert time.monotonic() - started < 10
+    assert found[0] == "https://example.com/p/0"
+    assert f"https://example.com/p/{count - 1}" in found
+    assert len(found) == count * line.count("https://")
+
+
+def test_a_link_and_an_address_beside_it_are_each_read_once() -> None:
+    message = (
+        "https://example.com/a [the guide](https://example.com/b) "
+        "<https://example.com/c> https://example.com/d"
+    )
+    assert [entry["url"][-1] for entry in extract_public_web_urls(message)] == list("abcd")
+
+
+@pytest.mark.parametrize(
     ("first", "second"),
     [
         (

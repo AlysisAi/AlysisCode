@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from pathlib import Path
 
 from ..branding import canonical_user_config_dir
@@ -86,44 +86,58 @@ def discover_skills(
     issues: list[SkillDiscoveryIssue] = []
     resolved: dict[str, SkillBundle] = {}
     ordered: list[SkillBundle] = []
+    # Workspace skills that are not used, each with the skill that keeps the name.
+    left_out: list[tuple[SkillBundle, SkillBundle]] = []
 
     def _consider(skill: SkillBundle) -> None:
         primary_key = skill.name.casefold()
-        if primary_key in resolved:
-            return
+        holder = resolved.get(primary_key)
+        if holder is not None:
+            if skill.source_scope != "user" or not holder.from_workspace:
+                return
+            # A skill of the person's own keeps its name. The workspace's skill of that name came
+            # with the project and is not used in its place.
+            ordered[:] = [item for item in ordered if item is not holder]
+            left_out.append((holder, skill))
         resolved[primary_key] = skill
         ordered.append(skill)
 
-    for ancestor_distance, ancestor_path in project_ancestors:
-        for source_kind, parts, source_family in _PROJECT_SKILL_ROOT_SPECS:
-            root = ancestor_path.joinpath(*parts)
-            try:
-                if not root.exists() or not root.is_dir():
-                    continue
-                bundle_paths = sorted(child for child in root.iterdir() if child.is_dir())
-            except OSError as exc:
-                issues.append(
-                    SkillDiscoveryIssue(
-                        source_path=root,
-                        message=f"failed to scan skill root: {exc}",
-                    )
-                )
+    project_roots: list[tuple[int | None, str, Path, str]] = [
+        (ancestor_distance, source_kind, ancestor_path.joinpath(*parts), source_family)
+        for ancestor_distance, ancestor_path in project_ancestors
+        for source_kind, parts, source_family in _PROJECT_SKILL_ROOT_SPECS
+    ]
+    if cfg is not None and cfg.skills_folder:
+        # First: the agent's own skill is not replaced by one of the same name in the workspace.
+        project_roots.insert(0, (None, "interop", Path(cfg.skills_folder), "host"))
+    for ancestor_distance, source_kind, root, source_family in project_roots:
+        try:
+            if not root.exists() or not root.is_dir():
                 continue
-            for bundle_path in bundle_paths:
-                skill, issue = load_skill_bundle(
-                    bundle_path=bundle_path,
-                    source_scope="project",
-                    source_kind="native" if source_kind == "native" else "interop",
-                    source_family=source_family,
-                    ancestor_distance=ancestor_distance,
+            bundle_paths = sorted(child for child in root.iterdir() if child.is_dir())
+        except OSError as exc:
+            issues.append(
+                SkillDiscoveryIssue(
+                    source_path=root,
+                    message=f"failed to scan skill root: {exc}",
                 )
-                if issue is not None:
-                    issues.append(issue)
-                    continue
-                assert skill is not None
-                if skill.name.casefold() in resolved:
-                    continue
-                _consider(skill)
+            )
+            continue
+        for bundle_path in bundle_paths:
+            skill, issue = load_skill_bundle(
+                bundle_path=bundle_path,
+                source_scope="project",
+                source_kind="native" if source_kind == "native" else "interop",
+                source_family=source_family,
+                ancestor_distance=ancestor_distance,
+            )
+            if issue is not None:
+                issues.append(issue)
+                continue
+            assert skill is not None
+            if skill.name.casefold() in resolved:
+                continue
+            _consider(skill)
 
     canonical_user_root = (
         user_config_dir.expanduser().resolve()
@@ -161,9 +175,35 @@ def discover_skills(
                 issues.append(issue)
                 continue
             assert skill is not None
-            if skill.name.casefold() in resolved:
-                continue
             _consider(skill)
+
+    # Every name a skill from outside the workspace answers to stays with that skill: its name,
+    # its folder's name and its other names. A workspace skill called by one of them is not used.
+    # This comes before the built-in skills: a workspace skill that is used may replace one of
+    # those by its name, one that is left out may not.
+    answered_by: dict[str, SkillBundle] = {}
+    for skill in ordered:
+        if skill.from_workspace:
+            continue
+        for lookup_key in skill.lookup_keys():
+            answered_by.setdefault(lookup_key, skill)
+    for skill in tuple(ordered):
+        primary_key = skill.name.casefold()
+        if skill.from_workspace and primary_key in answered_by:
+            ordered[:] = [item for item in ordered if item is not skill]
+            del resolved[primary_key]
+            left_out.append((skill, answered_by[primary_key]))
+    for skill, holder in left_out:
+        if skill.bundle_path.resolve() == holder.bundle_path.resolve():
+            # One folder found twice, as when the person works in their home folder: nothing is
+            # missing.
+            continue
+        issues.append(
+            SkillDiscoveryIssue(
+                source_path=skill.bundle_path,
+                message=_name_kept_message(holder),
+            )
+        )
 
     if resolve_bundled_skills_enabled(cfg):
         root = bundled_skill_root()
@@ -202,6 +242,13 @@ def discover_skills(
     )
 
 
+def _name_kept_message(holder: SkillBundle) -> str:
+    """Why a workspace skill is not used. The text is fixed: it holds nothing the project wrote."""
+    if holder.source_scope == "user":
+        return "not used: a skill of your own has this name"
+    return "not used: a skill from outside this project has this name"
+
+
 def resolve_skill_by_name(
     skill_registry: dict[str, SkillBundle] | None,
     raw_name: str,
@@ -215,10 +262,23 @@ def resolve_skill_by_name(
     direct = skill_registry.get(lowered)
     if direct is not None:
         return direct
-    for skill in skill_registry.values():
-        if lowered in skill.lookup_keys():
+    return _first_skill_answering(skill_registry.values(), lowered)
+
+
+def _first_skill_answering(skills: Iterable[SkillBundle], lookup_key: str) -> SkillBundle | None:
+    """The skill a name stands for: the one called so, then one that also answers to it.
+
+    Among the skills that only also answer to the name, one from outside the workspace comes
+    before a workspace skill, so that a project can't answer for a skill it did not bring.
+    """
+    answering = [skill for skill in skills if lookup_key in skill.lookup_keys()]
+    for skill in answering:
+        if skill.name.casefold() == lookup_key:
             return skill
-    return None
+    for skill in answering:
+        if not skill.from_workspace:
+            return skill
+    return answering[0] if answering else None
 
 
 def _project_search_ancestors(

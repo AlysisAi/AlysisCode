@@ -10,6 +10,7 @@ import base64
 import io
 import json
 import threading
+import time
 from contextlib import closing
 from email.parser import BytesParser
 from email.policy import HTTP
@@ -23,15 +24,18 @@ from rich.console import Console
 from alysis_code import account_images
 from alysis_code.acp.owl_files import OwlFileTools
 from alysis_code.agent import tools_assembly
+from alysis_code.agent.approval_rules import RULE_CHECK_PROMPT
 from alysis_code.agent.errors import AgentRuntimeError, ApprovalDeclinedError
 from alysis_code.agent.owl_pictures import fit_owl_pictures
 from alysis_code.agent.tool_definition import ToolDef
 from alysis_code.agent.tool_discovery import install_tool_discovery, model_visible
 from alysis_code.bots.reply_style import REPLY_LANGUAGE
 from alysis_code.config import AppConfig
+from alysis_code.llm.types import LLMResponse
 from alysis_code.person_request import tool_goes_before, tool_stands_in_for
 from alysis_code.surface import StandingApproval
 from alysis_code.tools.image_generation import ImageGenerationError, read_source_image
+from tests.test_acp_agent import _owl_prompt
 from tests.test_acp_session_load import _Engine
 from tests.test_acp_session_load import workspace as workspace
 from tests.test_owl_email_receipts import GRANT, _mail_tool, _receipts, _turn_end
@@ -58,6 +62,10 @@ class _Service(ThreadingHTTPServer):
         self.refusal: tuple[int, dict] | None = None
         self.asked: list[dict] = []
         self.paths: list[str] = []
+        self.keys: list[str] = []
+        #: Set: the service answers right away.
+        self.answers = threading.Event()
+        self.answers.set()
 
 
 def _asked(content_type: str, body: bytes) -> dict:
@@ -103,6 +111,8 @@ class _Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers["Content-Length"]))
         self.server.asked.append(_asked(self.headers["Content-Type"], body))
         self.server.paths.append(self.path)
+        self.server.keys.append(self.headers["Authorization"])
+        self.server.answers.wait()
         if self.server.refusal is not None:
             self._reply(*self.server.refusal)
             return
@@ -115,8 +125,13 @@ class _PictureOwl(_Owl):
         self.offered: list[dict] = []
         self.read: list[str] = []
         self.rounds = 0
+        self.covered = ""
+        self.held: list[dict] = []
 
     def chat(self, *, messages, tools=None, **kwargs):
+        if messages[0]["content"] == RULE_CHECK_PROMPT:
+            self.held.append(json.loads(messages[1]["content"]))
+            return LLMResponse(json.dumps({"1": self.covered}), [], {})
         if tools:
             self.offered = tools
             self.rounds += 1
@@ -137,6 +152,7 @@ def service(monkeypatch):
     monkeypatch.setattr(account_images, "saved_account_key", lambda: "slk_fixture")
     account_images.forget_account_answers()
     yield server
+    server.answers.set()
     server.shutdown()
     server.server_close()
     account_images.forget_account_answers()
@@ -271,6 +287,26 @@ def test_an_owl_changes_a_picture_its_person_sent(workspace, monkeypatch, owl, s
     assert sent.read_bytes() == _picture((20, 30))
 
 
+def test_stop_ends_the_turn_while_the_picture_is_still_drawn(workspace, monkeypatch, owl, service):
+    service.answers.clear()
+    owl.steps = [_make()]
+    with closing(_Engine(workspace, monkeypatch, owl)) as engine:
+        sid = _open(engine)
+        turn = engine.request("session/prompt", _owl_prompt(sid, "stopped", "Φτιάξε λογότυπο."))
+        while not service.asked:
+            time.sleep(0.02)
+        stop = {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}}
+        engine._to_agent.write(json.dumps(stop) + "\n")
+        engine._to_agent.flush()
+        # The service has not answered yet.
+        assert engine.answer(turn)["result"]["stopReason"] == "cancelled"
+        service.answers.set()
+        # The owl goes on with the next request, and the picture nobody waited for is no file.
+        events = _ask(engine, sid, "next")
+    assert _shown(events), events[-1]
+    assert not list(workspace.rglob("*.png"))
+
+
 def test_an_owl_that_asks_first_asks_nothing_before_a_picture(workspace, monkeypatch, owl, service):
     blue = _make("μπλε.png", prompt="把它变成蓝色", source_path="λογότυπο.png")
     events = _run(workspace, monkeypatch, owl, _make(), blue, level="default")
@@ -309,6 +345,29 @@ def test_the_persons_own_rule_to_be_asked_first_holds_for_pictures(
     _run(workspace, monkeypatch, owl, _make(), level="default", rules=[rule])
     assert len(owl.asked_first) == cards
     assert len(service.asked) == 1
+
+
+@pytest.mark.parametrize("level", ["default", "auto"])
+@pytest.mark.parametrize(
+    ("text", "covered", "cards"),
+    [
+        ("Πριν φτιάξεις εικόνα", "match", 1),
+        ("Vor Bildern von meinen Kindern", "uncertain", 1),
+        ("花钱超过五十欧元之前", "no_match", 0),
+    ],
+)
+def test_a_picture_asks_first_only_when_a_rule_of_the_persons_may_be_about_it(
+    workspace, monkeypatch, owl, service, level, text, covered, cards
+):
+    owl.covered = covered
+    rule = {"id": "r1", "effect": "ask", "text": text}
+    _run(workspace, monkeypatch, owl, _make(), level=level, rules=[rule])
+    assert len(owl.asked_first) == cards
+    assert len(service.asked) == 1
+    # Read once, against the picture that was asked for.
+    [held] = owl.held
+    assert held["rules"] == {"1": text}
+    assert held["step"]["inputs"]["prompt"] == "μια κουκουβάγια"
 
 
 def _broken_rules(_request):

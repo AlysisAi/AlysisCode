@@ -290,9 +290,13 @@ def test_a_result_is_measured_in_utf8_right_up_to_the_limit(char: str):
 
 
 @pytest.mark.parametrize(
-    "text", ["a\ud800b", "日" * 30_000], ids=["lone surrogate", "over the limit"]
+    ("text", "taken"),
+    [("a\ud800b", "a\ufffdb"), ("日" * 30_000, None)],
+    ids=["half an emoji", "over the limit"],
 )
-def test_a_result_the_engine_refuses_fails_that_call_not_the_turn(root: Path, monkeypatch, text):
+def test_a_result_reaches_the_task_or_fails_that_call_not_the_turn(
+    root: Path, monkeypatch, text, taken
+):
     descriptor = _descriptor()
     _save(root, descriptor)
     out, bridge, captured, results, errors = _bridge(
@@ -324,8 +328,13 @@ def test_a_result_the_engine_refuses_fails_that_call_not_the_turn(root: Path, mo
         )
         response = _response_for(out, "executed")
         assert response["ok"], response
-        assert response["result"]["outcome"] == "error"
+        assert response["result"]["outcome"] == ("error" if taken is None else "result")
         _wait_for(out, lambda line: line.get("type") == "message_end")
+        if taken is not None:
+            assert errors == []
+            [result] = results
+            assert result["content"][0]["text"] == taken
+            return
         assert results == []
         [error] = errors
         assert error.code == "invalid_host_action_result"

@@ -120,13 +120,14 @@ def _is_total(formula, above, place: tuple[int, int], sheet: str, bounds) -> boo
         return True
 
 
-def rows_joining_table(bounds, before, now, written, *, sheet: str) -> tuple[int, bool]:
+def rows_joining_table(bounds, before, now, written, merged, *, sheet: str) -> tuple[int, bool]:
     """The last row of a table after an edit wrote rows directly below it, and whether a row of
     totals was written below that.
 
     A spreadsheet program takes such a row into the table as it is typed, so that totals, filters
     and formulas about the table include it. Rows that already held something stay outside, and so
     does a row of totals: inside the table, everything that adds up the table would count twice.
+    So does a row with merged cells: a table that has any is damaged for a spreadsheet program.
     `before` and `now` give what a cell held and holds, None for an empty one."""
     left, top, right, bottom = bounds
     columns = range(left, right + 1)
@@ -134,6 +135,7 @@ def rows_joining_table(bounds, before, now, written, *, sheet: str) -> tuple[int
         any(written(bottom + 1, column) for column in columns)
         and any(now(bottom + 1, column) is not None for column in columns)
         and all(before(bottom + 1, column) is None for column in columns)
+        and not any(merged(bottom + 1, column) for column in columns)
     ):
         area = left, top, right, bottom
         if any(

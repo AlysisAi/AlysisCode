@@ -14,6 +14,7 @@ from alysis_code.clipboard import (
     copy_text_to_clipboard,
     paste_clipboard_image,
 )
+from alysis_code.host_programs import host_program
 
 
 @pytest.mark.parametrize(
@@ -67,7 +68,7 @@ def test_copy_text_to_clipboard_uses_unicode_safe_powershell(
 
     copy_text_to_clipboard("κόσμε")
 
-    assert captured["command"][0] == "powershell.exe"  # type: ignore[index]
+    assert captured["command"][0] == host_program("powershell.exe")  # type: ignore[index]
     assert base64.b64decode(captured["input"]) == "κόσμε".encode()  # type: ignore[arg-type]
 
 
@@ -93,7 +94,7 @@ def test_paste_clipboard_image_via_powershell(
         return None
 
     def fake_run(args: list[str], **_kwargs) -> subprocess.CompletedProcess[bytes]:
-        assert args[0] == "powershell.exe"
+        assert args[0] == host_program("powershell.exe")
         return subprocess.CompletedProcess(
             args=args,
             returncode=0,

@@ -48,7 +48,9 @@ from alysis_code.person_request import (
     permitted_by_request,
     tool_gives_no_website_input,
     tool_only_browses,
+    tool_only_starts,
     tool_stays_in_own_computer,
+    tool_tells_outcome,
     turn_tools,
 )
 from alysis_code.runtime_kind import RuntimeKind
@@ -877,6 +879,19 @@ def test_the_mcp_server_passes_on_what_the_host_says_and_adds_nothing() -> None:
         {"noWebsiteInput": True, "onlyBrowses": True},
     ):
         assert not tool_only_browses(listed("browser_navigate", _meta={"alysis": alysis}))
+    telling = {"alysis": {**NO_WEBSITE_INPUT_META["alysis"], "tellsOutcome": True}}
+    assert tool_tells_outcome(listed("computer_run", _meta=telling))
+    for alysis in (
+        NO_WEBSITE_INPUT_META["alysis"],
+        {"ownComputer": True, "tellsOutcome": True},
+        {"noWebsiteInput": True, "tellsOutcome": True},
+    ):
+        assert not tool_tells_outcome(listed("computer_run", _meta={"alysis": alysis}))
+    starting = {"alysis": {**telling["alysis"], "onlyStarts": True}}
+    assert tool_only_starts(listed("computer_launch", _meta=starting))
+    assert not tool_only_starts(listed("computer_run", _meta=telling))
+    without = {"alysis": {**NO_WEBSITE_INPUT_META["alysis"], "onlyStarts": True}}
+    assert not tool_only_starts(listed("computer_launch", _meta=without))
 
 
 @pytest.mark.parametrize("mode", ["review", "auto", "fullaccess"])
@@ -1063,10 +1078,35 @@ def test_the_hosts_own_servers_are_named_by_built_in_name_only() -> None:
     assert HOST_SERVERS.merged(GRANT).host_servers == {"agents", "data"}
     # Whose they are, never what they may do.
     assert not HOST_SERVERS.permits("agents", "join_meeting", False)
-    assert owl_host_action(HOST_SERVERS, "agents", "memory_update", {"action": "append"}) is None
+    # Their word that a step ran to its end counts; no other server's does.
+    assert HOST_SERVERS.vouches_completion("agents")
+    assert not HOST_SERVERS.vouches_completion("email")
+    assert not HOST_SERVERS.vouches_completion(["agents"])
     with grant_scope(HOST_SERVERS):
         assert mounted_owl_server("agents") and not mounted_owl_server("my-server")
-        assert not owl_host_action_by_request("agents", "memory_update", {"action": "append"})
+
+
+@pytest.mark.parametrize(
+    ("server", "tool", "arguments", "step"),
+    [
+        ("agents", "memory_update", {"action": "append"}, "memory"),
+        ("agents", "trigger", {"action": "create", "when": "schedule"}, "schedule"),
+        ("data", "data_describe", {"id": "d1"}, "read_data"),
+    ],
+)
+def test_a_step_is_known_on_every_turn_and_allowed_only_by_the_persons_request(
+    server: str, tool: str, arguments: dict[str, Any], step: str
+) -> None:
+    every_turn = every_turn_grant(None, ["agents", "data", "email"])
+    person = own_computer_grant({"owlHostActions": ["agents", "data", "email"]})
+    assert every_turn is not None
+    for grant, allowed in ((every_turn, False), (person, True), (every_turn.merged(person), True)):
+        # What the step is, so the host's receipt can confirm it; not that it may run.
+        assert owl_host_action(grant, server, tool, arguments) == step
+        with grant_scope(grant):
+            assert owl_host_action_by_request(server, tool, arguments) is allowed
+    other = every_turn_grant(None, ["email"])
+    assert owl_host_action(other, server, tool, arguments) is None
 
 
 def _host_tool(

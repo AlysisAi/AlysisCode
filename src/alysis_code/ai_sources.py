@@ -99,13 +99,14 @@ class Choice:
 class SourceNotConnected(Exception):
     """The source a pick names isn't connected, or no source is (``name`` is None)."""
 
-    def __init__(self, name: str | None) -> None:
+    def __init__(self, name: str | None, *, profile: str = "") -> None:
         super().__init__(
             f"{name} isn't connected any more. Connect it again, or choose another model."
             if name
             else "No AI is connected. Sign in to Alysis, or add an API key."
         )
         self.name = name
+        self.profile = profile
 
 
 class ModelNotOffered(Exception):
@@ -147,7 +148,7 @@ class AiSources:
         if not separator:
             plan = self.plan
             if plan is None:
-                raise SourceNotConnected("Alysis")
+                raise SourceNotConnected("Alysis", profile=_plan_profile())
             if value in (AUTO, MAXI):
                 routed = route_plan(plan, value, images=images)
                 if routed is None:
@@ -158,7 +159,7 @@ class AiSources:
             return Choice(value, plan, value)
         source = self.get(profile)
         if source is None:
-            raise SourceNotConnected(profile)
+            raise SourceNotConnected(profile, profile=profile)
         if source.kind == "plan" or not model:
             raise ModelNotOffered(value)
         return Choice(value, source, model)
@@ -336,6 +337,22 @@ class Connection:
         return credential_scope_fingerprint(self.secret) if self.kind == "plan" else ""
 
 
+def _plan_profile() -> str:
+    from .alysis_cloud import PROFILE_KEY
+
+    return PROFILE_KEY
+
+
+def saved_kind(name: str) -> SourceKind | None:
+    """What a source is that isn't connected any more: how it is connected again depends on it."""
+    if name == _plan_profile():
+        return "plan"
+    profile = next((one for one in list_profiles(load_config()) if one.name == name), None)
+    if profile is None:
+        return None
+    return "account" if profile.auth_provider else "key"
+
+
 def connections(cfg: AppConfig | None = None) -> tuple[Connection, ...]:
     """The connected sources, the plan first. Reads this computer only, never the network."""
     from .alysis_cloud import PROFILE_KEY
@@ -504,7 +521,7 @@ class SourceCatalog:
         if source.profile not in connected or (
             source.account_scope and source.account_scope != scope
         ):
-            raise SourceNotConnected(source.name)
+            raise SourceNotConnected(source.name, profile=source.profile)
 
 
 def _account_name(provider_id: str) -> str | None:

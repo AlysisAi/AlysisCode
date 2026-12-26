@@ -17,10 +17,12 @@ def normalized(text: str) -> str:
 
 
 def language_violations(text: str, *, reply: bool = False) -> list[str]:
-    """Check record boundaries only. Authored wording and formatting are unrestricted."""
-    from ..owls_failures import diagnostic_record
+    """Check record boundaries only. Authored wording and formatting are unrestricted. A reply may
+    quote a record; a prompt and the app's copy never do."""
+    from ..owls_failures import diagnostic_record, quotes_record
 
-    return ["diagnostic record"] if diagnostic_record(text, allow_json=True) else []
+    exposed = diagnostic_record(text, authored=True) if reply else quotes_record(text)
+    return ["diagnostic record"] if exposed else []
 
 
 def prompt_violations(label: str, text: str) -> list[str]:

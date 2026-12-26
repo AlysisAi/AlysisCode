@@ -25,6 +25,7 @@ from typing import Protocol
 from .bwrap_etc import ensure_minimal_etc_dir
 from .command_text import command_text, use_utf8_console
 from .config import AppConfig, ConfigError
+from .git_safe import NO_GIT_UPKEEP, with_git_config
 from .macos_sandbox import seatbelt_profile
 from .process_basics import apply_non_interactive_defaults
 from .process_reaping import (
@@ -146,11 +147,10 @@ def _sanitized_env(*, clear_env: bool) -> dict[str, str]:
         lang = os.environ.get("LANG")
         if lang:
             env["LANG"] = lang
-        return apply_non_interactive_defaults(env)
-    blocked = {key.upper() for key in _SENSITIVE_ENV_KEYS}
-    return apply_non_interactive_defaults(
-        {k: v for k, v in os.environ.items() if k.upper() not in blocked}
-    )
+    else:
+        blocked = {key.upper() for key in _SENSITIVE_ENV_KEYS}
+        env = {k: v for k, v in os.environ.items() if k.upper() not in blocked}
+    return with_git_config(apply_non_interactive_defaults(env), NO_GIT_UPKEEP)
 
 
 def _container_env(clear_env: bool, *, allowlist: tuple[str, ...] = ()) -> dict[str, str]:
@@ -660,6 +660,30 @@ def _host_verification_launcher_unavailable(command: str, cwd: Path) -> bool:
     return shutil.which(executable, path=search_path) is None
 
 
+def _host_shell_is_cmd() -> bool:
+    """Whether Windows' cmd.exe is what runs a host command (``shell=True``)."""
+    shell = ntpath.basename(os.environ.get("COMSPEC") or "cmd.exe").lower()
+    return platform.system() == "Windows" and shell == "cmd.exe"
+
+
+def whole_host_command(cmd: str) -> str:
+    """``cmd`` as the host's shell runs all of it; refused when it would run only a part.
+
+    cmd.exe takes a command up to its first line break. It leaves the other lines out without
+    a word, and reports what the first one gave as the result of the command.
+    """
+    if not _host_shell_is_cmd():
+        return cmd
+    lines = [line for line in cmd.split("\n") if line.strip()]
+    if len(lines) > 1:
+        raise ConfigError(
+            "Nothing was started: cmd.exe runs only the first line of a command, and this one has "
+            "several. Put the steps on one line with && or &, or save them as a script file "
+            "and run that."
+        )
+    return lines[0].rstrip("\r") if lines else cmd
+
+
 @dataclass(frozen=True)
 class HostShellRunner:
     additional_workspace_roots: tuple[str, ...] = ()
@@ -678,6 +702,7 @@ class HostShellRunner:
         timeout_s: int,
         cancel_check: Callable[[], bool] | None = None,
     ) -> subprocess.CompletedProcess[str]:
+        cmd = whole_host_command(cmd)
         launcher_unavailable = _host_verification_launcher_unavailable(cmd, cwd)
         use_utf8_console()
         result = run_in_tracked_process_group(
@@ -1002,6 +1027,9 @@ def _build_bwrap_argv(
     lang_value = run_env.get("LANG")
     if lang_value:
         args.extend(["--setenv", "LANG", lang_value])
+    if clear_env:
+        for key, value in with_git_config({}, NO_GIT_UPKEEP).items():
+            args.extend(["--setenv", key, value])
     if network == "off":
         args.append("--unshare-net")
     args.extend(["sh", "-lc", cmd])

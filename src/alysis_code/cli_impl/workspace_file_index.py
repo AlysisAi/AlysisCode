@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..git_safe import build_git_process_env
+from ..host_programs import host_program
 
 GENERATED_DIRS = frozenset(
     {
@@ -73,7 +74,7 @@ def scan_workspace(
     truncated = False
     pending = deque([(root, 0)])
     env = build_git_process_env()
-    command = ["git", "-C", str(root)]
+    command = [host_program("git"), "-C", str(root)]
 
     def run(args, data=None):
         remaining = deadline - time.monotonic()
@@ -96,7 +97,7 @@ def scan_workspace(
         with tempfile.TemporaryDirectory(prefix="alysis-mention-git-") as scratch:
             probe = run([*command, "rev-parse", "--git-dir"])
             if probe.returncode != 0:
-                initialized = run(["git", "init", "--bare", "--quiet", scratch])
+                initialized = run([host_program("git"), "init", "--bare", "--quiet", scratch])
                 if initialized.returncode != 0:
                     return FileIndexSnapshot(unavailable=True)
                 command += [f"--git-dir={scratch}", f"--work-tree={root}"]

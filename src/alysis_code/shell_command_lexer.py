@@ -66,6 +66,8 @@ class SimpleCommand:
     separator_before: str = ""
     #: Every separator and grouping bracket since the command before, in order (not ``strict``).
     between: tuple[str, ...] = field(default=(), compare=False)
+    #: Which ``words`` hold a wildcard outside quotes: a POSIX shell fills in only those.
+    bare_wildcards: frozenset[int] = field(default=frozenset(), compare=False)
 
 
 @dataclass
@@ -75,6 +77,8 @@ class _State:
     chars: list[str] = field(default_factory=list)
     started: bool = False
     quoted: bool = False  # the current word contains a quoted part
+    wildcard: bool = False  # the current word contains a wildcard outside quotes
+    bare_wildcards: set[int] = field(default_factory=set)
     pending: tuple[str, str] | None = None  # redirect waiting for its target
 
 
@@ -143,6 +147,9 @@ def _lex(text: str, *, dialect: ShellDialect, strict: bool) -> list[SimpleComman
         state.chars.clear()
         state.started = False
         state.quoted = False
+        if state.wildcard and state.pending is None:
+            state.bare_wildcards.add(len(state.words))
+        state.wildcard = False
         if state.pending is not None:
             operator, stream = state.pending
             state.pending = None
@@ -162,7 +169,11 @@ def _lex(text: str, *, dialect: ShellDialect, strict: bool) -> list[SimpleComman
                 raise _Unsupported("redirect without a command")
             commands.append(
                 SimpleCommand(
-                    tuple(state.words), tuple(state.redirects), separator_before, tuple(between)
+                    tuple(state.words),
+                    tuple(state.redirects),
+                    separator_before,
+                    tuple(between),
+                    frozenset(state.bare_wildcards),
                 )
             )
             between.clear()
@@ -276,6 +287,7 @@ def _lex(text: str, *, dialect: ShellDialect, strict: bool) -> list[SimpleComman
             # Never split it into an apparently safe executable. Quoted data
             # reaches the quote branch above and is preserved byte-for-byte.
             raise _Unsupported("unsupported shell whitespace or control character")
+        state.wildcard |= ch in "*?["
         state.chars.append(ch)
         state.started = True
         i += 1

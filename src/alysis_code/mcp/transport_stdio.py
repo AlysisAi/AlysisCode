@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from ..cancellation import raise_if_cancelled
+from ..host_programs import host_program
 from .cancellation import current_mcp_cancellation_token
 from .errors import McpProcessError, McpProtocolError, McpTimeoutError
 from .jsonrpc import (
@@ -1422,7 +1423,7 @@ class McpStdioTransport:
         if _IS_WINDOWS:
             try:
                 subprocess.run(
-                    ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                    [host_program("taskkill"), "/PID", str(process.pid), "/T", "/F"],
                     check=False,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,

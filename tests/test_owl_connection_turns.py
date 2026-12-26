@@ -9,9 +9,25 @@ import pytest
 
 from alysis_code import hub_apps
 from alysis_code.acp.owl_connections import OwlConnections
+from alysis_code.agent_loop import create_session
 from alysis_code.bots.owl_system import OwlProfile, owl_system_prompt
+from alysis_code.config import AppConfig
+from alysis_code.llm.types import LLMResponse, ToolCall
 
 REQUEST = {"app": "Planner", "benefit": "Read the schedule."}
+
+
+class _Script:
+    """A model that gives the next reply and keeps what it was shown."""
+
+    model, temperature = "test-model", 0.2
+
+    def __init__(self, *replies):
+        self.replies, self.seen = list(replies), []
+
+    def chat(self, *, messages, **_):
+        self.seen.append(list(messages))
+        return self.replies.pop(0)
 
 
 class Directory:
@@ -247,6 +263,53 @@ def test_owl_finds_allowed_apps_without_connecting_or_disclosing_accounts(direct
     assert not frames
     cards.begin(None)
     assert cards.search({"query": "Πλάνο"})["status"] == "canceled"
+
+
+def test_a_turn_runs_every_tool_an_owl_is_given(directory, tmp_path):
+    """An owl's own tool may share a name with an optional desktop tool that is off here."""
+    from alysis_code.acp.owl_decisions import OwlQuestions
+    from alysis_code.acp.owl_files import OwlFileTools
+    from alysis_code.tools.availability import unavailable_tool_result
+
+    cards = OwlConnections()
+    cards.begin(lambda frame: None)
+    directory.catalog = lambda query: {
+        "apps": [{"id": "hub.plan", "catalog_id": "plan", "name": "Πλάνο"}]
+    }
+    session = create_session(
+        cfg=AppConfig(model="test-model", routing_mode="code_only"),
+        root=tmp_path,
+        mode="auto",
+        yes=True,
+        max_steps=3,
+        no_log=True,
+        api_key_override="override-key",
+    )
+    try:
+        given = {**OwlFileTools().tools(), "connect_owl_app": cards.tool()}
+        given["ask_owl_question"] = OwlQuestions().tool()
+        given["find_apps"] = cards.search_tool()
+        marks = session.tool_availability_snapshot
+        assert unavailable_tool_result("find_apps", availability=marks) is not None
+        for name, tool in given.items():
+            off = unavailable_tool_result(name, availability=marks) is not None
+            assert not off or tool.metadata.get("host_owned") is True, name
+        session.tools.update(given)
+        client = _Script(
+            LLMResponse(
+                content="",
+                tool_calls=[ToolCall(id="tc1", name="find_apps", arguments={"query": "Πλάνο"})],
+                raw={},
+            ),
+            LLMResponse(content="Βρήκα το Πλάνο.", tool_calls=[], raw={}),
+        )
+        session.client = client
+        assert session.run_turn("Ποια εφαρμογή έχει το πλάνο;") == 0
+    finally:
+        session.close()
+    [answer] = [m for m in client.seen[-1] if m.get("role") == "tool"]
+    assert '"id":"plan"' in answer["content"]
+    assert "tool_unavailable" not in answer["content"]
 
 
 @pytest.mark.parametrize("read_only", [True, False])

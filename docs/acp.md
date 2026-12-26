@@ -297,6 +297,14 @@ preview server), runs no verification commands there, and starts its helpers and
 way; a mode or model switch keeps it so. Its file, search and question tools stay. Without the
 setting, or with `true`, a session runs commands as before.
 
+## Skills the host keeps outside the workspace
+
+A host whose agent has skills of its own can name their folder. If `initialize` advertises
+`agentCapabilities._meta.alysis.sessionSkillsFolder: true`, `session/new` takes
+`_meta.alysis.skillsFolder`, an absolute path. Every folder in it with a `SKILL.md` is listed and
+read with `skill_read` like a skill of the workspace, and comes before one of the same name there.
+`session/load` takes it again.
+
 ## Browser on a computer the host supplies
 
 A host can turn off the engine's native managed browser for a session. If `initialize` advertises
@@ -362,9 +370,11 @@ read-only mode and deny rules still hold.
 An engine that says `agentCapabilities._meta.alysis.hostServersEveryTurn: true` also takes
 `_meta.alysis.hostServers` on every `session/prompt`: the built-in servers the host runs itself,
 from `owlHostActionServers` (`["agents", "email"]`). It says only whose they are, never what they
-may do: their tools follow the approval level on every turn, like any tool the session knows. A tool
-that only reads (`annotations.readOnlyHint`) runs without asking; another step asks at the levels
-that ask and runs without a card at Full access, unless it declares that it asks every time.
+may do: their tools follow the approval level on every turn, like any tool the session knows. The
+receipts their results carry count on every turn, as they do for the person's request, and so does
+their word that a step ran to its end (`_meta.alysis.completed`). A tool that only reads
+(`annotations.readOnlyHint`) runs without asking; another step asks at the levels that ask and runs
+without a card at Full access, unless it declares that it asks every time.
 Without it, a turn without `personRequest` sees those servers as connections the engine can't
 verify, which ask before every call, at Full access too.
 
@@ -384,6 +394,11 @@ carries `fullAccessAllows` (whether Full access would have let the step run), an
 with `fullAccess` allows the step and treats the rest of the turn as Full access. The host sends it
 only after it has switched the owl to Full access; the engine refuses it for a step that asks every
 time.
+
+An engine that says `agentCapabilities._meta.alysis.owlApprovalCopy: 1` can name a card's fixed
+words for the host to show in the person's language. With `owlTurn.approvalCopy: 1` the card's
+`copy` (title, action) and each detail's `copy` (label, value) hold a key and its parameters beside
+the English words. A host that does not ask gets the English card alone.
 
 An engine that says `agentCapabilities._meta.alysis.owlPermissions: 1` can leave the person's
 standing choices to the host, so that one list in its settings shows and undoes them all. With

@@ -26,8 +26,9 @@ def _run_git(
     extra_config: dict[str, str] | None = None,
     timeout_s: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    cmd = build_git_cmd(root, args, extra_config=extra_config)
+    cmd = args
     try:
+        cmd = build_git_cmd(root, args, extra_config=extra_config)
         return subprocess.run(
             cmd,
             check=False,

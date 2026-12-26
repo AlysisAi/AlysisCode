@@ -9,7 +9,7 @@ import platform
 import re
 import threading
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path, PurePosixPath
@@ -61,6 +61,8 @@ from ..session_store import SessionStore
 from ..skills import (
     ConventionDocument,
     DiscoveredSkills,
+    SkillBundle,
+    SkillCatalog,
     SkillCatalogEntry,
     build_skill_advertise_block,
     discover_skills,
@@ -309,7 +311,19 @@ def request_model_identity(client: Any) -> str:
 
 _DESKTOP_CONTEXT_USER_MARKER_RE = re.compile(r"\n\s*User message:\s*\n", re.IGNORECASE)
 
+# The app names a tag, new for each message, on the first line of its context and again where the
+# context ends, so nothing quoted in the context can end it. Older apps wrote only "User message:".
+_DESKTOP_CONTEXT_TAG_RE = re.compile(
+    re.escape(_DESKTOP_CONTEXT_PREFIX) + r"\n--- BEGIN DESKTOP CONTEXT (?P<tag>#[0-9a-f]{8,}) ---\n"
+)
+
 _DESKTOP_ATTACHED_ITEM_MARKER = "\n[Attached item]\n"
+
+# How the app marks an attached file's text (src/chatTurnPrompt.ts). The tag on both lines is new
+# for each message, so text inside a file can't imitate it.
+_DESKTOP_ATTACHED_END_RE = re.compile(
+    r"^--- END ATTACHED FILE CONTENT: .*?(?P<tag>(?: #[0-9a-f]+)?)(?:-\d+)? ---$", re.MULTILINE
+)
 
 _INLINE_CODE_SPAN_RE = re.compile(r"`[^`\n]+`")
 
@@ -341,6 +355,43 @@ def extract_approved_plan_user_message(text: str) -> str | None:
     return base
 
 
+def _without_attached_text(text: str) -> str:
+    """``text`` without what stands inside the files the desktop app attached to it."""
+    ends = tuple(_DESKTOP_ATTACHED_END_RE.finditer(text))
+    if not ends:
+        return text
+    # Attachments stand last in a message, so the last end line is the app's own, and its tag
+    # tells the app's lines from any that a file or a pasted text holds.
+    tag = re.escape(ends[-1]["tag"])
+    return re.sub(
+        rf"^--- BEGIN ATTACHED FILE CONTENT: (.*{tag}(?:-\d+)?) ---$.*?"
+        r"^--- END ATTACHED FILE CONTENT: \1 ---$",
+        "",
+        text,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+
+
+def _after_desktop_context(text: str) -> tuple[str, bool]:
+    """What follows the desktop app's context, without the text of attached files.
+
+    The second value says whether the place where the context ends is certain.
+    """
+    raw = text.lstrip()
+    if not raw.startswith(DESKTOP_CONTEXT_PREFIXES):
+        return _without_attached_text(text), True
+    if opening := _DESKTOP_CONTEXT_TAG_RE.match(raw):
+        boundary = f"\n--- END DESKTOP CONTEXT {opening['tag']} ---\n\nUser message:\n"
+        _, found, rest = raw.partition(boundary)
+        if found:
+            return _without_attached_text(rest), True
+    # An older app: its line stands after all the conversation it quotes, so the last one outside
+    # the attached files counts, and it is only certain when there is no other.
+    raw = _without_attached_text(raw)
+    markers = tuple(_DESKTOP_CONTEXT_USER_MARKER_RE.finditer(raw))
+    return (raw[markers[-1].end() :] if markers else raw), len(markers) == 1 and not opening
+
+
 def extract_user_visible_instruction(text: str) -> str:
     """Return only the user-authored request from a host-managed instruction.
 
@@ -351,24 +402,29 @@ def extract_user_visible_instruction(text: str) -> str:
     controller contracts bind only to the user's text that precedes them.
     """
 
-    raw = str(text or "")
-    approved_plan = extract_approved_plan_user_message(raw)
-    if approved_plan and approved_plan != raw:
-        return approved_plan.strip()
+    return _user_authored(str(text or ""))[0]
 
-    stripped = raw.lstrip()
-    if stripped.startswith(DESKTOP_CONTEXT_PREFIXES):
-        markers = tuple(_DESKTOP_CONTEXT_USER_MARKER_RE.finditer(stripped))
-        if markers:
-            # The host boundary is appended after all managed conversation
-            # context. A quoted earlier occurrence is untrusted conversation
-            # data, so only the final marker can delimit the live request.
-            stripped = stripped[markers[-1].end() :]
 
+def certain_user_instruction(text: str) -> str | None:
+    """What the user wrote, or None when a text from elsewhere could stand in its place.
+
+    For decisions that rest on the user's own words, such as an approval.
+    """
+    authored, certain = _user_authored(str(text or ""))
+    if not certain:
+        return None
+    # A message of files alone says nothing: their names are not the user's words either.
+    return "" if f"\n{authored}".startswith(_DESKTOP_ATTACHED_ITEM_MARKER) else authored
+
+
+def _user_authored(text: str) -> tuple[str, bool]:
+    stripped, certain = _after_desktop_context(text)
+    if approved_plan := extract_approved_plan_user_message(stripped):
+        return approved_plan, certain
     attachment_index = stripped.find(_DESKTOP_ATTACHED_ITEM_MARKER)
     if attachment_index >= 0:
         stripped = stripped[:attachment_index]
-    return stripped.strip()
+    return stripped.strip(), certain
 
 
 def _workspace_kind_is_repo_backed(workspace_kind: str | None) -> bool:
@@ -430,18 +486,20 @@ def _resolve_one_shot_repo_bootstrap_context(
     root: Path,
     workspace_context: Any,
     repo_scan: RepoScanResult | None = None,
+    local_commands: bool = True,
 ) -> tuple[str, list[str]]:
     scan = repo_scan
     try:
         if scan is None:
             scan = scan_workspace(context=workspace_context)
     except Exception:  # noqa: BLE001
-        return _repo_summary_data(root).text, []
+        return _repo_summary_data(root, local_commands=local_commands).text, []
 
     summary_lines = render_repo_scan_summary_lines(scan)
     likely_verify_commands = _normalized_verify_commands(scan.likely_test_commands)
     if not summary_lines:
-        return _repo_summary_data(root).text, likely_verify_commands
+        summary = _repo_summary_data(root, local_commands=local_commands)
+        return summary.text, likely_verify_commands
 
     lines = ["Repo summary (repo scan):"]
     lines.extend(f"- {line}" for line in summary_lines)
@@ -690,7 +748,15 @@ def _workspace_hint_from_top_level_metadata(
     return ""
 
 
-def _repo_summary_data(root: Path) -> _RepoSummaryData:
+# An owl that read only that no files were found told its person that it had none, though they were on its
+# own computer. Every owl's session has this, also one of an owl that has no computer.
+_EMPTY_OWL_FOLDER = (
+    "Repo summary: this session's own folder is empty. It says nothing of the files on a computer "
+    "of your own: they aren't listed here.\n"
+)
+
+
+def _repo_summary_data(root: Path, *, local_commands: bool = True) -> _RepoSummaryData:
     # Keep it small; the model can call fs_list/search.
     try:
         listing = fs_list(root=root, root_path=".", globs=["*"], max_results=200)
@@ -699,7 +765,11 @@ def _repo_summary_data(root: Path) -> _RepoSummaryData:
         entries = []
     if not entries:
         return _RepoSummaryData(
-            text="Repo summary: (no top-level files found)\n",
+            text=(
+                "Repo summary: (no top-level files found)\n"
+                if local_commands
+                else _EMPTY_OWL_FOLDER
+            ),
             top_level_paths=(),
             source="none",
             workspace_hint="",
@@ -831,9 +901,9 @@ def _sandbox_git_policy_line(cfg: Any, *, local_commands: bool = True) -> str | 
         # A host may expose dedicated file, Git or remote tools but no local
         # command runner. Shell grants cannot be requested in such a session.
         return (
-            "git_policy: Local shell commands are disabled. Use only available tools within "
-            "their approved scope. Respect .git protections and sandbox boundaries. Never "
-            "probe or expose credentials, bypass a denial or disable TLS verification."
+            "git_policy: Use only available tools within their approved scope. Respect .git "
+            "protections and sandbox boundaries. Never probe or expose credentials, bypass a "
+            "denial or disable TLS verification."
         )
     try:
         from ..sandbox_runner import select_shell_sandbox_backend
@@ -1000,7 +1070,15 @@ def _shell_execution_context_line(
     its runner across config edits, so prefer its captured settings or actual
     loaded backend over newly resolved configuration.
     """
-    if mode == "readonly" or not local_commands:
+    if not local_commands:
+        # An owl that read only "disabled" took it for its own computer too, whose command tool
+        # it had, and told its person that it couldn't open its files.
+        return (
+            "shell_run: not offered, so no program runs beside this workspace's files. A computer "
+            "of your own is apart from it: if you have a tool that runs commands there, it works, "
+            "so use it for the files and programs you have there."
+        )
+    if mode == "readonly":
         return "shell_run: disabled in this session."
     try:
         from ..sandbox_runner import (
@@ -1140,7 +1218,10 @@ def _shell_execution_context_line(
         if system == "windows":
             comspec = os.environ.get("ComSpec") or os.environ.get("COMSPEC") or "cmd.exe"
             if ntpath.basename(comspec).lower() == "cmd.exe":
-                shell = "cmd.exe; use cmd.exe syntax, not PowerShell or POSIX shell syntax"
+                shell = (
+                    "cmd.exe; use cmd.exe syntax, not PowerShell or POSIX shell syntax, on one "
+                    "line (join steps with && or run a script file: cmd.exe takes no second line)"
+                )
             else:
                 shell = "custom COMSPEC command processor; command syntax is not inferred"
         elif system in {"linux", "darwin"}:
@@ -1349,7 +1430,11 @@ def refresh_session_environment_context_message(session: Any) -> bool:
             getattr(session, "cfg", None),
             local_commands=bool(getattr(session, "local_commands", True)),
         ),
-        shell=getattr(session, "shell_environment", None),
+        shell=(
+            getattr(session, "shell_environment", None)
+            if getattr(session, "local_commands", True)
+            else None
+        ),
         shell_execution=_shell_execution_context_line(
             getattr(session, "cfg", None),
             mode=mode,
@@ -2245,6 +2330,8 @@ class PreparedSessionPromptContext:
     resolved_subagent_registry: dict[str, SubagentDefinition]
     discovered_skills: DiscoveredSkills
     skill_catalog_entries: tuple[SkillCatalogEntry, ...]
+    #: The skills there are now, found the way ``discovered_skills`` were at the session's start.
+    current_skills: Callable[[], Mapping[str, SkillBundle]]
     #: Skills of the plugins bound in this session (Plugins M2b); empty when not shown.
     plugin_skills: tuple[PluginSkill, ...]
     repo_conventions: tuple[ConventionDocument, ...]
@@ -2338,24 +2425,27 @@ def prepare_session_prompt_context(
     else:
         resolved_subagent_registry = dict(subagent_registry)
 
-    raw_discovered_skills = (
-        discover_skills(
-            focus_path=workspace_context.focus_path,
+    def find_skills() -> tuple[DiscoveredSkills, SkillCatalog, dict[str, int]]:
+        catalog = resolve_skill_catalog(
+            discovered=(
+                discover_skills(
+                    focus_path=workspace_context.focus_path,
+                    workspace_root=workspace_context.workspace_root,
+                    cfg=session_cfg,
+                )
+                if resolved_skills_enabled
+                else DiscoveredSkills(skills={}, ordered=(), issues=())
+            ),
             workspace_root=workspace_context.workspace_root,
-            cfg=session_cfg,
         )
-        if resolved_skills_enabled
-        else DiscoveredSkills(skills={}, ordered=(), issues=())
-    )
-    skill_catalog = resolve_skill_catalog(
-        discovered=raw_discovered_skills,
-        workspace_root=workspace_context.workspace_root,
-    )
-    discovered_skills, skills_dropped_counts = _filter_discovered_skills_for_plugins(
-        discovered=skill_catalog.effective,
-        activation_decision=activation_decision,
-        index=plugin_activation_index,
-    )
+        effective, dropped_counts = _filter_discovered_skills_for_plugins(
+            discovered=catalog.effective,
+            activation_decision=activation_decision,
+            index=plugin_activation_index,
+        )
+        return effective, catalog, dropped_counts
+
+    discovered_skills, skill_catalog, skills_dropped_counts = find_skills()
 
     prompt_guidance_profile = (
         resolve_prompt_guidance_profile(session_cfg, subagent=subagent_depth > 0)
@@ -2431,13 +2521,14 @@ def prepare_session_prompt_context(
             repo_scan = None
     planner_workspace_context = repo_scan.to_dict() if repo_scan is not None else None
     recommended_verification_commands: list[str] = []
-    repo_summary_data = _repo_summary_data(session_root)
+    repo_summary_data = _repo_summary_data(session_root, local_commands=local_commands)
     repo_summary = repo_summary_data.text
     if effective_one_shot_execution:
         repo_summary, _ = _resolve_one_shot_repo_bootstrap_context(
             root=session_root,
             workspace_context=workspace_context,
             repo_scan=repo_scan,
+            local_commands=local_commands,
         )
     workspace_grounding = _build_workspace_grounding_descriptor(
         workspace_context=workspace_context,
@@ -2513,7 +2604,7 @@ def prepare_session_prompt_context(
         ),
         one_shot_execution=effective_one_shot_execution,
         git_policy=_sandbox_git_policy_line(cfg, local_commands=local_commands),
-        shell=shell_environment,
+        shell=shell_environment if local_commands else None,
         additional_workspace_roots=resolve_shell_sandbox_settings(
             session_cfg
         ).additional_workspace_roots,
@@ -2614,6 +2705,7 @@ def prepare_session_prompt_context(
         resolved_subagent_registry=resolved_subagent_registry,
         discovered_skills=discovered_skills,
         skill_catalog_entries=skill_catalog.entries,
+        current_skills=lambda: find_skills()[0].skills,
         plugin_skills=shown_plugin_skills,
         repo_conventions=repo_conventions,
         system_prompt=system_prompt,

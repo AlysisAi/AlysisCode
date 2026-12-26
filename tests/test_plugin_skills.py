@@ -21,6 +21,7 @@ from test_approval_review import _store, _Surface
 
 from alysis_code.agent.prompt_context import prepare_session_prompt_context
 from alysis_code.agent.session import create_session
+from alysis_code.cli_impl.commands.welcome import _rebuild_session_tools_for_mode
 from alysis_code.compaction.settings import CompactionSettings
 from alysis_code.config import AppConfig
 from alysis_code.extensions import plugin_skills as plugin_skills_module
@@ -449,6 +450,9 @@ def test_a_session_binds_the_skills_of_its_own_plugins(skilled: Path):
     try:
         assert [skill.name for skill in session.plugin_skills] == ["github:review-pull-request"]
         assert _plugin_blocks(session.messages)
+        assert "content" in session.tools["skill_read"].run({"name": "github:review-pull-request"})
+        # Another permission mode builds the tools again, and the chat still lists the skill.
+        _rebuild_session_tools_for_mode(session=session, mode="auto")
         assert "content" in session.tools["skill_read"].run({"name": "github:review-pull-request"})
     finally:
         close = getattr(session, "close", None)

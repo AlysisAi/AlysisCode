@@ -13,8 +13,10 @@ and tool calls.
 
 ## Scope
 
-Project hook configuration is executable policy and is not trusted by default.
-Edits to that configuration require a new trust decision.
+Hook configuration in a project, `hooks.json` and `hooks.local.json` alike, is
+executable policy and is not trusted by default. Edits to that configuration
+require a new trust decision. Text that Alysis writes on the person's order is
+trusted as it is written; switching one hook keeps the trust the file had.
 
 Blocking events can stop prompts or tool calls. Non-blocking events record hook
 output but continue execution. Keep that distinction explicit in code and docs.

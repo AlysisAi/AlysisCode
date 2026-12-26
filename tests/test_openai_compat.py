@@ -2234,7 +2234,7 @@ def test_provider_metadata_is_stripped_for_non_deepseek_transports() -> None:
         messages=[
             {
                 "role": "assistant",
-                "content": "",
+                "content": "safe answer",
                 "tool_calls": [],
                 "reasoning_content": "must not leak",
                 "reasoning": "must not leak",

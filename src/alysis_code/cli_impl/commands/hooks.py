@@ -12,15 +12,18 @@ from ...config import ConfigError, load_config
 from ...hooks import (
     canonicalize_hook_event_name,
     hook_audit_artifact_path,
-    is_project_hooks_config_trusted,
+    hooks_trust_command,
+    is_hooks_source_trusted,
     load_hook_config_file,
     load_resolved_hooks_config,
     load_trust_state,
     project_hooks_config_path,
     project_local_hooks_config_path,
     read_hook_audit_events,
+    save_trusted_project_hooks_config,
     trust_project_hooks_config,
     untrust_project_hooks_config,
+    update_project_hooks_config,
     user_hooks_config_path,
 )
 from ...runtime_kind import RuntimeKind, normalize_runtime_kind
@@ -38,13 +41,20 @@ hooks_app = typer.Typer(
 def _project_hooks_config_or_exit(
     *,
     path: Path,
+    layer: str,
     console: Any,
     validate: bool = True,
 ) -> tuple[Path, Path]:
+    project_paths = {"project": project_hooks_config_path, "local": project_local_hooks_config_path}
+    if layer not in project_paths:
+        raise typer.BadParameter("layer must be one of: project, local.")
     workspace_root = _resolve_tool_workspace_root(path=path)
-    config_path = project_hooks_config_path(workspace_root)
+    config_path = project_paths[layer](workspace_root)
     if not config_path.exists():
         console.print(f"[red]Project hooks config not found:[/red] {config_path}")
+        for other_layer, other_path in project_paths.items():
+            if other_path(workspace_root).exists():
+                console.print(f"Use --layer {other_layer} for {other_path(workspace_root)}")
         raise typer.Exit(code=1)
     if validate:
         try:
@@ -82,12 +92,13 @@ def _collect_hook_source_statuses(*, workspace_root: Path) -> list[_HookSourceSt
                     source_scope=source_scope,
                     path=hook_config_path,
                     exists=False,
-                    trusted=(source_scope != "project"),
+                    trusted=(source_scope == "user"),
                     status="missing",
                 )
             )
             continue
-        trusted = source_scope != "project" or is_project_hooks_config_trusted(
+        trusted = is_hooks_source_trusted(
+            source_scope=source_scope,
             workspace_root=workspace_root,
             config_path=hook_config_path,
             state=trust_state,
@@ -116,12 +127,23 @@ def _collect_hook_source_statuses(*, workspace_root: Path) -> list[_HookSourceSt
                 path=hook_config_path,
                 exists=True,
                 trusted=trusted,
-                status="loaded" if trusted or source_scope != "project" else "untrusted",
+                status="loaded" if trusted else "untrusted",
                 event_count=event_count,
                 hook_count=hook_count,
             )
         )
     return statuses
+
+
+def _print_ignored_hook_configs(
+    *, console: Any, workspace_root: Path, paths: tuple[Path, ...]
+) -> None:
+    for path in paths:
+        command = hooks_trust_command(workspace_root=workspace_root, config_path=path)
+        console.print(
+            f"[yellow]Untrusted project hooks config (ignored):[/yellow] {path.as_posix()}. "
+            f"Check the commands in it, then run `{command}` to allow it."
+        )
 
 
 _HOOK_TOOL_EVENTS = {"PreToolUse", "PostToolUse"}
@@ -266,12 +288,9 @@ def hooks_doctor(
                         f"[red]Matcher error:[/red] {event_name} in {group.source_path.as_posix()}: "
                         f"invalid regex {group.matcher!r} ({exc})"
                     )
-        for untrusted in resolved.untrusted_project_paths:
-            console.print(
-                f"[yellow]Untrusted project hooks config (ignored):[/yellow] "
-                f"{untrusted.as_posix()}. Run "
-                f"`alysis hooks trust --path {workspace_root.as_posix()}` to allow it."
-            )
+        _print_ignored_hook_configs(
+            console=console, workspace_root=workspace_root, paths=resolved.untrusted_project_paths
+        )
     except ConfigError as exc:
         console.print(f"[yellow]Effective load failed:[/yellow] {exc}")
 
@@ -378,6 +397,9 @@ def hooks_test(
         raise typer.Exit(code=2)
 
     resolved = load_resolved_hooks_config(workspace_root)
+    _print_ignored_hook_configs(
+        console=console, workspace_root=workspace_root, paths=resolved.untrusted_project_paths
+    )
     groups = resolved.groups_for_event(canonical_event)
     if not groups:
         console.print(f"No active hooks for event {canonical_event}.")
@@ -424,34 +446,45 @@ def hooks_test(
                 f"[dim]hook_test:[/dim] id={hook_id} match={matched} "
                 f"reason={reason} command={command}"
             )
-    if resolved.untrusted_project_paths:
-        console.print(
-            "[yellow]Ignored untrusted project hook configs:[/yellow] "
-            + ", ".join(path.as_posix() for path in resolved.untrusted_project_paths)
-        )
+
+
+_TRUST_LAYER_HELP = "Project file: project (hooks.json) or local (hooks.local.json)."
 
 
 @hooks_app.command("trust")
 def hooks_trust(
+    layer: str = typer.Option("project", "--layer", help=_TRUST_LAYER_HELP),
     path: Path = typer.Option(Path("."), "--path", help="Workspace or repository path."),
 ) -> None:
     console = _console()
-    workspace_root, config_path = _project_hooks_config_or_exit(path=path, console=console)
-    trust_project_hooks_config(workspace_root=workspace_root, config_path=config_path)
+    workspace_root, config_path = _project_hooks_config_or_exit(
+        path=path, layer=layer, console=console
+    )
+    try:
+        trust_project_hooks_config(workspace_root=workspace_root, config_path=config_path)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
     console.print(f"Trusted project hooks config: {config_path}")
 
 
 @hooks_app.command("untrust")
 def hooks_untrust(
+    layer: str = typer.Option("project", "--layer", help=_TRUST_LAYER_HELP),
     path: Path = typer.Option(Path("."), "--path", help="Workspace or repository path."),
 ) -> None:
     console = _console()
     workspace_root, config_path = _project_hooks_config_or_exit(
         path=path,
+        layer=layer,
         console=console,
         validate=False,
     )
-    untrust_project_hooks_config(workspace_root=workspace_root, config_path=config_path)
+    try:
+        untrust_project_hooks_config(workspace_root=workspace_root, config_path=config_path)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
     console.print(f"Untrusted project hooks config: {config_path}")
 
 
@@ -505,11 +538,15 @@ def hooks_init(
         )
         console.print("Use --force to overwrite.")
         raise typer.Exit(code=1)
-    local_config_path.parent.mkdir(parents=True, exist_ok=True)
-    local_config_path.write_text(
-        json.dumps(_HOOKS_INIT_TEMPLATE, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    try:
+        save_trusted_project_hooks_config(
+            workspace_root=workspace_root,
+            config_path=local_config_path,
+            text=json.dumps(_HOOKS_INIT_TEMPLATE, indent=2) + "\n",
+        )
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
     console.print(f"Wrote starter hooks config: {local_config_path.as_posix()}")
     gitignore_path = workspace_root / ".gitignore"
     gitignore_entry = ".alysis/hooks.local.json"
@@ -525,7 +562,8 @@ def hooks_init(
                     handle.write("\n")
                 handle.write(f"{gitignore_entry}\n")
             console.print(f"Appended .gitignore entry: {gitignore_entry}")
-    console.print("[dim]Local config is trusted by location; no `alysis hooks trust` needed.[/dim]")
+    command = hooks_trust_command(workspace_root=workspace_root, config_path=local_config_path)
+    console.print(f"[dim]After you edit it, run `{command}` so that its hooks run.[/dim]")
 
 
 @hooks_app.command("effective")
@@ -550,6 +588,9 @@ def hooks_effective(
         console.print(f"[red]Invalid event:[/red] {exc}")
         raise typer.Exit(code=1) from exc
     resolved = load_resolved_hooks_config(workspace_root)
+    _print_ignored_hook_configs(
+        console=console, workspace_root=workspace_root, paths=resolved.untrusted_project_paths
+    )
     groups = resolved.groups_for_event(canonical_event)
     table = _Table(title=f"Effective hooks for {canonical_event}")
     table.add_column("order", justify="right")
@@ -639,13 +680,23 @@ def _hooks_config_path_for_layer(
     raise typer.BadParameter("layer must be one of: user, project, local.")
 
 
+def _save_hook_layer(*, workspace_root: Path, layer: str, path: Path, text: str) -> bool:
+    """Save a layer in which one hook was switched. Returns whether its hooks may run."""
+    if layer == "user":
+        path.write_text(text, encoding="utf-8")
+        return True
+    return update_project_hooks_config(workspace_root=workspace_root, config_path=path, text=text)
+
+
 def _set_hook_enabled(
     *,
-    path: Path,
+    workspace_root: Path,
+    layer: str,
     hook_id: str,
     enabled: bool,
     console: Any,
 ) -> None:
+    path = _hooks_config_path_for_layer(workspace_root=workspace_root, layer=layer)
     if not path.exists():
         console.print(f"[red]Config not found:[/red] {path.as_posix()}")
         raise typer.Exit(code=1)
@@ -655,9 +706,16 @@ def _set_hook_enabled(
         raise typer.Exit(code=1)
     raw, entry = result
     entry["enabled"] = enabled
-    path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+    trusted = _save_hook_layer(
+        workspace_root=workspace_root,
+        layer=layer,
+        path=path,
+        text=json.dumps(raw, indent=2) + "\n",
+    )
     verb = "Enabled" if enabled else "Disabled"
     console.print(f"{verb} hook {hook_id!r} in {path.as_posix()}")
+    if not trusted:
+        _print_ignored_hook_configs(console=console, workspace_root=workspace_root, paths=(path,))
 
 
 @hooks_app.command("enable")
@@ -668,8 +726,9 @@ def hooks_enable(
 ) -> None:
     console = _console()
     workspace_root = _resolve_tool_workspace_root(path=path)
-    config_path = _hooks_config_path_for_layer(workspace_root=workspace_root, layer=layer)
-    _set_hook_enabled(path=config_path, hook_id=hook_id, enabled=True, console=console)
+    _set_hook_enabled(
+        workspace_root=workspace_root, layer=layer, hook_id=hook_id, enabled=True, console=console
+    )
 
 
 @hooks_app.command("disable")
@@ -680,8 +739,9 @@ def hooks_disable(
 ) -> None:
     console = _console()
     workspace_root = _resolve_tool_workspace_root(path=path)
-    config_path = _hooks_config_path_for_layer(workspace_root=workspace_root, layer=layer)
-    _set_hook_enabled(path=config_path, hook_id=hook_id, enabled=False, console=console)
+    _set_hook_enabled(
+        workspace_root=workspace_root, layer=layer, hook_id=hook_id, enabled=False, console=console
+    )
 
 
 @hooks_app.command("watch")

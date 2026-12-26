@@ -239,10 +239,14 @@ def session_image_generation(cfg: Any, *, fetch: Fetch | None = None) -> ImageGe
     gateway, what the account declares; on any other connection without settings of their own,
     what their signed-in account declares.
     """
-    from .config import resolve_profile_api_key
+    from .config import load_config, resolve_profile_api_key
     from .profiles import get_active_profile, resolve_effective_base_url
 
     current = cfg.image_generation
+    if current.key_from != "settings":
+        # Declared for the connection this config was on before, as a subagent's on a connection
+        # of its own is: kept, it would send the next connection's key to the account's service.
+        current = load_config().image_generation
     if current.enabled and current.base_url:
         return current
     try:

@@ -1,6 +1,10 @@
 """Reviewed operation metadata and the draft boundary, without any connector dispatch."""
 
+import json
+import shutil
+import subprocess
 from dataclasses import FrozenInstanceError
+from pathlib import Path
 
 import pytest
 
@@ -280,6 +284,86 @@ def test_typed_wait_has_no_word_or_raw_metadata_fallback(change):
     assert len(held) == (0 if change in {"redacted", "unparsed"} else 1)
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Hallo Maria, dein Kalender: https://calendar.example.com/ics?token=abcdefgh12345&view=week",
+        "Γεια! Password: at least 12 characters. Token: ρώτα με.",
+    ],
+)
+def test_a_message_can_hold_a_link_or_speak_of_a_password_and_never_a_real_one(text):
+    drafts = OwlDrafts()
+    shown = []
+
+    def publish(event):
+        if event["stage"] != "draft":
+            return
+        shown.append(event["body"])
+        if event["version"] == 1:
+            assert not drafts.command(
+                _command(event, "draft.edit", body=text + "\npassword: Kalokairi2026!")
+            )
+            assert drafts.command(_command(event, "draft.edit", body=text + "\nBis bald"))
+        else:
+            assert drafts.command(_command(event, "draft.send"))
+
+    drafts.begin(publish)
+    args = {"chatId": "42", "body": text}
+    result = drafts.wait("x", "Chat", args, delivery=_delivery())
+    assert result is not None and result[1] == {**args, "body": text + "\nBis bald"}
+    assert shown == [text, text + "\nBis bald"]
+
+    drafts.begin(shown.append)
+    args["body"] = text + "\npassword: Kalokairi2026!"
+    assert drafts.wait("x", "Chat", args, delivery=_delivery()) is None
+    assert len(shown) == 2
+
+
+CONTRACT = Path(__file__).resolve().parents[1] / "contracts/owls-turn-events/contract.mjs"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The service uses Bearer authentication for all calls.",
+        "Hier zurücksetzen: https://x.example/r?access_token=abcdefgh12345678&u=1",
+        f"Η φωτογραφία: https://files.example.org/a.jpg?X-Amz-Credential={'AKIA'}ABCDEFGHIJKLMNOP",
+        "Password: Administratorrechte brauchst du dafür nicht.",
+        "请使用Bearer authentication来调用接口。",
+        "新的password: Administratorrechte不需要了。",
+        "Pozri https://obchod.example/sk-letne-dovolenky-pri-mori",
+        "Μένει: postgres://app:••••••@db/app, Bearer tokens και Password: at least 12.",
+    ],
+)
+def test_a_message_the_app_would_drop_is_refused_at_once_and_every_other_shows(text):
+    """The contract drops the card of such a message, and the owl would wait for its answer."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("needs Node.js")
+    event = {"type": "draft.created", "v": 1, "turnId": "t", "owlId": "o", "seq": 1}
+    event |= {"at": "2026-12-10T12:00:00Z", "draftId": "d", "version": 1, "channel": "email"}
+    event |= {"kind": "message", "from": "Mail", "to": ["a@example.org"], "body": text}
+    script = (
+        f"import {{ parseTurnEvent }} from {json.dumps(CONTRACT.as_uri())};"
+        f"try {{ parseTurnEvent({json.dumps(event)}); console.log('shown') }}"
+        "catch (error) { console.log(error.code) }"
+    )
+    run = subprocess.run(
+        [node, "--input-type=module", "-e", script], capture_output=True, text=True, timeout=60
+    )
+    published = []
+    drafts = OwlDrafts()
+
+    def publish(event):
+        published.append(event)
+        if event["stage"] == "draft":
+            assert drafts.command(_command(event, "draft.discard"))
+
+    drafts.begin(publish)
+    drafts.wait("x", "Chat", {"chatId": "42", "body": text}, delivery=_delivery())
+    assert run.stdout.strip() == ("shown" if published else "unsafe_text"), run.stderr
+
+
 @pytest.mark.parametrize("role", ["body", "edit", "sender", "recipient"])
 @pytest.mark.parametrize("text", ["می\u200cروم", "क्\u200dष", "क्\u200cष", "👨‍👩‍👧‍👦", "👩🏿‍🔬"])
 def test_joined_text_survives_review_and_dispatch_exactly(role, text):
@@ -405,6 +489,27 @@ def test_held_only_descriptor_never_guesses_payload_fields():
     assert len(events) == 1
     assert drafts.wait("reply", "Miro", args, delivery=None) is None
     assert len(events) == 1
+
+
+def test_a_draft_nobody_answered_is_told_apart_from_one_they_discarded(monkeypatch):
+    from alysis_code.acp import owl_drafts
+
+    monkeypatch.setattr(owl_drafts, "DRAFT_TIMEOUT_S", 0.05)
+    drafts = OwlDrafts()
+    args = {"chatId": "42", "body": "Τα λέμε την Πέμπτη."}
+    events = []
+    drafts.begin(events.append)
+    assert drafts.wait("send_message", "Chat", args, delivery=_delivery()) is None
+    assert drafts.unanswered
+    assert events[-1]["status"] == "canceled"
+
+    def discard(event):
+        if event["stage"] == "draft":
+            assert drafts.command(_command(event, "draft.discard"))
+
+    drafts.begin(discard)
+    assert drafts.wait("send_message", "Chat", args, delivery=_delivery()) is None
+    assert not drafts.unanswered
 
 
 def test_stale_report_cannot_clear_typed_review_or_enable_unsafe_edits():

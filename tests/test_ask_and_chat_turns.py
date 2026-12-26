@@ -20,6 +20,7 @@ from alysis_code import cli as cli_mod
 from alysis_code.agent.turn_path import CHAT_ONLY_SYSTEM_PROMPT
 from alysis_code.agent_loop import create_session
 from alysis_code.cli import app as alysis_app
+from alysis_code.cli_impl import chat as chat_facade
 from alysis_code.cli_impl.chat import loop as chat_loop_mod
 from alysis_code.cli_impl.chat.state import (
     _ChatExecutionRequest,
@@ -256,6 +257,7 @@ def test_chat_only_turns_keep_conversation_continuity(tmp_path: Path, monkeypatc
 def test_one_turn_mode_override_applies_and_restores(tmp_path: Path) -> None:
     # The exact calls the chat loop makes when consuming an /ask request:
     # readonly applied before the turn, previous mode restored afterwards.
+    chat_facade._sync_cli_globals(cli_mod)
     session = _session(tmp_path)
     try:
         assert session.mode == "review"

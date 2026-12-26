@@ -89,7 +89,7 @@ from .plan_update import acp_plan_update
 from .prompt import PROMPT_IMAGE_TYPES, PromptImage, read_prompt
 
 if TYPE_CHECKING:
-    from ..ai_sources import AiSource, AiSources, Choice, SourceCatalog
+    from ..ai_sources import AiSource, AiSources, Choice, SourceCatalog, SourceNotConnected
     from .owl_connections import OwlConnections
     from .owl_decisions import OwlQuestions
     from .owl_files import OwlFileTools
@@ -436,6 +436,7 @@ class AcpAgent:
         self._session_owl_profiles: dict[str, OwlProfile] = {}
         self._sessions_without_memory: set[str] = set()
         self._sessions_without_local_commands: set[str] = set()
+        self._session_skills_folders: dict[str, str] = {}
         self._sessions_checking_replies: set[str] = set()
         self._sessions_owl_updates: dict[
             str, tuple[OwlFileTools, OwlQuestions, OwlDrafts, OwlConnections]
@@ -835,13 +836,13 @@ class AcpAgent:
             ):
                 return {"accepted": False}
             if choice == "deny":
-                # Cancellation takes ownership before releasing the approval waiter. No next
-                # model call or parallel tool can reuse a declined action in this job.
-                if not self._cancel_prompt(session, prompt, reason="owl_approval_denied"):
+                result = self._respond_permission(request, allow=False, for_session=False)
+                if result.get("status") != "applied":
                     return {"accepted": False}
-                owl.withheld = True
-                owl.approval_denied = True
+                owl.hold(denied=True)
                 owl.resolve(identifier, "denied", "Denied")
+                owl.last_progress = time.monotonic()
+                owl.state("thinking")
             else:
                 result = self._respond_permission(request, allow=True, for_session=False)
                 if result.get("status") != "applied" or result.get("allow") is not True:
@@ -996,6 +997,10 @@ class AcpAgent:
                 # session/prompt answer names the source and model that ran in _meta.alysis. With
                 # aiSourcesNeedSignIn true as well, no session runs on any source while nobody is
                 # signed in to Alysis.
+                # owlApprovalCopy 1: a prompt whose _meta.alysis.owlTurn carries approvalCopy 1
+                # gets approval cards whose fixed words also carry the keys the host shows them by
+                # in the person's language (copy on the card and on each detail); without it the
+                # cards are exactly as before.
                 "_meta": {
                     "alysis": {
                         "mcpToolSchemaBytes": FALLBACK_UP_FRONT_SCHEMA_CHARS,
@@ -1009,6 +1014,7 @@ class AcpAgent:
                         "askEveryTime": True,
                         "mcpToolEffects": True,
                         "sessionLocalCommands": True,
+                        "sessionSkillsFolder": True,
                         "sessionManagedBrowser": True,
                         "owlContinuity": 1,
                         "owlCorrections": 1,
@@ -1038,6 +1044,7 @@ class AcpAgent:
                         "owlFullAccess": 1,
                         "owlPermissions": 1,
                         "owlPermissionRules": 1,
+                        "owlApprovalCopy": 1,
                         "aiSources": True,
                     }
                 },
@@ -1154,6 +1161,7 @@ class AcpAgent:
         checks_replies = _host_checks_replies(params.get("_meta")) and not direct_answers
         wants_apps, apps_excluded = _host_apps(params.get("_meta"))
         local_commands = _local_commands(params.get("_meta"))
+        skills_folder = _skills_folder(params.get("_meta"))
         managed_browser = _managed_browser(params.get("_meta"))
         live = self._session_or_none(session_id) if reopen is not None else None
         # Bind the original request, not the mutable display name, instructions,
@@ -1292,6 +1300,8 @@ class AcpAgent:
             self._sessions_owl_updates[session_id] = files, questions, drafts, connections
         if not local_commands:
             self._sessions_without_local_commands.add(session_id)
+        if skills_folder is not None:
+            self._session_skills_folders[session_id] = skills_folder
         if reopen is not None:
             self._reopening[session_id] = None
         try:
@@ -1338,6 +1348,7 @@ class AcpAgent:
             self._sessions_checking_replies.discard(session_id)
             self._sessions_owl_updates.pop(session_id, None)
             self._sessions_without_local_commands.discard(session_id)
+            self._session_skills_folders.pop(session_id, None)
             self._session_scopes.pop(session_id, None)
             engine_session = self._reopening.pop(session_id, None)
         if os.environ.get("ALYSIS_OWLS_TURN_DEBUG") == "1":
@@ -1596,7 +1607,7 @@ class AcpAgent:
         try:
             self._source_catalog.require(choice.source)
         except SourceNotConnected as error:
-            raise source_unavailable("notConnected", str(error), error.name) from None
+            raise _not_connected(error) from None
 
     def _ready_source(self, session: _Session, *, images: bool) -> None:
         """Before a prompt: its source must still be connected, and Auto and Maxi choose the
@@ -1637,6 +1648,8 @@ class AcpAgent:
             owl.permissions = type(permissions_version) is int and permissions_version == 1
             page_version = turn_meta.get("pageFailure")
             owl.page_failure = type(page_version) is int and page_version == 1
+            copy_version = turn_meta.get("approvalCopy")
+            owl.approval_copy = type(copy_version) is int and copy_version == 1
             status_version = turn_meta.get("foregroundStatus")
             owl.foreground_status = type(status_version) is int and status_version == 1
             owl.guarded = session.owl_profile is not None
@@ -1696,11 +1709,14 @@ class AcpAgent:
                 or params["_meta"]["alysis"].get("owlWorkers") is not False
             ):
                 raise invalid_params("Only the lead owl can review a failure.")
-            owl.decisions = owl.chat_messages = owl.requires_opening = False
+            owl.decisions = owl.chat_messages = False
         if owl is not None and owl.decisions:
-            from ..ide.protocol import redact_secrets
+            from ..private_text import holds_private_text, without_private_text
 
-            if redact_secrets(prompt.text) != prompt.text:
+            if owl.routine:
+                # Nobody is typing: a mail or an event that brings a password is read without it.
+                prompt = replace(prompt, text=without_private_text(prompt.text))
+            elif holds_private_text(prompt.text):
                 owl.emit(
                     "turn.blocked",
                     reason="I won't keep that in the chat. Pop it in here instead.",
@@ -1804,7 +1820,19 @@ class AcpAgent:
                 raise invalid_params("The lead owl is unavailable for this review.")
             can_connect = bool(owl and owl.decisions and not owl.routine and not coordination)
             if engine is not None:
-                engine.person_asks_first = rules.asks_first if rules else None
+                engine.person_asks_first = None
+                if rules:
+                    from .owl_permission_rules import OwnWords
+
+                    engine.person_asks_first = partial(
+                        rules.asks_first,
+                        covered=OwnWords(
+                            rules,
+                            engine,
+                            request=prompt.text if person_request else "",
+                            time_zone=session.owl_profile.timezone if session.owl_profile else "",
+                        ).cover,
+                    )
                 engine.person_ask_rules = rules.ask_rules if rules else None
                 engine.owl_investigation = investigation
                 engine.owl_coordination = coordination or investigation
@@ -1846,12 +1874,14 @@ class AcpAgent:
                 source, history_ids = owl_source_ids(params["_meta"], owl.identity[0])
             if prompt.history:
                 from ..agent.owl_source_content import owl_source
-                from ..ide.protocol import redact_secrets
+                from ..private_text import without_private_text
 
                 if session.owl_profile and engine is not None:
                     # Preserve the chat prefix across turns and reloads. A Stop rolls back
                     # the current turn only. Never persist per-turn notes or file contents.
-                    history = owl_source("Earlier conversation", redact_secrets(prompt.history))
+                    history = owl_source(
+                        "Earlier conversation", without_private_text(prompt.history)
+                    )
                     entry: dict[str, Any] = {
                         "role": "user",
                         "content": history,
@@ -2122,6 +2152,8 @@ class AcpAgent:
         if helper or session_id in self._sessions_owl_updates or is_owl:
             # Select ddgs before the model client and tools are built, including on load.
             kwargs["cfg"] = kwargs["cfg"].for_owl()
+        if skills_folder := self._session_skills_folders.get(session_id):
+            kwargs["cfg"] = kwargs["cfg"].model_copy(update={"skills_folder": skills_folder})
         servers = self._session_servers.get(session_id)
         if servers:
             kwargs["host_mcp_servers"] = servers
@@ -2375,6 +2407,8 @@ class AcpAgent:
                         if owl.question_id == question_id:
                             owl.resolve(question_id, "skipped", "Skipped")
                             owl.question_id = None
+                            # Its card asks no more, so the reply may ask it again in these words.
+                            owl.questions.pop()
                             owl.last_progress = time.monotonic()
                             owl.state("thinking")
                     else:
@@ -2427,6 +2461,9 @@ class AcpAgent:
                     else:
                         owl.draft_id = None
                         if status in {"discarded", "canceled"}:
+                            # A message's card ends like any other approval: the engine ends the
+                            # turn with the owl's account, and only that is shown.
+                            owl.hold(denied=status == "discarded")
                             owl.state("thinking")
                     owl.last_progress = time.monotonic()
                 return
@@ -2527,8 +2564,9 @@ class AcpAgent:
                     # Stop also wakes the approval waiter. Its denial is a
                     # consequence of cancellation, not a second timeout.
                     if not prompt.cancel_requested:
-                        owl.withheld = True
-                        self._cancel_prompt(session, prompt, reason="owl_approval_expired")
+                        owl.hold(denied=False)
+                        owl.last_progress = time.monotonic()
+                        owl.state("thinking")
                     return
             if prompt is None or event.get("job_id") != prompt.job_id:
                 return
@@ -2638,10 +2676,20 @@ class AcpAgent:
                 "alysis": {
                     **(tool_call.get("_meta") or {}).get("alysis", {}),
                     "card": approval_card(
-                        payload, tool_call, owl_names=owl.owl_names if owl is not None else None
+                        payload,
+                        tool_call,
+                        owl_names=owl.owl_names if owl is not None else None,
+                        workspace=session.workspace,
+                        copy=True,
                     ),
                 }
             }
+        if typed and owl.withheld:
+            # Security invariant: after an approval ends without a yes, this job takes no other
+            # approval-gated action, so a declined action can't come back under a new card.
+            with suppress(BridgeError):
+                self._respond_permission(request, allow=False, for_session=False)
+            return
         asks_every_time = metadata.get("always_ask_person") is True
         if (typed and owl.full_access and not asks_every_time) or (
             grant and _owl_consent().contains(grant)
@@ -2658,7 +2706,13 @@ class AcpAgent:
             owl.approval_id = request_id
             owl.state("waiting")
             fields = (
-                approval_card(payload, tool_call, owl_names=owl.owl_names)
+                approval_card(
+                    payload,
+                    tool_call,
+                    owl_names=owl.owl_names,
+                    workspace=session.workspace,
+                    copy=owl.approval_copy,
+                )
                 if typed
                 else {
                     "title": (_public_text(str(payload.get("preview") or "")) or "Replace file")
@@ -2755,7 +2809,7 @@ class AcpAgent:
         source = session.choice.source if session.choice else None
         limit = prompt.model_wait.request_limit(payload, source, time.monotonic())
         if prompt.owl:
-            prompt.owl.model_retry(limit)
+            prompt.owl.model_retry(limit, payload.get("seconds") or 0)
         else:
             self._model_waits(session, None, limit)
 
@@ -2928,21 +2982,28 @@ class AcpAgent:
                             engine.store.append(
                                 "owl_turn_answered_alone", {"turn": owl.identity[0]}
                             )
-                    if prompt.attachment_history:
-                        if hasattr(engine.store, "append"):
-                            try:
-                                engine.store.append(
-                                    "owl_history", {"content": prompt.attachment_history}
-                                )
-                            except Exception as error:  # noqa: BLE001 - reply was already delivered
-                                _log(f"Attachment reference not saved: {type(error).__name__}")
-                        engine.messages.append(
-                            {
-                                "role": "user",
-                                "content": prompt.attachment_history,
-                                "_owl_source": {"history": []},
-                            }
-                        )
+                if (
+                    prompt.attachment_history
+                    and (engine := self._owl_activity.engine_sessions.get(session.session_id))
+                    is not None
+                ):
+                    # However the turn ended, the person's files are still in the workspace. Their
+                    # places are kept, so "try again" after a turn that failed, was blocked or was
+                    # stopped doesn't leave the owl asking for the same files a second time.
+                    if hasattr(engine.store, "append"):
+                        try:
+                            engine.store.append(
+                                "owl_history", {"content": prompt.attachment_history}
+                            )
+                        except Exception as error:  # noqa: BLE001 - reply was already delivered
+                            _log(f"Attachment reference not saved: {type(error).__name__}")
+                    engine.messages.append(
+                        {
+                            "role": "user",
+                            "content": prompt.attachment_history,
+                            "_owl_source": {"history": []},
+                        }
+                    )
                 if owl.scheduled:
                     prompt.ended = {
                         **prompt.ended,
@@ -3032,7 +3093,7 @@ class AcpAgent:
         }:
             if diagnostic_record(
                 str((update.get("content") or {}).get("text") or ""),
-                allow_json=update["sessionUpdate"] == "agent_message_chunk",
+                authored=update["sessionUpdate"] == "agent_message_chunk",
             ):
                 return
         if (
@@ -3617,6 +3678,17 @@ def _local_commands(meta: Any) -> bool:
     return value
 
 
+def _skills_folder(meta: Any) -> str | None:
+    """The folder with the session's own skills, when its host keeps them outside the workspace."""
+    alysis = meta.get("alysis") if isinstance(meta, Mapping) else None
+    value = alysis.get("skillsFolder") if isinstance(alysis, Mapping) else None
+    if value is None:
+        return None
+    if not isinstance(value, str) or not Path(value).is_absolute():
+        raise invalid_params("_meta.alysis.skillsFolder must be an absolute path.")
+    return value
+
+
 def _managed_browser(meta: Any) -> bool:
     """Whether the session uses the engine's native browser, not the host's computer."""
     alysis = meta.get("alysis") if isinstance(meta, Mapping) else None
@@ -3668,6 +3740,18 @@ def _host_says(capabilities: Any, name: str) -> bool:
     return isinstance(capabilities, dict) and capabilities.get(name) is True
 
 
+def _not_connected(error: SourceNotConnected) -> AcpError:
+    from ..ai_sources import saved_kind
+
+    return source_unavailable(
+        "notConnected",
+        str(error),
+        error.name,
+        profile=error.profile,
+        kind=saved_kind(error.profile) if error.profile else None,
+    )
+
+
 def _incomplete_plan(plan: AiSource) -> AcpError:
     error = source_unavailable(
         "modelDiscoveryIncomplete",
@@ -3687,7 +3771,7 @@ def _first_choice(sources: AiSources) -> Choice:
     try:
         return sources.first()
     except SourceNotConnected as error:
-        raise source_unavailable("notConnected", str(error), error.name) from None
+        raise _not_connected(error) from None
     except ModelNotOffered:
         if sources.plan and sources.plan.discovery_incomplete:
             raise _incomplete_plan(sources.plan) from None
@@ -3702,7 +3786,7 @@ def _picked(sources: AiSources, value: str, *, images: bool = False) -> Choice:
     try:
         return sources.pick(value, images=images)
     except SourceNotConnected as error:
-        raise source_unavailable("notConnected", str(error), error.name) from None
+        raise _not_connected(error) from None
     except ModelNotOffered:
         plan = sources.plan
         message = (

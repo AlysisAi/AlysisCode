@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
+import random
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -98,7 +100,8 @@ def test_output_name_collision_and_csv_formula_safety(tmp_path):
     second = create_output(tmp_path, "owl", args)
     assert first["name"] == "report.csv"
     assert second["name"] == "report-2.csv"
-    assert "report-2.csv" in second["summary"]
+    # The card names the file as it was saved, under the summary the owl wrote.
+    assert second["summary"] == "Two rows"
     assert "'=2+2" in (tmp_path / first["path"]).read_text(encoding="utf-8-sig")
     assert len(list(tmp_path.glob("owl/*/*.csv"))) == 2
 
@@ -282,6 +285,95 @@ def test_blocks_sensitive_text_without_writing_a_file(tmp_path, text):
     assert not list(tmp_path.rglob("*"))
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Barcode 5901234123457",
+        "Phone IMEI 490154203237518",
+        "Τηλέφωνο +30 694 123 4567 890",
+        "Export 20261224000749",
+        "銷售 100 220 310 480 512 640 700",
+    ],
+)
+def test_a_file_can_hold_ordinary_numbers(tmp_path, text):
+    receipt = create_output(tmp_path, "owl", {"name": "notes.md", "summary": "Notes", "text": text})
+    assert receipt["verified"] is True
+
+
+def test_ordinary_numbers_are_not_taken_for_cards():
+    numbers = random.Random(2)
+    barcodes = [str(numbers.randrange(10**12, 10**13)) for _ in range(2_000)]
+    rows = [" ".join(str(numbers.randrange(1, 1_000)) for _ in range(12)) for _ in range(2_000)]
+    assert owls_artifacts.safe_content("\n".join(barcodes + rows))
+
+
+@pytest.mark.parametrize(
+    "card",
+    [  # The test numbers that payment companies publish, one for each network and way of writing.
+        "4242424242424242",
+        "4000 0000 0000 0000 006",
+        "5555-5555-5555-4444",
+        "2223 0031 2200 3222",
+        "3782 822463 10005",
+        "6011111111111117",
+        "3056 930902 5904",
+        "3566 0020 2036 0505",
+        "6200 0000 0000 0005",
+        "6759 6498 2643 8453",
+        "2200 0000 0000 0004",
+        "9792 0300 0000 0000",
+        "9558 8000 0000 0000 000",
+        "4 2 4 2 4 2 4 2 4 2 4 2 4 2 4 2",
+        "4 2 4 2 4 2 4 2 4 2 4 2 4 2 4 2 12/29",
+    ],
+)
+def test_a_card_of_any_network_is_blocked(card):
+    with pytest.raises(OutputError, match="payment details"):
+        owls_artifacts.safe_content(f"Pay with {card} today")
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        ("login.py", 'password = "Kalokairi2026!"'),
+        ("login.ts", "const apiKey = 'sk-proj-abcdefghijklmnop1234567890';"),
+        ("login.js", 'const config = { password: "correct horse" };'),
+        ("run.sh", "PASSWORD=correcthorse ./run"),
+        ("settings.yaml", "password: correcthorse"),
+        ("settings.json", '{"password": "correcthorse"}'),
+        ("notes.md", "Hello {{ name }}, password: Kalokairi2026!"),
+        ("notes.md", "password: <your password> Kalokairi2026!"),
+        ("notes.md", 'password: "" Kalokairi2026!'),
+        ("notes.md", "password: $PRING2026"),
+        ("run.sh", "DB_PASSWORD=${DB_PASSWORD:-Kalokairi2026}"),
+        ("db.py", 'db_password: str = "Kalokairi2026!"'),
+        ("db.py", 'password = os.getenv("DB_PASSWORD", "Kalokairi2026!")'),
+        ("db.py", 'password = os.environ["DB_PASSWORD"] or "Kalokairi2026!"'),
+        ("db.py", 'password = b"Kalokairi2026!"'),
+        ("db.py", 'password = SecretStr("Kalokairi2026!")'),
+        ("db.py", 'password = (\n    "Kalokairi2026!"\n)'),
+        ("db.py", 'password = prefix\\\n    + "Kalokairi2026!"'),
+        ("db.py", "# admin password: kalokairi"),
+        ("db.py", "# It doesn't change.\nprint('admin password: kalokairi')"),
+        ("db.py", '"""\nAdmin password: kalokairi\n"""'),
+        ("db.py", 'url = "https://admin:kalokairi@example.com"'),
+        ("db.ts", 'const apiKey: string = "Kalokairi2026!";'),
+        ("db.ts", 'const token = process.env.TOKEN ?? "Kalokairi2026!";'),
+        ("db.js", "/*\n Admin password: kalokairi\n*/"),
+        ("db.js", "const help = `\nAdmin password: kalokairi\n`;"),
+        ("db.rs", 'const API_KEY: &str = "Kalokairi2026!";'),
+        ("db.sql", "ALTER ROLE app WITH PASSWORD = N'Kalokairi2026!'"),
+        ("db.c", 'char *h = "Authorization: Bearer q8Zx81kdPq0sWm22";'),
+        ("db.cs", 'var c = "Server=db;Password=Kalokairi;";'),
+        ("db.rb", 'password = ENV.fetch("DB_PASSWORD") { "Kalokairi2026!" }'),
+        ("key.py", "KEY = '''\nPuTTY-User-Key-File-2: ssh-rsa\nabc\nPrivate-MAC: 12\n'''"),
+    ],
+)
+def test_a_file_never_holds_a_password_itself(tmp_path, name, text):
+    with pytest.raises(OutputError, match="private credentials"):
+        create_output(tmp_path, "owl", {"name": name, "summary": "Settings", "text": text})
+
+
 def test_pdf_doc_and_image_previews(tmp_path):
     for name in ("notes.docx", "notes.pdf"):
         artifact = create_output(
@@ -315,6 +407,33 @@ def test_pdf_doc_and_image_previews(tmp_path):
     turn.finish("completed", {})
     assert events[-1]["type"] == "turn.done"
     assert events[-1]["proof"] == [{"kind": "file", "ref": artifact["artifactId"]}]
+
+
+def _shown_on_the_card(tmp_path, picture: Image.Image) -> Image.Image:
+    source = io.BytesIO()
+    picture.save(source, format="PNG")
+    spec = {"name": "εικόνα.png", "summary": "Μια εικόνα"}
+    preview = create_output(tmp_path, "owl", spec, image=source.getvalue())["preview"]["text"]
+    assert preview.startswith("data:image/jpeg;base64,")
+    # What the card takes (Artifacts.tsx posterPreview).
+    assert len(preview) < 48_000
+    return Image.open(io.BytesIO(base64.b64decode(preview.partition(",")[2])))
+
+
+def test_a_picture_full_of_detail_shows_on_its_card(tmp_path):
+    # A meadow of flowers, confetti, a mosaic: every little tile has a colour of its own.
+    colours = random.Random(1)
+    tiles = Image.new("RGB", (128, 128))
+    tiles.putdata([tuple(colours.randbytes(3)) for _ in range(128 * 128)])
+    shown = _shown_on_the_card(tmp_path, tiles.resize((1024, 1024), Image.Resampling.NEAREST))
+    assert min(shown.size) >= 200
+
+
+def test_a_logo_on_a_clear_background_can_be_seen_on_its_card(tmp_path):
+    logo = Image.new("RGBA", (100, 100), (0, 0, 0, 0))
+    logo.paste((20, 20, 20, 255), (30, 30, 70, 70))
+    shown = _shown_on_the_card(tmp_path, logo).convert("L")
+    assert shown.getpixel((50, 50)) < 60 < 200 < shown.getpixel((10, 10))
 
 
 def test_pdf_delivered_when_only_the_thumbnail_fails(tmp_path, monkeypatch):
@@ -634,6 +753,120 @@ def test_word_preview_matches_the_editable_document(tmp_path):
     for row, line in zip(doc.tables[0].rows, preview[2:5], strict=True):
         assert all(cell.text in line for cell in row.cells)
     assert not any("**" in line or "---" in line for line in preview)
+
+
+def _printed_iban(country: str, account: str) -> str:
+    """A valid IBAN (ISO 13616) in groups of four, as banks and invoices print it."""
+    digits = "".join(str(int(char, 36)) for char in account + country + "00")
+    iban = f"{country}{98 - int(digits) % 97:02d}{account}"
+    return " ".join(iban[index : index + 4] for index in range(0, len(iban), 4))
+
+
+def test_a_file_can_hold_bank_account_numbers(tmp_path):
+    # Four in ten German IBANs hold a run of digits that passes the card checksum by chance.
+    numbers = random.Random(1)
+    accounts = [_printed_iban("DE", f"{numbers.randrange(10**18):018d}") for _ in range(200)] + [
+        "GR16 0110 1250 0000 0001 2300 695",
+        "GR1601101250000000012300695",
+        "gb29 nwbk 6016 1331 9268 19",
+    ]
+    assert (
+        sum(any(owls_artifacts.payment_numbers(iban, include_repeated=True)) for iban in accounts)
+        == 0
+    )
+    text = "\n".join(
+        f"Please pay invoice {index} to IBAN {iban} EUR." for index, iban in enumerate(accounts)
+    )
+    assert owls_artifacts.safe_content(text) == text
+    receipt = create_output(
+        tmp_path, "owl", {"name": "invoices.txt", "summary": "Invoices", "text": text}
+    )
+    assert receipt["verified"] is True
+    files = OwlFileTools()
+    rows = "Customer,IBAN\n" + "\n".join(
+        f"Customer {index},{iban}" for index, iban in enumerate(accounts)
+    )
+    files.begin("owl", {"alysis": {"owlFiles": [{"name": "customers.csv", "text": rows}]}})
+    assert files.tools()["read_owl_csv"].run({"name": "customers.csv"})["rowCount"] == len(accounts)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # A card number after an account number, and one that only looks like an account number.
+        "DE89 3704 0044 0532 0130 00 4111 1111 1111 1111",
+        "IBAN DE89 3704 0044 0532 0130 00, card 4111111111111111",
+        "ID42 4111 1111 1111 1111",
+        "DE00 4111 1111 1111 1111 00",
+    ],
+)
+def test_a_card_number_beside_an_account_number_is_still_blocked(tmp_path, text):
+    with pytest.raises(OutputError, match="private credentials or payment details"):
+        create_output(tmp_path, "owl", {"name": "report.txt", "summary": "Notes", "text": text})
+    assert not list(tmp_path.rglob("*"))
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        # An order number that passes the card checksum by chance.
+        "order_4000123412341234.csv",
+        "销售报表" * 16 + ".csv",
+        'my "final" list.csv',
+        "x" * 141 + ".csv",
+    ],
+)
+def test_an_attached_csv_is_read_whatever_the_person_named_it(name):
+    files = OwlFileTools()
+    rows = "Date,Amount\n2026-12-01,10\n2026-12-02,5"
+    files.begin(
+        "owl",
+        {
+            "alysis": {
+                "owlFiles": [
+                    {"name": "totals.csv", "text": "Month,Total\n2026-12,15"},
+                    {"name": name, "text": rows},
+                    {"name": name, "text": rows},
+                ]
+            }
+        },
+    )
+    # The owl is told plain names, and the name the person gave finds the file too.
+    assert files.context().count(".csv") == 3
+    assert name not in files.context()
+    assert list(files.inputs) == ["totals.csv", "attached-2.csv", "attached-3.csv"]
+    read = files.tools()["read_owl_csv"].run
+    assert read({"name": "totals.csv"})["columns"] == ["Month", "Total"]
+    for label in (name, "attached-2.csv", "attached-3.csv"):
+        assert read({"name": label}) == {
+            "readable": True,
+            "columns": ["Date", "Amount"],
+            "rowCount": 2,
+            "offset": 0,
+            "rows": [["2026-12-01", "10"], ["2026-12-02", "5"]],
+        }
+    grouped = files.tools()["group_owl_csv"].run(
+        {"name": name, "groupColumn": "Date", "sumColumn": "Amount"}
+    )
+    assert grouped["calculated"] is True and grouped["rowCount"] == 2
+    files.clear()
+    assert read({"name": name})["readable"] is False
+
+
+def test_a_file_card_keeps_the_owls_own_summary_when_the_name_was_taken(tmp_path, monkeypatch):
+    monkeypatch.setattr("alysis_code.acp.owl_files._data_dir", lambda: tmp_path)
+    files = OwlFileTools()
+    files.begin("owl", {})
+    request = {"name": "Bericht.md", "summary": "Der Quartalsbericht.", "text": "# Bericht"}
+    first = files.tools()["make_owl_file"].run(dict(request))
+    second = files.tools()["make_owl_file"].run({**request, "text": "# Bericht 2"})
+    assert first["name"] == "Bericht.md" and "note" not in first
+    # The card shows what the owl wrote, in the person's language, and the name the file got.
+    card = second["_owl_artifact"]
+    assert (card["name"], card["summary"]) == ("Bericht-2.md", "Der Quartalsbericht.")
+    assert second["summary"] == "Der Quartalsbericht."
+    # The owl is told why, so its answer can say it in that language.
+    assert second["note"] == "Saved as Bericht-2.md because Bericht.md already exists."
 
 
 def test_csv_payment_data_is_blocked_before_read_or_group():

@@ -377,6 +377,15 @@ def test_memory_keeps_ordinary_identifiers_and_dates():
     assert memory_text(text) == text
 
 
+def test_memory_keeps_a_bank_account_number_whole():
+    from alysis_code.bots.owl_data import memory_text
+
+    # Its digits "0110 1250 0000 0001 2300" pass the card checksum by chance.
+    text = "Rent goes to GR16 0110 1250 0000 0001 2300 695 on the 1st"
+    assert memory_text(text) == text
+    assert memory_text(text + ", card 4111 1111 1111 1111") == text + ", card [card removed]"
+
+
 def test_overlapping_payment_numbers_never_expose_the_last_group():
     from alysis_code.bots.owl_data import memory_text
 

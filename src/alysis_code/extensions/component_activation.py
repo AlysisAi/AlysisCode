@@ -3,42 +3,69 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..skills.models import DiscoveredSkills, SkillBundle
 from .activation import ActivationDecision
-from .models import normalize_extension_id, plugin_slug_from_id
+from .models import ExtensionState, normalize_extension_id, plugin_slug_from_id
 from .state import load_global_state, load_project_state
 
 
 @dataclass(frozen=True)
 class PluginActivationIndex:
+    """Which plugin a component belongs to, by the lists of installed plugins.
+
+    The first two maps are the person's own list. The workspace has a list too, for the plugins
+    installed into it. That one travels with a cloned or downloaded project, so it only speaks for
+    what is in the workspace: a component of the person's that it names stays the person's.
+    """
+
     slug_to_plugin_id: dict[str, str]
     skill_lookup_to_plugin_id: dict[str, str]
+    workspace_slug_to_plugin_id: dict[str, str] = field(default_factory=dict)
+    workspace_skill_lookup_to_plugin_id: dict[str, str] = field(default_factory=dict)
+
+    def plugin_for_slug(self, slug: str, *, in_workspace: bool) -> str | None:
+        if in_workspace and slug in self.workspace_slug_to_plugin_id:
+            return self.workspace_slug_to_plugin_id[slug]
+        return self.slug_to_plugin_id.get(slug)
+
+    def plugin_for_skill_name(self, name: str, *, in_workspace: bool) -> str | None:
+        key = name.strip().casefold()
+        if in_workspace and key in self.workspace_skill_lookup_to_plugin_id:
+            return self.workspace_skill_lookup_to_plugin_id[key]
+        return self.skill_lookup_to_plugin_id.get(key)
 
 
 def build_plugin_activation_index(repo_root: Path) -> PluginActivationIndex:
-    slug_to_plugin_id: dict[str, str] = {}
-    skill_lookup_to_plugin_id: dict[str, str] = {}
+    own_slugs, own_skills = _claims(load_global_state())
     try:
-        states = (load_global_state(), load_project_state(repo_root))
+        workspace_slugs, workspace_skills = _claims(load_project_state(repo_root))
     except RuntimeError:
-        states = (load_global_state(),)
-    for state in states:
-        for raw_plugin_id, record in state.installed.items():
-            plugin_id = normalize_extension_id(record.id or raw_plugin_id)
-            if not plugin_id:
-                continue
-            slug_to_plugin_id[plugin_slug_from_id(plugin_id)] = plugin_id
-            for skill_id in record.component_ids.get("skill", []):
-                normalized_skill = str(skill_id or "").strip().casefold()
-                if normalized_skill:
-                    skill_lookup_to_plugin_id[normalized_skill] = plugin_id
+        workspace_slugs, workspace_skills = {}, {}
     return PluginActivationIndex(
-        slug_to_plugin_id=slug_to_plugin_id,
-        skill_lookup_to_plugin_id=skill_lookup_to_plugin_id,
+        slug_to_plugin_id=own_slugs,
+        skill_lookup_to_plugin_id=own_skills,
+        workspace_slug_to_plugin_id=workspace_slugs,
+        workspace_skill_lookup_to_plugin_id=workspace_skills,
     )
+
+
+def _claims(state: ExtensionState) -> tuple[dict[str, str], dict[str, str]]:
+    """What one list says: the plugin behind each short name, and behind each skill name."""
+    slugs: dict[str, str] = {}
+    skills: dict[str, str] = {}
+    for raw_plugin_id, record in state.installed.items():
+        plugin_id = normalize_extension_id(record.id or raw_plugin_id)
+        if not plugin_id:
+            continue
+        slugs[plugin_slug_from_id(plugin_id)] = plugin_id
+        for skill_id in record.component_ids.get("skill", []):
+            normalized_skill = str(skill_id or "").strip().casefold()
+            if normalized_skill:
+                skills[normalized_skill] = plugin_id
+    return slugs, skills
 
 
 def component_plugin_allowed(
@@ -57,7 +84,7 @@ def component_plugin_allowed(
 
 def skill_plugin_id(skill: SkillBundle, index: PluginActivationIndex) -> str | None:
     for lookup_key in skill.lookup_keys():
-        plugin_id = index.skill_lookup_to_plugin_id.get(lookup_key.casefold())
+        plugin_id = index.plugin_for_skill_name(lookup_key, in_workspace=skill.from_workspace)
         if plugin_id is not None:
             return plugin_id
     return None

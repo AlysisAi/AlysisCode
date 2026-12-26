@@ -48,6 +48,32 @@ def test_owl_local_use_translation_stays_blocked():
         )
 
 
+@pytest.mark.parametrize(
+    "address",
+    ["127.0.0.1", "[::ffff:127.0.0.1]", "[64:ff9b::a9fe:a9fe]", "100.100.100.200", "100.64.0.1"],
+)
+def test_web_fetch_checks_a_redirect_like_the_first_address(
+    monkeypatch: pytest.MonkeyPatch, address: str
+) -> None:
+    asked: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.host)
+        if len(asked) > 1:
+            return httpx.Response(200, text="not for the web")
+        return httpx.Response(302, headers={"Location": f"http://{address}/latest/"})
+
+    monkeypatch.setattr(
+        web_mod,
+        "_resolve_host_addresses",
+        lambda host, _port: ["93.184.216.34"] if host == "docs.example.com" else [host],
+    )
+    with pytest.raises(web_mod.WebFetchError, match="Blocked URL host") as excinfo:
+        web_mod.web_fetch(url="http://docs.example.com/", transport=httpx.MockTransport(handler))
+    assert excinfo.value.recoverable is True
+    assert asked == ["docs.example.com"]
+
+
 def test_web_fetch_html_extracts_title_and_readable_text(monkeypatch: pytest.MonkeyPatch) -> None:
     def fake_resolver(_host: str, _port: int) -> list[str]:
         return ["93.184.216.34"]
@@ -552,6 +578,7 @@ def test_web_fetch_connect_timeout_stays_unrecoverable(monkeypatch: pytest.Monke
         )
     # A connect that never completes looks the same as a network outage.
     assert excinfo.value.recoverable is False
+    assert excinfo.value.site_unreached is True
     assert excinfo.value.remote_site_reason == ""
 
 

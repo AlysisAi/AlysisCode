@@ -398,7 +398,7 @@ def _build(data: bytes, changes: list[dict], expected: str) -> tuple[dict[str, b
             typed_cell = ws[ref]
             before = (typed_cell.data_type, typed_cell.value)
             previous = sheets._evidence_cell(typed_cell)
-            if not formula and typed_cell.data_type != "s":
+            if not formula and not sheets._keeps_text(typed_cell.value, typed_cell.number_format):
                 value = sheets._dated(value, typed_cell.number_format)
             typed_cell.value = value
             if isinstance(value, str) and not formula:

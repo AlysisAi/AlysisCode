@@ -109,7 +109,7 @@ def test_checkpoint_failure_lets_edits_go_ahead_with_a_warning_and_next_turn_rec
             pass
 
     class FailedLedger:
-        def ensure_baseline(self, session_id: str) -> None:
+        def begin_turn(self, session_id: str) -> None:
             raise ChangeLedgerError("storage unavailable")
 
         def capture(self, session_id: str, **kwargs: Any) -> SimpleNamespace:
@@ -208,7 +208,7 @@ def test_text_only_turn_never_waits_for_or_warns_about_checkpoint_storage(
     def unexpected(*args: Any, **kwargs: Any) -> None:
         pytest.fail("Text-only turns must not initialize or capture checkpoints")
 
-    ledger = SimpleNamespace(ensure_baseline=unexpected, capture=unexpected)
+    ledger = SimpleNamespace(begin_turn=unexpected, capture=unexpected)
     monkeypatch.setattr(stdio_bridge, "ChangeLedger", unexpected)
 
     class FakeSession:

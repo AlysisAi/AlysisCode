@@ -460,8 +460,8 @@ alysis config set image_generation.base_url https://api.openai.com/v1
 
 Instead of `ALYSIS_IMAGE_API_KEY`, set
 `image_generation.api_key_env` to the name of a provider-specific environment variable. If neither
-is configured, Alysis reuses the active session credential. Generation accepts PNG, JPEG, and
-WebP output paths, creates one to four new files, validates decoded image dimensions and format,
+is configured, Alysis reuses the active session credential, except your Alysis account's own, which
+goes to no other server. Generation accepts PNG, JPEG, and WebP output paths, creates one to four new files, validates decoded image dimensions and format,
 and never overwrites an existing file.
 
 Optional safety and provider limits are configurable through

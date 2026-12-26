@@ -15,6 +15,7 @@ from uuid import uuid4
 import regex
 
 from ..ide.protocol import redact_secrets
+from ..private_text import holds_private_text
 from .owl_operations import OwlDelivery
 
 _BODY_KEYS = ("body", "message_body", "message", "text", "content")
@@ -48,6 +49,49 @@ _DESTINATION_JOIN = regex.compile(
 )
 
 
+# What a program sends, whatever stands in it. Nobody writes that to somebody.
+_HEADER = regex.compile(r"\bauthorization\s*[:=]\s*(?:bearer|basic)\s+[a-z0-9._~+/=-]{8}", regex.I)
+
+# What the app's contract refuses in any text (privateText in contracts/owls-turn-events/contract.mjs).
+# It drops a card that holds one, and the owl would wait for an answer nobody can give. A word there
+# begins after anything but a Latin letter, so also inside a Chinese sentence.
+_NO_CARD = (
+    regex.compile(r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----"),
+    regex.compile(
+        r"\b(?:sk-[\w-]{16,}|(?:gh[pousr]_|github_pat_)\w{16,}|xox[baprs]-[\w-]{12,}"
+        r"|AKIA[A-Z0-9]{16})\b",
+        regex.A,
+    ),
+    regex.compile(r"(?<![A-Za-z0-9_])Bearer\s+[A-Za-z0-9._~+/-]{12,}", regex.I),
+    regex.compile(
+        r"(?<![A-Za-z0-9_])(?:api[_ -]?key|access[_ -]?token|password)"
+        r"\s*[:=]\s*[\"']?[A-Za-z0-9._~+/-]{12,}",
+        regex.I,
+    ),
+    regex.compile(r"://[^/\s:@]+:(?!(?:[•*]+|<redacted>)@)[^/\s@]+@"),
+)
+
+
+def _private(value: Any, *, body: bool = False) -> bool:
+    """Whether it can't go out. A message is written text and may hold a link or speak of a
+    password. Everything beside it is judged as what a program is given."""
+    if body:
+        return (
+            holds_private_text(value)
+            or _HEADER.search(value) is not None
+            or any(shape.search(value) for shape in _NO_CARD)
+        )
+    return redact_secrets(value) != value
+
+
+def _held(args: dict[str, Any], body_key: str) -> bool:
+    body = args.get(body_key)
+    written = isinstance(body, str)
+    return (written and _private(body, body=True)) or _private(
+        {key: value for key, value in args.items() if not (written and key == body_key)}
+    )
+
+
 def _display_value(value: object, *, body: bool = False, sender: bool = False) -> bool:
     if not isinstance(value, str) or not 1 <= len(value) <= (24_000 if body else 1024):
         return False
@@ -57,7 +101,7 @@ def _display_value(value: object, *, body: bool = False, sender: bool = False) -
     visible = joins.sub("", value)
     if not visible.strip() or (not body and visible != visible.strip()):
         return False
-    if visible != value and redact_secrets(visible) != visible:
+    if visible != value and _private(visible, body=body):
         return False
     if body and "<" in visible:
         markup = _DraftMarkup()
@@ -95,6 +139,9 @@ def _reviewed_fields(delivery: OwlDelivery, args: dict[str, Any]) -> tuple[list[
     return to, args[key]
 
 
+DRAFT_TIMEOUT_S = 30 * 60
+
+
 class OwlDrafts:
     def __init__(self) -> None:
         self._changed = threading.Condition()
@@ -106,6 +153,10 @@ class OwlDrafts:
         self._delivery: tuple[dict[str, Any], str] | None = None
         self._in_flight = False
         self._last_receipt: tuple[str, str] | None = None
+        # The last draft ended because nobody answered it, not because someone said no.
+        self.unanswered = False
+        # The last draft got no card because of what is written in it, so nobody was asked at all.
+        self.unshown = False
 
     def begin(
         self, publish: Callable[[dict[str, Any]], None] | None, *, show_held: bool = False
@@ -119,6 +170,7 @@ class OwlDrafts:
             self._typed_args = None
             self._in_flight = False
             self._last_receipt = None
+            self.unanswered = False
             self._changed.notify_all()
 
     def cancel(self) -> tuple[str, str] | None:
@@ -155,7 +207,7 @@ class OwlDrafts:
                     or len(body) > 24_000
                     or (self._typed_args is not None and not _display_value(body, body=True))
                     or body == draft["body"]
-                    or redact_secrets(body) != body
+                    or _private(body, body=True)
                 ):
                     return False
                 publish({"stage": "resolution", "id": draft["draftId"], "status": "replaced"})
@@ -186,13 +238,18 @@ class OwlDrafts:
         delivery: OwlDelivery | None | EllipsisType = ...,
     ) -> tuple[str, dict[str, Any]] | None:
         """Only verified delivery metadata can produce a sendable draft."""
+        # What is refused below shows no card, so nobody left it unanswered.
+        self.unanswered = self.unshown = False
         if not isinstance(args, dict):
             return None
         if delivery is not ...:
             if not isinstance(delivery, OwlDelivery) or not _display_value(app, sender=True):
                 return None
             args = deepcopy(args)
-            if redact_secrets(args) != args or redact_secrets(app) != app:
+            if _private(app):
+                return None
+            if _held(args, delivery.body_field or ""):
+                self.unshown = self._publish is not None
                 return None
             fields = _reviewed_fields(delivery, args)
             to, body = fields or ([], "")
@@ -212,9 +269,9 @@ class OwlDrafts:
 
         bodies = [key for key in _BODY_KEYS if key in args]
         targets = [key for key in _TO_KEYS if key in args]
-        if redact_secrets(args) != args:
-            return None
         body_key = bodies[0] if len(bodies) == 1 else ""
+        if _held(args, body_key):
+            return None
         body = args.get(body_key)
         to = _recipients(args[targets[0]]) if len(targets) == 1 else []
         # Old callers may preview a draft without a descriptor. No spelling
@@ -269,13 +326,15 @@ class OwlDrafts:
     def _wait_for_send(
         self, args: dict[str, Any], body_key: str, publish: Callable[[dict[str, Any]], None]
     ) -> tuple[str, dict[str, Any]] | None:
-        deadline = time.monotonic() + 1800
+        self.unanswered = False
+        deadline = time.monotonic() + DRAFT_TIMEOUT_S
         while self._decision is None and (left := deadline - time.monotonic()) > 0:
             self._changed.wait(left)
             # Each ACP turn binds its own publisher. A retired waiter cannot take the next Send.
             if self._publish is not publish:
                 return None
         decision = self._decision or "canceled"
+        self.unanswered = self._decision is None
         draft, self._draft = self._draft, None
         if self._decision == "canceled" or not draft:
             return None

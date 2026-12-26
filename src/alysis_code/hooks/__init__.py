@@ -9,6 +9,7 @@ from .audit import (
 from .config import (
     ResolvedHookConfig,
     ResolvedHookMatcherGroup,
+    hooks_trust_command,
     load_hook_config_file,
     load_resolved_hooks_config,
     project_hooks_config_path,
@@ -26,13 +27,16 @@ from .models import (
 from .trust import (
     ProjectHooksTrustKey,
     ProjectHooksTrustState,
+    is_hooks_source_trusted,
     is_project_hooks_config_trusted,
     load_trust_state,
     project_hooks_trust_key,
     save_trust_state,
+    save_trusted_project_hooks_config,
     trust_project_hooks_config,
     trust_state_path,
     untrust_project_hooks_config,
+    update_project_hooks_config,
 )
 
 __all__ = [
@@ -51,6 +55,8 @@ __all__ = [
     "canonicalize_hook_event_name",
     "hook_audit_artifact_path",
     "hook_audit_log_path",
+    "hooks_trust_command",
+    "is_hooks_source_trusted",
     "is_project_hooks_config_trusted",
     "load_hook_config_file",
     "load_resolved_hooks_config",
@@ -60,8 +66,10 @@ __all__ = [
     "project_local_hooks_config_path",
     "read_hook_audit_events",
     "save_trust_state",
+    "save_trusted_project_hooks_config",
     "trust_project_hooks_config",
     "trust_state_path",
     "untrust_project_hooks_config",
+    "update_project_hooks_config",
     "user_hooks_config_path",
 ]

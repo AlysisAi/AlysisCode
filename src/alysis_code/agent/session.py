@@ -92,6 +92,7 @@ from ..hooks import (
     HookDispatcher,
     HookDispatchResult,
     ResolvedHookConfig,
+    hooks_trust_command,
     load_resolved_hooks_config,
 )
 from ..host_actions import HostActionHandler
@@ -330,11 +331,13 @@ def _build_workspace_trust_prompt(
     return prompt
 
 
-def _hook_plugin_id(hook_id: str | None, index: _PluginActivationIndex) -> str | None:
+def _hook_plugin_id(
+    hook_id: str | None, index: _PluginActivationIndex, *, in_workspace: bool
+) -> str | None:
     raw = str(hook_id or "").strip()
     if "." not in raw:
         return None
-    return index.slug_to_plugin_id.get(raw.split(".", 1)[0])
+    return index.plugin_for_slug(raw.split(".", 1)[0], in_workspace=in_workspace)
 
 
 def _filter_hooks_config_for_plugins(
@@ -352,7 +355,7 @@ def _filter_hooks_config_for_plugins(
                 hook
                 for hook in group.hooks
                 if _component_plugin_allowed(
-                    _hook_plugin_id(hook.id, index),
+                    _hook_plugin_id(hook.id, index, in_workspace=group.source_scope != "user"),
                     activation_decision,
                     dropped_counts,
                 )
@@ -418,7 +421,7 @@ def _make_session_llm_client(
 def _git_branch(root: Path) -> str:
     try:
         proc = subprocess.run(
-            ["git", "-C", os.fspath(root), "rev-parse", "--abbrev-ref", "HEAD"],
+            build_git_cmd(root, ["rev-parse", "--abbrev-ref", "HEAD"]),
             check=False,
             capture_output=True,
             env=build_git_process_env(),
@@ -434,10 +437,9 @@ def _git_branch(root: Path) -> str:
 
 def _git_is_dirty(root: Path) -> bool:
     # Status can rewrite the index, which runs the project's hooks.
-    command = build_git_cmd(root, ["status", "--porcelain"])
     try:
         proc = subprocess.run(
-            command,
+            build_git_cmd(root, ["status", "--porcelain"]),
             check=False,
             capture_output=True,
             env=build_git_process_env(),
@@ -779,9 +781,9 @@ class AgentSession:
     # Answers action approvals in "Approve for me" (auto) mode; kept across tool rebuilds
     # (mode and model switches) and shared with subagents.
     approval_reviewer: ApprovalReviewer | None = None
-    # What the host gave this session for its tools when it was created (its actions, its
-    # connected apps and plugins, GitHub and Google): a rebuild of the tools (a mode or model
-    # switch) builds them from the same, so no switch takes a connected app away.
+    # What this session was given for its tools when it was created (the host's actions, its
+    # connected apps and plugins, GitHub and Google, how it finds its skills): a rebuild of the
+    # tools (a mode or model switch) builds them from the same, so no switch takes one away.
     host_tool_inputs: dict[str, Any] = field(default_factory=dict)
 
     def workspace_write_contract_allows_writes(self) -> bool:
@@ -2198,6 +2200,10 @@ class AgentSession:
             # Whether an owl's answer after an opening note, with no step since, says the turn
             # produced a result (agent/owl_outcome_check.py answer_claims_result).
             record["answer_claims_result"] = claims
+        if terminal and getattr(self, "owl_unseen_steps_unclaimed", False) is True:
+            # An owl's answer says nothing of what its last steps on its own computer led to,
+            # which it didn't look at (agent/owl_outcome_check.py).
+            record["unseen_steps_unclaimed"] = True
         if record == self.last_turn_outcome:
             return record
         self.last_turn_outcome = record
@@ -3835,7 +3841,6 @@ def create_session(
                 persona_registry_warnings = ()
         completion_gate_tools_enabled = bool(
             subagent_depth == 0
-            and str(mode or "").strip().lower() != "readonly"
             and (
                 effective_one_shot_execution
                 or (
@@ -3884,9 +3889,14 @@ def create_session(
         def _capture_mode_withheld_tool_names(names: frozenset[str]) -> None:
             session_tool_names_holder["mode_withheld"] = names
 
+        built_session: list[AgentSession] = []
+
         def _skill_offered(skill: SkillBundle) -> bool:
             names = session_tool_names_holder.get("all")
-            return names is None or skill.usable_with(names)
+            # An app connected during the chat brings its tools with a rebuild of the session's.
+            return names is None or skill.usable_with(
+                names.union(*(session.tools for session in built_session))
+            )
 
         def build_session_tools(**kwargs):
             if tools_override is not None:
@@ -3931,6 +3941,7 @@ def create_session(
             skills_enabled=resolved_skills_enabled,
             skill_registry=discovered_skills.skills,
             skill_offered=_skill_offered,
+            current_skills=prompt_context.current_skills,
             plugin_skills=prompt_context.plugin_skills,
             subagents_enabled=resolved_subagents_enabled,
             helper_subagents_enabled=helper_subagents_enabled,
@@ -4029,6 +4040,8 @@ def create_session(
                     root=root,
                     skill_registry=offered_skills.skills,
                     plugin_skills=prompt_context.plugin_skills,
+                    skill_offered=_skill_offered,
+                    current_skills=prompt_context.current_skills,
                 ),
             )
         tool_list = [tool.as_openai_tool() for tool in tools.values() if model_visible(tool)]
@@ -4180,11 +4193,13 @@ def create_session(
         if hooks_config.untrusted_project_paths:
             untrusted_paths = [os.fspath(path) for path in hooks_config.untrusted_project_paths]
             store.append("hook_config_untrusted", {"paths": untrusted_paths})
-            for path_text in untrusted_paths:
+            for untrusted_path in hooks_config.untrusted_project_paths:
+                command = hooks_trust_command(
+                    workspace_root=workspace_context.workspace_root, config_path=untrusted_path
+                )
                 _emit_hook_warning(
-                    "Ignoring untrusted project hooks config: "
-                    f"{path_text}. Run `alysis hooks trust --path "
-                    f"{os.fspath(workspace_context.workspace_root)}` to allow it."
+                    f"Ignoring untrusted project hooks config: {os.fspath(untrusted_path)}. "
+                    f"Check the commands in it, then run `{command}` to allow it."
                 )
         if hooks_config.has_any_hooks:
             hook_audit_artifact = (
@@ -4491,8 +4506,13 @@ def create_session(
                 "github_repository_policy_required": github_repository_policy_required,
                 "google_mcp": google_mcp,
                 "connector_mcp": connector_mcp,
+                "plugin_skills": prompt_context.plugin_skills,
+                "skill_offered": _skill_offered,
+                "current_skills": prompt_context.current_skills,
+                "completion_gate_tools_enabled": completion_gate_tools_enabled,
             },
         )
+        built_session.append(session)
         # Which host-mounted servers went with every request and which wait behind tool_search.
         session.mcp_up_front = mcp_up_front
         plan_bind(session, plan_wiring)

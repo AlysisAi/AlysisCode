@@ -104,7 +104,9 @@ def process_identity(pid: int) -> ProcessIdentity | None:
         return None
     info = _BsdInfo()
     try:
-        size = _libproc().proc_pidinfo(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info))
+        # The nonzero argument includes processes that have exited but are not reaped yet. Without
+        # it they are reported as missing while kill() still finds them, so they look unknown.
+        size = _libproc().proc_pidinfo(pid, 3, 1, ctypes.byref(info), ctypes.sizeof(info))
     except (OSError, AttributeError):
         return None
     if size != ctypes.sizeof(info) or info.pid != pid or not info.start_sec:
@@ -180,7 +182,7 @@ class MacProcessTree:
                 if current.token == token and current.status != 5:
                     living[pid] = token
             else:
-                # libproc omits some zombies. Observe an owned direct child's
+                # The identity could not be read. Observe an owned direct child's
                 # exit without reaping it; Popen/the terminal waiter owns wait().
                 try:
                     if _exited_child(pid):

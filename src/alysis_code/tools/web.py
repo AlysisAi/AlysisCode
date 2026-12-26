@@ -15,7 +15,7 @@ from urllib.parse import unquote, urljoin, urlsplit
 import httpx
 
 from ..safety import SafeHttpError, safe_http_request
-from ..safety.safe_http import address_checking_proxy
+from ..safety.safe_http import address_checking_proxy, reached_address
 from ..web_research import canonicalize_web_url_input, normalize_web_url, valid_web_host
 from .http_timeout import build_http_timeout_budget, format_http_timeout_error
 
@@ -36,6 +36,11 @@ class WebFetchError(RuntimeError):
     retry the same host. ``blocked_by_remote_site=True`` narrows that to explicit
     refusals — the server answered and said no (anti-bot/challenge pages, 401,
     403, 429, 451).
+
+    ``site_unreached=True`` marks a site (``host``) whose name was found but that no connection
+    could be made to. One such site can be gone or a network can be down; the turn tells them apart
+    by what happened to its other pages. ``site_answered=True`` marks a page that could not be used
+    although its site answered, which shows that the network is up.
     """
 
     def __init__(
@@ -45,9 +50,15 @@ class WebFetchError(RuntimeError):
         recoverable: bool = False,
         blocked_by_remote_site: bool = False,
         remote_site_reason: str = "",
+        site_unreached: bool = False,
+        host: str = "",
+        site_answered: bool = False,
     ) -> None:
         super().__init__(message)
         self.recoverable = recoverable
+        self.site_unreached = site_unreached
+        self.host = host
+        self.site_answered = site_answered
         self.blocked_by_remote_site = blocked_by_remote_site
         reason = str(remote_site_reason or "").strip()
         if blocked_by_remote_site and not reason:
@@ -183,6 +194,7 @@ _DROPPED_REASON = "site closed the connection"
 _INVALID_RESPONSE_REASON = "site sent an invalid response"
 _BAD_CERTIFICATE_REASON = "site's certificate couldn't be verified"
 _TLS_FAILED_REASON = "secure connection to the site failed"
+SITE_UNREACHED_REASON = "site couldn't be reached"
 
 # The server answered and refused this client: its policy, not a fetch failure.
 # Status -> (model-facing clause, user-facing trace reason).
@@ -680,17 +692,10 @@ def _split_url(raw_url: str) -> tuple[str, Any]:
     return url, split
 
 
-_NAT64 = ipaddress.IPv6Network("64:ff9b::/96")
-
-
 def _blocked_ip_reason(ip: ipaddress._BaseAddress) -> str | None:
     # Apply the same restrictions to the destination after translation. Keep
     # the original IPv6 address for DNS pinning and the actual connection.
-    if isinstance(ip, ipaddress.IPv6Address):
-        if ip.ipv4_mapped is not None:
-            ip = ip.ipv4_mapped
-        elif ip in _NAT64:
-            ip = ipaddress.IPv4Address(ip.packed[-4:])
+    ip = reached_address(ip)
     if ip.is_loopback:
         return "loopback"
     if ip.is_private:
@@ -801,6 +806,10 @@ _REMOTE_BLOCK_GUIDANCE = (
 _REMOTE_FAILURE_GUIDANCE = (
     " The failure is specific to this site, not a web outage; do not retry "
     "this host — use a different source."
+)
+SITE_UNREACHED_GUIDANCE = (
+    " This may be that site alone, so other pages may still be readable; do not retry this host "
+    "— use a different source."
 )
 
 
@@ -943,6 +952,7 @@ def web_fetch(
                 _resolver=resolver,
                 truncate=True,
                 total_timeout=_TOTAL_TIMEOUT_SECONDS,
+                blocked_reason=_blocked_ip_reason,
             )
         )
     except (httpx.InvalidURL, ValueError) as e:
@@ -969,7 +979,11 @@ def web_fetch(
                 recoverable=True,
                 remote_site_reason=_STALLED_REASON,
             ) from e
-        raise WebFetchError(timeout_message) from e
+        raise WebFetchError(
+            timeout_message,
+            site_unreached=isinstance(e, httpx.ConnectTimeout),
+            host=str(_split.hostname),
+        ) from e
     except httpx.HTTPError as e:
         failure_message = f"HTTP request failed for '{current_url}': {e}"
         transport_reason = _remote_transport_failure_reason(e)
@@ -979,7 +993,12 @@ def web_fetch(
                 recoverable=True,
                 remote_site_reason=transport_reason,
             ) from e
-        raise WebFetchError(failure_message) from e
+        # A proxy that can't reach the site says so itself (a 502 or 504 to CONNECT).
+        raise WebFetchError(
+            failure_message,
+            site_unreached=isinstance(e, httpx.ConnectError | httpx.ProxyError),
+            host=str(_split.hostname),
+        ) from e
 
     status_code = int(response.status_code)
     final_url = str(response.url)
@@ -1007,6 +1026,7 @@ def web_fetch(
             recoverable=True,
             blocked_by_remote_site=blocked_by_remote_site,
             remote_site_reason=remote_site_reason,
+            site_answered=True,
         )
 
     is_pdf = content_type == "application/pdf" or body[:5] == b"%PDF-"
@@ -1017,11 +1037,13 @@ def web_fetch(
             f"Unsupported content type for web_fetch: '{content_type}'. Only text-like responses "
             "are supported.",
             recoverable=True,
+            site_answered=True,
         )
     if not content_type and _looks_binary(body):
         raise WebFetchError(
             "Unsupported binary response without a text-like content type.",
             recoverable=True,
+            site_answered=True,
         )
 
     title = ""
@@ -1065,6 +1087,7 @@ def web_fetch(
             "The site sent something that is not readable text, or text in an encoding it does not "
             "name. Use a different source.",
             recoverable=True,
+            site_answered=True,
         )
     readable_content = readable_content.replace("\r\n", "\n").replace("\r", "\n")
     clipped_content, clipped = _clip_text(readable_content, max_chars=clipped_max_chars)

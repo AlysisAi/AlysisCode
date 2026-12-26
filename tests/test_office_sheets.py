@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import ast
+import gc
 import hashlib
 import json
 import socket
+import threading
+import warnings
 import zipfile
 from contextlib import closing
 from copy import copy
@@ -1046,3 +1050,120 @@ def test_a_table_heading_that_is_a_date_stays_text(tmp_path):
     sheet = {"name": "S", "rows": [[heading], [1]], "tables": [{"range": "A1:A2", "name": "T"}]}
     sheets.create({"sheets": [sheet]}, path, tmp_path)
     assert openpyxl.load_workbook(path).active["A1"].value == "2026-03-31"
+
+
+def _while_loading(monkeypatch, act) -> None:
+    """Run ``act`` in the middle of every workbook openpyxl loads."""
+    from openpyxl.reader import excel
+
+    real = excel.apply_stylesheet
+
+    def apply_stylesheet(*args):
+        act()
+        return real(*args)
+
+    monkeypatch.setattr(excel, "apply_stylesheet", apply_stylesheet)
+
+
+def _workbook_openpyxl_changes(root: Path) -> Path:
+    """Its date is outside the limits: openpyxl reads #VALUE! and only a warning says so."""
+    cell = {"value": 45000, "format": {"number_format": "yyyy-mm-dd"}}
+    source, _ = create(root, {"sheets": [{"name": "Plan", "rows": [["Day"], [cell]]}]})
+    replace_part(
+        source,
+        "xl/worksheets/sheet1.xml",
+        lambda raw: raw.replace(b"<v>45000</v>", b"<v>99999999999</v>"),
+    )
+    return source
+
+
+def _collect_unclosed_file():
+    class Owner:
+        pass
+
+    owner = Owner()
+    owner.itself, owner.file = owner, open(__file__, "rb")
+    del owner
+    gc.collect()
+
+
+def _warn_in_another_thread():
+    thread = threading.Thread(target=warnings.warn, args=("elsewhere", DeprecationWarning))
+    thread.start()
+    thread.join()
+
+
+@pytest.mark.filterwarnings("always")
+@pytest.mark.parametrize("unrelated", [_collect_unclosed_file, _warn_in_another_thread])
+def test_an_unrelated_warning_does_not_make_a_workbook_uneditable(tmp_path, monkeypatch, unrelated):
+    source, _ = create(tmp_path)
+    _while_loading(monkeypatch, unrelated)
+    with pytest.warns((ResourceWarning, DeprecationWarning)):  # it did come during the load
+        report = sheets.inspect(source)
+    assert report["editable"] and report["edit_blockers"] == []
+    change = {"sheet": report["sheets"][0]["name"], "cell": "B2", "value": 5}
+    with pytest.warns((ResourceWarning, DeprecationWarning)):
+        output, _ = edit(tmp_path, source, report["source_sha256"], [change])
+    assert output.is_file()
+
+
+def test_openpyxls_notice_is_heard_whatever_other_threads_do_with_warnings(tmp_path, monkeypatch):
+    source = _workbook_openpyxl_changes(tmp_path)
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    # Another thread began to use the process's warning state before the load. It ends in the
+    # middle of it and puts back what it found.
+    others = []
+    # An edit can load more than once; the other thread ends in the first of them.
+    _while_loading(monkeypatch, lambda: others and others.pop().__exit__(None, None, None))
+
+    def another_begins():
+        others.append(warnings.catch_warnings())
+        others[-1].__enter__()
+
+    another_begins()
+    report = sheets.inspect(source)
+    assert report["edit_blockers"] == ["openpyxl reported unsupported or lossy content"]
+    another_begins()
+    # Such a workbook is edited in place, so what openpyxl would drop stays in the file.
+    output, _ = edit(tmp_path, source, digest, [{"sheet": "Plan", "cell": "A1", "value": "Date"}])
+    with zipfile.ZipFile(output) as package:
+        assert b"<v>99999999999</v>" in package.read("xl/worksheets/sheet1.xml")
+
+
+def test_two_workbooks_loading_at_once_keep_their_own_notices(tmp_path, monkeypatch):
+    for name in ("changed", "good"):
+        (tmp_path / name).mkdir()
+    changed = _workbook_openpyxl_changes(tmp_path / "changed").read_bytes()
+    good = create(tmp_path / "good")[0].read_bytes()
+    both = threading.Barrier(2, timeout=30)
+    _while_loading(monkeypatch, both.wait)
+    found = {}
+    threads = [
+        threading.Thread(target=lambda n=n, d=d: found.update({n: sheets._load(d)[1]}))
+        for n, d in (("changed", changed), ("good", good))
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert found == {"changed": ["openpyxl reported unsupported or lossy content"], "good": []}
+
+
+def test_every_openpyxl_module_with_a_notice_about_reading_is_heard():
+    package = Path(openpyxl.__file__).parent
+    speaking = set()
+    for path in package.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Call) and "warn" == (
+                getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+            ):
+                speaking.add(
+                    ".".join(("openpyxl", *path.relative_to(package).with_suffix("").parts))
+                )
+    not_about_reading = {
+        "openpyxl.compat.__init__",  # a deprecated function was called
+        "openpyxl.worksheet._writer",
+        "openpyxl.worksheet.worksheet",  # tables of a write-only sheet
+        "openpyxl.xml.__init__",  # the installed lxml is too old
+    }
+    assert speaking - not_about_reading == set(sheets._OPENPYXL_READERS)

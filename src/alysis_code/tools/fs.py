@@ -35,6 +35,7 @@ from ..host_file_handles import (
     open_host_file_read,
     rename_host_file_no_replace,
 )
+from ..host_programs import host_program
 from ..linked_folders import walk_without_links
 from ..project_folders import containing_root
 from ..runtime_artifacts import RUNTIME_ARTIFACT_DIR_NAMES
@@ -1602,7 +1603,7 @@ def _git_repo_root(root: Path, *, boundary: Path) -> Path | None:
 
     try:
         cp = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+            [host_program("git"), "-C", str(root), "rev-parse", "--show-toplevel"],
             check=False,
             capture_output=True,
             env=build_git_process_env(),
@@ -1635,7 +1636,7 @@ def _git_check_ignored(
         return set()
     try:
         cp = subprocess.run(
-            ["git", "-C", str(repo_root), "check-ignore", "--stdin", "-z"],
+            [host_program("git"), "-C", str(repo_root), "check-ignore", "--stdin", "-z"],
             input=b"\0".join(os.fsencode(path) for path in rel_paths) + b"\0",
             check=False,
             capture_output=True,
@@ -1664,7 +1665,7 @@ def _git_tracked_paths(repo_root: Path, rel_paths: list[str]) -> set[str]:
         return set()
     try:
         cp = subprocess.run(
-            ["git", "-C", str(repo_root), "ls-files", "-z", "--", *rel_paths],
+            [host_program("git"), "-C", str(repo_root), "ls-files", "-z", "--", *rel_paths],
             check=False,
             capture_output=True,
             env=build_git_process_env(),

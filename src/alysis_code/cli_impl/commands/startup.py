@@ -259,7 +259,7 @@ def _current_branch_label(root: Path) -> str:
     if shutil.which("git") is None:
         return "-"
     proc = subprocess.run(
-        ["git", "-C", os.fspath(root), "rev-parse", "--abbrev-ref", "HEAD"],
+        build_git_cmd(root, ["rev-parse", "--abbrev-ref", "HEAD"]),
         check=False,
         capture_output=True,
         env=build_git_process_env(),
@@ -274,14 +274,17 @@ def _current_branch_label(root: Path) -> str:
 def _is_git_dirty(root: Path) -> bool:
     if shutil.which("git") is None:
         return False
-    proc = subprocess.run(
-        # Status can rewrite the index, which runs the project's hooks.
-        build_git_cmd(root, ["status", "--porcelain"]),
-        check=False,
-        capture_output=True,
-        env=build_git_process_env(),
-        **command_text(),
-    )
+    try:
+        proc = subprocess.run(
+            # Status can rewrite the index, which runs the project's hooks.
+            build_git_cmd(root, ["status", "--porcelain"]),
+            check=False,
+            capture_output=True,
+            env=build_git_process_env(),
+            **command_text(),
+        )
+    except OSError:
+        return False
     if proc.returncode != 0:
         return False
     return bool(proc.stdout.strip())

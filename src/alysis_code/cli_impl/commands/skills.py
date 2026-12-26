@@ -16,10 +16,9 @@ from ...skills import (
     resolve_skill_catalog,
     resolve_skill_catalog_entry,
     save_global_skill_state,
-    save_project_skill_state,
+    save_skill_switch_for_project,
     scaffold_skill_bundle,
     set_global_skill_disabled,
-    set_project_skill_override,
     validate_skill_bundle,
 )
 from ...workspace_context import resolve_workspace_context
@@ -327,18 +326,18 @@ def _set_skill_enabled_state(
         _workspace_root, catalog = _resolve_skill_catalog_for_path(path=path)
         key = str(name or "").strip().casefold()
         if project:
-            project_state = load_project_skill_state(workspace_root)
+            entry = resolve_skill_catalog_entry(entries=catalog.entries, raw_name=name)
             if (
-                resolve_skill_catalog_entry(entries=catalog.entries, raw_name=name) is None
-                and key not in project_state.managed_installs
+                entry is None
+                and key not in load_project_skill_state(workspace_root).managed_installs
             ):
                 raise RuntimeError(f"Skill not found for project override: {name}")
-            state = set_project_skill_override(
-                project_state,
+            save_skill_switch_for_project(
+                workspace_root=workspace_root,
                 name=name,
                 enabled=enabled,
+                skill=entry.skill if entry is not None else None,
             )
-            save_project_skill_state(workspace_root, state)
             console.print(
                 f"{'Enabled' if enabled else 'Disabled'} skill for project workspace: {name}"
             )

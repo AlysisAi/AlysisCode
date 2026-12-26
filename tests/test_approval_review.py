@@ -808,3 +808,146 @@ def test_a_card_says_apart_why_the_check_leaves_it_to_the_person(tmp_path, answe
     assert text is None or action["review"]["reason"] == text
     # An app cuts it off the reason and says it in the person's language.
     assert card.reason.endswith("leaves it to you: " + action["review"]["reason"])
+
+
+def test_a_hidden_secret_takes_nothing_else_of_the_command_with_it(tmp_path: Path) -> None:
+    """The reviewer read ``API_TOKEN=<redacted> -rf docs``: the next line's ``rm`` was gone."""
+    reviewer, client, _ = _reviewer(tmp_path, [{"decision": "allow"}] * 3)
+
+    def read(command: str) -> str:
+        assert reviewer.review(_request(command), workspace_root=tmp_path).outcome == "allow"
+        return json.loads(client.calls[-1][1]["content"])["action"]["command"]
+
+    assert read("export API_TOKEN=geheim\nrm -rf docs") == (
+        "export API_TOKEN=<redacted>\nrm -rf docs"
+    )
+    # At the end of a command it took the closing quote, and a person got a JSON error to read.
+    assert read("npm config set //registry.example/:_authToken=geheim").endswith("=<redacted>")
+    assert read('echo "Größe" && DB_PASSWORD="geheim" ./run.sh') == (
+        'echo "Größe" && DB_PASSWORD=<redacted> ./run.sh'
+    )
+    assert "geheim" not in str(client.calls)
+
+
+def test_long_answers_do_not_use_up_the_room_for_what_the_person_wrote(tmp_path: Path) -> None:
+    """After some twenty long answers every check went to the person for the rest of the chat."""
+    from alysis_code.agent.approval_context import MAX_INSTRUCTION_CHARS
+
+    wish = "Frag mich, bevor du etwas veröffentlichst."
+    reviewer, client, store = _reviewer(tmp_path, [{"decision": "allow"}] * 2, user_message=wish)
+    for number in range(40):
+        store.append("assistant_message", {"content": f"Antwort {number}. " + "Text " * 1000})
+        store.append("user_message", {"content": f"Ja, weiter mit {number}."})
+    assert reviewer.review(_request(), workspace_root=tmp_path).outcome == "allow"
+    payload = json.loads(client.calls[0][1]["content"])
+    told = payload["user_instructions"]
+    # Every word of the person is there, and the latest answers still explain their replies.
+    assert [item["text"] for item in told] == [wish] + [f"Ja, weiter mit {n}." for n in range(40)]
+    assert told[-1]["preceding_assistant_evidence"]["text"].startswith("Antwort 39.")
+    early = told[1]["preceding_assistant_evidence"]
+    assert early["omitted"] is True and "text" not in early and len(early["text_end"]) == 400
+    assert payload["evidence_omitted"] is True
+    assert len(json.dumps(told, ensure_ascii=False)) <= MAX_INSTRUCTION_CHARS + 2 * len(told)
+
+    # What the person wrote is never cut: too much of it still leaves the step to them.
+    store.append("user_message", {"content": "x" * MAX_INSTRUCTION_CHARS})
+    verdict = reviewer.review(_request(), workspace_root=tmp_path)
+    assert (verdict.outcome, verdict.failure) == ("ask_person", "evidence_unavailable")
+
+
+def test_a_wish_given_as_a_yes_keeps_its_question_in_a_long_chat(tmp_path: Path) -> None:
+    """ "Yes" to "shall I ask you before I publish?" lost the question once the chat was long."""
+    question = "Soll ich dich vor jedem Veröffentlichen fragen?"
+    reviewer, client, store = _reviewer(tmp_path, [{"decision": "ask_person"}] * 2)
+    store.append("assistant_message", {"content": "Text " * 900 + question})
+    store.append("user_message", {"content": "Ja."})
+    for number in range(40):
+        store.append("assistant_message", {"content": f"Antwort {number}. " + "Text " * 1000})
+        store.append("user_message", {"content": f"Weiter mit {number}."})
+    reviewer.review(_request(), workspace_root=tmp_path)
+    told = json.loads(client.calls[0][1]["content"])["user_instructions"]
+    assert told[1]["text"] == "Ja."
+    assert told[1]["preceding_assistant_evidence"]["omitted"] is True
+    assert told[1]["preceding_assistant_evidence"]["text_end"].endswith(question)
+
+    # What the person wrote still comes before every such end.
+    store.append("user_message", {"content": "x" * 80_000})
+    reviewer.review(_request(), workspace_root=tmp_path)
+    told = json.loads(client.calls[1][1]["content"])["user_instructions"]
+    assert told[-1]["text"] == "x" * 80_000
+    assert told[1]["preceding_assistant_evidence"] == {"omitted": True}
+
+
+def test_the_reviewer_is_told_the_folder_a_command_starts_in(tmp_path: Path) -> None:
+    """``rm -rf ./*`` in the folder build looked like one that empties the whole project."""
+    (tmp_path / "build").mkdir()
+    (tmp_path / "keep.txt").write_text("keep", encoding="utf-8")
+    reviewer, client, store = _reviewer(tmp_path, [{"decision": "deny"}] * 2)
+    tools = _tools(
+        tmp_path, _Surface(), mode="auto", reviewer=reviewer, sandboxed=True, store=store
+    )
+    for cwd in ("build", "."):
+        with pytest.raises(ApprovalReviewDeniedError):
+            tools["shell_run"].run({"cmd": "rm -rf ./*", "cwd": cwd})
+        system, sent = client.calls[-1][0]["content"], json.loads(client.calls[-1][1]["content"])
+        assert sent["action"]["working_directory"] == str((tmp_path / cwd).resolve())
+        assert sent["action"]["workspace"] == str(tmp_path)
+        assert "action.working_directory" in system
+
+
+def test_reviews_of_helpers_working_at_the_same_time_follow_each_other(tmp_path: Path) -> None:
+    """The second one failed at once, and a person got a card for a step that needed none."""
+    reviewer, client, _ = _reviewer(tmp_path, [{"decision": "allow"}] * 2)
+    answer, first_is_asking, let_go = client.chat, threading.Event(), threading.Event()
+
+    def chat(**kwargs: Any) -> Any:
+        first_is_asking.set()
+        assert let_go.wait(5)
+        return answer(**kwargs)
+
+    client.chat = chat
+    verdicts = []
+
+    def helper(command: str) -> threading.Thread:
+        def review() -> None:
+            verdicts.append(reviewer.review(_request(command), workspace_root=tmp_path))
+
+        thread = threading.Thread(target=review)
+        thread.start()
+        return thread
+
+    first = helper("npm install a")
+    assert first_is_asking.wait(5)
+    second = helper("npm install b")
+    second.join(0.5)
+    assert verdicts == []
+    let_go.set()
+    first.join(5)
+    second.join(5)
+    assert [(verdict.outcome, verdict.error) for verdict in verdicts] == [("allow", "")] * 2
+
+
+def test_a_card_after_too_many_refusals_calls_it_no_assessment(tmp_path: Path) -> None:
+    """The engine's own English line stood on the card as what the check had found."""
+    from alysis_code.agent.action_approval import decide_action_approval
+
+    reviewer, client, _ = _reviewer(tmp_path, [{"decision": "deny"}] * MAX_CONSECUTIVE_DENIALS)
+    for _ in range(MAX_CONSECUTIVE_DENIALS):
+        reviewer.review(_request(), workspace_root=tmp_path)
+    surface = _Surface(allow=True)
+    decide_action_approval(
+        _request(),
+        mode="auto",
+        surface=surface,
+        reviewer=reviewer,
+        root=tmp_path,
+        can_ask_person=True,
+    )
+    assert len(client.calls) == MAX_CONSECUTIVE_DENIALS
+    assert surface.requests[0].metadata["approval_review"]["failure"] == "too_many_denials"
+
+    rules = [{"id": "r", "effect": "ask", "text": "x"}]
+    unread = parse_verdict(
+        '{"decision":"allow","risk":"low","user_authorization":"high","reason":"ok"}', rules=rules
+    )
+    assert (unread.outcome, unread.failure) == ("ask_person", "invalid_response")

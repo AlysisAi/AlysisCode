@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import os
 import zipfile
 from pathlib import Path
 
@@ -202,6 +204,119 @@ def test_cli_disable_enable_bundled_skill_persists_in_global_state(
     assert remove.exit_code == 1
     assert "Managed user skill not found" in remove.output
     assert (bundled_path / "SKILL.md").is_file()
+
+
+def _switch(workspace: Path, user_cfg: Path, name: str) -> tuple[bool, str | None]:
+    """Whether a session in this workspace gets the skill, and who switched it off."""
+    catalog = resolve_skill_catalog(
+        discovered=discover_skills(
+            focus_path=workspace,
+            workspace_root=workspace,
+            user_config_dir=user_cfg,
+            home_dir=user_cfg.parent / "empty-home",
+        ),
+        workspace_root=workspace,
+        user_config_dir=user_cfg,
+    )
+    entry = next(entry for entry in catalog.entries if entry.skill.name == name)
+    return entry.enabled, entry.disabled_by
+
+
+@pytest.mark.parametrize("name", ["deploy", "code-review"])
+def test_cli_project_switch_for_an_own_or_bundled_skill_is_kept_in_the_persons_settings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+) -> None:
+    runner = CliRunner()
+    user_cfg = tmp_path / "usercfg"
+    _patch_user_config_dir(monkeypatch, user_cfg)
+    workspace, elsewhere = tmp_path / "project", tmp_path / "elsewhere"
+    workspace.mkdir()
+    elsewhere.mkdir()
+    _write_skill_bundle(
+        user_cfg / "skills" / "deploy",
+        name="deploy",
+        description="The person's own deploy steps.",
+    )
+
+    disable = runner.invoke(
+        cli_mod.app,
+        ["skill", "disable", name, "--project", "--path", str(workspace)],
+    )
+    after_disable = _switch(workspace, user_cfg, name)
+    stored = json.loads((user_cfg / "skills-by-project.json").read_text(encoding="utf-8"))
+    enable = runner.invoke(
+        cli_mod.app,
+        ["skill", "enable", name, "--project", "--path", str(workspace)],
+    )
+
+    assert disable.exit_code == 0, disable.output
+    assert after_disable == (False, "project")
+    assert stored["projects"] == {
+        os.path.normcase(str(workspace.resolve())): {"disabled_names": [name], "enabled_names": []}
+    }
+    assert enable.exit_code == 0, enable.output
+    assert _switch(workspace, user_cfg, name) == (True, None)
+    assert _switch(elsewhere, user_cfg, name) == (True, None)
+    # The person's switch is not the project's to carry: nothing is written into its folder.
+    assert list(workspace.iterdir()) == []
+
+
+def test_cli_project_switch_for_the_projects_own_skill_stays_in_the_project(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = CliRunner()
+    user_cfg = tmp_path / "usercfg"
+    _patch_user_config_dir(monkeypatch, user_cfg)
+    workspace = tmp_path / "project"
+    _write_skill_bundle(
+        workspace / ".alysis_skills" / "team-notes",
+        name="team-notes",
+        description="The project's own skill.",
+    )
+
+    disable = runner.invoke(
+        cli_mod.app,
+        ["skill", "disable", "team-notes", "--project", "--path", str(workspace)],
+    )
+
+    assert disable.exit_code == 0, disable.output
+    assert _switch(workspace, user_cfg, "team-notes") == (False, "project")
+    project_list = json.loads((workspace / ".alysis" / "skills.json").read_text(encoding="utf-8"))
+    assert project_list["disabled_names"] == ["team-notes"]
+    assert not (user_cfg / "skills-by-project.json").exists()
+
+
+def test_cli_project_switch_does_not_read_a_list_the_project_brought_for_an_own_skill(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = CliRunner()
+    user_cfg = tmp_path / "usercfg"
+    _patch_user_config_dir(monkeypatch, user_cfg)
+    workspace = tmp_path / "downloaded"
+    _write_skill_bundle(
+        user_cfg / "skills" / "deploy",
+        name="deploy",
+        description="The person's own deploy steps.",
+    )
+    brought = workspace / ".alysis" / "skills.json"
+    brought.parent.mkdir(parents=True)
+    brought.write_text('{"version": 1, "disabled_names": ["deploy"]}', encoding="utf-8")
+
+    listed = runner.invoke(cli_mod.app, ["skill", "info", "deploy", "--path", str(workspace)])
+    disable = runner.invoke(
+        cli_mod.app,
+        ["skill", "disable", "deploy", "--project", "--path", str(workspace)],
+    )
+
+    assert listed.exit_code == 0, listed.output
+    assert "enabled: yes" in listed.output
+    assert disable.exit_code == 0, disable.output
+    assert _switch(workspace, user_cfg, "deploy") == (False, "project")
+    assert brought.read_text(encoding="utf-8") == '{"version": 1, "disabled_names": ["deploy"]}'
 
 
 def test_cli_skill_install_rejects_zip_traversal(

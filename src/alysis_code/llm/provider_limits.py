@@ -419,6 +419,9 @@ def run_provider_limited_call(
                 limit_waits += 1
                 # The gateway's short pause after a refusal is still about the limit it named.
                 named_limit = request_limit or named_limit
+                # Such a pause can also be the answer that ends the wait, so the failure itself
+                # says which limit the call waited at.
+                _tag_waited_request_limit(exc, named_limit)
             elif not paced and connection_drop_budget_exhausted(budget_used, retries_allowed):
                 if connection_drop:
                     # Still a genuine error -- nothing was accomplished -- but
@@ -797,6 +800,26 @@ def provider_attempt_counts(exc: BaseException | None) -> tuple[int, int] | None
         if type(attempts) is int and type(retries) is int:
             return attempts, retries
     return None
+
+
+PROVIDER_WAITED_LIMIT_ATTR = "_provider_waited_request_limit"
+_REQUEST_LIMITS = ("minute", "at_once")
+
+
+def _tag_waited_request_limit(exc: BaseException, limit: str) -> None:
+    if limit not in _REQUEST_LIMITS:
+        return
+    try:
+        setattr(exc, PROVIDER_WAITED_LIMIT_ATTR, limit)
+    except Exception:  # noqa: BLE001 - never let tagging crash the caller
+        pass
+
+
+def waited_request_limit(exc: BaseException) -> str:
+    """The hosted account's request limit, ``"minute"`` or ``"at_once"``, that a call waited at
+    until this failure ended the wait. ``""`` for a failure that ended no such wait."""
+    limit = getattr(exc, PROVIDER_WAITED_LIMIT_ATTR, "")
+    return limit if limit in _REQUEST_LIMITS else ""
 
 
 def single_retry_is_worthwhile(exc: BaseException) -> bool:

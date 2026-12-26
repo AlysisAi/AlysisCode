@@ -598,6 +598,57 @@ def test_agent_turn_adds_no_empty_message_for_a_reply_cut_off_while_thinking(
     assert not [m for m in requests[1]["messages"] if m.get("role") == "assistant"]
 
 
+def test_a_reopened_chat_sends_no_empty_message_for_a_reply_cut_off_while_thinking(
+    tmp_path: Path,
+) -> None:
+    from alysis_code import cli as cli_mod
+
+    requests: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            return httpx.Response(200, json=_completion(finish_reason="length", content=""))
+        return httpx.Response(
+            200, json=_completion(finish_reason="stop", content="Hello.", completion_tokens=2)
+        )
+
+    client = _compat(handler)
+    session = _run_turn(tmp_path, client)
+    history = cli_mod._load_chat_resume_messages(session.store.path)
+
+    client.chat(messages=[*history, {"role": "user", "content": "And now?"}])
+
+    # A provider refuses the whole request over a message that says nothing, so the chat would
+    # never answer again.
+    replies = [m["content"] for m in requests[-1]["messages"] if m["role"] == "assistant"]
+    assert replies == ["Hello."]
+
+
+@pytest.mark.parametrize("content", ["", " ", None])
+def test_another_providers_unfinished_reply_is_left_out_of_a_chat_completion(
+    content: str | None,
+) -> None:
+    client, requests = _recording_compat(["stop"], completion_tokens=[2])
+    call = {"id": "call_1", "type": "function", "function": {"name": "a", "arguments": "{}"}}
+
+    client.chat(
+        messages=[
+            {"role": "user", "content": "Hello"},
+            {
+                "role": "assistant",
+                "content": content,
+                "provider_metadata": {"openai_responses": {"output": [{"type": "reasoning"}]}},
+            },
+            {"role": "user", "content": "And now?"},
+            {"role": "assistant", "content": content, "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "done"},
+        ]
+    )
+
+    assert [m["role"] for m in requests[0]["messages"]] == ["user", "user", "assistant", "tool"]
+
+
 def test_agent_turn_recovers_from_a_cut_off_anthropic_reply(tmp_path: Path) -> None:
     requests: list[dict[str, Any]] = []
 

@@ -2,6 +2,7 @@
 
 import json
 import re
+from bisect import bisect_right
 from collections.abc import Iterator
 
 # Look ahead from every digit group: a preceding number can pass the checksum
@@ -34,12 +35,97 @@ def _redact_detail(match: re.Match[str]) -> str:
     return (match.groupdict().get("gap") or "") + "[card removed]"
 
 
+# An IBAN (ISO 13616) as it is printed or typed: a country, two check digits, then up to 30 letters and
+# digits, with single spaces between its groups. Its own checksum tells it from other text.
+_IBAN_START = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]{2}[0-9]{2}(?=[^\S\r\n]?[A-Za-z0-9])")
+_IBAN_PART = re.compile(r"[^\S\r\n]?[A-Za-z0-9]+")
+
+
+def _iban_spans(text: str) -> list[tuple[int, int]]:
+    """Where the text holds a bank account number with a valid IBAN checksum."""
+    spans = []
+    for match in _IBAN_START.finditer(text):
+        if spans and match.start() < spans[-1][1]:
+            continue
+        ends = []
+        compact = text[match.start() : match.end()]
+        position = match.end()
+        while len(compact) < 34 and (part := _IBAN_PART.match(text, position)):
+            compact += part[0].lstrip()
+            position = part.end()
+            ends.append((position, len(compact)))
+        # The account number ends with one of its groups; words that follow are not part of it.
+        for end, length in reversed(ends):
+            if 15 <= length <= 34:
+                account = compact[4:length] + compact[:4]
+                if int("".join(str(int(char, 36)) for char in account)) % 97 == 1:
+                    spans.append((match.start(), end))
+                    break
+    return spans
+
+
+# The first six digits (ISO/IEC 7812) and the lengths of the cards each network issues. One number in ten
+# passes the checksum by chance: barcodes, phone, order and device numbers. Only one that also starts
+# and ends as a card does is taken for one.
+_LONG = frozenset(range(16, 20))
+_CARD_RANGES = (
+    (194600, 194699, _LONG),  # GPN
+    (220000, 220599, _LONG),  # Mir, BORICA
+    (222100, 272099, {16}),  # Mastercard
+    (300000, 305999, _LONG | {14}),  # Diners Club
+    (309500, 309599, _LONG | {14}),
+    (340000, 349999, {15}),  # American Express
+    (352800, 358999, _LONG),  # JCB
+    (360000, 369999, _LONG | {14}),  # Diners Club
+    (370000, 379999, {15}),  # American Express
+    (380000, 399999, _LONG | {14}),  # Diners Club
+    (400000, 499999, {16, 18, 19}),  # Visa
+    (500000, 509999, _LONG),  # Maestro, Elo, Verve, RuPay
+    (510000, 559999, {16}),  # Mastercard
+    (560000, 699999, _LONG),  # Maestro, UnionPay, Discover, RuPay, Troy
+    (810000, 829999, _LONG),  # UnionPay, RuPay
+    (860000, 860099, {16}),  # Uzcard
+    (
+        900000,
+        999999,
+        _LONG,
+    ),  # Kept for each country's own cards: Belkart, Humo, mada, Napas, Troy, UnionPay
+)
+
+
+def _issued(digits: list[int]) -> bool:
+    if len(set(digits)) == 1:  # A made-up card number, typed in place of a real one.
+        return len(digits) in _LONG
+    first = int("".join(map(str, digits[:6])))
+    return any(low <= first <= high and len(digits) in sizes for low, high, sizes in _CARD_RANGES)
+
+
 def payment_numbers(text: str, *, include_repeated: bool) -> Iterator[tuple[int, int]]:
-    """Yield overlapping checksum-valid numbers, preserving original Unicode offsets."""
+    """Yield overlapping numbers that a card can have, preserving original Unicode offsets.
+
+    The digits of a valid IBAN are a bank account number, not a card number, and are never yielded.
+    """
+    accounts = None
+    for start, stop in _card_numbers(text, include_repeated=include_repeated):
+        if accounts is None:
+            accounts = _iban_spans(text)
+        # The accounts stand in the order of the text and never overlap, so only the last one that
+        # starts at or before the number can hold it. Looking through all of them for every number
+        # would take hours on a long list.
+        index = bisect_right(accounts, (start, len(text))) - 1
+        if index < 0 or stop > accounts[index][1]:
+            yield start, stop
+
+
+def _card_numbers(text: str, *, include_repeated: bool) -> Iterator[tuple[int, int]]:
     for match in _NUMBER.finditer(text):
         digits = []
         date_end = 0
+        # A card starts with four digits together, or is written digit by digit. Rows of small numbers aren't one.
+        together = bool(re.match(r"\d{4}", match[1]))
         for group in re.finditer(r"\d+", match[1]):
+            if not together and len(group[0]) > 1:
+                break
             # Don't consume part of a separate date to complete a checksum.
             # A full hyphenated group may still belong to the number.
             if group.start() and match[1][group.start() - 1].isspace():
@@ -52,7 +138,7 @@ def payment_numbers(text: str, *, include_repeated: bool) -> Iterator[tuple[int,
             if not include_repeated and len(set(digits)) == 1:
                 continue
             total = sum(digits[::-2]) + sum(2 * d - (9 if d > 4 else 0) for d in digits[-2::-2])
-            if total % 10 == 0:
+            if total % 10 == 0 and _issued(digits):
                 yield match.start(), match.start() + group.end()
 
 

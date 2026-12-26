@@ -6,20 +6,33 @@ Real session, tools and image requests. Only the model and the image service are
 
 from __future__ import annotations
 
+import io
 import json
 import re
 from contextlib import closing
+from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import pytest
 from PIL import Image
 
+from alysis_code import account_images, alysis_cloud
 from alysis_code.agent.prompt_context import archived_owl_messages
+from alysis_code.agent.subagent_execution import SubagentLauncher
 from alysis_code.agent.task_artifact_binding import declared_changed_output_paths
 from alysis_code.agent_loop import _build_user_message, create_session
-from alysis_code.config import AppConfig, ImageGenerationConfig
+from alysis_code.config import (
+    AppConfig,
+    ImageGenerationConfig,
+    save_config,
+    save_persisted_profile_key,
+)
+from alysis_code.ide import stdio_bridge
 from alysis_code.ide.approval_binding import normalize_approval_action
 from alysis_code.llm.types import LLMResponse, ToolCall
+from alysis_code.profiles import ProfileSpec, add_profile, set_active_profile
+from alysis_code.subagents import built_in_subagents
 from alysis_code.tools.registry import require_builtin_tool_metadata
 from tests.test_owl_pictures import _picture
 from tests.test_owl_pictures import service as service
@@ -272,3 +285,152 @@ def test_a_picture_that_was_never_made_still_owes_an_answer(chat, service):
         state = session._turn_execution_state
         assert not (root / "apple.png").exists()
         assert "no_material_edits" in state.latest_completion_certificate["problems"]
+
+
+@pytest.mark.parametrize("method", ["session.setModel", "session.setProfile"])
+@pytest.mark.parametrize("plan_first", [True, False], ids=["from the plan", "to the plan"])
+def test_a_chat_that_changes_its_connection_draws_with_the_accounts_key(
+    tmp_path, monkeypatch, service, method, plan_first
+):
+    """The account's image service gets the account's key, never the one of another connection."""
+    monkeypatch.setenv("ALYSIS_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("ALYSIS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_MODE", "off")
+    monkeypatch.delenv("ALYSIS_API_KEY", raising=False)
+    monkeypatch.setenv("OWN_FIXTURE_KEY", "own-provider-fixture")
+    monkeypatch.setattr(account_images, "saved_account_key", lambda: "account-fixture")
+    save_persisted_profile_key(alysis_cloud.PROFILE_KEY, "account-fixture")
+    cfg = AppConfig(model="m", stream=False, web_search_mode="off")
+    gateway = alysis_cloud.gateway_base_url()
+    add_profile(cfg, ProfileSpec(alysis_cloud.PROFILE_KEY, base_url=gateway, default_model="m"))
+    add_profile(
+        cfg,
+        ProfileSpec(
+            "eigener",
+            base_url="http://127.0.0.1:9/v1",
+            api_key_env="OWN_FIXTURE_KEY",
+            default_model="m",
+        ),
+    )
+    order = [alysis_cloud.PROFILE_KEY, "eigener"]
+    before, after = order if plan_first else reversed(order)
+    set_active_profile(cfg, before)
+    save_config(cfg)
+    root = tmp_path / "project"
+    root.mkdir()
+    bridge = stdio_bridge.StdioBridge(stdout=io.StringIO())
+
+    def call(name, /, **params):
+        request = stdio_bridge.ProtocolRequest(
+            id="1", protocol_version="1", method=name, params=params
+        )
+        return bridge._dispatch(request)[0]
+
+    opened = call("session.create", workspace=str(root), mode="auto", workspace_trusted=True)
+    session = bridge._require_session(opened["session_id"], request_id="1").agent_session
+    with closing(session):
+        named = (
+            {"model": "m", "profile": after}
+            if method == "session.setModel"
+            else {"name": after, "workspace_trusted": True}
+        )
+        call(method, session_id=opened["session_id"], **named)
+        drawn = session.tools["image_generate"].run({"prompt": "Eule", "output_path": "Eule.png"})
+    assert drawn["status"] == "succeeded"
+    assert service.keys == ["Bearer account-fixture"]
+
+
+@pytest.mark.parametrize(
+    "plan_first", [True, False], ids=["chat on the plan", "helper on the plan"]
+)
+def test_a_helper_on_a_connection_of_its_own_draws_with_the_accounts_key(
+    tmp_path, monkeypatch, service, plan_first
+):
+    """Settings can put a subagent, such as the one that draws, on another connection."""
+    monkeypatch.setenv("ALYSIS_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("ALYSIS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_MODE", "off")
+    monkeypatch.delenv("ALYSIS_API_KEY", raising=False)
+    monkeypatch.setenv("OWN_FIXTURE_KEY", "own-provider-fixture")
+    monkeypatch.setattr(account_images, "saved_account_key", lambda: "account-fixture")
+    save_persisted_profile_key(alysis_cloud.PROFILE_KEY, "account-fixture")
+    cfg = AppConfig(model="m", stream=False, web_search_mode="off")
+    gateway = alysis_cloud.gateway_base_url()
+    add_profile(cfg, ProfileSpec(alysis_cloud.PROFILE_KEY, base_url=gateway, default_model="m"))
+    own = {"base_url": "http://127.0.0.1:9/v1", "api_key_env": "OWN_FIXTURE_KEY"}
+    add_profile(cfg, ProfileSpec("eigener", default_model="m", **own))
+    order = [alysis_cloud.PROFILE_KEY, "eigener"]
+    chat, helper = order if plan_first else reversed(order)
+    set_active_profile(cfg, chat)
+    save_config(cfg)
+    root = tmp_path / "project"
+    root.mkdir()
+    start = partial(create_session, root=root, mode="auto", yes=True, max_steps=5, no_log=True)
+    drawing = replace(built_in_subagents()["visual-designer"], profile=helper)
+    with closing(start(cfg=cfg)) as session:
+        config, key, _role = SubagentLauncher._resolve_subagent_config(
+            drawing, session.cfg, api_key=session.api_key
+        )
+        with closing(start(cfg=config, api_key_override=key, subagent_depth=1)) as child:
+            drawn = child.tools["image_generate"].run({"prompt": "Eule", "output_path": "Eule.png"})
+    assert drawn["status"] == "succeeded"
+    assert service.keys == ["Bearer account-fixture"]
+
+
+@pytest.mark.parametrize("named", [True, False], ids=["its own key", "no key"])
+def test_the_accounts_key_never_goes_to_the_persons_own_image_provider(
+    tmp_path, monkeypatch, service, named
+):
+    monkeypatch.setenv("ALYSIS_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("ALYSIS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_MODE", "off")
+    for name in ("ALYSIS_API_KEY", "ALYSIS_IMAGE_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("OWN_PICTURES_KEY", "own-pictures-fixture")
+    # The same test server stands for the person's own provider, under another name.
+    own = f"http://localhost:{service.server_port}/functions/v1/images"
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    save_persisted_profile_key(alysis_cloud.PROFILE_KEY, "account-fixture")
+    cfg = AppConfig(model="m", stream=False, web_search_mode="off")
+    gateway = alysis_cloud.gateway_base_url()
+    add_profile(cfg, ProfileSpec(alysis_cloud.PROFILE_KEY, base_url=gateway, default_model="m"))
+    set_active_profile(cfg, alysis_cloud.PROFILE_KEY)
+    cfg.image_generation = cfg.image_generation.model_copy(
+        update={
+            "enabled": True,
+            "model": "eigenes",
+            "base_url": own,
+            "api_key_env": "OWN_PICTURES_KEY" if named else None,
+        }
+    )
+    save_config(cfg)
+    root = tmp_path / "project"
+    root.mkdir()
+    with closing(
+        create_session(root=root, cfg=cfg, mode="auto", yes=True, max_steps=5, no_log=True)
+    ) as session:
+        draw = partial(
+            session.tools["image_generate"].run, {"prompt": "Eule", "output_path": "Eule.png"}
+        )
+        if named:
+            assert draw()["status"] == "succeeded"
+        else:
+            with pytest.raises(Exception, match="No image API key is available"):
+                draw()
+    assert service.keys == (["Bearer own-pictures-fixture"] if named else [])
+
+
+def test_a_terminal_chat_still_draws_after_its_settings_were_saved(chat, service):
+    """/config and /model give the running chat the saved settings, which name no image service."""
+    from alysis_code.ide.stdio_bridge import _ensure_chat_loop_facade
+
+    loop = _ensure_chat_loop_facade()
+    root, start = chat
+    model = _Model(lambda _: {"prompt": "μια κουκουβάγια", "output_path": "κουκουβάγια.png"})
+    with start(model) as session:
+        saved = AppConfig(model="test-model", stream=False, web_search_mode="off", max_steps=9)
+        loop._apply_config_menu_changes_to_session(session=session, cfg=saved)
+        assert session.max_steps == 9
+        assert session.run_turn("Ζωγράφισε μια κουκουβάγια") == 0
+    assert (root / "κουκουβάγια.png").is_file()
+    assert [asked["prompt"] for asked in service.asked] == ["μια κουκουβάγια"]

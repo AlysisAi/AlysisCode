@@ -9,11 +9,13 @@ from rich.console import Console
 
 from alysis_code.agent_loop import build_tools
 from alysis_code.config import AppConfig
+from alysis_code.diff_paths import iter_patch_paths
 from alysis_code.session_store import SessionStore
 from alysis_code.tools.git import (
     _GIT_HISTORY_SHOW_BODY_MAX_CHARS,
     _GIT_HISTORY_SHOW_PATCH_MAX_CHARS,
     GitError,
+    git_diff,
     git_history,
     git_status,
 )
@@ -205,6 +207,43 @@ def test_git_history_blame_mode_returns_line_mapping(tmp_path: Path) -> None:
     assert lines[1]["line_number"] == 2
     assert lines[1]["commit"] == commit2
     assert lines[1]["content"] == "beta-updated"
+
+
+def test_git_history_blame_reads_names_and_paths_of_several_words(tmp_path: Path) -> None:
+    path = "notes of our team.md"
+    _git(tmp_path, "init")
+    _git(tmp_path, "config", "user.email", "ana@example.com")
+    _git(tmp_path, "config", "user.name", "Ana María López García")
+    (tmp_path / path).write_text("one\ntwo\fpage\n", encoding="utf-8")
+    _git(tmp_path, "add", ".")
+    head = _commit(tmp_path, "Notes of the first meeting")
+    (tmp_path / path).write_text("one\ntwo\fpage\nthree\n", encoding="utf-8")
+
+    result = git_history(root=tmp_path, mode="blame", path=path, start_line=1, end_line=3)
+
+    assert result["end_line"] == 3
+    assert [
+        (line["line_number"], line["commit"], line["author_name"], line["content"])
+        for line in result["lines"]
+    ] == [
+        (1, head, "Ana María López García", "one"),
+        (2, head, "Ana María López García", "two\fpage"),
+        (3, "0" * 40, "Not Committed Yet", "three"),
+    ]
+
+
+@pytest.mark.parametrize("name", ["σχέδιο.md", "résumé été.md", "计划.md", "Übersicht.md"])
+def test_git_tools_show_file_names_as_they_are_written(tmp_path: Path, name: str) -> None:
+    _init_history_repo(tmp_path)
+    (tmp_path / name).write_text("1\n", encoding="utf-8")
+    assert name in git_status(root=tmp_path)["status"]
+    _git(tmp_path, "add", ".")
+    commit = _commit(tmp_path, "add a file")
+    assert f"b/{name}" in git_history(root=tmp_path, mode="show", commit=commit)["patch_excerpt"]
+    (tmp_path / name).write_text("2\n", encoding="utf-8")
+    assert name in git_status(root=tmp_path)["status"]
+    assert list(iter_patch_paths(git_diff(root=tmp_path)["diff"])) == [name]
+    assert f"+++ b/{name}" in git_diff(root=tmp_path)["diff"]
 
 
 def test_git_history_reports_not_git_repo(tmp_path: Path) -> None:

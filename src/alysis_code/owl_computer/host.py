@@ -72,6 +72,23 @@ CONTROL_HELD_LOOKING = (
 # fails has changed nothing a website or the person receives, as a failed web read hasn't
 # (``onlyBrowses``); its programs, files and commands may have.
 ONLY_BROWSES = NO_WEBSITE_APPROVAL_TOOLS
+# Of those same tools, its commands, programs and files: what came of such a step is in its own
+# answer (an exit code, what it printed, the file it saved), not on the screen (``tellsOutcome``).
+TELLS_OUTCOME = frozenset(
+    {
+        "computer_run",
+        "computer_launch",
+        "computer_process",
+        "computer_stop_process",
+        "computer_import_file",
+        "computer_save_file",
+        "computer_check_file",
+        "computer_read_clipboard",
+    }
+)
+# Of those, a program that was only started has done nothing yet that its answer could tell: a
+# later step there or a look does (``onlyStarts``).
+ONLY_STARTS = frozenset({"computer_launch"})
 # The tools an owl reaches for first, listed first: look at the screen, open a page and read it, act
 # on the page, then on the desktop, and keep a file. An engine may send only a server's first tools
 # with every request and share a small budget among the servers a host mounts
@@ -115,10 +132,17 @@ def _with_companions(meta: dict, companions: tuple[str, ...]) -> dict:
     return {"alysis": {**meta["alysis"], "upFrontWith": list(companions)}}
 
 
-def _only_browses(meta: dict, name: str) -> dict:
-    if name not in ONLY_BROWSES:
-        return meta
-    return {"alysis": {**meta["alysis"], "onlyBrowses": True}}
+def _marked(meta: dict, name: str) -> dict:
+    marks = {
+        mark: True
+        for mark, names in (
+            ("onlyBrowses", ONLY_BROWSES),
+            ("tellsOutcome", TELLS_OUTCOME),
+            ("onlyStarts", ONLY_STARTS),
+        )
+        if name in names
+    }
+    return {"alysis": {**meta["alysis"], **marks}} if marks else meta
 
 
 # What the owl's receipts say becomes of its computer after a reply. A turn's end closes nothing
@@ -458,7 +482,7 @@ class OwlComputers:
                 {
                     **schema,
                     "_meta": _with_companions(
-                        _only_browses(
+                        _marked(
                             SHOWS_SCREEN_META
                             if name in SHOWS_SCREEN
                             else NO_WEBSITE_INPUT_META

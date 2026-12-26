@@ -399,6 +399,11 @@ def test_direct_named_handoffs_require_their_own_receipt(workspace, monkeypatch,
         assert private_ack not in answers
         if case == "unconfirmed":
             assert events[-1]["type"] == "turn.blocked" and not answers
+            # The host shows the card by these keys, in the person's language.
+            assert events[-1]["copy"] == {
+                "title": {"key": "title.unverified"},
+                "action": {"key": "action.reviewResult"},
+            }
         else:
             assert answers == [expected]
             assert events[-1]["type"] == "turn.done"

@@ -13,6 +13,7 @@ import alysis_code.sandbox_runner as sandbox_runner_mod
 import alysis_code.tools.shell as shell_mod
 from alysis_code.agent_loop import create_session
 from alysis_code.config import AppConfig, ConfigError
+from alysis_code.git_safe import NO_GIT_UPKEEP, with_git_config
 from alysis_code.sandbox_runner import (
     BwrapShellRunner,
     DisabledShellRunner,
@@ -748,6 +749,7 @@ def test_bwrap_runner_clear_env_uses_minimal_env(
     assert env["HOME"] == "/tmp/home"
     assert set(env).issubset(
         {"HOME", "PATH", "LANG", "DEBIAN_FRONTEND", "GIT_TERMINAL_PROMPT", "PIP_NO_INPUT"}
+        | set(with_git_config({}, NO_GIT_UPKEEP))
     )
     assert env["DEBIAN_FRONTEND"] == "noninteractive"
     assert env["GIT_TERMINAL_PROMPT"] == "0"

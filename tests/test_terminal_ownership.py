@@ -2,15 +2,20 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import shlex
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 import pytest
 
+import alysis_code.macos_process_tree as process_tree_mod
 import alysis_code.terminal_ownership as ownership_mod
+from alysis_code.host_programs import host_program
 from alysis_code.terminal_ownership import TerminalOwnershipLedger
 
 
@@ -224,7 +229,7 @@ def test_windows_taskkill_nonzero_is_success_when_exact_identity_is_gone(
     terminated = ownership_mod._terminate_windows_process_tree(4242, "windows:123")
 
     assert terminated is True
-    assert commands == [["taskkill", "/PID", "4242", "/T", "/F"]]
+    assert commands == [[host_program("taskkill"), "/PID", "4242", "/T", "/F"]]
     assert identity_checks == [(4242, "windows:123")]
 
 
@@ -300,6 +305,144 @@ def test_next_process_scavenges_background_tree_after_hard_owner_exit(tmp_path: 
         if records[0].exists():
             ownership_mod._terminate_owned_process(payload)
             records[0].unlink(missing_ok=True)
+
+
+class _MacKernel:
+    """What macOS answers about an engine and the launcher it leaves behind (XNU sources).
+
+    An exited process that nobody has reaped still answers kill(), is described by
+    proc_pidinfo() only on request, has no process group, and makes killpg() fail with EPERM.
+    """
+
+    launcher = 2**22 + 1  # Above every real PID, so never the test's own process group.
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.engine = os.getpid()
+        self.status = {self.engine: 2, self.launcher: 2}
+        self.group_signals: list[int] = []
+        # How many more group signals find the launcher unreaped; None is "until told".
+        self.reaped_after: int | None = None
+        monkeypatch.setattr(sys, "platform", "darwin")
+        monkeypatch.setattr(process_tree_mod, "_libproc", lambda: self)
+        for name in ("kill", "killpg", "getpgid"):
+            monkeypatch.setattr(os, name, getattr(self, name))
+
+    def engine_dies(self) -> None:
+        # The gate's end of file ends the launcher with it.
+        del self.status[self.engine]
+        self.status[self.launcher] = 5
+
+    def proc_pidinfo(self, pid, _flavor, include_exited, buffer, size) -> int:
+        status = self.status.get(pid)
+        if status is None or (status == 5 and not include_exited):
+            return 0
+        info = buffer._obj
+        info.pid, info.ppid, info.status, info.start_sec = pid, 1, status, 1000 + pid
+        return size
+
+    def proc_listchildpids(self, *_args) -> int:
+        return 0
+
+    def kill(self, pid: int, _signum: int) -> None:
+        if pid not in self.status:
+            raise ProcessLookupError(pid)
+
+    def getpgid(self, pid: int) -> int:
+        if self.status.get(pid, 5) == 5:
+            raise ProcessLookupError(pid)
+        return pid
+
+    def killpg(self, pgid: int, signum: int) -> None:
+        self.group_signals.append(signum)
+        if self.reaped_after is not None:
+            if self.reaped_after == 0:
+                self.status.pop(pgid, None)
+            self.reaped_after -= 1
+        if pgid not in self.status:
+            raise ProcessLookupError(pgid)
+        if self.status[pgid] == 5:
+            raise PermissionError(pgid)
+
+
+@pytest.fixture
+def abandoned_mac_launch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    if os.name == "nt":
+        pytest.skip("process groups")
+    scratch = Path(tempfile.mkdtemp(prefix=f"alysis-seatbelt-{secrets.token_hex(16)}-")).resolve()
+    kernel = _MacKernel(monkeypatch)
+
+    class PolicyOwner:
+        def __init__(self, path: Path) -> None:
+            assert path == scratch
+
+        def terminate(self) -> bool:
+            return True
+
+    monkeypatch.setattr(ownership_mod, "MacSandboxOwner", PolicyOwner)
+    ledger = TerminalOwnershipLedger(tmp_path)
+    assert ledger.track(
+        child_pid=None,
+        termination_mode="resource",
+        posix_pgid=None,
+        cleanup_kind="seatbelt-scratch",
+        cleanup_id=ownership_mod.seatbelt_scratch_cleanup_id(scratch),
+    )
+    assert ledger.track(
+        child_pid=kernel.launcher, termination_mode="process_group", posix_pgid=kernel.launcher
+    )
+    kernel.engine_dies()
+    try:
+        yield kernel, ledger, scratch
+    finally:
+        if scratch.exists():
+            scratch.rmdir()
+
+
+@pytest.mark.parametrize("reaped_after", [0, 1, 3])
+def test_launcher_that_exited_but_is_not_reaped_yet_is_recovered(
+    abandoned_mac_launch, reaped_after
+):
+    kernel, ledger, scratch = abandoned_mac_launch
+    kernel.reaped_after = reaped_after
+
+    results = ledger.scavenge_stale()
+
+    assert [result.action for result in results] == ["terminated", "terminated"]
+    assert signal.SIGKILL not in kernel.group_signals
+    assert not scratch.exists()
+    assert not list(ledger.state_dir.iterdir())
+
+
+def test_launcher_that_is_never_reaped_keeps_its_records_for_the_next_pass(
+    abandoned_mac_launch, monkeypatch
+):
+    kernel, ledger, scratch = abandoned_mac_launch
+    monkeypatch.setattr(ownership_mod, "_TERMINATION_CONFIRM_TIMEOUT_S", 0.0)
+
+    assert [result.action for result in ledger.scavenge_stale()] == ["refused", "refused"]
+    assert scratch.exists()
+
+    del kernel.status[kernel.launcher]
+    assert [result.action for result in ledger.scavenge_stale()] == ["absent", "terminated"]
+    assert not scratch.exists()
+    assert not list(ledger.state_dir.iterdir())
+
+
+def test_last_group_member_exiting_during_termination_is_not_an_error(
+    abandoned_mac_launch, monkeypatch
+):
+    kernel, _ledger, _scratch = abandoned_mac_launch
+    kernel.status[kernel.launcher] = 2
+    signal_group = kernel.killpg
+
+    def killpg(pgid: int, signum: int) -> None:
+        signal_group(pgid, signum)
+        kernel.status[pgid] = 5
+        kernel.reaped_after = 2
+
+    monkeypatch.setattr(os, "killpg", killpg)
+    assert ownership_mod._terminate_posix_group(kernel.launcher)
+    assert signal.SIGKILL not in kernel.group_signals
 
 
 def test_default_ownership_dir_follows_isolated_data_root(

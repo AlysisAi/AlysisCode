@@ -180,10 +180,9 @@ def _path_from_normalized_pytest_nodeid(nodeid: str) -> str:
 def _git_changed_paths(root: Path) -> list[str]:
     """Changed files below this folder, named from it and exactly as on disk."""
     # A diff can rewrite the index, which runs the project's hooks.
-    command = build_git_cmd(root, ["diff", "--name-only", "--relative", "-z", "HEAD", "--"])
     try:
         cp = subprocess.run(
-            command,
+            build_git_cmd(root, ["diff", "--name-only", "--relative", "-z", "HEAD", "--"]),
             cwd=root,
             capture_output=True,
             env=build_git_process_env(),

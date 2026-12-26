@@ -13,7 +13,8 @@ A command counts as read-only only when *every* part of it is provably read-only
   and with arguments that keep it read-only (``find`` without ``-exec``/``-delete``,
   ``git branch`` without ``-D``, ``sed -n 5,20p`` but no other ``sed``);
 * output goes to the terminal or a null device only (``2>&1``, ``>/dev/null``, ``2>nul``);
-* no argument names a credential file (``.env``, ``~/.ssh/…``), which needs its own approval.
+* no argument names a credential file (``.env``, ``~/.ssh/…``), which needs its own approval;
+* no Git command in it takes plain files in some folder for a repository (see ``_GitFolders``).
 
 Shell wrappers (``cmd /c …``, ``powershell -Command …``, ``bash -c …``) are judged by what they
 run. The list is deliberately short: a missing command only means the mode's usual gate
@@ -22,9 +23,13 @@ applies, while a wrong entry would let a write run unasked.
 
 from __future__ import annotations
 
+import os
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
+from pathlib import Path
 
+from .command_deletes import _above_links, _absolute
+from .sensitive_paths import wildcard_can_name_sensitive_path
 from .shell_command_lexer import (
     Redirect,
     ShellDialect,
@@ -88,7 +93,6 @@ _ANY_ARGUMENTS = frozenset(
         "tail",
         "test",
         "tr",
-        "tree",
         "true",
         "type",
         "uname",
@@ -258,7 +262,13 @@ _GIT_ANY_ARGUMENTS = frozenset(
     }
 )
 # Options that make an otherwise read-only git command write a file or run a program.
-_GIT_WRITING_OPTION_PREFIXES = ("--output", "--open-files-in-pager", "-O")
+_GIT_WRITING_OPTION_PREFIXES = (
+    "--output",
+    "--open-files-in-pager",
+    "-O",
+    "--upload-pack",  # ls-remote starts the program named here, also as --exec
+    "--exec",
+)
 _GIT_BRANCH_CHANGES = frozenset(
     {
         "-d",
@@ -330,13 +340,15 @@ _GIT_CONFIG_WRITES = frozenset(
         "--edit",
     }
 )
-_GIT_GLOBAL_OPTIONS_WITH_VALUE = frozenset({"-C", "--git-dir", "--work-tree", "--namespace"})
+_GIT_GLOBAL_OPTIONS_WITH_VALUE = frozenset({"-C", "--namespace"})
+# Global options that point Git at another repository store. Git obeys that store's settings,
+# and a setting can name a program for Git to start, so such a command does more than look.
+_GIT_OTHER_STORE_OPTIONS = frozenset({"--git-dir", "--work-tree", "--bare"})
 _GIT_GLOBAL_FLAGS = frozenset(
     {
         "--no-pager",
         "-P",
         "--no-replace-objects",
-        "--bare",
         "--literal-pathspecs",
         "--no-optional-locks",
         "--exec-path",
@@ -347,10 +359,24 @@ _GIT_GLOBAL_FLAGS = frozenset(
 )
 
 
-def is_read_only_command(command: str, *, dialect: ShellDialect | None = None) -> bool:
-    """True when every part of ``command`` only reads (see the module docstring)."""
+def is_read_only_command(
+    command: str,
+    *,
+    dialect: ShellDialect | None = None,
+    project: Path | None = None,
+    cwd: str | None = None,
+) -> bool:
+    """True when every part of ``command`` only reads (see the module docstring).
 
-    return _command_line_is_read_only(str(command or ""), dialect or host_dialect(), depth=0)
+    ``project`` is the folder the person opened and ``cwd`` where in it the command starts.
+    Without them the text alone decides, and it doesn't say which repository Git will find.
+    """
+
+    text = str(command or "")
+    dialect = dialect or host_dialect()
+    if not _command_line_is_read_only(text, dialect, depth=0):
+        return False
+    return project is None or not _GitFolders(project, cwd).meet_a_store(text, dialect)
 
 
 def _command_line_is_read_only(command: str, dialect: ShellDialect, *, depth: int) -> bool:
@@ -374,10 +400,10 @@ def _simple_command_is_read_only(item: SimpleCommand, dialect: ShellDialect, *, 
     if unwrapped is not None:
         payload, payload_dialect = unwrapped
         return _command_line_is_read_only(payload, payload_dialect, depth=depth + 1)
-    if any(names_credential_file(word) for word in words[1:]):
+    if credential_argument(item, dialect) is not None:
         return False
     name = _bare_command_name(words[0], dialect)
-    if name is None:
+    if name is None or _could_send_out(name, words[1:], dialect):
         return False
     return _arguments_keep_it_read_only(name, words[1:], dialect)
 
@@ -395,7 +421,55 @@ def _bare_command_name(word: str, dialect: ShellDialect) -> str | None:
     return name
 
 
+# What makes a command reach another computer, so that it no longer "only looks": the shell's
+# own network files, and an option that names the server a command asks instead of its usual one.
+_NETWORK_DEVICE = re.compile(r"/dev/(?:tcp|udp)(?:/|$)", re.IGNORECASE)
+_OTHER_SERVER_OPTIONS = (
+    "--index-url",
+    "--extra-index-url",
+    "--find-links",
+    "--proxy",
+    "--registry",
+    "--trusted-host",
+)
+# They look at packages on this computer, never at an address.
+_ADDRESS_FREE_COMMANDS = frozenset({"pip", "pip3"})
+
+
+def _could_send_out(name: str, arguments: Sequence[str], dialect: ShellDialect) -> bool:
+    """Whether a command that reads could also carry what it read to another computer.
+
+    Judged by the shape of each argument, whatever the command: a network file of the shell
+    (``/dev/tcp/host/port``), a network address that the shell fills in (``https://host/$KEY``:
+    the value would travel inside the address), an address handed to an option
+    (``--index-url=http://host/``), or an option that names another server to ask.
+    """
+
+    filled_in = "$`" if dialect == "posix" else "$`%"
+    # ``git ls-remote`` takes the address of the server it asks, also written ``host:path``.
+    asks_a_server = name == "git" and "ls-remote" in arguments
+    for argument in arguments:
+        if _NETWORK_DEVICE.search(argument):
+            return True
+        if asks_a_server and any(mark in argument for mark in filled_in):
+            return True
+        if "://" in argument and (
+            any(mark in argument for mark in filled_in)
+            or argument.startswith("-")
+            or name in _ADDRESS_FREE_COMMANDS
+        ):
+            return True
+        option = argument.split("=", 1)[0].lower()
+        if len(option) > 4 and any(
+            option.startswith(known) or known.startswith(option) for known in _OTHER_SERVER_OPTIONS
+        ):
+            return True
+    return False
+
+
 def _redirect_is_harmless(redirect: Redirect) -> bool:
+    if _NETWORK_DEVICE.search(redirect.target):
+        return False  # the shell opens a connection for /dev/tcp/host/port
     if redirect.target.startswith("&"):
         return redirect.target in {"&1", "&2"}
     if redirect.operator == "<":
@@ -403,7 +477,20 @@ def _redirect_is_harmless(redirect: Redirect) -> bool:
     return redirect.target.lower() in _NULL_SINKS
 
 
-def names_credential_file(word: str) -> bool:
+def credential_argument(item: SimpleCommand, dialect: ShellDialect) -> str | None:
+    """The first argument of ``item`` that names a credential file."""
+
+    for index, word in enumerate(item.words):
+        by_shell = index in item.bare_wildcards
+        # A POSIX shell leaves a quoted wildcard as it is, and most often it is a search pattern.
+        # On Windows the commands fill them in themselves, quoted or not.
+        wildcards = by_shell or dialect != "posix"
+        if index and names_credential_file(word, wildcards=wildcards, by_shell=by_shell):
+            return word
+    return None
+
+
+def names_credential_file(word: str, *, wildcards: bool = True, by_shell: bool = True) -> bool:
     candidate = word.split("=", 1)[1] if word.startswith("--") and "=" in word else word
     if not candidate or candidate.startswith("-") and len(candidate) < 3:
         return False
@@ -412,11 +499,20 @@ def names_credential_file(word: str) -> bool:
         or candidate.startswith((".", "~"))
         or "." in candidate
     )
-    return looks_like_path and classify_sensitive_path(candidate.lstrip("~")).sensitive
+    if not looks_like_path:
+        return False
+    path = candidate.lstrip("~")
+    return classify_sensitive_path(path).sensitive or (
+        wildcards and wildcard_can_name_sensitive_path(path, by_shell=by_shell)
+    )
 
 
 def _positionals(arguments: Sequence[str]) -> list[str]:
-    return [a for a in arguments if not a.startswith("-")]
+    """The operands: a lone ``-`` is one (standard input), and so is all that follows ``--``."""
+    end = arguments.index("--") if "--" in arguments else len(arguments)
+    return [a for a in arguments[:end] if a == "-" or not a.startswith("-")] + list(
+        arguments[end + 1 :]
+    )
 
 
 def _arguments_keep_it_read_only(name: str, arguments: list[str], dialect: ShellDialect) -> bool:
@@ -461,13 +557,29 @@ def _sed(arguments: list[str], dialect: ShellDialect) -> bool:
 
 
 def _sort(arguments: list[str], dialect: ShellDialect) -> bool:
-    for argument in arguments:
-        lowered = argument.lower()
-        if lowered.startswith("--output") or lowered == "/o":
-            return False
-        if re.fullmatch(r"-[A-Za-z]*o[A-Za-z]*", argument):
-            return False
-    return True
+    return not any(
+        _long_option(a, "--output", "--compress-program")
+        or _short_option(a, "o")
+        or a.lower() == "/o"
+        or (dialect != "posix" and a.lower().startswith("/o"))  # Windows' own: /O[UTPUT]
+        for a in arguments
+    )
+
+
+def _tree(arguments: list[str], dialect: ShellDialect) -> bool:
+    # -o writes the listing to a file, -R one into each folder it goes down to.
+    return not any(_short_option(a, "o") or _short_option(a, "R") for a in arguments)
+
+
+def _short_option(argument: str, letter: str) -> bool:
+    """Whether ``-letter`` is given, also joined to others or to its value (``-uoout.txt``)."""
+    return re.match(rf"-[A-Za-z0-9]*{letter}", argument) is not None
+
+
+def _long_option(argument: str, *names: str) -> bool:
+    """Whether ``argument`` is one of these long options: any beginning of one counts as it."""
+    name = argument.split("=", 1)[0].lower()
+    return any(name.startswith(n) or len(name) > 2 and n.startswith(name) for n in names)
 
 
 def _uniq(arguments: list[str], dialect: ShellDialect) -> bool:
@@ -479,12 +591,14 @@ def _date(arguments: list[str], dialect: ShellDialect) -> bool:
         # cmd's bare ``date`` prompts for a new system date; ``date /t`` only prints it.
         return [a.lower() for a in arguments] == ["/t"]
     return not any(
-        a == "-s" or a.startswith("--set") or not a.startswith(("-", "+")) for a in arguments
+        re.match(r"-[uR]*s", a) or _long_option(a, "--set") or not a.startswith(("-", "+"))
+        for a in arguments
     )
 
 
 def _file(arguments: list[str], dialect: ShellDialect) -> bool:
-    return not any(a in {"-C", "--compile"} for a in arguments)  # -C writes a magic file
+    # -C writes a magic file
+    return not any(_short_option(a, "C") or _long_option(a, "--compile") for a in arguments)
 
 
 def _fc(arguments: list[str], dialect: ShellDialect) -> bool:
@@ -492,8 +606,28 @@ def _fc(arguments: list[str], dialect: ShellDialect) -> bool:
     return dialect != "posix"
 
 
+def _env(arguments: list[str], dialect: ShellDialect) -> bool:
+    # Everything else sets a variable or runs a command, also inside one word (``-S'rm x'``).
+    return all(a in {"-0", "--null", "--version", "--help"} for a in arguments)
+
+
+def _hostname(arguments: list[str], dialect: ShellDialect) -> bool:
+    # A name, -F with a file and -b set the computer's name.
+    return not _positionals(arguments) and not any(
+        _short_option(a, "F") or _short_option(a, "b") or _long_option(a, "--file", "--boot")
+        for a in arguments
+    )
+
+
 def _no_positionals(arguments: list[str], dialect: ShellDialect) -> bool:
     return not _positionals(arguments)
+
+
+def _pip(arguments: list[str], dialect: ShellDialect) -> bool:
+    # --log, also spelled --log-file and --local-log, writes a file.
+    return _first_argument_in({"list", "show", "freeze"})(arguments, dialect) and not any(
+        a.startswith(("--log", "--local-")) for a in arguments
+    )
 
 
 def _cmd_set(arguments: list[str], dialect: ShellDialect) -> bool:
@@ -518,6 +652,10 @@ def _git(arguments: list[str], dialect: ShellDialect) -> bool:
     while index < len(arguments):
         argument = arguments[index]
         option = argument.split("=", 1)[0]
+        if option in _GIT_OTHER_STORE_OPTIONS:
+            return False
+        if option == "-C" and _git_folder_may_be_a_store(arguments[index + 1 : index + 2]):
+            return False
         if option in _GIT_GLOBAL_OPTIONS_WITH_VALUE:
             index += 1 if "=" in argument else 2
             continue
@@ -560,6 +698,151 @@ def _git(arguments: list[str], dialect: ShellDialect) -> bool:
     return False
 
 
+class _GitFolders:
+    """The folders a command line may be in when it comes to a Git command.
+
+    Git takes a folder for a repository when it holds ``.git``, and also when the folder itself
+    holds what a repository's store holds. A project can carry such a folder as plain files,
+    under any name, and its settings can name a program for Git to start.
+
+    What a ``cd`` did is only known when the command runs, so all folders it may be in count.
+    ``None`` is a folder that can't be told.
+    """
+
+    _MAX_MOVES = 500  # in one command line; after them, no folder can be told
+
+    def __init__(self, project: Path, cwd: str | None) -> None:
+        self.project = os.path.realpath(project)
+        self.moves = 0
+        self.stores: dict[str, bool] = {}
+        self.start = self._moved({self.project}, cwd or ".") or {None}
+
+    def meet_a_store(
+        self, command: str, dialect: ShellDialect, start: set[str | None] | None = None
+    ) -> bool:
+        here = reached = self.start if start is None else start
+        only_and = True
+        for item in split_simple_commands(command, dialect=dialect, strict=True) or []:
+            # In ``a && b``, b runs only where a led. After any other sign b may be wherever the
+            # line has been, and after ``|`` or ``||`` so may the rest of that ``&&`` chain.
+            if item.separator_before != "&&":
+                only_and = item.separator_before not in {"|", "||"}
+            if item.separator_before != "&&" or not only_and:
+                here = reached
+            words = list(item.words)
+            unwrapped = unwrap_shell_payload(words)
+            if unwrapped:
+                if self.meet_a_store(*unwrapped, here):
+                    return True
+                continue
+            name = _bare_command_name(words[0], dialect)
+            if name in {"cd", "chdir"}:
+                here = self._moved(here, _cd_folder(words[1:], dialect))
+                reached = reached | here
+            elif name == "git":
+                folders = here
+                for folder in _git_moves(words[1:], dialect):
+                    folders = self._moved(folders, folder)
+                if any(folder is None or self._is_in_a_store(folder) for folder in folders):
+                    return True
+        return False
+
+    def _moved(self, folders: Iterable[str | None], name: str | None) -> set[str | None]:
+        """Where going to ``name`` may end. When there is no such folder, it ends nowhere.
+
+        An end keeps the name it was reached by: that is what a shell goes back from.
+        """
+
+        ends: set[str | None] = set()
+        for folder in folders:
+            self.moves += 1
+            if folder is None or name is None or self.moves > self._MAX_MOVES:
+                return {None}
+            named = os.path.join(folder, name)
+            in_sandbox = re.match(r"(?:[A-Za-z]:)?/workspace(?=/|$)", named)
+            if in_sandbox and not os.path.isdir(named):
+                named = self.project + named[in_sandbox.end() :]  # a sandbox calls it that
+            if _absolute(named, None) is None:
+                return {None}
+            # ``link/..`` is where the link is, or above its target: programs and systems differ.
+            for path in {_above_links(named), os.path.normpath(named)}:
+                if os.path.isdir(path):
+                    ends.add(path)
+                elif not self._is_plainly_in_the_project(path):
+                    ends.add(None)
+        return ends
+
+    def _is_plainly_in_the_project(self, path: str) -> bool:
+        """What isn't there now isn't there for the command either. A sandbox has other files
+        than this computer around the project, and a link can lead to them."""
+
+        return Path(path).is_relative_to(self.project) and os.path.realpath(path) == path
+
+    def _is_in_a_store(self, folder: str) -> bool:
+        folder = os.path.realpath(folder)
+        if folder not in self.stores:
+            self.stores[folder] = self._finds_a_store(folder)
+        return self.stores[folder]
+
+    def _finds_a_store(self, start: str) -> bool:
+        """Whether Git, looking from ``start`` upwards, comes to a store before a ``.git``.
+
+        The project itself and what is around it are the person's own choice.
+        """
+
+        def holds(folder: str, *names: str) -> bool:
+            return all(os.path.lexists(os.path.join(folder, name)) for name in names)
+
+        for folder in (start, *map(str, Path(start).parents)):
+            own = os.path.join(folder, ".git")
+            if folder == self.project or os.path.isfile(own):
+                return False
+            if holds(own, "HEAD", "objects", "refs"):
+                return False
+            if holds(folder, "HEAD") and (holds(folder, "refs") or holds(folder, "commondir")):
+                return True
+        return False
+
+
+def _cd_folder(arguments: Sequence[str], dialect: ShellDialect) -> str | None:
+    """The folder that ``cd`` names; ``None`` when only the shell knows it."""
+
+    if dialect == "cmd" and not arguments:
+        return "."  # it only says where it is
+    switches = {"posix": {"-P", "-L", "--"}, "cmd": {"/d", "/D"}}.get(dialect, set())
+    names = [word for word in arguments if word not in switches]
+    if len(names) != 1 or names[0].startswith("-"):
+        return None
+    return _literal_folder(names[0], dialect)
+
+
+def _git_moves(arguments: Sequence[str], dialect: ShellDialect) -> list[str | None]:
+    """The folders that ``-C`` moves Git into, one after the other."""
+
+    moves: list[str | None] = []
+    index = 0
+    while index < len(arguments) and arguments[index].startswith("-"):
+        if arguments[index] == "-C":
+            moves += [_literal_folder(name, dialect) for name in arguments[index + 1 : index + 2]]
+        index += 2 if arguments[index] in _GIT_GLOBAL_OPTIONS_WITH_VALUE else 1
+    return moves
+
+
+def _literal_folder(name: str, dialect: ShellDialect) -> str | None:
+    """``name`` if it is made of signs that no shell changes, otherwise ``None``."""
+
+    signs = r"[\w ./@+-]*" if dialect == "posix" else r"(?:[A-Za-z]:(?=[\\/]))?[\w .\\/@+-]*"
+    return name if re.fullmatch(signs, name) else None
+
+
+def _git_folder_may_be_a_store(value: Sequence[str]) -> bool:
+    """Whether the folder ``-C`` moves Git into is, by its name, a repository's own store
+    (``.git``, ``name.git``), or a name the shell fills in, which says nothing."""
+    if not value or re.search(r"[$`*?\[{~]", value[0]):
+        return True
+    return any(part.lower().endswith(".git") for part in re.split(r"[\\/]+", value[0]))
+
+
 def _git_option_writes(option: str) -> bool:
     """Options that make an inspecting Git command write a file or start a program.
 
@@ -578,13 +861,14 @@ def _git_option_writes(option: str) -> bool:
 
 
 def _git_names(option: str, known: frozenset[str]) -> bool:
-    """Whether ``option`` is one of ``known`` or an abbreviation Git accepts for one."""
+    """Whether ``option`` is one of ``known``, as Git reads it: a long one also abbreviated, a
+    short one also joined to others or to its value (``-uorigin/main``)."""
     name = option.split("=", 1)[0]
-    return name in known or (
-        name.startswith("--")
-        and len(name) > 3
-        and any(full.startswith(name) for full in known if full.startswith("--"))
-    )
+    if name.startswith("--"):
+        return name in known or (
+            len(name) > 3 and any(full.startswith(name) for full in known if full.startswith("--"))
+        )
+    return name.startswith("-") and any(f"-{letter}" in known for letter in name[1:])
 
 
 _SPECIAL_RULES: dict[str, Callable[[list[str], ShellDialect], bool]] = {
@@ -594,16 +878,17 @@ _SPECIAL_RULES: dict[str, Callable[[list[str], ShellDialect], bool]] = {
     "rg": _rg,
     "sed": _sed,
     "sort": _sort,
+    "tree": _tree,
     "uniq": _uniq,
     "date": _date,
-    "hostname": _no_positionals,
-    "env": _no_positionals,
+    "hostname": _hostname,
+    "env": _env,
     "set": _cmd_set,
     "path": _no_positionals,
     "attrib": _attrib,
     "git": _git,
-    "pip": _first_argument_in({"list", "show", "freeze"}),
-    "pip3": _first_argument_in({"list", "show", "freeze"}),
+    "pip": _pip,
+    "pip3": _pip,
     "npm": _first_argument_in({"ls", "list"}),
     "pnpm": _first_argument_in({"ls", "list"}),
 }

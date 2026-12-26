@@ -16,10 +16,12 @@ from alysis_code.llm.openai_compat import LLMResponse
 from alysis_code.llm.types import ToolCall
 from alysis_code.mcp.manager import _sanitize_alias_part
 from alysis_code.owls_failures import ErrorCause
-from alysis_code.person_request import own_computer_grant
+from alysis_code.person_request import every_turn_grant, own_computer_grant
 
 PROFILE = OwlProfile("main", "Alysis Owl", general_assistant=True)
 GRANT = own_computer_grant({"owlHostActions": ["agents", "data", "email"]})
+# A turn the host starts itself: a routine, or work another owl handed on.
+HOST_STARTED = every_turn_grant({"computer": True}, ["agents", "data", "email"])
 STEPS = [
     ("EMAIL_SEND_MESSAGE", "messageSent", {"to": ["eleni@example.org"], "subject": "Σύνοψη"}),
     ("EMAIL_SAVE_DRAFT", "draftSaved", {"subject": "Entwurf", "text": "Hallo zusammen"}),
@@ -100,6 +102,11 @@ def test_the_hosts_receipt_confirms_its_mail_step(tmp_path, tool, kind, argument
     # An owl with many tools finds it through tool search: still the host's own tool.
     found = _mail_tool(tool, receipt, up_front=False)
     assert _receipts(tmp_path, found, arguments) == [kind]
+    # It counts as much when nobody asked in the turn.
+    mail = _mail_tool(tool, receipt)
+    assert _receipts(tmp_path, mail, arguments, grant=HOST_STARTED) == [kind]
+    unconfirmed = _mail_tool(tool, None)
+    assert _receipts(tmp_path, unconfirmed, arguments, grant=HOST_STARTED) == [None]
 
 
 @pytest.mark.parametrize(("tool", "kind", "arguments"), STEPS)

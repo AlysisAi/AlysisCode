@@ -32,12 +32,14 @@ from test_session_reopen import _session
 
 from alysis_code.cli_impl.commands.chat_resume_helpers import (
     _chat_resume_model_window,
+    _is_chat_resume_context_message,
     _load_chat_resume_messages,
 )
 from alysis_code.compaction.conversation_compactor import MEMORY_MARKER, PINS_MARKER
 from alysis_code.ide.stdio_bridge import StdioBridge
 from alysis_code.memory_evidence import HISTORY_KEY
 from alysis_code.session_reopen import reopen_session
+from alysis_code.token_budget import estimate_tokens
 
 workspace = _workspace_fixture
 
@@ -315,6 +317,55 @@ def test_a_second_resume_starts_from_what_the_first_one_saved(workspace, monkeyp
     assert resumed["history_count_total"] <= APP_MAX_MESSAGES
     _check_memory(request)
     _check_no_orphan(request)
+
+
+def test_a_chat_resumed_again_and_again_carries_one_background_of_its_past(workspace, monkeypatch):
+    # The app resumes a chat after every restart, and whenever its settings or tools changed.
+    _seed(workspace, messages_after=20)
+    requests = []
+    for _ in range(3):
+        desktop = _Desktop(workspace, monkeypatch)
+        try:
+            session_id, _resumed = desktop.resume(same_session=True)
+            requests.append(desktop.send_next(session_id))
+        finally:
+            desktop.close()
+
+    assert [sum(_is_chat_resume_context_message(m) for m in r) for r in requests] == [1, 1, 1]
+    # Only what was said since is added.
+    assert [len(r) - len(requests[0]) for r in requests] == [0, 2, 4]
+    # The memory still leads the saved conversation, where a bounded resume looks for it.
+    (log,) = (workspace / "sessions").rglob(f"{SAVED_SESSION}.jsonl")
+    head: list[int] = []
+    _check_memory(_load_chat_resume_messages(log, memory_head=head)[: head[0]])
+
+
+@pytest.mark.parametrize("window", [24_000, 200_000])
+def test_the_background_of_a_resumed_chat_leaves_a_small_window_room_to_answer(
+    workspace, monkeypatch, window
+):
+    # The background is never compacted, so on a small window it must not take what the
+    # conversation needs. Greek and Chinese take several times the tokens of English.
+    monkeypatch.setenv("ALYSIS_CONTEXT_WINDOW", str(window))
+    long_text = "Κράτα ιδιωτική κάθε στήλη. 请保留这份表格的每一列。" * 20
+    first = _session(workspace, SAVED_SESSION, _Model(long_text))
+    try:
+        for index in range(6):
+            assert first.run_turn(f"{index}: {long_text}") == 0
+    finally:
+        first.close()
+    desktop = _Desktop(workspace, monkeypatch)
+    try:
+        session_id, _resumed = desktop.resume(same_session=True)
+        request = desktop.send_next(session_id)
+    finally:
+        desktop.close()
+
+    (background,) = [m["content"] for m in request if _is_chat_resume_context_message(m)]
+    assert estimate_tokens(background) <= window // 20 + 1
+    # A model with room for all of it still gets all of it.
+    assert ("TRUNCATED" in background) is (window == 24_000)
+    assert background.endswith("</resume_context>\n")
 
 
 def test_the_host_is_shown_the_same_bounded_history(workspace, monkeypatch):

@@ -10,6 +10,8 @@ from time import monotonic
 from typing import Any
 
 from ...git_safe import build_git_process_env, git_listing_may_apply
+from ...host_programs import host_program
+from ...linked_folders import link_above, walk_without_links
 from ...runtime_artifacts import is_runtime_artifact_path
 from ...sandbox_bookkeeping import (
     capture_instruction_creations,
@@ -44,7 +46,7 @@ def _list_git_workspace_snapshot_paths(
     try:
         proc = subprocess.run(
             [
-                "git",
+                host_program("git"),
                 "-C",
                 os.fspath(root),
                 "ls-files",
@@ -73,6 +75,7 @@ def _list_git_workspace_snapshot_paths(
         return None
 
     paths: set[str] = set()
+    linked_folders: dict[str, str | None] = {}
     stdout = proc.stdout or b""
     raw_items: list[str | bytes]
     if isinstance(stdout, str):
@@ -94,6 +97,8 @@ def _list_git_workspace_snapshot_paths(
         )
         if not normalized or is_runtime_artifact_path(normalized, root=root):
             continue
+        if link_above(root, normalized, linked_folders):
+            continue  # Git for Windows enters a junction, and what is behind it is another place.
         paths.add(normalized)
     return paths
 
@@ -105,7 +110,7 @@ def _walk_workspace_snapshot_paths(root: Path, *, deadline: float | None = None)
     def on_error(error: OSError) -> None:
         raise error
 
-    for current_root, dirnames, filenames in os.walk(
+    for current_root, dirnames, filenames in walk_without_links(
         root_resolved, onerror=on_error if deadline is not None else None
     ):
         _remaining(deadline)

@@ -123,7 +123,12 @@ def _write_parts(original: bytes, changed: dict[str, bytes], output: Path) -> No
 
 
 class UnknownToCalculator(ValueError):
-    """The calculator doesn't know something in a formula that worked where the file was made."""
+    """The calculator doesn't know something in a formula that worked where the file was made.
+    `errors` are the other cells that showed an error here."""
+
+    def __init__(self, message: str, errors: Collection[str] = ()) -> None:
+        super().__init__(message)
+        self.errors = list(errors)
 
 
 def recalculate(
@@ -234,9 +239,21 @@ def recalculate(
                 stood = then is not None and (then == text or not then or not text)
                 if stood or any(functions.values()):
                     name = f": {', '.join(sorted(functions)).upper()}" if functions else ""
+                    errors = [
+                        f"{item['sheet']}!{item['cell']} {item['value']}"
+                        for item in failures
+                        if (item["sheet"], item["cell"]) not in unknown
+                    ]
                     raise UnknownToCalculator(
                         f"The calculator here doesn't know a function or name in {place[0]}!"
                         f"{place[1]}{name}. The formula itself can be right."
+                        + (
+                            " Other formulas show an error here, of their own or because of "
+                            f"that one: {', '.join(errors[:5])} ({len(errors)} in all)."
+                            if errors
+                            else ""
+                        ),
+                        errors,
                     )
         _write_parts(original, changed, output)
     return {

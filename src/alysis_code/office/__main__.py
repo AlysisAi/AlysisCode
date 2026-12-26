@@ -307,6 +307,7 @@ def run(args) -> dict:
             details = {}
 
         calculation, attention = None, []
+        added_cells = details.pop("added_cells", [])
         has_formulas = format_name == "xlsx" and details.get("formula_count", 0) > 0
         if details.pop("results_kept", False) and has_formulas:
             calculation = {
@@ -399,7 +400,9 @@ def run(args) -> dict:
 
             evidence = details["revision_evidence"]
             evidence["output_sha256"] = inspected["source_sha256"]
-            attention = edit_review.findings(produced, adapter.written_cells(spec["changes"]))
+            attention = edit_review.findings(
+                produced, adapter.written_cells(spec["changes"]), added_cells
+            )
             if calculation and calculation["state"] == "passed":
                 evidence["formula_displays"] = adapter.formula_changes(
                     snapshot, staged_output, calculation

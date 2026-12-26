@@ -12,8 +12,9 @@ import pytest
 from rich.console import Console
 
 import alysis_code.agent_loop as agent_loop_mod
-from alysis_code.agent.errors import ApprovalDeclinedError
+from alysis_code.agent.errors import UNANSWERED_STEP, ApprovalDeclinedError
 from alysis_code.agent.subagent_execution import _child_approval_stop
+from alysis_code.agent.tool_definition import ToolDef
 from alysis_code.agent.turn.core import (
     _approval_declined_final_text,
     _kept_file_names,
@@ -214,6 +215,95 @@ def test_run_turn_stops_without_retry_when_approval_declined(tmp_path: Path) -> 
         and event.get("payload", {}).get("warning") == "adaptive_temperature_retry"
         for event in events
     )
+
+
+def test_an_owl_says_what_it_did_after_a_declined_action_without_running_it_again(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "blocked.txt"
+    target.write_text("alpha\n", encoding="utf-8")
+    later = tmp_path / "later.txt"
+
+    class DenyingSurface(NoopSurface):
+        def __init__(self) -> None:
+            self.approvals: list[ApprovalRequest] = []
+            self.assistant_done: list[str] = []
+
+        def request_approval(self, request: ApprovalRequest) -> ApprovalDecision:
+            self.approvals.append(request)
+            return ApprovalDecision(allow=False)
+
+        def on_assistant_message_done(self, text: str) -> None:
+            self.assistant_done.append(text)
+
+    class RecordingClient(_FakeClient):
+        def __init__(self, responses: list[LLMResponse]) -> None:
+            super().__init__(responses)
+            self.requests: list[tuple[list[dict[str, Any]], Any]] = []
+
+        def chat(self, *, messages, tools=None, **_options):  # type: ignore[no-untyped-def,override]
+            self.requests.append(([dict(message) for message in messages], tools))
+            return super().chat(messages=messages, tools=tools)
+
+    account = "Ο φάκελος διαβάστηκε. Η αλλαγή δεν εγκρίθηκε, οπότε το αρχείο έμεινε ίδιο."
+    surface = DenyingSurface()
+    session = create_session(
+        cfg=AppConfig(model="test-model", routing_mode="code_only").for_owl(),
+        root=tmp_path,
+        mode="review",
+        yes=False,
+        max_steps=5,
+        no_log=True,
+        api_key_override="override-key",
+        surface=surface,
+    )
+    session.owl_turn_updates = True
+    client = RecordingClient(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="tc1",
+                        name="fs_edit",
+                        arguments={
+                            "path": "blocked.txt",
+                            "edits": [
+                                {"op": "replace_exact", "target": "alpha", "replacement": "beta"}
+                            ],
+                        },
+                    ),
+                    ToolCall(
+                        id="tc2",
+                        name="fs_write",
+                        arguments={"path": "later.txt", "content": "must not be written"},
+                    ),
+                ],
+                raw={},
+            ),
+            LLMResponse(content=account, tool_calls=[], raw={}),
+        ]
+    )
+    session.client = client  # type: ignore[assignment]
+    try:
+        assert session.run_turn("Άλλαξε το alpha σε beta και γράψε το later.txt.") == 1
+        assert session.last_turn_outcome["reason"] == "approval_declined"
+    finally:
+        session.close()
+
+    assert [request.kind for request in surface.approvals] == ["fs_edit"]
+    assert target.read_text(encoding="utf-8") == "alpha\n"
+    assert not later.exists()
+    assert client.calls == 2
+    messages, tools = client.requests[1]
+    assert tools is None
+    answered = {m.get("tool_call_id") for m in messages if m.get("role") == "tool"}
+    assert {"tc1", "tc2"} <= answered
+    assert any(
+        m.get("role") == "system" and "was not approved, so that action did not run" in m["content"]
+        for m in messages
+    )
+    assert surface.assistant_done[-1] == account
 
 
 @pytest.mark.parametrize("status", [None, "denied", "expired"])
@@ -572,6 +662,106 @@ def test_hidden_approval_surface_forwards_only_approval_requests() -> None:
     assert parent_surface.approval_calls == 1
     assert parent_surface.progress_updates == 0
     assert parent_surface.errors == 0
+
+
+@pytest.mark.parametrize("status", ["denied", "expired"])
+def test_an_owl_leaves_a_step_nobody_answered_ready_for_when_the_person_is_back(
+    tmp_path: Path, status: str
+) -> None:
+    """An owl woken by a mail wrote an answer, and its card waited while the person was away. Its
+    report said only that the mail wasn't sent, so their "send it" the next morning came with
+    nothing to send. It is told to leave all of it in its reply; a no is still a no."""
+    seen = []
+
+    class Surface(NoopSurface):
+        def request_approval(self, request: ApprovalRequest) -> ApprovalDecision:
+            return ApprovalDecision(allow=False, status=status)
+
+    class Client(_FakeClient):
+        def chat(self, *, messages, tools=None, **_options):  # type: ignore[no-untyped-def,override]
+            seen.append(([dict(message) for message in messages], tools))
+            return super().chat(messages=messages, tools=tools)
+
+    report = "Έγραψα στον Κώστα: «Ναι, την Πέμπτη στις 10.» Να το στείλω;"
+    session = create_session(
+        cfg=AppConfig(model="test-model", routing_mode="code_only").for_owl(),
+        root=tmp_path,
+        mode="review",
+        yes=False,
+        max_steps=5,
+        no_log=True,
+        api_key_override="override-key",
+        surface=Surface(),
+    )
+    session.owl_turn_updates = True
+    write = ToolCall(id="tc1", name="fs_write", arguments={"path": "a.txt", "content": "Ναι"})
+    session.client = Client(  # type: ignore[assignment]
+        [
+            LLMResponse(content="", tool_calls=[write], raw={}),
+            LLMResponse(content=report, tool_calls=[], raw={}),
+        ]
+    )
+    try:
+        assert session.run_turn("Απάντησε στο νέο email.") == 1
+    finally:
+        session.close()
+    messages, tools = seen[1]
+    assert tools is None
+    told = messages[-1]["content"]
+    assert ("nobody answered the request to" in told) is (status == "expired")
+    assert ("was not approved" in told) is (status == "denied")
+    assert (UNANSWERED_STEP in told) is (status == "expired")
+
+
+@pytest.mark.parametrize("code", ["approval_denied", "approval_expired"])
+def test_a_mail_card_nobody_answered_is_not_told_to_the_owl_as_a_no(
+    tmp_path: Path, code: str
+) -> None:
+    """The card of a mail ends with a result, not with a declined approval. Its result said that
+    nobody had answered, and the last word before the owl's report said "not approved"."""
+    seen = []
+
+    class Client(_FakeClient):
+        def chat(self, *, messages, tools=None, **_options):  # type: ignore[no-untyped-def,override]
+            seen.append(([dict(message) for message in messages], tools))
+            return super().chat(messages=messages, tools=tools)
+
+    session = create_session(
+        cfg=AppConfig(model="test-model", routing_mode="code_only").for_owl(),
+        root=tmp_path,
+        mode="review",
+        yes=False,
+        max_steps=5,
+        no_log=True,
+        api_key_override="override-key",
+        surface=NoopSurface(),
+    )
+    session.owl_turn_updates = True
+
+    def send(_args: dict[str, Any]) -> dict[str, Any]:
+        raise AgentRuntimeError(
+            "The message wasn't sent.",
+            result_payload={"error_code": code, "dispatch_state": "not_dispatched"},
+        )
+
+    session.tools["send_mail"] = ToolDef("send_mail", "Send a mail.", {"type": "object"}, send, {})
+    session.client = Client(  # type: ignore[assignment]
+        [
+            LLMResponse(
+                content="", tool_calls=[ToolCall(id="tc1", name="send_mail", arguments={})], raw={}
+            ),
+            LLMResponse(content="Να το στείλω;", tool_calls=[], raw={}),
+        ]
+    )
+    try:
+        assert session.run_turn("Απάντησε στο νέο email.") == 1
+    finally:
+        session.close()
+    messages, tools = seen[1]
+    assert tools is None
+    told = messages[-1]["content"]
+    assert ("nobody answered the request to" in told) is (code == "approval_expired")
+    assert ("was not approved" in told) is (code == "approval_denied")
 
 
 def test_run_turn_stops_when_nobody_answers_the_approval(tmp_path: Path) -> None:

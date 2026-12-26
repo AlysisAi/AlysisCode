@@ -3,12 +3,13 @@ from __future__ import annotations
 import json
 import re
 import shlex
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Any
 
 from ...llm.tool_call_markup import contains_tool_call_markup
 from ...owl_computer.sending import owl_step_sends
+from ...owl_unseen_steps import UnseenSteps
 from ...person_request import host_call_reads, host_schedule_tool
 from ...text_normalization import normalize_for_matching
 from ...tools.registry import get_builtin_tool_metadata
@@ -316,14 +317,19 @@ def _owl_after_action(key: str, last: OwlLastAction | None) -> OwlLastAction:
 
 
 class OwlOutcomes:
-    """What an owl's actions on its own computer left undone this turn, as their results say
-    it: entries typed but not sent (``submitted: false``) and not sent since, and actions refused
-    before anything was done with nothing done after them. They stay facts for the rest of the
-    turn: an answer that says one happened is sent back (agent/owl_outcome_check.py)."""
+    """What an owl's actions on its own computer left undone or unseen this turn, as their results
+    say it: entries typed but not sent (``submitted: false``) and not sent since, actions refused
+    before anything was done with nothing done after them, and actions it hasn't looked at since.
+    A command there says itself what came of it: it does nothing that was refused on the screen.
+    They stay facts for the rest of the turn: an answer that says one happened, or what an unseen
+    one led to, is sent back (agent/owl_outcome_check.py)."""
 
     def __init__(self) -> None:
         self.unsent: dict[str, UnconfirmedStep] = {}
         self.refused_steps: list[UnconfirmedStep] = []
+        self._refused_commands: set[str] = set()
+        self._unseen = UnseenSteps()
+        self._unseen_steps: dict[str, UnconfirmedStep] = {}
 
     @property
     def unsent_entry(self) -> bool:
@@ -344,6 +350,7 @@ class OwlOutcomes:
         tool: str = "",
         arguments: Any = None,
         result: str = "",
+        command: bool = False,
     ) -> None:
         """One action's result (never a look): ``refused`` before anything was done,
         ``uncertain`` when it may have gone through, ``ok`` when it succeeded."""
@@ -353,8 +360,15 @@ class OwlOutcomes:
             self.refused_steps.append(
                 UnconfirmedStep(call_id, tool, "refused_not_done", entry, result)
             )
+            if command:
+                self._refused_commands.add(call_id)
             return
         if not (ok or uncertain):
+            return
+        if command:
+            self.refused_steps = [
+                step for step in self.refused_steps if step.id not in self._refused_commands
+            ]
             return
         # It went out: it is the latest action there, after any refused before it.
         self.refused_steps.clear()
@@ -366,9 +380,36 @@ class OwlOutcomes:
         elif ok and submitted is False:
             self.unsent[call_id] = UnconfirmedStep(call_id, tool, "typed_not_sent", entry, result)
 
+    def follow(
+        self,
+        receipt: Mapping[str, Any],
+        *,
+        call_id: str,
+        tool: str = "",
+        arguments: Any = None,
+        result: str = "",
+        uncertain: bool = False,
+    ) -> None:
+        """What the host says a step was: one there to look at, or one that shows earlier ones.
+        ``uncertain`` when it ended without saying whether it went out."""
+        self._unseen.follow(call_id, receipt)
+        if call_id in self._unseen.ids:
+            entry = arguments.get("text") if isinstance(arguments, dict) else None
+            self._unseen_steps[call_id] = UnconfirmedStep(
+                call_id,
+                tool,
+                "outcome_unknown" if uncertain else "not_looked_at",
+                entry if isinstance(entry, str) else "",
+                result,
+            )
+
     def undone(self) -> list[UnconfirmedStep]:
         """The steps whose own results say they did not happen, and that nothing redid."""
         return [*self.unsent.values(), *self.refused_steps]
+
+    def unseen(self) -> list[UnconfirmedStep]:
+        """The steps that went out, or may have, and that the owl hasn't looked at since."""
+        return [self._unseen_steps[call_id] for call_id in self._unseen.ids]
 
 
 def _exploration_similarity_key(name: str, arguments: dict[str, Any]) -> str:
