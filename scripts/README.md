@@ -17,7 +17,7 @@ They are not imported by Alysis Code during normal use.
 ## Installer
 
 - `install.sh` is the end-user installer behind the one-line install command in
-  the [README](../README.md#get-started). It installs uv when it is missing, then
+  the [README](../README.md#install). It installs uv when it is missing, then
   installs `alysis-code` as a uv tool. Users fetch it straight from this path on
   `main`, so moving or renaming it breaks the documented command. Keep it POSIX
   `sh`: `curl … | sh` runs it under dash on Ubuntu. CI runs it with shellcheck

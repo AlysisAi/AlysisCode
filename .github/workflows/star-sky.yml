@@ -1,0 +1,66 @@
+name: star sky
+
+# The README header has one star for every star on the repository. This redraws it when
+# somebody adds one, and once a day for the ones that were taken back.
+on:
+  watch:
+    types: [started]
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: star-sky
+  cancel-in-progress: false
+
+jobs:
+  draw:
+    name: Draw the sky
+    if: github.repository == 'AlysisAi/AlysisCode'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: |
+            docs/assets/brand/star-sky
+            scripts/brand
+
+      - name: Set up pinned uv
+        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          version: "0.11.23"
+
+      - name: Draw and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          stars="$(gh api "repos/${REPOSITORY}" --jq .stargazers_count)"
+          drawn="$(gh api "repos/${REPOSITORY}/contents/stars.txt?ref=star-sky" \
+            -H 'Accept: application/vnd.github.raw' 2>/dev/null || true)"
+          if [ "${GITHUB_EVENT_NAME}" != workflow_dispatch ] && [ "${stars}" = "${drawn}" ]; then
+            echo "The sky already has ${stars} stars."
+            exit 0
+          fi
+          uv run --no-project --python 3.12 --with pillow==13.0.0 \
+            python scripts/brand/make_star_sky.py --stars "${stars}" --out "${RUNNER_TEMP}/sky"
+          cd "${RUNNER_TEMP}/sky"
+          printf '%s\n' "${stars}" > stars.txt
+          # One commit, replaced every time, so the pictures never pile up in the history.
+          git init --quiet --initial-branch=star-sky
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .
+          git commit --quiet --message "Draw ${stars} stars"
+          gh auth setup-git
+          git push --quiet --force "https://github.com/${REPOSITORY}.git" star-sky
