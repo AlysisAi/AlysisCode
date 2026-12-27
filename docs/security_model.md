@@ -95,10 +95,17 @@ and in the sandboxed file worker. Git looks for hooks in `/dev/null`, where none
 other user of the computer can add one; on Windows it is a folder in Alysis's data folder, inside
 the user's profile, which Alysis does not create. `ALYSIS_GIT_HOOKS=1` turns hooks back on for the
 commands on the host (the file worker never sees it), and `ALYSIS_GIT_HOOKS_PATH` names the folder
-to use. Two limits remain. Git 2.54 and later also run hooks defined in Git configuration
-(`hook.<name>.command` with `hook.<name>.event`), including the repository's own `.git/config`;
-`core.hooksPath` does not stop those, and Alysis does not turn them off. Git commands the agent
-runs as shell commands are ordinary commands: their hooks run, inside the sandbox when it is on.
+to use. Hooks that Git 2.54 and later read from the configuration (`hook.<name>.command`) are off
+under the same rule.
+
+A project can come from anywhere, so these commands also start no other program that only the
+project's own Git configuration names: filesystem monitor, content filters, external diff and text
+conversion, signature checks, and transports. This includes configuration files it includes and
+repositories nested in it. Content filters the person set up for their account or computer, such as
+Git LFS, keep working. A file that only a filter of the project converts, as with git-crypt, is
+read as it is on disk and can count as changed. Objects that a partial clone lacks are not fetched.
+Git commands the agent runs as shell
+commands are ordinary commands: their hooks and filters run, inside the sandbox when it is on.
 
 Verification and acceptance evidence also has a provenance boundary. Host
 verification commands, explicit user checks, pre-existing repo-native tests,

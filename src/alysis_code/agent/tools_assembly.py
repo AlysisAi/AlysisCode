@@ -22,6 +22,7 @@ from typing import Any, Protocol
 from urllib.parse import urlsplit, urlunsplit
 
 from ..approval_scope import (
+    command_folder,
     exact_command_scope,
     exact_file_set_scope,
     exact_verify_command_set_scope,
@@ -267,6 +268,8 @@ from .action_approval import (
 from .approval_review import ApprovalReviewer, ReviewVerdict
 from .artifact_output_observation import DeferredOutputChecks, ReviewedOutputAccess
 from .errors import (
+    UNANSWERED_STEP,
+    UNSHOWN_MESSAGE,
     AgentRuntimeError,
     ApprovalDeclinedError,
     SessionWorkdirError,
@@ -528,7 +531,7 @@ def _custom_tool_plugin_id(
 ) -> str | None:
     parts = PurePosixPath(tool.relative_tool_path).parts
     if len(parts) >= 2 and parts[0] == "plugins":
-        return index.slug_to_plugin_id.get(parts[1])
+        return index.plugin_for_slug(parts[1], in_workspace=tool.source_scope == "project")
     return None
 
 
@@ -1065,6 +1068,15 @@ def builtin_tool_def(
             "compact_parameters_for_model": True,
             "model_description": model_description
             or _BUILTIN_MODEL_DESCRIPTIONS.get(metadata.name, metadata.description),
+            **(
+                {
+                    "host_owned": True,
+                    "offload_exempt": True,
+                    "bounded_output_max_chars": metadata.whole_result_max_chars,
+                }
+                if metadata.whole_result_max_chars is not None
+                else {}
+            ),
         },
     )
 
@@ -1075,15 +1087,19 @@ def skill_read_runner(
     skill_registry: Mapping[str, SkillBundle] | None,
     plugin_skills: tuple[PluginSkill, ...] = (),
     skill_offered: Callable[[SkillBundle], bool] | None = None,
+    current_skills: Callable[[], Mapping[str, SkillBundle]] | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
     """``skill_read`` over a session's skills.
 
     ``skill_offered`` decides, when a read happens, whether this session offers a skill; a
     skill it does not offer reads as unknown and is not listed, like one never discovered.
+    ``current_skills`` finds the skills there are now, for each read: one learned, installed or
+    switched on after the session began is read, and one switched off since is not.
     """
-    registry = dict(skill_registry or {})
+    session_registry = dict(skill_registry or {})
 
     def _offered_registry() -> dict[str, SkillBundle]:
+        registry = session_registry if current_skills is None else dict(current_skills())
         if skill_offered is None:
             return registry
         return {key: skill for key, skill in registry.items() if skill_offered(skill)}
@@ -1166,6 +1182,7 @@ def build_tools(
     skills_enabled: bool = True,
     skill_registry: dict[str, SkillBundle] | None = None,
     skill_offered: Callable[[SkillBundle], bool] | None = None,
+    current_skills: Callable[[], Mapping[str, SkillBundle]] | None = None,
     plugin_skills: tuple[PluginSkill, ...] = (),
     subagents_enabled: bool = False,
     helper_subagents_enabled: bool = False,
@@ -1687,6 +1704,7 @@ def build_tools(
         files: list[str] | None = None,
         command: str | None = None,
         access: str = "write",
+        inputs: object = None,
     ) -> None:
         _request_action_approval(
             ApprovalRequest(
@@ -1695,7 +1713,7 @@ def build_tools(
                 preview=preview,
                 files=files or [],
                 command=command,
-                metadata={"access": access},
+                metadata={"access": access, **({"inputs": inputs} if inputs else {})},
             ),
             requires_authorization=False,
         )
@@ -1876,6 +1894,9 @@ def build_tools(
             verify_commands_need_approval = False  # the verification run reports the error
             verify_scope_settings = None
 
+    def _command_scope(cmd: str, tool_name: str, where: Mapping[str, object]) -> dict[str, Any]:
+        return exact_command_scope(cmd, kind=tool_name, cwd=command_folder(where.get("cwd"), root))
+
     def _approve_unsandboxed_command(
         cmd: str,
         *,
@@ -1902,7 +1923,7 @@ def build_tools(
                 preview=cmd,
                 command=cmd,
                 metadata=dict(where or {}),
-                allow_for_session_scope=exact_command_scope(cmd, kind=tool_name)
+                allow_for_session_scope=_command_scope(cmd, tool_name, where or {})
                 if session_grant_allowed
                 else None,
             )
@@ -2226,8 +2247,18 @@ def build_tools(
                 )
         return findings
 
-    def guard_sensitive_files(kind: str, *, files: list[str]) -> list[dict[str, str]]:
-        """Flag sensitive access for the common authority; retain output redaction."""
+    def guard_sensitive_files(
+        kind: str,
+        *,
+        files: list[str],
+        whole_step: bool = False,
+        described: Sequence[str] = (),
+    ) -> list[dict[str, str]]:
+        """Flag sensitive access for the common authority; retain output redaction.
+
+        With ``whole_step`` this one answer decides about every file of the step, so the card
+        names them all, not only the sensitive ones. ``described`` says what happens to them.
+        """
 
         findings = _sensitive_path_findings(files)
         if not findings:
@@ -2245,6 +2276,7 @@ def build_tools(
                     f"path: {root / finding['path']} ({finding['category']})"
                     for finding in findings
                 ),
+                *described,
                 "File contents are intentionally omitted from this approval preview.",
             ]
         )
@@ -2253,7 +2285,7 @@ def build_tools(
                 kind=kind,
                 reason="This file can hold passwords or keys, so Alysis asks every time",
                 preview=preview,
-                files=[finding["path"] for finding in findings],
+                files=list(files) if whole_step else [finding["path"] for finding in findings],
                 metadata={
                     "mandatory_explicit_approval": True,
                     "allow_for_session_disabled": True,
@@ -2328,7 +2360,7 @@ def build_tools(
         metadata: dict[str, object] | None = None,
         operation_approved: bool = False,
     ) -> None:
-        _admit_routine_action(kind, preview, files=files)
+        _admit_routine_action(kind, preview, files=files, inputs=(metadata or {}).get("inputs"))
         if kind == "fs_delete" and getattr(surface, "owl_decision_policy", False):
             decision = _request_action_approval(
                 ApprovalRequest(
@@ -2353,7 +2385,11 @@ def build_tools(
             raise AgentRuntimeError(
                 f"Blocked in readonly mode: {kind}", denial_code="readonly_denied"
             )
-        if mode == "review":
+        # An owl's picture is a new file for its person, shown in the chat as soon as it is
+        # made. Like make_owl_file's, it replaces nothing and asks nothing first, unless a
+        # rule of the person's says to ask.
+        owl_picture = kind == "image_generate" and getattr(surface, "owl_decision_policy", False)
+        if mode == "review" or (mode == "auto" and owl_picture):
             request = ApprovalRequest(
                 kind=kind,
                 reason="review mode requires confirmation for write operations",
@@ -2364,14 +2400,7 @@ def build_tools(
                 if files
                 else None,
             )
-            # An owl's picture is a new file for its person, shown in the chat as soon as it is
-            # made. Like make_owl_file's, it replaces nothing and asks nothing first, unless a
-            # rule of the person's says to ask.
-            for_its_person = (
-                kind == "image_generate"
-                and getattr(surface, "owl_decision_policy", False)
-                and not _a_rule_asks_first(request)
-            )
+            for_its_person = owl_picture and not _a_rule_asks_first(request)
             if _approver_unavailable() and not for_its_person:
                 raise AgentRuntimeError(
                     "Confirmation required for sensitive command. Re-run with --yes or adjust plan.",
@@ -2893,7 +2922,11 @@ def build_tools(
             return remote_write
         if remote_write and critical is None and each_time is None:
             return remote_write
-        if critical is None and each_time is None and is_read_only_command(cmd, dialect=dialect):
+        if (
+            critical is None
+            and each_time is None
+            and is_read_only_command(cmd, dialect=dialect, project=root, cwd=cwd)
+        ):
             # Commands that only look need no mode-level approval once the runner's
             # sandbox/fallback requirements are satisfied; see read_only_commands.
             return remote_write
@@ -2914,7 +2947,7 @@ def build_tools(
                     metadata=where,
                     allow_for_session_scope=None
                     if critical or each_time
-                    else exact_command_scope(cmd, kind=tool_name),
+                    else _command_scope(cmd, tool_name, where),
                 ),
                 operation_approved=operation_approved,
             )
@@ -2955,7 +2988,7 @@ def build_tools(
                     metadata=where,
                     allow_for_session_scope=None
                     if critical or each_time
-                    else exact_command_scope(cmd, kind=tool_name),
+                    else _command_scope(cmd, tool_name, where),
                 ),
                 operation_approved=operation_approved,
             )
@@ -3787,6 +3820,7 @@ def build_tools(
     # boundary even though the session also computes gate eligibility.
     if (
         completion_gate_tools_enabled
+        and mode != "readonly"
         and subagent_depth == 0
         and resolved_runtime_kind
         in {
@@ -3989,12 +4023,17 @@ def build_tools(
         overwrite = bool(args.get("overwrite", False))
         source_precondition = capture_file_precondition(root=root, path=source_path)
         destination_precondition = capture_file_precondition(root=root, path=destination_path)
-        sensitive = guard_sensitive_files("fs_move", files=[source_path, destination_path])
         preview = (
             "Move file\n"
             f"source: {source_path}\n"
             f"destination: {destination_path}\n"
             f"overwrite: {str(overwrite).lower()}"
+        )
+        sensitive = guard_sensitive_files(
+            "fs_move",
+            files=[source_path, destination_path],
+            whole_step=True,
+            described=[preview],
         )
         if not sensitive:
             guard_write("fs_move", preview, files=[source_path, destination_path])
@@ -4049,12 +4088,17 @@ def build_tools(
         overwrite = bool(args.get("overwrite", False))
         source_precondition = capture_file_precondition(root=root, path=source_path)
         destination_precondition = capture_file_precondition(root=root, path=destination_path)
-        sensitive = guard_sensitive_files("fs_copy", files=[source_path, destination_path])
         preview = (
             "Copy file\n"
             f"source: {source_path}\n"
             f"destination: {destination_path}\n"
             f"overwrite: {str(overwrite).lower()}"
+        )
+        sensitive = guard_sensitive_files(
+            "fs_copy",
+            files=[source_path, destination_path],
+            whole_step=True,
+            described=[preview],
         )
         if not sensitive:
             guard_write("fs_copy", preview, files=[source_path, destination_path])
@@ -4439,7 +4483,13 @@ def build_tools(
                 f"quality: {_image_quality_preview(cfg.image_generation, args.get('quality'))}\n"
                 f"background: {str(args.get('background') or 'auto')}"
             )
-            guard_write("image_generate", preview, files=relative_paths)
+            # A person's rule may be about what is in the picture.
+            inputs = {
+                key: args[key] for key in ("prompt", "source_path", "output_path") if args.get(key)
+            }
+            guard_write(
+                "image_generate", preview, files=relative_paths, metadata={"inputs": inputs}
+            )
             for relative_path in relative_paths:
                 _guard_host_file_path(relative_path, write=True)
             publication: dict[str, Any] = {}
@@ -4531,6 +4581,7 @@ def build_tools(
                             cfg.image_generation.timeout_s,
                             operation="image_generate",
                         ),
+                        cancellation_token=args.get(_SHELL_CANCELLATION_TOKEN_ARG),
                         **publication,
                     )
             except (ImageGenerationError, DeadlineExhausted) as exc:
@@ -5581,6 +5632,7 @@ def build_tools(
                 skill_registry=resolved_skill_registry,
                 plugin_skills=plugin_skills,
                 skill_offered=skill_offered,
+                current_skills=current_skills,
             ),
         )
 
@@ -7270,7 +7322,16 @@ def build_tools(
         for p in patch_paths:
             _guard_write_path(p)
         preconditions = [capture_file_precondition(root=root, path=p) for p in patch_paths]
-        sensitive = guard_sensitive_files("git_apply_patch", files=patch_paths)
+        # A card names the first files of many: the ones it asks about are among them.
+        asked = sorted(patch_paths, key=lambda path: not classify_sensitive_path(path).sensitive)
+        sensitive = guard_sensitive_files(
+            "git_apply_patch",
+            files=asked,
+            whole_step=True,
+            described=[f"Change {len(asked)} files", *(f"- {path}" for path in asked)]
+            if len(asked) > 1
+            else (),
+        )
         preview = patch[:20000]
         if sensitive:
             store.append(
@@ -8180,6 +8241,11 @@ def build_tools(
                         metadata={"access": "write"},
                     )
                     standing = surface.standing_approval(request)
+                    asks = (
+                        mode != "readonly"
+                        and not persona_write_scope_active
+                        and (standing is None or standing.outcome != "deny")
+                    )
                     reviewed = (
                         drafts.wait(
                             binding.tool_name,
@@ -8188,16 +8254,29 @@ def build_tools(
                             separate_approval=owl_risk not in {None, "public"},
                             delivery=operation.delivery,
                         )
-                        if mode != "readonly"
-                        and not persona_write_scope_active
-                        and (standing is None or standing.outcome != "deny")
+                        if asks
                         else None
                     )
                     if reviewed is None:
+                        if asks and getattr(drafts, "unshown", False) is True:
+                            # Not an approval that ended: the owl can write it anew in this turn.
+                            raise AgentRuntimeError(
+                                "The message wasn't sent.",
+                                result_payload={
+                                    "error_code": "message_not_shown",
+                                    "dispatch_state": "not_dispatched",
+                                    "guidance": UNSHOWN_MESSAGE,
+                                },
+                            )
+                        unanswered = asks and getattr(drafts, "unanswered", False) is True
                         raise AgentRuntimeError(
-                            "The message wasn't sent.",
+                            f"The message wasn't sent: nobody answered in time. {UNANSWERED_STEP}"
+                            if unanswered
+                            else "The message wasn't sent.",
                             result_payload={
-                                "error_code": "approval_denied",
+                                "error_code": "approval_expired"
+                                if unanswered
+                                else "approval_denied",
                                 "dispatch_state": "not_dispatched",
                             },
                         )
@@ -8498,6 +8577,13 @@ def build_tools(
                         # Of those, its browser's moving about and reading: a failed one changed
                         # nothing, as a failed web read didn't.
                         "owl_only_browses": getattr(bound_binding, "only_browses_hint", False)
+                        is True,
+                        # Of those, a command, a program or a file there: its own answer says
+                        # what came of it.
+                        "owl_tells_outcome": getattr(bound_binding, "tells_outcome_hint", False)
+                        is True,
+                        # Of those, one that only starts a program.
+                        "owl_only_starts": getattr(bound_binding, "only_starts_hint", False)
                         is True,
                         # Its server's tools that go up front with it (tool_discovery.py).
                         "up_front_with": tuple(getattr(bound_binding, "up_front_with", ()) or ()),

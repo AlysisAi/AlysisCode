@@ -15,6 +15,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .branding import env_get
+from .command_text import decode_command_output
 from .config import (
     AppConfig,
     ConfigError,
@@ -1883,11 +1884,18 @@ def extract_verification_failure_snippet(
     return ""
 
 
-def _truncate_verify_output(text: str, *, max_chars: int) -> tuple[str, bool]:
+def _truncate_verify_output(
+    text: str, *, max_chars: int, timed_out: bool = False
+) -> tuple[str, bool]:
     if len(text) <= max_chars:
         return (text, False)
     if max_chars <= len("...(truncated)"):
         return (text[:max_chars], True)
+    if timed_out:
+        # What it printed last tells where it hangs; its first line says that it ran out of time.
+        start = text.partition("\n")[0] + "\n...(truncated)...\n"
+        if len(start) < max_chars:
+            return (start + text[len(start) - max_chars :].lstrip(), True)
     return (text[: max_chars - len("...(truncated)")].rstrip() + "...(truncated)", True)
 
 
@@ -2235,11 +2243,12 @@ def _run_verify_command_once(
             execution_context=getattr(cp, "execution_context", None),
         )
     except subprocess.TimeoutExpired as exc:
+        message = f"Command timed out after {timeout_s:g}s" + (
+            "; process cleanup pending" if getattr(exc, "cleanup_pending", False) else ""
+        )
+        printed = decode_command_output(exc.stdout) + decode_command_output(exc.stderr)
         return VerificationCommandExecution(
-            exit_code=124,
-            stdout="",
-            stderr=f"Command timed out after {timeout_s:g}s"
-            + ("; process cleanup pending" if getattr(exc, "cleanup_pending", False) else ""),
+            exit_code=124, stdout="", stderr=f"{message}\n{printed}" if printed else message
         )
     except CommandCancelledError as e:
         raise VerifyError(CANCELLED_VERIFICATION_MESSAGE) from e
@@ -2268,6 +2277,7 @@ def verify_run_result_to_payload(
         preview, was_truncated = _truncate_verify_output(
             item.output,
             max_chars=max(1, int(output_preview_chars)),
+            timed_out=item.exit_code == 124,
         )
         effective_command = item.effective_command or item.command
         failure_summary = None

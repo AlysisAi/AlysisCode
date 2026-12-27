@@ -343,8 +343,38 @@ def test_a_source_that_is_not_connected_is_refused_and_the_session_stays_put(
     del world.connected["chatgpt"]
     host = world.host()
     session_id = _open(host)["sessionId"]
-    assert _refused(_pick(host, session_id, value)) == ("notConnected", value.split("::")[0])
+    reply = _pick(host, session_id, value)
+    assert _refused(reply) == ("notConnected", value.split("::")[0])
     assert _runs_on(host.sessions[0]) == ("alysis", "small")
+
+
+@pytest.mark.parametrize(
+    ("profile", "pick", "kind"),
+    [
+        ("alysis", "auto", "plan"),
+        ("chatgpt", "chatgpt::c-1", "account"),
+        ("mine", "mine::vendor/m", "key"),
+    ],
+)
+def test_a_source_that_was_signed_out_says_how_it_is_connected_again(
+    world: _World, monkeypatch: pytest.MonkeyPatch, profile: str, pick: str, kind: str
+) -> None:
+    saved = AppConfig(model="vendor/m")
+    for one, provider in (("chatgpt", "openai"), ("mine", None)):
+        add_profile(
+            saved,
+            ProfileSpec(name=one, base_url="https://a.example.test/v1", auth_provider=provider),
+        )
+    monkeypatch.setattr("alysis_code.ai_sources.load_config", lambda: saved)
+    host = world.host()
+    session_id = _open(host)["sessionId"]
+    _pick(host, session_id, pick)
+    source = world.connected.pop(profile)
+
+    refused = _prompt(host, session_id)["error"]["data"]["alysis"]["aiSource"]
+    assert refused == {"reason": "notConnected", "name": source.name, "id": profile, "kind": kind}
+    refused = _pick(host, session_id, pick)["error"]["data"]["alysis"]["aiSource"]
+    assert (refused["id"], refused["kind"]) == (profile, kind)
 
 
 def test_a_source_removed_while_a_session_lives_is_never_used_again(world: _World) -> None:

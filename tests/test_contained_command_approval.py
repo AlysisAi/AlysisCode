@@ -130,6 +130,7 @@ def harness(tmp_path, monkeypatch):
         backend=_KEEP,
         yes=True,
         non_interactive=False,
+        cwd=None,
     ):
         if settings is not None:
             state["settings"] = settings
@@ -151,13 +152,17 @@ def harness(tmp_path, monkeypatch):
         params = {"cmd": command}
         if permissions is not None:
             params["permissions"] = permissions
+        if cwd is not None:
+            params["cwd"] = cwd
         try:
             tool.run(params)
         except (ApprovalDeclinedError, AgentRuntimeError) as caught:
             return caught
         return None
 
-    return SimpleNamespace(run=run, surface=surface, dispatched=dispatched, client=client)
+    return SimpleNamespace(
+        run=run, root=root, surface=surface, dispatched=dispatched, client=client
+    )
 
 
 def _runner_for(settings: ShellSandboxSettings) -> SeatbeltShellRunner:
@@ -296,6 +301,25 @@ def test_contained_command_in_review_mode_gets_the_ordinary_card(harness):
     assert "review mode" in card.reason
     assert not card.metadata.get("always_ask_person")
     assert card.allow_for_session_scope is not None
+
+
+@pytest.mark.parametrize(
+    ("command", "cwd"), [("git -C samples/plain status", None), ("git status", "samples/plain")]
+)
+def test_looking_with_git_gets_the_ordinary_card_only_in_a_planted_store(harness, command, cwd):
+    """Files that Git takes for a repository can name a program for it to start."""
+    for name in ("objects", "refs"):
+        (harness.root / "samples/plain" / name).mkdir(parents=True)
+    (harness.root / "samples/plain/HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+
+    assert harness.run("git status", mode="review") is None
+    assert harness.run("git status", mode="review", cwd="samples") is None
+    assert harness.dispatched == ["git status"] * 2 and not harness.surface.requests
+
+    assert isinstance(harness.run(command, mode="review", cwd=cwd), ApprovalDeclinedError)
+    assert len(harness.dispatched) == 2
+    (card,) = _person_cards(harness.surface)
+    assert card.command == command and "review mode" in card.reason
 
 
 @pytest.mark.parametrize(

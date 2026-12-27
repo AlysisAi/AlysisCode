@@ -2160,6 +2160,9 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
         self.provider_retry_settings = provider_retry_settings or ProviderRetrySettings()
         self._provider_sleep_fn = provider_sleep_fn
         self._provider_random_fn = provider_random_fn
+        # Shared with the copies made of this client, so all of them learn of a cut-off reply
+        # (output_limit.expected_output).
+        self._full_output_models: set[str] = set()
         self.prompt_cache_policy_metadata = (
             copy.deepcopy(dict(prompt_cache_policy_metadata))
             if isinstance(prompt_cache_policy_metadata, Mapping)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -167,3 +168,48 @@ def test_catalog_availability_matches_real_session(
                 validate_skill_invocation(session, selection)
     finally:
         session.close()
+
+
+def test_switch_for_one_project_is_kept_by_whoever_owns_the_skill(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    empty_home: Path,
+) -> None:
+    user_cfg = tmp_path / "usercfg"
+    monkeypatch.setattr("alysis_code.skills.paths.canonical_user_config_dir", lambda: user_cfg)
+    monkeypatch.setattr("alysis_code.skills.discovery.canonical_user_config_dir", lambda: user_cfg)
+    workspace = tmp_path / "workspace"
+    for root, name in ((user_cfg / "skills", "deploy"), (workspace / ".alysis_skills", "δοκιμή")):
+        bundle = root / f"bundle-{len(name)}"
+        bundle.mkdir(parents=True)
+        (bundle / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: Steps to follow\n---\nFollow the steps.\n",
+            encoding="utf-8",
+        )
+    cfg = AppConfig(model="test-model", web_search_mode="off", bundled_skills_enabled=False)
+    monkeypatch.setattr(management_settings, "load_config", lambda: cfg)
+    params = {"workspace": str(workspace)}
+
+    for name in ("deploy", "δοκιμή"):
+        result = management_protocol.handle_management_method(
+            "skill.disable",
+            {**params, "workspace_trusted": True, "name": name, "project": True},
+            request_id=name,
+        )
+        assert (result["scope"], result["enabled"], result["changed"]) == ("project", False, True)
+
+    listed = management_protocol.handle_management_method("skill.list", params, request_id="list")
+    switches = {
+        entry["name"]: (entry["enabled"], entry["disabled_by"]) for entry in listed["skills"]
+    }
+    assert switches == {"deploy": (False, "project"), "δοκιμή": (False, "project")}
+    # The project's list keeps its own skill, the person's settings keep theirs.
+    project_list = json.loads((workspace / ".alysis" / "skills.json").read_text(encoding="utf-8"))
+    assert project_list["disabled_names"] == ["δοκιμή"]
+    stored = json.loads((user_cfg / "skills-by-project.json").read_text(encoding="utf-8"))
+    assert stored["projects"] == {
+        os.path.normcase(str(workspace.resolve())): {
+            "disabled_names": ["deploy"],
+            "enabled_names": [],
+        }
+    }

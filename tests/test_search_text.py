@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import sys
+import time
 import unicodedata
 
 import pytest
@@ -79,6 +80,37 @@ def test_a_search_that_runs_out_of_time_keeps_what_it_found(tmp_path, backend, m
     assert out["timed_out"] and out["truncated"]
 
 
+def test_a_very_long_line_does_not_keep_a_search_past_its_time(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(search_mod, "_rg_available", lambda: False)
+    monkeypatch.setattr(search_mod, "_SEARCH_RG_TIMEOUT_S", 0.5)
+    (tmp_path / "data.json").write_text('{"name":"abc def","id":1},' * 40_000, encoding="utf-8")
+    started = time.monotonic()
+    with pytest.raises(search_mod.SearchError, match="timed out"):
+        search_mod.search_rg(root=tmp_path, pattern='"name".*"version"')
+    assert time.monotonic() - started < 5
+
+
+@pytest.mark.parametrize(
+    ("pattern", "found"),
+    [
+        (r"Needle \w{2,3}$", True),
+        (r"needle", False),
+        (r"\$\{i\} Needle", True),
+        (r"\${i} Needle", True),
+        (r"\${e} Needle", False),
+        (r"[{}] Needle", True),
+    ],
+)
+def test_a_pattern_means_the_same_on_a_very_long_line(
+    tmp_path, monkeypatch, pattern, found
+) -> None:
+    monkeypatch.setattr(search_mod, "_rg_available", lambda: False)
+    for name, before in (("short.txt", ""), ("long.txt", "αβ " * 10_000)):
+        (tmp_path / name).write_text(f"{before}${{i}} Needle end", encoding="utf-8")
+    out = search_mod.search_rg(root=tmp_path, pattern=pattern, case_sensitive=True)
+    assert len(out["matches"]) == (2 if found else 0)
+
+
 def test_a_match_near_the_end_of_a_big_file_is_found_with_its_context(tmp_path, backend) -> None:
     lines = [f"γραμμή {number}" for number in range(1, 80_001)]
     lines[70_000] = "τιμή NEEDLE"
@@ -117,3 +149,39 @@ def test_a_word_is_found_however_its_accents_are_stored(
     pattern = unicodedata.normalize(asked, word)
     out = search_mod.search_rg(root=tmp_path, pattern=pattern, literal=literal)
     assert len(out["matches"]) == 1 and out["pattern"] == pattern
+
+
+@pytest.mark.parametrize("ending", ["\n", "\r\n"])
+def test_the_end_of_a_line_is_found_whatever_ends_it(tmp_path, backend, ending) -> None:
+    (tmp_path / "a.txt").write_bytes(ending.join(["Σύνολο;", "Σύνολο; 3", "", ""]).encode())
+    out = search_mod.search_rg(root=tmp_path, pattern="λο;$|^$")
+    assert [(match["line"], match["text"]) for match in out["matches"]] == [(1, "Σύνολο;"), (3, "")]
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="needs ripgrep")
+@pytest.mark.parametrize(
+    "pattern",
+    [r"Σύν[^\r\n]*$", r"C:\\reports|λο;$", r"\xDf|λο;$", r"[^\]\r]λο;$", r"[^[:space:]\r]$"],
+)
+def test_a_pattern_that_only_looks_like_a_line_ending_finds_the_end_of_a_line(
+    tmp_path, monkeypatch, pattern
+) -> None:
+    monkeypatch.setattr(search_mod, "_rg_available", lambda: True)
+    (tmp_path / "windows.txt").write_bytes("Σύνολο;\r\n".encode())
+    (tmp_path / "unix.txt").write_bytes("Σύνολο;\n".encode())
+    out = search_mod.search_rg(root=tmp_path, pattern=pattern)
+    assert sorted(match["path"] for match in out["matches"]) == ["unix.txt", "windows.txt"]
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="needs ripgrep")
+@pytest.mark.parametrize(
+    "pattern", [r"\r$", "\r", r"\x0D$", r"λο;\r", r"\x{D}", r"\u000d", r"[;\r]\r"]
+)
+def test_ripgrep_still_finds_the_windows_line_endings_themselves(
+    tmp_path, monkeypatch, pattern
+) -> None:
+    monkeypatch.setattr(search_mod, "_rg_available", lambda: True)
+    (tmp_path / "windows.txt").write_bytes("Σύνολο;\r\n".encode())
+    (tmp_path / "unix.txt").write_bytes("Σύνολο;\n".encode())
+    out = search_mod.search_rg(root=tmp_path, pattern=pattern)
+    assert [match["path"] for match in out["matches"]] == ["windows.txt"]

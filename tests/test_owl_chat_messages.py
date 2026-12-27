@@ -101,8 +101,6 @@ def test_silent_turn_always_has_one_final_message(status):
         '```json\n{"toolCallId":"private"}\n```',
         "send_owl_message",
         "DEBUG: private",
-        r"C:\Users\me\private",
-        "/home/me/private",
         "e1f1ae56-5a39-41aa-916f-268137328ad1",
     ],
 )
@@ -123,6 +121,79 @@ def test_chat_keeps_private_data_out_of_every_bubble(unsafe):
     assert not stream.acked
     assert len([e for e in events if e.get("kind") == "final"]) == 1
     assert events[-1]["type"] != "turn.done"
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+@pytest.mark.parametrize("guarded", [True, False])
+@pytest.mark.parametrize(
+    ("answer", "shown"),
+    [
+        (
+            "Setz das in die Datei:\n\n```\nDATABASE_URL=postgres://app:geheim@localhost:5432/app\n```\n\n"
+            "Dann starte neu.",
+            "Setz das in die Datei:\n\n```\nDATABASE_URL=postgres://app:<redacted>@localhost:5432/app\n"
+            "```\n\nDann starte neu.",
+        ),
+        (
+            f"Το κλειδί σου είναι ghp_{'a1' * 18}, κράτα το.",
+            "Το κλειδί σου είναι <redacted>, κράτα το.",
+        ),
+    ],
+)
+def test_an_answer_that_holds_a_key_or_a_password_is_shown_without_it(
+    answer, shown, guarded, stopped
+):
+    events = []
+    stream = OwlTurnStream(
+        ("test-turn", "owl"), lambda u: events.append(u["event"]), guarded=guarded
+    )
+    stream.answer_chunk(answer)
+    if stopped:
+        stream.freeze_reply(answer if guarded else "")
+    else:
+        stream.finish("completed", {})
+        assert events[-1]["type"] == "turn.done"
+    assert "".join(e["text"] for e in events if e["type"] == "message.delta") == shown
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "Έγραψα το /workspace/δεύτερο.txt.",
+        "The program is at ~/.local/bin/hello-owl, and the notes in ../notes/today.md.",
+        r"El archivo está en C:\Users\ana\informe.docx.",
+        "报告在 “/home/owl/报告/六月.pdf”。",
+        "Run_12 failed because read_file has no path; step-3 is fine.",
+        "ERROR: disk full\nThat line in your log means the disk has no room left.",
+        "Your new id: e1f1ae56-5a39-41aa-916f-268137328ad1",
+        "Owl mail lives at owls.alysis.ai, so write to me there.",
+        "HTTP 404: η σελίδα δεν υπάρχει πια.",
+        'Αυτό επιστρέφει:\n\n```json\n{"sessionId": "παράδειγμα", "days": 3}\n```',
+    ],
+)
+def test_an_answer_that_names_a_place_or_a_step_is_shown_whole(answer):
+    events = []
+    stream = OwlTurnStream(
+        ("test-turn", "owl"),
+        lambda u: events.append(u["event"]),
+        guarded=True,
+        chat_messages=True,
+        requires_opening=True,
+    )
+    stream.answer_chunk(answer)
+    stream.finish("completed", {})
+    assert [e["text"] for e in events if e.get("kind") == "final"] == [answer]
+    assert events[-1]["type"] == "turn.done"
+    # A note is one short line beside the work: it names no place and no step.
+    noted = len(events)
+    OwlTurnStream(
+        ("next-turn", "owl"),
+        lambda u: events.append(u["event"]),
+        guarded=True,
+        chat_messages=True,
+        requires_opening=True,
+    ).progress_note({"kind": "ack", "text": answer})
+    assert answer not in repr(events[noted:])
 
 
 @pytest.mark.parametrize("then", ["looks_up", "answers_anyway"])

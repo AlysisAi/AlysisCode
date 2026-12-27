@@ -42,6 +42,33 @@ MODIFIERS = frozenset(
         0xFE03,  # ISO_Level3_Shift (AltGr)
     }
 )
+SHIFT_L = 0xFFE1
+SHIFTS = frozenset({0xFFE1, 0xFFE2})
+ALTGR = 0xFE03
+# Held with a key to press a combination, as opposed to typing a character: Control, Meta, Alt
+# and Super.
+COMBINING = frozenset({0xFFE3, 0xFFE4, 0xFFE7, 0xFFE8, 0xFFE9, 0xFFEA, 0xFFEB, 0xFFEC})
+# The letters X11 itself pairs as capital and small (Xlib's XConvertCase), by their own keysym
+# numbers: Latin-1 to Latin-4, Cyrillic, Greek and Latin-9. An X server pairs them the same way:
+# a key that carries one of these alone types the small letter, and the capital with Shift.
+CAPITALS = (
+    (0x41, 0x5A), (0xC0, 0xD6), (0xD8, 0xDE),
+    (0x1A1, 0x1A1), (0x1A3, 0x1A6), (0x1A9, 0x1AC), (0x1AE, 0x1AF), (0x1C0, 0x1DE),
+    (0x2A1, 0x2A6), (0x2AB, 0x2AC), (0x2C5, 0x2DE),
+    (0x3A3, 0x3AC), (0x3BD, 0x3BD), (0x3C0, 0x3DE),
+    (0x6B1, 0x6BF), (0x6E0, 0x6FF),
+    (0x7A1, 0x7AB), (0x7C1, 0x7D9),
+    (0x13BC, 0x13BC), (0x13BE, 0x13BE),
+)  # fmt: skip
+SMALLS = (
+    (0x61, 0x7A), (0xB5, 0xB5), (0xDF, 0xF6), (0xF8, 0xFF),
+    (0x1B1, 0x1B1), (0x1B3, 0x1B6), (0x1B9, 0x1BC), (0x1BE, 0x1BF), (0x1E0, 0x1FE),
+    (0x2B1, 0x2B6), (0x2BB, 0x2BC), (0x2E5, 0x2FE),
+    (0x3B3, 0x3BC), (0x3BF, 0x3BF), (0x3E0, 0x3FE),
+    (0x6A1, 0x6AF), (0x6C0, 0x6DF),
+    (0x7B1, 0x7B5), (0x7B7, 0x7B9), (0x7BB, 0x7BB), (0x7E1, 0x7F9),
+    (0x13BD, 0x13BD),
+)  # fmt: skip
 
 
 def accept_key(key: str) -> str:
@@ -135,6 +162,49 @@ class WebSocket:
 def keysym_name(keysym: int) -> str:
     """A key as X11 reads it by name: every keysym has the hexadecimal form."""
     return f"0x{keysym:x}"
+
+
+def prints(keysym: int) -> bool:
+    """Whether a keysym is a character that shows (not a space, a function key or a modifier):
+    the keysym sets below the function keys, and the Unicode keysyms."""
+    return 0x21 <= keysym <= 0x7E or 0xA1 <= keysym < 0xFD00 or 0x01000100 <= keysym <= 0x0110FFFF
+
+
+def letter_case(keysym: int) -> str | None:
+    """Whether a letter that has both forms is the "capital" or the "small" one; None for any
+    other key."""
+    if keysym >= 0x01000100:
+        letter = chr(keysym - 0x01000000)
+        if letter.lower() != letter:
+            return "capital"
+        return "small" if letter.upper() != letter else None
+    if any(first <= keysym <= last for first, last in CAPITALS):
+        return "capital"
+    return "small" if any(first <= keysym <= last for first, last in SMALLS) else None
+
+
+def held_with(keysym: int, held: list[int]) -> list[int]:
+    """The modifiers to hold in the computer with a key the viewer sent while ``held`` were down.
+
+    For a character, the viewer sends what the person's own keyboard layout made of the key with
+    the Shift or AltGr they hold. Held again in the computer, those would choose another character
+    of its layout (a German Shift+7 is "/", and Shift with "/" on the computer's layout is "?").
+    So AltGr never goes with a character, and Shift goes with it only where the character needs
+    it: for a capital letter, which a key that carries it alone types only with Shift. The
+    computer's input presses whatever else its own layout needs for the character. A letter in
+    a combination (with Control, Alt, Meta or Super) keeps Shift as the person holds it, and so
+    does every key that is not a character that shows (Tab, the arrows, the space bar).
+    """
+    if not prints(keysym):
+        return held
+    case = letter_case(keysym)
+    shift = next((key for key in held if key in SHIFTS), None)
+    if case is not None and any(key in COMBINING for key in held):
+        wanted = shift
+    else:
+        wanted = (shift or SHIFT_L) if case == "capital" else None
+    kept = [key for key in held if key not in SHIFTS and key != ALTGR]
+    return kept if wanted is None else [*kept, wanted]
 
 
 class RfbClient:
@@ -231,7 +301,7 @@ class RfbClient:
             return
         if not down or not 0 < keysym <= 0x1FFFFFFF:
             return
-        held = [keysym_name(key) for key in self.modifiers][-3:]
+        held = [keysym_name(key) for key in held_with(keysym, self.modifiers)][-3:]
         events.append({"kind": "key", "keys": [*held, keysym_name(keysym)]})
 
     def _pointer(self, mask: int, x: int, y: int, events: list[dict]) -> None:

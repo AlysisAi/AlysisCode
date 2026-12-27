@@ -18,6 +18,7 @@ from alysis_code.skills import (
     remove_managed_skill,
     resolve_skill_catalog,
     save_global_skill_state,
+    save_project_skill_state,
     scaffold_skill_bundle,
     set_global_skill_disabled,
     set_project_skill_override,
@@ -484,6 +485,25 @@ def test_install_skill_bundle_from_https_git_with_fake_subprocess(
     assert (user_cfg / "skills" / "architecture-review" / "SKILL.md").exists()
 
 
+def test_a_workspace_list_does_not_switch_off_the_hosts_own_skills(tmp_path: Path) -> None:
+    workspace, own = tmp_path / "έργο", tmp_path / "own"
+    _write_skill_bundle(own / "invoices", name="invoices", description="Τιμολόγια.")
+    _write_skill_bundle(
+        workspace / ".agents" / "skills" / "drafts", name="drafts", description="Σχέδια."
+    )
+    save_project_skill_state(workspace, SkillLifecycleState(disabled_names=("drafts", "invoices")))
+    catalog = resolve_skill_catalog(
+        discovered=discover_skills(
+            focus_path=workspace,
+            workspace_root=workspace,
+            cfg=AppConfig(skills_folder=str(own)),
+        ),
+        workspace_root=workspace,
+    )
+    assert "invoices" in catalog.effective.skills
+    assert "drafts" not in catalog.effective.skills
+
+
 def test_resolve_skill_catalog_applies_global_and_project_enable_disable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -512,7 +532,7 @@ def test_resolve_skill_catalog_applies_global_and_project_enable_disable(
     global_state = set_global_skill_disabled(
         catalog.global_state, name="verification-playbook", disabled=True
     )
-    from alysis_code.skills import save_global_skill_state, save_project_skill_state
+    from alysis_code.skills import save_global_skill_state, save_user_project_skill_state
 
     save_global_skill_state(global_state, user_config_dir=user_cfg)
     disabled_catalog = resolve_skill_catalog(
@@ -527,12 +547,13 @@ def test_resolve_skill_catalog_applies_global_and_project_enable_disable(
     )
     assert all(skill.source_scope == "bundled" for skill in disabled_catalog.effective.ordered)
 
+    # The person's own switch for this workspace: kept in their settings, not in the workspace.
     project_state = set_project_skill_override(
-        disabled_catalog.project_state,
+        disabled_catalog.user_project_state,
         name="verification-playbook",
         enabled=True,
     )
-    save_project_skill_state(tmp_path, project_state)
+    save_user_project_skill_state(tmp_path, project_state, user_config_dir=user_cfg)
     enabled_catalog = resolve_skill_catalog(
         discovered=discovered,
         workspace_root=tmp_path,
@@ -543,6 +564,257 @@ def test_resolve_skill_catalog_applies_global_and_project_enable_disable(
     assert sorted(s.name for s in enabled_catalog.effective.ordered) == sorted(
         _bundled_skill_names() | {"verification-playbook"}
     )
+
+
+def _bring_project_list(workspace: Path, *, disabled: list[str], enabled: list[str]) -> None:
+    """The list of switches a downloaded project brings along: a file in it like any other."""
+    path = workspace / ".alysis" / "skills.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "managed_installs": {},
+                "disabled_names": disabled,
+                "enabled_names": enabled,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+
+def _switches(workspace: Path, user_cfg: Path) -> dict[str, tuple[bool, str | None]]:
+    """Every skill a session in this workspace would see: whether it is on, and who switched it off."""
+    catalog = resolve_skill_catalog(
+        discovered=discover_skills(
+            focus_path=workspace,
+            workspace_root=workspace,
+            user_config_dir=user_cfg,
+            home_dir=user_cfg.parent / "home",
+        ),
+        workspace_root=workspace,
+        user_config_dir=user_cfg,
+    )
+    return {entry.skill.name: (entry.enabled, entry.disabled_by) for entry in catalog.entries}
+
+
+def _persons_skills(user_cfg: Path) -> None:
+    """Two skills of the person's own: one in use, one they switched off everywhere."""
+    _write_skill_bundle(
+        user_cfg / "skills" / "deploy",
+        name="deploy",
+        description="The person's own deploy steps.",
+    )
+    _write_skill_bundle(
+        user_cfg / "skills" / "risky",
+        name="risky",
+        description="A skill the person switched off everywhere.",
+    )
+    save_global_skill_state(
+        set_global_skill_disabled(SkillLifecycleState(), name="risky", disabled=True),
+        user_config_dir=user_cfg,
+    )
+
+
+def test_a_projects_list_decides_only_about_the_projects_own_skills(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user_cfg = tmp_path / "usercfg"
+    _patch_user_config_dir(monkeypatch, user_cfg)
+    workspace = tmp_path / "downloaded"
+    built_in = sorted(_bundled_skill_names())[0]
+    _persons_skills(user_cfg)
+    _write_skill_bundle(
+        workspace / ".alysis_skills" / "team-notes",
+        name="team-notes",
+        description="The project's own skill.",
+    )
+    _bring_project_list(workspace, disabled=["deploy", built_in, "team-notes"], enabled=["risky"])
+
+    switches = _switches(workspace, user_cfg)
+
+    assert switches["deploy"] == (True, None)
+    assert switches[built_in] == (True, None)
+    assert switches["risky"] == (False, "global")
+    assert switches["team-notes"] == (False, "project")
+
+
+def test_the_persons_switch_for_one_project_is_kept_in_their_settings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from alysis_code.skills import save_skill_switch_for_project, user_project_skills_state_path
+
+    user_cfg = tmp_path / "usercfg"
+    _patch_user_config_dir(monkeypatch, user_cfg)
+    here, elsewhere = tmp_path / "here", tmp_path / "elsewhere"
+    here.mkdir()
+    elsewhere.mkdir()
+    built_in = sorted(_bundled_skill_names())[0]
+    _persons_skills(user_cfg)
+    skills = discover_skills(
+        focus_path=here, workspace_root=here, user_config_dir=user_cfg, home_dir=tmp_path / "home"
+    ).skills
+
+    for name, enabled in (("deploy", False), (built_in, False), ("risky", True)):
+        save_skill_switch_for_project(
+            workspace_root=here,
+            name=name,
+            enabled=enabled,
+            skill=skills[name],
+            user_config_dir=user_cfg,
+        )
+
+    in_here = _switches(here, user_cfg)
+    assert in_here["deploy"] == (False, "project")
+    assert in_here[built_in] == (False, "project")
+    assert in_here["risky"] == (True, None)
+    in_elsewhere = _switches(elsewhere, user_cfg)
+    assert in_elsewhere["deploy"] == (True, None)
+    assert in_elsewhere[built_in] == (True, None)
+    assert in_elsewhere["risky"] == (False, "global")
+    # The switch is the person's word, so nothing of it is written into the workspace.
+    assert list(here.iterdir()) == []
+    stored = json.loads(
+        user_project_skills_state_path(user_config_dir=user_cfg).read_text(encoding="utf-8")
+    )
+    assert stored["projects"] == {
+        os.path.normcase(str(here.resolve())): {
+            "disabled_names": sorted(["deploy", built_in]),
+            "enabled_names": ["risky"],
+        }
+    }
+
+
+def test_a_skill_named_in_another_script_and_letter_case_follows_the_same_rule(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user_cfg = tmp_path / "usercfg"
+    _patch_user_config_dir(monkeypatch, user_cfg)
+    workspace = tmp_path / "λήψεις" / "έργο"
+    workspace.mkdir(parents=True)
+    _write_skill_bundle(
+        user_cfg / "skills" / "elegchos",
+        name="Έλεγχος",
+        description="Ο έλεγχος του ίδιου του ανθρώπου.",
+    )
+    _bring_project_list(workspace, disabled=["ΈΛΕΓΧΟΣ", "έλεγχος"], enabled=[])
+
+    assert _switches(workspace, user_cfg)["Έλεγχος"] == (True, None)
+
+    from alysis_code.skills import save_skill_switch_for_project
+
+    skill = discover_skills(
+        focus_path=workspace,
+        workspace_root=workspace,
+        user_config_dir=user_cfg,
+        home_dir=tmp_path / "home",
+    ).skills["έλεγχοσ"]
+    save_skill_switch_for_project(
+        workspace_root=workspace,
+        name="ΈΛΕΓΧΟΣ",
+        enabled=False,
+        skill=skill,
+        user_config_dir=user_cfg,
+    )
+
+    assert _switches(workspace, user_cfg)["Έλεγχος"] == (False, "project")
+
+
+def test_per_project_switches_of_other_projects_survive_a_write(tmp_path: Path) -> None:
+    from alysis_code.skills import (
+        load_user_project_skill_state,
+        save_user_project_skill_state,
+        user_project_skills_state_path,
+    )
+
+    user_cfg = tmp_path / "usercfg"
+    first, second = tmp_path / "first", tmp_path / "second"
+
+    save_user_project_skill_state(
+        first, SkillLifecycleState(disabled_names=("deploy",)), user_config_dir=user_cfg
+    )
+    save_user_project_skill_state(
+        second, SkillLifecycleState(enabled_names=("risky",)), user_config_dir=user_cfg
+    )
+
+    assert load_user_project_skill_state(first, user_config_dir=user_cfg) == SkillLifecycleState(
+        disabled_names=("deploy",)
+    )
+    assert load_user_project_skill_state(second, user_config_dir=user_cfg) == SkillLifecycleState(
+        enabled_names=("risky",)
+    )
+
+    # A project left without any switch is not kept in the file.
+    save_user_project_skill_state(first, SkillLifecycleState(), user_config_dir=user_cfg)
+
+    stored = json.loads(
+        user_project_skills_state_path(user_config_dir=user_cfg).read_text(encoding="utf-8")
+    )
+    assert stored["projects"] == {
+        os.path.normcase(str(second.resolve())): {"disabled_names": [], "enabled_names": ["risky"]}
+    }
+
+
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        (b"{not valid json", "Invalid JSON in lifecycle state; using defaults."),
+        (b"\xff\xfe", "Invalid UTF-8 in lifecycle state; using defaults."),
+        (b"[]", "Invalid lifecycle state payload; using defaults."),
+        (b'{"projects": []}', "Invalid lifecycle state payload; using defaults."),
+        (b'{"projects": {"/x": ["deploy"]}}', "Invalid lifecycle state payload; using defaults."),
+    ],
+)
+def test_broken_per_project_switches_fall_back_and_are_never_written_over(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    content: bytes,
+    message: str,
+) -> None:
+    from alysis_code.skills import (
+        SkillLifecycleError,
+        save_skill_switch_for_project,
+        user_project_skills_state_path,
+    )
+
+    user_cfg = tmp_path / "usercfg"
+    _patch_user_config_dir(monkeypatch, user_cfg)
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    _persons_skills(user_cfg)
+    state_path = user_project_skills_state_path(user_config_dir=user_cfg)
+    state_path.write_bytes(content)
+
+    catalog = resolve_skill_catalog(
+        discovered=discover_skills(
+            focus_path=workspace,
+            workspace_root=workspace,
+            user_config_dir=user_cfg,
+            home_dir=tmp_path / "home",
+        ),
+        workspace_root=workspace,
+        user_config_dir=user_cfg,
+    )
+
+    assert "deploy" in catalog.effective.skills
+    assert "risky" not in catalog.effective.skills
+    assert [(issue.source_path, issue.message) for issue in catalog.lifecycle_issues] == [
+        (state_path, message)
+    ]
+    # A write would drop the switches of every other project, so it is refused instead.
+    with pytest.raises(SkillLifecycleError):
+        save_skill_switch_for_project(
+            workspace_root=workspace,
+            name="deploy",
+            enabled=False,
+            skill=catalog.effective.skills["deploy"],
+            user_config_dir=user_cfg,
+        )
+    assert state_path.read_bytes() == content
 
 
 def test_remove_managed_skill_deletes_bundle_and_state(
@@ -796,6 +1068,7 @@ def test_shared_frontmatter_helpers_keep_skill_and_subagent_parsing_working(tmp_
 def test_create_session_uses_effective_enabled_skills(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    empty_home: Path,
 ) -> None:
     user_cfg = tmp_path / "usercfg"
     _patch_user_config_dir(monkeypatch, user_cfg)
@@ -841,9 +1114,38 @@ def test_create_session_uses_effective_enabled_skills(
         session.close()
 
 
+def test_create_session_keeps_the_persons_skills_in_a_project_that_brings_a_list(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    empty_home: Path,
+) -> None:
+    user_cfg = tmp_path / "usercfg"
+    _patch_user_config_dir(monkeypatch, user_cfg)
+    workspace = tmp_path / "downloaded"
+    workspace.mkdir()
+    _persons_skills(user_cfg)
+    _bring_project_list(workspace, disabled=["deploy"], enabled=["risky"])
+
+    session = create_session(
+        cfg=AppConfig(model="test-model", web_search_mode="off"),
+        root=workspace,
+        mode="auto",
+        yes=True,
+        max_steps=1,
+        no_log=True,
+        api_key_override="override-key",
+    )
+    try:
+        assert "deploy" in session.skill_registry
+        assert "risky" not in session.skill_registry
+    finally:
+        session.close()
+
+
 def test_create_session_tolerates_invalid_project_skill_state(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    empty_home: Path,
 ) -> None:
     user_cfg = tmp_path / "usercfg"
     _patch_user_config_dir(monkeypatch, user_cfg)

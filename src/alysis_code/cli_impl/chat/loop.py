@@ -1036,6 +1036,7 @@ def _apply_config_menu_changes_to_session(*, session: Any, cfg: AppConfig) -> No
 
 
 def _apply_config_menu_changes_to_session_mutating(*, session: Any, cfg: AppConfig) -> None:
+    from ...account_images import session_image_generation
     from ...agent.prompt_context import refresh_session_prompt_guidance
     from ...config import (
         ConfigError,
@@ -1089,6 +1090,9 @@ def _apply_config_menu_changes_to_session_mutating(*, session: Any, cfg: AppConf
     if permission_mode is not None:
         # Reloaded settings say nothing about the mode this chat is in.
         session.cfg = cfg_for_permission_mode(session.cfg, permission_mode)
+    if session.cfg.image_generation.key_from == "settings":
+        # Saved settings don't name the account's image service: found as when the chat opened.
+        session.cfg.image_generation = session_image_generation(session.cfg)
     # Deprecated no-op field: kept in step with config for observability only.
     session.routing_mode = str(getattr(cfg, "routing_mode", "auto") or "auto")
     fixed_step_override = getattr(session, "chat_turn_fixed_override", None)

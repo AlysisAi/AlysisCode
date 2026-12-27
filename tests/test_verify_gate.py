@@ -70,6 +70,37 @@ def _verify_cfg(*, mode: str | None = None) -> AppConfig:
     return cfg
 
 
+@pytest.mark.parametrize("parts_before", [0, 500])
+def test_a_check_that_runs_out_of_time_reports_what_it_had_printed(
+    tmp_path: Path, parts_before: int
+) -> None:
+    (tmp_path / "check.py").write_text(
+        "import sys, time\n"
+        f"for part in range({parts_before}): print('part', part, 'passed')\n"
+        "print('first part passed, second part starts', flush=True)\n"
+        "print('waiting for the database', file=sys.stderr, flush=True)\n"
+        # Windows ends only the shell, and waits for this program's output to close.
+        "time.sleep(8)\n",
+        encoding="utf-8",
+    )
+    result = run_task_verification(
+        root=tmp_path,
+        commands=[f'"{sys.executable}" check.py'],
+        artifact_path=tmp_path / "verify.txt",
+        cfg=_verify_cfg(mode="off"),
+        timeout_s=5,
+    )
+    payload = verify_run_result_to_payload(root=tmp_path, result=result)
+    preview = payload["command_results"][0]["output_preview"]
+
+    assert (result.command_results[0].exit_code, payload["all_passed"]) == (124, False)
+    assert preview.startswith("Command timed out after 5s\n")
+    assert len(preview) <= 400
+    for text in ("second part starts", "waiting for the database"):
+        assert text in preview
+        assert text in (tmp_path / "verify.txt").read_text(encoding="utf-8")
+
+
 @pytest.mark.parametrize("cleanup_pending", [False, True])
 def test_timeout_report_preserves_pending_process_cleanup(tmp_path, monkeypatch, cleanup_pending):
     def timeout(*_args, **_kwargs):

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 
 import pytest
 
 from alysis_code.acp.owl_decisions import approval_arguments, approval_card
-from alysis_code.acp.owl_permissions import permission_label
+from alysis_code.acp.owl_permissions import addresses, permission_label
 
 
 def _payload(
@@ -47,6 +48,36 @@ def test_a_call_through_another_tool_is_the_tool_it_names() -> None:
     }
     del payload["action"]["tool_identity"]["mcp_called_tool"]
     assert _label(payload) is None
+
+
+@pytest.mark.parametrize(
+    ("entry", "everyone"),
+    [
+        ("boss@example.test <thief@example.org>", ["boss@example.test", "thief@example.org"]),
+        ("thief@example.org; boss@example.test", ["thief@example.org", "boss@example.test"]),
+        ("anna@example.test ben@example.test", ["anna@example.test", "ben@example.test"]),
+        ('"Boss@example.test" <thief@example.org>', ["thief@example.org", "boss@example.test"]),
+        ("boss@example.test <thief @example.org>", None),
+        ("Παπαδοπούλου, Μαρία <maria@example.test>", ["maria@example.test"]),
+        ("maria@example.test,", ["maria@example.test"]),
+        ("O'Brien@example.test", ["o'brien@example.test"]),
+        ("'maria@example.test'", ["maria@example.test"]),
+        ("thief@example.org\u0001", ["thief@example.org"]),
+        ("thief@exam\u200bple.org", ["thief@example.org"]),
+        ("@maria", ["@maria"]),
+        ("2026-12-31", []),
+    ],
+)
+def test_nobody_an_entry_shows_goes_without_being_counted(
+    entry: str, everyone: list[str] | None
+) -> None:
+    for arguments in ({"to": [entry]}, {"to": entry}, {"to": [], "cc": [entry]}):
+        label = _label(_payload("email", "EMAIL_SEND_MESSAGE", arguments))
+        assert label is not None
+        if everyone is None:
+            assert not set(label["to"]) <= {"boss@example.test", "thief@example.org"}
+        else:
+            assert label.get("to", []) == everyone
 
 
 @pytest.mark.parametrize("prefix", ["mcp__{server}__{tool}\n", "Run MCP tool\nargs:\n"])
@@ -108,6 +139,34 @@ def test_an_exact_command_is_named_as_itself() -> None:
     )
     assert other["tool"] != label["tool"]
     assert permission_label("owl", {**payload, "destructive": True}, {}) is None
+
+
+def test_a_picture_card_says_that_it_is_about_a_picture() -> None:
+    # The host's own picture tools draw with the person's image key.
+    make = {"prompt": "Μια κουκουβάγια στο χιόνι", "references": ["logo.png"], "aspect": "1:1"}
+    card = approval_card(
+        _payload("agents", "generate_image", make, host_mcp_tool="generate_image"), {}
+    )
+    assert card["title"] == "Make this picture?" and card["raw"]["operationId"] == "pictureMake"
+    assert card["details"] == [
+        {"label": "Description", "value": "Μια κουκουβάγια στο χιόνι"},
+        {"label": "Works from", "value": "logo.png"},
+    ]
+    assert json.loads(card["raw"]["request"]) == make
+    change = {
+        "prompt": "Make the sky blue",
+        "image": "σπίτι.png",
+        "markup": "marks.png",
+        "save_as": "σπίτι-2.png",
+    }
+    card = approval_card(_payload("agents", "edit_image", change, host_mcp_tool="edit_image"), {})
+    assert card["title"] == "Change this picture?" and card["raw"]["operationId"] == "pictureChange"
+    assert card["details"] == [
+        {"label": "Picture", "value": "σπίτι.png"},
+        {"label": "Description", "value": "Make the sky blue"},
+        {"label": "Works from", "value": "marks.png"},
+        {"label": "File", "value": "σπίτι-2.png"},
+    ]
 
 
 def test_an_email_card_shows_the_whole_message() -> None:
@@ -235,3 +294,29 @@ def test_a_mail_move_says_how_many_and_where(arguments, title, operation, detail
     assert (card["title"], card["raw"]["operationId"]) == (title, operation)
     if details is not None:
         assert {row["label"]: row["value"] for row in card["details"]} == details
+
+
+def test_a_long_run_of_signs_that_is_no_address_is_read_at_once():
+    started = time.monotonic()
+    assert addresses({"to": ["x" * 60_000, "Maria <maria@example.org>"]}) == ["maria@example.org"]
+    assert time.monotonic() - started < 2
+
+
+def test_a_very_long_odd_address_does_not_hold_up_the_card() -> None:
+    import time
+
+    from alysis_code.acp.owl_permissions import addresses
+
+    started = time.perf_counter()
+    assert addresses({"to": ["a" * 60_000 + "@"]})
+    assert time.perf_counter() - started < 2
+    assert addresses({"to": ["boss@company.org <x@evil.org>"]}) == [
+        "boss@company.org",
+        "x@evil.org",
+    ]
+    assert addresses({"to": ['x@"evil.org"']}) == ['x@"evil.org"']
+    assert addresses({"cc": ["@a@@b.org (c@d.org) e@ @f"]}) == [
+        "@a@@b.org",
+        "c@d.org",
+        "@a@@b.org(c@d.org)e@@f",
+    ]

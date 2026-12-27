@@ -741,6 +741,43 @@ def test_formulas_the_check_cannot_take_are_not_called_wrong(tmp_path, monkeypat
     assert "keep the formulas" in check["detail"]
 
 
+@pytest.mark.parametrize("saved_by_its_program", [True, False])
+def test_a_function_the_calculator_does_not_know_is_no_failed_check(
+    tmp_path, real_calculator, saved_by_its_program
+):
+    path = tmp_path / "τιμές.xlsx"
+    with xlsxwriter.Workbook(path) as book:
+        sheet = book.add_worksheet()
+        sheet.write("A1", 5)
+        sheet.write_formula("B1", "=_xlfn.FUTUREFUNCTION(A1)", None, 41)
+    if saved_by_its_program:
+        calculated_by_its_program(path)
+    report = ArtifactChecks(tmp_path).check("τιμές.xlsx")
+    check = next(item for item in report["items"] if item["id"] == "calculation")
+    assert check["status"] == "not_checked"
+    assert "FUTUREFUNCTION" in check["detail"] and "keep the formulas" in check["detail"]
+
+
+@pytest.mark.parametrize("saved_by_its_program", [True, False])
+def test_a_function_the_calculator_does_not_know_hides_no_error_elsewhere(
+    tmp_path, real_calculator, saved_by_its_program
+):
+    path = tmp_path / "Preise.xlsx"
+    with xlsxwriter.Workbook(path) as book:
+        sheet = book.add_worksheet("Preise")
+        sheet.write_row("A1", [5, 0])
+        sheet.write_formula("C1", "=_xlfn.FUTUREFUNCTION(A1)", None, 41)
+        sheet.write_formula("D1", "=A1/B1", None, "#DIV/0!" if saved_by_its_program else 0)
+    if saved_by_its_program:
+        calculated_by_its_program(path)
+    report = ArtifactChecks(tmp_path).check("Preise.xlsx")
+    check = next(item for item in report["items"] if item["id"] == "calculation")
+    # An error saved in the file is one for everybody; one that only shows here is named.
+    assert check["status"] == ("failed" if saved_by_its_program else "not_checked")
+    assert "FUTUREFUNCTION" in check["detail"] and "Preise!D1 #DIV/0!" in check["detail"]
+    assert "nothing against" not in check["detail"]
+
+
 def calculated_by_its_program(path):
     """Leave out the note that a program without a calculator puts in for its placeholders."""
     with zipfile.ZipFile(path) as package:

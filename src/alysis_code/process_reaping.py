@@ -419,6 +419,27 @@ def process_group_exists(pgid: int) -> bool:
     return True
 
 
+def process_group_runs(pgid: int) -> bool:
+    """Whether a program still runs in the group.
+
+    Unlike :func:`process_group_exists`, one that has ended and only waits to be
+    collected does not count: where nothing collects it, it would stay forever.
+    """
+    if not process_group_exists(pgid):
+        return False
+    import psutil
+
+    for pid in psutil.pids():
+        try:
+            if os.getpgid(pid) == pgid and psutil.Process(pid).status() != psutil.STATUS_ZOMBIE:
+                return True
+        except psutil.AccessDenied:
+            return True
+        except (psutil.NoSuchProcess, OSError):
+            continue
+    return False
+
+
 def signal_process_group(pgid: int, signum: int) -> bool:
     if not process_groups_supported():  # pragma: no cover - exercised on Windows
         return False

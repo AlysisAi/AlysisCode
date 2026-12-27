@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, MutableMapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from threading import RLock
 from typing import Any, Literal, TypedDict, TypeGuard
 
@@ -42,6 +42,22 @@ def is_recoverable_web_error_result(value: Any) -> bool:
     if not isinstance(value, dict) or "error" not in value:
         return False
     return any(key in value for key in _WEB_RECOVERY_HINT_KEYS)
+
+
+@dataclass
+class WebReach:
+    """What one turn has learned about reaching web pages from this computer."""
+
+    # A site's refusal or error page shows as well as a page read that the web can be reached.
+    site_answered: bool = False
+    sites_unreached: set[str] = field(default_factory=set)
+
+    def is_site_alone(self, host: str) -> bool:
+        """Note a site that could not be connected to. True while that says something about the
+        site alone: another one answered in this turn, or no other one has failed so yet. A second
+        try at the same site, also with or without its "www.", tells nothing new."""
+        self.sites_unreached.add(host.casefold().removeprefix("www."))
+        return self.site_answered or len(self.sites_unreached) == 1
 
 
 @dataclass(frozen=True)

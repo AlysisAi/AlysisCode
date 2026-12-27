@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from _live_tui_helpers import STATE_TIMEOUT, LiveTui, run_live_tui
 from rich.console import Console
 
 import alysis_code.agent_loop as agent_loop_mod
@@ -20,6 +21,7 @@ from alysis_code.cli_impl.tui.app import _poll_selected_subagent
 from alysis_code.cli_impl.tui.surface import TuiSurface
 from alysis_code.cli_impl.tui.transcript import TuiTranscript
 from alysis_code.config import AppConfig, clone_cfg
+from alysis_code.host_programs import host_program
 from alysis_code.session_store import SessionStore
 from alysis_code.subagents import built_in_subagents
 from alysis_code.surface import ApprovalDecision
@@ -174,6 +176,32 @@ def test_rebuild_with_persona_scope_blocks_unbounded_execution_tools(
         session.store.close()
 
 
+def test_a_mode_switch_keeps_the_tool_that_names_a_blocker(tmp_path: Path) -> None:
+    """The instructions of the chat go on naming it, whatever mode it is in by now."""
+    root = tmp_path / "project"
+    root.mkdir()
+    session = agent_loop_mod.create_session(
+        root=root,
+        cfg=AppConfig(model="test-model", web_search_mode="off"),
+        mode="auto",
+        yes=True,
+        max_steps=1,
+        no_log=True,
+        api_key_override="test-placeholder",
+        non_interactive=True,
+        enable_chat_turn_step_budget=True,
+    )
+    try:
+        offered = ["report_blocker" in session.tools]
+        for mode in ("review", "readonly", "auto"):
+            cli_mod._rebuild_session_tools_for_mode(session=session, mode=mode)
+            offered.append("report_blocker" in session.tools)
+    finally:
+        session.close()
+
+    assert offered == [True, True, False, True]
+
+
 def test_rebuild_session_tools_preserves_verification_disabled_flag(tmp_path: Path) -> None:
     session = _make_session(tmp_path, verification_enabled=False)
     try:
@@ -219,7 +247,7 @@ def test_rebuild_session_tools_preserves_effective_verification_commands(
         executed_verify_commands = [cmd for cmd in calls if isinstance(cmd, str)]
         internal_calls = [cmd for cmd in calls if not isinstance(cmd, str)]
         assert executed_verify_commands == ["pytest -q"]
-        assert all(cmd and cmd[0] == "git" for cmd in internal_calls)
+        assert all(cmd and cmd[0] == host_program("git") for cmd in internal_calls)
         assert result["commands"] == ["pytest -q"]
     finally:
         session.store.close()
@@ -546,18 +574,11 @@ def test_runtime_tui_preserves_panel_when_tools_are_rebuilt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import time
-
-    from prompt_toolkit.application import Application
-    from prompt_toolkit.input import create_pipe_input
-    from prompt_toolkit.output import DummyOutput
-
-    from alysis_code.cli_impl.tui.app import run_tui
-    from alysis_code.cli_impl.tui.state import TuiState
-
     registry = built_in_subagents()
     child_started = [threading.Event(), threading.Event()]
     release_child = [threading.Event(), threading.Event()]
+    panel_open = threading.Event()
+    rebuild_done = threading.Event()
     child_sequence = 0
     runtime: dict[str, Any] = {}
 
@@ -586,7 +607,7 @@ def test_runtime_tui_preserves_panel_when_tools_are_rebuilt(
 
         def run_turn(self, task: str, *, cancellation_token: Any | None = None) -> int:
             child_started[self.index].set()
-            assert release_child[self.index].wait(timeout=3.0)
+            assert release_child[self.index].wait(timeout=STATE_TIMEOUT)
             report = f"runtime panel report for {task}"
             self.messages.append({"role": "assistant", "content": report})
             self.store.append("assistant_message", {"content": report})
@@ -603,13 +624,6 @@ def test_runtime_tui_preserves_panel_when_tools_are_rebuilt(
         return _ChildSession(child_surface=kwargs["surface"], index=index)
 
     monkeypatch.setattr(agent_loop_mod, "create_session", _create_child_session)
-    original_application_run = Application.run
-
-    def _capture_application(app: Application, *args: Any, **kwargs: Any) -> Any:
-        runtime["app"] = app
-        return original_application_run(app, *args, **kwargs)
-
-    monkeypatch.setattr(Application, "run", _capture_application)
 
     def _build(surface: TuiSurface) -> Any:
         session = _make_session(
@@ -630,61 +644,48 @@ def test_runtime_tui_preserves_panel_when_tools_are_rebuilt(
                 {"name": "explorer", "task": "before rebuild"}
             )
             runtime["first_run_id"] = first["run_id"]
-            assert child_started[0].wait(timeout=2.0)
+            assert panel_open.wait(timeout=STATE_TIMEOUT)
 
             cli_mod._rebuild_session_tools_for_mode(session=session, mode="auto")
             runtime["schedulers"].append(session.child_scheduler)
-            runtime["rebuild_done"].set()
-            assert release_child[0].wait(timeout=3.0)
-            session.child_scheduler.collect(run_id=first["run_id"], timeout_s=2.0)
+            rebuild_done.set()
+            assert release_child[0].wait(timeout=STATE_TIMEOUT)
+            session.child_scheduler.collect(run_id=first["run_id"], timeout_s=STATE_TIMEOUT)
 
             second = session.tools["subagent_spawn"].run(
                 {"name": "explorer", "task": "after rebuild"}
             )
             runtime["second_run_id"] = second["run_id"]
-            assert child_started[1].wait(timeout=2.0)
-            assert release_child[1].wait(timeout=3.0)
-            session.child_scheduler.collect(run_id=second["run_id"], timeout_s=2.0)
-            runtime["turn_done"].set()
+            assert release_child[1].wait(timeout=STATE_TIMEOUT)
+            session.child_scheduler.collect(run_id=second["run_id"], timeout_s=STATE_TIMEOUT)
             return 0
 
         session.run_turn = _run_turn
         return session
 
-    runtime["rebuild_done"] = threading.Event()
-    runtime["turn_done"] = threading.Event()
-    with create_pipe_input() as pipe:
+    alt_right = "\x1b[1;3C"
 
-        def _send_keys() -> None:
-            pipe.send_text("go\r")
-            assert child_started[0].wait(timeout=2.0)
-            pipe.send_text("\x1b[1;3C")
-            time.sleep(0.05)
-            panel = runtime["app"].layout.container.content.children[2]
-            runtime["selected_before"] = panel.filter()
-            assert runtime["rebuild_done"].wait(timeout=3.0)
-            time.sleep(0.05)
-            runtime["selected_after"] = panel.filter()
-            release_child[0].set()
-            assert child_started[1].wait(timeout=2.0)
-            pipe.send_text("\x1b[1;3C")
-            time.sleep(0.05)
-            runtime["selected_new"] = panel.filter()
-            release_child[1].set()
-            assert runtime["turn_done"].wait(timeout=3.0)
-            time.sleep(0.05)
-            pipe.send_text("/exit\r")
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("go\r")
+        assert child_started[0].wait(timeout=STATE_TIMEOUT)
+        panel = tui.application.layout.container.content.children[2]
+        tui.send_text(alt_right)
+        tui.wait_until_keys_handled()
+        runtime["selected_before"] = panel.filter()
+        panel_open.set()
+        assert rebuild_done.wait(timeout=STATE_TIMEOUT)
+        tui.wait_until_keys_handled()
+        runtime["selected_after"] = panel.filter()
+        release_child[0].set()
+        assert child_started[1].wait(timeout=STATE_TIMEOUT)
+        tui.send_text(alt_right)
+        tui.wait_until_keys_handled()
+        runtime["selected_new"] = panel.filter()
+        release_child[1].set()
+        tui.wait_for_turns(1)
+        tui.send_text("/exit\r")
 
-        sender = threading.Thread(target=_send_keys)
-        sender.start()
-        _result, transcript = run_tui(
-            TuiState(),
-            owl_color=False,
-            input=pipe,
-            output=DummyOutput(),
-            session_builder=_build,
-        )
-        sender.join(timeout=3.0)
+    _result, transcript = run_live_tui(feed, session_builder=_build)
 
     try:
         assert runtime["selected_before"] is True

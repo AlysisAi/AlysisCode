@@ -35,14 +35,20 @@ def invalid_params(message: str) -> AcpError:
     return AcpError(INVALID_PARAMS, message)
 
 
-def source_unavailable(reason: str, message: str, source: str | None) -> AcpError:
+def source_unavailable(
+    reason: str, message: str, source: str | None, *, profile: str = "", kind: str | None = None
+) -> AcpError:
     """A session that can't run on the AI source its model names.
 
     ``data`` says why for the host (``notConnected``, ``modelNotOffered``, ``modelDiscoveryIncomplete``),
-    and the source's name (null when no source is connected at all).
+    and the source's name (null when no source is connected at all). ``id`` and ``kind`` say which
+    one it is and how it is connected again: ``plan`` and ``account`` by signing in, ``key`` by a key.
     """
+    known = {"id": profile, "kind": kind} if profile and kind else {}
     return AcpError(
-        SOURCE_UNAVAILABLE, message, {"alysis": {"aiSource": {"reason": reason, "name": source}}}
+        SOURCE_UNAVAILABLE,
+        message,
+        {"alysis": {"aiSource": {"reason": reason, "name": source, **known}}},
     )
 
 

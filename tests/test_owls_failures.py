@@ -3,6 +3,7 @@ import json
 import os
 import re
 import socket
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,6 +20,7 @@ from alysis_code.llm.types import LLMError
 from alysis_code.owls_failures import (
     COPY,
     ErrorCause,
+    diagnostic_record,
     display_name,
     exception_facts,
     failure_fields,
@@ -43,6 +45,12 @@ from alysis_code.provider_auth.base import ProviderLoginRequiredError
         ("plan", 403, "plan_inactive", ErrorCause.PLAN_INACTIVE),
         ("plan", 429, "plan_limit_reached", ErrorCause.PLAN_LIMIT),
         ("account", 403, "content_policy_violation", ErrorCause.SAFETY),
+        # A model outside the plan, an account the service refuses, a model that is gone.
+        ("plan", 403, "model_not_allowed", ErrorCause.PROVIDER_NOT_CONNECTED),
+        ("plan", 403, "free_mailbox_conflict", ErrorCause.PROVIDER_NOT_CONNECTED),
+        ("plan", 403, "service_region_unavailable", ErrorCause.PROVIDER_NOT_CONNECTED),
+        ("key", 403, "permission_denied", ErrorCause.PROVIDER_NOT_CONNECTED),
+        ("key", 404, "model_not_found", ErrorCause.PROVIDER_NOT_CONNECTED),
     ],
 )
 def test_model_failures_keep_route_and_leave_provider_diagnostics_private(
@@ -264,6 +272,22 @@ def test_unoffered_model_does_not_send_the_user_to_credential_recovery(route):
 
     assert len(updates) == 1
     assert updates[0]["event"]["next"]["action"] == "modelAccess"
+
+
+@pytest.mark.parametrize(
+    ("route", "action"),
+    [("plan", "reconnectProvider"), ("account", "reconnectProvider"), ("key", "updateKey")],
+)
+def test_an_ended_sign_in_offers_the_sign_in_and_not_another_model(route, action):
+    updates = []
+    stream = OwlTurnStream(
+        ("request", "owl"), updates.append, model_route=route, model_profile="p", provider="Alysis"
+    )
+    stream.source_unavailable("notConnected")
+
+    asked, failed = (update["event"] for update in updates)
+    assert (asked["type"], asked["app"]) == ("connect.requested", {"name": "Alysis", "icon": "p"})
+    assert failed["next"]["action"] == action
 
 
 @pytest.mark.parametrize("code", [errno.ENETUNREACH, errno.ENETDOWN, 10050, 10051])
@@ -1660,3 +1684,36 @@ def test_a_plan_limit_always_says_when_it_resets(completed, effects_uncertain):
     }
     unknown = failure_fields(ErrorCause.PLAN_LIMIT, weekly=True, completed=completed)
     assert unknown["copy"]["title"] == {"key": "title.planLimitWithoutReset"}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The shop at the corner (open 9:00) sells pears at 3.10 (4.20 on Sunday) and more. " * 300,
+        "The page says HTTP 404 and a\nTypeError\n  at the market (or not) "
+        + "at home (or not) " * 60,
+        "HTTP 404" + " " * 20_000 + "x",
+        "ENOENT" + " " * 20_000 + "x",
+    ],
+    ids=["one-paragraph", "beside-a-record", "status-and-spaces", "error-and-spaces"],
+)
+def test_a_long_answer_in_one_line_is_read_at_once(text):
+    started = time.monotonic()
+    assert diagnostic_record(text, authored=True) is False
+    assert time.monotonic() - started < 2
+
+
+@pytest.mark.parametrize(
+    ("text", "record"),
+    [
+        ("at run (app.js:3:14)", True),
+        ("Look at this (and that): at run (/a (b)/app.js:3:14)", False),
+        ("at a (x.js:1:2) and (y.js:3:4)", True),
+        ("We meet at the shop (open 9:00:00) at noon", False),
+        ("ENOENT:  no such file or directory  ", True),
+        ("http 502 : Bad Gateway  ", True),
+        ("ENOENT means that a file is missing", False),
+    ],
+)
+def test_only_an_answer_that_is_nothing_but_a_record_is_one(text, record):
+    assert diagnostic_record(text, authored=True) is record

@@ -482,7 +482,12 @@ def build_acceptance_contract(
     baseline_available: bool = True,
     interpreted_path_refs: list[AcceptancePathRef] | None = None,
     declared: DeclaredRequirements | None = None,
+    elsewhere: bool = False,
 ) -> AcceptanceContract:
+    """`elsewhere`: the work may happen on another computer, which this host can't see into. A path
+    outside the workspace is a place there, so the host asks for no access to it. What is missing
+    on the host proves nothing either, so results are hints; what must stay unchanged on the host is
+    still required."""
     snapshot = (
         workspace_snapshot
         if workspace_snapshot is not None
@@ -516,6 +521,13 @@ def build_acceptance_contract(
     }
     has_external_context = any(
         ref.path_kind == AcceptancePathKind.ABSOLUTE_EXTERNAL for ref in path_refs
+    )
+    if elsewhere:
+        path_refs = without_external_paths(path_refs)
+    result_enforcement = (
+        AcceptanceCriterionEnforcement.ADVISORY
+        if elsewhere
+        else AcceptanceCriterionEnforcement.HARD
     )
     bound_path_refs: list[AcceptancePathRef] = []
 
@@ -566,7 +578,12 @@ def build_acceptance_contract(
                     paths=_legacy_paths_from_refs((path_ref,)),
                     path_refs=(path_ref,),
                     confidence=path_confidence,
-                    enforcement=path_enforcement,
+                    enforcement=(
+                        path_enforcement
+                        if path_ref.path_kind == AcceptancePathKind.ABSOLUTE_WITHIN_WORKSPACE
+                        or not elsewhere
+                        else AcceptanceCriterionEnforcement.ADVISORY
+                    ),
                 )
             )
         elif path_ref.role == AcceptancePathRole.PRESERVATION_TARGET:
@@ -646,7 +663,7 @@ def build_acceptance_contract(
                 enforcement=(
                     AcceptanceCriterionEnforcement.ADVISORY
                     if has_external_context
-                    else AcceptanceCriterionEnforcement.HARD
+                    else result_enforcement
                 ),
             )
         )
@@ -675,7 +692,7 @@ def build_acceptance_contract(
                 ),
                 thresholds=(threshold,),
                 confidence=AcceptanceCriterionConfidence.EXPLICIT,
-                enforcement=AcceptanceCriterionEnforcement.HARD,
+                enforcement=result_enforcement,
             )
         )
 
@@ -1423,6 +1440,10 @@ def request_command_lines(texts: list[str], *, root: Path | None = None) -> list
             ):
                 commands.append(candidate)
     return commands[:8]
+
+
+def without_external_paths(path_refs: list[AcceptancePathRef]) -> list[AcceptancePathRef]:
+    return [ref for ref in path_refs if ref.path_kind != AcceptancePathKind.ABSOLUTE_EXTERNAL]
 
 
 def _extract_path_refs(*, root: Path, texts: list[str]) -> list[AcceptancePathRef]:

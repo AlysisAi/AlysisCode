@@ -72,11 +72,13 @@ Alysis discovers only approved roots. It does not scan arbitrary `skills/` direc
 
 When multiple skills have the same name:
 
-1. nearest project ancestor wins
-2. native project roots win over interop roots at the same level
-3. project-local skills win over user-global skills
-4. user-global native roots win over user-global interop roots
+1. a user-global skill wins over a project-local skill
+2. user-global native roots win over user-global interop roots
+3. among project-local skills, the nearest project ancestor wins
+4. native project roots win over interop roots at the same level
 5. every project-local or user-global skill wins over a bundled skill with the same name
+
+A cloned or downloaded project therefore cannot put its own text in place of a skill you installed. A project-local skill whose name is the name, folder name, or alias of one of your user-global skills is left out, also while yours is switched off, and `alysis skill list` says so. To use the project's version, rename or remove yours.
 
 Malformed skills are skipped and reported as discovery issues instead of crashing session startup.
 
@@ -217,6 +219,8 @@ alysis skill remove migrations
 
 Use `--project --path <workspace>` when a lifecycle operation should apply to a project scope instead of the user-global scope.
 
+A project's own state file switches only that project's skills. Switching one of your own or a bundled skill for one project is recorded in your user settings, so a cloned or downloaded project cannot bring a list that switches your skills off or on.
+
 See [Skills lifecycle](skills_lifecycle.md) for the full authoring, install, validation, and removal workflow.
 
 ## Managed And Unmanaged Skills
@@ -230,6 +234,7 @@ Managed state files:
 
 - project: `./.alysis/skills.json`
 - user: `~/.config/alysis/skills.json`
+- user, per project: `~/.config/alysis/skills-by-project.json`
 
 Lifecycle commands create and remove managed native skills. Interop roots remain discoverable, but Alysis does not delete arbitrary foreign-root bundles.
 

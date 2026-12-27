@@ -346,7 +346,10 @@ class Scopes[Value]:
                     break
                 continue
             if self.dialect == "powershell":
-                self._loop_ahead = self._loop_ahead or name in _LOOPS
+                if name.startswith(":"):  # a loop's own name: `:files foreach (…) { … }`
+                    continue
+                named = name in _LOOPS or name.endswith(".foreach")
+                self._loop_ahead = self._loop_ahead or named
                 if name in {"if", "elseif", "else"}:
                     self._test = [] if name != "else" else ["else"]
                 break

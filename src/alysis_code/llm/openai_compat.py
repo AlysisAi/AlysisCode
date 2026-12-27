@@ -1238,6 +1238,19 @@ def _with_accepted_tool_call_ids(
     return messages
 
 
+def _says_nothing(message: dict[str, Any]) -> bool:
+    """An assistant message without text or a tool call, which providers refuse.
+
+    A reply cut off while the model was still thinking is saved as one, also by another protocol,
+    where it carries reasoning only that protocol can replay.
+    """
+    return (
+        message.get("role") == "assistant"
+        and not message.get("tool_calls")
+        and not _normalize_assistant_content_to_text(message.get("content")).strip()
+    )
+
+
 def _messages_for_transport(
     messages: list[dict[str, Any]],
     *,
@@ -1265,6 +1278,7 @@ def _messages_for_transport(
         for message in messages
         if isinstance(message, dict)
     ]
+    result = [message for message in result if not _says_nothing(message)]
     if reasoning_provider_key and any(
         reasoning_contract_for(key, model).requires_reasoning_content_field
         for key in (reasoning_provider_key, provider_key)

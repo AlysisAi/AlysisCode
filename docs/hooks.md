@@ -24,8 +24,9 @@ More specific layers override earlier hooks with the same `id`. Hooks without an
 Trust rules:
 
 - user hooks are trusted by location
-- `hooks.local.json` is trusted by location and should normally be gitignored
-- project `hooks.json` is not trusted by default
+- project `hooks.json` and `hooks.local.json` are not trusted by default, because a cloned or downloaded project can contain either one
+
+An untrusted file is ignored, with a warning when a session starts. `hooks.local.json` is meant for one person on one machine and should normally be gitignored.
 
 Trust or untrust a project hook config with:
 
@@ -34,9 +35,11 @@ alysis hooks trust --path .
 alysis hooks untrust --path .
 ```
 
-Trust is keyed to the workspace, config path, and file hash. Editing the project hook file invalidates trust and requires review again.
+These commands apply to `hooks.json`. Add `--layer local` for `hooks.local.json`. Each file is trusted on its own.
 
-`alysis hooks init --path .` writes a starter local config and adds `.alysis/hooks.local.json` to `.gitignore` when needed.
+Trust is keyed to the workspace, config path, and file hash. Editing the file invalidates trust and requires review again. Switching a hook with `alysis hooks enable` or `alysis hooks disable` keeps the trust the file had.
+
+`alysis hooks init --path .` writes a starter local config, trusts it as written, and adds `.alysis/hooks.local.json` to `.gitignore` when needed. Trust it again after you edit it.
 
 ## Events
 
@@ -168,6 +171,7 @@ Trust project hooks:
 
 ```bash
 alysis hooks trust --path .
+alysis hooks trust --layer local --path .
 alysis hooks untrust --path .
 ```
 

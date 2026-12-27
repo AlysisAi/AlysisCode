@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import re
 
-from .read_only_commands import names_credential_file
+from .read_only_commands import credential_argument, names_credential_file
 from .shell_command_lexer import (
     ShellDialect,
     host_dialect,
@@ -137,6 +137,9 @@ def _reasons(command: str, dialect: ShellDialect, *, depth: int) -> list[str]:
             payload, payload_dialect = unwrapped
             found += _reasons(payload, payload_dialect, depth=depth + 1)
             continue
+        credential = credential_argument(item, dialect)
+        if credential is not None:
+            found.append(f"uses a credential file ({credential})")
         found += _simple_reasons(words)
     return found
 
@@ -145,9 +148,6 @@ def _simple_reasons(words: list[str]) -> list[str]:
     name = command_name(words[0])
     arguments = words[1:]
     found: list[str] = []
-    credential = next((a for a in arguments if names_credential_file(a)), None)
-    if credential is not None:
-        found.append(f"uses a credential file ({credential})")
     if name == "git":
         reason = _git_reason(arguments)
         if reason:

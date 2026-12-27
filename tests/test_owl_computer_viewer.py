@@ -70,6 +70,70 @@ def test_a_viewers_handshake_and_picture_requests_pass_and_its_hands_become_inpu
         client.feed(bytes([99, 0, 0, 0]))
 
 
+def typed(*messages):
+    client = RfbClient()
+    client.feed(HANDSHAKE)
+    _, events = client.feed(b"".join(messages))
+    return [event["keys"] for event in events]
+
+
+def tap(keysym):
+    return key(True, keysym) + key(False, keysym)
+
+
+def test_a_character_arrives_as_the_person_typed_it_whatever_their_keyboard_layout():
+    shift, right_shift, control, altgr = 0xFFE1, 0xFFE2, 0xFFE3, 0xFE03
+    # The viewer sends the character the person's layout made of the key. A German Shift+7 is
+    # "/", a French Shift+& is "1" and Shift+; is ".": with Shift held on the computer's own
+    # layout too they would come out as "?", "!" and ">".
+    for character in (0x2F, 0x31, 0x2E):
+        assert typed(key(True, shift), tap(character)) == [[f"0x{character:x}"]]
+    # A German AltGr+Q is "@": the computer's layout has it elsewhere.
+    assert typed(key(True, altgr), tap(0x40)) == [["0x40"]]
+    # A capital keeps Shift, with the Shift key the person holds.
+    assert typed(key(True, shift), tap(0x41)) == [["0xffe1", "0x41"]]
+    assert typed(key(True, right_shift), tap(0x41)) == [["0xffe2", "0x41"]]
+    # A capital typed with Caps Lock, or sent by the viewer's text box, comes with no Shift held:
+    # a key that carries a capital alone (one the computer's layout lacks: Ä, a Greek or Cyrillic
+    # capital) types the small letter unless Shift is held.
+    for capital in (0xC4, 0x7C1, 0x6E1, 0x01000391):
+        assert typed(tap(capital)) == [["0xffe1", f"0x{capital:x}"]]
+    # Caps Lock with Shift types a small letter.
+    assert typed(key(True, shift), tap(0x61), tap(0x7E1)) == [["0x61"], ["0x7e1"]]
+    # In a combination a letter keeps Shift as the person holds it; another character does not.
+    assert typed(key(True, control), key(True, shift), tap(0x54)) == [["0xffe3", "0xffe1", "0x54"]]
+    assert typed(key(True, control), key(True, shift), tap(0x74)) == [["0xffe3", "0xffe1", "0x74"]]
+    assert typed(key(True, control), tap(0x43)) == [["0xffe3", "0x43"]]
+    assert typed(key(True, control), key(True, shift), tap(0x2F)) == [["0xffe3", "0x2f"]]
+    # Keys that are not characters that show keep what the person holds: Shift+Tab, Shift+Left,
+    # Shift+Space.
+    for other in (0xFF09, 0xFF51, 0x20):
+        assert typed(key(True, shift), tap(other)) == [["0xffe1", f"0x{other:x}"]]
+
+
+def test_the_letters_counted_as_capital_and_small_are_x11s_own():
+    import ctypes
+    import ctypes.util
+
+    from alysis_code.owl_computer.viewer import letter_case
+
+    library = ctypes.util.find_library("X11")
+    if library is None:
+        pytest.skip("Xlib is not on this machine.")
+    xlib = ctypes.CDLL(library)
+    keysym_type = ctypes.c_ulong
+    xlib.XConvertCase.argtypes = [keysym_type, ctypes.POINTER(keysym_type)] * 1 + [
+        ctypes.POINTER(keysym_type)
+    ]
+    for keysym in range(0x20, 0x2100):
+        lower, upper = keysym_type(), keysym_type()
+        xlib.XConvertCase(keysym, ctypes.byref(lower), ctypes.byref(upper))
+        expected = (
+            "capital" if lower.value != keysym else "small" if upper.value != keysym else None
+        )
+        assert letter_case(keysym) == expected, hex(keysym)
+
+
 def test_the_persons_input_keeps_its_order_and_only_waiting_moves_merge():
     sent, gate, taken = [], threading.Event(), threading.Event()
 

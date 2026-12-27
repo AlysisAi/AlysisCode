@@ -26,6 +26,7 @@ from uuid import uuid4
 from .bots.owl_data import payment_numbers
 from .cancellation import CooperativeCancellationError
 from .ide.protocol import redact_secrets
+from .private_text import holds_private_text
 
 MAX_BYTES = 25 * 1024 * 1024
 MAX_SHEETS = 12
@@ -83,12 +84,15 @@ class OutputVerificationError(OutputError):
     """The staged file couldn't be reopened and checked, including the rewrite."""
 
 
-def safe_content(value: str) -> str:
-    if (
-        redact_secrets(value) != value
-        or _CREDENTIAL_VALUE.search(value)
-        or any(payment_numbers(value, include_repeated=True))
-    ):
+def safe_content(value: str, *, program: bool = False) -> str:
+    """What a person reads can speak of a password or share a link. A program sets values in ways
+    that don't read as a sentence, so nothing in one may look like a password."""
+    private = (
+        redact_secrets(value) != value or _CREDENTIAL_VALUE.search(value)
+        if program
+        else holds_private_text(value)
+    )
+    if private or any(payment_numbers(value, include_repeated=True)):
         raise OutputError("The file contains private credentials or payment details.")
     return value
 
@@ -710,17 +714,17 @@ def _plain_preview(lines: Iterable[str]) -> dict:
     return {"text": "\n".join(line[:300] for line in islice(lines, 20))}
 
 
-def _text_content(spec: dict) -> str:
+def _text_content(spec: dict, *, program: bool = False) -> str:
     text = spec.get("text")
     if not isinstance(text, str) or not text.strip():
         raise OutputError("Provide the document text.")
     if len(text.encode("utf-8")) > MAX_BYTES:
         raise OutputError("The file is larger than 25 MB.")
-    return safe_content(text)
+    return safe_content(text, program=program)
 
 
 def _text_file(spec: dict, suffix: str) -> tuple[Callable[[Path], None], Callable[[Path], dict]]:
-    text = _text_content(spec)
+    text = _text_content(spec, program=output_format(suffix)[0] == "code")
     if suffix == ".json":
 
         def reject_nonfinite(_: str) -> None:
@@ -743,12 +747,25 @@ def _text_file(spec: dict, suffix: str) -> tuple[Callable[[Path], None], Callabl
 
 
 def _poster(image) -> str:
+    """A small copy of the picture for its card, as large as a card may carry."""
+    from PIL import Image
+
+    if image.has_transparency_data:
+        # A JPEG has no see-through parts: on paper, not on the black that lies behind them.
+        clear = image.convert("RGBA")
+        image = Image.new("RGBA", clear.size, "white")
+        image.alpha_composite(clear)
     with image.convert("RGB") as preview:
-        preview.thumbnail((340, 340))
-        buffer = io.BytesIO()
-        preview.save(buffer, format="JPEG", quality=63)
-    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
-    return "data:image/jpeg;base64," + encoded if len(encoded) < 38_000 else ""
+        side = 340
+        while True:
+            preview.thumbnail((side, side))
+            buffer = io.BytesIO()
+            preview.save(buffer, format="JPEG", quality=63)
+            encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+            if len(encoded) < 38_000:
+                return "data:image/jpeg;base64," + encoded
+            # Much detail takes more room.
+            side = side * 9 // 10
 
 
 def _image(source: bytes, suffix: str) -> tuple[Callable[[Path], None], Callable[[Path], dict]]:
@@ -1478,8 +1495,7 @@ def create_output(
                 break
             else:
                 raise OutputError("I couldn't find an unused name for the file.")
-    if final_name != name:
-        summary = f"{summary.rstrip('.')} · Saved as {final_name} because {name} already exists."
+    # The summary stays as the owl wrote it, in the person's language: it is what the file card shows.
     return {
         "artifactId": f"{uuid4().hex}.{digest}",
         "name": final_name,

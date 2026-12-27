@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
+from typing import Any
 
 import httpx
 import pytest
@@ -124,6 +126,139 @@ def test_cache_breakpoint_stays_at_startup_instructions_when_step_notes_change()
         marked_note,
     ]
     assert requests[-1]["cache_control"] == {"type": "ephemeral"}
+
+
+def _api_that_checks_thinking(refusals: list[str]) -> Callable[[httpx.Request], httpx.Response]:
+    """Refuses replayed thinking the way Anthropic documents it for its newest models.
+
+    A signature holds the system prompt, the tools and the messages before its block, and the
+    block of thinking before it. Cache markers don't count.
+    """
+
+    def plain(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: plain(item) for key, item in value.items() if key != "cache_control"}
+        return [plain(item) for item in value] if isinstance(value, list) else value
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        before = [plain(body.get("system")), plain(body.get("tools"))]
+        previous = None
+        for index, message in enumerate(body["messages"]):
+            kept: list[Any] = []
+            before.append([message["role"], kept])
+            for place, block in enumerate(message["content"]):
+                if block["type"] != "thinking":
+                    kept.append(plain(block))
+                    continue
+                if block["signature"] != json.dumps([before, previous and hash(previous)]):
+                    refusals.append(
+                        f"messages.{index}.content.{place}: Invalid `signature` in `thinking` "
+                        "block. The block is bound to a different conversation. Remove the block, "
+                        'or set `thinking.block_binding.prefix_mismatch_behavior` to "drop_block".'
+                    )
+                    error = {"type": "invalid_request_error", "message": refusals[-1]}
+                    return httpx.Response(400, json={"type": "error", "error": error})
+                previous = block["signature"]
+        if request.url.path.endswith("/count_tokens"):
+            return httpx.Response(200, json={"input_tokens": 60})
+        before.append(["assistant", []])
+        signature = json.dumps([before, previous and hash(previous)])
+        number = len(body["messages"])
+        content = [
+            {"type": "thinking", "thinking": "", "signature": signature},
+            {"type": "tool_use", "id": f"toolu_{number}", "name": "fs_read", "input": {}},
+        ]
+        if not body.get("stream"):
+            return httpx.Response(200, json={"role": "assistant", "content": content})
+        events = [("message_start", {"message": {"role": "assistant", "content": []}})]
+        for index, block in enumerate(content):
+            events.append(("content_block_start", {"index": index, "content_block": block}))
+            events.append(("content_block_stop", {"index": index}))
+        events.append(("message_stop", {}))
+        return _sse_response(*(_sse_event(name, {"type": name, **data}) for name, data in events))
+
+    return handler
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("change", ["system", "tools", "message"])
+def test_a_chat_goes_on_when_its_earlier_thinking_is_refused(change: str, stream: bool) -> None:
+    refusals: list[str] = []
+    client = AnthropicMessagesClient(
+        base_url="https://api.anthropic.com/v1",
+        api_key="test-key",
+        model="claude-fable-5-2",
+        prompt_cache_control_enabled=True,
+        transport=httpx.MockTransport(_api_that_checks_thinking(refusals)),
+        provider_sleep_fn=lambda _seconds: None,
+    )
+
+    def tool(name: str) -> dict[str, Any]:
+        parameters = {"type": "object", "properties": {}}
+        return {"type": "function", "function": {"name": name, "parameters": parameters}}
+
+    chat: list[dict[str, Any]] = [
+        {"role": "system", "content": "Startup."},
+        {"role": "user", "content": "Διόρθωσε τον υπολογισμό."},
+    ]
+    tools = [tool("fs_read")]
+
+    def step() -> None:
+        reply = client.chat(messages=chat, tools=tools, stream=stream)
+        chat.append(assistant_message_from_response(reply))
+        for call in reply.tool_calls:
+            chat.append({"role": "tool", "tool_call_id": call.id, "content": "結果"})
+
+    step()
+    step()
+    assert refusals == []
+    if change == "system":
+        chat.append({"role": "system", "content": "Führe die Tests aus."})
+    elif change == "tools":
+        tools.append(tool("document_operation"))
+    else:
+        chat[1] = {**chat[1], "content": "Διόρθωσε τον υπολογισμό. 26/12/2026"}
+    before = json.dumps(chat)
+    assert client.count_input_tokens(messages=chat, tools=tools).input_tokens == 60
+    assert json.dumps(chat) == before  # The chat itself keeps its thinking.
+    assert len(refusals) == 1
+    # Known from then on, and what is thought later is sent again and accepted.
+    step()
+    step()
+    assert len(refusals) == 1
+    # A second change is no end either.
+    chat[0] = {"role": "system", "content": "Startup, neu."}
+    step()
+    assert len(refusals) == 2
+
+
+@pytest.mark.parametrize(
+    ("status", "said"),
+    [
+        (400, "max_tokens: too large"),
+        (400, "messages.1.content.0: Invalid `signature` in `thinking` block."),
+        (500, "thinking signature service unavailable"),
+    ],
+)
+def test_a_refusal_that_sending_again_cannot_mend_is_told(status: int, said: str) -> None:
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(status, json={"error": {"message": said}})
+
+    client = AnthropicMessagesClient(
+        base_url="https://api.anthropic.com/v1",
+        api_key="test-key",
+        model="claude-fable-5-2",
+        provider_retry_settings=ProviderRetrySettings(max_retries=0),
+        transport=httpx.MockTransport(handler),
+        provider_sleep_fn=lambda _seconds: None,
+    )
+    with pytest.raises(LLMError, match=said[:12]):
+        client.chat(messages=[{"role": "user", "content": "Γεια"}])
+    assert len(requests) == 1
 
 
 def test_plain_assistant_prefill_is_not_rewritten_as_controller_continuation():

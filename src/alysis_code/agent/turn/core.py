@@ -67,6 +67,7 @@ from ...person_request import (
     FILE_CHANGE_TOOLS,
     FILE_UNCHANGED_RECEIPT,
     HOST_STEP_RECEIPTS,
+    OWN_COMPUTER_COMMAND,
     OwnComputerGrant,
     host_schedule_tool,
     owl_host_action,
@@ -98,6 +99,7 @@ from ...tools.artifacts import SessionArtifactReadError
 from ...tools.availability import (
     WEB_TOOL_NAMES,
     ToolAvailabilitySnapshot,
+    WebReach,
     is_recoverable_web_error_result,
     is_recoverable_web_tool_error,
     is_tool_unavailable_result,
@@ -167,6 +169,7 @@ from ..connector_result_evidence import (
     connector_verification_blocked_result,
     observed_page,
     shown_page,
+    shows_screen,
 )
 from ..empty_response_stall import (
     EmptyResponseStallTracker,
@@ -174,7 +177,7 @@ from ..empty_response_stall import (
     resolve_empty_response_stall_policy,
     response_is_contentless,
 )
-from ..errors import AgentRuntimeError, ApprovalDeclinedError
+from ..errors import UNANSWERED_STEP, AgentRuntimeError, ApprovalDeclinedError
 from ..file_change_record import FILE_CHANGE_RECORD_ARG, FileChangeRecord, OwlFileOutcomes
 from ..finish_facts import FinishFacts, collect_finish_facts
 from ..llm_calls import (
@@ -188,9 +191,10 @@ from ..llm_calls import (
     _request_messages_with_volatile_suffix,
     _safe_forced_tool_choice_for_recovery,
 )
-from ..owl_messages import NOTE_UNFOLLOWED, RESULT_UNFOLLOWED
+from ..owl_messages import CUT_REPLY_UNSEEN, NOTE_UNFOLLOWED, RESULT_UNFOLLOWED
 from ..owl_outcome_check import (
     OutcomeCheckUnavailable,
+    StepClaim,
     answer_claims_result,
     check_outcome_claims,
     outcome_feedback,
@@ -419,6 +423,11 @@ def _called_tool_is(tool_name: str, metadata: Mapping[str, Any], server_id: Any,
     )
 
 
+def _has_own_computer(session: Any) -> bool:
+    grant = getattr(session, "own_computer_grant", None)
+    return isinstance(grant, OwnComputerGrant) and grant.has_computer()
+
+
 def _inside_own_computer(
     grant: Any, tool_name: str, result: Mapping[str, Any], metadata: Mapping[str, Any]
 ) -> bool:
@@ -430,6 +439,30 @@ def _inside_own_computer(
         isinstance(grant, OwnComputerGrant)
         and _called_tool_is(tool_name, metadata, server_id, name)
         and grant.permits(server_id, name, metadata.get("owl_own_computer") is True)
+    )
+
+
+def _own_computer_command(
+    grant: Any,
+    tool_name: str,
+    result: Mapping[str, Any],
+    metadata: Mapping[str, Any],
+    arguments: Mapping[str, Any] | None,
+) -> bool:
+    """Whether a step ran a command or a program on the owl's own computer, or handled a file
+    there, as the turn's grant names that computer: what it did is in its own answer."""
+    server_id = result.get("server_id")
+    name = result.get("tool_name")
+    return (
+        isinstance(grant, OwnComputerGrant)
+        and _called_tool_is(tool_name, metadata, server_id, name)
+        and grant.computer_command(
+            server_id,
+            name,
+            arguments,
+            stays_inside=metadata.get("owl_own_computer") is True,
+            tells_outcome=metadata.get("owl_tells_outcome") is True,
+        )
     )
 
 
@@ -1344,6 +1377,18 @@ def _kept_file_names(changed: Sequence[str], *, root: Path, declined: Any) -> li
     ]
 
 
+def _approval_label(*, tool_name: str, approval_kind: str) -> str:
+    from ...ide.activity_events import tool_activity
+
+    # A helper's approval is named by what it asked for, not by the helper call itself.
+    named = approval_kind if tool_name == "subagent_run" else (tool_name or approval_kind)
+    return (
+        "check the requested file"
+        if approval_kind == "file_metadata"
+        else tool_activity(call_id="", name=named).display_title.lower()
+    )
+
+
 def _approval_declined_final_text(
     *,
     tool_name: str,
@@ -1351,15 +1396,7 @@ def _approval_declined_final_text(
     status: str = "declined",
     changed_files: Sequence[str] = (),
 ) -> str:
-    from ...ide.activity_events import tool_activity
-
-    # A helper's approval is named by what it asked for, not by the helper call itself.
-    named = approval_kind if tool_name == "subagent_run" else (tool_name or approval_kind)
-    label = (
-        "check the requested file"
-        if approval_kind == "file_metadata"
-        else tool_activity(call_id="", name=named).display_title.lower()
-    )
+    label = _approval_label(tool_name=tool_name, approval_kind=approval_kind)
     # The model gets no say after this, so what it had already done must be said here.
     kept = ""
     if changed_files:
@@ -2005,10 +2042,13 @@ def run_turn(
     def _record_deadline_duration(
         operation: DeadlineOperation | str,
         started_at_perf_counter: float,
+        *,
+        waited_seconds: float = 0.0,
     ) -> None:
         if deadline is None:
             return
-        deadline.observe_duration(operation, max(0.0, perf_counter() - started_at_perf_counter))
+        elapsed = perf_counter() - started_at_perf_counter - waited_seconds
+        deadline.observe_duration(operation, max(0.0, elapsed))
 
     def _record_compactor_llm_duration(duration_seconds: float) -> None:
         if deadline is not None:
@@ -2655,6 +2695,7 @@ def run_turn(
         getattr(self, "tool_availability_snapshot", {})
     )
     web_tools_unavailable_for_turn: set[str] = set()
+    web_reach = WebReach()
 
     def _mark_web_tool_unavailable(
         *,
@@ -2678,6 +2719,14 @@ def run_turn(
             from ...tools.web_search_ddgs import DDGS_RETRY_GUIDANCE
 
             return {"error": DDGS_RETRY_GUIDANCE, "recoverable": True}
+        if getattr(error, "site_unreached", False) and web_reach.is_site_alone(error.host):
+            from ...tools.web import SITE_UNREACHED_GUIDANCE, SITE_UNREACHED_REASON
+
+            return {
+                "error": str(error).rstrip(".") + "." + SITE_UNREACHED_GUIDANCE,
+                "recoverable": True,
+                "remote_site_reason": SITE_UNREACHED_REASON,
+            }
         web_tools_unavailable_for_turn.add(normalized_tool_name)
         turn_tool_list = _registered_tool_schema_list(
             {
@@ -3169,6 +3218,8 @@ def run_turn(
     owl_call_steps: dict[str, str] = {}
     # Steps whose outcome is unknown, or that a person must settle: never sent again this turn.
     owl_held_steps: set[str] = set()
+    # Commands on the owl's own computer that failed, held until another step ran.
+    owl_failed_commands: set[str] = set()
     # A missing result cannot be recovered by guessing successive page offsets.
     owl_failed_reads: dict[str, int] = {}
     # Looks left out of a batch that does something new (the same look with nothing done since):
@@ -3191,6 +3242,10 @@ def run_turn(
     owl_step_shown = False
     owl_step_produced = False
     self.owl_answer_claims_result = None
+    # Whether its answer says nothing of what its last steps on its own computer led to, which it
+    # didn't look at, and tells of each that may or may not have gone out (read by the ACP host
+    # from the turn's outcome: acp/owl_turn.py).
+    self.owl_unseen_steps_unclaimed = False
     # Whether this turn ended repeating the same step (read by the ACP host, which leaves such a
     # turn's steps out of the owl's history: acp/agent.py).
     self.owl_loop_ended = False
@@ -3238,7 +3293,9 @@ def run_turn(
             "give just a distinct finding or a brief acknowledgement. "
             "If the attached CSV cannot be read, explain why and ask for another copy. "
             "After a denied or expired "
-            "approval, stop that action without rephrasing or retrying it.",
+            "approval, stop that action without rephrasing or retrying it. If the person asks for "
+            "it again in a later message, that is a new request: take the step, and its own "
+            "approval asks them if it needs to. Don't ask first whether you should.",
             intervention_class="context_setup",
             detail="owl_truthful_outcomes",
             step=0,
@@ -3363,6 +3420,7 @@ def run_turn(
             generation=task_evidence.verification_relevant_edit_generation,
             interpreted_path_refs=interpreted_path_refs,
             declared=declared,
+            elsewhere=_has_own_computer(self),
         )
 
     # Ask the model to declare the request's files only when it has something to
@@ -3384,7 +3442,11 @@ def run_turn(
         artifact_binding_earlier_instructions = retained_user_instructions(
             self.store.events_snapshot()
         )
-        earlier_refs = earlier_path_refs(self.root, artifact_binding_earlier_instructions)
+        earlier_refs = earlier_path_refs(
+            self.root,
+            artifact_binding_earlier_instructions,
+            elsewhere=_has_own_computer(self),
+        )
         artifact_binding_offered = request_needs_path_interpretation(
             list(acceptance_contract.path_refs),
             root=self.root,
@@ -5158,7 +5220,8 @@ def run_turn(
                 "user's task from the preserved state; do not repeat completed actions. "
                 "No function calls from that interrupted response were executed. Reissue "
                 "any needed calls with complete arguments, using smaller steps. Keep the "
-                "next response concise and provide a complete final answer when ready.",
+                "next response concise and provide a complete final answer when ready."
+                + (f" {CUT_REPLY_UNSEEN}" if owl_mode else ""),
                 intervention_class="model_response_recovery",
                 detail="output_token_limit",
                 step=step,
@@ -6726,7 +6789,7 @@ def run_turn(
             # Held because an earlier step like it went out with an unknown outcome, or waits
             # on the person.
             held_unknown = False
-            for call, key in zip(tool_calls, keys, strict=True):
+            for at, (call, key) in enumerate(zip(tool_calls, keys, strict=True)):
                 metadata = getattr(turn_tools.get(call.name), "metadata", None)
                 place = _owl_step_place(metadata)
                 reads = _owl_step_reads(
@@ -6775,6 +6838,8 @@ def run_turn(
                     proposed[step_key] >= (6 if key in owl_retry_at else 5)
                     or missing
                     or unknown_here
+                    # Another step ahead of it in the batch runs first.
+                    or (key in owl_failed_commands and set(keys[:at]) <= {key})
                 )
                 repeated |= held_here
                 held_unknown |= unknown_here
@@ -7821,7 +7886,11 @@ def run_turn(
                         "dispatched": False,
                         "dispatch_state": "not_dispatched",
                     }
-                elif owl_mode and (retry_key in owl_held_steps or submission_key in owl_held_steps):
+                elif owl_mode and (
+                    retry_key in owl_held_steps
+                    or submission_key in owl_held_steps
+                    or retry_key in owl_failed_commands
+                ):
                     # The same step earlier in this batch may have happened, or waits on a
                     # person: it is never sent again unseen.
                     _record_controller_intervention(
@@ -8314,6 +8383,8 @@ def run_turn(
                                 if effective_tool_name.casefold() in WEB_TOOL_NAMES:
                                     if is_recoverable_web_tool_error(e):
                                         result = {"error": str(e), "recoverable": True}
+                                        if getattr(e, "site_answered", False):
+                                            web_reach.site_answered = True
                                         if getattr(e, "blocked_by_remote_site", False):
                                             # The remote server itself declined automated
                                             # access; surfaces soften this to a notice.
@@ -8362,6 +8433,12 @@ def run_turn(
                                     tool_call_id=tc.id,
                                     error=str(result.get("error") or "web tool failed"),
                                 )
+                            if (
+                                effective_tool_name.casefold() == "web_fetch"
+                                and isinstance(result, dict)
+                                and "status_code" in result
+                            ):
+                                web_reach.site_answered = True
                         if (
                             parallel_subagent_batch_failure is not None
                             and isinstance(result, dict)
@@ -8520,6 +8597,7 @@ def run_turn(
                     int(getattr(self.surface, "approval_wait_ms_total", 0) or 0)
                     - approval_wait_ms_before,
                 )
+                approval_wait_seconds = approval_wait_ms / 1000
                 if approval_wait_ms:
                     elapsed_ms = max(0, elapsed_ms - approval_wait_ms)
                 if tc.id in parallel_subagent_completed_call_ids and isinstance(result, dict):
@@ -8532,7 +8610,10 @@ def run_turn(
                         elapsed_ms = int(child_elapsed_ms)
                         approval_wait_ms = 0
                 if tool_executed_for_deadline_observation:
-                    _record_deadline_duration(tool_deadline_operation, t0)
+                    # A person's slow answer says nothing about how long the next such tool takes.
+                    _record_deadline_duration(
+                        tool_deadline_operation, t0, waited_seconds=approval_wait_seconds
+                    )
                 result_preview = json.dumps(result, ensure_ascii=True)
                 _emit_tool_call_progress_event(
                     self.surface,
@@ -9373,7 +9454,12 @@ def run_turn(
                     result=result,
                 )
                 if owl_mode:
-                    from ...owls_failures import ErrorCause, tool_cause, user_approval_ended
+                    from ...owls_failures import (
+                        ErrorCause,
+                        tool_cause,
+                        user_approval_ended,
+                        user_approval_unanswered,
+                    )
 
                     failure = (
                         tool_cause(result_dict, effective_tool_name, effective_tool_arguments)
@@ -9498,6 +9584,13 @@ def run_turn(
                             and tool_executed_for_deadline_observation
                         )
                     )
+                    own_command = _own_computer_command(
+                        getattr(self, "own_computer_grant", None),
+                        effective_tool_name,
+                        result_dict,
+                        tool_metadata,
+                        effective_tool_arguments,
+                    )
                     # The repeat check holds a step proposed again with nothing changed since.
                     # A step refused before anything was done never ran, so it repeats nothing.
                     # A step that ran, and may have changed something, is the last action in
@@ -9527,6 +9620,13 @@ def run_turn(
                             last_failed_tool_call_results.pop(refused, None)
                             owl_retry_at.pop(refused, None)
                         owl_refused_steps.clear()
+                    if result_dict.get("dispatched") is not False:
+                        owl_failed_commands.clear()
+                    if uncertain and own_command:
+                        # Run again at once it fails again, or does twice what it had done when it
+                        # failed. What another step did or showed may be what it was missing.
+                        owl_failed_commands.add(retry_key)
+                        owl_refused_steps.add(retry_key)
                     if place == OWN_COMPUTER_PLACE and not read_only:
                         owl_outcomes.record(
                             refused=result_dict.get("dispatched") is False
@@ -9538,6 +9638,7 @@ def run_turn(
                             tool=tc.name.rsplit("__", 1)[-1],
                             arguments=tc.arguments,
                             result=_owl_step_message(result_dict),
+                            command=own_command,
                         )
                     elif file_step or owl_file_step:
                         owl_file_outcomes.record(
@@ -9558,7 +9659,10 @@ def run_turn(
                             # answer after it rests on its result, not on its own words.
                             owl_step_produced = True
                             self.owl_answer_claims_result = None
-                    if uncertain or failure in {ErrorCause.SAFETY, ErrorCause.APP_SIGN_IN}:
+                    if (uncertain and not own_command) or failure in {
+                        ErrorCause.SAFETY,
+                        ErrorCause.APP_SIGN_IN,
+                    }:
                         # Its outcome is unknown, or a person must settle it: never sent again
                         # in this turn, even by a call already queued behind it.
                         owl_retry_at.pop(retry_key, None)
@@ -9570,7 +9674,12 @@ def run_turn(
                         and terminal_approval_declined_error is None
                         and user_approval_ended(result_dict)
                     ):
-                        terminal_approval_declined_error = ApprovalDeclinedError("approval")
+                        terminal_approval_declined_error = ApprovalDeclinedError(
+                            "approval",
+                            status="expired"
+                            if user_approval_unanswered(result_dict)
+                            else "declined",
+                        )
                     if effective_tool_name == "image_generate" and failure is None:
                         owl_files = getattr(self, "owl_file_tools", None)
                         if owl_files is not None:
@@ -9685,15 +9794,23 @@ def run_turn(
                                 host_receipt = {"kind": "read"}
                                 if inside and (looked or declared_read):
                                     host_receipt["ownComputer"] = True
+                                    if own_command:
+                                        # It reads what a program there did.
+                                        host_receipt["tells"] = True
                                     if looked or tool_metadata.get("owl_shows_screen") is True:
                                         # It shows what its screen or page shows now, and so
                                         # what its earlier input there did (owl_turn.py). Its
                                         # clipboard, files or list of pages don't.
                                         host_receipt["screen"] = True
+                            elif own_command:
+                                host_receipt = {"kind": OWN_COMPUTER_COMMAND}
+                                if tool_metadata.get("owl_only_starts") is True:
+                                    host_receipt["started"] = True
                             elif inside:
                                 host_receipt = {"kind": "ownComputerInput"}
-                                if shown_page(result_dict) is not None:
-                                    # Its result reports the page it left: a look after it.
+                                if shown_page(result_dict) is not None or shows_screen(result_dict):
+                                    # Its result shows the page or screen it left: a look
+                                    # after it.
                                     host_receipt["looked"] = True
                             elif host_action in {
                                 "memory",
@@ -9775,6 +9892,9 @@ def run_turn(
                                 # exited 0). What it printed is something the owl saw; it
                                 # confirms no outcome beyond that (owl_turn.py).
                                 host_receipt = {"kind": "completed"}
+                        elif uncertain and own_command:
+                            # Its answer says what went wrong, and the owl read it.
+                            host_receipt = {"kind": OWN_COMPUTER_COMMAND}
                         elif (
                             uncertain
                             and isinstance(
@@ -9807,6 +9927,15 @@ def run_turn(
                             # An action refused before it was done: it changed nothing, and it
                             # stays a failure until the owl does something after it (owl_turn).
                             host_receipt = {"kind": "notPerformed"}
+                        if host_receipt is not None:
+                            owl_outcomes.follow(
+                                host_receipt,
+                                call_id=tc.id,
+                                tool=tc.name.rsplit("__", 1)[-1],
+                                arguments=tc.arguments,
+                                result=_owl_step_message(result_dict),
+                                uncertain=uncertain,
+                            )
                         emit_receipt(
                             tc.id,
                             operation,
@@ -10430,6 +10559,73 @@ def run_turn(
                     }
                     self.store.append("approval_declined", approval_payload)
                     _diagnostic_event("approval_declined", approval_payload, durable=True)
+                    if owl_mode:
+                        # An owl reports to someone who may be away: it says what it finished, in
+                        # one call with no tools, so the action can't run again in this turn.
+                        for skipped in tool_calls[tool_calls.index(tc) + 1 :]:
+                            skipped_result = {
+                                "error": "approval_declined_batch_stopped",
+                                "dispatch": "not_dispatched",
+                                "message": "This call was not dispatched because an earlier action in it was not approved.",
+                            }
+                            skipped_content = json.dumps(skipped_result)
+                            self.messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": skipped.id,
+                                    "content": skipped_content,
+                                }
+                            )
+                            self.store.append(
+                                "tool_result",
+                                {
+                                    "name": skipped.name,
+                                    "result": skipped_result,
+                                    "content": skipped_content,
+                                    "tool_call_id": skipped.id,
+                                    "step": step,
+                                },
+                            )
+                        label = _approval_label(
+                            tool_name=effective_tool_name,
+                            approval_kind=terminal_approval_declined_error.approval_kind,
+                        )
+                        # Nobody's answer is not a no: the person is away, and answers in the chat
+                        # when they are back. What they read then has to be enough to go on from.
+                        unanswered = approval_payload["approval_status"] == "expired"
+                        _record_controller_intervention(
+                            "local_final",
+                            "approval_declined",
+                            step=step,
+                            metadata=approval_payload,
+                        )
+                        final_text = self._emit_forced_final_summary_before_termination(
+                            reason="approval_declined",
+                            termination_cause=(
+                                f"nobody answered the request to {label} in time, so that action "
+                                f"did not run. {UNANSWERED_STEP}"
+                                if unanswered
+                                else f"the request to {label} was not approved, so that action did not run"
+                            ),
+                            termination_kind="other",
+                            max_steps=_current_turn_step_limit(),
+                            language=turn_language,
+                            script=turn_script,
+                            explicit_language_override=turn_language_explicit,
+                            latest_assistant_text=last_visible_assistant_text,
+                            local_summary_override=_approval_declined_final_text(
+                                tool_name=effective_tool_name,
+                                approval_kind=terminal_approval_declined_error.approval_kind,
+                                status=approval_payload["approval_status"],
+                                changed_files=changed_files,
+                            ),
+                            final_event_payload={
+                                "termination_reason": "approval_declined",
+                                "approval": approval_payload,
+                            },
+                        )
+                        assistant_message_emitted = True
+                        return _finish_turn(1, reason="approval_declined", final_text=final_text)
                     final_text = _approval_declined_final_text(
                         tool_name=effective_tool_name,
                         approval_kind=terminal_approval_declined_error.approval_kind,
@@ -13080,13 +13276,16 @@ def run_turn(
                 step=step,
             )
             continue
-        if (
-            owl_mode
-            and final_text
-            and (undone := [*owl_outcomes.undone(), *owl_file_outcomes.undone()])
-        ):
-            # An answer with a step still undone that its own result says did not happen: the
-            # conversation's model reads the draft for a sentence saying it happened.
+        contradicted = [*owl_outcomes.undone(), *owl_file_outcomes.undone()]
+        unseen = [
+            item for item in owl_outcomes.unseen() if item.id not in {c.id for c in contradicted}
+        ]
+        if owl_mode and final_text and (undone := [*contradicted, *unseen]):
+            # An answer with a step still undone that its own result says did not happen, or one
+            # whose effect the owl didn't look at: the conversation's model reads the draft for a
+            # sentence saying it happened, and for one telling that a step may have.
+            claimed: list[StepClaim] | None = None
+            self.owl_unseen_steps_unclaimed = False
             try:
                 claimed = check_outcome_claims(
                     review_chat(self, cancellation_token, operation="owl_outcome_check"),
@@ -13096,23 +13295,26 @@ def run_turn(
                     file_steps=owl_file_outcomes.steps,
                 )
             except OutcomeCheckUnavailable:
-                if streamed_text_emitted:
-                    self.surface.reset_streamed_assistant()
                 self.store.append("owl_outcome_check_unavailable", {"step": step})
-                return _finish_with_host_message(
-                    REPLY_CHECK_UNAVAILABLE_MESSAGE,
-                    reason="reply_check_unavailable",
-                    exit_code=1,
+                if contradicted:
+                    if streamed_text_emitted:
+                        self.surface.reset_streamed_assistant()
+                    return _finish_with_host_message(
+                        REPLY_CHECK_UNAVAILABLE_MESSAGE,
+                        reason="reply_check_unavailable",
+                        exit_code=1,
+                    )
+            else:
+                self.store.append(
+                    "owl_outcome_check",
+                    {
+                        "step": step,
+                        "steps": [item.id for item in undone],
+                        "claimed": [claim.model_dump(exclude_unset=True) for claim in claimed],
+                        "draft": final_text,
+                    },
                 )
-            self.store.append(
-                "owl_outcome_check",
-                {
-                    "step": step,
-                    "steps": [item.id for item in undone],
-                    "claimed": [claim.model_dump() for claim in claimed],
-                    "draft": final_text,
-                },
-            )
+                self.owl_unseen_steps_unclaimed = not claimed and bool(owl_outcomes.unseen())
             if claimed:
                 if streamed_text_emitted:
                     self.surface.reset_streamed_assistant()

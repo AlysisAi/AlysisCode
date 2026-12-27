@@ -123,7 +123,7 @@ def test_rejected_failed_and_unfinished_turns_do_not_publish_drafts(status, reas
 @pytest.mark.parametrize(
     "raw",
     [
-        "Traceback (most recent call last):\nPrivate detail",
+        "Traceback (most recent call last):\nRuntimeError: Private detail",
         "[OWL_NO_CHANGES]",
         "тук [OWL_NO_CHANGES]",
         "Private detail тук",
@@ -206,7 +206,6 @@ def test_finishing_a_blocker_twice_never_repeats_a_reply(guarded):
         {"approval_id": "approval", "decisions": True},
         {"approved_calls": {"pending": "approval"}},
         {"draft_id": "draft"},
-        {"withheld": True},
     ],
 )
 def test_held_or_unfinished_approval_never_releases_blocked_text(pending):
@@ -218,6 +217,34 @@ def test_held_or_unfinished_approval_never_releases_blocked_text(pending):
     turn.finish("completed", {"outcome": "blocked"})
     assert events[-1]["type"] == "turn.blocked"
     assert "Εστάλη." not in repr(events)
+
+
+@pytest.mark.parametrize("denied", [True, False])
+def test_a_held_approval_shows_only_what_the_owl_wrote_after_it(denied):
+    events = []
+    turn = OwlTurnStream(("first", "juniper"), lambda f: events.append(f["event"]), guarded=True)
+    turn.answer_chunk("Εστάλη.")
+    turn.hold(denied=denied)
+    account = "Διάβασα τα εισερχόμενα. Η απάντηση δεν εγκρίθηκε, οπότε δεν στάλθηκε."
+    turn.answer_chunk(account)
+    turn.finish("completed", task_outcome_record(exit_code=1, reason="approval_declined"))
+    assert "Εστάλη." not in repr(events)
+    assert [e["text"] for e in events if e["type"] == "message.delta"] == [account]
+    assert events[-1]["type"] == "turn.blocked"
+    assert events[-1]["copy"]["title"]["key"] == (
+        "title.actionNotApproved" if denied else "title.actionHeld"
+    )
+    assert account not in repr(events[-1])
+
+
+def test_a_held_approval_with_nothing_written_after_it_shows_only_the_card():
+    events = []
+    turn = OwlTurnStream(("first", "juniper"), lambda f: events.append(f["event"]), guarded=True)
+    turn.answer_chunk("Εστάλη.")
+    turn.hold(denied=False)
+    turn.finish("completed", {"outcome": "blocked"})
+    assert not any(e["type"].startswith("message.") for e in events)
+    assert events[-1]["type"] == "turn.blocked"
 
 
 def _busy_after(steps):

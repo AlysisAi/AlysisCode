@@ -11,6 +11,7 @@ from test_scoped_access import access  # noqa: F401 - fixture
 
 from alysis_code import host_file_policy
 from alysis_code.agent.errors import AgentRuntimeError
+from alysis_code.agent.turn.snapshot import _run_with_command_mutation_detection
 from alysis_code.host_file_policy import HostFilePolicy, HostFilePolicyError
 from alysis_code.host_read_worker import execute
 from alysis_code.linked_folders import walk_without_links
@@ -298,3 +299,33 @@ def test_other_recursive_readers_still_refuse_links(tmp_path):
     _link(tmp_path / "Verweis", tmp_path / "Ordner")
     with pytest.raises(HostFilePolicyError, match="linked directory"):
         HostFilePolicy((), ()).guard_read(tmp_path, ".", recursive=True)
+
+
+@pytest.mark.parametrize("git", [False, True], ids=["plain folder", "Git project"])
+def test_a_command_runs_in_a_project_that_holds_a_junction_to_another_place(
+    tmp_path, monkeypatch, git
+):
+    root, elsewhere = tmp_path / "project", tmp_path / "elsewhere"
+    (root / "data").mkdir(parents=True)
+    (root / "data" / "τιμές.csv").write_text("1\n", encoding="utf-8")
+    if git:
+        # Listed by Git although it lies behind a link by then, as with a junction on Windows.
+        for command in (["init", "-q"], ["add", "."]):
+            subprocess.run(["git", "-C", str(root), *command], check=True, capture_output=True)
+    (root / "data").rename(elsewhere)
+    link = root / "data"
+    _link(link, elsewhere)
+    if os.name != "nt":  # Python sees a junction as a folder that is no symbolic link.
+        islink = os.path.islink
+        monkeypatch.setattr(os.path, "islink", lambda path: Path(path) != link and islink(path))
+        monkeypatch.setattr(os.path, "isjunction", lambda path: Path(path) == link)
+
+    def command() -> str:
+        (root / "notes.md").write_text("by the command\n", encoding="utf-8")
+        (link / "τιμές.csv").write_text("2, by the command\n", encoding="utf-8")
+        return "ran"
+
+    assert _run_with_command_mutation_detection(root=root, enabled=True, operation=command) == (
+        "ran",
+        ["notes.md"],
+    )

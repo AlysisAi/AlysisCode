@@ -68,15 +68,17 @@ function conforms(value, shape) {
 }
 
 // Only plain status and control labels are restricted to unstructured copy.
-// Authored messages, summaries and filenames may discuss tools or contain JSON.
+// Authored messages, summaries and filenames may discuss tools, contain JSON or quote an error.
 const toolReference = /(?:^|[^\p{L}\p{N}_])(?:mcp__|tool_call_)[\p{L}\p{N}_-]+(?=$|[^\p{L}\p{N}_])/iu;
+const diagnostic =
+  /(?:^|\n)\s*(?:Traceback \(most recent call last\):|File "[^"\n]+", line \d+, in |at [^\n]+\([^\n]+:\d+:\d+\)\s*(?:\n|$))/u;
 const privateText = [
   /-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----/u,
   /\b(?:sk-[\w-]{16,}|(?:gh[pousr]_|github_pat_)[\w_]{16,}|xox[baprs]-[\w-]{12,}|AKIA[A-Z0-9]{16})\b/u,
   /\bBearer\s+[A-Za-z0-9._~+/-]{12,}/iu,
   /\b(?:api[_ -]?key|access[_ -]?token|password)\s*[:=]\s*["']?[A-Za-z0-9._~+/-]{12,}/iu,
-  /:\/\/[^/\s:@]+:[^/\s@]+@/u,
-  /(?:^|\n)\s*(?:Traceback \(most recent call last\):|File "[^"\n]+", line \d+, in |at [^\n]+\([^\n]+:\d+:\d+\)\s*(?:\n|$))/u,
+  // The password of an address, unless it is already hidden.
+  /:\/\/[^/\s:@]+:(?!(?:[•*]+|<redacted>)@)[^/\s@]+@/u,
 ];
 
 function isStructuredText(value) {
@@ -95,7 +97,8 @@ function safeFields(value, shape) {
   if (shape.$ref) return safeFields(value, definition(shape.$ref));
   if (shape.type === "string") {
     return !privateText.some((pattern) => pattern.test(value)) &&
-      (!shape["x-owl-plain"] || (!toolReference.test(value) && !isStructuredText(value)));
+      (!shape["x-owl-plain"] ||
+        (!toolReference.test(value) && !diagnostic.test(value) && !isStructuredText(value)));
   }
   if (shape.items) return value.every((item) => safeFields(item, shape.items));
   if (shape.properties) {

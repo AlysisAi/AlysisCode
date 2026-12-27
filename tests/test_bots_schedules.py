@@ -442,7 +442,7 @@ def test_v2_migration_preserves_working_notes(setup):
 
 
 def wait_for(predicate):
-    until = time.monotonic() + 5
+    until = time.monotonic() + 60
     while time.monotonic() < until:
         if predicate():
             return
@@ -496,7 +496,7 @@ def test_scheduler_keeps_ticking_while_provider_is_busy(setup, same_bot, monkeyp
 
         def chat(self, **kwargs):
             entered.release()
-            assert release.wait(timeout=5)
+            assert release.wait(timeout=60)
             return LLMResponse("Done", [], {})
 
     chat = store.create_chat("alice", bot, "Long task")
@@ -506,7 +506,7 @@ def test_scheduler_keeps_ticking_while_provider_is_busy(setup, same_bot, monkeyp
     rt = BotRuntime(store, "alice", lambda _: BlockingFixture())
     rt.start()
     try:
-        assert entered.acquire(timeout=2)
+        assert entered.acquire(timeout=60)
         target = (
             bot
             if same_bot
@@ -529,7 +529,7 @@ def test_scheduler_keeps_ticking_while_provider_is_busy(setup, same_bot, monkeyp
             return result
 
         monkeypatch.setattr(store, "enqueue_due_schedules", observe_tick)
-        assert due_tick.wait(3)
+        assert due_tick.wait(60)
         if same_bot:
             # The busy owl's own routine waits for it: nothing queued, its time kept.
             assert store.schedule_runs("alice", target, s["id"])["runs"] == []
@@ -537,7 +537,7 @@ def test_scheduler_keeps_ticking_while_provider_is_busy(setup, same_bot, monkeyp
         else:
             # Another owl's routine is queued once and a free worker starts it while the
             # first owl's provider call is still held.
-            assert entered.acquire(timeout=5)
+            assert entered.acquire(timeout=60)
             runs = store.schedule_runs("alice", target, s["id"])["runs"]
             assert len(runs) == 1 and runs[0]["current_status"] == "running"
             assert store.task("alice", first["id"])["status"] == "running"

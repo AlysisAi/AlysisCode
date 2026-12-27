@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 import alysis_code.tools.search as search_mod
+from alysis_code.host_programs import host_program
 
 
 class _FakeStream:
@@ -95,7 +96,7 @@ def test_search_rg_passes_dash_prefixed_pattern_via_e_flag(
     assert out["backend"] == "rg"
     assert captured, "expected rg subprocess invocation"
     cmd = captured[0].args
-    assert cmd[0] == "rg"
+    assert cmd[0] == host_program("rg")
     assert "-e" in cmd
     idx = cmd.index("-e")
     assert cmd[idx + 1] == "--pre=cat"
@@ -126,7 +127,7 @@ def test_search_rg_includes_no_config_when_supported(tmp_path: Path, monkeypatch
     assert out["backend"] == "rg"
     assert captured, "expected rg subprocess invocation"
     cmd = captured[0].args
-    assert cmd[0] == "rg"
+    assert cmd[0] == host_program("rg")
     assert "--no-config" in cmd
     assert "-e" in cmd
 

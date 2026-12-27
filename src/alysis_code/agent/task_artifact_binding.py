@@ -301,14 +301,17 @@ def _written_form_hint(
     return ""
 
 
-def earlier_path_refs(root: Path, earlier_instructions: tuple[str, ...]) -> list[AcceptancePathRef]:
-    """Paths written in earlier user messages, each message read on its own."""
-    from .acceptance_contract import _extract_path_refs
+def earlier_path_refs(
+    root: Path, earlier_instructions: tuple[str, ...], *, elsewhere: bool = False
+) -> list[AcceptancePathRef]:
+    """Paths written in earlier user messages, each message read on its own. `elsewhere` as in
+    build_acceptance_contract."""
+    from .acceptance_contract import _extract_path_refs, without_external_paths
 
     refs: list[AcceptancePathRef] = []
     for text in earlier_instructions:
         refs.extend(_extract_path_refs(root=root, texts=[text]))
-    return refs
+    return without_external_paths(refs) if elsewhere else refs
 
 
 def named_workspace_paths(
@@ -409,14 +412,14 @@ def retained_user_instructions(events: list[dict[str, Any]]) -> tuple[str, ...]:
     The current user message has already been recorded by the turn controller.
     Its authoritative instruction is supplied separately to the binder.
     """
-    from .approval_context import message_text
+    from .approval_context import user_message_text
     from .prompt_context import extract_user_visible_instruction
 
     messages = [event.get("payload") for event in events if event.get("type") == "user_message"]
     return tuple(
         text
         for payload in messages[:-1]
-        if (text := extract_user_visible_instruction(message_text(payload)))
+        if (text := extract_user_visible_instruction(user_message_text(payload) or ""))
     )
 
 

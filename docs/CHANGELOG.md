@@ -1,5 +1,71 @@
 # Changelog
 
+## 0.18.14 - 2026-12-27
+
+### Permissions
+
+- A script that a command writes and then runs, in the same line or later, is read for files it deletes again, so the request says that some files may be deleted. In 0.18.12 and 0.18.13 a script run with `&& bash` on its own line, behind `env`, `timeout`, `exec`, `nice` or `sudo -u`, a Makefile run by `make` and a Git hook brought no such word. A text that is only written to a file still brings none.
+- The request before files are deleted names the right ones in more cases: names in braces, files moved just before, variables, `eval`, deletes through .NET, and many PowerShell commands. When a loop deletes another file each time, the request says so instead of naming only the first one.
+- The request about a file that can hold passwords says where it is copied to and what else changes. A command that reads such a file through a wildcard asks first too. Everyday wildcards still don't.
+- What else a command runs is no longer hidden behind a password or key in it, and the request says when a part of the command is hidden.
+- "Ask if risky" checks the whole command, knows the folder it starts in, goes on deciding in a long chat and can check two helpers' steps at the same time. A file attached to a message no longer speaks for the person who attached it. After several refused steps in a row, the request says that the check couldn't decide.
+- "Allow for this chat" for a command holds in the folder it was given for.
+- With "Ask first", a command that normally only looks, such as `sort` or `tree`, asks when it would write a file, start a program or send something to another server. Git asks first when it is pointed at another repository, or runs in a folder that only looks like one.
+- Hooks in a project's `hooks.local.json` now run only after you have trusted the file, like those in `hooks.json`. If you wrote one by hand, trust it once: open it under Settings > Customization > Hooks and save it, or run `alysis hooks trust --layer local`.
+- A project can't switch your own skills off or on, hide them, or use its own text under the name of one of them. A built-in skill that was switched off for one project has to be switched off once more.
+
+### Undo
+
+- "Undo last file changes" keeps what you wrote in the same file yourself, and also takes back what an interrupted reply wrote.
+- Undo and redo work on USB sticks and network folders, beside a Windows junction, an open Office file or a growing log, with read-only files, and with file names in other capitals or with accents. A file stays as private as it was.
+- Two chats that start changing a new project at the same moment both get their restore points. The first one of a large project takes less than half as long, and thousands of new files no longer end undo for the rest of a chat.
+
+### Office files and pictures
+
+- Excel: workbooks with up to 255 sheets can be read and edited, and the open cells of a protected form can be filled in.
+- Excel: a new row says which totals, charts and lists still leave it out. A date written over a note or a text date is a date, and postcodes keep their leading zeros when a sheet is read or saved as CSV.
+- Excel: newer functions such as XLOOKUP no longer make a good workbook fail its check, and only openpyxl's own notices count as lost content, so good workbooks are no longer refused at random. Text in a merged line below a table no longer damages the table.
+- Word: removing empty lines says when a page break went with them. PowerPoint: a slide folded up in the outline view can be removed.
+- A phone's photo in full resolution, a turned one and a GIF can be changed, and Stop ends a turn at once while a picture is being drawn.
+- A chat or helper with a connection of its own draws with the account's own key again, and that key goes to no other provider.
+
+### Commands, search and the web
+
+- Small fixes for projects you open and for messages with attached files.
+- On Windows with Full access, a command of several lines no longer counts as done after its first line.
+- A server that a background command started ends when it is stopped or the chat closes. After a crash on a Mac, leftover processes go at the next start.
+- A check that runs into its time limit shows what it printed last, not only first. Waiting for your answer no longer counts as a tool's own time in runs with a time limit.
+- A search finds what is in `.github` and other folders with a leading dot, and the end of a line in files with Windows line endings. It no longer hangs on a file with one very long line.
+- Names of changed files are read in any language, and who wrote a line is shown for people with several names. Commits in a sandbox no longer leave Git's upkeep lock behind.
+- A web page can't send the agent on to this computer or a private network, and a key for a search service doesn't go along to another site.
+- One website that can't be reached no longer ends reading the web for the rest of the task. A search that the search sites refused is no longer passed off as one without results.
+
+### Long chats
+
+- A chat with your own Anthropic key goes on when the provider refuses thinking from earlier in the conversation.
+- After a restart, a chat keeps what it wrote in files next to a password or key, and goes on after a reply that was cut off while the model was still thinking.
+- A chat opened again no longer sends the model one more copy of its past each time. On a model with a small context window, a long chat answers again after it is reopened, and one with many pictures opens in less than half the time.
+- Half an emoji, a file name in an older encoding or a number that isn't JSON no longer stops a chat. A long pasted page, a long key or a long text without spaces no longer holds it up.
+- After a change of permissions, model or settings, a chat still finds its skills and can make pictures.
+- A skill added, switched on or switched off during a conversation counts at once, and an agent gets a skill's instructions to their end.
+
+### Passwords and links
+
+- You can write about a password or share a link, such as "My wifi password: currently it is too easy". Passwords and keys that Alysis recognizes still stay out of the chat, also when they are listed over several lines.
+- An answer that holds a key or a password shows without it instead of being lost.
+
+### Owls
+
+- An owl's finished answer reaches you also after work on its own computer, after a change that the app itself confirmed, in routines and in work that another owl handed on, when it quotes an error, and when it hit the length limit. When a step may have gone through, the owl looks, or says that it doesn't know.
+- An owl deals with an email as a capable person would, and asks when it isn't sure. It hears of invitations, knows where an email asks for its answer, and never reports an email that went out as failed.
+- An owl's approval cards can be shown in the app's language: their fixed words come with keys that an Owls version which asks for them shows in your language. Names, files and commands stay exactly as given, and hidden signs can't make a name read as another one. Cards, notes and task names an owl writes itself follow the language of your latest message.
+- A question left open while the computer slept ends when its card says so.
+- An owl asks before a picture only when one of your rules is about it.
+- An owl can write and read files with barcodes, phone numbers and bank account numbers, and reads an attached CSV whatever its name is. Card numbers, keys and passwords are still refused.
+- An owl whose model isn't available to you says so and offers another one. One that waited at its plan's limit of requests is no longer stopped while the model still answers.
+- When an owl's work fails, the main owl's short look at it no longer shows as a lost connection if its answer, or its own failure, comes at once.
+- Typing into an owl's computer arrives as typed on any keyboard layout.
+
 ## 0.18.13 - 2026-12-26
 
 ### Pictures
@@ -103,6 +169,8 @@
 - A cut-off emoji in a message, a file or a tool's description no longer stops every message of a chat.
 - `alysis config set base_url` says when the address belongs to another provider that is now selected, and when that provider has no API key yet.
 - `alysis memory request` gives a conflict the code `memory_changed`, so an app can explain it in its own language.
+- An owl's approval cards can be shown in the app's language: their fixed words come with keys that an Owls version which asks for them shows in your language. Names, files and commands stay exactly as given. Cards, notes and task names an owl writes itself follow the language of your latest message.
+- When an owl's work fails, the main owl's short look at it no longer shows as a lost connection if its answer, or its own failure, comes at once.
 
 ## 0.18.11 - 2026-12-24
 

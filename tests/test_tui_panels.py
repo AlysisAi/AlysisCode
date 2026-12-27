@@ -686,6 +686,58 @@ def test_approval_modal_always_shows_its_key_legend():
         ), f"[y]/[a]/[n] legend fell outside the modal at {screen_rows} screen rows"
 
 
+@pytest.mark.parametrize(
+    "word", ["季度报告的最终版本", "第三四半期の報告書", "분기별 보고서", "τιμολόγιο", "🎉文a"]
+)
+def test_wide_letters_take_two_columns_wherever_the_terminal_wraps_them(word):
+    # Counted as one column, every row of a Chinese command took two on the screen, and a long
+    # one pushed the answers out of the card.
+    from prompt_toolkit.utils import get_cwidth
+
+    from alysis_code.cli_impl.tui.app import (
+        _approval_body_budget,
+        _reasoning_rows,
+        _render_approval_rows,
+        _render_doc_panel_rows,
+        _render_kv_panel_rows,
+        _user_band_rows,
+    )
+
+    text = " ".join([f"{word}-{number}.txt" for number in range(60)]) + word * 40
+    request = SimpleNamespace(kind="shell_run", files=[], reason=text, command=f"rm {text}")
+    for width in (41, 50, 70):
+        card = _render_approval_rows(request, width, max_body_lines=_approval_body_budget(30))
+        panel = _render_kv_panel_rows([("", [("k", text, "plain")])], width, hint=text)
+        for rows in (card, panel, _user_band_rows(text, width)):
+            assert {sum(get_cwidth(part) for _style, part in row) for row in rows} == {width}
+        thoughts = _reasoning_rows(text, width, live=False, secs=1, expanded=True)
+        for rows in (_render_doc_panel_rows(text, width), thoughts):
+            assert max(sum(get_cwidth(part) for _style, part in row) for row in rows) <= width
+        shown = "".join(part for row in _user_band_rows(text, width) for _style, part in row)
+        assert text.replace(" ", "") in shown.replace(" ", "")
+
+
+def test_a_long_text_without_spaces_is_not_measured_again_for_every_row(monkeypatch):
+    # Chinese has no spaces, and a pasted file can be one line: seconds for each redraw.
+    from prompt_toolkit.utils import get_cwidth
+
+    from alysis_code.cli_impl.tui import app
+
+    measured = 0
+
+    def counted(text: str) -> int:
+        nonlocal measured
+        measured += len(text)
+        return get_cwidth(text)
+
+    monkeypatch.setattr(app, "get_cwidth", counted)
+    text = "季度报告" * 2_000
+    rows = app._wrap_line(text, 80)
+
+    assert "".join(rows) == text and {get_cwidth(row) for row in rows} == {80}
+    assert measured < 10 * len(text)
+
+
 def test_approval_modal_elides_the_middle_not_the_tail_of_a_command():
     # A consent prompt must not hide the end of the command: the dangerous part is
     # as likely to be a suffix ("… && rm -rf /") as a prefix. Both ends survive and

@@ -166,6 +166,48 @@ def test_hosted_reply_books_the_whole_ceiling_only_after_a_cut_off(ceiling: int)
     ]
 
 
+def test_an_owls_next_message_asks_for_the_whole_ceiling_after_a_cut_off() -> None:
+    """An owl's turn runs on a copy of the session's client that every prompt makes anew. What a
+    cut-off reply taught one copy holds for the chat's later turns too."""
+    from alysis_code.acp import owl_routes
+    from alysis_code.ai_sources import PlanModel
+
+    requests: list[dict[str, Any]] = []
+    done = {"status": "completed", "output_text": "Έτοιμο.", "output": []}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json=_incomplete() if len(requests) == 1 else done)
+
+    engine = SimpleNamespace(client=_client(handler, hosted=True))
+    engine.client.set_declared_output_limit(128_000)
+    model = PlanModel("test-model", "Test", efforts=("medium", "high"), plan_id="plan_5")
+    messages = [{"role": "user", "content": "Γράψε μια μεγάλη αναφορά."}]
+
+    def prompt_starts() -> None:
+        # What session/prompt does for every message to an owl on a plan (acp/agent.py).
+        owl_routes.apply_effort(engine, "", None)
+        owl_routes.apply_effort(engine, "high", model)
+
+    prompt_starts()
+    with pytest.raises(LLMOutputLimitError):
+        engine.client.chat(messages=messages)
+    engine.client.chat(messages=messages)
+    prompt_starts()
+    engine.client.chat(messages=messages)
+    assert [body["max_output_tokens"] for body in requests] == [
+        EXPECTED_REPLY_TOKENS,
+        128_000,
+        128_000,
+    ]
+
+    # Another chat's client starts with the room of a short reply again.
+    other = _client(handler, hosted=True)
+    other.set_declared_output_limit(128_000)
+    other.chat(messages=messages)
+    assert requests[-1]["max_output_tokens"] == EXPECTED_REPLY_TOKENS
+
+
 def test_own_account_and_a_named_limit_are_left_alone() -> None:
     requests: list[dict[str, Any]] = []
 

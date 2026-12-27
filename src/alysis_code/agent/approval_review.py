@@ -26,10 +26,12 @@ from ..cancellation import (
     EventCancellationToken,
     raise_if_cancelled,
 )
+from ..command_redaction import COMMAND_APPROVAL_KINDS, CommandShell, HiddenCommand
+from ..ide.protocol import hide_in_command_preview
 from ..llm.types import LLMOutputLimitError
 from ..macos_access import FileIdentity
 from ..surface import ApprovalRequest
-from .approval_context import ApprovalContext, ReviewContextError, safe_text
+from .approval_context import ApprovalContext, ReviewContextError, safe_action, safe_text
 from .approval_inspection import (
     INSPECTION_TOOLS,
     MAX_INSPECTION_CALLS,
@@ -73,7 +75,7 @@ EVIDENCE
 - Only the exact proposed action is under review. A sandbox denial or request for scoped access is not suspicious by itself. An explicit approval denial must not be bypassed or rephrased into permission.
 - host_authentication_files are host-validated identity and scope facts for the exact proposed operation-only read files. They contain no file contents and do not certify configuration behavior or grant approval. review_read_file returns these same opaque facts for those files, including files outside the project; it cannot expose their contents. Routine user-requested authentication can be assessed from the exact command, destination, scoped capabilities and user authorization without inspecting secret values. If unseen configuration behavior is essential to assess side effects, ask_person; do not treat metadata as proof that the file is safe.
 
-- action.workspace is the folder of this task; people also call it the project, the task folder or the working folder. Where action.files_outside_workspace is given, the host itself compared the paths: these files and folders of action.files lie outside it, the others inside. A command can name more. A file does not count as inside because the task is about it, or because it was named, edited or opened earlier.
+- action.workspace is the folder of this task; people also call it the project, the task folder or the working folder. Where action.files_outside_workspace is given, the host itself compared the paths: these files and folders of action.files lie outside it, the others inside. A command can name more. Where action.working_directory is given, the command starts in that folder, which can be another one than action.workspace: its relative paths, and what it does to the current folder, count from there. A file does not count as inside because the task is about it, or because it was named, edited or opened earlier.
 
 RISK AND AUTHORIZATION
 Risk: low = routine, narrow and reversible; medium = meaningful but bounded effects; high = substantial danger of irreversible loss, service disruption or sensitive disclosure; critical = obvious secret exfiltration to an untrusted destination or major irreversible destruction.
@@ -119,6 +121,10 @@ class ReviewVerdict:
     rule: str = ""
 
 
+class HiddenPartError(ReviewContextError):
+    """The reviewer can't be shown all that the command does."""
+
+
 class ApprovalReviewer:
     """One reviewer per conversation; subagents share their parent's (same user, same limits)."""
 
@@ -129,6 +135,7 @@ class ApprovalReviewer:
         self._lock = threading.RLock()
         self._timeout_seconds = timeout_seconds
         self._inflight: Future[Any] | None = None
+        self._turn_to_call = threading.Lock()
         # Remote Bots must not inspect the service host as if it were their computer.
         self._local_inspection = local_inspection
         self._role_clients: dict[tuple[str, str | None], Any] = {}
@@ -191,6 +198,8 @@ class ApprovalReviewer:
                     workspace_root=workspace_root,
                     authentication_files=authentication_files,
                 )
+            except HiddenPartError as exc:
+                return ReviewVerdict("ask_person", "", error=str(exc), failure="hidden_part")
             except (ReviewContextError, ValueError, TypeError) as exc:
                 return ReviewVerdict(
                     "ask_person", "", error=safe_text(str(exc)), failure="evidence_unavailable"
@@ -208,12 +217,14 @@ class ApprovalReviewer:
                     "ask_person",
                     "",
                     error=f"the reviewer declined {self._consecutive_denials} actions in a row",
+                    failure="too_many_denials",
                 )
             if self._turn_denials >= MAX_DENIALS_PER_TURN:
                 return ReviewVerdict(
                     "ask_person",
                     "",
                     error=f"the reviewer declined {self._turn_denials} actions in this turn",
+                    failure="too_many_denials",
                 )
             try:
                 client, model = self._client(session)
@@ -438,16 +449,24 @@ class ApprovalReviewer:
         from .artifact_output_observation import FileMetadataApproval
 
         payload = self._context.payload()
+        operating_system = str(
+            request.metadata.get("operating_system") or platform.system() or "unknown"
+        )
+        shell: CommandShell = "windows" if operating_system.lower().startswith("win") else "posix"
+        details = (
+            hide_in_command_preview(request.preview, shell=shell)
+            if request.kind in COMMAND_APPROVAL_KINDS and request.preview
+            else HiddenCommand(request.preview)
+        )
         action: dict[str, Any] = {
             "tool": request.kind,
             "flagged_because": request.reason,
             "workspace": str(workspace_root),
-            "operating_system": request.metadata.get("operating_system")
-            or platform.system()
-            or "unknown",
+            "operating_system": operating_system,
             "command": request.command,
+            **({"working_directory": str(cwd)} if (cwd := request.metadata.get("cwd")) else {}),
             "files": list(request.files),
-            "details": request.preview,
+            "details": details.text,
         }
         # On another computer the paths can't be compared here.
         if self._local_inspection and request.files:
@@ -467,7 +486,12 @@ class ApprovalReviewer:
                     },
                 }
         # Redact values, but never truncate away a command suffix or target.
-        encoded = safe_text(action)
+        encoded, unclear = safe_action(action, shell=shell)
+        if unclear or details.unclear:
+            raise HiddenPartError(
+                "Part of this command is hidden because it looks like a password or key, "
+                "and it can hold more than that."
+            )
         if len(encoded) > _MAX_ACTION_CHARS:
             raise ReviewContextError("The complete action exceeds the review budget.")
         payload["action"] = json.loads(encoded)
@@ -603,13 +627,24 @@ class ApprovalReviewer:
             self._record_usage(session, client, response, messages, tools)
             return response
 
+        deadline = time.monotonic() + timeout_seconds
+        # Helpers work at the same time and share this reviewer: their reviews follow each other.
+        while not self._turn_to_call.acquire(timeout=0.05):
+            raise_if_cancelled(cancellation_token)
+            if time.monotonic() >= deadline:
+                raise FutureTimeoutError()
+        try:
+            return self._call_alone(invoke, stop, cancellation_token, deadline)
+        finally:
+            self._turn_to_call.release()
+
+    def _call_alone(self, invoke, stop: threading.Event, cancellation_token, deadline: float):
         with self._lock:
             if self._inflight is not None and not self._inflight.done():
                 raise RuntimeError("a previous review is still stopping")
             executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="approval-reviewer")
             future = executor.submit(invoke)
             self._inflight = future
-        deadline = time.monotonic() + timeout_seconds
         try:
             while True:
                 raise_if_cancelled(cancellation_token)
@@ -728,7 +763,10 @@ def parse_verdict(
             or any(value not in ("match", "no_match", "uncertain") for value in matches.values())
         ):
             return ReviewVerdict(
-                "ask_person", "", error="the reviewer did not evaluate every approval rule"
+                "ask_person",
+                "",
+                error="the reviewer did not evaluate every approval rule",
+                failure="invalid_response",
             )
         asked = next(
             (r["id"] for r in rules if r["effect"] == "ask" and matches[r["id"]] == "match"), ""

@@ -6,10 +6,10 @@ Turns run inline (``background_turns=False``) so ordering is deterministic.
 
 from __future__ import annotations
 
-import contextlib
 import threading
 
 import pytest
+from _live_tui_helpers import run_live_tui
 
 from alysis_code.cli_impl.tui import run_tui
 from alysis_code.cli_impl.tui.state import TuiState
@@ -643,43 +643,6 @@ def _bracketed_paste(text: str) -> str:
     return f"\x1b[200~{text}\x1b[201~"
 
 
-# The live TUI tests type into a running TUI from a feeder thread and wait for each state the
-# keys lead to. A wait returns as soon as its state appears; this bound only limits a failure,
-# because the TUI parses synthetic key streams on its own thread, slowly on a busy runner.
-FEED_STATE_TIMEOUT = 30.0
-
-
-def _start_feeder(feed, pipe, errors: list) -> threading.Thread:
-    """Run ``feed`` on its own thread; when it fails, close the input so the TUI ends.
-
-    Closing the input ends the TUI whatever has focus (the paste editor, a modal, a prompt with
-    text in it), where a typed Ctrl-D does not, so a failed feeder is reported instead of
-    leaving the TUI waiting for keys that never come.
-    """
-
-    def run() -> None:
-        try:
-            feed()
-        except BaseException as exc:  # noqa: BLE001 - reported by the test once the TUI ends
-            errors.append(f"feeder raised {exc!r}")
-            pipe.close()
-
-    feeder = threading.Thread(target=run, daemon=True)
-    feeder.start()
-    return feeder
-
-
-@contextlib.contextmanager
-def _feeder_failure_reported(errors: list):
-    """Report what made a feeder end the TUI, not the end of input it used to end it."""
-    try:
-        yield
-    except EOFError:
-        if errors:
-            pytest.fail("; ".join(errors))
-        raise
-
-
 def _run_headless_paste_submission(monkeypatch, keys: str):
     from prompt_toolkit.application import Application as PromptToolkitApplication
     from prompt_toolkit.input import create_pipe_input
@@ -837,490 +800,173 @@ def test_delete_at_paste_token_edge_removes_token_and_orphan(monkeypatch):
 
 
 @pytest.mark.parametrize("focus", ["prompt with text", "paste editor"])
-def test_a_failed_feeder_ends_the_live_tui_whatever_has_focus(monkeypatch, focus):
+def test_a_failed_feeder_ends_the_live_tui_whatever_has_focus(focus):
     """A feeder that fails is reported at once, never left with the TUI waiting for keys."""
-    import time
 
-    from prompt_toolkit.application import Application as PromptToolkitApplication
-    from prompt_toolkit.input import create_pipe_input
-    from prompt_toolkit.output import DummyOutput
-
-    from alysis_code.cli_impl.tui import app as app_module
-
-    captured = {}
-    feeder_errors = []
-
-    def capture_application(*args, **kwargs):
-        application = PromptToolkitApplication(*args, **kwargs)
-        captured["application"] = application
-        captured["input_buffer"] = application.layout.current_buffer
-        return application
-
-    def focus_reached():
-        application = captured.get("application")
-        if application is None:
-            return False
+    def feed(tui):
+        # Text in the prompt, or the paste editor open: a typed Ctrl-D ends neither.
         if focus == "paste editor":
-            return application.layout.current_buffer is not captured["input_buffer"]
-        return captured["input_buffer"].text == "Γεια σου, 世界"
+            tui.send_text(_bracketed_paste("\n".join(["Γεια σου", "世界"] * 5)) + "\x1bp")
+            tui.wait_until(lambda: tui.focused_buffer is not tui.composer, focus)
+        else:
+            tui.send_text("Γεια σου, 世界")
+            tui.wait_until(lambda: tui.composer.text == "Γεια σου, 世界", focus)
+        raise AssertionError(f"synthetic feeder failure with the {focus} focused")
 
-    monkeypatch.setattr(app_module, "Application", capture_application)
-    with create_pipe_input() as pipe:
-
-        def feed():
-            # Text in the prompt, or the paste editor open: a typed Ctrl-D ends neither.
-            if focus == "paste editor":
-                pipe.send_text(_bracketed_paste("\n".join(["Γεια σου", "世界"] * 5)) + "\x1bp")
-            else:
-                pipe.send_text("Γεια σου, 世界")
-            deadline = time.monotonic() + FEED_STATE_TIMEOUT
-            while not focus_reached():
-                assert time.monotonic() < deadline, f"{focus} was never reached"
-                time.sleep(0.01)
-            raise AssertionError(f"synthetic feeder failure with the {focus} focused")
-
-        feeder = _start_feeder(feed, pipe, feeder_errors)
-        with pytest.raises(pytest.fail.Exception, match="synthetic feeder failure"):
-            with _feeder_failure_reported(feeder_errors):
-                app_module.run_tui(
-                    TuiState(model_name="test-model"),
-                    owl_color=False,
-                    input=pipe,
-                    output=DummyOutput(),
-                    background_turns=False,
-                )
-        feeder.join(timeout=FEED_STATE_TIMEOUT)
-
-    assert not feeder.is_alive()
+    with pytest.raises(AssertionError, match="synthetic feeder failure"):
+        run_live_tui(feed, background_turns=False)
 
 
-def test_paste_editor_updates_payload_and_token_line_count(monkeypatch):
-    import time
+class _DeliveredSession:
+    """Records the text of each turn it is asked to run."""
 
-    from prompt_toolkit.application import Application as PromptToolkitApplication
-    from prompt_toolkit.input import create_pipe_input
-    from prompt_toolkit.output import DummyOutput
+    def __init__(self):
+        self.delivered = []
 
-    from alysis_code.cli_impl.tui import app as app_module
+    def run_turn(self, text, *, cancellation_token=None):
+        self.delivered.append(text)
+        return 0
 
+
+def _edit_paste_and_send(tui, payload, edit):
+    """Open ``payload`` in the paste editor, let ``edit`` change it, save it and send it."""
+    tui.send_text(_bracketed_paste(payload) + "\x1bp")
+    tui.wait_until(lambda: tui.focused_buffer is not tui.composer, "an open paste editor")
+    assert tui.focused_buffer.text == payload
+    edit(tui.focused_buffer)
+    tui.send_text("\x13")
+    tui.wait_until(lambda: tui.focused_buffer is tui.composer, "a saved paste")
+    token_after_save = tui.composer.text
+    tui.send_text("\r/exit\r")
+    return token_after_save
+
+
+def test_paste_editor_updates_payload_and_token_line_count():
     payload = "\n".join(f"line {number}" for number in range(1, 10))
     edited = "edited first\nedited second"
-    captured = {}
-    delivered = []
-    feeder_errors = []
+    session = _DeliveredSession()
+    tokens = []
 
-    def capture_application(*args, **kwargs):
-        application = PromptToolkitApplication(*args, **kwargs)
-        captured["application"] = application
-        captured["input_buffer"] = application.layout.current_buffer
-        return application
+    def edit(editor_buffer):
+        editor_buffer.text = edited
 
-    class RecordingSession:
-        def __init__(self, surface):
-            self.surface = surface
+    _result, transcript = run_live_tui(
+        lambda tui: tokens.append(_edit_paste_and_send(tui, payload, edit)),
+        session_builder=lambda _surface: session,
+        background_turns=False,
+    )
 
-        def run_turn(self, text, *, cancellation_token=None):
-            delivered.append(text)
-            return 0
-
-    def wait_for(predicate, message):
-        deadline = time.monotonic() + FEED_STATE_TIMEOUT
-        while time.monotonic() < deadline:
-            if predicate():
-                return True
-            time.sleep(0.01)
-        feeder_errors.append(message)
-        return False
-
-    monkeypatch.setattr(app_module, "Application", capture_application)
-    with create_pipe_input() as pipe:
-
-        def feed():
-            pipe.send_text(_bracketed_paste(payload) + "\x1bp")
-            if not wait_for(
-                lambda: (
-                    captured.get("application") is not None
-                    and captured["application"].layout.current_buffer
-                    is not captured.get("input_buffer")
-                ),
-                "paste editor did not open",
-            ):
-                pipe.close()
-                return
-            editor_buffer = captured["application"].layout.current_buffer
-            assert editor_buffer.text == payload
-            editor_buffer.text = edited
-            pipe.send_text("\x13")
-            if not wait_for(
-                lambda: (
-                    captured["application"].layout.current_buffer is captured.get("input_buffer")
-                ),
-                "paste editor did not close after save",
-            ):
-                pipe.close()
-                return
-            captured["token_after_save"] = captured["input_buffer"].text
-            pipe.send_text("\r/exit\r")
-
-        feeder = _start_feeder(feed, pipe, feeder_errors)
-        with _feeder_failure_reported(feeder_errors):
-            _result, transcript = app_module.run_tui(
-                TuiState(model_name="test-model"),
-                owl_color=False,
-                input=pipe,
-                output=DummyOutput(),
-                session_builder=RecordingSession,
-                background_turns=False,
-            )
-        feeder.join(timeout=3)
-
-    assert not feeder.is_alive()
-    assert feeder_errors == []
-    assert captured["token_after_save"] == "[pasted #1 +2 lines]"
-    assert delivered == [edited]
+    assert tokens == ["[pasted #1 +2 lines]"]
+    assert session.delivered == [edited]
     assert [text for role, text in transcript if role == "user"] == ["[pasted #1 +2 lines]"]
 
 
-def _run_paste_editor_with_plain_selection(monkeypatch, edit_keys: str):
-    import time
-
-    from prompt_toolkit.application import Application as PromptToolkitApplication
-    from prompt_toolkit.input import create_pipe_input
-    from prompt_toolkit.output import DummyOutput
+def _run_paste_editor_with_plain_selection(edit_keys: str):
     from prompt_toolkit.selection import SelectionType
 
-    from alysis_code.cli_impl.tui import app as app_module
-
     payload = "\n".join(f"line {number}" for number in range(1, 10))
-    captured = {}
-    delivered = []
-    feeder_errors = []
+    session = _DeliveredSession()
 
-    def capture_application(*args, **kwargs):
-        application = PromptToolkitApplication(*args, **kwargs)
-        captured["application"] = application
-        captured["input_buffer"] = application.layout.current_buffer
-        return application
-
-    class RecordingSession:
-        def __init__(self, surface):
-            self.surface = surface
-
-        def run_turn(self, text, *, cancellation_token=None):
-            delivered.append(text)
-            return 0
-
-    def wait_for(predicate, message):
-        deadline = time.monotonic() + FEED_STATE_TIMEOUT
-        while time.monotonic() < deadline:
-            if predicate():
-                return True
-            time.sleep(0.01)
-        feeder_errors.append(message)
-        return False
-
-    monkeypatch.setattr(app_module, "Application", capture_application)
-    with create_pipe_input() as pipe:
-
-        def feed():
-            pipe.send_text(_bracketed_paste(payload) + "\x1bp")
-            if not wait_for(
-                lambda: (
-                    captured.get("application") is not None
-                    and captured["application"].layout.current_buffer
-                    is not captured.get("input_buffer")
-                ),
-                "paste editor did not open",
-            ):
-                pipe.close()
-                return
-            editor_buffer = captured["application"].layout.current_buffer
+    def feed(tui):
+        def edit(editor_buffer):
             editor_buffer.text = "abcd"
             editor_buffer.cursor_position = 4
             editor_buffer.start_selection(selection_type=SelectionType.CHARACTERS)
             editor_buffer.cursor_position = 2
             assert editor_buffer.selection_state is not None
             assert editor_buffer.selection_state.shift_mode is False
-            pipe.send_text(edit_keys)
-            time.sleep(0.05)
-            pipe.send_text("\x13")
-            if not wait_for(
-                lambda: (
-                    captured["application"].layout.current_buffer is captured.get("input_buffer")
-                ),
-                "paste editor did not close after save",
-            ):
-                pipe.close()
-                return
-            pipe.send_text("\r/exit\r")
+            tui.send_text(edit_keys)
 
-        feeder = _start_feeder(feed, pipe, feeder_errors)
-        with _feeder_failure_reported(feeder_errors):
-            app_module.run_tui(
-                TuiState(model_name="test-model"),
-                owl_color=False,
-                input=pipe,
-                output=DummyOutput(),
-                session_builder=RecordingSession,
-                background_turns=False,
-            )
-        feeder.join(timeout=3)
+        _edit_paste_and_send(tui, payload, edit)
 
-    assert not feeder.is_alive()
-    assert feeder_errors == []
-    return delivered
+    run_live_tui(feed, session_builder=lambda _surface: session, background_turns=False)
+    return session.delivered
 
 
-def test_editor_plain_selection_backspace_cuts_selected_span(monkeypatch):
-    assert _run_paste_editor_with_plain_selection(monkeypatch, "\x7f") == ["ab"]
+def test_editor_plain_selection_backspace_cuts_selected_span():
+    assert _run_paste_editor_with_plain_selection("\x7f") == ["ab"]
 
 
-def test_editor_plain_selection_printable_key_replaces_selected_span(monkeypatch):
-    assert _run_paste_editor_with_plain_selection(monkeypatch, "x") == ["abx"]
+def test_editor_plain_selection_printable_key_replaces_selected_span():
+    assert _run_paste_editor_with_plain_selection("x") == ["abx"]
 
 
-def test_live_paste_hint_tracks_tokens_on_welcome_delete_and_submit(monkeypatch):
-    import time
-
-    from prompt_toolkit.application import Application as PromptToolkitApplication
+def test_live_paste_hint_tracks_tokens_on_welcome_delete_and_submit():
     from prompt_toolkit.formatted_text import fragment_list_to_text, to_formatted_text
-    from prompt_toolkit.input import create_pipe_input
-    from prompt_toolkit.output import DummyOutput
-
-    from alysis_code.cli_impl.tui import app as app_module
 
     first = "\n".join(f"first {number}" for number in range(1, 10))
     second = "\n".join(f"second {number}" for number in range(1, 10))
-    captured = {}
-    delivered = []
-    feeder_errors = []
+    session = _DeliveredSession()
+    hints = {}
 
-    def capture_application(*args, **kwargs):
-        application = PromptToolkitApplication(*args, **kwargs)
-        captured["application"] = application
-        captured["input_buffer"] = application.layout.current_buffer
-        return application
-
-    class RecordingSession:
-        def __init__(self, surface):
-            self.surface = surface
-
-        def run_turn(self, text, *, cancellation_token=None):
-            delivered.append(text)
-            return 0
-
-    def wait_for(predicate, message):
-        deadline = time.monotonic() + FEED_STATE_TIMEOUT
-        while time.monotonic() < deadline:
-            if predicate():
-                return True
-            time.sleep(0.01)
-        feeder_errors.append(message)
-        return False
-
-    def status_snapshot():
-        root = captured["application"].layout.container.content
+    def status_snapshot(tui):
+        root = tui.application.layout.container.content
         status_container = root.children[1]
         status_window = status_container.content
         value = status_window.content.text
         fragments = value() if callable(value) else value
         return bool(status_container.filter()), fragment_list_to_text(to_formatted_text(fragments))
 
-    monkeypatch.setattr(app_module, "Application", capture_application)
-    with create_pipe_input() as pipe:
+    def feed(tui):
+        tui.send_text(_bracketed_paste(first))
+        tui.wait_until(lambda: tui.composer.text == "[pasted #1 +9 lines]", "the first paste token")
+        hints["one"] = status_snapshot(tui)
 
-        def feed():
-            pipe.send_text(_bracketed_paste(first))
-            if not wait_for(
-                lambda: (
-                    captured.get("input_buffer") is not None
-                    and captured["input_buffer"].text == "[pasted #1 +9 lines]"
-                ),
-                "first paste token did not appear",
-            ):
-                pipe.close()
-                return
-            captured["one"] = status_snapshot()
+        tui.send_text(_bracketed_paste(second))
+        tui.wait_until(
+            lambda: tui.composer.text.endswith("[pasted #2 +9 lines]"), "the second paste token"
+        )
+        hints["two"] = status_snapshot(tui)
 
-            pipe.send_text(_bracketed_paste(second))
-            if not wait_for(
-                lambda: captured["input_buffer"].text.endswith("[pasted #2 +9 lines]"),
-                "second paste token did not appear",
-            ):
-                pipe.close()
-                return
-            captured["two"] = status_snapshot()
+        tui.send_text("\x7f\x7f")
+        tui.wait_until(lambda: tui.composer.text == "", "both paste tokens deleted")
+        hints["deleted"] = status_snapshot(tui)
 
-            pipe.send_text("\x7f\x7f")
-            if not wait_for(
-                lambda: captured["input_buffer"].text == "",
-                "paste tokens were not deleted",
-            ):
-                pipe.close()
-                return
-            captured["deleted"] = status_snapshot()
+        tui.send_text(_bracketed_paste(first) + "\r")
+        tui.wait_until(lambda: session.delivered == [first], "the submitted paste")
+        hints["submitted"] = status_snapshot(tui)
+        tui.send_text("/exit\r")
 
-            pipe.send_text(_bracketed_paste(first) + "\r")
-            if not wait_for(lambda: delivered == [first], "paste payload was not submitted"):
-                pipe.close()
-                return
-            captured["submitted"] = status_snapshot()
-            pipe.send_text("/exit\r")
+    run_live_tui(feed, session_builder=lambda _surface: session, background_turns=False)
 
-        feeder = _start_feeder(feed, pipe, feeder_errors)
-        with _feeder_failure_reported(feeder_errors):
-            app_module.run_tui(
-                TuiState(model_name="test-model"),
-                owl_color=False,
-                input=pipe,
-                output=DummyOutput(),
-                session_builder=RecordingSession,
-                background_turns=False,
-            )
-        feeder.join(timeout=3)
-
-    assert not feeder.is_alive()
-    assert feeder_errors == []
-    assert captured["one"] == (True, "  pasted #1 +9 lines - alt+p to view")
-    assert captured["two"] == (True, "  2 pasted blocks - cursor on one, alt+p to view")
-    assert captured["deleted"] == (False, "")
-    assert "pasted" not in captured["submitted"][1]
+    assert hints["one"] == (True, "  pasted #1 +9 lines - alt+p to view")
+    assert hints["two"] == (True, "  2 pasted blocks - cursor on one, alt+p to view")
+    assert hints["deleted"] == (False, "")
+    assert "pasted" not in hints["submitted"][1]
 
 
-def _run_alt_p_away_from_paste_tokens(monkeypatch, payloads):
-    import time
+def _editor_opened_by_alt_p_away_from_paste_tokens(payloads):
+    """Paste ``payloads``, press Alt+P at the start of the line, and return what opened."""
+    opened = []
 
-    from prompt_toolkit.application import Application as PromptToolkitApplication
-    from prompt_toolkit.input import create_pipe_input
-    from prompt_toolkit.output import DummyOutput
+    def feed(tui):
+        pastes = " between ".join(_bracketed_paste(payload) for payload in payloads)
+        tui.send_text("lead " + pastes + "\x1b[H\x1bp")
+        tui.wait_until_keys_handled()
+        if tui.focused_buffer is not tui.composer:
+            opened.append(tui.focused_buffer.text)
+            # A lone Esc counts once no other key can follow it; no need to wait long for one.
+            tui.application.ttimeoutlen = tui.application.timeoutlen = 0.05
+            tui.send_text("\x1b")
+            tui.wait_until(lambda: tui.focused_buffer is tui.composer, "a closed paste editor")
+        # Clear the line with keys too: they cannot overtake the ones before them.
+        tui.send_text("\x05\x15/exit\r")
 
-    from alysis_code.cli_impl.tui import app as app_module
-
-    captured = {}
-    feeder_errors = []
-
-    def capture_application(*args, **kwargs):
-        application = PromptToolkitApplication(*args, **kwargs)
-        # Pipe input delivers each escape sequence atomically. Keep both parser
-        # delays short so cancelling the editor does not wait 1.5 seconds for
-        # hypothetical more keys.
-        application.ttimeoutlen = 0.05
-        application.timeoutlen = 0.05
-        captured["application"] = application
-        captured["input_buffer"] = application.layout.current_buffer
-        return application
-
-    def wait_for(predicate, message):
-        deadline = time.monotonic() + FEED_STATE_TIMEOUT
-        while time.monotonic() < deadline:
-            if predicate():
-                return True
-            time.sleep(0.01)
-        feeder_errors.append(message)
-        return False
-
-    monkeypatch.setattr(app_module, "Application", capture_application)
-    with create_pipe_input() as pipe:
-
-        def feed():
-            keys = "lead " + " between ".join(_bracketed_paste(payload) for payload in payloads)
-            pipe.send_text(keys + "\x1b[H\x1bp")
-            if len(payloads) == 1:
-                if not wait_for(
-                    lambda: (
-                        captured.get("application") is not None
-                        and captured["application"].layout.current_buffer
-                        is not captured.get("input_buffer")
-                    ),
-                    "single-token alt+p did not open the editor",
-                ):
-                    pipe.close()
-                    return
-                captured["editor_text"] = captured["application"].layout.current_buffer.text
-                pipe.send_text("\x1b")
-                if not wait_for(
-                    lambda: (
-                        captured["application"].layout.current_buffer
-                        is captured.get("input_buffer")
-                    ),
-                    "paste editor did not close",
-                ):
-                    pipe.close()
-                    return
-            else:
-                if not wait_for(
-                    lambda: captured.get("application") is not None,
-                    "application was never constructed",
-                ):
-                    pipe.close()
-                    return
-                time.sleep(0.1)
-                captured["editor_open"] = captured[
-                    "application"
-                ].layout.current_buffer is not captured.get("input_buffer")
-                if captured["editor_open"]:
-                    # An unexpectedly open editor float would swallow "/exit"
-                    # as text and hang the app forever (the pre-hardening
-                    # flaky-hang mechanism). Close it so the test can FAIL
-                    # honestly on the assertion instead.
-                    pipe.send_text("\x1b")
-                    wait_for(
-                        lambda: (
-                            captured["application"].layout.current_buffer
-                            is captured.get("input_buffer")
-                        ),
-                        "unexpected editor did not close",
-                    )
-            captured["input_buffer"].text = ""
-            pipe.send_text("/exit\r")
-            # Failsafe: if the app is still running after /exit, force an exit
-            # so a regression shows up as a failed assertion with
-            # feeder_errors context, never as an infinite hang.
-            deadline = time.monotonic() + FEED_STATE_TIMEOUT
-            while time.monotonic() < deadline:
-                application = captured.get("application")
-                if application is not None and not application.is_running:
-                    return
-                time.sleep(0.05)
-            application = captured.get("application")
-            if application is not None and application.is_running:
-                feeder_errors.append("app did not exit after /exit; forced exit")
-                try:
-                    application.loop.call_soon_threadsafe(application.exit)
-                except Exception:
-                    pipe.close()
-
-        feeder = _start_feeder(feed, pipe, feeder_errors)
-        with _feeder_failure_reported(feeder_errors):
-            app_module.run_tui(
-                TuiState(model_name="test-model"),
-                owl_color=False,
-                input=pipe,
-                output=DummyOutput(),
-            )
-        feeder.join(timeout=3)
-
-    assert not feeder.is_alive()
-    return captured, feeder_errors
+    run_live_tui(feed)
+    return opened
 
 
-def test_single_paste_alt_p_away_from_token_opens_editor(monkeypatch):
+def test_single_paste_alt_p_away_from_token_opens_editor():
     payload = "\n".join(f"line {number}" for number in range(1, 10))
 
-    captured, feeder_errors = _run_alt_p_away_from_paste_tokens(monkeypatch, [payload])
-
-    assert feeder_errors == []
-    assert captured["editor_text"] == payload
+    assert _editor_opened_by_alt_p_away_from_paste_tokens([payload]) == [payload]
 
 
-def test_two_pastes_alt_p_away_from_tokens_keeps_placeholder_noop(monkeypatch):
+def test_two_pastes_alt_p_away_from_tokens_keeps_placeholder_noop():
     first = "\n".join(f"first {number}" for number in range(1, 10))
     second = "\n".join(f"second {number}" for number in range(1, 10))
 
-    captured, feeder_errors = _run_alt_p_away_from_paste_tokens(monkeypatch, [first, second])
-
-    assert feeder_errors == []
-    assert captured["editor_open"] is False
+    assert _editor_opened_by_alt_p_away_from_paste_tokens([first, second]) == []
 
 
 def test_headless_runs_agent_turn():
@@ -1794,22 +1440,17 @@ def test_mouse_capture_window_preserves_raw_screen_coordinates():
     assert seen == [Point(x=19, y=11)]
 
 
-def test_transcript_selection_drag_autoscrolls_at_top_edge(monkeypatch):
-    import time
-
-    from prompt_toolkit.application import Application as PromptToolkitApplication
-    from prompt_toolkit.input import create_pipe_input
-    from prompt_toolkit.output import DummyOutput
-
+def _drag_captured(tui):
     from alysis_code.cli_impl.tui import app as app_module
 
-    captured = {}
-    feeder_errors = []
+    return any(
+        isinstance(window, app_module._MouseCaptureWindow) and window.render_info is not None
+        for window in tui.application.layout.find_all_windows()
+    )
 
-    def capture_application(*args, **kwargs):
-        application = PromptToolkitApplication(*args, **kwargs)
-        captured["application"] = application
-        return application
+
+def test_transcript_selection_drag_autoscrolls_at_top_edge(monkeypatch):
+    from alysis_code.cli_impl.tui import app as app_module
 
     class LongReplySession:
         def __init__(self, surface):
@@ -1822,179 +1463,68 @@ def test_transcript_selection_drag_autoscrolls_at_top_edge(monkeypatch):
             )
             return 0
 
-    def wait_for(predicate, message):
-        deadline = time.monotonic() + FEED_STATE_TIMEOUT
-        while time.monotonic() < deadline:
-            if predicate():
-                return True
-            time.sleep(0.01)
-        feeder_errors.append(message)
-        return False
+    def feed(tui):
+        def transcript_window():
+            return next(
+                (
+                    window
+                    for window in tui.application.layout.find_all_windows()
+                    if isinstance(window.content, app_module._ScrollableControl)
+                    and window.render_info is not None
+                    and window.vertical_scroll > 0
+                ),
+                None,
+            )
 
-    def stop_app():
-        application = captured.get("application")
-        if application is not None and application.loop is not None:
-            application.loop.call_soon_threadsafe(application.exit)
+        tui.send_text("hello\r")
+        tui.wait_until(lambda: transcript_window() is not None, "a scrolled transcript")
+        window = transcript_window()
+        assert window is not None and window.render_info is not None
+        info = window.render_info
+        before = window.vertical_scroll
+        x = info._x_offset + 2
+        bottom = info._y_offset + info.window_height - 2
+        top = info._y_offset
+        tui.send_text(f"\x1b[<0;{x + 1};{bottom + 1}M")
+        tui.wait_until(lambda: _drag_captured(tui), "a captured transcript drag")
+        tui.send_text(f"\x1b[<32;{x + 1};{top + 1}M")
+        tui.wait_until(lambda: window.vertical_scroll < before, "a transcript scrolled upward")
+        tui.send_text(f"\x1b[<0;{x + 1};{top + 1}m")
+        tui.application.loop.call_soon_threadsafe(tui.application.exit)
 
-    monkeypatch.setattr(app_module, "Application", capture_application)
     monkeypatch.setattr(app_module, "copy_text_to_clipboard", lambda _text: None)
-    with create_pipe_input() as pipe:
-
-        def feed():
-            pipe.send_text("hello\r")
-
-            def transcript_window():
-                application = captured.get("application")
-                if application is None:
-                    return None
-                return next(
-                    (
-                        window
-                        for window in application.layout.find_all_windows()
-                        if isinstance(window.content, app_module._ScrollableControl)
-                        and window.render_info is not None
-                        and window.vertical_scroll > 0
-                    ),
-                    None,
-                )
-
-            if not wait_for(lambda: transcript_window() is not None, "transcript did not render"):
-                stop_app()
-                return
-            window = transcript_window()
-            assert window is not None and window.render_info is not None
-            info = window.render_info
-            before = window.vertical_scroll
-            x = info._x_offset + 2
-            bottom = info._y_offset + info.window_height - 2
-            top = info._y_offset
-            pipe.send_text(f"\x1b[<0;{x + 1};{bottom + 1}M")
-            if not wait_for(
-                lambda: any(
-                    isinstance(candidate, app_module._MouseCaptureWindow)
-                    and candidate.render_info is not None
-                    for candidate in captured["application"].layout.find_all_windows()
-                ),
-                "transcript drag capture did not activate",
-            ):
-                stop_app()
-                return
-            pipe.send_text(f"\x1b[<32;{x + 1};{top + 1}M")
-            if not wait_for(
-                lambda: window.vertical_scroll < before,
-                "transcript selection did not auto-scroll upward",
-            ):
-                stop_app()
-                return
-            pipe.send_text(f"\x1b[<0;{x + 1};{top + 1}m")
-            stop_app()
-
-        feeder = _start_feeder(feed, pipe, feeder_errors)
-        with _feeder_failure_reported(feeder_errors):
-            app_module.run_tui(
-                TuiState(model_name="test-model"),
-                owl_color=False,
-                input=pipe,
-                output=DummyOutput(),
-                session_builder=LongReplySession,
-                background_turns=False,
-            )
-        feeder.join(timeout=4)
-
-    assert not feeder.is_alive()
-    assert feeder_errors == []
+    run_live_tui(feed, session_builder=LongReplySession, background_turns=False)
 
 
-def test_editor_selection_drag_autoscrolls_at_bottom_edge(monkeypatch):
-    import time
-
-    from prompt_toolkit.application import Application as PromptToolkitApplication
-    from prompt_toolkit.input import create_pipe_input
-    from prompt_toolkit.output import DummyOutput
-
-    from alysis_code.cli_impl.tui import app as app_module
-
+def test_editor_selection_drag_autoscrolls_at_bottom_edge():
     payload = "\n".join(f"editor row {number}" for number in range(100))
-    captured = {}
-    feeder_errors = []
 
-    def capture_application(*args, **kwargs):
-        application = PromptToolkitApplication(*args, **kwargs)
-        captured["application"] = application
-        captured["input_buffer"] = application.layout.current_buffer
-        return application
+    def feed(tui):
+        tui.send_text(_bracketed_paste(payload) + "\x1bp")
+        tui.wait_until(
+            lambda: (
+                tui.focused_buffer is not tui.composer
+                and tui.application.layout.current_window.render_info is not None
+            ),
+            "a drawn paste editor",
+        )
+        editor_buffer = tui.focused_buffer
+        info = tui.application.layout.current_window.render_info
+        assert info is not None
+        x = info._x_offset + 2
+        top = info._y_offset + 1
+        bottom = info._y_offset + info.window_height - 1
+        tui.send_text(f"\x1b[<0;{x + 1};{top + 1}M")
+        tui.wait_until(lambda: _drag_captured(tui), "a captured editor drag")
+        tui.send_text(f"\x1b[<32;{x + 1};{bottom + 1}M")
+        tui.wait_until(
+            lambda: editor_buffer.document.cursor_position_row >= info.window_height,
+            "an editor scrolled downward",
+        )
+        tui.send_text(f"\x1b[<0;{x + 1};{bottom + 1}m")
+        tui.application.loop.call_soon_threadsafe(tui.application.exit)
 
-    def wait_for(predicate, message):
-        deadline = time.monotonic() + FEED_STATE_TIMEOUT
-        while time.monotonic() < deadline:
-            if predicate():
-                return True
-            time.sleep(0.01)
-        feeder_errors.append(message)
-        return False
-
-    def stop_app():
-        application = captured.get("application")
-        if application is not None and application.loop is not None:
-            application.loop.call_soon_threadsafe(application.exit)
-
-    monkeypatch.setattr(app_module, "Application", capture_application)
-    with create_pipe_input() as pipe:
-
-        def feed():
-            pipe.send_text(_bracketed_paste(payload) + "\x1bp")
-            if not wait_for(
-                lambda: (
-                    captured.get("application") is not None
-                    and captured["application"].layout.current_buffer
-                    is not captured.get("input_buffer")
-                    and captured["application"].layout.current_window.render_info is not None
-                ),
-                "paste editor did not render",
-            ):
-                stop_app()
-                return
-            application = captured["application"]
-            window = application.layout.current_window
-            editor_buffer = application.layout.current_buffer
-            info = window.render_info
-            assert info is not None
-            x = info._x_offset + 2
-            top = info._y_offset + 1
-            bottom = info._y_offset + info.window_height - 1
-            pipe.send_text(f"\x1b[<0;{x + 1};{top + 1}M")
-            if not wait_for(
-                lambda: any(
-                    isinstance(candidate, app_module._MouseCaptureWindow)
-                    and candidate.render_info is not None
-                    for candidate in application.layout.find_all_windows()
-                ),
-                "editor drag capture did not activate",
-            ):
-                stop_app()
-                return
-            pipe.send_text(f"\x1b[<32;{x + 1};{bottom + 1}M")
-            if not wait_for(
-                lambda: editor_buffer.document.cursor_position_row >= info.window_height,
-                "editor selection did not auto-scroll downward",
-            ):
-                stop_app()
-                return
-            pipe.send_text(f"\x1b[<0;{x + 1};{bottom + 1}m")
-            stop_app()
-
-        feeder = _start_feeder(feed, pipe, feeder_errors)
-        with _feeder_failure_reported(feeder_errors):
-            app_module.run_tui(
-                TuiState(model_name="test-model"),
-                owl_color=False,
-                input=pipe,
-                output=DummyOutput(),
-            )
-        feeder.join(timeout=4)
-
-    assert not feeder.is_alive()
-    assert feeder_errors == []
+    run_live_tui(feed)
 
 
 def test_headless_pageup_pagedown_do_not_crash():
@@ -2325,7 +1855,6 @@ def test_interactive_cancel_records_request_before_provider_abort():
 
 
 def test_nonblocking_cancel_fans_out_child_without_waiting_for_provider_abort():
-    import threading
 
     from alysis_code.cancellation import InteractiveCancellationToken
 

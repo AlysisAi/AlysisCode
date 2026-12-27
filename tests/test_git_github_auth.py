@@ -9,6 +9,7 @@ import pytest
 from alysis_code.config import ConfigError
 from alysis_code.git_github_auth import GithubCredential, load_credential, validate_command
 from alysis_code.git_native import clone_destination, run
+from alysis_code.git_safe import with_git_config
 from alysis_code.sandbox_runner import select_shell_sandbox_backend
 from alysis_code.sandbox_settings import ShellSandboxSettings
 
@@ -101,6 +102,15 @@ def test_credential_loader_uses_fixed_host_reader_without_workspace_or_token_ove
     assert ("url.https://github.com/.insteadOf", "git@github.com:") in config
     assert ("http.followRedirects", "false") in config
     assert all("github.com" in k for k, v in config if "Authorization" in v)
+    # Git's upkeep stays off as in every sandboxed command. Nothing else that was set stays: a
+    # setting for GitHub's own address outranks the general ones, wherever it stands.
+    assert ("gc.auto", "0") in config and ("maintenance.auto", "false") in config
+    env = with_git_config({}, [("http.https://github.com/.sslVerify", "false")] * 20)
+    credential.configure(env)
+    assert [
+        (env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"])
+        for i in range(int(env["GIT_CONFIG_COUNT"]))
+    ] == config
     assert credential.token not in credential.redact(credential.token)
     assert credential.basic not in credential.redact(credential.basic)
 

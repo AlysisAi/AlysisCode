@@ -26,9 +26,37 @@ export type QuestionOption = {
   readonly style?: "primary" | "neutral" | "danger";
 };
 
+export type ApprovalCopyKey = "title.fileChange" | "title.replaceFile" | "title.replaceNamed" | "title.operation" | "title.operationScope" | "title.operationIn" | "title.deleteData" | "title.deleteDataScope" | "title.deleteDataIn" | "title.runCommand" | "title.runCommandScope" | "title.runCommandIn" | "title.allowChange" | "title.allowChangeScope" | "title.allowChangeIn" | "title.deleteSelected" | "title.deleteSelectedIn" | "title.forgetMemories" | "title.removeNote" | "title.createOwl" | "title.shareTaskWith" | "title.shareTaskWithOwls" | "title.shareTaskWithOwl" | "action.changeFile" | "action.replaceFile" | "action.deleteThem" | "action.runCommand" | "action.takeAction" | "action.forgetMemories" | "action.removeNote" | "action.createRoutine" | "action.createOwl" | "action.shareTask" | "label.app" | "label.action" | "label.scope" | "label.matching" | "label.note" | "label.where" | "label.when" | "label.firstRun" | "label.owl" | "label.runsOn" | "label.settings" | "label.task" | "label.name" | "label.role" | "label.instructions" | "label.completeWhen" | "value.selectedItems" | "value.selectedItemsScope" | "value.whereConversation" | "value.whereOwlAndProfile" | "value.whereEverything" | "value.whereOwlNotes" | "value.whereConversationOrOwl" | "value.privateText" | "value.alsoAtStartup";
+
+export type ApprovalCopyParams = {
+  readonly operation?: string;
+  readonly scope?: string;
+  readonly app?: string;
+  readonly name?: string;
+  readonly names?: string;
+  readonly when?: string;
+  readonly count?: number;
+};
+
+export type ApprovalCopyRef = {
+  readonly key: ApprovalCopyKey;
+  readonly params?: ApprovalCopyParams;
+};
+
+export type ApprovalCopy = {
+  readonly title?: ApprovalCopyRef;
+  readonly action?: ApprovalCopyRef;
+};
+
+export type ApprovalDetailCopy = {
+  readonly label?: ApprovalCopyRef;
+  readonly value?: ApprovalCopyRef;
+};
+
 export type ApprovalDetail = {
   readonly label: string;
   readonly value: string;
+  readonly copy?: ApprovalDetailCopy;
 };
 
 export type ApprovalRaw = {
@@ -184,6 +212,7 @@ export type ApprovalRequested = EventEnvelope & {
   readonly action?: string;
   readonly fullAccessAllows?: boolean;
   readonly permission?: ApprovalPermission;
+  readonly copy?: ApprovalCopy;
 };
 
 export type DraftCreated = EventEnvelope & {

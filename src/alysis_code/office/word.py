@@ -428,6 +428,7 @@ def _metadata(data: bytes, parts: dict | None = None) -> dict:
                 "editable": reason is None,
                 "edit_restriction": reason,
                 **({"in_table": place} if (place := places.cell(paragraph)) else {}),
+                **({"page_break": True} if word_structure.breaks_page(paragraph) else {}),
                 **({"links": links} if links else {}),
             }
         )

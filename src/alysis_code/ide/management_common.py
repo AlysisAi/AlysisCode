@@ -11,12 +11,12 @@ from typing import Any
 from ..config import ConfigError
 from ..workspace_binding import WorkspaceAction, WorkspaceBindingError
 from ..workspace_binding_ui import resolve_startup_workspace_binding
-from .protocol import ProtocolError, RequestId, secret_text_redactor
-
-_SECRET_ASSIGNMENT_PATTERN = re.compile(
-    r"(?i)\b([A-Z0-9_.-]*(?:api[_-]?key|token|secret|password|credential)[A-Z0-9_.-]*\s*[:=]\s*)([^\s,;&]+)"
+from .protocol import (
+    _SECRET_ASSIGNMENT_PATTERN,
+    ProtocolError,
+    RequestId,
+    secret_text_redactor,
 )
-
 
 _URL_USERINFO_PATTERN = re.compile(
     r"(?i)\b((?:git\+)?https?://)([^/@\s]+)@([A-Za-z0-9.-]+(?::\d+)?)"

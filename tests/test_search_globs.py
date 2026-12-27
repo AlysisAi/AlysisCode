@@ -19,6 +19,7 @@ _FILES = (
     "έγγραφα/αρχείο/παλιό.md",
     "build[1]/x.py",
     ".github/ci.yml",
+    ".gitlab-ci.yml",
     ".git/config",
 )
 
@@ -53,6 +54,10 @@ def tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         # From the searched folder, and from the workspace.
         (["lib/*.py"], "src", {"src/lib/util.py"}),
         (["src/lib/*.py"], "src", {"src/lib/util.py"}),
+        # A hidden folder or file that the search names is no longer one to leave out.
+        (None, ".github", {".github/ci.yml"}),
+        (["*.yml"], ".github", {".github/ci.yml"}),
+        ([".gitlab*"], ".", {".gitlab-ci.yml"}),
     ],
 )
 def test_file_patterns_choose_the_same_files_with_and_without_ripgrep(

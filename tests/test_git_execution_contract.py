@@ -78,7 +78,7 @@ def test_process_uses_explicit_cwd_closed_stdin_and_noninteractive_environment(r
 
     monkeypatch.setattr(git.subprocess, "run", run)
     supplied = {**os.environ, "GIT_PAGER": "broken-pager", "GIT_INDEX_FILE": "private-index"}
-    git._run_git(repo, ["status"], env=supplied)
+    git._run_git(repo, ["rev-parse", "HEAD"], env=supplied)
     argv, options = calls[0]
     assert "--no-pager" in argv
     assert options["cwd"] == str(repo)
@@ -97,7 +97,7 @@ def test_timeout_is_a_git_error_with_partial_diagnostics(repo, monkeypatch):
 
     monkeypatch.setattr(git.subprocess, "run", timeout)
     with pytest.raises(git.GitError, match="timed out") as caught:
-        git._run_git(repo, ["status"])
+        git._run_git(repo, ["rev-parse", "HEAD"])
     assert "partial diagnostic" in str(caught.value)
 
 

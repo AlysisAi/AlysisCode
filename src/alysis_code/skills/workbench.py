@@ -21,7 +21,12 @@ from uuid import uuid4
 
 from ..installer_git import run_installer_git
 from .install import _extract_skill_zip
-from .paths import global_managed_skill_root, project_managed_skill_root, skill_bundle_dir_name
+from .paths import (
+    global_managed_skill_root,
+    project_managed_skill_root,
+    skill_bundle_dir_name,
+    user_project_skills_state_path,
+)
 from .state import (
     ManagedSkillRecord,
     SkillLifecycleError,
@@ -483,7 +488,11 @@ class SkillWorkbench:
                 workspace / ".alysis/skills.json",
             )
         else:
-            paths = (root, root.parent / "skills.json")
+            paths = (
+                root,
+                root.parent / "skills.json",
+                user_project_skills_state_path(user_config_dir=self.user_config_dir),
+            )
         for path in paths:
             if _is_link(path):
                 raise SkillLifecycleError(
@@ -521,14 +530,14 @@ class SkillWorkbench:
     ) -> None:
         from ..extensions.component_activation import build_plugin_activation_index
 
-        owner = build_plugin_activation_index(workspace).skill_lookup_to_plugin_id.get(
-            record.name.casefold()
+        project = record.scope == "project"
+        owner = build_plugin_activation_index(workspace).plugin_for_skill_name(
+            record.name, in_workspace=project
         )
         if owner:
             raise SkillLifecycleError(
                 f"This name belongs to plugin {owner}. Copy it with a different name to customize it."
             )
-        project = record.scope == "project"
         self._root(workspace, project)
         state = (
             load_project_skill_state(workspace)

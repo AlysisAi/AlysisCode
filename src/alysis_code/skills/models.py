@@ -33,6 +33,15 @@ class SkillBundle:
     def source_label(self) -> str:
         return f"{self.source_scope}/{self.source_kind}"
 
+    @property
+    def from_workspace(self) -> bool:
+        """Whether the skill was found in the workspace's own folders.
+
+        Such a skill arrives with the project, which can be one somebody else wrote. The person's
+        own skills, the built-in ones and a folder the host names are not found that way.
+        """
+        return self.source_scope == "project" and self.ancestor_distance is not None
+
     def usable_with(self, tool_names: Collection[str]) -> bool:
         """Whether a session with these tools can follow this skill: it has every declared one."""
         return all(name in tool_names for name in self.uses_tools)

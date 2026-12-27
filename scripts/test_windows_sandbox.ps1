@@ -61,6 +61,7 @@ try {
         'tests/test_managed_session_windows.py', 'tests/test_native_approval_routing.py',
         'tests/test_managed_session_persistence.py', 'tests/test_managed_session_recovery.py',
         'tests/test_command_text.py',
+        'tests/test_windows_command_of_several_lines.py',
         'tests/test_sandbox_bookkeeping.py', 'tests/test_windows_sandbox_bookkeeping.py',
         'tests/test_command_text_usage.py', 'tests/test_desktop_run_contract.py',
         'tests/test_ide_protocol.py', 'tests/test_task_outcome_authority.py',

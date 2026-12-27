@@ -31,8 +31,10 @@ Managed native roots:
 
 Managed lifecycle state:
 
-- project overrides/state: `./.alysis/skills.json`
+- project state and overrides for project-local skills: `./.alysis/skills.json`
 - global lifecycle state: `~/.config/alysis/skills.json`
+- your per-project overrides for user-global and bundled skills:
+  `~/.config/alysis/skills-by-project.json`
 
 Runtime and inspection flows treat malformed lifecycle state as non-fatal:
 
@@ -188,6 +190,11 @@ alysis skill enable verification-playbook --project --path ./packages/app
 
 Project overrides are name-based and apply only within that workspace. They do not rename or edit
 foreign interop bundle directories.
+
+Where an override is kept depends on whose skill it is. The file inside a workspace travels with a
+cloned or downloaded project, so it decides only about that project's own skills. An override for
+a user-global or bundled skill is kept in your user settings, under the workspace's path, and a
+list inside a workspace that names such a skill is ignored.
 
 ## Remove / Uninstall
 

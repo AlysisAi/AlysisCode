@@ -26,7 +26,7 @@ def _run_git_checked(
         cmd = build_git_cmd(root, args, extra_config=extra_config, disable_filters=disable_filters)
         cp = subprocess.run(
             cmd,
-            env=build_git_process_env() if disable_filters else None,
+            env=build_git_process_env(),
             check=False,
             capture_output=True,
             **command_text(),

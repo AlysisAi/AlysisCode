@@ -4,7 +4,7 @@ import copy
 import json
 import logging
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -721,6 +721,14 @@ def _tool_use_blocks_from_tool_calls(
     return blocks
 
 
+def _thinking_key(block: Any) -> str | None:
+    """What identifies a block of thinking that the provider signed or sealed."""
+    if not isinstance(block, dict) or block.get("type") not in {"thinking", "redacted_thinking"}:
+        return None
+    key = block.get("signature") or block.get("data")
+    return key if isinstance(key, str) and key else None
+
+
 def _is_tool_result_user_message(message: dict[str, Any]) -> bool:
     if str(message.get("role") or "") != "user":
         return False
@@ -736,6 +744,7 @@ def _anthropic_messages_from_messages(
     messages: list[dict[str, Any]],
     *,
     preserve_system_cache_prefix: bool = False,
+    unusable_thinking: Collection[str] = (),
 ) -> tuple[str | list[dict[str, Any]] | None, list[dict[str, Any]], int | None]:
     system_parts: list[str] = []
     system_blocks: list[dict[str, Any]] = []
@@ -789,7 +798,11 @@ def _anthropic_messages_from_messages(
                 anthropic_messages.append({"role": "user", "content": blocks})
             continue
         if role == "assistant":
-            metadata_blocks = _metadata_content_blocks(message)
+            metadata_blocks = [
+                block
+                for block in _metadata_content_blocks(message)
+                if _thinking_key(block) not in unusable_thinking
+            ]
             if metadata_blocks:
                 for block in metadata_blocks:
                     if block.get("type") == "tool_use" and isinstance(block.get("id"), str):
@@ -1343,7 +1356,9 @@ def _unusable_interrupted_reply(data: Any, *, text: str, has_tool_calls: bool) -
 
 
 def _response_from_json(data: dict[str, Any]) -> httpx.Response:
-    return httpx.Response(200, json=data)
+    # In ASCII, half an emoji stays an escape, and two halves from two events become one again.
+    # NaN isn't JSON: kept in the chat, it would fail every later request.
+    return httpx.Response(200, content=json.dumps(data, allow_nan=False).encode("ascii"))
 
 
 def _event_index(data: dict[str, Any], *, event_type: str) -> int:
@@ -1693,7 +1708,26 @@ class AnthropicMessagesClient:
         self._input_token_count_available: bool | None = None
         self._temperature_omit_after_rejection = False
         self._thinking_display_supported: bool | None = None
+        # Thinking the provider said belongs to another conversation, by signature.
+        self._unusable_thinking: set[str] = set()
         self._wire_request_diagnostics = WireRequestDiagnostics()
+
+    def _learn_unusable_thinking(self, error: LLMError, sent: list[dict[str, Any]]) -> bool:
+        """Whether the same conversation can be sent again without the thinking in it.
+
+        A signature holds only while nothing before its block has changed. Notes, tools and a
+        shortened chat do change it. Text and tool calls stay, and so does later thinking.
+        """
+        said = str(getattr(error, "provider_error_body", "")).casefold()
+        if (
+            getattr(error, "provider_status_code", None) != 400
+            or "thinking" not in said
+            or "signature" not in said
+        ):
+            return False
+        found = {_thinking_key(block) for item in sent for block in item["content"]} - {None}
+        self._unusable_thinking |= found
+        return bool(found)
 
     def _headers(self) -> dict[str, str]:
         headers = merge_canonical_headers(
@@ -1755,7 +1789,9 @@ class AnthropicMessagesClient:
             return None
         messages = gate_messages_for_provider_route(messages, self.route_identity)
         system, anthropic_messages, stable_system_blocks = _anthropic_messages_from_messages(
-            messages, preserve_system_cache_prefix=self.prompt_cache_control_enabled
+            messages,
+            preserve_system_cache_prefix=self.prompt_cache_control_enabled,
+            unusable_thinking=self._unusable_thinking,
         )
         tool_mapping = _anthropic_tools(
             tools,
@@ -1844,17 +1880,22 @@ class AnthropicMessagesClient:
                 raw_provider_usage=copy.deepcopy(data),
             )
 
-        with input_token_count_request():
-            return run_provider_limited_call(
-                call=_send_request,
-                provider_key=self.provider_key,
-                provider_concurrency_caps=self.provider_concurrency_caps,
-                retry_settings=self.provider_retry_settings,
-                operation="anthropic_messages_count_input_tokens",
-                sleep_fn=self._provider_sleep_fn,
-                random_fn=self._provider_random_fn,
-                retry_deadline_allows=getattr(self, "_provider_retry_deadline_allows", None),
-            )
+        try:
+            with input_token_count_request():
+                return run_provider_limited_call(
+                    call=_send_request,
+                    provider_key=self.provider_key,
+                    provider_concurrency_caps=self.provider_concurrency_caps,
+                    retry_settings=self.provider_retry_settings,
+                    operation="anthropic_messages_count_input_tokens",
+                    sleep_fn=self._provider_sleep_fn,
+                    random_fn=self._provider_random_fn,
+                    retry_deadline_allows=getattr(self, "_provider_retry_deadline_allows", None),
+                )
+        except LLMError as error:
+            if not self._learn_unusable_thinking(error, anthropic_messages):
+                raise
+        return self.count_input_tokens(messages=messages, tools=tools, tool_choice=tool_choice)
 
     def chat(
         self,
@@ -1871,6 +1912,7 @@ class AnthropicMessagesClient:
         cancellation_token: Any | None = None,
         request_plan: LLMRequestPlan | None = None,
     ) -> LLMResponse:
+        asked = {name: value for name, value in locals().items() if name != "self"}
         default_cache = RequestCachePlan(
             strategy="anthropic_cache_control" if self.prompt_cache_control_enabled else "none",
             mode="automatic" if self.prompt_cache_control_enabled else "manual",
@@ -1912,7 +1954,9 @@ class AnthropicMessagesClient:
 
         cache_control = plan.cache.anthropic_cache_control_payload()
         system, anthropic_messages, stable_system_blocks = _anthropic_messages_from_messages(
-            messages, preserve_system_cache_prefix=cache_control is not None
+            messages,
+            preserve_system_cache_prefix=cache_control is not None,
+            unusable_thinking=self._unusable_thinking,
         )
         tool_mapping = _anthropic_tools(
             tools,
@@ -2514,28 +2558,35 @@ class AnthropicMessagesClient:
                 active_request_plan_metadata,
             )
 
-        result = stamp_response_for_route(
-            telemetry.run(
-                lambda: run_provider_limited_call(
-                    call=_send_request,
-                    provider_key=provider_key,
-                    provider_concurrency_caps=self.provider_concurrency_caps,
-                    retry_settings=self.provider_retry_settings,
-                    operation="anthropic_messages_chat",
-                    sleep_fn=self._provider_sleep_fn,
-                    random_fn=self._provider_random_fn,
-                    on_retry=_on_provider_retry,
-                    on_retry_event=getattr(
-                        self,
-                        "_provider_retry_event_observer",
-                        None,
-                    ),
-                    retry_deadline_allows=getattr(self, "_provider_retry_deadline_allows", None),
-                    cancellation_token=cancellation_token,
-                )
-            ),
-            self.route_identity,
-        )
+        try:
+            result = stamp_response_for_route(
+                telemetry.run(
+                    lambda: run_provider_limited_call(
+                        call=_send_request,
+                        provider_key=provider_key,
+                        provider_concurrency_caps=self.provider_concurrency_caps,
+                        retry_settings=self.provider_retry_settings,
+                        operation="anthropic_messages_chat",
+                        sleep_fn=self._provider_sleep_fn,
+                        random_fn=self._provider_random_fn,
+                        on_retry=_on_provider_retry,
+                        on_retry_event=getattr(
+                            self,
+                            "_provider_retry_event_observer",
+                            None,
+                        ),
+                        retry_deadline_allows=getattr(
+                            self, "_provider_retry_deadline_allows", None
+                        ),
+                        cancellation_token=cancellation_token,
+                    )
+                ),
+                self.route_identity,
+            )
+        except LLMError as error:
+            if not self._learn_unusable_thinking(error, anthropic_messages):
+                raise
+            return self.chat(**asked)
         if _unusable_interrupted_reply(
             result.raw, text=result.content, has_tool_calls=bool(result.tool_calls)
         ):

@@ -4,6 +4,10 @@ import base64
 import builtins
 import io
 import json
+import struct
+import zlib
+from email.parser import BytesParser
+from email.policy import HTTP
 from pathlib import Path
 
 import httpx
@@ -304,6 +308,147 @@ def test_an_edit_refuses_a_source_that_is_not_a_picture_before_any_request(
             transport=httpx.MockTransport(handler),
         )
     assert requests == []
+
+
+def _sent_to_change(tmp_path: Path, source: bytes) -> tuple[bytes, str]:
+    """The picture and its type as they reach the provider when ``source`` is to be changed."""
+    sent = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        form = BytesParser(policy=HTTP).parsebytes(
+            b"Content-Type: "
+            + request.headers["Content-Type"].encode()
+            + b"\r\n\r\n"
+            + request.read()
+        )
+        sent.extend(part for part in form.iter_parts() if part.get_filename())
+        image = base64.b64encode(_png_bytes(size=(32, 32))).decode("ascii")
+        return httpx.Response(200, json={"data": [{"b64_json": image}]})
+
+    generate_images(
+        root=tmp_path,
+        cfg=_enabled_config(),
+        fallback_api_key="fixture-only",
+        prompt="κάν' το μπλε",
+        output_path="μπλε.png",
+        source_image=source,
+        transport=httpx.MockTransport(handler),
+    )
+    (picture,) = sent
+    return picture.get_payload(decode=True), picture.get_content_type()
+
+
+def _photo(size: tuple[int, int]) -> Image.Image:
+    """Red on its left half, green on its right."""
+    photo = Image.new("RGB", size, (200, 30, 30))
+    photo.paste((30, 200, 30), (size[0] // 2, 0, size[0], size[1]))
+    return photo
+
+
+def _written(picture: Image.Image, kind: str, **options) -> bytes:
+    out = io.BytesIO()
+    picture.save(out, kind, **options)
+    return out.getvalue()
+
+
+def test_a_phones_photo_in_full_resolution_is_sent_smaller(tmp_path: Path) -> None:
+    # 24 megapixels, what phones write unless told otherwise.
+    sent, kind = _sent_to_change(tmp_path, _written(_photo((5712, 4284)), "JPEG"))
+    with Image.open(io.BytesIO(sent)) as picture:
+        width, height = picture.size
+    assert kind == "image/jpeg"
+    assert 16_000_000 < width * height <= 16_777_216
+    assert width / height == pytest.approx(5712 / 4284, abs=0.001)
+
+
+def test_a_phones_photo_with_a_second_picture_inside_is_sent_as_a_photo(tmp_path: Path) -> None:
+    photo = _photo((64, 48))
+    source = _written(photo, "MPO", save_all=True, append_images=[photo.resize((16, 12))])
+    assert source.startswith(b"\xff\xd8\xff")
+    sent, kind = _sent_to_change(tmp_path, source)
+    with Image.open(io.BytesIO(sent)) as picture:
+        assert (picture.format, picture.size) == ("JPEG", (64, 48))
+    assert kind == "image/jpeg"
+
+
+def test_a_photo_taken_upright_is_sent_upright(tmp_path: Path) -> None:
+    # A phone writes the picture lying on its side, with a note on how to turn it.
+    turned = Image.Exif()
+    turned[0x0112] = 6
+    sent, _ = _sent_to_change(tmp_path, _written(_photo((64, 48)), "JPEG", exif=turned))
+    with Image.open(io.BytesIO(sent)) as picture:
+        assert picture.size == (48, 64)
+        assert picture.getexif().get(0x0112, 1) == 1
+        top, bottom = picture.getpixel((24, 4)), picture.getpixel((24, 60))
+    assert top[0] > top[1] and bottom[1] > bottom[0]
+
+
+def test_a_gif_is_sent_as_its_first_picture_and_keeps_what_shows_through(tmp_path: Path) -> None:
+    first = Image.new("RGBA", (40, 20), (0, 0, 0, 0))
+    first.paste((200, 30, 30, 255), (0, 0, 20, 20))
+    sent, kind = _sent_to_change(
+        tmp_path, _written(first, "GIF", save_all=True, append_images=[_photo((40, 20))])
+    )
+    with Image.open(io.BytesIO(sent)) as picture:
+        assert (picture.format, picture.size) == ("PNG", (40, 20))
+        assert picture.getpixel((5, 5))[0] > 150 and picture.getpixel((35, 5))[3] == 0
+    assert kind == "image/png"
+
+
+def test_a_picture_the_service_takes_is_sent_as_it_is(tmp_path: Path) -> None:
+    source = _written(_photo((64, 48)), "WEBP")
+    assert _sent_to_change(tmp_path, source) == (source, "image/webp")
+
+
+def test_a_photo_whose_notes_are_damaged_can_still_be_changed(tmp_path: Path) -> None:
+    # Saved by a program that writes its own resolution beside notes it doesn't understand.
+    damaged = {"exif": b"Exif\x00\x00no notes here", "dpi": (72, 72)}
+    small = _written(_photo((64, 48)), "JPEG", **damaged)
+    assert _sent_to_change(tmp_path, small) == (small, "image/jpeg")
+    (tmp_path / "μπλε.png").unlink()
+    cut_off = _written(_photo((64, 48)), "WEBP", exif=b"Exif\x00\x00MM\x00*\x00")
+    assert _sent_to_change(tmp_path, cut_off) == (cut_off, "image/webp")
+    (tmp_path / "μπλε.png").unlink()
+    sent, _ = _sent_to_change(tmp_path, _written(_photo((5712, 4284)), "JPEG", **damaged))
+    with Image.open(io.BytesIO(sent)) as picture:
+        assert 16_000_000 < picture.width * picture.height <= 16_777_216
+
+
+@pytest.mark.parametrize("kind", ["JPEG", "PNG", "WEBP"])
+def test_a_photo_on_its_side_is_turned_although_another_note_is_damaged(
+    tmp_path: Path, kind: str
+) -> None:
+    notes = Image.Exif()
+    notes[0x0112] = 6
+    notes[0x011A] = 72.0
+    # The resolution is said to be text here, as some programs leave it.
+    damaged = notes.tobytes().replace(b"\x01\x1a\x00\x05", b"\x01\x1a\x00\x02")
+    assert damaged != notes.tobytes()
+    sent, _ = _sent_to_change(tmp_path, _written(_photo((64, 48)), kind, exif=damaged))
+    with Image.open(io.BytesIO(sent)) as picture:
+        assert picture.size == (48, 64) and picture.getexif().get(0x0112, 1) == 1
+        top, bottom = (picture.convert("RGB").getpixel((24, y)) for y in (8, 56))
+    assert top[0] > 150 > top[1] and bottom[1] > 150 > bottom[0]
+
+
+def test_a_small_file_that_holds_a_giant_picture_is_refused_before_it_is_drawn(
+    tmp_path: Path,
+) -> None:
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        checked = kind + data
+        return struct.pack(">I", len(data)) + checked + struct.pack(">I", zlib.crc32(checked))
+
+    header = struct.pack(">IIBBBBB", 13_000, 13_000, 8, 6, 0, 0, 0)
+    giant = (
+        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", b"") + chunk(b"IEND", b"")
+    )
+    with pytest.raises(ImageGenerationError, match="13000x13000, which is too large"):
+        _sent_to_change(tmp_path, giant)
+
+
+def test_a_drawing_that_is_no_picture_format_of_the_service_stays_refused(tmp_path: Path) -> None:
+    with pytest.raises(ImageGenerationError, match="must be a PNG, JPEG or WebP"):
+        _sent_to_change(tmp_path, _written(_photo((64, 48)), "EPS"))
 
 
 @pytest.mark.parametrize(

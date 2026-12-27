@@ -16,6 +16,7 @@ from rich.console import Console
 
 from alysis_code.agent.tool_definition import ToolDef
 from alysis_code.agent_loop import build_tools, create_session
+from alysis_code.cli_impl.commands.welcome import _rebuild_session_tools_for_mode
 from alysis_code.config import AppConfig
 from alysis_code.ide.protocol import ProtocolError
 from alysis_code.ide.skill_invocation import validate_skill_invocation
@@ -27,6 +28,7 @@ from alysis_code.skills import (
     offer_skills_for_tools,
     validate_skill_bundle,
 )
+from alysis_code.skills.state import SkillLifecycleState, save_project_skill_state
 from alysis_code.tools.registry import get_builtin_tool_metadata
 
 # Declared by these fixture skills; one is a tool no session here has.
@@ -238,9 +240,74 @@ def test_exclusive_host_surface_gets_skill_read_for_the_skills_it_can_follow(
         assert sorted(result["available_skills"]) == sorted(expected)
 
 
-@pytest.mark.parametrize("mode", ["readonly", "auto"])
-def test_tools_the_permission_mode_holds_back_are_reported(tmp_path: Path, mode: str) -> None:
-    connected = McpToolBinding(
+@pytest.mark.parametrize("surface", ["own tools", "host tools"])
+def test_a_skill_switched_off_after_the_session_began_is_not_read(
+    workspace: Path, surface: str
+) -> None:
+    host = {"web_fetch": _host_tool("web_fetch")} if surface == "host tools" else None
+    invoices = _skill(workspace, "invoices", "τιμολόγια", None, skills=".agents/skills")
+    session = _session(workspace, mode="auto", tools_override=host)
+    try:
+        read = session.tools["skill_read"].run
+        before = [read({"name": name}) for name in ("τιμολόγια", NOTES)]
+        invoices.rename(workspace.parent / "invoices")  # a host's switch takes it out
+        save_project_skill_state(workspace, SkillLifecycleState(disabled_names=(NOTES,)))
+        after = [read({"name": name}) for name in ("τιμολόγια", NOTES)]
+    finally:
+        session.close()
+
+    assert all("Follow the steps." in result["content"] for result in before)
+    assert [result["error"] for result in after] == [
+        "Unknown skill: τιμολόγια",
+        f"Unknown skill: {NOTES}",
+    ]
+    assert not {"τιμολόγια", NOTES} & set(after[0]["available_skills"])
+
+
+@pytest.mark.parametrize("surface", ["own tools", "host tools"])
+def test_a_skill_added_after_the_session_began_is_read(workspace: Path, surface: str) -> None:
+    host = {"web_fetch": _host_tool("web_fetch")} if surface == "host tools" else None
+    session = _session(workspace, mode="auto", tools_override=host)
+    try:
+        read = session.tools["skill_read"].run
+        before = read({"name": "τιμολόγια"})
+        _skill(workspace, "invoices", "τιμολόγια", None, skills=".agents/skills")
+        _skill(workspace, "customers", "πελάτες", "[mcp__crm__customer_lookup]")
+        added, not_offered = read({"name": "τιμολόγια"}), read({"name": "πελάτες"})
+        save_project_skill_state(workspace, SkillLifecycleState(disabled_names=("σχέδια",)))
+        _skill(workspace, "drafts", "σχέδια", None)
+        switched_off = read({"name": "σχέδια"})
+    finally:
+        session.close()
+
+    assert before["error"] == "Unknown skill: τιμολόγια"
+    assert "Follow the steps." in added["content"]
+    assert not_offered["error"] == "Unknown skill: πελάτες"
+    assert "πελάτες" not in not_offered["available_skills"]
+    assert switched_off["error"] == "Unknown skill: σχέδια"
+
+
+@pytest.mark.parametrize("mode", ["readonly", "review", "auto"])
+def test_a_mode_switch_keeps_going_by_the_skills_there_are(workspace: Path, mode: str) -> None:
+    """Every switch of mode, model or settings builds the session's tools again."""
+    session = _session(workspace, mode="auto")
+    try:
+        _rebuild_session_tools_for_mode(session=session, mode=mode)
+        read = session.tools["skill_read"].run
+        _skill(workspace, "invoices", "τιμολόγια", None, skills=".agents/skills")
+        added = read({"name": "τιμολόγια"})
+        save_project_skill_state(workspace, SkillLifecycleState(disabled_names=(NOTES,)))
+        switched_off, not_offered = read({"name": NOTES}), read({"name": LOOKUP})
+    finally:
+        session.close()
+
+    assert "Follow the steps." in added["content"]
+    assert switched_off["error"] == f"Unknown skill: {NOTES}"
+    assert not_offered["error"] == f"Unknown skill: {LOOKUP}"
+
+
+def _connected_app() -> McpToolBinding:
+    return McpToolBinding(
         server_id="crm",
         tool_name="customer_lookup",
         tool_alias="mcp__crm__customer_lookup",
@@ -248,6 +315,25 @@ def test_tools_the_permission_mode_holds_back_are_reported(tmp_path: Path, mode:
         parameters={"type": "object", "properties": {}, "required": []},
         client=SimpleNamespace(),
     )
+
+
+def test_an_app_connected_during_the_chat_brings_the_skills_that_need_it(workspace: Path) -> None:
+    session = _session(workspace, mode="auto")
+    try:
+        before = session.tools["skill_read"].run({"name": LOOKUP})
+        session.mcp_manager = SimpleNamespace(tool_bindings=(_connected_app(),), close=lambda: None)
+        _rebuild_session_tools_for_mode(session=session, mode="auto")
+        after = session.tools["skill_read"].run({"name": LOOKUP})
+    finally:
+        session.close()
+
+    assert before["error"] == f"Unknown skill: {LOOKUP}"
+    assert "Follow the steps." in after["content"]
+
+
+@pytest.mark.parametrize("mode", ["readonly", "auto"])
+def test_tools_the_permission_mode_holds_back_are_reported(tmp_path: Path, mode: str) -> None:
+    connected = _connected_app()
     reported: list[frozenset[str]] = []
     tools = build_tools(
         root=tmp_path,

@@ -225,3 +225,34 @@ def test_a_turn_that_ends_at_the_limit_never_blames_the_provider(plan_id, action
     assert fields["copy"]["body"] == {"key": "body.tryInAMinute"}
     assert fields["copy"]["action"] == {"key": key}
     assert fields["next"]["action"] == action
+
+
+def test_a_turn_that_ends_on_the_pause_after_a_refusal_still_names_the_plans_limit():
+    """The gateway's edge answers the requests after a refusal with a pause that names no limit.
+    When the wait ends on such an answer, the owl's card is still about the plan's limit."""
+    events = []
+    run, time, _ = ask(
+        [refused(a_minute(20, 50), wait=50), refused(PAUSE.format(9), wait=9)], events=events
+    )
+    with pytest.raises(LLMError) as ended:
+        run()
+    assert {event.get("request_limit") for event in events} == {"minute"}
+    error = RuntimeError("turn failed")
+    error.__cause__ = ended.value
+    facts = exception_facts(error, structured=True)
+    assert json.loads(json.dumps(facts))["requestLimit"] == "minute"
+    fields = failure_fields(
+        model_cause(facts, "plan"),
+        provider="Alysis",
+        structured=True,
+        request_limit=facts["requestLimit"],
+        higher_plan=lambda per: higher_plan_allows_more(plan("plan_5"), per),
+    )
+    assert fields["reason"] == "You've reached your Alysis plan limit."
+    assert fields["copy"]["title"] == {"key": "title.planLimitWithoutReset"}
+
+    # A pause that follows no refusal of the account's own names no limit of the plan's.
+    run, time, _ = ask([refused(PAUSE.format(9), wait=9)])
+    with pytest.raises(LLMError) as ended:
+        run()
+    assert "requestLimit" not in exception_facts(ended.value, structured=True)

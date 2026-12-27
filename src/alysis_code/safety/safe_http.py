@@ -37,6 +37,7 @@ _TRUE_WORDS = frozenset({"1", "true", "yes", "on"})
 _REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
 _DEFAULT_ACCEPT_ENCODING = "identity"
 Resolver = Callable[[str, int], list[str]]
+AddressRule = Callable[[ipaddress._BaseAddress], str | None]
 _DENIED_NETWORKS = tuple(
     ipaddress.ip_network(network)
     for network in (
@@ -56,6 +57,15 @@ _DENIED_NETWORKS = tuple(
 )
 
 
+# IPv6 addresses that a network translates to the IPv4 address in their last 32 bits (RFC 6052).
+_NAT64 = ipaddress.IPv6Network("64:ff9b::/96")
+# What a request may still say when a redirect takes it to another site. Everything else a caller
+# sets, a key above all, was meant for the site it named.
+_HEADERS_FOR_ANY_SITE = frozenset(
+    {"accept", "accept-encoding", "accept-language", "content-type", "user-agent"}
+)
+
+
 @dataclass(frozen=True)
 class _SafeTarget:
     request_url: str
@@ -63,6 +73,8 @@ class _SafeTarget:
     host_header: str
     # The address-checking proxy that carries this request and resolves its name, if any.
     proxy: str | None = None
+    # The same request at the name's further addresses, for when the first one can't be reached.
+    further_connect_urls: tuple[str, ...] = ()
 
 
 def public_web_tls() -> ssl.SSLContext:
@@ -158,13 +170,19 @@ async def safe_http_request(
     _resolver: Resolver | None = None,
     truncate: bool = False,
     total_timeout: float | None = None,
+    blocked_reason: AddressRule | None = None,
 ) -> httpx.Response:
     """``truncate`` keeps the first ``max_bytes`` of a longer body instead of failing;
     the response's extensions then hold ``alysis_truncated: True``.
 
     ``timeout`` bounds each wait for the server, so a server that keeps sending a little never
     reaches it. ``total_timeout`` bounds the whole request, redirects included: past it the
-    request fails with ``httpx.ReadTimeout``, or keeps what has arrived under ``truncate``."""
+    request fails with ``httpx.ReadTimeout``, or keeps what has arrived under ``truncate``.
+
+    ``blocked_reason`` says why an address must not be reached, or None. It adds a caller's rule to
+    the one here, for the first address and for every redirect. A redirect to another site gets the
+    request without the caller's own headers, and none that would repeat its content, so a key never
+    goes on to a site it wasn't for."""
     deadline = None if total_timeout is None else asyncio.get_running_loop().time() + total_timeout
     if max_bytes < 0:
         raise SafeHttpError("max_bytes must be non-negative.")
@@ -209,19 +227,35 @@ async def safe_http_request(
                 use_resolved_connect_url=_transport is None,
                 # A caller's own transport decides the route itself, so names stay checked here.
                 proxy_may_resolve=_transport is None,
+                blocked_reason=blocked_reason,
             )
+            connect_urls = [target.connect_url, *target.further_connect_urls]
+            connect_until = asyncio.get_running_loop().time() + timeout
             try:
-                response = await _single_request(
-                    client=await client_for(target.proxy),
-                    method=current_method,
-                    target=target,
-                    headers=request_headers,
-                    json=request_json,
-                    content=request_content,
-                    max_bytes=max_bytes,
-                    truncate=truncate,
-                    deadline=deadline,
-                )
+                while True:
+                    # The addresses share the time that one connection may take, so a site that is
+                    # gone fails as soon with many as with one.
+                    connect_timeout = max(
+                        0.0, connect_until - asyncio.get_running_loop().time()
+                    ) / len(connect_urls)
+                    try:
+                        response = await _single_request(
+                            client=await client_for(target.proxy),
+                            method=current_method,
+                            target=target,
+                            connect_url=connect_urls.pop(0),
+                            headers=request_headers,
+                            json=request_json,
+                            content=request_content,
+                            max_bytes=max_bytes,
+                            truncate=truncate,
+                            deadline=deadline,
+                            timeout=httpx.Timeout(timeout, connect=connect_timeout),
+                        )
+                        break
+                    except (httpx.ConnectError, httpx.ConnectTimeout):
+                        if not connect_urls:
+                            raise
             except httpx.DecodingError as exc:
                 raise SafeHttpError(
                     "Response decompression failed: the compressed body the server or a proxy "
@@ -240,13 +274,41 @@ async def safe_http_request(
             if redirects_seen >= max_redirects:
                 raise SafeHttpError(f"Too many redirects (>{max_redirects}).", recoverable=True)
             redirects_seen += 1
-            current_url = urljoin(current_url, location)
+            next_url = urljoin(current_url, location)
             if response.status_code == 303 or (
                 response.status_code in {301, 302} and current_method not in {"GET", "HEAD"}
             ):
                 current_method = "GET"
                 request_json = None
                 request_content = None
+            if not _keeps_to_site(current_url, next_url):
+                if request_json is not None or request_content is not None:
+                    raise SafeHttpError(
+                        f"'{urlsplit(current_url).hostname}' sends this request on to another "
+                        "site. It was not repeated there: what it holds, such as a key, was meant "
+                        "for the first site only.",
+                        recoverable=True,
+                    )
+                request_headers = {
+                    name: value
+                    for name, value in request_headers.items()
+                    if name.lower() in _HEADERS_FOR_ANY_SITE
+                }
+            current_url = next_url
+
+
+def _keeps_to_site(url: str, next_url: str) -> bool:
+    """Whether a redirect stays on its site, or only moves it from http to https."""
+    try:
+        before, after = httpx.URL(url), httpx.URL(next_url)
+    except httpx.InvalidURL:
+        return False
+    if before.host != after.host:
+        return False
+    ports = [url.port or {"http": 80, "https": 443}.get(url.scheme) for url in (before, after)]
+    return (before.scheme == after.scheme and ports[0] == ports[1]) or (
+        (before.scheme, after.scheme) == ("http", "https") and ports == [80, 443]
+    )
 
 
 def _headers_with_default_accept_encoding(headers: dict[str, str] | None) -> dict[str, str]:
@@ -261,10 +323,12 @@ async def _single_request(
     client: httpx.AsyncClient,
     method: str,
     target: _SafeTarget,
+    connect_url: str,
     headers: dict[str, str],
     json: Any,
     content: bytes | None,
     max_bytes: int,
+    timeout: httpx.Timeout,
     truncate: bool = False,
     deadline: float | None = None,
 ) -> httpx.Response:
@@ -279,10 +343,11 @@ async def _single_request(
         async with asyncio.timeout_at(deadline):
             async with client.stream(
                 method,
-                target.connect_url,
+                connect_url,
                 headers=outbound_headers,
                 json=json,
                 content=content,
+                timeout=timeout,
             ) as response:
                 status_code = int(response.status_code)
                 response_headers = httpx.Headers(response.headers)
@@ -328,7 +393,11 @@ def _validate_and_resolve_target(
     resolver: Resolver,
     use_resolved_connect_url: bool,
     proxy_may_resolve: bool = False,
+    blocked_reason: AddressRule | None = None,
 ) -> _SafeTarget:
+    def refusal(address: ipaddress._BaseAddress) -> str | None:
+        return _blocked_ip_reason(address) or (blocked_reason and blocked_reason(address)) or None
+
     split = urlsplit(str(url or "").strip())
     scheme = split.scheme.lower()
     if scheme not in _ALLOWED_SCHEMES:
@@ -359,7 +428,7 @@ def _validate_and_resolve_target(
     except ValueError:
         literal_address = None
     if literal_address is not None:
-        reason = _blocked_ip_reason(literal_address)
+        reason = refusal(literal_address)
         if reason is not None:
             raise SafeHttpError(
                 f"Blocked URL host '{host}': resolved to denied address(es): "
@@ -387,9 +456,9 @@ def _validate_and_resolve_target(
     addresses = resolver(host, port)
     parsed_addresses = [_parse_ip_address(address, host=host) for address in addresses]
     blocked = [
-        f"{address.compressed} ({_blocked_ip_reason(address)})"
+        f"{address.compressed} ({reason})"
         for address in parsed_addresses
-        if _blocked_ip_reason(address) is not None
+        if (reason := refusal(address)) is not None
     ]
     if blocked:
         raise SafeHttpError(
@@ -398,18 +467,25 @@ def _validate_and_resolve_target(
         )
 
     if use_resolved_connect_url and scheme != "https":
-        connect_ip = parsed_addresses[0].compressed
-        connect_host = f"[{connect_ip}]" if ":" in connect_ip else connect_ip
-        connect_netloc = _host_header(host=connect_host, port=port, scheme=scheme, force_port=True)
-        connect_url = urlunsplit((split.scheme, connect_netloc, split.path, split.query, ""))
+        connect_urls = []
+        for address in dict.fromkeys(parsed_addresses):
+            connect_ip = address.compressed
+            connect_host = f"[{connect_ip}]" if ":" in connect_ip else connect_ip
+            connect_netloc = _host_header(
+                host=connect_host, port=port, scheme=scheme, force_port=True
+            )
+            connect_urls.append(
+                urlunsplit((split.scheme, connect_netloc, split.path, split.query, ""))
+            )
     else:
         # HTTPS must keep the original hostname for SNI and certificate validation.
         # The DNS result is still preflight-validated above for SSRF-denied ranges.
-        connect_url = request_url
+        connect_urls = [request_url]
     return _SafeTarget(
         request_url=request_url,
-        connect_url=connect_url,
+        connect_url=connect_urls[0],
         host_header=host_header,
+        further_connect_urls=tuple(connect_urls[1:]),
     )
 
 
@@ -447,7 +523,18 @@ def _parse_ip_address(value: str, *, host: str) -> ipaddress._BaseAddress:
         ) from exc
 
 
+def reached_address(address: ipaddress._BaseAddress) -> ipaddress._BaseAddress:
+    """The IPv4 address that an IPv6 spelling of it, or a NAT64 network, leads to."""
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            return address.ipv4_mapped
+        if address in _NAT64:
+            return ipaddress.IPv4Address(address.packed[-4:])
+    return address
+
+
 def _blocked_ip_reason(address: ipaddress._BaseAddress) -> str | None:
+    address = reached_address(address)
     for network in _DENIED_NETWORKS:
         if address.version == network.version and address in network:
             return str(network)

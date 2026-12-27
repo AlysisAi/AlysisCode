@@ -5,10 +5,13 @@ from types import SimpleNamespace
 
 import pytest
 
+from alysis_code.acp import owl_drafts
 from alysis_code.acp.errors import AcpError
 from alysis_code.acp.mcp_servers import resolve_acp_mcp_servers
-from alysis_code.agent.errors import AgentRuntimeError
+from alysis_code.acp.owl_drafts import OwlDrafts
+from alysis_code.agent.errors import UNANSWERED_STEP, UNSHOWN_MESSAGE, AgentRuntimeError
 from alysis_code.mcp.manager import mcp_tool_owl_operation
+from alysis_code.owls_failures import user_approval_ended
 from tests.test_mcp_tool_effects import _binding, _Client, _Surface, _tools
 
 REVISION = "d" * 64
@@ -117,6 +120,92 @@ def test_review_does_not_override_a_denial_or_stop(tmp_path, stopped):
     tools = _tools(tmp_path, binding, mode="fullaccess", surface=surface)
     with pytest.raises(AgentRuntimeError):
         tools[binding.tool_alias].run({"chatId": "x", "body": "unused"})
+    assert not client.calls
+
+
+@pytest.mark.parametrize("unanswered", [False, True])
+def test_a_message_nobody_answered_stays_ready_in_the_reply(tmp_path, unanswered):
+    """No answer to a message's draft isn't a no: the owl is told to leave the whole message in its
+    reply, so a late "send it" has something to send. One the person discarded is only not sent."""
+    op = mcp_tool_owl_operation(_server(), _raw(delivery=DELIVERY))
+    client = _Client()
+    binding = replace(_binding(client, effect="asks"), owl_operation=op)
+    surface = _Surface(allow=False)
+    surface.standing_approval = lambda _request: None
+    surface.owl_decision_policy = True
+    surface.owl_drafts = SimpleNamespace(wait=lambda *_a, **_kw: None, unanswered=unanswered)
+    tools = _tools(tmp_path, binding, mode="fullaccess", surface=surface)
+    with pytest.raises(AgentRuntimeError) as refused:
+        tools[binding.tool_alias].run({"chatId": "x", "body": "Τα λέμε την Πέμπτη."})
+    assert (UNANSWERED_STEP in str(refused.value)) is unanswered
+    assert str(refused.value).startswith("The message wasn't sent")
+    assert not client.calls
+
+
+@pytest.mark.parametrize("later", ["its text is refused", "a rule says never", "another turn"])
+def test_only_the_message_nobody_answered_is_said_to_be_unanswered(tmp_path, monkeypatch, later):
+    """A run's draft went unanswered in the night. In the morning a message that no card was shown for
+    was reported as "nobody answered in time" too, to the person who had just asked for it."""
+    monkeypatch.setattr(owl_drafts, "DRAFT_TIMEOUT_S", 0.05)
+    op = mcp_tool_owl_operation(_server(), _raw(delivery=DELIVERY))
+    client = _Client()
+    binding = replace(_binding(client, effect="asks"), owl_operation=op)
+    surface = _Surface(allow=False)
+    standing = []
+    surface.standing_approval = lambda _request: standing[-1] if standing else None
+    surface.owl_decision_policy = True
+    surface.owl_drafts = drafts = OwlDrafts()
+    tools = _tools(tmp_path, binding, mode="fullaccess", surface=surface)
+    send = tools[binding.tool_alias].run
+    events = []
+    drafts.begin(events.append)
+    with pytest.raises(AgentRuntimeError, match="nobody answered in time"):
+        send({"chatId": "x", "body": "Τα λέμε την Πέμπτη."})
+    shown = len(events)
+
+    body = "Τα λέμε την Παρασκευή."
+    if later == "its text is refused":
+        body = "password: Sunflower2026"
+    elif later == "a rule says never":
+        standing.append(SimpleNamespace(outcome="deny"))
+    else:
+        drafts.begin(None)
+    with pytest.raises(AgentRuntimeError) as refused:
+        send({"chatId": "x", "body": body})
+    assert str(refused.value) == "The message wasn't sent."
+    assert len(events) == shown and not client.calls
+
+
+def test_a_message_no_card_can_show_is_not_taken_for_a_no_and_can_be_written_anew(tmp_path):
+    """Its text read like a key, so no card came up. The owl's turn ended as if the person had said
+    no to a message they never saw, and the owl couldn't leave the key out and ask."""
+    op = mcp_tool_owl_operation(_server(), _raw(delivery=DELIVERY))
+    client = _Client()
+    binding = replace(_binding(client, effect="asks"), owl_operation=op)
+    surface = _Surface(allow=False)
+    surface.standing_approval = lambda _request: None
+    surface.owl_decision_policy = True
+    surface.owl_drafts = drafts = OwlDrafts()
+    send = _tools(tmp_path, binding, mode="fullaccess", surface=surface)[binding.tool_alias].run
+    cards = []
+
+    def discard(event):
+        cards.append(event)
+        if event["stage"] == "draft":
+            target = {"draftId": event["draftId"], "version": event["version"]}
+            assert drafts.command({"type": "draft.discard", **target})
+
+    drafts.begin(discard)
+    with pytest.raises(AgentRuntimeError) as refused:
+        send({"chatId": "x", "body": "password: Sunflower2026"})
+    assert not cards
+    assert not user_approval_ended(refused.value.result_payload)
+    assert refused.value.result_payload["guidance"] == UNSHOWN_MESSAGE
+
+    with pytest.raises(AgentRuntimeError) as discarded:
+        send({"chatId": "x", "body": "Τον κωδικό σου τον λέω από κοντά."})
+    assert cards[0]["body"] == "Τον κωδικό σου τον λέω από κοντά."
+    assert user_approval_ended(discarded.value.result_payload)
     assert not client.calls
 
 

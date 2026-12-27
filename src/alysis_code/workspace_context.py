@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .command_text import command_text
 from .git_safe import build_git_process_env
+from .host_programs import host_program
 
 _HEAD_REF_PREFIX = "ref:"
 _HEADS_PREFIX = "refs/heads/"
@@ -133,7 +134,7 @@ def _git_show_toplevel(path: Path) -> Path | None:
 def _run_git(path: Path, args: list[str]) -> subprocess.CompletedProcess[str] | None:
     try:
         return subprocess.run(
-            ["git", "-C", os.fspath(path), *args],
+            [host_program("git"), "-C", os.fspath(path), *args],
             check=False,
             capture_output=True,
             **command_text(),

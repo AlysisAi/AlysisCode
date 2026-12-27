@@ -613,17 +613,22 @@ def test_a_successful_call_says_it_ran_to_its_end_only_through_its_servers_mark(
 @pytest.mark.parametrize(
     ("server", "vouched", "completed", "receipt"),
     [
-        ("alysis-your-computer", True, True, {"kind": "completed"}),
-        ("alysis-your-computer", True, False, None),
+        ("alysis-your-computer", "for the request", True, {"kind": "completed"}),
+        ("alysis-your-computer", "for the request", False, None),
         # A server the host doesn't vouch for can't make its own step count as seen through.
-        ("alysis-your-computer", False, True, None),
-        ("calendar", True, True, None),
+        ("alysis-your-computer", "no", True, None),
+        ("calendar", "for the request", True, None),
+        # One the host runs itself counts on every turn, also in work another owl handed on.
+        ("agents", "on every turn", True, {"kind": "completed"}),
+        ("agents", "on every turn", False, None),
+        ("calendar", "on every turn", True, None),
+        ("agents", "no", True, None),
     ],
 )
 def test_a_step_its_server_saw_through_is_a_receipt_only_from_a_server_the_host_vouches_for(
     tmp_path, server, vouched, completed, receipt
 ):
-    from alysis_code.person_request import own_computer_grant
+    from alysis_code.person_request import every_turn_grant, own_computer_grant
     from alysis_code.surface.noop_surface import NoopSurface
 
     class Receipts(NoopSurface):
@@ -638,10 +643,11 @@ def test_a_step_its_server_saw_through_is_a_receipt_only_from_a_server_the_host_
         tmp_path, cfg=AppConfig(model="test-model").for_owl(), mode="auto", surface=surface
     )
     session.owl_turn_updates = True
-    session.own_computer_grant = own_computer_grant(
-        {"receiptServers": ["alysis-your-computer"] if vouched else []}
-        | ({} if vouched else {"ownComputer": {"computer": True}})
-    )
+    session.own_computer_grant = {
+        "for the request": own_computer_grant({"receiptServers": ["alysis-your-computer"]}),
+        "on every turn": every_turn_grant({"computer": True}, ["agents"]),
+        "no": own_computer_grant({"receiptServers": [], "ownComputer": {"computer": True}}),
+    }[vouched]
     name = f"mcp__{server.replace('-', '_')}__run_command"
 
     def run(_arguments: dict[str, Any]) -> dict[str, Any]:

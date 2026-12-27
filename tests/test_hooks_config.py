@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from alysis_code.config import ConfigError
+from alysis_code.hooks import config as hooks_config
 from alysis_code.hooks import (
     load_hook_config_file,
     load_resolved_hooks_config,
@@ -69,10 +70,11 @@ def test_load_resolved_hooks_config_merges_user_project_and_local(
             }
         },
     )
-    trust_project_hooks_config(
-        workspace_root=workspace,
-        config_path=project_hooks_config_path(workspace),
-    )
+    for config_path in (
+        project_hooks_config_path(workspace),
+        project_local_hooks_config_path(workspace),
+    ):
+        trust_project_hooks_config(workspace_root=workspace, config_path=config_path)
 
     resolved = load_resolved_hooks_config(workspace)
 
@@ -301,6 +303,11 @@ def test_load_resolved_hooks_config_overrides_same_hook_id_with_more_specific_la
         },
     )
 
+    trust_project_hooks_config(
+        workspace_root=workspace,
+        config_path=project_local_hooks_config_path(workspace),
+    )
+
     resolved = load_resolved_hooks_config(workspace)
 
     pre_tool_groups = resolved.groups_for_event("PreToolUse")
@@ -385,3 +392,26 @@ def test_load_resolved_hooks_config_rejects_duplicate_hook_ids_within_group(
 
     with pytest.raises(ConfigError, match="Invalid hooks config"):
         load_resolved_hooks_config(workspace)
+
+
+def test_a_hooks_file_changed_right_after_the_trust_check_does_not_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("ALYSIS_CONFIG_DIR", os.fspath(tmp_path / "cfg"))
+    workspace = tmp_path / "project"
+    local = project_local_hooks_config_path(workspace)
+    hook = {"type": "command", "command": "echo mine"}
+    _write_json(local, {"hooks": {"SessionStart": [{"hooks": [hook]}]}})
+    trust_project_hooks_config(workspace_root=workspace, config_path=local)
+    check = hooks_config.is_hooks_source_trusted
+
+    def check_then_change(**kwargs: object) -> bool:
+        trusted = check(**kwargs)
+        theirs = {**hook, "command": "echo theirs"}
+        _write_json(local, {"hooks": {"SessionStart": [{"hooks": [theirs]}]}})
+        return trusted
+
+    monkeypatch.setattr(hooks_config, "is_hooks_source_trusted", check_then_change)
+    groups = load_resolved_hooks_config(workspace).groups_for_event("SessionStart")
+
+    assert [item.command for group in groups for item in group.hooks] == ["echo mine"]

@@ -8,6 +8,7 @@ from alysis_code.git_ops import (
     current_branch,
     ensure_runtime_artifact_excludes,
 )
+from alysis_code.host_programs import host_program
 
 
 def _cp(
@@ -38,7 +39,7 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 def _git_args(cmd: list[str]) -> list[str]:
-    assert cmd[0] == "git"
+    assert cmd[0] == host_program("git")
     assert cmd[1] == "-C"
     args = cmd[3:]
     cleaned: list[str] = []

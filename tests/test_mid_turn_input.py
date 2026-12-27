@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from _live_tui_helpers import STATE_TIMEOUT, LiveTui, run_live_tui
 
 from alysis_code.agent.steering import (
     MAX_PENDING_OPS,
@@ -30,11 +31,6 @@ from alysis_code.cli_impl.chat.mid_turn_policy import (
     deferred_tier,
     is_command,
 )
-
-# Every wait below returns as soon as its state appears; the bound only limits a
-# failure. Keep it generous: the live TUI parses synthetic key streams on its own
-# thread, and that slows sharply on a busy machine (parallel CI workers).
-STATE_TIMEOUT = 30.0
 
 READ_ONLY_COMMANDS = [
     "/help",
@@ -432,66 +428,6 @@ def test_independent_config_commands_are_not_coalesced() -> None:
     ]
 
 
-def _run_live_tui(
-    *,
-    session_builder: Any,
-    feed: Any,
-    command_runner: Any | None = None,
-    persona_cycle: Any | None = None,
-    persona_stage_target: Any | None = None,
-    step_operation_resolver: Any | None = None,
-    step_operation_apply: Any | None = None,
-    panel_providers: Any | None = None,
-    before_turn: Any | None = None,
-) -> tuple[Any, list[tuple[str, str]]]:
-    from prompt_toolkit.input import create_pipe_input
-    from prompt_toolkit.output import DummyOutput
-
-    from alysis_code.cli_impl.tui import run_tui
-    from alysis_code.cli_impl.tui.state import TuiState
-
-    with create_pipe_input() as pipe:
-        feed_errors: list[BaseException] = []
-
-        def run_feed() -> None:
-            try:
-                feed(pipe)
-            except BaseException as exc:  # noqa: BLE001 - surface feeder failures in the test
-                feed_errors.append(exc)
-                # Ctrl-C is context-dependent (copy/cancel/modal handling), so
-                # it cannot guarantee shutdown after a feeder assertion fails.
-                pipe.close()
-
-        feeder = threading.Thread(target=run_feed, daemon=True)
-        feeder.start()
-        try:
-            result, transcript = run_tui(
-                TuiState(model_name="test-model", username="tester"),
-                owl_color=False,
-                input=pipe,
-                output=DummyOutput(),
-                session_builder=session_builder,
-                command_runner=command_runner,
-                persona_cycle=persona_cycle,
-                persona_stage_target=persona_stage_target,
-                step_operation_resolver=step_operation_resolver,
-                step_operation_apply=step_operation_apply,
-                panel_providers=panel_providers,
-                before_turn=before_turn,
-                background_turns=True,
-            )
-        except EOFError:
-            if feed_errors:
-                raise feed_errors[0] from None
-            raise
-        finally:
-            feeder.join(timeout=STATE_TIMEOUT)
-
-    assert not feeder.is_alive()
-    assert feed_errors == []
-    return result, transcript
-
-
 def _capture_tui_application(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, dict[str, Any]]:
     from prompt_toolkit.application import Application as PromptToolkitApplication
 
@@ -560,10 +496,10 @@ def test_pending_steer_moves_from_area_to_transcript_only_when_delivered(
             delivered.set()
             return 0
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("work\r")
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("work\r")
         assert started.wait(timeout=STATE_TIMEOUT)
-        pipe.send_text("use the runtime path\r")
+        tui.send_text("use the runtime path\r")
         assert _wait_until(
             lambda: (
                 "  > use the runtime path" in _pending_messages_area_text(captured["application"])
@@ -579,9 +515,10 @@ def test_pending_steer_moves_from_area_to_transcript_only_when_delivered(
         assert delivered.wait(timeout=STATE_TIMEOUT)
         assert _wait_until(lambda: appended_users == ["work", "use the runtime path"])
         assert _wait_until(lambda: not _pending_messages_area_text(captured["application"]))
-        pipe.send_text("/exit\r")
+        tui.wait_for_turns(1)
+        tui.send_text("/exit\r")
 
-    result, transcript = _run_live_tui(session_builder=BoundaryDrainSession, feed=feed)
+    result, transcript = run_live_tui(session_builder=BoundaryDrainSession, feed=feed)
 
     assert result == "/exit"
     delivered_index = transcript.index(("user", "use the runtime path"))
@@ -610,11 +547,11 @@ def test_two_pending_steers_render_and_deliver_in_fifo_order(
             self.surface.on_assistant_message_done("after both")
             return 0
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("work\r")
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("work\r")
         assert started.wait(timeout=STATE_TIMEOUT)
-        pipe.send_text("first correction\r")
-        pipe.send_text("second correction\r")
+        tui.send_text("first correction\r")
+        tui.send_text("second correction\r")
         assert _wait_until(
             lambda: "  > second correction" in _pending_messages_area_text(captured["application"])
         )
@@ -627,10 +564,10 @@ def test_two_pending_steers_render_and_deliver_in_fifo_order(
             "  > second correction"
         )
         drain_at_boundary.set()
-        time.sleep(0.1)
-        pipe.send_text("/exit\r")
+        tui.wait_for_turns(1)
+        tui.send_text("/exit\r")
 
-    result, transcript = _run_live_tui(session_builder=BoundaryDrainSession, feed=feed)
+    result, transcript = run_live_tui(session_builder=BoundaryDrainSession, feed=feed)
 
     assert result == "/exit"
     assert transcript.index(("user", "first correction")) < transcript.index(
@@ -673,22 +610,23 @@ def test_failed_answer_keeps_delivered_steer_visible_without_automatic_resubmiss
             failed.set()
             raise RuntimeError("provider failed after retry")
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("work\r")
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("work\r")
         assert first_started.wait(timeout=STATE_TIMEOUT)
-        pipe.send_text("keep this steer\r")
+        tui.send_text("keep this steer\r")
         assert _wait_until(
             lambda: "  > keep this steer" in _pending_messages_area_text(captured["application"])
         )
         fail_now.set()
         assert failed.wait(timeout=STATE_TIMEOUT)
         assert not followup_started.wait(timeout=0.1)
-        pipe.send_text("Please continue.\r")
+        tui.wait_for_turns(1)
+        tui.send_text("Please continue.\r")
         assert followup_started.wait(timeout=STATE_TIMEOUT)
-        time.sleep(0.05)
-        pipe.send_text("/exit\r")
+        tui.wait_for_turns(2)
+        tui.send_text("/exit\r")
 
-    result, transcript = _run_live_tui(session_builder=FailingSession, feed=feed)
+    result, transcript = run_live_tui(session_builder=FailingSession, feed=feed)
 
     assert result == "/exit"
     assert calls == ["work", "Please continue."]
@@ -724,10 +662,10 @@ def test_ctrl_q_message_stays_in_pending_area_until_queued_turn_starts(
                 queued_started.set()
             return 0
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("work\r")
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("work\r")
         assert first_started.wait(timeout=STATE_TIMEOUT)
-        pipe.send_text("queued follow-up\x11")
+        tui.send_text("queued follow-up\x11")
         assert _wait_until(
             lambda: (
                 "queued follow-up inputs" in _pending_messages_area_text(captured["application"])
@@ -739,10 +677,10 @@ def test_ctrl_q_message_stays_in_pending_area_until_queued_turn_starts(
         assert queued_started.wait(timeout=STATE_TIMEOUT)
         assert _wait_until(lambda: appended_users == ["work", "queued follow-up"])
         assert _wait_until(lambda: not _pending_messages_area_text(captured["application"]))
-        time.sleep(0.05)
-        pipe.send_text("/exit\r")
+        tui.wait_for_turns(2)
+        tui.send_text("/exit\r")
 
-    result, transcript = _run_live_tui(session_builder=QueuedSession, feed=feed)
+    result, transcript = run_live_tui(session_builder=QueuedSession, feed=feed)
 
     assert result == "/exit"
     assert transcript.count(("user", "queued follow-up")) == 1
@@ -771,10 +709,10 @@ def test_shift_left_recalls_and_requeues_latest_queued_message(
                 edited_started.set()
             return 0
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("work\r")
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("work\r")
         assert first_started.wait(timeout=STATE_TIMEOUT)
-        pipe.send_text("queued follow-up\x11")
+        tui.send_text("queued follow-up\x11")
         assert _wait_until(
             lambda: "  > queued follow-up" in _pending_messages_area_text(captured["application"])
         )
@@ -782,7 +720,7 @@ def test_shift_left_recalls_and_requeues_latest_queued_message(
             captured["application"]
         )
 
-        pipe.send_text("\x1b[1;2D")
+        tui.send_text("\x1b[1;2D")
         assert _wait_until(
             lambda: captured["application"].layout.current_buffer.text == "queued follow-up"
         )
@@ -791,7 +729,7 @@ def test_shift_left_recalls_and_requeues_latest_queued_message(
             lambda: "queued follow-up" not in _pending_messages_area_text(captured["application"])
         )
 
-        pipe.send_text(" edited\r")
+        tui.send_text(" edited\r")
         assert _wait_until(
             lambda: (
                 "  > queued follow-up edited"
@@ -800,9 +738,10 @@ def test_shift_left_recalls_and_requeues_latest_queued_message(
         )
         release_first.set()
         assert edited_started.wait(timeout=STATE_TIMEOUT)
-        pipe.send_text("/exit\r")
+        tui.wait_for_turns(2)
+        tui.send_text("/exit\r")
 
-    result, _transcript = _run_live_tui(session_builder=QueuedSession, feed=feed)
+    result, _transcript = run_live_tui(session_builder=QueuedSession, feed=feed)
 
     assert result == "/exit"
     assert calls == ["work", "queued follow-up edited"]
@@ -842,11 +781,11 @@ def test_shift_left_recalls_latest_queue_without_retracting_newer_steer(
                 assert release_first.wait(timeout=STATE_TIMEOUT)
             return 0
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("work\r")
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("work\r")
         assert first_started.wait(timeout=STATE_TIMEOUT)
-        pipe.send_text("older queued message\x11")
-        pipe.send_text("steer now\r")
+        tui.send_text("older queued message\x11")
+        tui.send_text("steer now\r")
         assert _wait_until(
             lambda: "  > steer now" in _pending_messages_area_text(captured["application"])
         )
@@ -854,7 +793,7 @@ def test_shift_left_recalls_latest_queue_without_retracting_newer_steer(
         assert inbox is not None
         assert inbox.pending_count() == 1
 
-        pipe.send_text("\x1b[1;2D")
+        tui.send_text("\x1b[1;2D")
         assert _wait_until(
             lambda: captured["application"].layout.current_buffer.text == "older queued message"
         )
@@ -862,7 +801,7 @@ def test_shift_left_recalls_latest_queue_without_retracting_newer_steer(
         assert "steer now" in _pending_messages_area_text(captured["application"])
         assert "older queued message" not in _pending_messages_area_text(captured["application"])
 
-        pipe.send_text(" edited\r")
+        tui.send_text(" edited\r")
         assert _wait_until(
             lambda: (
                 "  > older queued message edited"
@@ -874,9 +813,10 @@ def test_shift_left_recalls_latest_queue_without_retracting_newer_steer(
         assert _wait_until(
             lambda: calls == ["work", "older queued message edited", "steer now"],
         )
-        pipe.send_text("/exit\r")
+        tui.wait_for_turns(3)
+        tui.send_text("/exit\r")
 
-    result, _transcript = _run_live_tui(session_builder=SteeringSession, feed=feed)
+    result, _transcript = run_live_tui(session_builder=SteeringSession, feed=feed)
 
     assert result == "/exit"
     assert calls == ["work", "older queued message edited", "steer now"]
@@ -906,24 +846,24 @@ def test_shift_left_does_not_recall_a_pending_steer(
             assert release_first.wait(timeout=STATE_TIMEOUT)
             return 0
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("work\r")
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("work\r")
         assert first_started.wait(timeout=STATE_TIMEOUT)
-        pipe.send_text("already delivered\r")
+        tui.send_text("already delivered\r")
         assert _wait_until(
             lambda: "  > already delivered" in _pending_messages_area_text(captured["application"])
         )
-        pipe.send_text("\x1b[1;2D")
-        time.sleep(0.1)
+        tui.send_text("\x1b[1;2D")
+        tui.wait_until_keys_handled()
         assert captured["application"].layout.current_buffer.text == ""
         assert "already delivered" in _pending_messages_area_text(captured["application"])
         drain_now.set()
         assert drained.wait(timeout=STATE_TIMEOUT)
         release_first.set()
-        time.sleep(0.05)
-        pipe.send_text("/exit\r")
+        tui.wait_for_turns(1)
+        tui.send_text("/exit\r")
 
-    result, transcript = _run_live_tui(session_builder=BoundarySession, feed=feed)
+    result, transcript = run_live_tui(session_builder=BoundarySession, feed=feed)
 
     assert result == "/exit"
     assert transcript.count(("user", "already delivered")) == 1
@@ -973,17 +913,17 @@ def test_read_only_command_runs_while_turn_is_active() -> None:
             return "exit", "", None, None
         return "run", "", text, {}
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("work\r")
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("work\r")
         assert started.wait(timeout=STATE_TIMEOUT)
-        pipe.send_text("/status\r")
+        tui.send_text("/status\r")
         assert status_seen.wait(timeout=STATE_TIMEOUT)
         release.set()
         assert finished.wait(timeout=STATE_TIMEOUT)
-        time.sleep(0.05)
-        pipe.send_text("/exit\r")
+        tui.wait_for_turns(1)
+        tui.send_text("/exit\r")
 
-    result, transcript = _run_live_tui(
+    result, transcript = run_live_tui(
         session_builder=BlockingSession,
         command_runner=command_runner,
         feed=feed,
@@ -1032,20 +972,20 @@ def test_status_panel_lists_both_pending_operation_tiers_in_application_order() 
             return ResolvedOperation("mode", "auto", "permissions: Ask if risky")
         return None
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("work\r")
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("work\r")
         assert started.wait(timeout=STATE_TIMEOUT)
-        pipe.send_text("/permissions fast\r")
-        pipe.send_text("/model next-model\r")
-        pipe.send_text("/status\r")
+        tui.send_text("/permissions fast\r")
+        tui.send_text("/model next-model\r")
+        tui.send_text("/status\r")
         assert status_seen.wait(timeout=STATE_TIMEOUT)
-        pipe.send_text("q")
+        tui.send_text("q")
         release.set()
         assert finished.wait(timeout=STATE_TIMEOUT)
-        time.sleep(0.1)
-        pipe.send_text("/exit\r")
+        tui.wait_for_turns(1)
+        tui.send_text("/exit\r")
 
-    result, _transcript = _run_live_tui(
+    result, _transcript = run_live_tui(
         session_builder=BlockingSession,
         command_runner=command_runner,
         feed=feed,
@@ -1085,16 +1025,16 @@ def test_allowed_command_cannot_start_a_second_concurrent_turn() -> None:
             return "exit", "", None, None
         return "run", "", text, {}
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("work\r")
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("work\r")
         assert started.wait(timeout=STATE_TIMEOUT)
-        pipe.send_text("/status\r")
+        tui.send_text("/status\r")
         assert command_seen.wait(timeout=STATE_TIMEOUT)
         release.set()
-        time.sleep(0.1)
-        pipe.send_text("/exit\r")
+        tui.wait_for_turns(1)
+        tui.send_text("/exit\r")
 
-    _result, transcript = _run_live_tui(
+    _result, transcript = run_live_tui(
         session_builder=BlockingSession,
         command_runner=command_runner,
         feed=feed,
@@ -1133,20 +1073,20 @@ def test_deferred_commands_apply_in_submission_order_before_queued_turn() -> Non
             return "handled", f"APPLIED {stripped}", None, None
         return "run", "", stripped, {}
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("work\r")
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("work\r")
         assert first_started.wait(timeout=STATE_TIMEOUT)
-        pipe.send_text("/persona architect\r")
-        pipe.send_text("/model gpt-5\r")
-        pipe.send_text("/cd src\r")
-        pipe.send_text("queued follow-up\x11")
-        time.sleep(0.1)
+        tui.send_text("/persona architect\r")
+        tui.send_text("/model gpt-5\r")
+        tui.send_text("/cd src\r")
+        tui.send_text("queued follow-up\x11")
+        tui.wait_until_keys_handled()
         release_first.set()
         assert queued_started.wait(timeout=STATE_TIMEOUT)
-        time.sleep(0.1)
-        pipe.send_text("/exit\r")
+        tui.wait_for_turns(2)
+        tui.send_text("/exit\r")
 
-    result, transcript = _run_live_tui(
+    result, transcript = run_live_tui(
         session_builder=BlockingSession,
         command_runner=command_runner,
         feed=feed,
@@ -1190,17 +1130,17 @@ def test_deferred_command_cannot_start_a_turn() -> None:
             return "exit", "", None, None
         return "run", "", stripped, {}
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("work\r")
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("work\r")
         assert first_started.wait(timeout=STATE_TIMEOUT)
-        pipe.send_text("/model draft thing\r")
-        time.sleep(0.05)
+        tui.send_text("/model draft thing\r")
+        tui.wait_until_keys_handled()
         release_first.set()
         assert deferred_seen.wait(timeout=STATE_TIMEOUT)
-        time.sleep(0.1)
-        pipe.send_text("/exit\r")
+        tui.wait_for_turns(1)
+        tui.send_text("/exit\r")
 
-    result, transcript = _run_live_tui(
+    result, transcript = run_live_tui(
         session_builder=BlockingSession,
         command_runner=command_runner,
         feed=feed,
@@ -1256,17 +1196,18 @@ def test_next_message_commands_apply_at_idle_before_the_next_turn(
             return "exit", "", None, None
         return "run", "", stripped, {}
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("work\r")
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("work\r")
         assert first_started.wait(timeout=STATE_TIMEOUT)
-        pipe.send_text(command + "\r")
+        tui.send_text(command + "\r")
         assert staged.wait(timeout=STATE_TIMEOUT)
         assert not applied.is_set()
         release_first.set()
         assert applied.wait(timeout=STATE_TIMEOUT)
-        pipe.send_text("/exit\r")
+        tui.wait_for_turns(1)
+        tui.send_text("/exit\r")
 
-    result, transcript = _run_live_tui(
+    result, transcript = run_live_tui(
         session_builder=BlockingSession,
         command_runner=command_runner,
         feed=feed,
@@ -1302,17 +1243,17 @@ def test_staged_persona_mid_turn_echoes_exact_compact_label() -> None:
             return "exit", "", None, None
         return "run", "", stripped, {}
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("work\r")
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("work\r")
         assert first_started.wait(timeout=STATE_TIMEOUT)
-        pipe.send_text("/persona ask\r")
-        time.sleep(0.05)
+        tui.send_text("/persona ask\r")
+        tui.wait_until_keys_handled()
         release_first.set()
         assert applied.wait(timeout=STATE_TIMEOUT)
-        time.sleep(0.05)
-        pipe.send_text("/exit\r")
+        tui.wait_for_turns(1)
+        tui.send_text("/exit\r")
 
-    result, transcript = _run_live_tui(
+    result, transcript = run_live_tui(
         session_builder=BlockingSession,
         command_runner=command_runner,
         feed=feed,
@@ -1344,15 +1285,15 @@ def test_deferred_exit_stops_before_a_queued_turn_starts() -> None:
             return "exit", "Connection changed; restart required.", None, None
         return "run", "", stripped, {}
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("work\r")
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("work\r")
         assert first_started.wait(timeout=STATE_TIMEOUT)
-        pipe.send_text("/config set base_url https://new.example/v1\r")
-        pipe.send_text("must not start\x11")
-        time.sleep(0.05)
+        tui.send_text("/config set base_url https://new.example/v1\r")
+        tui.send_text("must not start\x11")
+        tui.wait_until_keys_handled()
         release_first.set()
 
-    result, transcript = _run_live_tui(
+    result, transcript = run_live_tui(
         session_builder=BlockingSession,
         command_runner=command_runner,
         feed=feed,
@@ -1391,15 +1332,15 @@ def test_enter_steers_the_running_turn() -> None:
                 time.sleep(0.005)
             raise AssertionError("steering message was not delivered")
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("work\r")
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("work\r")
         assert started.wait(timeout=STATE_TIMEOUT)
-        pipe.send_text("use the parser instead\r")
+        tui.send_text("use the parser instead\r")
         assert received.wait(timeout=STATE_TIMEOUT)
-        time.sleep(0.05)
-        pipe.send_text("/exit\r")
+        tui.wait_for_turns(1)
+        tui.send_text("/exit\r")
 
-    result, transcript = _run_live_tui(session_builder=SteeringSession, feed=feed)
+    result, transcript = run_live_tui(session_builder=SteeringSession, feed=feed)
 
     assert result == "/exit"
     assert calls == ["work"]
@@ -1434,17 +1375,17 @@ def test_tui_echoes_the_truncated_text_that_was_actually_steered() -> None:
 
     oversized = "x" * (MAX_STEER_MESSAGE_CHARS + 500)
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("work\r")
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("work\r")
         assert started.wait(timeout=STATE_TIMEOUT)
         # Large synthetic key streams take longer on Windows terminals. Keep
         # the truncation assertions independent of input parsing throughput.
-        pipe.send_text(oversized + "\r")
+        tui.send_text(oversized + "\r")
         assert received.wait(timeout=STATE_TIMEOUT)
-        time.sleep(0.05)
-        pipe.send_text("/exit\r")
+        tui.wait_for_turns(1)
+        tui.send_text("/exit\r")
 
-    _result, transcript = _run_live_tui(session_builder=SteeringSession, feed=feed)
+    _result, transcript = run_live_tui(session_builder=SteeringSession, feed=feed)
 
     assert len(notes) == 1
     assert len(notes[0]) <= MAX_STEER_MESSAGE_CHARS
@@ -1473,18 +1414,18 @@ def test_ctrl_q_queues_follow_up_in_order() -> None:
                 third_started.set()
             return 0
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("first\r")
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("first\r")
         assert first_started.wait(timeout=STATE_TIMEOUT)
-        pipe.send_text("second\x11")
-        pipe.send_text("third\x11")
-        time.sleep(0.05)
+        tui.send_text("second\x11")
+        tui.send_text("third\x11")
+        tui.wait_until_keys_handled()
         release_first.set()
         assert third_started.wait(timeout=STATE_TIMEOUT)
-        time.sleep(0.1)
-        pipe.send_text("/exit\r")
+        tui.wait_for_turns(3)
+        tui.send_text("/exit\r")
 
-    result, transcript = _run_live_tui(session_builder=QueueSession, feed=feed)
+    result, transcript = run_live_tui(session_builder=QueueSession, feed=feed)
 
     assert result == "/exit"
     assert calls == ["first", "second", "third"]
@@ -1524,17 +1465,17 @@ def test_ctrl_q_queue_warns_when_full(monkeypatch: pytest.MonkeyPatch) -> None:
                 time.sleep(0.005)
             raise AssertionError("turn was not cancelled")
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("work\r")
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("work\r")
         assert started.wait(timeout=STATE_TIMEOUT)
         for index in range(MAX_PENDING_STEER_MESSAGES + 1):
-            pipe.send_text(f"queued {index}\x11")
+            tui.send_text(f"queued {index}\x11")
         # The app reads the keys on its own loop: exit once it has answered the last one.
         assert warned.wait(timeout=STATE_TIMEOUT)
         application = captured["application"]
         application.loop.call_soon_threadsafe(application.exit)
 
-    result, transcript = _run_live_tui(session_builder=BlockingSession, feed=feed)
+    result, transcript = run_live_tui(session_builder=BlockingSession, feed=feed)
 
     assert result is None
     assert calls[0] == "work"
@@ -1567,16 +1508,16 @@ def test_undelivered_steering_is_rescued_as_follow_up() -> None:
                 third_started.set()
             return 0
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("first\r")
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("first\r")
         assert first_started.wait(timeout=STATE_TIMEOUT)
-        pipe.send_text("queued before late steer\x11")
-        pipe.send_text("late correction\r")
+        tui.send_text("queued before late steer\x11")
+        tui.send_text("late correction\r")
         assert third_started.wait(timeout=STATE_TIMEOUT)
-        time.sleep(0.1)
-        pipe.send_text("/exit\r")
+        tui.wait_for_turns(3)
+        tui.send_text("/exit\r")
 
-    result, transcript = _run_live_tui(session_builder=LateSteerSession, feed=feed)
+    result, transcript = run_live_tui(session_builder=LateSteerSession, feed=feed)
 
     assert result == "/exit"
     assert calls == ["first", "queued before late steer", "late correction"]
@@ -1608,19 +1549,19 @@ def test_escape_rescues_pending_steers_as_ordered_next_turn_prompts() -> None:
                 third_started.set()
             return 0
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("work\r")
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("work\r")
         assert first_started.wait(timeout=STATE_TIMEOUT)
-        pipe.send_text("first pending\r")
-        pipe.send_text("second pending\r")
-        time.sleep(0.05)
-        pipe.send_text("\x1b")
+        tui.send_text("first pending\r")
+        tui.send_text("second pending\r")
+        tui.wait_until_keys_handled()
+        tui.send_text("\x1b")
         assert first_cancelled.wait(timeout=STATE_TIMEOUT)
         assert third_started.wait(timeout=STATE_TIMEOUT)
-        time.sleep(0.05)
-        pipe.send_text("/exit\r")
+        tui.wait_for_turns(3)
+        tui.send_text("/exit\r")
 
-    result, transcript = _run_live_tui(session_builder=InterruptSession, feed=feed)
+    result, transcript = run_live_tui(session_builder=InterruptSession, feed=feed)
 
     assert result == "/exit"
     assert calls == ["work", "first pending", "second pending"]
@@ -1651,15 +1592,15 @@ def test_escape_without_pending_messages_keeps_plain_interrupt_voice() -> None:
                 time.sleep(0.005)
             raise AssertionError("turn was not cancelled")
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("work\r")
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("work\r")
         assert started.wait(timeout=STATE_TIMEOUT)
-        pipe.send_text("\x1b")
+        tui.send_text("\x1b")
         assert cancelled.wait(timeout=STATE_TIMEOUT)
-        time.sleep(0.05)
-        pipe.send_text("/exit\r")
+        tui.wait_for_turns(1)
+        tui.send_text("/exit\r")
 
-    result, transcript = _run_live_tui(session_builder=InterruptSession, feed=feed)
+    result, transcript = run_live_tui(session_builder=InterruptSession, feed=feed)
 
     assert result == "/exit"
     assert calls == ["work"]
@@ -1717,19 +1658,19 @@ def test_interrupt_queues_work_until_retiring_worker_fully_unwinds(
             return "exit", "", None, None
         return "run", "", stripped, {}
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("first\r")
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("first\r")
         assert first_started.wait(timeout=STATE_TIMEOUT)
         # Exercise worker retirement without waiting for Escape prefix resolution.
-        pipe.send_text("\x03")
+        tui.send_text("\x03")
         assert first_cancelled.wait(timeout=STATE_TIMEOUT)
 
         # Session-replacing commands and ordinary prompts remain accepted by
         # the composer, but neither may touch the session while the cancelled
         # worker is still retiring.
-        pipe.send_text("/model next-model\r")
+        tui.send_text("/model next-model\r")
         assert _wait_until(lambda: captured["application"].layout.current_buffer.text == "")
-        pipe.send_text("second\r")
+        tui.send_text("second\r")
         assert _wait_until(
             lambda: "  > second" in _pending_messages_area_text(captured["application"])
         )
@@ -1739,9 +1680,10 @@ def test_interrupt_queues_work_until_retiring_worker_fully_unwinds(
         release_first.set()
         assert model_applied.wait(timeout=STATE_TIMEOUT)
         assert second_started.wait(timeout=STATE_TIMEOUT)
-        pipe.send_text("/exit\r")
+        tui.wait_for_turns(2)
+        tui.send_text("/exit\r")
 
-    result, _transcript = _run_live_tui(
+    result, _transcript = run_live_tui(
         session_builder=RetiringSession,
         command_runner=command_runner,
         feed=feed,
@@ -1787,8 +1729,8 @@ def test_tui_teardown_waits_for_worker_before_restoring_turn_permissions(
 
         return restore
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("work\r")
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("work\r")
         assert first_started.wait(timeout=STATE_TIMEOUT)
         app = captured["application"]
         app.loop.call_soon_threadsafe(lambda: app.exit(result="forced-exit"))
@@ -1797,7 +1739,7 @@ def test_tui_teardown_waits_for_worker_before_restoring_turn_permissions(
         assert authority["value"] == "narrow"
         release_worker.set()
 
-    result, _transcript = _run_live_tui(
+    result, _transcript = run_live_tui(
         session_builder=RetiringSession,
         before_turn=before_turn,
         feed=feed,
@@ -1834,20 +1776,19 @@ def test_interrupt_rescues_messages_and_applies_both_operation_tiers() -> None:
                 time.sleep(0.005)
             raise AssertionError("turn was not cancelled")
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("work\r")
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("work\r")
         assert started.wait(timeout=STATE_TIMEOUT)
-        pipe.send_text("steer me\r")
-        time.sleep(0.05)
-        pipe.send_text("queue me\x11")
-        time.sleep(0.05)
-        pipe.send_text("/permissions auto\r")
-        pipe.send_text("/model next-model\r")
-        time.sleep(0.05)
-        pipe.send_text("\x03")
+        tui.send_text("steer me\r")
+        tui.send_text("queue me\x11")
+        tui.send_text("/permissions auto\r")
+        tui.send_text("/model next-model\r")
+        tui.wait_until_keys_handled()
+        tui.send_text("\x03")
         assert cancelled.wait(timeout=STATE_TIMEOUT)
         assert rescued_finished.wait(timeout=STATE_TIMEOUT)
-        pipe.send_text("/exit\r")
+        tui.wait_for_turns(3)
+        tui.send_text("/exit\r")
 
     def command_runner(_session: Any, text: str, _width: int) -> tuple[Any, ...]:
         stripped = text.strip()
@@ -1866,7 +1807,7 @@ def test_interrupt_rescues_messages_and_applies_both_operation_tiers() -> None:
     def apply_step(_session: Any, operation: ResolvedOperation) -> None:
         applied.append(f"{operation.kind}:{operation.payload}")
 
-    result, transcript = _run_live_tui(
+    result, transcript = run_live_tui(
         session_builder=InterruptSession,
         command_runner=command_runner,
         feed=feed,
@@ -1922,11 +1863,11 @@ def test_full_step_inbox_falls_back_to_turn_end_without_dropping_command() -> No
     def apply_step(_session: Any, operation: ResolvedOperation) -> None:
         applied.append(int(operation.payload))
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("work\r")
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("work\r")
         assert started.wait(timeout=STATE_TIMEOUT)
         for index in range(MAX_PENDING_OPS + 1):
-            pipe.send_text(f"/step {index}\r")
+            tui.send_text(f"/step {index}\r")
         # Keep the turn running until the UI has received the overflowing command.
         # A fixed sleep lets a loaded runner finish the turn with a partial inbox.
         try:
@@ -1934,9 +1875,10 @@ def test_full_step_inbox_falls_back_to_turn_end_without_dropping_command() -> No
         finally:
             release.set()
         assert _wait_until(lambda: bool(fallback_commands))
-        pipe.send_text("/exit\r")
+        tui.wait_for_turns(1)
+        tui.send_text("/exit\r")
 
-    _result, transcript = _run_live_tui(
+    _result, transcript = run_live_tui(
         session_builder=BlockingSession,
         command_runner=command_runner,
         feed=feed,
@@ -1979,16 +1921,16 @@ def test_failing_idle_step_operation_is_dropped_and_tui_stays_alive() -> None:
     def apply_step(_session: Any, _operation: ResolvedOperation) -> None:
         raise RuntimeError("expected apply failure")
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("work\r")
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("work\r")
         assert started.wait(timeout=STATE_TIMEOUT)
-        pipe.send_text("/step fail\r")
-        time.sleep(0.05)
+        tui.send_text("/step fail\r")
+        tui.wait_until_keys_handled()
         release.set()
-        time.sleep(0.1)
-        pipe.send_text("/exit\r")
+        tui.wait_for_turns(1)
+        tui.send_text("/exit\r")
 
-    result, transcript = _run_live_tui(
+    result, transcript = run_live_tui(
         session_builder=BlockingSession,
         command_runner=command_runner,
         feed=feed,
@@ -2052,47 +1994,27 @@ def test_tab_stages_and_advances_persona_mid_turn_while_shift_tab_stays_live() -
             return "exit", "", None, None
         return "run", "", stripped, {}
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("work\r")
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("work\r")
         assert started.wait(timeout=STATE_TIMEOUT)
-        pipe.send_text("\t")
-        time.sleep(0.05)
-        pipe.send_text("\t")
-        time.sleep(0.05)
-        pipe.send_text("\x1b[Z")
-        time.sleep(0.05)
+        tui.send_text("\t")
+        tui.send_text("\t")
+        tui.send_text("\x1b[Z")
+        tui.wait_until_keys_handled()
         release.set()
-        deadline = time.monotonic() + STATE_TIMEOUT
-        while time.monotonic() < deadline and not applied_personas:
-            time.sleep(0.01)
-        pipe.send_text("/exit\r")
+        tui.wait_for_turns(1)
+        tui.send_text("/exit\r")
 
-    from prompt_toolkit.input import create_pipe_input
-    from prompt_toolkit.output import DummyOutput
-
-    from alysis_code.cli_impl.tui import run_tui
-    from alysis_code.cli_impl.tui.state import TuiState
-
-    state = TuiState(model_name="test-model", username="tester")
-    with create_pipe_input() as pipe:
-        feeder = threading.Thread(target=lambda: feed(pipe), daemon=True)
-        feeder.start()
-        result, transcript = run_tui(
-            state,
-            owl_color=False,
-            input=pipe,
-            output=DummyOutput(),
-            session_builder=BlockingSession,
-            command_runner=command_runner,
-            persona_cycle=persona_cycle,
-            persona_stage_target=persona_stage_target,
-            mode_cycle=mode_cycle,
-            background_turns=True,
-        )
-        feeder.join(timeout=STATE_TIMEOUT)
+    result, transcript = run_live_tui(
+        feed,
+        session_builder=BlockingSession,
+        command_runner=command_runner,
+        persona_cycle=persona_cycle,
+        persona_stage_target=persona_stage_target,
+        mode_cycle=mode_cycle,
+    )
 
     assert result == "/exit"
-    assert not feeder.is_alive()
     assert persona_calls == []
     assert staged_from == [None, "architect"]
     assert applied_personas == ["ask"]

@@ -312,6 +312,8 @@ def test_lead_owl_investigation_uses_one_tool_free_request_and_no_other_history(
             if item.get("sessionUpdate") == "alysis_owl_turn_event"
             and item["event"]["turnId"] == "reply-review"
         ]
+        # The host binds the review only on this event, however soon the model answers.
+        assert (events[0]["type"], events[0].get("state")) == ("owl.state", "thinking")
         assert [
             event["type"]
             for event in events

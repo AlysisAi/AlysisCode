@@ -17,6 +17,7 @@ from time import monotonic
 from typing import Any, Protocol, cast
 
 from ..command_text import command_text
+from ..host_programs import host_program
 from .discovery import project_skill_root_relative_paths
 from .eval_models import (
     SkillsEvalArtifacts,
@@ -1510,7 +1511,7 @@ def _terminate_verification_process_tree(proc: subprocess.Popen[str]) -> None:
     if _VERIFICATION_PLATFORM_NAME == "nt":
         try:
             completed = subprocess.run(
-                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                [host_program("taskkill"), "/PID", str(proc.pid), "/T", "/F"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=False,

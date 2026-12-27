@@ -78,20 +78,33 @@ def test_failure_never_interpolates_diagnostics(error, route, action, phrase):
 @pytest.mark.parametrize(
     "detail",
     [
-        RAW,
         'Oops {"message":"opaque.run.135"}',
-        r"C:\code\app.py",
-        "Traceback (most recent call last):\nConnectionResetError",
         "mcp__mail__send",
         "tool_call_opaque",
         "stepId: opaque.run.135",
-        "serverError.session.failed",
-        "at example (app.js:12:34)",
     ],
 )
 def test_private_failure_text_never_becomes_an_answer(detail):
     private = {"opaque.run.135", "mcp__mail__send", "tool_call_opaque"}
     assert not screened_prose(f"Failed with {detail}", private_values=private, questions=[])
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        RAW,
+        'File "C:\\code\\app.py", line 7',
+        "Traceback (most recent call last):\nConnectionResetError",
+        "serverError.session.failed",
+        "at example (app.js:12:34)",
+        "HTTP/1.1 503 Service Unavailable",
+        "HTTP 404: Not Found",
+        "ENOENT: no such file or directory, open '/tmp/πρόχειρο.txt'",
+        "```\nHTTP error 502\n```",
+    ],
+)
+def test_a_failure_record_alone_is_no_answer(record):
+    assert not screened_prose(record, private_values=set(), questions=[])
 
 
 def test_an_exception_name_is_not_evidence_of_a_failed_turn():

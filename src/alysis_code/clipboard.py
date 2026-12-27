@@ -9,6 +9,8 @@ from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
 
+from .host_programs import host_program
+
 
 class ClipboardError(RuntimeError):
     pass
@@ -48,7 +50,7 @@ def copy_text_to_clipboard(text: str) -> None:
         (
             "powershell.exe",
             [
-                "powershell.exe",
+                host_program("powershell.exe"),
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
@@ -143,7 +145,7 @@ def _read_png_powershell() -> bytes:
         "[Console]::Out.Write([Convert]::ToBase64String($ms.ToArray()))"
     )
     proc = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-Command", script],
+        [host_program("powershell.exe"), "-NoProfile", "-Command", script],
         capture_output=True,
         check=False,
         timeout=20,

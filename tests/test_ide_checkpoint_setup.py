@@ -29,7 +29,7 @@ def test_checkpoint_setup_failure_detaches_ledger_and_next_turn_retries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing: bool
 ) -> None:
     class FailedLedger:
-        def ensure_baseline(self, session_id: str) -> None:
+        def begin_turn(self, session_id: str) -> None:
             raise ChangeLedgerError("storage unavailable")
 
     failed = FailedLedger()
@@ -45,7 +45,7 @@ def test_checkpoint_setup_failure_detaches_ledger_and_next_turn_retries(
     assert session.checkpoint_failure == "storage unavailable"
 
     baselined: list[str] = []
-    healthy = SimpleNamespace(ensure_baseline=baselined.append)
+    healthy = SimpleNamespace(begin_turn=baselined.append)
     monkeypatch.setattr(stdio_bridge, "ChangeLedger", lambda root: healthy)
 
     assert stdio_bridge._prepare_change_ledger_with_deadline(session) is True
@@ -56,7 +56,7 @@ def test_checkpoint_setup_failure_detaches_ledger_and_next_turn_retries(
 
 def test_checkpoint_setup_reuses_a_healthy_existing_ledger(tmp_path: Path) -> None:
     baselined: list[str] = []
-    ledger = SimpleNamespace(ensure_baseline=baselined.append)
+    ledger = SimpleNamespace(begin_turn=baselined.append)
     session = _session(tmp_path, ledger)
 
     assert stdio_bridge._prepare_change_ledger_with_deadline(session) is True
@@ -73,7 +73,7 @@ def test_timed_out_checkpoint_setup_is_adopted_only_by_next_request(
     finished = threading.Event()
 
     class SlowLedger:
-        def ensure_baseline(self, session_id: str) -> None:
+        def begin_turn(self, session_id: str) -> None:
             try:
                 assert release.wait(timeout=5)
             finally:
@@ -179,7 +179,7 @@ def test_checkpoint_wait_responds_to_cancellation_and_retains_single_worker(tmp_
     release = threading.Event()
 
     class Ledger:
-        def ensure_baseline(self, session_id):
+        def begin_turn(self, session_id):
             started.set()
             release.wait(timeout=5)
 
@@ -280,7 +280,7 @@ def test_a_change_after_the_baseline_finishes_proceeds_in_the_same_request(
     release = threading.Event()
 
     class Ledger:
-        def ensure_baseline(self, session_id: str) -> None:
+        def begin_turn(self, session_id: str) -> None:
             assert release.wait(timeout=5)
 
     ledger = Ledger()
@@ -313,7 +313,7 @@ def test_setup_runs_one_background_worker_that_a_later_wait_adopts(
         def __init__(self, root: Path) -> None:
             ledgers.append(self)
 
-        def ensure_baseline(self, session_id: str) -> None:
+        def begin_turn(self, session_id: str) -> None:
             started.set()
             assert release.wait(timeout=5)
 
@@ -336,7 +336,7 @@ def test_a_slow_baseline_is_shown_as_an_activity(
     session.surface.emit_activity = lambda event: activities.append((event.operation, event.status))
 
     class Ledger:
-        def ensure_baseline(self, session_id: str) -> None:
+        def begin_turn(self, session_id: str) -> None:
             threading.Event().wait(0.3)
 
     monkeypatch.setattr(stdio_bridge, "ChangeLedger", lambda root: Ledger())
@@ -355,7 +355,7 @@ def test_a_quick_baseline_shows_no_activity(
     session = _session(tmp_path)
     session.surface.emit_activity = activities.append
     monkeypatch.setattr(
-        stdio_bridge, "ChangeLedger", lambda root: SimpleNamespace(ensure_baseline=lambda s: None)
+        stdio_bridge, "ChangeLedger", lambda root: SimpleNamespace(begin_turn=lambda s: None)
     )
     assert stdio_bridge._prepare_change_ledger_with_deadline(session) is True
     assert activities == []
@@ -447,3 +447,26 @@ def test_a_windows_computer_without_git_uses_the_engines_own_git(
     assert session.change_ledger is not None
     assert session.warnings == []
     assert "notes.txt" in git_status(root=workspace)["status"]
+
+
+def test_a_result_from_an_earlier_request_is_brought_up_to_date(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = _session(tmp_path)
+    session.active_job = stdio_bridge.BridgeJob("job-1", session.session_id, "now")
+    release = threading.Event()
+    saved_for: list[str] = []
+
+    class Ledger:
+        def begin_turn(self, session_id: str) -> None:
+            saved_for.append(session.active_job.job_id)
+            assert release.wait(timeout=5)
+
+    monkeypatch.setattr(stdio_bridge, "ChangeLedger", lambda root: Ledger())
+    assert (
+        stdio_bridge._prepare_change_ledger_with_deadline(session, deadline_seconds=0.01) is False
+    )
+    session.active_job = stdio_bridge.BridgeJob("job-2", session.session_id, "now")
+    release.set()
+    assert stdio_bridge._prepare_change_ledger_with_deadline(session) is True
+    assert saved_for == ["job-1", "job-2"]

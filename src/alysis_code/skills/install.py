@@ -9,6 +9,7 @@ from pathlib import Path, PurePosixPath
 from time import strftime
 from urllib.parse import urlsplit
 
+from ..host_programs import host_program
 from ..installer_git import run_installer_git
 from .paths import global_managed_skill_root, project_managed_skill_root, skill_bundle_dir_name
 from .state import (
@@ -248,7 +249,7 @@ def _clone_git_source(source: str, target_root: Path) -> tuple[str, Path, str | 
         raise SkillLifecycleError("git is required for git-based skill installs.")
     try:
         run_installer_git(
-            ["git", "clone", "--depth", "1", "--", source, str(target_root)],
+            [host_program("git"), "clone", "--depth", "1", "--", source, str(target_root)],
             cwd=None,
         )
     except subprocess.TimeoutExpired as exc:
@@ -258,7 +259,7 @@ def _clone_git_source(source: str, target_root: Path) -> tuple[str, Path, str | 
     commit = None
     try:
         completed = run_installer_git(
-            ["git", "-C", str(target_root), "rev-parse", "HEAD"],
+            [host_program("git"), "-C", str(target_root), "rev-parse", "HEAD"],
             cwd=None,
         )
         commit = str(completed.stdout or "").strip() or None

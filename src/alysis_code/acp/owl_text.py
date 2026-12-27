@@ -15,7 +15,8 @@ from ..bots.owl_rules import IDENTITY, SECTIONS
 from ..bots.owl_system import ROUTINE_QUIET, section_header
 from ..bots.reply_style import owl_reply_body
 from ..ide.protocol import redact_secrets
-from ..owls_failures import diagnostic_record
+from ..owls_failures import diagnostic_record, says_more
+from ..private_text import holds_private_text
 
 # Reserved channel delimiters, including unclosed reasoning on Stop. A tool
 # name, field name, Markdown heading or data format has no such meaning.
@@ -25,10 +26,10 @@ _CONTROL_FRAME = re.compile(
 )
 
 
-def _inspection_text(text: str) -> str:
-    """Expose quoted assignments and escaped values to the same privacy checks as prose."""
+def _decoded(text: str) -> str:
+    """The text with its quoted assignments and escaped values as they read."""
     if '"' not in text or ("\\" not in text and "{" not in text):
-        return text
+        return ""
     decoded: list[str] = []
     decoder = json.JSONDecoder()
     copied = pos = 0
@@ -40,7 +41,17 @@ def _inspection_text(text: str) -> str:
             continue
         decoded.extend((text[copied:start], value))
         copied = pos
-    return text + "\n" + "".join(decoded) + text[copied:]
+    return "".join(decoded) + text[copied:]
+
+
+def _inspection_text(text: str) -> str:
+    """Expose quoted assignments and escaped values to the same privacy checks as prose."""
+    decoded = _decoded(text)
+    return f"{text}\n{decoded}" if decoded else text
+
+
+def _nothing_but_records(text: str) -> bool:
+    return any(diagnostic_record(view, authored=True) for view in (text, _decoded(text)) if view)
 
 
 def fetch_host(data: dict) -> str | None:
@@ -111,8 +122,8 @@ def screened_body(text: str, private_values: set[str], *, owl_name: str = "") ->
     if (
         # A report can quote the marker. Only a standalone value belongs to the protocol.
         plain.strip() == ROUTINE_QUIET.casefold()
-        or redact_secrets(inspected) != inspected
-        or diagnostic_record(inspected, allow_json=True)
+        or holds_private_text(inspected)
+        or _nothing_but_records(text)
         or _CONTROL_FRAME.search(inspected)
         or _contains_prompt_section(inspected, owl_name=owl_name)
     ):
@@ -122,18 +133,23 @@ def screened_body(text: str, private_values: set[str], *, owl_name: str = "") ->
     return text
 
 
+_CHAT_RECORD = re.compile(
+    r'(?i)"(?:toolCallId|tool_calls?|rawInput|sessionId|turnId|stepId|call_id)"\s*:'
+)
 _CHAT_INTERNAL = regex.compile(
     r"(?i)\b(?:mcp__[\w-]+|(?:tool_)?call_[\w-]+|(?:tool|call|session|turn|step|run)[_-](?:\d+|[a-f\d]{8,})"
     r"|send_owl_message|web_search|web_fetch|fs_(?:read|write)|read_file|write_file)\b|"
     r"\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b|"
-    r"(?:^|[\s(\"'])(?:(?:[a-z]:|~|\.\.?)?[\\/][^\s/\\]+[\\/]|\\\\|file://)|"
-    r"(?:^|\n)\s*(?:\[\d{4}-\d\d-\d\d[T ]|(?:DEBUG|TRACE|INFO|ERROR)\s*[:\[])|"
-    r'"(?:toolCallId|tool_calls?|rawInput|sessionId|turnId|stepId|call_id)"\s*:'
+    r"(?:^|\n)\s*(?:\[\d{4}-\d\d-\d\d[T ]|(?:DEBUG|TRACE|INFO|ERROR)\s*[:\[])[^\n]*"
 )
+_WORDS = regex.compile(r"[\p{L}\p{N}]")
+# From the first bracket of a JSON value to the last, also of one that was cut short.
+_JSON_VALUES = re.compile(r"(?s)\{.*\}|\{.*")
 
 
 def chat_answer(text: str) -> str:
-    """Check a complete message, including escaped and split control values."""
+    """Check a complete message, including escaped and split control values. One that is nothing but
+    such values isn't an answer; one that only mentions them, or a place, is the owl's own words."""
     # Bare records belong to the transport. Fenced examples and tables are authored text.
     if text.lstrip().startswith(("{", "[")):
         try:
@@ -142,13 +158,16 @@ def chat_answer(text: str) -> str:
         except (ValueError, RecursionError):
             pass
     inspected = _inspection_text(text)
-    if _CHAT_INTERNAL.search(inspected) or _CHAT_INTERNAL.search(normalized(inspected)):
-        return ""
+    for view in (inspected, normalized(inspected)):
+        if _CHAT_RECORD.search(view) and not says_more(_JSON_VALUES.sub(" ", text)):
+            return ""
+        if _CHAT_INTERNAL.search(view) and not _WORDS.search(_CHAT_INTERNAL.sub(" ", view)):
+            return ""
     return text
 
 
 _NOTE_CONTROL = regex.compile(
-    r"(?i)[{}\[\]<>`\\\r\n]|(?:^|\s)(?:[a-z]:|~|\.\.?)?/|"
+    r"(?i)[{}\[\]<>`\\\r\n]|(?:^|[\s(\"'])(?:[a-z]:|~|\.\.?)?/|"
     r"\b(?:[\w.-]+__[\w.-]+|[\w]+_[\w]+|(?:call|turn|tool|step|session)[-:]\S+)\b|"
     r"\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b|"
     r"\p{Sentence_Terminal}+(?:\s+|\b)(?=\S)"
@@ -160,6 +179,7 @@ def chat_note(text: str) -> str:
     if (
         len(text) > 180
         or not chat_answer(text)
+        or _CHAT_INTERNAL.search(normalized(text))
         or _NOTE_CONTROL.search(normalized(text))
         or _NOTE_CONTROL.search(text)
     ):

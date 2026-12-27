@@ -3,6 +3,9 @@ from __future__ import annotations
 import hashlib
 import json
 import socket
+import struct
+import warnings
+import zlib
 from io import BytesIO
 from zipfile import ZipFile
 
@@ -351,6 +354,31 @@ def test_images_reject_unsafe_or_invalid_paths(tmp_path, path, require_symlinks)
             tmp_path,
         )
     assert not (tmp_path / "output.pptx").exists()
+
+
+def test_an_image_too_large_to_decode_is_refused_by_its_size(tmp_path):
+    header = struct.pack(">IIBBBBB", 10_000, 10_000, 8, 2, 0, 0, 0)
+    chunk = struct.pack(">I", 13) + b"IHDR" + header
+    chunk += struct.pack(">I", zlib.crc32(b"IHDR" + header))
+    (tmp_path / "huge.png").write_bytes(b"\x89PNG\r\n\x1a\n" + chunk + bytes(4) + b"IDAT")
+    with (
+        pytest.warns(Image.DecompressionBombWarning),
+        pytest.raises(ValueError, match="at most 25 million pixels"),
+    ):
+        slides._image_bytes("huge.png", tmp_path)
+
+
+def test_checking_an_image_leaves_the_warning_filters_of_other_threads_alone(tmp_path, monkeypatch):
+    Image.new("RGB", (2, 2)).save(tmp_path / "small.png")
+    filters, seen, real = warnings.filters, [], Image.open
+
+    def opened(*args, **kwargs):
+        seen.append(warnings.filters is filters)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(slides.Image, "open", opened)
+    slides._image_bytes("small.png", tmp_path)
+    assert seen == [True, True]
 
 
 def test_dynamic_fields_are_not_flattened_and_groups_are_not_editable(tmp_path):

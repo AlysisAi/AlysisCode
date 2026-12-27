@@ -5,12 +5,15 @@ import binascii
 import hashlib
 import io
 import ipaddress
+import math
 import os
 import socket
+import struct
 import time
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -18,6 +21,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..branding import env_get
+from ..cancellation import run_interruptible_read
 from ..config import IMAGE_QUALITIES, AppConfig, ImageGenerationConfig
 from ..error_text import sanitize_error_summary
 from ..host_file_handles import open_host_file_read
@@ -25,18 +29,22 @@ from ..http_env import EnvProxyClient
 from ..llm.managed_gateway_tls import managed_pictures_trust
 from ..profiles import get_active_profile, resolve_effective_base_url
 from ..project_folders import containing_root
+from ..provider_url import is_alysis_gateway_url
 
 _OUTPUT_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 # The sizes the image request takes: square, landscape and portrait, or the provider's choice.
 SIZES = ("auto", "1024x1024", "1536x1024", "1024x1536")
 _SIZES = frozenset(SIZES)
 _BACKGROUNDS = frozenset({"auto", "opaque", "transparent"})
-# Source pictures an edit request can send, by the format their bytes decode as.
+# Source pictures an edit request can send as they are, by the format their bytes decode as.
 _SOURCE_FORMATS = {
     "PNG": ("png", "image/png"),
     "JPEG": ("jpg", "image/jpeg"),
     "WEBP": ("webp", "image/webp"),
 }
+# A phone writes MPO: a JPEG with a second picture (its light or depth) behind the first.
+_READABLE_SOURCE_FORMATS = (*_SOURCE_FORMATS, "MPO", "GIF")
+_EXIF_ORIENTATION = 0x0112
 _PROVIDER_CODE_CHARACTERS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_.-")
 
 
@@ -132,6 +140,7 @@ def generate_images(
     publish: Callable[[Path, bytes], None] | None = None,
     connection: ImageEndpoint | None = None,
     source_image: bytes | None = None,
+    cancellation_token: Any | None = None,
 ) -> dict[str, Any]:
     """Make ``count`` new images from ``prompt``, or, with ``source_image``, change that picture.
 
@@ -140,7 +149,8 @@ def generate_images(
     picture is sent with the prompt to the provider's edit endpoint (and to the connection's
     ``edit_model`` when it declares one); the result is a new image, validated and written like a
     generated one. ``quality``: the quality the request names; None uses the person's setting
-    (resolve_quality).
+    (resolve_quality). ``cancellation_token``: once cancelled, the wait for the provider ends and
+    nothing is written, whatever it still answers.
     """
     settings = cfg.image_generation
     if not settings.enabled:
@@ -234,8 +244,8 @@ def generate_images(
         160_000_000,
     )
     trust = managed_pictures_trust(endpoint) if transport is None else None
-    started = time.perf_counter()
-    try:
+
+    def ask_provider() -> httpx.Response:
         with EnvProxyClient(
             timeout=httpx.Timeout(effective_timeout),
             follow_redirects=False,
@@ -243,11 +253,16 @@ def generate_images(
             **({"verify": trust.context} if trust is not None else {}),
         ) as client:
             with client.stream("POST", endpoint, headers=headers, **body) as streamed:
-                response = _bounded_response(
+                return _bounded_response(
                     streamed,
                     max_bytes=max_response_bytes,
                     label="Image provider response",
                 )
+
+    started = time.perf_counter()
+    try:
+        # A picture takes its provider a minute or more: Stop must not wait for it.
+        response = run_interruptible_read(ask_provider, cancellation_token)
     except (httpx.HTTPError, OSError) as exc:
         raise ImageGenerationError(
             "Image provider request failed: " + sanitize_error_summary(str(exc))
@@ -278,12 +293,16 @@ def generate_images(
     for index, ((target, relative), item) in enumerate(zip(planned, data, strict=False), start=1):
         if not isinstance(item, dict):
             raise ImageGenerationError(f"Image provider result {index} is not an object")
-        raw_bytes = _image_bytes_from_result(
-            item=item,
-            max_bytes=settings.max_image_bytes,
-            endpoint_host=endpoint_host,
-            timeout_s=effective_timeout,
-            transport=transport,
+        raw_bytes = run_interruptible_read(
+            partial(
+                _image_bytes_from_result,
+                item=item,
+                max_bytes=settings.max_image_bytes,
+                endpoint_host=endpoint_host,
+                timeout_s=effective_timeout,
+                transport=transport,
+            ),
+            cancellation_token,
         )
         normalized_bytes, metadata = _normalize_and_validate_image(
             raw_bytes=raw_bytes,
@@ -374,6 +393,8 @@ def _resolve_runtime(
         extra_headers: dict[str, str] = {}
         if settings.key_from == "connection" and connection is not None:
             fallback_api_key = connection.api_key
+        elif settings.key_from == "settings" and _is_account_key_elsewhere(cfg, base_url):
+            fallback_api_key = None
     elif connection is not None:
         base_url = connection.base_url
         extra_headers = dict(connection.extra_headers)
@@ -406,6 +427,14 @@ def _resolve_runtime(
             "image_generation.api_key_env."
         )
     return base_url, api_key, extra_headers
+
+
+def _is_account_key_elsewhere(cfg: AppConfig, base_url: str) -> bool:
+    """Whether the chat runs on the Alysis account, whose key no other server may get."""
+    chat_url = resolve_effective_base_url(cfg=cfg, profile=get_active_profile(cfg))
+    return is_alysis_gateway_url(chat_url) and (
+        urlsplit(chat_url).netloc.casefold() != urlsplit(base_url).netloc.casefold()
+    )
 
 
 def _images_endpoint(base_url: str, operation: str = "generations") -> str:
@@ -441,7 +470,11 @@ def read_source_image(root: Path, path: str, *, max_bytes: int) -> bytes:
 
 
 def _source_image(data: bytes, *, max_bytes: int, max_pixels: int) -> tuple[str, str, bytes]:
-    """A picture to edit, checked by decoding it: its extension, media type and bytes."""
+    """A picture to edit as the image service takes it: its extension, media type and bytes.
+
+    A picture the service can take goes as it is. Any other one a person can see, such as a
+    phone's photo in full resolution or lying on its side, or a GIF, is drawn again into one.
+    """
     if not isinstance(data, bytes) or not data:
         raise ImageGenerationError("The picture to edit is empty")
     if len(data) > max_bytes:
@@ -449,21 +482,84 @@ def _source_image(data: bytes, *, max_bytes: int, max_pixels: int) -> tuple[str,
     Image, UnidentifiedImageError = _load_image_decoder()
     try:
         with Image.open(io.BytesIO(data)) as opened:
-            width, height = opened.size
             image_format = str(opened.format or "").upper()
-            if width < 1 or height < 1 or width * height > max_pixels:
+            if image_format not in _READABLE_SOURCE_FORMATS:
+                raise ImageGenerationError("The picture to edit must be a PNG, JPEG or WebP image")
+            width, height = opened.size
+            if width * height > Image.MAX_IMAGE_PIXELS and image_format not in {"JPEG", "MPO"}:
+                # A small file can hold a picture that takes gigabytes to draw again.
                 raise ImageGenerationError(
-                    f"The picture to edit is {width}x{height}, beyond configured max_pixels"
+                    f"The picture to edit is {width}x{height}, which is too large to change"
                 )
+            if (
+                image_format not in _SOURCE_FORMATS
+                or width * height > max_pixels
+                or getattr(opened, "is_animated", False)
+                or _turn_upright(opened) is not None
+            ):
+                return _redrawn_source(opened, max_bytes=max_bytes, max_pixels=max_pixels)
             opened.load()
     except ImageGenerationError:
         raise
-    except (Image.DecompressionBombError, UnidentifiedImageError, OSError, ValueError) as exc:
+    except (
+        Image.DecompressionBombError,
+        UnidentifiedImageError,
+        OSError,
+        SyntaxError,
+        ValueError,
+    ) as exc:
         raise ImageGenerationError("The picture to edit is not a readable image") from exc
-    if image_format not in _SOURCE_FORMATS:
-        raise ImageGenerationError("The picture to edit must be a PNG, JPEG or WebP image")
     extension, mime_type = _SOURCE_FORMATS[image_format]
     return extension, mime_type, data
+
+
+def _turn_upright(opened: Any) -> Any:
+    """How to turn the picture, from the note it carries. One that can't be read says nothing."""
+    from PIL import Image
+
+    turn = Image.Transpose
+    try:
+        note = opened.getexif().get(_EXIF_ORIENTATION)
+    except (OSError, SyntaxError, ValueError, struct.error):
+        return None
+    return {
+        2: turn.FLIP_LEFT_RIGHT,
+        3: turn.ROTATE_180,
+        4: turn.FLIP_TOP_BOTTOM,
+        5: turn.TRANSPOSE,
+        6: turn.ROTATE_270,
+        7: turn.TRANSVERSE,
+        8: turn.ROTATE_90,
+    }.get(note)
+
+
+def _redrawn_source(opened: Any, *, max_bytes: int, max_pixels: int) -> tuple[str, str, bytes]:
+    """The picture as a person sees it: its first frame, upright, in its own colours."""
+    photo = opened.format in {"JPEG", "MPO"}
+    colours = opened.info.get("icc_profile")
+    width, height = opened.size
+    # Before anything copies it: a JPEG is even read at the smaller size.
+    scale = min(1.0, math.sqrt(max_pixels / (width * height)))
+    if not photo:
+        opened.load()
+        mode = "RGBA" if opened.has_transparency_data else "RGB"
+        if opened.mode != mode:
+            opened = opened.convert(mode)
+    if scale < 1:
+        opened.thumbnail((max(1, int(width * scale)), max(1, int(height * scale))))
+    # Not ImageOps.exif_transpose: it writes the other notes again, which a damaged one ends.
+    turn = _turn_upright(opened)
+    picture = opened if turn is None else opened.transpose(turn)
+    if photo and picture.mode != "RGB":
+        picture, colours = picture.convert("RGB"), None
+    extension, mime_type = _SOURCE_FORMATS["JPEG" if photo else "PNG"]
+    while True:
+        drawn = io.BytesIO()
+        options = {"quality": 95} if photo else {}
+        picture.save(drawn, "JPEG" if photo else "PNG", icc_profile=colours, **options)
+        if drawn.tell() <= max_bytes:
+            return extension, mime_type, drawn.getvalue()
+        picture.thumbnail((max(1, picture.width // 2), max(1, picture.height // 2)))
 
 
 def _response_json(response: httpx.Response) -> dict[str, Any]:

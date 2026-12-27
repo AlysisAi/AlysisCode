@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import shlex
@@ -128,7 +129,9 @@ def test_source_timeout_settles_owned_process_and_blocks_all_later_stages(tmp_pa
     assert not (output / "dist").exists()
 
 
-def test_source_failure_reports_before_later_cases_and_blocks_qualification(tmp_path, monkeypatch):
+def test_source_failure_reports_before_later_cases_and_blocks_qualification(
+    tmp_path, monkeypatch, capsys
+):
     from scripts.qa import qualify_production_reliability as qualification
 
     project = tmp_path / "project"
@@ -137,7 +140,9 @@ def test_source_failure_reports_before_later_cases_and_blocks_qualification(tmp_
     marker = project / "later-case-ran"
     (tests / "test_candidate.py").write_text(
         "from pathlib import Path\n"
+        "import os\n"
         "def test_first_failure():\n"
+        "    print('::error::from the test', os.environ['QUALIFICATION_API_KEY'], '\\u03b1')\n"
         "    assert False, 'synthetic qualification failure'\n"
         "def test_later_case():\n"
         f"    Path({str(marker)!r}).touch()\n",
@@ -148,10 +153,20 @@ def test_source_failure_reports_before_later_cases_and_blocks_qualification(tmp_
     monkeypatch.setattr(
         qualification, "_source_identity", lambda: {"commit": "a" * 40, "dirty": False}
     )
+    secret = "synthetic-value-4f9a1c7e"
+    monkeypatch.setenv("QUALIFICATION_API_KEY", secret)
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
     output = tmp_path / "qualification"
 
     assert qualification.main(["--require-clean", "--output-dir", str(output)]) == 1
 
+    # The job's own output names the test and the reason, without the evidence download.
+    shown = capsys.readouterr().out
+    assert "FAILED " in shown and "::test_first_failure" in shown
+    assert "synthetic qualification failure" in shown
+    assert "source-reliability failed (exit code 1)" in shown
+    assert secret not in shown
+    assert not any(line.lstrip().startswith("::") for line in shown.splitlines())
     manifest = json.loads((output / "manifest.json").read_text())
     assert manifest["status"] == "failed"
     assert len(manifest["stages"]) == 1
@@ -165,6 +180,21 @@ def test_source_failure_reports_before_later_cases_and_blocks_qualification(tmp_
     assert len(cases) == 1
     assert cases[0].find("failure") is not None
     assert not (output / "dist").exists()
+
+
+def test_failure_output_is_bounded_and_fits_a_narrow_console(tmp_path, monkeypatch):
+    from scripts.qa import qualify_production_reliability as qualification
+
+    log = tmp_path / "source-reliability.log"
+    log.write_text("x" * 100_000 + "\n" + "line\n" * 1000 + "FAILED tests/\u03b1.py\n", "utf-8")
+    console = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+    monkeypatch.setattr(qualification.sys, "stdout", console)
+
+    qualification._show_failure("source-reliability", log)
+
+    lines = console.buffer.getvalue().decode("cp1252").splitlines()
+    assert lines[-1] == "| FAILED tests/?.py"
+    assert len(lines) == 1 + qualification.FAILURE_TAIL_LINES
 
 
 def test_qualification_inventory_references_existing_test_files():

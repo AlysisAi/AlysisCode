@@ -10,6 +10,7 @@ from alysis_code.acp.owl_decisions import approval_card
 from alysis_code.agent.errors import ApprovalDeclinedError
 from alysis_code.agent.tools_assembly import build_tools
 from alysis_code.config import AppConfig
+from alysis_code.ide.approval_binding import approval_file_paths
 from tests.test_plugin_hub import _store, _Surface
 
 
@@ -32,10 +33,11 @@ def _asked(root: Path, tool: str, arguments: dict) -> dict:
     payload = {
         "approval_kind": request.kind,
         "preview": request.preview,
-        "files": list(request.files),
+        # As the bridge hands them on: the full path of each.
+        "files": approval_file_paths(request.files, project_root=root),
         "metadata": dict(request.metadata or {}),
     }
-    return approval_card(payload, {"rawInput": arguments})
+    return approval_card(payload, {"rawInput": arguments}, workspace=root)
 
 
 @pytest.mark.parametrize("name", ["trip-ideas.txt", "σημειώσεις ταξιδιού.txt", "旅行/计划.md"])
@@ -98,6 +100,73 @@ def test_every_file_step_says_what_it_does(tmp_path, tool, arguments, title, det
     assert {item["label"]: item["value"] for item in card["details"]} == details
 
 
+@pytest.mark.parametrize("place", ["/home/person/Taxes", "/Users/person/Φόροι", "/srv/税务"])
+def test_a_file_outside_the_owls_folder_goes_by_its_full_path(tmp_path, place):
+    [outside, inside] = approval_file_paths(
+        [f"{place}/2026.csv", "2026.csv"], project_root=tmp_path
+    )
+    payload = {"approval_kind": "fs_copy", "files": [outside, inside]}
+    card = approval_card(payload, {}, workspace=tmp_path)
+    assert card["details"] == [
+        {"label": "From", "value": outside},
+        {"label": "To", "value": "2026.csv"},
+    ]
+    other = approval_card({**payload, "approval_kind": "publish"}, {}, workspace=tmp_path)
+    assert other["title"] == f"Allow this change ({outside}, 2026.csv)?"
+
+
+def test_a_file_name_still_hides_what_no_card_shows(tmp_path):
+    token = "sk-" + "a1B2" * 9
+    payload = {"approval_kind": "fs_write", "files": [str(tmp_path / f"{token}.txt")]}
+    [detail] = approval_card(payload, {}, workspace=tmp_path)["details"]
+    assert token not in detail["value"] and detail["value"]
+
+
+@pytest.mark.parametrize("sign", ["\u202e", "\u2067", "\x1b"])
+@pytest.mark.parametrize("folder", ["", "/srv/λογαριασμοί/"])
+def test_a_file_name_cannot_be_made_to_read_as_another_one(tmp_path, folder, sign):
+    [file] = approval_file_paths([f"{folder}invoice{sign}fdp.exe"], project_root=tmp_path)
+    payload = {"approval_kind": "fs_write", "files": [file]}
+    [detail] = approval_card(payload, {}, workspace=tmp_path)["details"]
+    assert detail["value"] == f"{folder}invoice\ufffdfdp.exe"
+
+
+@pytest.mark.parametrize(
+    "payload, arguments",
+    [
+        (
+            {
+                "approval_kind": "fs_delete",
+                "preview": "Replace invoice\u202efdp.exe",
+                "files": ["invoice\u202efdp.exe"],
+                "metadata": {"destructive": True, "owl_file_replace": True},
+            },
+            {},
+        ),
+        ({"metadata": {"mcp_server_title": "Drive"}}, {"path": "invoice\u202efdp.exe"}),
+        ({"approval_kind": "publish"}, {"name": "invoice\u202efdp.exe"}),
+    ],
+    ids=["replaced file", "path for an app", "name"],
+)
+def test_nothing_a_card_says_turns_a_file_name_around(tmp_path, payload, arguments):
+    card = approval_card(payload, {"rawInput": arguments}, workspace=tmp_path)
+    said = [card["title"], *(detail["value"] for detail in card["details"])]
+    assert "invoice\ufffdfdp.exe" in card["title"] and "\u202e" not in "".join(said)
+
+
+def test_a_long_name_keeps_what_kind_of_file_it_is(tmp_path):
+    payload = {"approval_kind": "publish", "files": ["Τιμολόγιο.pdf" + " " * 190 + ".exe"]}
+    assert approval_card(payload, {}, workspace=tmp_path)["title"].endswith(" .exe)?")
+
+
+def test_a_long_path_keeps_the_files_own_name(tmp_path):
+    folder = "/srv/" + "a folder with a long name/" * 9
+    files = [f"{folder}φόροι.pdf", f"{folder}税.pdf"]
+    payload = {"approval_kind": "publish", "files": files}
+    title = approval_card(payload, {}, workspace=tmp_path)["title"]
+    assert "/φόροι.pdf, …" in title and title.endswith("/税.pdf)?")
+
+
 def test_any_other_card_names_a_thing_once_and_keeps_different_ones_apart():
     def scope(files, **arguments):
         payload = {"approval_kind": "publish", "files": files}
@@ -113,7 +182,7 @@ def test_any_other_card_names_a_thing_once_and_keeps_different_ones_apart():
     # Names that only look alike once shortened or lower-cased are different things.
     assert scope(["notes/Plan.md"], path="notes/plan.md")[1] == "notes/plan.md · notes/Plan.md"
     long = "x" * 200
-    assert scope([long + "1", long + "2"])[1].count("x" * 180) == 2
+    assert scope([long + "1", long + "2"])[1] == f"…{'x' * 178}1 · …{'x' * 178}2"
 
 
 def test_replacing_a_file_is_still_called_that():

@@ -14,6 +14,8 @@ const nonempty = { ...text, minLength: 1 };
 const display = { ...nonempty, "x-owl-display": true };
 const plain = { ...display, "x-owl-plain": true };
 const label = { ...plain, pattern: "^[^\\r\\n]+$" };
+// One line of display text that may quote a tool or the person, unlike a plain label.
+const line = { ...display, pattern: "^[^\\r\\n]+$" };
 const id = { ...nonempty, pattern: "^[^\\s\\u0000-\\u001f\\u007f]+$" };
 const counter = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER };
 const bool = { type: "boolean" };
@@ -33,7 +35,30 @@ const definitions = {
   Progress: object({ done: counter, total: { ...counter, minimum: 1 } }),
   Proof: object({ kind: id, ref: nonempty }),
   QuestionOption: object({ id, label }, { style: enumeration("primary", "neutral", "danger") }),
-  ApprovalDetail: object({ label, value: display }),
+  // An approval card's fixed words as keys the client translates (the Engine sends them only on a
+  // turn whose host asked for approvalCopy). Values from the tool, the person or the owl travel as
+  // parameters, as the English title, action and details already show them.
+  ApprovalCopyKey: enumeration(
+    "title.fileChange", "title.replaceFile", "title.replaceNamed", "title.operation", "title.operationScope",
+    "title.operationIn", "title.deleteData", "title.deleteDataScope", "title.deleteDataIn", "title.runCommand",
+    "title.runCommandScope", "title.runCommandIn", "title.allowChange", "title.allowChangeScope",
+    "title.allowChangeIn", "title.deleteSelected", "title.deleteSelectedIn", "title.forgetMemories",
+    "title.removeNote", "title.createOwl", "title.shareTaskWith", "title.shareTaskWithOwls",
+    "title.shareTaskWithOwl", "action.changeFile", "action.replaceFile", "action.deleteThem", "action.runCommand",
+    "action.takeAction", "action.forgetMemories", "action.removeNote", "action.createRoutine", "action.createOwl",
+    "action.shareTask", "label.app", "label.action", "label.scope", "label.matching", "label.note", "label.where",
+    "label.when", "label.firstRun", "label.owl", "label.runsOn", "label.settings", "label.task", "label.name",
+    "label.role", "label.instructions", "label.completeWhen", "value.selectedItems", "value.selectedItemsScope",
+    "value.whereConversation", "value.whereOwlAndProfile", "value.whereEverything", "value.whereOwlNotes",
+    "value.whereConversationOrOwl", "value.privateText", "value.alsoAtStartup",
+  ),
+  ApprovalCopyParams: object({}, {
+    operation: line, scope: line, app: line, name: line, names: line, when: line, count: counter,
+  }),
+  ApprovalCopyRef: object({ key: ref("ApprovalCopyKey") }, { params: ref("ApprovalCopyParams") }),
+  ApprovalCopy: object({}, { title: ref("ApprovalCopyRef"), action: ref("ApprovalCopyRef") }),
+  ApprovalDetailCopy: object({}, { label: ref("ApprovalCopyRef"), value: ref("ApprovalCopyRef") }),
+  ApprovalDetail: object({ label, value: display }, { copy: ref("ApprovalDetailCopy") }),
   ApprovalRaw: object({}, { operationId: id, request: text }),
   // The action a standing choice may cover: one tool of one server. "to" lists who a message goes to.
   // An irreversible one takes a choice only from the host's settings, never from a card. An "everyTime" one asks at
@@ -140,6 +165,7 @@ event("ApprovalRequested", "approval.requested", {
   fullAccessAllows: bool,
   // Sent to hosts whose turn says owlTurn.permissions 1. A step without it asks every time.
   permission: ref("ApprovalPermission"),
+  copy: ref("ApprovalCopy"),
 });
 event("DraftCreated", "draft.created", {
   draftId: id, channel: id, from: display, to: list(display), body: text,

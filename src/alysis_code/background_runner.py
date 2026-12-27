@@ -25,6 +25,7 @@ from .sandbox_runner import (
     bwrap_scope_is_closed,
     seatbelt_execution,
     select_shell_sandbox_backend,
+    whole_host_command,
 )
 from .sandbox_settings import ShellSandboxSettings, resolve_shell_sandbox_settings
 
@@ -91,6 +92,7 @@ class HostBackgroundRunner:
         cmd: str,
         env_overrides: dict[str, str] | None = None,
     ) -> BackgroundProcessSpawn:
+        cmd = whole_host_command(cmd)
         kwargs: dict[str, object] = {}
         if os.name == "nt":  # pragma: no cover - exercised on Windows
             kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP

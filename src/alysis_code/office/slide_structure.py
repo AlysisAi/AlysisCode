@@ -305,9 +305,35 @@ class Deck:
             ]
         return found
 
+    def _close_in_outline(self) -> None:
+        """The deck's view settings remember which slides are folded up in the outline. That is
+        no link from a slide, so it goes with the slide it is about."""
+        for view in [rel for rel in self.rels if str(rel.get("Type")).endswith("/viewProps")]:
+            part = _target(self.main, view.get("Target"))
+            if part not in self.parts or _rels_name(part) not in self.parts:
+                continue
+            settings, relations = _xml(self.parts[part]), _xml(self.parts[_rels_name(part)])
+            gone = [
+                rel
+                for rel in relations
+                if rel.get("TargetMode") != "External"
+                and _target(part, rel.get("Target")) in self.removed
+            ]
+            if not gone:
+                continue
+            names = {rel.get("Id") for rel in gone}
+            for item in list(settings.iter(P + "sld")):
+                if item.get(R + "id") in names:
+                    item.getparent().remove(item)
+            for rel in gone:
+                relations.remove(rel)
+            self.parts[part] = _bytes(settings)
+            self.parts[_rels_name(part)] = _bytes(relations)
+
     def _drop_orphans(self) -> None:
         """Nothing of a removed slide stays in the file: not its notes, and not the data behind
         its charts or an embedded file, which nobody opening the deck could see is still there."""
+        self._close_in_outline()
         roots = [
             _target("x", rel.get("Target"))
             for rel in _xml(self.parts["_rels/.rels"])

@@ -16,6 +16,7 @@ import pytest
 import alysis_code.skills.eval_runner as eval_runner_module
 import alysis_code.skills.evals as evals_module
 from alysis_code.config import AppConfig
+from alysis_code.host_programs import host_program
 from alysis_code.skills.eval_models import (
     SkillsEvalAuthPreflightResult,
     SkillsEvalCase,
@@ -550,7 +551,7 @@ def test_shell_verification_timeout_terminates_windows_process_tree(
     assert "start_new_session" not in popen_kwargs
     assert taskkill_calls == [
         (
-            ["taskkill", "/PID", "4321", "/T", "/F"],
+            [host_program("taskkill"), "/PID", "4321", "/T", "/F"],
             {
                 "stdout": subprocess.DEVNULL,
                 "stderr": subprocess.DEVNULL,

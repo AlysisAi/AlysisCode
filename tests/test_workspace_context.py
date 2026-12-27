@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from alysis_code import workspace_context as workspace_context_mod
+from alysis_code.host_programs import host_program
 from alysis_code.workspace_context import WorkspaceContextError, resolve_workspace_context
 
 
@@ -151,7 +152,7 @@ def test_resolve_workspace_context_falls_back_when_git_probe_times_out(
 
     def fake_run(*args, **kwargs):
         cmd = args[0]
-        if cmd[:3] == ["git", "-C", os.fspath(repo)]:
+        if cmd[:3] == [host_program("git"), "-C", os.fspath(repo)]:
             seen_envs.append(dict(kwargs["env"]))
             seen_timeouts.append(float(kwargs["timeout"]))
             raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs["timeout"])

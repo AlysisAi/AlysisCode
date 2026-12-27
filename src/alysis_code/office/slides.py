@@ -12,7 +12,6 @@ import io
 import math
 import re
 import unicodedata
-import warnings
 from itertools import combinations
 from pathlib import Path
 from typing import NamedTuple
@@ -303,25 +302,25 @@ def _image_bytes(value: object, workspace: Path) -> tuple[bytes, int, int]:
     if len(data) > MAX_IMAGE_BYTES:
         raise ValueError("Image must be at most 20 MiB")
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(io.BytesIO(data)) as image:
-                width, height = image.size
-                # Phone photos with extra data (depth, HDR) are JPEG files Pillow names MPO.
-                if image.format not in {"PNG", "JPEG", "MPO"} or width * height > MAX_IMAGE_PIXELS:
-                    raise ValueError("Image must be PNG/JPEG with at most 25 million pixels")
-                image.verify()
-            with Image.open(io.BytesIO(data)) as image:
-                image.load()
-                if image.format == "MPO" or image.getexif().get(ExifTags.Base.Orientation, 1) != 1:
-                    # Cameras store a turned photo as a note beside unturned pixels. Slides
-                    # show the pixels, so turn them.
-                    upright = io.BytesIO()
-                    icc = image.info.get("icc_profile")
-                    turned = ImageOps.exif_transpose(image)
-                    file_format = "PNG" if image.format == "PNG" else "JPEG"
-                    turned.save(upright, file_format, quality=95, icc_profile=icc)
-                    data, (width, height) = upright.getvalue(), turned.size
+        # The size is checked before anything is decoded. Pillow's own warning about large
+        # images can't do it: turning it into an error changes every thread of the process.
+        with Image.open(io.BytesIO(data)) as image:
+            width, height = image.size
+            # Phone photos with extra data (depth, HDR) are JPEG files Pillow names MPO.
+            if image.format not in {"PNG", "JPEG", "MPO"} or width * height > MAX_IMAGE_PIXELS:
+                raise ValueError("Image must be PNG/JPEG with at most 25 million pixels")
+            image.verify()
+        with Image.open(io.BytesIO(data)) as image:
+            image.load()
+            if image.format == "MPO" or image.getexif().get(ExifTags.Base.Orientation, 1) != 1:
+                # Cameras store a turned photo as a note beside unturned pixels. Slides
+                # show the pixels, so turn them.
+                upright = io.BytesIO()
+                icc = image.info.get("icc_profile")
+                turned = ImageOps.exif_transpose(image)
+                file_format = "PNG" if image.format == "PNG" else "JPEG"
+                turned.save(upright, file_format, quality=95, icc_profile=icc)
+                data, (width, height) = upright.getvalue(), turned.size
     except (
         OSError,
         SyntaxError,

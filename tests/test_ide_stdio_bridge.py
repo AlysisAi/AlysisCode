@@ -1604,6 +1604,18 @@ def test_stdio_bridge_hooks_methods_are_structured_trust_gated_and_redacted(
     bridge = StdioBridge(stdout=out)
     workspace = os.fspath(tmp_path)
 
+    unreviewed = _send_bridge_request(
+        bridge,
+        out,
+        "hooks.effective",
+        {"workspace": workspace, "event": "PreToolUse", "tool": "shell_run"},
+    )
+    trust_local = _send_bridge_request(
+        bridge,
+        out,
+        "hooks.trust",
+        {"workspace": workspace, "workspace_trusted": True, "target": "local_config"},
+    )
     listed = _send_bridge_request(bridge, out, "hooks.list", {"workspace": workspace})
     tested = _send_bridge_request(
         bridge,
@@ -1651,6 +1663,8 @@ def test_stdio_bridge_hooks_methods_are_structured_trust_gated_and_redacted(
         {"workspace": workspace, "workspace_trusted": True},
     )
 
+    assert unreviewed["result"]["hooks"] == []
+    assert trust_local["result"]["trusted"] is True
     assert listed["ok"] is True
     assert listed["result"]["count"] >= 1
     assert tested["ok"] is True
@@ -3529,6 +3543,105 @@ def test_stdio_bridge_session_resume_replays_bounded_redacted_history(
     )
 
 
+def test_resume_hides_secrets_inside_a_tool_call_and_keeps_the_rest_of_it() -> None:
+    settings = "URL=postgres://localhost/app\nSECRET_KEY=must-not-leak\nDEBUG=true\n"
+    hidden = "URL=postgres://localhost/app\nSECRET_KEY=<redacted>\nDEBUG=true\n"
+    untouched = '{"path":  "Ωmega.py", "arguments": "text, not JSON"}'
+    cut = '{"path": "a.env", "content": "SECRET_KEY=<redacted>'
+    assistant = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {"id": str(index), "function": {"name": "fs_write", "arguments": arguments}}
+            for index, arguments in enumerate(
+                [
+                    json.dumps({"path": "a.env", "content": settings}),
+                    json.dumps({"arguments": "token=must-not-leak and more"}),
+                    untouched,
+                    cut,
+                    "",
+                ]
+            )
+        ],
+    }
+    result = {"role": "tool", "content": json.dumps({"ok": True, "content": settings})}
+    plain = {"role": "tool", "content": "SECRET_KEY=must-not-leak done"}
+
+    clean = stdio_bridge._redact_resume_message([assistant, result, plain])
+
+    assert "must-not-leak" not in json.dumps(clean)
+    first, nested, same, repaired, empty = [
+        call["function"]["arguments"] for call in clean[0]["tool_calls"]
+    ]
+    assert json.loads(first) == {"path": "a.env", "content": hidden}
+    assert json.loads(nested) == {"arguments": "token=<redacted> and more"}
+    assert same == untouched
+    # Saved by an earlier version, which hid the end of the JSON with the secret.
+    assert json.loads(repaired) == {"_raw_arguments": cut}
+    assert empty == ""
+    assert json.loads(clean[1]["content"]) == {"ok": True, "content": hidden}
+    assert clean[2]["content"] == "SECRET_KEY=<redacted> done"
+
+
+def test_resume_hides_a_private_key_read_line_by_line_and_a_secret_in_a_name() -> None:
+    begin, end = (f"-----{word} RSA PRIVATE " + "KEY-----" for word in ("BEGIN", "END"))
+    matches = [
+        {"line": index, "text": text}
+        for index, text in enumerate([begin, "must-not-leak", end, "after the key"])
+    ]
+    result = {"role": "tool", "content": json.dumps({"path": "a.pem", "matches": matches})}
+    named = {"arguments": json.dumps({"https://user:must-not-leak@example.com/a": "kept"})}
+
+    clean = stdio_bridge._redact_resume_message([result, named])
+
+    assert "must-not-leak" not in json.dumps(clean)
+    shown = json.loads(clean[0]["content"])
+    assert shown["path"] == "a.pem" and shown["matches"][-1]["text"] == "after the key"
+    assert json.loads(clean[1]["arguments"]) == {"https://<redacted>@example.com/a": "kept"}
+
+
+def test_resume_reads_the_environment_once_for_a_result_with_many_texts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from alysis_code.ide import protocol
+
+    reads = []
+    values = protocol._env_secret_values
+    monkeypatch.setattr(protocol, "_env_secret_values", lambda: reads.append(1) or values())
+    names = [f"folder/file{index}.txt" for index in range(500)]
+    message = {"role": "tool", "content": json.dumps({"entries": names})}
+
+    assert stdio_bridge._redact_resume_message(message) == message
+    # Reading it for every name took seconds in a chat with a few long lists.
+    assert len(reads) < 10
+
+    # A long task leaves thousands of messages, and an app that opens the chat again waits.
+    reads.clear()
+    history = [message, {"role": "assistant", "content": "Έτοιμο."}] * 500
+    assert stdio_bridge._redact_resume_message(history) == history
+    assert len(reads) < 10
+
+
+def test_resume_leaves_a_pictures_data_alone_and_still_hides_the_text_beside_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key = "Zz9" * 8
+    monkeypatch.setenv("OPENAI_API_KEY", key)
+    picture = f"data:image/png;base64,iVBORw0KGgo{key}AAAA=="
+    message = {
+        "role": "user",
+        "content": [
+            {"type": "image_url", "image_url": {"url": picture}},
+            {"type": "text", "text": f"κλειδί {key}"},
+            {"type": "text", "text": f"{picture} και {key}"},
+        ],
+    }
+    content = stdio_bridge._redact_resume_message(message)["content"]
+    assert content[0]["image_url"]["url"] == picture
+    assert key not in content[1]["text"]
+    assert key not in content[2]["text"]
+
+
 def test_stdio_bridge_session_resume_validates_ids_and_bounds_replay(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -5154,6 +5267,32 @@ def test_stdio_bridge_approval_timeout_auto_denies(
     assert result_event["payload"]["status"] == "expired"
     assert result_event["payload"]["allow"] is False
     assert decisions == [False]
+
+
+def test_a_card_ends_at_the_time_it_names_also_when_the_computer_slept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    decisions: list[tuple[bool, str]] = []
+
+    def run_turn(surface: Any, message: str) -> int:
+        decision = surface.request_approval(
+            ApprovalRequest(kind="fs_write", reason="write", preview="write", files=["α.txt"])
+        )
+        decisions.append((decision.allow, decision.status))
+        surface.emit_message_end("done")
+        return 0
+
+    # A sleep moves the clock on the wall past the card's end while the wait itself stands still.
+    name_end = stdio_bridge._expires_at
+    monkeypatch.setattr(stdio_bridge, "_expires_at", lambda _seconds: name_end(0.2))
+    out, bridge, session_id = _create_review_session(
+        tmp_path, monkeypatch, run_turn, approval_timeout_seconds=1_800
+    )
+    bridge.process_line(
+        _request("chat.send", {"session_id": session_id, "message": "x"}, request_id="chat") + "\n"
+    )
+    _wait_for_line(out, lambda line: line.get("type") == "message_end", timeout=10.0)
+    assert decisions == [(False, "expired")]
 
 
 def test_stdio_bridge_approval_concurrent_requests_resolve_in_reverse_order(

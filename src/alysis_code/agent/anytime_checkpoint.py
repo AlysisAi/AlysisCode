@@ -206,11 +206,12 @@ class AnytimeCheckpointManager:
             import subprocess
 
             from ..git_safe import build_git_process_env
+            from ..host_programs import host_program
 
             try:
                 listing = subprocess.run(
                     [
-                        "git",
+                        host_program("git"),
                         "-C",
                         str(self.root),
                         "ls-files",

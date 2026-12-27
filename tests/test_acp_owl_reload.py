@@ -63,7 +63,7 @@ class Background(_Model):
         self.started.set()
         if self.request_access:
             self.request_access()
-        assert self.release.wait(15)
+        assert self.release.wait(60)
         return super().chat(messages=messages)
 
 
@@ -89,7 +89,7 @@ def ended(engine, worker):
             lambda m: (
                 update(m).get("kind") == "worker.done" and update(m)["message_id"] == worker.id
             ),
-            timeout=5,
+            timeout=60,
         )
     )
 

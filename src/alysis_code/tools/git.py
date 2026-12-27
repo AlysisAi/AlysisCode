@@ -15,7 +15,12 @@ from typing import Any
 from ..command_text import command_text
 from ..diff_paths import iter_patch_paths, parse_diff_git_line
 from ..file_worker_confinement import empty_repository, worker_is_confined
-from ..git_safe import build_git_cmd, build_git_process_env
+from ..git_safe import (
+    GitSettingsError,
+    build_git_cmd,
+    build_git_process_env,
+    with_git_config,
+)
 from ..host_file_handles import open_host_file_read
 from .errors import GitDirectoryAccessError, GitError, GitTimeoutError
 from .fs import (
@@ -44,8 +49,28 @@ _GIT_HISTORY_SHOW_PATCH_MAX_CHARS = 6000
 _GIT_HISTORY_BLAME_MAX_LINES = 200
 _GIT_HISTORY_BLAME_LINE_MAX_CHARS = 240
 _VALID_UNIFIED_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@(?: .*)?$")
+_BLAME_ENTRY_RE = re.compile(r"([0-9a-f]{40,64}) \d+ (\d+)(?: \d+)?$")
 _PATCH_LOCKS_GUARD = threading.Lock()
 _PATCH_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _raise_if_directory_denied(stderr: str) -> None:
+    error = stderr.strip().lower()
+    if error.endswith(": permission denied") and (
+        error.startswith("fatal: cannot change to ")
+        or error.startswith("fatal: unable to read current working directory:")
+    ):
+        # Preserve this before filter/config inspection replaces it with a
+        # generic error. In particular, native Windows MXC can deny valid
+        # directory opens in a read-only workspace. Do not retry with broader
+        # grants here: shell_run has its own permission/approval boundary.
+        raise GitDirectoryAccessError(
+            "git_directory_access_denied: Git could not enter or resolve the project "
+            "directory under the current permissions. For a workspace already approved "
+            "for writes, retry the Git command through shell_run using the configured "
+            "approval policy. Read-only sessions need a compatible sandbox backend. "
+            f"Original Git error: {stderr.strip()}"
+        )
 
 
 def _run_git(
@@ -58,17 +83,17 @@ def _run_git(
 ) -> subprocess.CompletedProcess[str]:
     # Index writes (read-tree, add, apply --index) run hooks such as
     # post-index-change; the shared command turns the project's hooks off.
-    command = build_git_cmd(root, ["--no-pager", *args], env=env)
     try:
         completed = subprocess.run(
-            command,
+            build_git_cmd(root, ["--no-pager", *args], env=env),
             cwd=os.fspath(root),
             input=input_s.encode("utf-8") if input_s is not None else None,
             **({} if input_s is not None else {"stdin": subprocess.DEVNULL}),
             check=False,
             capture_output=True,
             **({} if input_s is not None else command_text()),
-            env=build_git_process_env(env),
+            # Names as they are written: Git shows "σχέδιο.md" as "\317\203..." by itself.
+            env=with_git_config(build_git_process_env(env), [("core.quotepath", "false")]),
             timeout=_GIT_COMMAND_TIMEOUT_S,
             **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
         )
@@ -77,26 +102,8 @@ def _run_git(
             if isinstance(completed.stderr, bytes)
             else completed.stderr
         )
-        error = stderr.strip().lower()
-        if (
-            completed.returncode != 0
-            and error.endswith(": permission denied")
-            and (
-                error.startswith("fatal: cannot change to ")
-                or error.startswith("fatal: unable to read current working directory:")
-            )
-        ):
-            # Preserve this before filter/config inspection replaces it with a
-            # generic error. In particular, native Windows MXC can deny valid
-            # directory opens in a read-only workspace. Do not retry with broader
-            # grants here: shell_run has its own permission/approval boundary.
-            raise GitDirectoryAccessError(
-                "git_directory_access_denied: Git could not enter or resolve the project "
-                "directory under the current permissions. For a workspace already approved "
-                "for writes, retry the Git command through shell_run using the configured "
-                "approval policy. Read-only sessions need a compatible sandbox backend. "
-                f"Original Git error: {stderr.strip()}"
-            )
+        if completed.returncode != 0:
+            _raise_if_directory_denied(stderr)
         if input_s is not None:
             # Windows TextIOWrapper translates LF on stdin. Patch and NUL-delimited
             # Git protocols must retain the exact bytes chosen by this caller.
@@ -115,6 +122,9 @@ def _run_git(
             f"git command timed out after {_GIT_COMMAND_TIMEOUT_S}s"
             + (f": {detail.strip()[-2000:]}" if detail else "")
         ) from e
+    except GitSettingsError as e:
+        _raise_if_directory_denied(e.stderr)
+        raise GitError(str(e)) from e
     except OSError as e:
         raise GitError("git not available") from e
 
@@ -594,7 +604,8 @@ def git_history(
 
     lines: list[dict[str, Any]] = []
     current: dict[str, Any] | None = None
-    for raw_line in cp.stdout.splitlines():
+    # Only a line feed ends a line here: other separators are file text.
+    for raw_line in cp.stdout.split("\n"):
         if raw_line.startswith("\t"):
             if current is None:
                 continue
@@ -616,13 +627,9 @@ def git_history(
             current = None
             continue
 
-        parts = raw_line.split()
-        if len(parts) >= 4 and len(parts[0]) >= 8:
-            try:
-                final_lineno = int(parts[2])
-            except ValueError:
-                final_lineno = 0
-            current = {"commit": parts[0], "line_number": final_lineno}
+        # The other lines hold names, titles and paths, which can be any words.
+        if entry := _BLAME_ENTRY_RE.match(raw_line):
+            current = {"commit": entry[1], "line_number": int(entry[2])}
             continue
 
         if current is None:

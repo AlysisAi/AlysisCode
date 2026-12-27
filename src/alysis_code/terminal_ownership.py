@@ -30,6 +30,7 @@ from typing import Any, Literal
 
 from .branding import canonical_user_data_dir, env_get
 from .command_text import command_text
+from .host_programs import host_program
 from .macos_process_tree import MacProcessTree, process_identity
 from .macos_sandbox_owner import MacSandboxOwner, ownership_names
 
@@ -494,11 +495,10 @@ def _terminate_owned_process(payload: dict[str, Any]) -> bool:
         pgid = payload.get("posix_pgid")
         if pgid != child_pid or pgid == os.getpgrp():
             return False
-        try:
+        # macOS names no group for a leader that has exited, although members may still run in it.
+        with contextlib.suppress(ProcessLookupError):
             if os.getpgid(child_pid) != pgid:
                 return False
-        except ProcessLookupError:
-            return True
         tree = MacProcessTree.start(child_pid, expected_token=payload["child_start_token"])
         try:
             children_stopped = tree is None or tree.terminate()
@@ -523,7 +523,7 @@ def _terminate_owned_process(payload: dict[str, Any]) -> bool:
 def _terminate_windows_process_tree(child_pid: int, child_start_token: str) -> bool:
     try:
         subprocess.run(
-            ["taskkill", "/PID", str(child_pid), "/T", "/F"],
+            [host_program("taskkill"), "/PID", str(child_pid), "/T", "/F"],
             check=False,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -549,24 +549,31 @@ def _terminate_windows_process_tree(child_pid: int, child_start_token: str) -> b
 
 
 def _terminate_posix_group(pgid: int) -> bool:
+    if _posix_group_gone(pgid, signal.SIGTERM):
+        return True
+    deadline = time.monotonic() + _TERMINATION_CONFIRM_TIMEOUT_S
+    while time.monotonic() < deadline:
+        if _posix_group_gone(pgid, 0):
+            return True
+        time.sleep(_TERMINATION_CONFIRM_INTERVAL_S)
     try:
-        os.killpg(pgid, signal.SIGTERM)
+        os.killpg(pgid, signal.SIGKILL)
     except ProcessLookupError:
         return True
     except OSError:
         return False
-    deadline = time.monotonic() + 1.0
-    while time.monotonic() < deadline:
-        try:
-            os.killpg(pgid, 0)
-        except ProcessLookupError:
-            return True
-        except OSError:
-            break
-        time.sleep(0.02)
-    with contextlib.suppress(ProcessLookupError):
-        os.killpg(pgid, signal.SIGKILL)
     return True
+
+
+def _posix_group_gone(pgid: int, signum: int) -> bool:
+    try:
+        os.killpg(pgid, signum)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        # macOS answers EPERM while every remaining member has exited and waits to be reaped.
+        return False
+    return False
 
 
 def _cleanup_owned_resource(payload: dict[str, Any]) -> bool:

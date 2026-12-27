@@ -20,6 +20,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .config import ConfigError
+from .git_safe import NO_GIT_UPKEEP
 from .git_shell_inspection import literal_git_argv
 
 VERBS = frozenset(
@@ -763,10 +764,7 @@ def run(
                 # engine holds in the Git directory as if they were entries.
                 "-c",
                 "core.fscache=false",
-                "-c",
-                "gc.auto=0",
-                "-c",
-                "maintenance.auto=false",
+                *(part for key, value in NO_GIT_UPKEEP for part in ("-c", f"{key}={value}")),
                 "-c",
                 "credential.helper=",
                 "-c",

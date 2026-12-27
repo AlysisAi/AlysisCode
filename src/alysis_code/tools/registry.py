@@ -759,6 +759,9 @@ class BuiltinToolMetadata:
     # Keep entry points named by the host protocol or the initial instructions
     # available even when the session defers optional schemas.
     eager_schema: bool = False
+    # A result the model must have whole, up to this many characters: a preview of it would
+    # read as if it were all there is. A longer one is previewed like any other result.
+    whole_result_max_chars: int | None = None
 
     def copied_parameters(self) -> dict[str, Any]:
         return copy.deepcopy(self.parameters)
@@ -2290,6 +2293,8 @@ _BUILTIN_TOOL_METADATA: tuple[BuiltinToolMetadata, ...] = (
     BuiltinToolMetadata(
         name="skill_read",
         eager_schema=True,
+        # Instructions cut in the middle are followed without the rules that come later.
+        whole_result_max_chars=40_000,
         description=(
             "Read a skill or bundle file. With automatic skill selection, match requested "
             "actions, not concept mentions; honor explicit exclusions and prefer the most specific fit. "
@@ -2349,7 +2354,7 @@ _BUILTIN_TOOL_METADATA: tuple[BuiltinToolMetadata, ...] = (
                     "type": "string",
                     "description": (
                         "The picture to change: the workspace-root-relative path of a .png, .jpg, "
-                        ".jpeg, or .webp file, such as one you made, one the person attached, or "
+                        ".jpeg, .webp, or .gif file, such as one you made, one the person attached, or "
                         "one of the project's. The result is a new file; the picture itself stays "
                         "as it is. The whole picture is drawn again, so small shifts in what was to "
                         "stay are normal and no fault. Leave out for a new picture."
@@ -2705,7 +2710,8 @@ _BUILTIN_TOOL_METADATA: tuple[BuiltinToolMetadata, ...] = (
         description=(
             "Terminate a background process by process_id. Sends SIGTERM (or platform equivalent), "
             "escalates to SIGKILL after the configured grace period. Idempotent - calling on an "
-            "already-terminated process returns the existing status."
+            "already-terminated process ends what its command left running with &, if anything, "
+            "and returns the existing status."
         ),
         parameters={
             "type": "object",

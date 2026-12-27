@@ -20,6 +20,7 @@ from ..cli_impl.commands.hooks import (
     _find_hook_in_layer,
     _hook_test_match_result,
     _hooks_config_path_for_layer,
+    _save_hook_layer,
 )
 from ..cli_impl.commands.mcp import (
     _build_mcp_auth_status_rows,
@@ -81,6 +82,7 @@ from ..hooks import (
     project_hooks_config_path,
     project_local_hooks_config_path,
     read_hook_audit_events,
+    save_trusted_project_hooks_config,
     trust_project_hooks_config,
     untrust_project_hooks_config,
 )
@@ -138,10 +140,9 @@ from ..skills import (
     render_repo_conventions_context,
     resolve_skill_catalog_entry,
     save_global_skill_state,
-    save_project_skill_state,
+    save_skill_switch_for_project,
     scaffold_skill_bundle,
     set_global_skill_disabled,
-    set_project_skill_override,
     validate_skill_bundle,
 )
 from ..skills.workbench import SkillWorkbench, provenance_revision, read_bundle
@@ -1114,7 +1115,9 @@ def _skill_update_preview(params: dict[str, Any], request_id: RequestId) -> dict
     )
 
 
-def _hooks_document_path(params: dict[str, Any], request_id: RequestId) -> Path:
+def _hooks_document_location(
+    params: dict[str, Any], request_id: RequestId
+) -> tuple[Path, str, Path]:
     root = _workspace_root_from_params(params, request_id=request_id, required=True)
     layer = _optional_str(params, "layer", default="project")
     if layer not in {"user", "project", "local"}:
@@ -1122,11 +1125,11 @@ def _hooks_document_path(params: dict[str, Any], request_id: RequestId) -> Path:
     path = _hooks_config_path_for_layer(workspace_root=root, layer=layer)
     if path.is_symlink() or path.parent.is_symlink():
         raise SkillLifecycleError("Hooks configuration must not be a symbolic link.")
-    return path
+    return root, layer, path
 
 
 def _hooks_document_read(params: dict[str, Any], request_id: RequestId) -> dict[str, Any]:
-    path = _hooks_document_path(params, request_id)
+    _root, _layer, path = _hooks_document_location(params, request_id)
     if path.exists() and path.stat().st_size > 1024 * 1024:
         raise SkillLifecycleError("Hooks configuration exceeds 1 MiB.")
     content = path.read_bytes().decode("utf-8") if path.exists() else ""
@@ -1145,7 +1148,7 @@ def _hooks_document_save(params: dict[str, Any], request_id: RequestId) -> dict[
 
     if not _confirmed(params):
         return _confirmation_required("hooks.document.save", "save hook commands and options")
-    path = _hooks_document_path(params, request_id)
+    root, layer, path = _hooks_document_location(params, request_id)
     content = _required_str(params, "content", request_id=request_id)
     if len(content.encode()) > 1024 * 1024:
         raise SkillLifecycleError("Hooks configuration exceeds 1 MiB.")
@@ -1158,7 +1161,12 @@ def _hooks_document_save(params: dict[str, Any], request_id: RequestId) -> dict[
         HookConfigFile.model_validate_json(content)
     except ValidationError as exc:
         raise SkillLifecycleError("Invalid hooks configuration: " + str(exc)) from exc
-    atomic_write_text(path, content)
+    if layer == "local":
+        # The person wrote this file for this computer and just confirmed all of it. What a project
+        # shares with a team has its own trust step, for the person who receives it.
+        save_trusted_project_hooks_config(workspace_root=root, config_path=path, text=content)
+    else:
+        atomic_write_text(path, content)
     return {"changed": True, "path": str(path)}
 
 
@@ -1240,15 +1248,14 @@ def _skill_disable(params: dict[str, Any], request_id: RequestId) -> dict[str, A
 
 def _skill_remove(params: dict[str, Any], request_id: RequestId) -> dict[str, Any]:
     workspace_root = _workspace_root_from_params(params, request_id=request_id, required=True)
-    _skill_workbench._root(workspace_root, _optional_bool(params, "project", default=False))
+    project = _optional_bool(params, "project", default=False)
+    _skill_workbench._root(workspace_root, project)
     name = _required_str(params, "name", request_id=request_id)
-    if name.casefold() in build_plugin_activation_index(workspace_root).skill_lookup_to_plugin_id:
+    if build_plugin_activation_index(workspace_root).plugin_for_skill_name(
+        name, in_workspace=project
+    ):
         raise SkillLifecycleError("Remove this skill through its owning plugin.")
-    result = remove_managed_skill(
-        name=_required_str(params, "name", request_id=request_id),
-        workspace_root=workspace_root,
-        project=_optional_bool(params, "project", default=False),
-    )
+    result = remove_managed_skill(name=name, workspace_root=workspace_root, project=project)
     return {"result": _dataclass_payload(result), "changed": True}
 
 
@@ -1727,14 +1734,7 @@ def _hooks_test(params: dict[str, Any], request_id: RequestId) -> dict[str, Any]
 
 
 def _hooks_trust(params: dict[str, Any], request_id: RequestId) -> dict[str, Any]:
-    target = _required_str(params, "target", request_id=request_id)
-    if target != "project_config":
-        raise ProtocolError(
-            "invalid_field",
-            "hooks.trust currently supports only target='project_config'.",
-            request_id=request_id,
-        )
-    workspace_root, config_path = _project_hooks_config(
+    target, workspace_root, config_path = _project_hooks_config(
         params, request_id=request_id, validate=True
     )
     trust_project_hooks_config(
@@ -1753,14 +1753,7 @@ def _hooks_trust(params: dict[str, Any], request_id: RequestId) -> dict[str, Any
 
 
 def _hooks_untrust(params: dict[str, Any], request_id: RequestId) -> dict[str, Any]:
-    target = _required_str(params, "target", request_id=request_id)
-    if target != "project_config":
-        raise ProtocolError(
-            "invalid_field",
-            "hooks.untrust currently supports only target='project_config'.",
-            request_id=request_id,
-        )
-    workspace_root, config_path = _project_hooks_config(
+    target, workspace_root, config_path = _project_hooks_config(
         params, request_id=request_id, validate=False
     )
     untrust_project_hooks_config(workspace_root=workspace_root, config_path=config_path)
@@ -1780,10 +1773,10 @@ def _hooks_init(params: dict[str, Any], request_id: RequestId) -> dict[str, Any]
     force = _optional_bool(params, "force", default=False)
     if local_config_path.exists() and not force:
         return _confirmation_required("hooks.init", "overwrite existing local hooks config")
-    local_config_path.parent.mkdir(parents=True, exist_ok=True)
-    local_config_path.write_text(
-        json.dumps(_HOOKS_INIT_TEMPLATE, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
+    save_trusted_project_hooks_config(
+        workspace_root=workspace_root,
+        config_path=local_config_path,
+        text=json.dumps(_HOOKS_INIT_TEMPLATE, indent=2, sort_keys=True) + "\n",
     )
     gitignore_changed = False
     gitignore_path = workspace_root / ".gitignore"
@@ -2259,20 +2252,26 @@ def _set_skill_enabled(
     name = _required_str(params, "name", request_id=request_id)
     project = _optional_bool(params, "project", default=False)
     workspace_root, catalog = _skill_catalog(params, request_id=request_id)
-    _skill_workbench._root(workspace_root, project)
+    entry = resolve_skill_catalog_entry(entries=catalog.entries, raw_name=name) if project else None
+    # A switch for this workspace only is kept inside the workspace for the workspace's own skills,
+    # and in the person's settings for a skill of their own or a built-in one.
+    _skill_workbench._root(
+        workspace_root, project and (entry is None or entry.skill.source_scope == "project")
+    )
     key = name.strip().casefold()
     if project:
-        project_state = load_project_skill_state(workspace_root)
-        if resolve_skill_catalog_entry(entries=catalog.entries, raw_name=name) is None and (
-            key not in project_state.managed_installs
-        ):
+        if entry is None and (key not in load_project_skill_state(workspace_root).managed_installs):
             raise ProtocolError(
                 "skill_not_found",
                 f"Skill not found for project override: {name}",
                 request_id=request_id,
             )
-        state = set_project_skill_override(project_state, name=name, enabled=enabled)
-        save_project_skill_state(workspace_root, state)
+        save_skill_switch_for_project(
+            workspace_root=workspace_root,
+            name=name,
+            enabled=enabled,
+            skill=entry.skill if entry is not None else None,
+        )
         scope = "project"
     else:
         global_state = load_global_skill_state()
@@ -2363,14 +2362,27 @@ def _hook_source_status_payload(status: Any) -> dict[str, Any]:
     }
 
 
+_HOOKS_TRUST_TARGETS = {
+    "project_config": project_hooks_config_path,
+    "local_config": project_local_hooks_config_path,
+}
+
+
 def _project_hooks_config(
     params: dict[str, Any],
     *,
     request_id: RequestId,
     validate: bool,
-) -> tuple[Path, Path]:
+) -> tuple[str, Path, Path]:
+    target = _required_str(params, "target", request_id=request_id)
+    if target not in _HOOKS_TRUST_TARGETS:
+        raise ProtocolError(
+            "invalid_field",
+            f"target must be one of: {', '.join(_HOOKS_TRUST_TARGETS)}.",
+            request_id=request_id,
+        )
     workspace_root = _workspace_root_from_params(params, request_id=request_id, required=True)
-    config_path = project_hooks_config_path(workspace_root)
+    config_path = _HOOKS_TRUST_TARGETS[target](workspace_root)
     if not config_path.exists():
         raise ProtocolError(
             "hooks_config_not_found",
@@ -2379,7 +2391,7 @@ def _project_hooks_config(
         )
     if validate:
         load_hook_config_file(config_path)
-    return workspace_root, config_path
+    return target, workspace_root, config_path
 
 
 def _canonical_hook_event(params: dict[str, Any], *, request_id: RequestId) -> str:
@@ -2413,7 +2425,12 @@ def _set_hook_enabled_for_protocol(
     raw, entry = result
     previous = bool(entry.get("enabled", True))
     entry["enabled"] = enabled
-    config_path.write_text(json.dumps(raw, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _save_hook_layer(
+        workspace_root=workspace_root,
+        layer=layer,
+        path=config_path,
+        text=json.dumps(raw, indent=2, sort_keys=True) + "\n",
+    )
     return {
         "workspace_root": str(workspace_root),
         "config_path": str(config_path),

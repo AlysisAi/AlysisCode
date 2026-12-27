@@ -162,6 +162,72 @@ def test_a_range_is_saved_as_csv_for_calculating(tmp_path):
     assert sum(int(row[2]) for row in saved[1:]) == total
 
 
+def test_numbers_shown_with_leading_zeros_keep_them(tmp_path):
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Kunden"
+    shown = [
+        (1067, "00000", "01067"),
+        (1067, "[$-407]00000", "01067"),
+        (10671234, r"00000\-0000;-0", "01067-1234"),
+        (7, '"Nr. "000', "Nr. 007"),
+        (0, "000", "000"),
+        # These have no zeros in front, and are no codes made of digits alone.
+        (81067, "00000", None),
+        (1067, "General", None),
+        (1067, "#,##0", None),
+        (5, "0.00", None),
+        (5, "00%", None),
+        (-7, "000", None),
+    ]
+    sheet.append(["PLZ"])
+    for value, number_format, _text in shown:
+        sheet.append([value])
+        sheet.cell(sheet.max_row, 1).number_format = number_format
+    book.save(tmp_path / "Kunden.xlsx")
+    read = operate(tmp_path, source="Kunden.xlsx", cells="Kunden!A2:A20")
+    assert [row["A"] for row in read["rows"]] == [
+        value if text is None else {"value": value, "shown": text} for value, _, text in shown
+    ]
+    operate(tmp_path, source="Kunden.xlsx", cells="Kunden", output="Kunden.csv")
+    with (tmp_path / "Kunden.csv").open(encoding="utf-8", newline="") as saved:
+        rows = [row[0] for row in csv.reader(saved)][1:]
+    # Beside words, the file has the number alone, to calculate with.
+    assert rows == [
+        str(value) if text is None else text.removeprefix("Nr. ") for value, _, text in shown
+    ]
+
+
+def test_a_column_of_codes_or_amounts_is_saved_in_one_way(tmp_path):
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Kunden"
+    # A code looks the same with and without a zero in front, and an amount stays a number.
+    columns = {
+        "000-00-0000": {12345678: "012-34-5678", 123456789: "123-45-6789"},
+        r"00000\-0000": {
+            10671234: "01067-1234",
+            810671234: "81067-1234",
+            1810671234: "181067-1234",
+        },
+        '00" kg"': {7: "07", 12: "12"},
+        '00000;-00000;"-"': {0: "0", 1067: "01067"},
+        "000/0": {7: "7"},
+    }
+    for column, (number_format, shown) in enumerate(columns.items(), 1):
+        for row, value in enumerate(shown, 1):
+            sheet.cell(row, column, value).number_format = number_format
+    book.save(tmp_path / "Kunden.xlsx")
+    operate(tmp_path, source="Kunden.xlsx", cells="Kunden", output="Kunden.csv")
+    with (tmp_path / "Kunden.csv").open(encoding="utf-8", newline="") as saved:
+        rows = list(csv.reader(saved))
+    for column, shown in enumerate(columns.values()):
+        assert [row[column] for row in rows[: len(shown)]] == list(shown.values())
+    read = operate(tmp_path, source="Kunden.xlsx", cells="Kunden!A1:C2")
+    assert [row["A"]["shown"] for row in read["rows"]] == ["012-34-5678", "123-45-6789"]
+    assert [row["C"] for row in read["rows"]] == [{"value": 7, "shown": "07 kg"}, 12]
+
+
 def test_formulas_show_their_text_and_saved_result(tmp_path):
     import xlsxwriter
 

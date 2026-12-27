@@ -623,6 +623,8 @@ def test_desktop_bridge_schedules_peer_as_an_engine_job(tmp_path, monkeypatch):
         stdout=output,
         create_session_fn=factory,
         prompt_queue=DurablePromptQueue(tmp_path / "queue.sqlite3"),
+        # Beta's reply wakes alpha, whose turn may still be running when the bridge closes.
+        shutdown_timeout_seconds=60,
     )
     try:
         for name in ("alpha", "beta"):

@@ -9,6 +9,7 @@ import socket
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +36,7 @@ _INTERNAL_DETAIL = re.compile(
     re.I,
 )
 _JSON_MEMBER = re.compile(r'\{\s*"[^"]+"\s*:')
-_LOCAL_PATH = re.compile(r"/(?:home|tmp|var|usr|Users)/", re.I)
+_LOCAL_PATH = re.compile(r"/(?:home|tmp|var|usr|Users)/|[a-z]:\\", re.I)
 # A path segment in a qualified web link is not a local file. Keep query
 # strings, fragments and surrounding text visible to the local path guard.
 _WEB_PATH = regex.compile(
@@ -44,20 +45,57 @@ _WEB_PATH = regex.compile(
 _DIAGNOSTIC_RECORD = re.compile(
     # A model may discuss an error or quote a class name. Only a diagnostic
     # record has line framing. An exception object is handled by exception_facts.
-    r"(?im)\btraceback \([^\n)]*\):[ \t]*$|^[ \t]*(?:"
+    # The bracket after "traceback" has a length limit here and below, so a long line of
+    # unfinished ones is read once.
+    r"(?im)\btraceback \([^\n)]{0,200}\):[ \t]*$|^[ \t]*(?:"
     r"http/\d(?:\.\d)?\s+[45]\d\d\b|http(?: error)?\s+[45]\d\d\s*(?::|$)|"
     r"(?:econnreset|enotfound|etimedout|eacces|enoent)\b)|"
-    r"\bat [^\n]+\([^\n]+:\d+:\d+\)|"
-    r'(?:[a-z]:\\|\bFile "[^"\n]+", line \d+)|'
+    # Atomic, from the first "at" and the first bracket of a line: a line is read once, however
+    # many of them it has.
+    r"^(?>[^\n]*?\bat )(?>[^\n]+?\()(?>[^\n]+?:\d+:\d+\))|"
+    r'\bFile "[^"\n]+", line \d+|'
     r"(?<![\w/@.-])(?:servererror|owls?|common|errors)\.\w+\.\w+(?![\w-]*(?:[@/]|:\d))"
 )
 
 
-def diagnostic_record(text: str, *, allow_json: bool = False) -> bool:
-    """Recognize diagnostic records in prose independently of the subject being discussed."""
+# The same records whole, to see what an answer says beside them: a stack with its lines and the
+# error that ends it, and a status or a system error in the words of its own standard.
+_WHOLE_RECORD = regex.compile(
+    r"(?im)\btraceback \([^\n)]{0,200}\):[ \t]*(?:\n[ \t]+[^\n]*)*|"
+    r"\bFile \"?[^\"\n]+\"?, line \d+(?:, in [^\n]*)?(?:\n[ \t]+[^\n]*)*|"
+    r"\bat (?>[^\n]+?\()[^\n]+:\d+:\d+\)|"
+    r"^[ \t]*(?-i:[A-Za-z_][\w.]*(?:Error|Exception))(?::[^\n]*)?$|"
+    r"^[ \t]*http(?:/\d(?:\.\d)?|[ ]error)?\s+[45]\d\d\b[ \t]*+:?[ \t]*+(?:\L<phrases>[ \t]*+)?$|"
+    r"^[ \t]*(?:econnreset|enotfound|etimedout|eacces|enoent)\b[ \t]*+"
+    r"(?::[ \t]*(?:connection reset by peer|(?:connection|operation) timed out|permission denied|"
+    r"no such file or directory)\b[^\n]*)?$|"
+    r"(?<![\w/@.-])(?:servererror|owls?|common|errors)\.\w+\.\w+|"
+    r"^[ \t]*(?:```|~~~)[^\n]*$",
+    phrases=[status.phrase for status in HTTPStatus if status >= 400],
+)
+
+
+def says_more(text: str) -> bool:
+    """Whether words are left beside the diagnostic records of a text."""
+    return bool(re.search(r"[^\W_]", _WHOLE_RECORD.sub(" ", text)))
+
+
+def quotes_record(text: str) -> bool:
+    """Whether a diagnostic record stands anywhere in a text."""
+    return bool(_DIAGNOSTIC_RECORD.search(text))
+
+
+def diagnostic_record(text: str, *, authored: bool = False) -> bool:
+    """Recognize diagnostic records in prose independently of the subject being discussed. An owl's
+    own answer (``authored``) may show JSON, say where a file is and quote an error: it is a record
+    only when it is nothing else."""
+    if quotes_record(text):
+        return not (authored and says_more(text))
+    if authored:
+        return False
     if _LOCAL_PATH.search(text) and _LOCAL_PATH.search(_WEB_PATH.sub(" ", text)):
         return True
-    return bool(_DIAGNOSTIC_RECORD.search(text) or (not allow_json and _JSON_MEMBER.search(text)))
+    return bool(_JSON_MEMBER.search(text))
 
 
 def diagnostic_text(text: str) -> bool:
@@ -137,6 +175,7 @@ def exception_facts(error: BaseException, *, structured: bool = False) -> dict[s
 
     from .execution_deadline import DeadlineExhausted
     from .llm.openai_compat import alysis_request_limit
+    from .llm.provider_limits import waited_request_limit
     from .provider_auth.base import ProviderLoginRequiredError
 
     diagnostic = provider_failure_diagnostic(error)
@@ -165,7 +204,10 @@ def exception_facts(error: BaseException, *, structured: bool = False) -> dict[s
             status = direct_status
         unreachable |= getattr(current, "errno", None) in _NETWORK_UNAVAILABLE
         sign_in_required |= isinstance(current, ProviderLoginRequiredError)
-        request_limit = request_limit or alysis_request_limit(current)
+        # The answer itself names the limit, or the wait it ended was at one.
+        request_limit = (
+            request_limit or alysis_request_limit(current) or waited_request_limit(current)
+        )
         unreachable |= isinstance(
             current,
             (socket.gaierror, ConnectionRefusedError, httpx.ConnectError, httpcore.ConnectError),
@@ -276,6 +318,10 @@ def model_cause(facts: Mapping[str, Any], route: str) -> ErrorCause:
         return ErrorCause.TIMEOUT
     if facts.get("unavailable") or isinstance(status, int) and status >= 500:
         return ErrorCause.PROVIDER_OUTAGE
+    if status in (403, 404) or code in {"permission_denied", "model_not_found"}:
+        # The service answered and doesn't offer this model here: it isn't in the plan, it is
+        # gone, or this account or place has no access. Waiting changes nothing, another model may.
+        return ErrorCause.PROVIDER_NOT_CONNECTED
     return ErrorCause.UNKNOWN
 
 
@@ -323,6 +369,11 @@ def _tool_error_codes(result: Mapping[str, Any]) -> set[str]:
 
 def user_approval_ended(result: Mapping[str, Any]) -> bool:
     return bool(_tool_error_codes(result) & _USER_APPROVAL_ENDED)
+
+
+def user_approval_unanswered(result: Mapping[str, Any]) -> bool:
+    """Whether it ended because nobody answered in time, which is not a person's no."""
+    return _tool_error_codes(result) & _USER_APPROVAL_ENDED == {"approval_expired"}
 
 
 def tool_cause(

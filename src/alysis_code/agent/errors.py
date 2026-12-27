@@ -4,6 +4,21 @@ from typing import Any
 
 from ..tools.errors import ToolError
 
+# What an owl does with a step nobody answered for: the person reads its reply hours later, and
+# answers it there.
+UNANSWERED_STEP = (
+    "The person is away, not against it. Don't try it another way or ask again now. Leave it ready "
+    "in your reply: what you would do, everything it needs (for a message, who it goes to and its "
+    "whole text), and your question whether to do it. They can answer in the chat at any time."
+)
+# What an owl does with a message whose text no card can show. It was refused before anybody saw it.
+UNSHOWN_MESSAGE = (
+    "Nobody was asked and nobody said no: a card never shows text that reads like a key, a password "
+    "or a link that signs someone in. Take that out of the message, or say it in words, and send it "
+    "again: its card then asks. Never write such a thing another way to get it through. If the "
+    "message needs it, tell the person what it is about and that you can't send it."
+)
+
 
 class AgentRuntimeError(ToolError):
     pass

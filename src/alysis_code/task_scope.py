@@ -198,10 +198,9 @@ def _run_git_capture(
     root: Path, args: list[str], *, text: bool = False
 ) -> subprocess.CompletedProcess[Any] | None:
     # Diffs and checkouts write the index, which runs the project's hooks.
-    command = build_git_cmd(root, args)
     try:
         return run_capture(
-            command,
+            build_git_cmd(root, args),
             text=text,
             env=build_git_process_env(),
             timeout=_READ_ONLY_GIT_TIMEOUT_S,

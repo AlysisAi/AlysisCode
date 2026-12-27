@@ -111,6 +111,12 @@ def shown_page(result: dict[str, Any]) -> str | None:
     return None
 
 
+def shows_screen(result: dict[str, Any]) -> bool:
+    """Whether the computer says that this step's result shows its screen after the step."""
+    structured = result.get("structured_content")
+    return isinstance(structured, dict) and structured.get("source_kind") == "screen_observation"
+
+
 def observed_page(result: dict[str, Any], *, stays_inside: bool) -> bool:
     """Whether a step only looked: it stays inside the owl's own computer, as the host declares
     (its browser's reading and moving about, never input to a website), and it reports the page

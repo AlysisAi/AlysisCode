@@ -16,12 +16,22 @@ from test_agent_loop_event_emission import _make_session, _RecordingEventSurface
 from test_approval_review import _Surface
 from test_verify_tool import _store
 
+from alysis_code.agent import finish_evidence as finish_evidence_module
 from alysis_code.agent.finish_evidence import FinishEvidence
 from alysis_code.agent.tools_assembly import build_tools
 from alysis_code.agent.turn.snapshot import _run_with_command_mutation_detection
 from alysis_code.agent_loop import ToolDef
 from alysis_code.llm.openai_compat import LLMResponse, ToolCall
 from alysis_code.sandbox_runner import HostShellRunner
+
+
+@pytest.fixture(autouse=True)
+def _snapshot_budget_independent_of_machine_speed(monkeypatch):
+    # The turn stops observing the workspace when its snapshots take too long, and then records
+    # that it does not know. These tests check what it records when it could observe, so git may
+    # take as long as it needs on a busy machine; test_finish_evidence.py covers a spent budget.
+    monkeypatch.setattr(finish_evidence_module, "_BUDGET", 60.0)
+
 
 WRITE = "python -c \"open('notes.txt', 'w').write('done')\""
 

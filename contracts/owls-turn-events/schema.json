@@ -121,6 +121,157 @@
       ],
       "additionalProperties": false
     },
+    "ApprovalCopyKey": {
+      "enum": [
+        "title.fileChange",
+        "title.replaceFile",
+        "title.replaceNamed",
+        "title.operation",
+        "title.operationScope",
+        "title.operationIn",
+        "title.deleteData",
+        "title.deleteDataScope",
+        "title.deleteDataIn",
+        "title.runCommand",
+        "title.runCommandScope",
+        "title.runCommandIn",
+        "title.allowChange",
+        "title.allowChangeScope",
+        "title.allowChangeIn",
+        "title.deleteSelected",
+        "title.deleteSelectedIn",
+        "title.forgetMemories",
+        "title.removeNote",
+        "title.createOwl",
+        "title.shareTaskWith",
+        "title.shareTaskWithOwls",
+        "title.shareTaskWithOwl",
+        "action.changeFile",
+        "action.replaceFile",
+        "action.deleteThem",
+        "action.runCommand",
+        "action.takeAction",
+        "action.forgetMemories",
+        "action.removeNote",
+        "action.createRoutine",
+        "action.createOwl",
+        "action.shareTask",
+        "label.app",
+        "label.action",
+        "label.scope",
+        "label.matching",
+        "label.note",
+        "label.where",
+        "label.when",
+        "label.firstRun",
+        "label.owl",
+        "label.runsOn",
+        "label.settings",
+        "label.task",
+        "label.name",
+        "label.role",
+        "label.instructions",
+        "label.completeWhen",
+        "value.selectedItems",
+        "value.selectedItemsScope",
+        "value.whereConversation",
+        "value.whereOwlAndProfile",
+        "value.whereEverything",
+        "value.whereOwlNotes",
+        "value.whereConversationOrOwl",
+        "value.privateText",
+        "value.alsoAtStartup"
+      ]
+    },
+    "ApprovalCopyParams": {
+      "type": "object",
+      "properties": {
+        "operation": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true,
+          "pattern": "^[^\\r\\n]+$"
+        },
+        "scope": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true,
+          "pattern": "^[^\\r\\n]+$"
+        },
+        "app": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true,
+          "pattern": "^[^\\r\\n]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true,
+          "pattern": "^[^\\r\\n]+$"
+        },
+        "names": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true,
+          "pattern": "^[^\\r\\n]+$"
+        },
+        "when": {
+          "type": "string",
+          "minLength": 1,
+          "x-owl-display": true,
+          "pattern": "^[^\\r\\n]+$"
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "ApprovalCopyRef": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "$ref": "#/$defs/ApprovalCopyKey"
+        },
+        "params": {
+          "$ref": "#/$defs/ApprovalCopyParams"
+        }
+      },
+      "required": [
+        "key"
+      ],
+      "additionalProperties": false
+    },
+    "ApprovalCopy": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "$ref": "#/$defs/ApprovalCopyRef"
+        },
+        "action": {
+          "$ref": "#/$defs/ApprovalCopyRef"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "ApprovalDetailCopy": {
+      "type": "object",
+      "properties": {
+        "label": {
+          "$ref": "#/$defs/ApprovalCopyRef"
+        },
+        "value": {
+          "$ref": "#/$defs/ApprovalCopyRef"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
     "ApprovalDetail": {
       "type": "object",
       "properties": {
@@ -135,6 +286,9 @@
           "type": "string",
           "minLength": 1,
           "x-owl-display": true
+        },
+        "copy": {
+          "$ref": "#/$defs/ApprovalDetailCopy"
         }
       },
       "required": [
@@ -1200,6 +1354,9 @@
         },
         "permission": {
           "$ref": "#/$defs/ApprovalPermission"
+        },
+        "copy": {
+          "$ref": "#/$defs/ApprovalCopy"
         }
       },
       "required": [

@@ -16,6 +16,7 @@ from ..bots.owl_system import quiet_reply
 from ..bots.reply_style import MAX_PROGRESS_NOTE_CHARACTERS, grounded_reply, without_routing
 from ..ide.activity_events import ActivityEvent, tool_activity
 from ..ide.protocol import redact_secrets
+from ..owl_unseen_steps import UnseenSteps
 from ..owls_artifacts import OutputError, safe_name
 from ..owls_failures import (
     COPY,
@@ -32,7 +33,9 @@ from ..person_request import (
     FILE_CHANGE_TOOLS,
     FILE_UNCHANGED_RECEIPT,
     HOST_STEP_RECEIPTS,
+    OWN_COMPUTER_COMMAND,
 )
+from ..private_text import without_private_text
 from ..run_outcome import TaskOutcome
 from .owl_activity import activity_code
 from .owl_files import CREATE_TOOL, GROUP_TOOL, OPEN_TOOL, READ_TOOL
@@ -192,6 +195,8 @@ class _FailedStep:
     # The step's own receipt says it changed nothing (it was refused before it ran, or it only
     # looks): known, not assumed from a missing receipt.
     nothing_done: bool = False
+    # A command or program on the owl's own computer: its answer told the owl what went wrong.
+    own_command: bool = False
 
 
 @dataclass
@@ -221,6 +226,7 @@ class OwlTurnStream:
     foreground_status: bool = False
     chat_messages: bool = False
     page_failure: bool = False
+    approval_copy: bool = False
     milestone: str = ""
     opening_note: str = ""
     link_notice: threading.Event | None = None
@@ -271,8 +277,7 @@ class OwlTurnStream:
     answered_alone: bool = False
     work_needs_verification: bool = False
     unverified_other_tools: dict[str, str] = field(default_factory=dict)
-    # Steps that typed, clicked or moved about inside the owl's own computer, not yet looked at.
-    own_computer_inputs: list[str] = field(default_factory=list)
+    unseen: UnseenSteps = field(default_factory=UnseenSteps)
     # Steps that may have changed something though they failed (their outcome unknown), even
     # once a look showed what they did: a retry of the whole request could do them again.
     uncertain_actions: int = 0
@@ -524,11 +529,13 @@ class OwlTurnStream:
             self.failed_steps.pop(operation, None)
         else:
             nothing_done = tool_receipt is not None and not uncertain
+            own_command = receipt is not None and receipt.get("kind") == OWN_COMPUTER_COMMAND
             self.failed_steps[operation] = _FailedStep(
                 cause or ErrorCause.TOOL_FAILED,
                 step,
                 uncertain,
                 nothing_done,
+                own_command,
             )
             if uncertain:
                 self.uncertain_actions += 1
@@ -539,10 +546,12 @@ class OwlTurnStream:
                 self.work_needs_verification = bool(self.unverified_other_tools) or self.making_file
                 if receipt is not None and receipt.get("kind") == FILE_UNCHANGED_RECEIPT:
                     self.confirm_host_step(step, receipt)
+            elif own_command:
+                self.confirm_host_step(step, receipt)
             elif uncertain and receipt is not None and receipt.get("kind") == "ownComputerInput":
                 # An input on its own computer whose outcome is unknown: the owl's next look at
                 # its screen shows whether it happened, as it does for an input that succeeded.
-                self.own_computer_inputs.append(step_id)
+                self.unseen.follow(step_id, receipt)
         # "Couldn't reach" only when the step never got through to its app: an app that answered
         # and refused or failed the step was reached.
         failed = (
@@ -654,44 +663,46 @@ class OwlTurnStream:
                         self.unverified_other_tools.pop(earlier, None)
             if step_id not in self.observed_reads:
                 self.observed_reads.append(step_id)
-            if receipt.get("ownComputer") is True and receipt.get("screen") is True:
-                # A look at its own computer's screen or page after its input there shows what
-                # that input did: what it typed, the page its Enter opened. Its clipboard, files
-                # or list of pages don't.
-                self._seen_on_own_computer()
+            self._seen_on_own_computer(self.unseen.follow(step_id, receipt))
         elif kind == "completed":
             # A server the host vouches for saw the step through to its end (a command that
             # exited 0). What it printed is what the owl saw, as a read is; it confirms no
             # outcome beyond that, so it is an observation, not a verification.
             if step_id not in self.observed_reads:
                 self.observed_reads.append(step_id)
-        elif kind == "ownComputerInput":
+        elif kind == OWN_COMPUTER_COMMAND:
+            # What it printed, or what went wrong, is something the owl saw, as a read is. The
+            # screen doesn't show it, so it waits for no look there.
             self.own_computer_acted += 1
-            if receipt.get("looked") is not True:
-                # Its result is seen only once the owl looks at its computer again.
-                self.own_computer_inputs.append(step_id)
+            self._seen_on_own_computer(self.unseen.follow(step_id, receipt))
+            if step_id in self.unseen.ids:
+                # It runs: what it did is seen once the owl reads it, or looks there.
                 return
-            # Its own result is a look at the page it left (the browser reports the page after
-            # the input), which shows what it and the owl's earlier input there did. That page
-            # is something the owl saw, as a read is.
             if step_id not in self.observed_reads:
                 self.observed_reads.append(step_id)
-            self._seen_on_own_computer()
+        elif kind == "ownComputerInput":
+            self.own_computer_acted += 1
+            self._seen_on_own_computer(self.unseen.follow(step_id, receipt))
+            if step_id in self.unseen.ids:
+                # Its result is seen only once the owl looks at its computer again.
+                return
+            # Its own result is a look at the screen or page it left, which shows what it and the
+            # owl's earlier input there did. That is something the owl saw, as a read is.
+            if step_id not in self.observed_reads:
+                self.observed_reads.append(step_id)
         else:
             return
         self.unverified_other_tools.pop(step_id, None)
         self.work_needs_verification = bool(self.unverified_other_tools) or self.making_file
 
-    def _seen_on_own_computer(self) -> None:
-        """A look at its own computer shows what the owl's earlier input there did, whether that
-        input succeeded or its outcome was unknown: it leaves nothing of them to verify."""
-        seen = set(self.own_computer_inputs)
-        for earlier in seen:
+    def _seen_on_own_computer(self, settled: tuple[str, ...]) -> None:
+        """What the owl's earlier steps there did shows, whether they succeeded or their outcome
+        was unknown: it leaves nothing of them to verify."""
+        for earlier in settled:
             self.unverified_other_tools.pop(earlier, None)
         for operation, failure in list(self.failed_steps.items()):
-            if failure.uncertain and failure.step.activity.activity_id in seen:
+            if failure.uncertain and failure.step.activity.activity_id in settled:
                 del self.failed_steps[operation]
-        self.own_computer_inputs.clear()
 
     def _remember_owl(self, row: dict[str, Any]) -> None:
         reference, name = row.get("id"), row.get("name")
@@ -829,7 +840,7 @@ class OwlTurnStream:
         complete, self.pending = self.pending[:boundary], self.pending[boundary:]
         if _PRIVATE_KEY_OPEN.search(complete) and not _PRIVATE_KEY_CLOSE.search(complete):
             return
-        safe = screened_body(complete, self.private_values)
+        safe = screened_body(without_private_text(complete), self.private_values)
         if not safe.strip():
             return
         self.streamed += safe
@@ -845,12 +856,14 @@ class OwlTurnStream:
     def end_answer(self) -> None:
         if self.guarded or self.scheduling:
             if self.pending.strip():
-                self.last_answer = self.pending.strip()
+                self.last_answer = without_private_text(self.pending.strip())
             self.pending = ""
             return
         if self.making_file:
             if self.pending.strip():
-                self.file_answer = screened_body(self.pending, self.private_values).strip()
+                self.file_answer = screened_body(
+                    without_private_text(self.pending), self.private_values
+                ).strip()
             self.pending = ""
             return
         self.answer_chunk("", end=True)
@@ -864,6 +877,13 @@ class OwlTurnStream:
         self.pending = self.last_answer = ""
         self.reply_checked = False
 
+    def hold(self, *, denied: bool) -> None:
+        """An approval ended without a yes. Text written before it may assume the action ran, so
+        only what the owl writes after it can say what it did."""
+        self.withheld = True
+        self.approval_denied |= denied
+        self.discard_answer()
+
     def _opening_echo(self, text: str) -> bool:
         return (
             self.chat_messages
@@ -874,7 +894,7 @@ class OwlTurnStream:
     def freeze_reply(self, draft: str) -> str:
         """Close the pre-stop text once. Never expose a reset draft or a late result."""
         partial = screened_prose(
-            grounded_reply(draft or self.streamed + self.pending),
+            grounded_reply(without_private_text(draft or self.streamed + self.pending)),
             private_values=self.private_values,
             questions=self.questions,
         )
@@ -1009,9 +1029,11 @@ class OwlTurnStream:
         (``answer_follows``): that answer says what the owl found, and the step changed nothing.
         That holds for an action refused before it was done as much as for a look: its result
         told the owl that no input was sent, and an answer that says it happened never reaches
-        here (the Engine sends it back, agent/owl_outcome_check.py). A step that may have changed
-        something, or that failed for a reason the person can act on (a sign-in, a safety check,
-        an app that didn't answer, a timeout), always is.
+        here (the Engine sends it back, agent/owl_outcome_check.py). So is a command on the owl's
+        own computer that failed: it told the owl what went wrong, and only the owl's own things
+        are there. Another step that may have changed something, or that failed for a reason the
+        person can act on (a sign-in, a safety check, an app that didn't answer, a timeout),
+        always is.
         """
         answered = self.answer_follows()
         return [
@@ -1020,7 +1042,9 @@ class OwlTurnStream:
             if not (
                 answered
                 and (
-                    (
+                    failure.own_command
+                    and failure.cause in {ErrorCause.TOOL_FAILED, ErrorCause.TIMEOUT}
+                    or (
                         failure.nothing_done
                         and (
                             failure.cause == ErrorCause.TOOL_FAILED
@@ -1061,17 +1085,22 @@ class OwlTurnStream:
             self.fail(ErrorCause.PROVIDER_OUTAGE)
             return
         self.fail(
-            {"account": ErrorCause.PROVIDER_SIGNED_OUT, "key": ErrorCause.KEY_INVALID}.get(
-                self.model_route, ErrorCause.PROVIDER_NOT_CONNECTED
-            )
+            {
+                "plan": ErrorCause.PROVIDER_SIGNED_OUT,
+                "account": ErrorCause.PROVIDER_SIGNED_OUT,
+                "key": ErrorCause.KEY_INVALID,
+            }.get(self.model_route, ErrorCause.PROVIDER_NOT_CONNECTED)
             if reason == "notConnected"
             else ErrorCause.PROVIDER_NOT_CONNECTED
         )
 
-    def model_retry(self, limit: dict[str, Any] | None = None) -> None:
+    def model_retry(self, limit: dict[str, Any] | None = None, seconds: float = 0) -> None:
+        """The model's provider asked for a pause of ``seconds`` before the request goes out again."""
         # Keep a transient delay in status. An acknowledgement would require proof of work.
         self.state("working", "waiting_model", limit=limit)
-        self.last_progress = time.monotonic()
+        # The pause is the provider's, not a model that says nothing: the time a model may stay
+        # quiet starts when the request goes out again.
+        self.last_progress = time.monotonic() + seconds
 
     def finish(
         self, status: Any, outcome: Mapping[str, Any], facts: Mapping[str, Any] | None = None
@@ -1085,6 +1114,23 @@ class OwlTurnStream:
         if self.connection_id:
             self.resolve(self.connection_id, "canceled", "Canceled")
         if self.withheld:
+            self.end_answer()
+            answer = self.checked_text(self.last_answer)
+            if self.guarded and answer and not self._opening_echo(answer):
+                if self.routine and status == "completed":
+                    # The person isn't there to see a routine's turn: the run's reply is all they
+                    # get, and it says what was done and what wasn't.
+                    self.show_answer(answer)
+                    self.state("done")
+                    self.emit(
+                        "turn.done",
+                        outcome="done",
+                        summary=answer,
+                        proof=[{"kind": "replyDelivered", "ref": f"answer-{self.messages - 1}"}],
+                    )
+                    return
+                self.show_answer(answer, mirror=False)
+            self.state("blocked")
             self.emit(
                 "turn.blocked",
                 reason=(
@@ -1139,6 +1185,14 @@ class OwlTurnStream:
             )
             return
         result = outcome.get("outcome")
+        if outcome.get("unseen_steps_unclaimed") is True:
+            # Its answer says nothing of what its last steps on its own computer led to
+            # (agent/owl_outcome_check.py), and tells the person of each whose own result doesn't
+            # say that it went out.
+            unseen = self.unseen.seen()
+            self.observed_reads.extend(item for item in unseen if item not in self.observed_reads)
+            self._seen_on_own_computer(unseen)
+            self.work_needs_verification = bool(self.unverified_other_tools) or self.making_file
         denied = self.approval_denied or outcome.get("reason") in {
             "approval_declined",
             "prompt_blocked",
@@ -1157,6 +1211,9 @@ class OwlTurnStream:
                         "turn.blocked",
                         reason="I couldn’t confirm what happened with the requested owl.",
                         unblock={"label": "Review the result", "action": "review"},
+                        copy=card_copy(
+                            copy_ref("title.unverified"), action=copy_ref("action.reviewResult")
+                        ),
                     )
                 return
         schedules = [item for item in self.host_proof if item["kind"] == "schedule"]
@@ -1200,7 +1257,10 @@ class OwlTurnStream:
                 and result in (None, TaskOutcome.VERIFIED_SUCCESS, TaskOutcome.COMPLETED_UNVERIFIED)
                 and self.answer_follows()
                 and not self.unverified_other_tools
-                and all(failure.nothing_done for failure in self.failed_steps.values())
+                and all(
+                    failure.nothing_done or failure.own_command
+                    for failure in self.failed_steps.values()
+                )
             ):
                 # Nothing was saved for these, and the owl's answer was read against that
                 # (agent/owl_outcome_check.py): it says what went wrong better than a card can.
@@ -1220,7 +1280,7 @@ class OwlTurnStream:
                     if names:
                         details["reason"] = f"{names[0]} couldn’t be saved."
                         words["title"] = copy_ref("title.fileNotSaved", name=names[0])
-                if self.artifacts or self.unverified_other_tools:
+                if self.unverified_other_tools or self.may_repeat_actions:
                     details["retryable"] = False
                     details["next"] = {"label": "Edit message", "action": "editMessage"}
                     words["action"] = copy_ref("action.editMessage")
@@ -1373,7 +1433,9 @@ class OwlTurnStream:
                 # What started this run came with it, such as the new mail itself: the owl had
                 # read it before any step, so a run without steps still knows there's nothing to say.
                 proof = [{"kind": "observedRead", "ref": "routine-event"}]
-        if quiet and proof and not self.has_confirmed_actions and settled and not blocked:
+        # A step its app confirmed (a note of the last price seen, a mail put in Junk) is known to
+        # have worked, so it leaves a quiet run quiet.
+        if quiet and proof and settled and not blocked:
             self.state("done")
             self.routine_quiet = True
             self.emit("turn.done", outcome="done", summary="Nothing new.", proof=proof)

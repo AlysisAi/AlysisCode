@@ -19,6 +19,7 @@ from collections.abc import Callable, Iterable
 from contextlib import nullcontext, redirect_stdout, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, TextIO, cast
 from urllib.parse import urlparse, urlsplit, urlunsplit
@@ -44,6 +45,7 @@ from ..approval_scope import (
     SCOPE_EXACT_FILE_SET,
     SCOPE_EXACT_VERIFY_COMMAND_SET,
     approval_request_is_destructive,
+    command_folder,
     exact_command_scope,
     exact_file_set_scope,
     exact_verify_command_set_scope,
@@ -84,6 +86,7 @@ from ..host_actions import (
     normalize_host_action_result,
     normalize_host_error,
 )
+from ..host_programs import host_program
 from ..llm.protocols import OPENAI_COMPAT_PROTOCOL
 from ..llm.provider_limits import owl_provider_retry_scope
 from ..mcp import github_repository_policy as github_policy
@@ -238,8 +241,10 @@ from .protocol import (
     dumps_message,
     error_message,
     parse_request_line,
+    redact_private_keys,
     redact_secrets,
     response_message,
+    secret_text_redactor,
 )
 from .protocol import (
     reject_inline_secrets as _reject_inline_secrets,
@@ -620,18 +625,25 @@ class _CheckpointToolDispatchGuard:
 class _TurnTouchedPathSet(set[str]):
     """Preserve cumulative session paths while recording repeated per-turn touches."""
 
-    def __init__(self, values: Iterable[str] = ()) -> None:
+    def __init__(
+        self,
+        values: Iterable[str] = (),
+        *,
+        on_touch: Callable[[list[str]], None] | None = None,
+    ) -> None:
         super().__init__(str(value) for value in values)
         self.recorded: set[str] = set()
+        self._on_touch = on_touch
 
     def add(self, element: str) -> None:
-        self.recorded.add(str(element))
-        super().add(str(element))
+        self.update((element,))
 
     def update(self, *others: Iterable[str]) -> None:
-        for values in others:
-            for value in values:
-                self.add(str(value))
+        paths = [str(value) for values in others for value in values]
+        self.recorded.update(paths)
+        super().update(paths)
+        if paths and self._on_touch is not None:
+            self._on_touch(paths)
 
     def __ior__(self, other: Iterable[str]) -> _TurnTouchedPathSet:
         self.update(other)
@@ -3599,7 +3611,8 @@ class StdioBridge(JsonLineBridge):
                     session.agent_session, "workspace_touched_paths", set()
                 )
                 tracker = _TurnTouchedPathSet(
-                    cumulative_touched if isinstance(cumulative_touched, set) else ()
+                    cumulative_touched if isinstance(cumulative_touched, set) else (),
+                    on_touch=partial(_note_touched_paths, session),
                 )
                 session.agent_session.workspace_touched_paths = tracker
                 turn_touched_paths = tracker.recorded
@@ -4470,7 +4483,7 @@ class StdioBridge(JsonLineBridge):
                 }
             }
             result = subprocess.run(
-                ["git", "rev-parse", "--git-common-dir"],
+                [host_program("git"), "rev-parse", "--git-common-dir"],
                 cwd=root,
                 capture_output=True,
                 **command_text(),
@@ -4701,7 +4714,7 @@ class StdioBridge(JsonLineBridge):
             if not full_history and total_history_messages > max_messages
             else messages
         )
-        replay_messages = [_redact_resume_message(message) for message in replay_messages]
+        replay_messages = _redact_resume_message(replay_messages)
         # The bound is what the host shows. The model keeps the conversation's memory (pins,
         # summary, receipts) in front of the newest whole turns, within the same bound; those
         # turns are among the messages shown, already redacted.
@@ -4712,7 +4725,7 @@ class StdioBridge(JsonLineBridge):
             )
             shown_from = total_history_messages - len(replay_messages)
             model_messages = [
-                *(_redact_resume_message(message) for message in messages[:head]),
+                *_redact_resume_message(messages[:head]),
                 *replay_messages[start - shown_from :],
             ]
         target_messages = getattr(session.agent_session, "messages", None)
@@ -4949,6 +4962,8 @@ class StdioBridge(JsonLineBridge):
         nothing: what the person uses everywhere else stays as it is."""
         from .provider_switch import switch_session_provider
 
+        saved = load_config()
+        pictures = _pictures_on_profile(saved, profile)
         with self._state_lock:
             _reconcile_session_job_state(session)
             if _session_busy(session):
@@ -4959,7 +4974,8 @@ class StdioBridge(JsonLineBridge):
                 )
             # The profile as it is saved now, with this conversation's own settings.
             cfg = clone_cfg(session.agent_session.cfg)
-            _use_saved_profile(cfg, load_config(), profile, model=model, request_id=request_id)
+            _use_saved_profile(cfg, saved, profile, model=model, request_id=request_id)
+            cfg.image_generation = pictures
             switch_session_provider(
                 session.agent_session,
                 cfg,
@@ -4981,6 +4997,7 @@ class StdioBridge(JsonLineBridge):
         )
         name = _required_str(request.params, "name", request_id=request.id)
         model = _optional_str(request.params, "model", request_id=request.id)
+        pictures = _pictures_on_profile(load_config(), name)
         with self._state_lock:
             _reconcile_session_job_state(session)
             if _session_busy(session):
@@ -5004,6 +5021,7 @@ class StdioBridge(JsonLineBridge):
             cfg = clone_cfg(session.agent_session.cfg)
             add_profile(cfg, profile, allow_auth_profile_update=True)
             set_active_profile(cfg, name)
+            cfg.image_generation = pictures
             switch_session_provider(
                 session.agent_session,
                 cfg,
@@ -7407,7 +7425,9 @@ class StdioBridge(JsonLineBridge):
             return StandingApproval("ask_person", "a permission rule asks every time")
         if evaluation.decision is PolicyEffect.ALLOW and approval_request.outside_folder is None:
             return StandingApproval("allow", "a permission rule allows this")
-        scope, scope_key, _warning = _approval_scope_for_request(kind, approval_request)
+        scope, scope_key, _warning = _approval_scope_for_request(
+            kind, approval_request, session.root
+        )
         if scope is None or scope_key is None or approval_request_is_destructive(approval_request):
             return None
         with session.approval_lock:
@@ -7424,7 +7444,9 @@ class StdioBridge(JsonLineBridge):
     ) -> ApprovalDecision:
         approval_id = uuid.uuid4().hex
         kind = _approval_kind(approval_request)
-        scope, scope_key, scope_warning = _approval_scope_for_request(kind, approval_request)
+        scope, scope_key, scope_warning = _approval_scope_for_request(
+            kind, approval_request, session.root
+        )
         allow_for_session_supported = scope is not None and scope_key is not None
         context = session.surface.context
         request_metadata = (
@@ -7624,7 +7646,7 @@ class StdioBridge(JsonLineBridge):
         emit_event(_approval_prompt_event(pending))
 
         try:
-            if not pending.done.wait(timeout=timeout_seconds):
+            if not _answered_in_time(pending):
                 with session.approval_lock:
                     if not pending.resolved:
                         self._expire_pending_approval_locked(session, pending)
@@ -8142,13 +8164,17 @@ def _approval_kind(request: ApprovalRequest) -> str:
 def _approval_scope_for_request(
     kind: str,
     request: ApprovalRequest,
+    project: Path | None = None,
 ) -> tuple[dict[str, Any] | None, str | None, str | None]:
 
     if _is_command_scoped_approval_kind(kind):
         command = _approval_command_scope_text(kind, request)
         if not command:
             return None, None, "Allow for session requires an exact command scope."
-        scope = exact_command_scope(command, kind=kind)
+        folder = (_raw_approval_scope(request) or {}).get("cwd") or request.metadata.get("cwd")
+        if project is not None:
+            folder = command_folder(folder, project)
+        scope = exact_command_scope(command, kind=kind, cwd=folder)
         return scope, _scope_key(scope), None
 
     if _is_file_approval_kind(kind):
@@ -8241,7 +8267,7 @@ def _approved_scope_matches(
         if approved_type != scope_type or approved.kind != kind:
             continue
         if scope_type == SCOPE_EXACT_COMMAND_HASH:
-            if approved.scope.get("command_hash") == scope.get("command_hash"):
+            if all(approved.scope.get(part) == scope.get(part) for part in ("command_hash", "cwd")):
                 return True
         elif scope_type == SCOPE_EXACT_FILE_SET:
             requested_files = set(_string_list(scope.get("files")))
@@ -8430,6 +8456,19 @@ def _json_object(value: Any) -> dict[str, Any]:
     return json.loads(json.dumps(value, ensure_ascii=True, default=str))
 
 
+def _answered_in_time(pending: PendingApprovalRecord) -> bool:
+    """Wait for the person's answer until the time of day the card names.
+
+    That time counts too: Windows leaves the time a computer sleeps out of a wait, so a wait alone
+    would go on long after the card's offer ended.
+    """
+    ends = datetime.fromisoformat(pending.expires_at) if pending.expires_at else None
+    while not pending.done.wait(timeout=min(1.0, max(0.0, pending.deadline - time.monotonic()))):
+        if time.monotonic() >= pending.deadline or (ends is not None and datetime.now(UTC) >= ends):
+            return False
+    return True
+
+
 def _expires_at(timeout_seconds: float) -> str:
     return (
         (datetime.now(UTC) + timedelta(seconds=max(0.0, timeout_seconds)))
@@ -8538,6 +8577,22 @@ def _apply_session_profile(cfg: Any, params: dict[str, Any], *, request_id: Requ
     if profile:
         model = str(params.get("model") or "").strip()
         _use_saved_profile(cfg, cfg, profile, model=model, request_id=request_id)
+
+
+def _pictures_on_profile(saved: Any, name: str) -> Any:
+    """The image generation of a session once it runs on the saved profile ``name``.
+
+    A session's own settings name the image service and key of the connection it was opened on:
+    kept, they would send the next connection's key there.
+    """
+    from ..account_images import session_image_generation
+    from ..profiles import get_profile
+
+    if get_profile(saved, name) is None:
+        return saved.image_generation
+    cfg = clone_cfg(saved)
+    set_active_profile(cfg, name)
+    return session_image_generation(cfg)
 
 
 def _use_saved_profile(
@@ -9896,8 +9951,8 @@ def _checkpointing_supported(session: BridgeSession) -> bool:
     )
 
 
-# The restore baseline reads every file in the workspace (twice, to detect files changing
-# under it) and shells out to git. On Windows with real-time antivirus scanning each file open
+# The first restore point of a chat reads every file in the workspace (twice, to detect files
+# changing under it) and shells out to git. Later requests only save what changed since. On Windows with real-time antivirus scanning each file open
 # costs milliseconds: a 1,100-file repository measured 20-24 s. It starts before the first
 # action that may change files (text-only replies never need it), and that action waits for
 # it, cancellably and with a visible "Preparing restore points" activity, instead of being
@@ -9906,24 +9961,35 @@ _CHANGE_LEDGER_SETUP_DEADLINE_SECONDS = 300.0
 _CHANGE_LEDGER_SETUP_NOTICE_SECONDS = 1.0
 
 
+def _note_touched_paths(session: BridgeSession, paths: list[str]) -> None:
+    """Keep what changed for the next engine: this one may be ended before the turn is saved."""
+    if session.change_ledger is not None:
+        session.change_ledger.note_touched(session.session_id, paths)
+
+
+def _active_job_id(session: BridgeSession) -> str | None:
+    job = getattr(session, "active_job", None)
+    return None if job is None else job.job_id
+
+
 def _start_change_ledger_setup(
     session: BridgeSession,
 ) -> tuple[threading.Event, dict[str, Any]]:
-    """Start the one shared baseline worker unless one is already running; never waits."""
+    """Start the one shared restore-point worker unless one is running; never waits."""
 
     setup = getattr(session, "checkpoint_setup", None)
     if setup is not None:
         return setup
     existing_ledger = session.change_ledger
     session.change_ledger = None
-    outcome: dict[str, Any] = {}
+    outcome: dict[str, Any] = {"job_id": _active_job_id(session)}
     done = threading.Event()
     session.checkpoint_setup = (done, outcome)
 
     def _build() -> None:
         try:
             ledger = existing_ledger if existing_ledger is not None else ChangeLedger(session.root)
-            ledger.ensure_baseline(session.session_id)
+            ledger.begin_turn(session.session_id)
             outcome["ledger"] = ledger
         except Exception as exc:  # noqa: BLE001 - reported and retried on the next request
             outcome["error"] = exc
@@ -9945,7 +10011,7 @@ def _emit_restore_point_activity(session: BridgeSession, status: str) -> None:
             operation="prepare_restore_points",
             display_title="Preparing restore points",
             status=status,  # type: ignore[arg-type]
-            summary=("Saving the project's current state once per chat, so changes can be undone."),
+            summary="Saving the project's current state, so changes can be undone.",
         )
     )
 
@@ -9955,11 +10021,12 @@ def _prepare_change_ledger_with_deadline(
     *,
     deadline_seconds: float = _CHANGE_LEDGER_SETUP_DEADLINE_SECONDS,
 ) -> bool:
-    """Wait a bounded, cancellable time for the one shared baseline worker.
+    """Wait a bounded, cancellable time for the one shared restore-point worker.
 
     The worker is started at most once per setup and outlives a timed-out wait, so a later
-    call (in the same request or the next) adopts its result. The dispatch guard blocks
-    writes until a caller has adopted a completed baseline. A wait longer than
+    call (in the same request or the next) adopts its result. A result from an earlier request
+    shows the project as it was then, so the present state is saved once more on top of it. The
+    dispatch guard blocks writes until a caller has adopted a completed result. A wait longer than
     ``_CHANGE_LEDGER_SETUP_NOTICE_SECONDS`` is shown as a "Preparing restore points" activity.
     """
     done, outcome = _start_change_ledger_setup(session)
@@ -9973,7 +10040,12 @@ def _prepare_change_ledger_with_deadline(
             _check_job_cancelled(job)
         remaining = deadline - time.monotonic()
         if done.wait(timeout=max(0.0, min(0.1, remaining))):
-            break
+            if "error" in outcome or outcome["job_id"] == _active_job_id(session):
+                break
+            session.checkpoint_setup = None
+            session.change_ledger = outcome["ledger"]
+            done, outcome = _start_change_ledger_setup(session)
+            continue
         if not announced and time.monotonic() - started >= _CHANGE_LEDGER_SETUP_NOTICE_SECONDS:
             _emit_restore_point_activity(session, "running")
             announced = True
@@ -10054,14 +10126,60 @@ def _message_content_text(message: Any) -> str:
     return str(content)
 
 
-def _redact_resume_message(value: Any) -> Any:
-    if isinstance(value, str):
-        return str(redact_secrets(value))
+_PICTURE_DATA = re.compile(r"data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/]+={0,2}")
+
+
+def _redact_resume_message(value: Any, redact: Callable[[str], str] | None = None) -> Any:
+    # One redactor for a whole conversation: each new one reads the environment again.
+    redact = redact or secret_text_redactor()
     if isinstance(value, list):
-        return [_redact_resume_message(item) for item in value]
+        return [_redact_resume_message(item, redact) for item in value]
+    if not isinstance(value, dict):
+        # A picture's data holds no words. Reading it for secrets takes most of the time a chat
+        # with many pictures needs to open, and one that happens to match would damage it.
+        if not isinstance(value, str) or _PICTURE_DATA.fullmatch(value):
+            return value
+        return redact(value)
+    clean = {str(key): _redact_resume_message(item, redact) for key, item in value.items()}
+    # A tool's result and a tool call's arguments are JSON written as text.
+    content, arguments = value.get("content"), value.get("arguments")
+    if value.get("role") == "tool" and isinstance(content, str):
+        clean["content"] = _redact_resume_json(content, redact)
+    if isinstance(arguments, str) and arguments.strip():
+        shown = _redact_resume_json(arguments, redact)
+        # Providers refuse arguments that aren't JSON. Earlier versions could save such a call.
+        clean["arguments"] = shown if _is_json(shown) else json.dumps({"_raw_arguments": shown})
+    return clean
+
+
+def _redact_resume_json(text: str, redact: Callable[[str], str]) -> str:
+    """Hide secrets inside each value of a JSON text. In the text as a whole a secret ends at the
+    next space, so hiding it there takes the quotes, line breaks and values after it too."""
+    if not _is_json(text):
+        return redact(text)
+    value = json.loads(text)
+    clean = _redact_resume_json_value(value, redact)
+    shown = text if clean == value else json.dumps(clean, ensure_ascii=text.isascii())
+    # A search or a blame gives a file line by line, and a private key runs over many lines.
+    return redact_private_keys(shown)
+
+
+def _redact_resume_json_value(value: Any, redact: Callable[[str], str]) -> Any:
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, list):
+        return [_redact_resume_json_value(item, redact) for item in value]
     if isinstance(value, dict):
-        return {str(key): _redact_resume_message(item) for key, item in value.items()}
+        return {redact(key): _redact_resume_json_value(item, redact) for key, item in value.items()}
     return value
+
+
+def _is_json(text: str) -> bool:
+    try:
+        json.loads(text)
+    except (ValueError, RecursionError):
+        return False
+    return True
 
 
 def _session_transition_pending(session: BridgeSession) -> bool:

@@ -69,12 +69,28 @@ test("authored messages and summaries can name tools and contain structured exam
   }
 });
 
-test("control labels reject tool references and all fields reject credentials and diagnostics", () => {
-  for (const label of ["Calling mcp__files__open now", "Tool tool_call_17"]) {
+test("authored text can quote an error and name an address whose password is hidden, also on a card", () => {
+  for (const text of [
+    "Your program says:\n\nTraceback (most recent call last):\n  File \"app.py\", line 7, in <module>\nValueError: bad day",
+    "TypeError: x is undefined\n    at render (app.js:10:5)\n",
+    "postgres://app:<redacted>@localhost:5432/app",
+    "postgres://app:••••••@localhost:5432/app",
+  ]) {
+    const result = { ...done(2, [{ kind: "test", ref: "verified" }]), summary: text };
+    assert.equal(validateTurn([{ ...reply(1), text }, result]).summary, text);
+    assert.doesNotThrow(() => parseTurnEvent(frame("approval.requested", 1, {
+      approvalId: "a", title: "Send this email?", action: "send this email", intent: "warning",
+      details: [{ label: "Message", value: text }], canAlwaysAllow: false, expiresAt: "2026-12-10T12:30:00Z",
+    })));
+  }
+  assert.throws(() => parseTurnEvent({ ...reply(1), text: "postgres://app:secret@localhost:5432/app" }), { code: "unsafe_text" });
+});
+
+test("control labels reject tool references and diagnostics, and all fields reject credentials", () => {
+  for (const label of ["Calling mcp__files__open now", "Tool tool_call_17", "Traceback (most recent call last):", "at render (app.js:10:5)"]) {
     assert.throws(() => parseTurnEvent(frame("step.started", 1, { stepId: "read", label })), { code: "unsafe_text" });
   }
   assert.doesNotThrow(() => parseTurnEvent(frame("step.started", 1, { stepId: "read", label: "Abriendo el informe" })));
-  assert.throws(() => parseTurnEvent({ ...reply(1), text: "Traceback (most recent call last):\nToo much detail" }), { code: "unsafe_text" });
   assert.throws(() => parseTurnEvent({ ...reply(1), text: "Bearer abcdefghijklmnop" }), { code: "unsafe_text" });
   assert.throws(() => parseTurnEvent(frame("step.updated", 2, {
     stepId: "read", detail: JSON.stringify({ query: "private diagnostic" }),

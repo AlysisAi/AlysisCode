@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import errno
 import os
+import shutil
 import sqlite3
+import stat
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -322,6 +326,257 @@ def test_revert_restores_displaced_file_after_non_collision_publish_failure(
 
     assert target.read_text(encoding="utf-8") == "agent\n"
     assert not tuple(workspace.glob(".app.py.*.displaced"))
+
+
+def test_undo_and_redo_work_on_a_drive_without_hard_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    changed, deleted, created = (workspace / name for name in ("σχέδιο.md", "old.md", "new.md"))
+    changed.write_text("before\n", encoding="utf-8")
+    deleted.write_text("old\n", encoding="utf-8")
+    ledger = _ledger(workspace, tmp_path / "external")
+    ledger.ensure_baseline("session-1")
+    changed.write_text("agent\n", encoding="utf-8")
+    deleted.unlink()
+    created.write_text("new\n", encoding="utf-8")
+    names = (changed.name, deleted.name, created.name)
+    turn = ledger.capture("session-1", turn_id="turn-1", paths=names)
+
+    def no_hard_links(*_args: object, **_kwargs: object) -> None:
+        raise OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP))
+
+    monkeypatch.setattr(change_ledger_module.os, "link", no_hard_links)
+    ledger.revert("session-1", turn.checkpoint_id)
+
+    assert {path.name: path.read_text(encoding="utf-8") for path in workspace.iterdir()} == {
+        changed.name: "before\n",
+        deleted.name: "old\n",
+    }
+    ledger.redo("session-1")
+    assert {path.name: path.read_text(encoding="utf-8") for path in workspace.iterdir()} == {
+        changed.name: "agent\n",
+        created.name: "new\n",
+    }
+    assert not change_ledger_module._publish_entry_no_replace(changed, created)
+    assert created.read_text(encoding="utf-8") == "new\n"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows keeps who may read a file elsewhere")
+def test_undo_and_redo_leave_who_may_read_a_file(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    private, shared, script = (workspace / name for name in ("notes.md", "team.md", "run.sh"))
+    for path, mode in ((private, 0o600), (shared, 0o664), (script, 0o600)):
+        path.write_text("before\n", encoding="utf-8")
+        path.chmod(mode)
+    ledger = _ledger(workspace, tmp_path / "external")
+    ledger.ensure_baseline("session-1")
+    for path in (private, shared, script):
+        path.write_text("agent\n", encoding="utf-8")
+    script.chmod(0o700)
+    turn = ledger.capture(
+        "session-1", turn_id="turn-1", paths=(private.name, shared.name, script.name)
+    )
+
+    def modes() -> list[int]:
+        return [path.stat().st_mode & 0o777 for path in (private, shared, script)]
+
+    ledger.revert("session-1", turn.checkpoint_id)
+    assert private.read_text(encoding="utf-8") == "before\n"
+    assert modes() == [0o600, 0o664, 0o600]
+    ledger.redo("session-1")
+    assert private.read_text(encoding="utf-8") == "agent\n"
+    assert modes() == [0o600, 0o664, 0o700]
+
+
+@pytest.mark.parametrize("undone", ["changed", "deleted"])
+def test_an_undo_cut_off_on_a_drive_without_hard_links_leaves_no_empty_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, undone: str
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    page = workspace / "σχέδιο.md"
+    page.write_text("before\n", encoding="utf-8")
+    ledger = _ledger(workspace, tmp_path / "external")
+    ledger.ensure_baseline("session-1")
+    if undone == "changed":
+        page.write_text("agent\n", encoding="utf-8")
+    else:
+        page.unlink()
+    turn = ledger.capture("session-1", turn_id="turn-1", paths=(page.name,))
+
+    def no_hard_links(*_args: object, **_kwargs: object) -> None:
+        raise OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP))
+
+    def ended(_source: object, _target: object) -> None:
+        # The name is claimed, and nothing after this runs any more.
+        found = {path: path.read_bytes() for path in workspace.iterdir()}
+        raise _Ended(found)
+
+    class _Ended(BaseException):
+        pass
+
+    monkeypatch.setattr(change_ledger_module.os, "link", no_hard_links)
+    with monkeypatch.context() as patch:
+        patch.setattr(change_ledger_module.os, "rename", ended)
+        with pytest.raises(_Ended) as end:
+            ledger.revert("session-1", turn.checkpoint_id)
+    for path in workspace.iterdir():
+        path.unlink()
+    for path, content in end.value.args[0].items():
+        path.write_bytes(content)
+    # Windows never writes over a name that is taken, so there the undo claims none first.
+    assert not page.exists() if os.name == "nt" else page.read_bytes() == b""
+
+    ledger = _ledger(workspace, tmp_path / "external")
+    assert (page.read_text(encoding="utf-8") if page.exists() else None) == (
+        "agent\n" if undone == "changed" else None
+    )
+    ledger.revert("session-1", turn.checkpoint_id)
+    assert page.read_text(encoding="utf-8") == "before\n"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows claims no name and keeps no such rights")
+@pytest.mark.parametrize(("before", "after"), [("", "agent\n"), ("before\n", "")])
+def test_an_undo_cut_off_on_a_drive_without_hard_links_keeps_an_empty_files_rights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, before: str, after: str
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    page = workspace / "σχέδιο.md"
+    page.write_text(before, encoding="utf-8")
+    page.chmod(0o664)
+    ledger = _ledger(workspace, tmp_path / "external")
+    ledger.ensure_baseline("session-1")
+    page.write_text(after, encoding="utf-8")
+    turn = ledger.capture("session-1", turn_id="turn-1", paths=(page.name,))
+    at_the_end = tmp_path / "at the end"
+
+    class _Ended(BaseException):
+        pass
+
+    def no_hard_links(*_args: object, **_kwargs: object) -> None:
+        raise OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP))
+
+    def ended(_source: object, _target: object) -> None:
+        # The name is claimed, and nothing after this runs any more.
+        shutil.copytree(workspace, at_the_end)
+        raise _Ended
+
+    monkeypatch.setattr(change_ledger_module.os, "link", no_hard_links)
+    with monkeypatch.context() as patch:
+        patch.setattr(change_ledger_module.os, "rename", ended)
+        with pytest.raises(_Ended):
+            ledger.revert("session-1", turn.checkpoint_id)
+    shutil.rmtree(workspace)
+    shutil.copytree(at_the_end, workspace)
+    assert page.read_bytes() == b""
+
+    ledger = _ledger(workspace, tmp_path / "external")
+    assert page.read_text(encoding="utf-8") == after
+    assert stat.S_IMODE(page.stat().st_mode) == 0o664
+    ledger.revert("session-1", turn.checkpoint_id)
+    assert page.read_text(encoding="utf-8") == before
+    assert stat.S_IMODE(page.stat().st_mode) == 0o664
+    assert [path.name for path in workspace.iterdir()] == [page.name]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows keeps no such rights")
+def test_a_deleted_file_comes_back_with_the_rights_this_persons_new_files_get(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    page = workspace / "σχέδιο.md"
+    script = workspace / "φτιάξε.sh"
+    usual = os.umask(0o077)  # On this computer nobody else may read a person's files.
+    try:
+        page.write_text("before\n", encoding="utf-8")
+        script.write_text("before\n", encoding="utf-8")
+        script.chmod(0o700)
+        ledger = _ledger(workspace, tmp_path / "external")
+        ledger.ensure_baseline("session-1")
+        page.unlink()
+        script.unlink()
+        turn = ledger.capture("session-1", turn_id="turn-1", paths=(page.name, script.name))
+
+        ledger.revert("session-1", turn.checkpoint_id)
+    finally:
+        os.umask(usual)
+
+    assert page.read_text(encoding="utf-8") == "before\n"
+    assert [stat.S_IMODE(path.stat().st_mode) for path in (page, script)] == [0o600, 0o700]
+
+
+def test_an_undo_cut_off_before_it_moves_a_file_aside_leaves_nothing_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    page = workspace / "σχέδιο.md"
+    page.write_text("before\n", encoding="utf-8")
+    ledger = _ledger(workspace, tmp_path / "external")
+    ledger.ensure_baseline("session-1")
+    page.write_text("agent\n", encoding="utf-8")
+    turn = ledger.capture("session-1", turn_id="turn-1", paths=(page.name,))
+    at_the_end = tmp_path / "at the end"
+
+    class _Ended(BaseException):
+        pass
+
+    move = os.replace
+
+    def ended(source: Any, target: Any) -> None:
+        if not str(target).endswith(".displaced"):
+            return move(source, target)
+        # Nothing after this runs any more.
+        shutil.copytree(workspace, at_the_end)
+        raise _Ended
+
+    with monkeypatch.context() as patch:
+        patch.setattr(change_ledger_module.os, "replace", ended)
+        with pytest.raises(_Ended):
+            ledger.revert("session-1", turn.checkpoint_id)
+    shutil.rmtree(workspace)
+    shutil.copytree(at_the_end, workspace)
+
+    ledger = _ledger(workspace, tmp_path / "external")
+    assert [path.name for path in workspace.iterdir()] == [page.name]
+    assert page.read_text(encoding="utf-8") == "agent\n"
+    ledger.revert("session-1", turn.checkpoint_id)
+    assert [path.name for path in workspace.iterdir()] == [page.name]
+    assert page.read_text(encoding="utf-8") == "before\n"
+
+
+def test_an_interrupted_undo_on_a_drive_without_hard_links_leaves_no_empty_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    page = workspace / "σχέδιο.md"
+    page.write_text("before\n", encoding="utf-8")
+    ledger = _ledger(workspace, tmp_path / "external")
+    ledger.ensure_baseline("session-1")
+    page.unlink()
+    turn = ledger.capture("session-1", turn_id="turn-1", paths=(page.name,))
+
+    def no_hard_links(*_args: object, **_kwargs: object) -> None:
+        raise OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP))
+
+    def interrupted(_source: object, _target: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(change_ledger_module.os, "link", no_hard_links)
+    with monkeypatch.context() as patch:
+        patch.setattr(change_ledger_module.os, "rename", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            ledger.revert("session-1", turn.checkpoint_id)
+    assert list(workspace.iterdir()) == []
+
+    _ledger(workspace, tmp_path / "external").revert("session-1", turn.checkpoint_id)
+    assert page.read_text(encoding="utf-8") == "before\n"
 
 
 def test_checkpoint_restore_preserves_symlink_entries(tmp_path: Path) -> None:
@@ -671,10 +926,15 @@ def test_restart_recovers_ref_published_before_sqlite_metadata(
     baseline = ledger.ensure_baseline("session-1")
     target.write_text("after\n", encoding="utf-8")
 
-    def crash_after_ref(*_args: object, **_kwargs: object) -> tuple[object, ...]:
-        raise RuntimeError("simulated process death after update-ref")
+    original_git = ledger._git
 
-    monkeypatch.setattr(ledger, "_changes_between", crash_after_ref)
+    def crash_after_ref(args: list[str], **kwargs: object) -> object:
+        result = original_git(args, **kwargs)
+        if args[0] == "update-ref":
+            raise RuntimeError("simulated process death after update-ref")
+        return result
+
+    monkeypatch.setattr(ledger, "_git", crash_after_ref)
     with pytest.raises(RuntimeError, match="simulated process death"):
         ledger.capture("session-1", turn_id="turn-1", paths=("app.py",))
 
@@ -840,3 +1100,75 @@ def test_a_repository_inside_the_project_does_not_stop_checkpoints(
     ledger.revert("nested", turn.checkpoint_id)
     assert file.read_text(encoding="utf-8") == "before"
     assert nested.read_text(encoding="utf-8") == "inner after"
+
+
+def test_two_chats_that_start_a_projects_store_at_once_both_get_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "notes.md").write_text("one\n", encoding="utf-8")
+    half_made, second_ended = threading.Event(), threading.Event()
+    run = subprocess.run
+
+    def slow_init(command, *args, **kwargs):
+        if "init" in command and not half_made.is_set():
+            # Git makes the folder first and fills it then.
+            (Path(kwargs["cwd"]) / "objects.git").mkdir()
+            half_made.set()
+            second_ended.wait(1.0)
+        return run(command, *args, **kwargs)
+
+    monkeypatch.setattr(change_ledger_module.subprocess, "run", slow_init)
+    failures: list[BaseException] = []
+
+    def first_change(session: str) -> None:
+        try:
+            ChangeLedger(workspace, storage_root=tmp_path / "external").ensure_baseline(session)
+        except BaseException as error:  # noqa: BLE001 - asserted below
+            failures.append(error)
+
+    first = threading.Thread(target=first_change, args=("chat-a",))
+    first.start()
+    assert half_made.wait(30)
+    first_change("chat-b")
+    second_ended.set()
+    first.join(60)
+
+    assert not first.is_alive()
+    assert failures == []
+
+
+def test_a_new_store_is_filled_by_one_engine_at_a_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    held: list[bool] = [False]
+    written: dict[str, bool] = {}
+    acquire, release = (
+        change_ledger_module._acquire_file_lock,
+        change_ledger_module._release_file_lock,
+    )
+    write = change_ledger_module._atomic_write
+    monkeypatch.setattr(
+        change_ledger_module,
+        "_acquire_file_lock",
+        lambda handle: (acquire(handle), held.__setitem__(0, True)),
+    )
+    monkeypatch.setattr(
+        change_ledger_module,
+        "_release_file_lock",
+        lambda handle: (held.__setitem__(0, False), release(handle)),
+    )
+    monkeypatch.setattr(
+        change_ledger_module,
+        "_atomic_write",
+        lambda path, *args, **kwargs: (
+            written.__setitem__(path.name, held[0]),
+            write(path, *args, **kwargs),
+        ),
+    )
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    _ledger(workspace, tmp_path / "external")
+
+    assert written == {"exclude": True, "attributes": True}

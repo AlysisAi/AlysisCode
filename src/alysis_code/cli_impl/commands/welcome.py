@@ -854,7 +854,7 @@ def _session_build_tools_kwargs(*, session: Any, mode: str) -> dict[str, Any]:
         "step_budget_runtime": getattr(session, "step_budget_runtime", None),
         "runtime_kind": getattr(session, "runtime_kind", "interactive_chat"),
         "mcp_manager": getattr(session, "mcp_manager", None),
-        # The host's actions, connected apps and plugins, GitHub and Google, as at creation.
+        # The host's actions, connected apps, plugins and skills, GitHub and Google, as at creation.
         **(getattr(session, "host_tool_inputs", None) or {}),
         "custom_tool_session_state": getattr(session, "custom_tool_session_state", None),
         "managed_browser_service": getattr(session, "managed_browser_service", None),

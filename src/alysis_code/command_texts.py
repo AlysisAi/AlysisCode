@@ -8,17 +8,49 @@ from __future__ import annotations
 
 import re
 from itertools import product
+from math import prod
 
 from .shell_command_lexer import ShellDialect
 from .windows_command_policy import command_name
 
 #: Stand for the braces of ``{a,b}`` and ``${name}``, which the lexer would take for a group.
 OPEN, CLOSE = "\ue000", "\ue001"
-_BRACES = re.compile(r"\{[^\s{}'\"`;&|<>(),.]{0,200}(?:,|\.\.)[^\s{}'\"`;&|<>()]{0,2000}\}")
+_NEXT = "\ue002"  # the comma between two items of ``{a,b}``, unlike one in quotes
 _NAMED = re.compile(r"\$\{\w+\}")
 _HERE = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\?([^\s;&|<>()'\"]+))")
 _SHELLS = {"sh", "bash", "dash", "zsh"}
 _WRITERS = {"cat", "tee"}
+#: Programs that only look at, copy or move a file they are given, and never run it.
+_ONLY_LOOK = {
+    "cat",
+    "cmp",
+    "cp",
+    "diff",
+    "echo",
+    "file",
+    "grep",
+    "head",
+    "less",
+    "ls",
+    "md5sum",
+    "more",
+    "mv",
+    "printf",
+    "readlink",
+    "realpath",
+    "rg",
+    "sha1sum",
+    "sha256sum",
+    "shasum",
+    "stat",
+    "tail",
+    "touch",
+    "wc",
+}
+#: ``git`` steps that run no hook.
+_GIT_ONLY_LOOKS = {"add", "blame", "diff", "grep", "log", "ls-files", "show", "status"}
+#: Programs that run a file they find on their own, without being given its name.
+_FIND_THEIR_FILE = {"gmake", "just", "make"}
 # PowerShell takes typographic quotes for plain ones.
 _SAME_QUOTES = {'"': '"\u201c\u201d\u201e', "'": "'\u2018\u2019\u201a\u201b"}
 _PLAIN_QUOTE = {sign: plain for plain, signs in _SAME_QUOTES.items() for sign in signs}
@@ -42,18 +74,76 @@ def commands_only(text: str, dialect: ShellDialect) -> tuple[str, str]:
 def spelled_out(word: str) -> list[str] | None:
     """The words that ``x{a,b}`` stands for; ``None`` for a range such as ``{1..9}``."""
 
-    parts = _MARKED.split(word)
-    if len(parts) == 1:
-        return [word]
-    if any("," not in inside for inside in parts[1::2]):
-        return None
-    choices = [part.split(",") if at % 2 else [part] for at, part in enumerate(parts)]
-    size = 1
-    for choice in choices:
-        size *= len(choice)
-        if size > 1_000:
-            return None
-    return ["".join(picked) for picked in product(*choices)]
+    words = [word]
+    while any(OPEN in each for each in words):  # a list can stand in another one
+        meant: dict[str, None] = {}
+        for each in words:
+            parts = _MARKED.split(each)
+            if any(_NEXT not in inside for inside in parts[1::2]):
+                return None
+            choices = [part.split(_NEXT) if at % 2 else [part] for at, part in enumerate(parts)]
+            if len(meant) + prod(map(len, choices)) > 1_000:
+                return None
+            meant.update(dict.fromkeys(map("".join, product(*choices))))
+        words = list(meant)
+    return words
+
+
+def _list_ends(text: str, start: int) -> tuple[dict[int, int], int]:
+    """Where each list such as ``{a,b}`` in the word at ``start`` begins and ends, and the word.
+
+    In a shell a group's brace stands apart from its words, and a list's never does.
+    """
+
+    ends: dict[int, int] = {}
+    begun: list[tuple[int, bool]] = []  # each brace still open, and whether it is a list
+    quote = ""
+    at = start
+    while at < len(text):
+        char = text[at]
+        if char == "\\" and quote != "'":
+            at += 2
+            continue
+        if quote:
+            quote = "" if char == quote else quote
+        elif char in "'\"":
+            quote = char
+        elif char in " \t\n;&|<>()`":
+            break
+        elif char == "{":
+            begun.append((at, False))
+        elif char == "}" and begun:
+            begin, several = begun.pop()
+            if several:
+                ends[begin] = at + 1
+        elif begun and (char == "," or text.startswith("..", at)):
+            begun[-1] = (begun[-1][0], True)
+        at += 1
+    return ends, at
+
+
+def _marked_list(text: str) -> str:
+    """A list ``{a,b}`` with its own braces and commas marked, unlike those in quotes."""
+
+    marks = {"{": OPEN, "}": CLOSE, ",": _NEXT}
+    out: list[str] = []
+    quote = ""
+    at = 0
+    while at < len(text):
+        char = text[at]
+        if char == "\\" and quote != "'":
+            out.append(text[at : at + 2])
+            at += 2
+            continue
+        if quote:
+            quote = "" if char == quote else quote
+        elif char in "'\"":
+            quote = char
+        else:
+            char = marks.get(char, char)
+        out.append(char)
+        at += 1
+    return "".join(out)
 
 
 class _Quotes:
@@ -101,12 +191,16 @@ def _posix(text: str) -> tuple[str, str]:
     # before it, whether its text is filled in, and the command it goes to.
     waiting: list[tuple[str, bool, bool, str]] = []
     unread = ""
+    lists: dict[int, int] = {}  # where a list in braces starts and ends, in the text up to
+    looked_to = 0
     at = 0
     while at < len(text):
         char = text[at]
         if char == "`" and quotes.open != "'" and (end := text.find("`", at + 1)) > 0:
-            unread += f"\n{text[at + 1 : end]}"  # a command inside another one
-            out.append(text[at : end + 1])
+            inside = text[at + 1 : end]
+            unread += f"\n{inside}"  # a command inside another one
+            # What it gives is part of one word, whatever stands in it.
+            out.append(f"`{inside if inside.isalpha() else ''}`")
             at = end + 1
             continue
         if quotes.open:
@@ -142,12 +236,13 @@ def _posix(text: str) -> tuple[str, str]:
             at += 1
             for name, tabs, filled_in, before in waiting:
                 body, at = _here_document(text, at, name, tabs)
-                command = before + row[len(before) :] if row.startswith(before) else before
+                rest = row[len(before) :] if row.startswith(before) else ""
+                command = before + rest
                 if _runs(before):
                     inner, left = _posix(body)
                     out += ["\n(\n", inner, "\n)"]
                     unread += f"\n{left}"
-                elif not _is_only_written(command, text[at:]):
+                elif not _is_only_written(command, f"{rest}\n{text[at:]}"):
                     unread += f"\n{body}"
                 elif filled_in:
                     inside = re.findall(r"\$\(([^)]*)|`([^`]*)", body)
@@ -166,10 +261,17 @@ def _posix(text: str) -> tuple[str, str]:
             waiting.append((name, bool(here.group(1)), filled_in, "".join(out[step:])))
             at = here.end()
             continue
-        elif braces := _NAMED.match(text, at) or _BRACES.match(text, at):
-            out.append(braces.group().replace("{", OPEN).replace("}", CLOSE))
-            at = braces.end()
+        elif named := _NAMED.match(text, at):
+            out.append(named.group().replace("{", OPEN).replace("}", CLOSE))
+            at = named.end()
             continue
+        elif char == "{":
+            if at >= looked_to:
+                lists, looked_to = _list_ends(text, at)
+            if at in lists:
+                out.append(_marked_list(text[at : lists[at]]))
+                at = lists[at]
+                continue
         elif char in "\n;&|()":
             if char in "()":
                 char = quotes.bracket(char)
@@ -187,23 +289,47 @@ def _runs(command: str) -> bool:
 
 
 def _is_only_written(command: str, later: str) -> bool:
-    """Whether a here-document's text just goes to a file that nothing later in the line runs.
+    """Whether a here-document's text just goes to a file that nothing after it may run.
 
-    Text that is piped on, or handed to a program that isn't known, may be run."""
+    ``later`` is the rest of the document's own line, then everything after the document. Text
+    that is piped on, or handed to a program that isn't known, may be run."""
     words = command.split()
     if not words or command_name(words[0]) not in _WRITERS or "|" in command:
         return False
-    files = re.findall(r">>?\s*([^\s;&|<>()]+)", command)
+    files = [name.strip("'\"") for name in re.findall(r">>?\s*([^\s;&|<>()]+)", command)]
     if command_name(words[0]) == "tee":
-        files += [word for word in words[1:] if not word.startswith(("-", ">", "<"))]
-    names = [re.split(r"[\\/]", name.strip("'\""))[-1] for name in files]
-    return bool(names) and not any(_runs_file(name, later) for name in names if name)
+        files += [word.strip("'\"") for word in words[1:] if not word.startswith(("-", ">", "<"))]
+    names = {re.split(r"[\\/]", name)[-1] for name in files} - {""}
+    hook = any("hooks" in re.split(r"[\\/]", name)[:-1] for name in files)
+    return bool(names) and not any(_may_run(step, names, hook) for step in _steps(later))
 
 
-def _runs_file(name: str, text: str) -> bool:
-    started = r"(?:^|[;&|(])\s*(?:(?:sudo|nohup|\.)\s+)*[\w./~-]*"
-    handed = r"\b(?:sh|bash|dash|zsh|ksh|fish|source|chmod)\b[^\n;&|]*"
-    return bool(re.search(rf"(?:{started}|{handed}){re.escape(name)}", text, re.MULTILINE))
+def _steps(text: str) -> list[list[str]]:
+    """The words of each command in ``text``, without its redirections and the variables set in front."""
+
+    steps = []
+    for step in re.split(r"[\n;&|()]", text):
+        words = re.sub(r"\d*[<>]+\s*[^\s;&|<>()]*", " ", step).split()
+        while words and re.match(r"^[A-Za-z_]\w*=", words[0]):
+            words = words[1:]
+        if words:
+            steps.append(words)
+    return steps
+
+
+def _may_run(words: list[str], names: set[str], hook: bool) -> bool:
+    """Whether a command may run a file just written: it names it, or finds it on its own.
+
+    Anything in front of the file counts: ``env``, ``timeout 60``, ``sudo -u ana``, ``bash``."""
+
+    program = command_name(words[0])
+    if program == "git" and len(words) > 1 and words[1] in _GIT_ONLY_LOOKS:
+        return False
+    if program in _FIND_THEIR_FILE or (program == "git" and hook):
+        return True
+    if program in _ONLY_LOOK:
+        return False
+    return any(re.split(r"[\\/]", word.strip("'\""))[-1] in names for word in words)
 
 
 def _ends(text: str, here: re.Match[str]) -> bool:

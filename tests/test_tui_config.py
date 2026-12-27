@@ -11,11 +11,11 @@ from __future__ import annotations
 
 import os
 import threading
-import time
 from pathlib import Path
 from typing import Any
 
 import pytest
+from _live_tui_helpers import STATE_TIMEOUT, LiveTui, run_live_tui
 
 from alysis_code import account_login, alysis_cloud
 from alysis_code.cli_impl.tui import config_flow as flow_mod
@@ -1698,41 +1698,6 @@ def _run_headless(keys: str, **kwargs: Any):
         return run_tui(state, owl_color=False, input=pipe, output=DummyOutput(), **kwargs)
 
 
-def _run_live_headless(feed: Any, **kwargs: Any):
-    from prompt_toolkit.input import create_pipe_input
-    from prompt_toolkit.output import DummyOutput
-
-    from alysis_code.cli_impl.tui import run_tui
-    from alysis_code.cli_impl.tui.state import TuiState
-
-    with create_pipe_input() as pipe:
-        feed_errors: list[BaseException] = []
-
-        def run_feed() -> None:
-            try:
-                feed(pipe)
-            except BaseException as exc:  # noqa: BLE001 - report feeder failures
-                feed_errors.append(exc)
-                pipe.send_text("\x03")
-                time.sleep(0.05)
-                pipe.send_text("\x03")
-
-        feeder = threading.Thread(target=run_feed, daemon=True)
-        feeder.start()
-        result = run_tui(
-            TuiState(model_name="m", username="t"),
-            owl_color=False,
-            input=pipe,
-            output=DummyOutput(),
-            **kwargs,
-        )
-        feeder.join(timeout=2)
-
-    assert not feeder.is_alive()
-    assert feed_errors == []
-    return result
-
-
 def test_headless_config_opens_overlay_not_routed_to_runner():
     # Bare /config is intercepted natively: it opens the overlay (the factory is
     # invoked) instead of being echoed as a user line or routed to the runner.
@@ -1815,18 +1780,18 @@ def test_headless_connected_subscription_saves_and_reloads_before_chat(
             return "exit", "", None, None
         return "run", "", text, {}
 
-    def feed(pipe):
-        assert opened.wait(timeout=5)
-        pipe.send_text(save_keys)
+    def feed(tui):
+        assert opened.wait(timeout=STATE_TIMEOUT)
+        tui.send_text(save_keys)
         if not configured:
             # Pick the subscription model, then its high reasoning effort.
-            pipe.send_text("13")
-        assert reloaded.wait(timeout=5)
-        pipe.send_text("hello\r")
-        assert worked.wait(timeout=5)
-        pipe.send_text("/exit\r")
+            tui.send_text("13")
+        assert reloaded.wait(timeout=STATE_TIMEOUT)
+        tui.send_text("hello\r")
+        assert worked.wait(timeout=STATE_TIMEOUT)
+        tui.send_text("/exit\r")
 
-    result, _transcript = _run_live_headless(
+    result, _transcript = run_live_tui(
         feed,
         config_flow_factory=factory,
         open_config_on_start=True,
@@ -1898,7 +1863,7 @@ def test_config_overlays_open_immediately_during_a_turn(command: str, factory_na
         def run_turn(self, text: str, *, cancellation_token: Any = None) -> int:
             _ = text, cancellation_token
             started.set()
-            assert release.wait(timeout=3)
+            assert release.wait(timeout=STATE_TIMEOUT)
             return 0
 
     def factory() -> ConfigFlow:
@@ -1912,19 +1877,19 @@ def test_config_overlays_open_immediately_during_a_turn(command: str, factory_na
             return "exit", "", None, None
         return "run", "", stripped, {}
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("work\r")
-        assert started.wait(timeout=2)
-        pipe.send_text(command + "\r")
-        assert opened.wait(timeout=2)
-        pipe.send_text("q")
-        time.sleep(0.05)
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("work\r")
+        assert started.wait(timeout=STATE_TIMEOUT)
+        tui.send_text(command + "\r")
+        assert opened.wait(timeout=STATE_TIMEOUT)
+        tui.send_text("q")
+        tui.wait_until_keys_handled()
         release.set()
-        time.sleep(0.1)
-        pipe.send_text("/exit\r")
+        tui.wait_for_turns(1)
+        tui.send_text("/exit\r")
 
     kwargs = {factory_name: factory}
-    (result, transcript) = _run_live_headless(
+    (result, transcript) = run_live_tui(
         feed,
         session_builder=BlockingSession,
         command_runner=runner,
@@ -1953,7 +1918,7 @@ def test_mid_turn_config_saves_coalesce_reload_before_queued_turn() -> None:
             events.append(f"turn:{text}")
             if text == "work":
                 started.set()
-                assert release.wait(timeout=3)
+                assert release.wait(timeout=STATE_TIMEOUT)
             elif text == "queued":
                 queued_started.set()
             return 0
@@ -1988,24 +1953,24 @@ def test_mid_turn_config_saves_coalesce_reload_before_queued_turn() -> None:
             return "exit", "", None, None
         return "run", "", stripped, {}
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("work\r")
-        assert started.wait(timeout=2)
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("work\r")
+        assert started.wait(timeout=STATE_TIMEOUT)
         for index in range(2):
-            pipe.send_text("/config\r")
-            assert opened[index].wait(timeout=2)
-            pipe.send_text("s")
-            assert saved[index].wait(timeout=2)
-            time.sleep(0.05)
+            tui.send_text("/config\r")
+            assert opened[index].wait(timeout=STATE_TIMEOUT)
+            tui.send_text("s")
+            assert saved[index].wait(timeout=STATE_TIMEOUT)
+            tui.wait_until_keys_handled()
             assert reload_calls["n"] == 0
-        pipe.send_text("queued\x11")
-        time.sleep(0.05)
+        tui.send_text("queued\x11")
+        tui.wait_until_keys_handled()
         release.set()
-        assert queued_started.wait(timeout=2)
-        time.sleep(0.1)
-        pipe.send_text("/exit\r")
+        assert queued_started.wait(timeout=STATE_TIMEOUT)
+        tui.wait_for_turns(2)
+        tui.send_text("/exit\r")
 
-    result, transcript = _run_live_headless(
+    result, transcript = run_live_tui(
         feed,
         session_builder=BlockingSession,
         command_runner=runner,
@@ -2041,7 +2006,7 @@ def test_mid_turn_config_reload_and_command_keep_submission_order(
             events.append(f"turn:{text}")
             if text == "work":
                 started.set()
-                assert release.wait(timeout=3)
+                assert release.wait(timeout=STATE_TIMEOUT)
             elif text == "queued":
                 queued_started.set()
             return 0
@@ -2072,30 +2037,29 @@ def test_mid_turn_config_reload_and_command_keep_submission_order(
             return "handled", "model applied", None, None
         return "run", "", stripped, {}
 
-    def save_config(pipe: Any) -> None:
-        pipe.send_text("/config\r")
-        assert opened.wait(timeout=2)
-        pipe.send_text("s")
-        assert saved.wait(timeout=2)
-        time.sleep(0.05)
+    def save_config(tui: LiveTui) -> None:
+        tui.send_text("/config\r")
+        assert opened.wait(timeout=STATE_TIMEOUT)
+        tui.send_text("s")
+        assert saved.wait(timeout=STATE_TIMEOUT)
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("work\r")
-        assert started.wait(timeout=2)
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("work\r")
+        assert started.wait(timeout=STATE_TIMEOUT)
         if save_before_command:
-            save_config(pipe)
-            pipe.send_text("/model staged-model\r")
+            save_config(tui)
+            tui.send_text("/model staged-model\r")
         else:
-            pipe.send_text("/model staged-model\r")
-            save_config(pipe)
-        pipe.send_text("queued\x11")
-        time.sleep(0.05)
+            tui.send_text("/model staged-model\r")
+            save_config(tui)
+        tui.send_text("queued\x11")
+        tui.wait_until_keys_handled()
         release.set()
-        assert queued_started.wait(timeout=2)
-        time.sleep(0.1)
-        pipe.send_text("/exit\r")
+        assert queued_started.wait(timeout=STATE_TIMEOUT)
+        tui.wait_for_turns(2)
+        tui.send_text("/exit\r")
 
-    result, _transcript = _run_live_headless(
+    result, _transcript = run_live_tui(
         feed,
         session_builder=BlockingSession,
         command_runner=runner,
@@ -2128,7 +2092,7 @@ def test_restart_outcome_discards_queued_turn_without_starting_it() -> None:
             _ = cancellation_token
             calls.append(text)
             started.set()
-            assert release.wait(timeout=3)
+            assert release.wait(timeout=STATE_TIMEOUT)
             return 0
 
     class SignalingFlow(ConfigFlow):
@@ -2152,18 +2116,18 @@ def test_restart_outcome_discards_queued_turn_without_starting_it() -> None:
         stripped = text.strip()
         return "run", "", stripped, {}
 
-    def feed(pipe: Any) -> None:
-        pipe.send_text("work\r")
-        assert started.wait(timeout=2)
-        pipe.send_text("/config\r")
-        assert opened.wait(timeout=2)
-        pipe.send_text("s")
-        assert saved.wait(timeout=2)
-        pipe.send_text("must not start\x11")
-        time.sleep(0.05)
+    def feed(tui: LiveTui) -> None:
+        tui.send_text("work\r")
+        assert started.wait(timeout=STATE_TIMEOUT)
+        tui.send_text("/config\r")
+        assert opened.wait(timeout=STATE_TIMEOUT)
+        tui.send_text("s")
+        assert saved.wait(timeout=STATE_TIMEOUT)
+        tui.send_text("must not start\x11")
+        tui.wait_until_keys_handled()
         release.set()
 
-    (result, transcript) = _run_live_headless(
+    (result, transcript) = run_live_tui(
         feed,
         session_builder=BlockingSession,
         command_runner=runner,

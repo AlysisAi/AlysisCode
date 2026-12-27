@@ -300,7 +300,7 @@ def test_default_owl_discovers_optional_tools_and_keeps_team_actions_up_front():
     before = dict(tools)
     report = install_tool_discovery(tools, compact_owl_catalog=True)
     assert report == [
-        {"server": "agents", "tools": 47, "up_front": 15},
+        {"server": "agents", "tools": 47, "up_front": 16},
         {"server": "data", "tools": 5, "up_front": 5},
     ]
     assert all(tools[name] is tool for name, tool in before.items())

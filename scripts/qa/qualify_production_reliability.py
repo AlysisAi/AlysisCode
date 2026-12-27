@@ -25,6 +25,9 @@ ROOT = Path(__file__).resolve().parents[2]
 # Aggregate orchestration headroom for the complete ordered source selection.
 # Individual startup, action and cancellation deadlines remain inside its tests.
 SOURCE_RELIABILITY_TIMEOUT_SECONDS = 1800
+# pytest ends with the failing test's traceback and name, so the end of a log names the cause.
+FAILURE_TAIL_LINES = 150
+FAILURE_TAIL_CHARACTERS = 20_000
 RELIABILITY_TESTS = (
     "test_objective_removed.py",
     "test_task_evidence_lifecycle.py",
@@ -177,6 +180,25 @@ def _stop_owned_tree(process: subprocess.Popen[Any]) -> None:
     psutil.wait_procs([*children, parent], timeout=5)
 
 
+def _show_failure(name: str, log: Path) -> None:
+    """Print the end of a failed stage's log: the job's own output outlives its evidence.
+
+    That output can be public, so it goes through the same redaction as Alysis Code's logs.
+    """
+    try:
+        from alysis_code.logging_redaction import redact_log_text
+
+        text = redact_log_text(log.read_text(encoding="utf-8", errors="replace"))
+    except (ImportError, OSError) as exc:
+        print(f"The end of {log.name} can't be shown: {type(exc).__name__}", flush=True)
+        return
+    lines = text[-FAILURE_TAIL_CHARACTERS:].splitlines()[-FAILURE_TAIL_LINES:]
+    # The marker keeps a CI service from reading a log line as one of its own commands.
+    shown = "\n".join([f"End of {log.name} ({name} failed):", *(f"| {line}" for line in lines)])
+    encoding = sys.stdout.encoding or "utf-8"
+    print(shown.encode(encoding, "replace").decode(encoding), flush=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path)
@@ -266,7 +288,9 @@ def main(argv: list[str] | None = None) -> int:
         manifest.pop("active_stage", None)
         save()
         if returncode or timed_out:
-            raise RuntimeError(f"{name} failed; see {log}")
+            _show_failure(name, log)
+            reason = f"timed out after {timeout:g} s" if timed_out else f"exit code {returncode}"
+            raise RuntimeError(f"{name} failed ({reason}); see {log}")
 
     try:
         if args.windows_managed_install and os.name != "nt":
@@ -396,6 +420,7 @@ def main(argv: list[str] | None = None) -> int:
     except (Exception, KeyboardInterrupt) as exc:
         manifest["status"] = "failed"
         manifest["error"] = f"{type(exc).__name__}: {exc}"
+        print(manifest["error"], flush=True)
     finally:
         manifest["finished_at"] = datetime.now(timezone.utc).isoformat()
         save()

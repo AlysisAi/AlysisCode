@@ -7,6 +7,16 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, TypeAlias
 
+from ..command_redaction import (
+    COMMAND_APPROVAL_KINDS,
+    COMMAND_FIELDS,
+    CommandShell,
+    HiddenCommand,
+    SecretPattern,
+    hide_in_command,
+)
+from ..unicode_text import well_formed_json
+
 PROTOCOL_VERSION = "1"
 EXPLICIT_SKILL_INVOCATION = {"version": 1, "field": "skill", "scope": "turn"}
 MAX_REQUEST_BYTES = 1024 * 1024
@@ -23,8 +33,16 @@ _GENERIC_SECRET_PATTERNS = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"),
     re.compile(r"\b[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\b"),
 )
+# A name is read once, from the start of its run of name signs to its last secret word and on to the
+# end of the run. Trying every place of a long run again took time that grew with the square of its
+# length.
 _SECRET_ASSIGNMENT_PATTERN = re.compile(
-    r"(?i)\b([A-Z0-9_.-]*(?:api[_-]?key|token|secret|password|credential)[A-Z0-9_.-]*\s*[:=]\s*)([^\s,;&]+)"
+    r"(?i)(?<![A-Z0-9_.-])((?>[A-Z0-9_.-]*(?:api[_-]?key|token|secret|password|credential)"
+    r"[A-Z0-9_.-]*)\s*[:=]\s*)([^\s,;&]+)"
+)
+# In a text that went through here before, what stands behind a hidden value is no part of it.
+_HIDDEN_ASSIGNMENT_PATTERN = re.compile(
+    _SECRET_ASSIGNMENT_PATTERN.pattern.replace("([^\\s,;&]+)", "(<redacted>|[^\\s,;&]+)")
 )
 _AUTHORIZATION_VALUE_PATTERN = re.compile(
     r"(?i)(authorization\s*[:=]\s*)(?:bearer\s+)?[A-Za-z0-9._~+/=-]{8,}"
@@ -32,6 +50,9 @@ _AUTHORIZATION_VALUE_PATTERN = re.compile(
 _BEARER_TOKEN_PATTERN = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}")
 _URL_USERINFO_PATTERN = re.compile(
     r"(?i)\b((?:git\+)?https?://)([^/@\s]+)@([A-Za-z0-9.-]+(?::\d+)?)"
+)
+_HIDDEN_URL_USERINFO_PATTERN = re.compile(
+    _URL_USERINFO_PATTERN.pattern.replace("([^/@", "((?!<redacted>)[^/@")
 )
 _PRIVATE_KEY_BLOCK_PATTERNS = (
     re.compile(
@@ -42,6 +63,26 @@ _PRIVATE_KEY_BLOCK_PATTERNS = (
         r"^PuTTY-User-Key-File-\d+:[^\r\n]*.*?^Private-MAC:[^\r\n]*",
         re.IGNORECASE | re.DOTALL | re.MULTILINE,
     ),
+)
+# The same secrets in a command, where the shell says what belongs to a value.
+# Only where a value begins is asked of this one: read to its end, a long command with many names
+# of secrets in one word would be read once for each of them.
+_ASSIGNMENT_START_PATTERN = re.compile(
+    _SECRET_ASSIGNMENT_PATTERN.pattern.replace("([^\\s,;&]+)", "([^\\s,;&])")
+)
+_COMMAND_PATTERNS = (
+    SecretPattern(
+        re.compile(
+            _AUTHORIZATION_VALUE_PATTERN.pattern.replace(
+                "[A-Za-z0-9._~+/=-]{8,}", "([A-Za-z0-9._~+/=-]{8,})"
+            )
+        ),
+        2,
+    ),
+    SecretPattern(re.compile(r"(?i)\bbearer\s+([A-Za-z0-9._~+/=-]{8,})"), 1),
+    SecretPattern(_ASSIGNMENT_START_PATTERN, 2, open=True),
+    SecretPattern(_URL_USERINFO_PATTERN, 2, address=True),
+    *(SecretPattern(pattern) for pattern in _GENERIC_SECRET_PATTERNS),
 )
 
 
@@ -75,6 +116,12 @@ REDACTED_VALUE = "<redacted>"
 REDACTED_PRIVATE_KEY = "<redacted-private-key>"
 
 
+def redact_private_keys(text: str) -> str:
+    for pattern in _PRIVATE_KEY_BLOCK_PATTERNS:
+        text = pattern.sub(REDACTED_PRIVATE_KEY, text)
+    return text
+
+
 def secret_text_redactor(*, extra_secrets: tuple[str, ...] = ()) -> Callable[[str], str]:
     """Hide secrets in many texts of one payload. The environment is read here, once: reading it
     for each text costs more than most answers."""
@@ -86,10 +133,14 @@ def secret_text_redactor(*, extra_secrets: tuple[str, ...] = ()) -> Callable[[st
             redacted = redacted.replace(secret, REDACTED_VALUE)
         redacted = _AUTHORIZATION_VALUE_PATTERN.sub(rf"\1{REDACTED_VALUE}", redacted)
         redacted = _BEARER_TOKEN_PATTERN.sub(f"Bearer {REDACTED_VALUE}", redacted)
-        redacted = _SECRET_ASSIGNMENT_PATTERN.sub(rf"\1{REDACTED_VALUE}", redacted)
-        redacted = _URL_USERINFO_PATTERN.sub(rf"\1{REDACTED_VALUE}@\3", redacted)
-        for pattern in _PRIVATE_KEY_BLOCK_PATTERNS:
-            redacted = pattern.sub(REDACTED_PRIVATE_KEY, redacted)
+        again = REDACTED_VALUE in text
+        redacted = (_HIDDEN_ASSIGNMENT_PATTERN if again else _SECRET_ASSIGNMENT_PATTERN).sub(
+            rf"\1{REDACTED_VALUE}", redacted
+        )
+        redacted = (_HIDDEN_URL_USERINFO_PATTERN if again else _URL_USERINFO_PATTERN).sub(
+            rf"\1{REDACTED_VALUE}@\3", redacted
+        )
+        redacted = redact_private_keys(redacted)
         for pattern in _GENERIC_SECRET_PATTERNS:
             redacted = pattern.sub(REDACTED_VALUE, redacted)
         return redacted
@@ -97,13 +148,50 @@ def secret_text_redactor(*, extra_secrets: tuple[str, ...] = ()) -> Callable[[st
     return _redact_text
 
 
+def command_redactor(
+    *, extra_secrets: tuple[str, ...] = (), shell: CommandShell | None = None
+) -> Callable[[str], HiddenCommand]:
+    """Hide secrets in commands, and never what else a command runs."""
+    secrets = tuple(secret for secret in (*_env_secret_values(), *extra_secrets) if secret)
+
+    def _known(text: str) -> str:
+        for secret in secrets:
+            text = text.replace(secret, REDACTED_VALUE)
+        return text
+
+    return lambda text: hide_in_command(
+        text,
+        _COMMAND_PATTERNS,
+        known=_known,
+        key_blocks=_PRIVATE_KEY_BLOCK_PATTERNS,
+        mark=REDACTED_VALUE,
+        key_mark=REDACTED_PRIVATE_KEY,
+        shell=shell,
+    )
+
+
+def hide_in_command_preview(preview: str, *, shell: CommandShell | None = None) -> HiddenCommand:
+    """The preview of a request to run commands: the commands, or JSON with them in it."""
+    if preview.lstrip().startswith("{"):
+        try:
+            fields = json.loads(preview)
+        except ValueError:
+            fields = None
+        if isinstance(fields, dict):
+            return HiddenCommand(json.dumps(redact_secrets(fields), ensure_ascii=False))
+    return command_redactor(shell=shell)(preview)
+
+
 def redact_secrets(value: Any, *, extra_secrets: tuple[str, ...] = ()) -> Any:
     _redact_text = secret_text_redactor(extra_secrets=extra_secrets)
+    _redact_command = command_redactor(extra_secrets=extra_secrets)
 
     def _walk(item: Any, *, key_hint: str = "") -> Any:
         if isinstance(item, str):
             if _SECRET_KEY_PATTERN.search(key_hint):
                 return REDACTED_VALUE if item else item
+            if key_hint in COMMAND_FIELDS:
+                return _redact_command(item).text
             return _redact_text(item)
         if isinstance(item, list):
             return [_walk(child, key_hint=key_hint) for child in item]
@@ -111,10 +199,16 @@ def redact_secrets(value: Any, *, extra_secrets: tuple[str, ...] = ()) -> Any:
             return [_walk(child, key_hint=key_hint) for child in item]
         if isinstance(item, dict):
             out: dict[str, Any] = {}
+            asks_for = item.get("approval_kind")
+            of_command = isinstance(asks_for, str) and asks_for in COMMAND_APPROVAL_KINDS
             for key, child in item.items():
                 key_text = str(key)
                 if _SECRET_KEY_PATTERN.search(key_text) and isinstance(child, str):
                     out[key_text] = REDACTED_VALUE if child not in (None, "") else child
+                elif of_command and key_text in ("preview", "prompt_text"):
+                    out[key_text] = (
+                        hide_in_command_preview(child).text if isinstance(child, str) else child
+                    )
                 else:
                     out[key_text] = _walk(child, key_hint=key_text)
             return out
@@ -137,7 +231,9 @@ def parse_request_line(line: str) -> ProtocolRequest:
     except (ValueError, TypeError, RecursionError, HostActionError):
         raise ProtocolError("invalid_params", "Invalid GitHub repository policy frame.") from None
     try:
-        payload = json.loads(raw)
+        # A host cuts long text by UTF-16 units, so it can end in half an emoji, which no file,
+        # database or provider takes.
+        payload = well_formed_json(json.loads(raw))
     except json.JSONDecodeError as e:
         raise ProtocolError("malformed_json", "Request is not valid JSON.") from e
     if not isinstance(payload, dict):

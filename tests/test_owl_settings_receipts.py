@@ -5,7 +5,13 @@ from __future__ import annotations
 import pytest
 
 from alysis_code.person_request import own_computer_grant
-from tests.test_owl_email_receipts import GRANT, _mail_tool, _receipts, _turn_end
+from tests.test_owl_email_receipts import (
+    GRANT,
+    HOST_STARTED,
+    _mail_tool,
+    _receipts,
+    _turn_end,
+)
 
 RECEIPT = {"owlHostAction": {"kind": "settingsStep"}}
 CHANGES = [
@@ -21,7 +27,9 @@ def _settings(structured, **where):
 
 @pytest.mark.parametrize("arguments", CHANGES)
 def test_the_hosts_receipt_confirms_a_change(tmp_path, arguments):
-    assert _receipts(tmp_path, _settings(RECEIPT, up_front=False), arguments) == ["settingsStep"]
+    for grant in (GRANT, HOST_STARTED):
+        changed = _settings(RECEIPT, up_front=False)
+        assert _receipts(tmp_path, changed, arguments, grant=grant) == ["settingsStep"]
 
 
 @pytest.mark.parametrize("action", ["find", "get", "places", "theme", "theme_history"])

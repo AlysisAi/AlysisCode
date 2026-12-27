@@ -671,3 +671,72 @@ def test_lr49_person_cards_ignore_old_scope_and_allow_rules(approval_bridge, kin
         assert decision.allow and not decision.allow_for_session
     assert len(prompts) == 2
     assert all(not p["allow_for_session_supported"] for p in prompts)
+
+
+def test_an_answer_for_this_chat_holds_in_the_folder_it_was_given_for(
+    approval_bridge, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A command allowed in one folder ran in the next one without a question."""
+    from rich.console import Console
+
+    from alysis_code.agent_loop import build_tools
+    from alysis_code.sandbox_runner import HostShellRunner
+    from alysis_code.session_store import SessionStore
+    from alysis_code.surface.noop_surface import NoopSurface
+
+    # As in a sandbox: what the command does elsewhere is no question here.
+    monkeypatch.setattr(
+        "alysis_code.command_review_rules.github_write_reason", lambda *_a, **_k: None
+    )
+    bridge, session, _ = approval_bridge
+    asked: list[str] = []
+
+    class Surface(NoopSurface):
+        host_managed_approvals = True
+
+        def standing_approval(self, request):
+            return bridge._standing_approval(session, request)
+
+        def request_approval(self, request):
+            def respond(event):
+                payload = getattr(event, "payload", {})
+                if payload.get("kind") == "approval":
+                    asked.append(Path(request.metadata["cwd"]).name)
+                    bridge._resolve_approval(
+                        session=session,
+                        approval_id=payload["approval_id"],
+                        allow=True,
+                        allow_for_session=True,
+                        response_bindings=payload,
+                        request_id="decision",
+                    )
+
+            return bridge._request_approval(session, request, respond)
+
+    def shell(root: Path):
+        for folder in ("web", "server"):
+            (root / folder).mkdir(parents=True)
+        return build_tools(
+            root=root,
+            console=Console(file=io.StringIO()),
+            surface=Surface(),
+            store=SessionStore(
+                enabled=False,
+                sessions_dir=tmp_path / "sessions",
+                session_id="for-this-chat",
+                cwd=os.fspath(root),
+                repo_root=os.fspath(root),
+            ),
+            mode="review",
+            yes=False,
+            non_interactive=False,
+            shell_runner=HostShellRunner(),
+        )["shell_run"]
+
+    project = shell(session.root)
+    for folder in ("web", "web", "server", "server", "web"):
+        project.run({"cmd": "mkdir made", "cwd": folder})
+    assert asked == ["web", "server"]
+    # A helper's own copy of the project is no other folder, as for files.
+    shell(tmp_path / "copy").run({"cmd": "mkdir made", "cwd": "web"})
+    assert asked == ["web", "server"]

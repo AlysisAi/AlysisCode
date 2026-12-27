@@ -130,6 +130,7 @@ class OwlFileTools:
         self.approve: Callable[[ApprovalRequest], ApprovalDecision] | None = None
         self.can_write: Callable[[], bool] = lambda: True
         self.inputs: dict[str, str | None] = {}
+        self.given_names: dict[str, str] = {}
         self.verification_failures: dict[str, str] = {}
         self.images: dict[str, tuple[Path, str, int]] = {}
         #: The pictures the person already has a card of, by output path: the card's receipt.
@@ -146,17 +147,21 @@ class OwlFileTools:
         for item in attachments[:8]:
             if not isinstance(item, dict):
                 continue
+            given = item.get("name")
+            if not isinstance(given, str) or not given.lower().endswith(".csv"):
+                continue
             try:
-                name = safe_name(item.get("name"))
+                name = safe_name(given)
             except OutputError:
-                continue
-            if not name.lower().endswith(".csv"):
-                continue
-            uploads.append((name, item.get("text")))
+                # The person's name for their file can't be a name of ours (too long, a quote in it, digits
+                # that pass for a card number). The file is still theirs to read: it gets a plain name here,
+                # and the name they gave it finds it as well.
+                name = f"attached-{len(uploads) + 1}.csv"
+            uploads.append((name, item.get("text"), given))
         remaining = INPUT_BYTES
-        occupied = {name.casefold() for name, _ in uploads}
+        occupied = {name.casefold() for name, *_ in uploads}
         seen: set[str] = set()
-        for name, content in uploads:
+        for name, content, given in uploads:
             label = name
             folded = name.casefold()
             if folded in seen:
@@ -176,10 +181,13 @@ class OwlFileTools:
             else:
                 self.inputs[label] = content
                 remaining -= size
+            if given != name:
+                self.given_names.setdefault(given, label)
 
     def clear(self) -> None:
         self.owl_id = None
         self.inputs.clear()
+        self.given_names.clear()
         self.images.clear()
         self.shown.clear()
         self.verification_failures.clear()
@@ -194,7 +202,7 @@ class OwlFileTools:
         )
 
     def _csv(self, name: str) -> tuple[list[str], list[list[str]]]:
-        text = self.inputs.get(name)
+        text = self.inputs.get(self.given_names.get(name, name))
         if not text:
             raise OutputError(
                 "I couldn't read that CSV. Please attach another copy as a UTF-8 CSV."
@@ -419,6 +427,10 @@ class OwlFileTools:
             }
             if charts := _chart_count(args):
                 result["charts"] = charts
+            if receipt["name"] != name:
+                # Said to the owl alone. The card shows the name the file got, and the owl's answer
+                # says why in the person's language.
+                result["note"] = f"Saved as {receipt['name']} because {name} already exists."
             return {**result, "_owl_artifact": receipt}
         return {
             "error": reason,

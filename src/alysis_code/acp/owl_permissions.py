@@ -22,6 +22,8 @@ from .owl_turn import _public_text
 ENGINE_STEPS = "alysis"
 _MAX_NAME_CHARS = 120
 _ADDRESS_FIELDS = ("to", "cc", "bcc")
+#: What stands between two addresses of one entry. An address is what is left with an "@" inside it.
+_BETWEEN = re.compile(r"""[\s<>,;:"()\[\]]+""")
 #: What the engine knows an app's step can do that no standing choice covers.
 _ASKS_ALWAYS = frozenset({"security", "purchase"})
 
@@ -39,15 +41,32 @@ def _identifier(value: Any) -> str:
 
 
 def addresses(arguments: dict[str, Any]) -> list[str]:
-    """Everyone a call writes to, in one spelling per address."""
+    """Everyone a call writes to, in one spelling per address.
+
+    The mail reader gives nobody for an entry it finds odd ("a@x.org <b@y.org>"), while the program
+    that sends may well read someone in it. So every address an entry shows counts, and an entry with
+    more in it than can be told apart counts whole, as somebody nobody has chosen. Nobody is left out
+    for a sign that doesn't show: without its people a message would look like one that goes to none.
+    """
     found: dict[str, None] = {}
     for field in _ADDRESS_FIELDS:
         value = arguments.get(field)
         values = value if isinstance(value, list) else [value]
-        for _, address in getaddresses([item for item in values if isinstance(item, str)]):
-            address = _identifier(unicodedata.normalize("NFC", address.strip()).casefold())
-            if "@" in address:
-                found[address] = None
+        for item in values:
+            if not isinstance(item, str):
+                continue
+            shown = [part for part in _BETWEEN.split(item) if "@" in part[1:-1]]
+            people = [address for _, address in getaddresses([item])] + shown
+            if item.count("@") > len(shown):
+                people.append("".join(item.split()))
+            for address in people:
+                address = "".join(
+                    sign
+                    for sign in unicodedata.normalize("NFC", address).casefold()
+                    if not sign.isspace() and unicodedata.category(sign) not in ("Cc", "Cf")
+                ).strip("'")
+                if "@" in address:
+                    found[address] = None
     return list(found)
 
 

@@ -1,6 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
+import shlex
+import subprocess
+import sys
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -16,7 +21,7 @@ from .models import (
     HookEventName,
     canonicalize_hook_event_name,
 )
-from .trust import is_project_hooks_config_trusted, load_trust_state
+from .trust import is_hooks_source_trusted, load_trust_state
 
 
 def _hooks_config_dir() -> Path:
@@ -38,9 +43,17 @@ def project_local_hooks_config_path(workspace_root: Path) -> Path:
     return workspace_root.resolve() / ".alysis" / "hooks.local.json"
 
 
-def _read_json_object(path: Path) -> dict[str, Any]:
+def hooks_trust_command(*, workspace_root: Path, config_path: Path) -> str:
+    """The command that trusts this project hooks file, as the person can paste it."""
+    command = ["alysis", "hooks", "trust", "--path", os.fspath(workspace_root)]
+    if config_path == project_local_hooks_config_path(workspace_root):
+        command += ["--layer", "local"]
+    return subprocess.list2cmdline(command) if sys.platform == "win32" else shlex.join(command)
+
+
+def _read_json_object(path: Path, content: bytes | None = None) -> dict[str, Any]:
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads((path.read_bytes() if content is None else content).decode("utf-8-sig"))
     except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise ConfigError(f"Failed to read hooks config: {path}") from exc
     if not isinstance(raw, dict):
@@ -59,8 +72,8 @@ def _format_validation_error(path: Path, exc: ValidationError) -> ConfigError:
     return ConfigError(f"Invalid hooks config:\n{joined}")
 
 
-def _load_hook_config_file(path: Path) -> HookConfigFile:
-    raw = _read_json_object(path)
+def _load_hook_config_file(path: Path, content: bytes | None = None) -> HookConfigFile:
+    raw = _read_json_object(path, content)
     try:
         return HookConfigFile.model_validate(raw)
     except ValidationError as exc:
@@ -184,16 +197,26 @@ def load_resolved_hooks_config(workspace_root: Path) -> ResolvedHookConfig:
     for path, source_scope in candidate_paths:
         if not path.exists():
             continue
-        trusted = source_scope != "project" or is_project_hooks_config_trusted(
-            workspace_root=workspace_root,
-            config_path=path,
-            state=trust_state,
+        # What is checked is what runs: a project's file is read once, so it can't change in between.
+        content: bytes | None = None
+        if source_scope != "user" and path.is_file():
+            with suppress(OSError):
+                content = path.read_bytes()
+        trusted = source_scope == "user" or (
+            content is not None
+            and is_hooks_source_trusted(
+                source_scope=source_scope,
+                workspace_root=workspace_root,
+                config_path=path,
+                state=trust_state,
+                content=content,
+            )
         )
         loaded_paths.append(path)
         if not trusted:
             untrusted_project_paths.append(path)
             continue
-        config_file = _load_hook_config_file(path)
+        config_file = _load_hook_config_file(path, content)
         resolved = _resolve_groups_for_file(
             config_file=config_file,
             source_path=path,
@@ -217,6 +240,7 @@ def load_resolved_hooks_config(workspace_root: Path) -> ResolvedHookConfig:
 __all__ = [
     "ResolvedHookConfig",
     "ResolvedHookMatcherGroup",
+    "hooks_trust_command",
     "load_hook_config_file",
     "load_resolved_hooks_config",
     "project_hooks_config_path",

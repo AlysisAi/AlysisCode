@@ -29,6 +29,11 @@ RESULT_UNFOLLOWED = (
     "Your reply was not shown yet. It says this turn produced a result, and no step in this turn "
     "produced one. Reply again."
 )
+# An owl's reply is shown once it is finished, and only the last one: no part of a cut-off reply is.
+CUT_REPLY_UNSEEN = (
+    "Your unfinished response was not shown and will not be. The person sees only your next "
+    "answer, so write the whole answer again, shorter, from its beginning, not only the rest."
+)
 
 
 def message_tool(surface: Any) -> ToolDef:

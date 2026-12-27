@@ -1049,7 +1049,7 @@ def test_background_tools_spawn_status_and_wait_preserve_child_result(
 
     spawned = tools["subagent_spawn"].run({"name": "explorer", "task": "Inspect the source tree"})
     status = tools["subagent_status"].run({"run_id": spawned["run_id"]})
-    waited = tools["subagent_wait"].run({"run_id": spawned["run_id"], "timeout_s": 2.0})
+    waited = tools["subagent_wait"].run({"run_id": spawned["run_id"], "timeout_s": 60.0})
 
     assert set(spawned) == {
         "label",

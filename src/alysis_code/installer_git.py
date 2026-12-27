@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 
 from .command_text import command_text
+from .host_programs import host_program
 
 
 def run_installer_git(args: list[str], *, cwd: Path | None) -> subprocess.CompletedProcess[str]:
@@ -57,7 +58,7 @@ def run_installer_git(args: list[str], *, cwd: Path | None) -> subprocess.Comple
             GIT_CONFIG_VALUE_2="true",
         )
         return subprocess.run(
-            args,
+            [host_program(args[0]), *args[1:]],
             cwd=os.fspath(cwd) if cwd is not None else None,
             env=env,
             stdin=subprocess.DEVNULL,

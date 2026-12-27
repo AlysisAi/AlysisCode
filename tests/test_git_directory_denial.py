@@ -4,7 +4,9 @@ import subprocess
 
 import pytest
 
+from alysis_code import bounded_capture
 from alysis_code.git_safe import build_git_cmd
+from alysis_code.host_programs import host_program
 from alysis_code.tools import git
 
 
@@ -27,12 +29,14 @@ def test_directory_denial_is_actionable_without_retry(tmp_path, monkeypatch, mes
 
     monkeypatch.setattr(git.subprocess, "run", denied)
     with pytest.raises(git.GitError, match="git_directory_access_denied") as caught:
-        git._run_git(tmp_path, ["status"], input_s="synthetic patch" if binary_stdin else None)
+        git._run_git(
+            tmp_path, ["rev-parse", "HEAD"], input_s="synthetic patch" if binary_stdin else None
+        )
     assert "shell_run using the configured approval policy" in str(caught.value)
     assert message.strip() in str(caught.value)
     assert len(calls) == 1
-    assert calls[0][0] == build_git_cmd(tmp_path, ["--no-pager", "status"])
-    assert calls[0][0][:3] == ["git", "-C", str(tmp_path)]
+    assert calls[0][0] == build_git_cmd(tmp_path, ["--no-pager", "rev-parse", "HEAD"])
+    assert calls[0][0][:3] == [host_program("git"), "-C", str(tmp_path)]
     assert calls[0][1]["cwd"] == str(tmp_path)
     assert calls[0][1]["env"]["GIT_TERMINAL_PROMPT"] == "0"
 
@@ -53,6 +57,17 @@ def test_filter_inspection_preserves_the_directory_denial(tmp_path, monkeypatch)
     assert "config" in calls[0]
 
 
+def test_denial_while_asking_for_the_filters_is_the_same_denial(tmp_path, monkeypatch):
+    def denied(argv, **_kwargs):
+        return subprocess.CompletedProcess(
+            argv, 128, b"", b"fatal: cannot change to 'C:\\synthetic': Permission denied\n"
+        )
+
+    monkeypatch.setattr(bounded_capture, "run_capture", denied)
+    with pytest.raises(git.GitError, match="git_directory_access_denied"):
+        git._run_git(tmp_path, ["status"])
+
+
 @pytest.mark.parametrize(
     "code,message",
     [
@@ -66,4 +81,4 @@ def test_filter_inspection_preserves_the_directory_denial(tmp_path, monkeypatch)
 def test_other_results_are_not_reclassified(tmp_path, monkeypatch, code, message):
     result = subprocess.CompletedProcess([], code, "preserved output", message)
     monkeypatch.setattr(git.subprocess, "run", lambda *_a, **_kw: result)
-    assert git._run_git(tmp_path, ["status"]) is result
+    assert git._run_git(tmp_path, ["rev-parse", "HEAD"]) is result

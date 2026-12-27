@@ -53,7 +53,57 @@ def test_the_prompt_says_the_session_runs_no_commands_here() -> None:
     from alysis_code.agent.prompt_context import _shell_execution_context_line
 
     line = _shell_execution_context_line(None, mode="auto", local_commands=False)
-    assert line == "shell_run: disabled in this session."
+    assert line.startswith("shell_run: not offered")
+    # Only this workspace has no shell. A computer of the owl's own keeps its command tool, and a
+    # session without one (a background task, an owl with no computer) isn't told that it has it.
+    assert "A computer of your own is apart from it" in line
+    assert "if you have a tool that runs commands there, it works" in line
+
+
+def _repo_summary_of(root: Path, *, local_commands: bool) -> str:
+    from alysis_code.agent.prompt_context import prepare_session_prompt_context
+    from alysis_code.config import AppConfig
+
+    context = prepare_session_prompt_context(
+        cfg=AppConfig(model="test-model", skills_enabled=False, web_search_mode="off"),
+        root=root,
+        mode="review",
+        yes=False,
+        non_interactive=False,
+        verification_enabled=False,
+        local_commands=local_commands,
+    )
+    texts = [str(message["content"]) for message in context.messages if message["role"] == "user"]
+    (summary,) = [text for text in texts if text.startswith("Repo summary")]
+    return summary
+
+
+def test_an_empty_folder_of_an_owls_session_says_nothing_of_its_own_files(tmp_path: Path) -> None:
+    # An owl read "no top-level files found" and told its person that it had no files, though
+    # they were on its own computer.
+    summary = _repo_summary_of(tmp_path, local_commands=False)
+    assert "no top-level files" not in summary
+    assert "this session's own folder is empty" in summary
+    assert "files on a computer of your own" in summary
+    assert _repo_summary_of(tmp_path, local_commands=True) == (
+        "Repo summary: (no top-level files found)\n"
+    )
+    # What is in the folder is still listed.
+    (tmp_path / "ημερολόγιο.csv").write_text("a,b\n", encoding="utf-8")
+    assert "- ημερολόγιο.csv" in _repo_summary_of(tmp_path, local_commands=False)
+
+
+def test_an_owl_reads_where_its_files_are_and_that_commands_reach_them() -> None:
+    import json
+
+    from alysis_code.owl_computer.mcp_server import Server
+
+    out = io.StringIO()
+    Server(client=None, out=out).handle(
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+    )
+    told = json.loads(out.getvalue())["result"]["instructions"]
+    assert "Its files are in /workspace, where commands list, read and change them" in told
 
 
 def test_a_mode_switch_keeps_local_commands_off(tmp_path: Path) -> None:

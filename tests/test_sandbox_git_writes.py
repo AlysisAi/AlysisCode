@@ -24,6 +24,7 @@ from alysis_code.config import AppConfig
 from alysis_code.sandbox_runner import (
     BwrapShellRunner,
     _build_bwrap_argv,
+    _sanitized_env,
     is_safe_repo_meta_git_command,
 )
 from alysis_code.sandbox_settings import resolve_shell_sandbox_settings
@@ -235,3 +236,43 @@ def test_real_bwrap_commit_succeeds_and_amend_stays_blocked(tmp_path: Path) -> N
     )
     assert amend.returncode != 0
     assert "Read-only file system" in (amend.stderr or "") + (amend.stdout or "")
+
+
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="bubblewrap unavailable")
+@pytest.mark.parametrize("clear_env", [True, False])
+def test_a_sandboxed_commit_leaves_no_upkeep_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clear_env: bool
+) -> None:
+    """Git's upkeep outlives the commit, is killed with the sandbox and leaves its lock."""
+    # Only the person's own setting: the suite's own switch would hide what the sandbox does.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.abbrev")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "13")
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+    for key, value in (("user.name", "t"), ("user.email", "t@t"), ("maintenance.auto", "true")):
+        subprocess.run(["git", "config", key, value], cwd=tmp_path, check=True)
+    runner = BwrapShellRunner(clear_env=clear_env, protect_repo_meta=False)
+
+    def run(cmd: str) -> subprocess.CompletedProcess[str]:
+        done = runner.run(root=tmp_path, cwd=tmp_path, cmd=cmd, timeout_s=30)
+        assert done.returncode == 0, done.stderr
+        return done
+
+    commit = run("GIT_TRACE=1 git commit --allow-empty -m first")
+    assert "built-in: git commit" in commit.stderr
+    assert "git maintenance run" not in commit.stderr and "git gc" not in commit.stderr
+    # What the person set in the environment still counts where the command gets it.
+    assert len(run("git rev-parse --short HEAD").stdout.strip()) == (7 if clear_env else 13)
+
+
+@pytest.mark.parametrize("clear_env", [True, False])
+def test_every_sandbox_environment_switches_git_upkeep_off(monkeypatch, clear_env) -> None:
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "maintenance.auto")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "true")
+    env = _sanitized_env(clear_env=clear_env)
+    config = {
+        env[f"GIT_CONFIG_KEY_{index}"]: env[f"GIT_CONFIG_VALUE_{index}"]
+        for index in range(int(env["GIT_CONFIG_COUNT"]))
+    }
+    assert config == {"gc.auto": "0", "maintenance.auto": "false"}

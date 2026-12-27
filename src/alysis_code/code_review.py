@@ -731,18 +731,18 @@ class CodeReviewEngine:
         return read_untracked_patch(self.workspace, repo_path, limits=self.limits)
 
     def _run_git(self, args: list[str], *, stdout_limit: int) -> _GitOutput:
-        cmd = build_git_cmd(
-            self.workspace,
-            args,
-            extra_config={
-                "core.quotepath": "false",
-                "color.ui": "false",
-                "core.fsmonitor": "false",
-                "core.untrackedCache": "false",
-                "pager.diff": "false",
-            },
-        )
         try:
+            cmd = build_git_cmd(
+                self.workspace,
+                args,
+                extra_config={
+                    "core.quotepath": "false",
+                    "color.ui": "false",
+                    "core.fsmonitor": "false",
+                    "core.untrackedCache": "false",
+                    "pager.diff": "false",
+                },
+            )
             process = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,

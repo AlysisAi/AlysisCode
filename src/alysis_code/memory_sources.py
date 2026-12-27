@@ -39,7 +39,9 @@ def _encoded(value):
 
 
 def _digest(value):
-    return hashlib.sha256(_encoded(value).encode()).hexdigest()
+    # A message can hold half a character: a file name in an older encoding, or an emoji a
+    # provider cut in two.
+    return hashlib.sha256(_encoded(value).encode(errors="surrogatepass")).hexdigest()
 
 
 class PreparedInputs(list):

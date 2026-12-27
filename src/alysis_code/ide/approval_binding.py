@@ -254,6 +254,21 @@ def approval_file_paths(files: Any, *, project_root: str | Path) -> list[str]:
     return list(dict.fromkeys(paths))
 
 
+def approval_file_names(paths: Any, *, project_root: str | Path) -> list[str]:
+    """The files of :func:`approval_file_paths` as a person knows them, in their order.
+
+    A file in the project goes by its name there, any other by its full path.
+    """
+
+    root = Path(_canonical_path(project_root, base=None))
+    return [
+        path.relative_to(root).as_posix()
+        if path != root and path.is_relative_to(root)
+        else os.fspath(path)
+        for path in map(Path, paths)
+    ]
+
+
 def _canonical_path(value: Any, *, base: str | None) -> str:
     text = _normalized_text(value)
     candidate = Path(text)

@@ -13,6 +13,7 @@ from alysis_code.git_safe import (
     git_hooks_enabled,
     resolve_disabled_hooks_dir,
 )
+from alysis_code.host_programs import host_program
 
 
 def test_git_hooks_enabled_truthy_values() -> None:
@@ -49,7 +50,7 @@ def test_build_git_cmd_adds_hooks_path_by_default(tmp_path: Path) -> None:
         ["status"],
         env={"ALYSIS_GIT_HOOKS_PATH": str(hooks_dir)},
     )
-    assert cmd[:3] == ["git", "-C", str(tmp_path)]
+    assert cmd[:3] == [host_program("git"), "-C", str(tmp_path)]
     assert "-c" in cmd
     assert f"core.hooksPath={hooks_dir}" in cmd
 
@@ -120,12 +121,12 @@ def test_filter_guard_uses_effective_config_sources(tmp_path: Path, source: str)
 
     assert result.returncode != 0
     assert not marker.exists()
-    # Control: this is an actual external command and Git would execute it under
-    # the same configuration without the guard.
+    # Without the guard Git runs the person's own filter; one that the repository's
+    # configuration brings along stays off.
     subprocess.run(
         build_git_cmd(root, args, env=env, extra_config=extra_config), env=env, capture_output=True
     )
-    assert marker.exists()
+    assert marker.exists() is (source != "include")
 
 
 def test_filter_guard_respects_an_explicitly_disabled_command(tmp_path: Path) -> None:

@@ -8,9 +8,10 @@ import pytest
 from alysis_code.acp.owl_activity import OwlActivity, Worker
 from alysis_code.acp.owl_turn import OwlTurnStream
 from alysis_code.acp.updates import SessionUpdates
+from alysis_code.agent.owl_messages import CUT_REPLY_UNSEEN
 from alysis_code.agent.owl_outcome_check import RESULT_CHECK_INSTRUCTIONS
 from alysis_code.agent.tool_definition import ToolDef
-from alysis_code.llm.types import LLMResponse, ToolCall
+from alysis_code.llm.types import LLMOutputLimitError, LLMResponse, ToolCall
 from tests.test_acp_agent import _delegate, _owl_events, _owl_prompt, _voice_session
 from tests.test_acp_agent import host_for as _host_fixture
 from tests.test_acp_resume_continuity import _offline as _offline
@@ -104,6 +105,37 @@ def test_direct_answer_follows_only_public_progress(workspace, monkeypatch, flow
             for u in host.updates(sid)
             if u["sessionUpdate"] == "agent_message_chunk"
         ] == [answer]
+
+
+@pytest.mark.parametrize("lookup_first", [False, True])
+def test_a_reply_cut_off_by_its_length_limit_is_not_shown_as_its_second_half(
+    workspace, monkeypatch, lookup_first
+):
+    """The owl is told that its first half reached nobody, so it doesn't go on from there."""
+    first, rest = "Το μουσείο ανοίγει στις 9", " και κλείνει στις 5. Τη Δευτέρα είναι κλειστό."
+    whole = "Ανοιχτό 9 με 5, κλειστό τη Δευτέρα."
+    asked = []
+
+    class Model(_Model):
+        def chat(self, *, messages, **kwargs):
+            asked.append(repr(messages))
+            if lookup_first and len(asked) == 1:
+                return LLMResponse("", [ToolCall("find", "web_search", {"query": "ώρες"})], {})
+            if len(asked) == 1 + lookup_first:
+                raise LLMOutputLimitError(LLMResponse(first, [], {}))
+            return LLMResponse(whole if CUT_REPLY_UNSEEN in asked[-1] else rest, [], {})
+
+    with closing(_Engine(workspace, monkeypatch, Model(whole))) as host:
+        sid, session = _open(host)
+        session.tools["web_search"] = ToolDef(
+            "web_search", "Search.", {"type": "object"}, lambda _: {"results": ["9-5"]}
+        )
+        host.call("session/prompt", _owl_prompt(sid, "direct", "Πότε ανοίγει το μουσείο;"))
+        events = _owl_events(host, sid)
+        assert _terminal(host, sid)["type"] == "turn.done"
+        assert [e["text"] for e in events if e["type"] == "message.delta"][-1:] == [whole]
+        assert first not in repr(events)
+        assert len(asked) == 2 + lookup_first
 
 
 @pytest.mark.parametrize("background", [False, True])

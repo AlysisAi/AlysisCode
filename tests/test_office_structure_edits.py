@@ -7,6 +7,7 @@ import io
 import re
 import sys
 import zipfile
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -575,6 +576,54 @@ def test_a_sheet_said_to_reach_excels_last_row_can_still_be_read(tmp_path: Path)
     assert result["sheets"][0]["name"] == "Πωλήσεις"
 
 
+@pytest.mark.parametrize("in_place", [True, False])
+def test_a_workbook_with_a_sheet_for_each_day_can_be_read_and_edited(
+    tmp_path: Path, in_place
+) -> None:
+    source = tmp_path / "Στιγμές.xlsx"
+    book = Workbook()
+    book.security = None
+    book.active.title = "1"
+    for day in range(1, 32):
+        sheet = book.active if day == 1 else book.create_sheet(str(day))
+        sheet.append(["Ώρες", day])
+        if in_place:
+            sheet.auto_filter.ref = "A1:B1"
+    book.save(source)
+    before = sheets.inspect(source)
+    assert [sheet["name"] for sheet in before["sheets"]] == [str(day) for day in range(1, 32)]
+    spec = {
+        "expected_source_sha256": before["source_sha256"],
+        "changes": [{"sheet": "31", "cell": "B1", "value": 8}],
+    }
+    sheets.edit(source, spec, tmp_path / "new.xlsx", tmp_path)
+    saved = load_workbook(tmp_path / "new.xlsx")
+    assert [sheet["B1"].value for sheet in saved] == [*range(1, 31), 8]
+
+
+def test_a_workbook_with_a_table_for_each_customer_can_be_read_and_edited(tmp_path: Path) -> None:
+    # Each table is two more parts of the file, so this has far more of them than sheets.
+    source = tmp_path / "Kunden.xlsx"
+    book = Workbook()
+    book.security = None
+    for number in range(1, 201):
+        sheet = book.active if number == 1 else book.create_sheet()
+        sheet.title = f"Kunde {number}"
+        sheet.append(["Datum", "Stunden"])
+        sheet.append(["2026-01-05", number])
+        sheet.add_table(Table(displayName=f"Kunde{number}", ref="A1:B2"))
+    book.save(source)
+    before = sheets.inspect(source)
+    assert before["sheet_count"] == 200 and before["editable"]
+    spec = {
+        "expected_source_sha256": before["source_sha256"],
+        "changes": [{"sheet": "Kunde 200", "cell": "B2", "value": 8}],
+    }
+    sheets.edit(source, spec, tmp_path / "new.xlsx", tmp_path)
+    saved = load_workbook(tmp_path / "new.xlsx")
+    assert [sheet["B2"].value for sheet in saved] == [*range(1, 200), 8]
+
+
 def test_word_text_beside_links_bookmarks_and_tabs_can_be_replaced(tmp_path: Path) -> None:
     document = Document()
     paragraph = document.add_paragraph()
@@ -696,7 +745,7 @@ def test_cells_and_rows_added_between_others_are_saved_in_order(tmp_path: Path) 
 
 
 @pytest.mark.parametrize("in_place", [True, False])
-@pytest.mark.parametrize("case", ["joins", "totals_row", "occupied_row", "gap"])
+@pytest.mark.parametrize("case", ["joins", "totals_row", "occupied_row", "gap", "merged_row"])
 def test_a_row_written_directly_below_a_table_joins_it(tmp_path: Path, in_place, case) -> None:
     source = tmp_path / "a.xlsx"
     book = Workbook()
@@ -711,6 +760,8 @@ def test_a_row_written_directly_below_a_table_joins_it(tmp_path: Path, in_place,
         table.totalsRowCount = 1
     if case == "occupied_row":
         sheet["B4"] = "σημείωση"
+    if case == "merged_row":
+        sheet.merge_cells("A4:B4")  # An empty line for a note; a table can't hold merged cells.
     sheet.add_table(table)
     book.save(source)
     first = 5 if case == "gap" else 4
@@ -1282,3 +1333,254 @@ def test_an_empty_text_is_a_result_and_not_a_missing_one(tmp_path: Path) -> None
     )
     with pytest.raises(ValueError, match="without a saved result"):
         cell_reading.copied_rows(data, "A1:C1")
+
+
+def _workbook_edit(source: Path, changes: list[dict], output: str = "new.xlsx") -> dict:
+    """An edit as an agent makes it."""
+    import json
+
+    from alysis_code.office.operations import run_operation
+
+    spec = {
+        "expected_source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+        "changes": changes,
+    }
+    source.with_name("spec.json").write_text(json.dumps(spec), encoding="utf-8")
+    return run_operation(
+        source.parent,
+        {"action": "edit", "source": source.name, "spec": "spec.json", "output": output},
+        read_guard=lambda _path: None,
+        write_guard=lambda _path: None,
+    )
+
+
+@pytest.mark.parametrize("in_place", [True, False])
+def test_a_date_written_over_other_text_in_a_date_column_is_a_date(
+    tmp_path: Path, in_place, monkeypatch
+) -> None:
+    monkeypatch.setenv("ALYSIS_OFFICE_SOFFICE", str(tmp_path / "missing"))
+    source = tmp_path / "Termine.xlsx"
+    book = Workbook()
+    book.security = None
+    sheet = book.active
+    sheet.title = "Termine"
+    # A real date, a note in its place, a date as text of an import, empty text, and ISO text.
+    for text in ("Liefertermin", datetime(2026, 3, 1), "offen", "31.03.2026", "", "2026-03-31"):
+        sheet.append([text])
+        sheet.cell(sheet.max_row, 1).number_format = "dd.mm.yyyy"
+    if in_place:
+        sheet.auto_filter.ref = "A1:A6"
+    book.save(source)
+    rows = range(3, 7)
+    written = [{"sheet": "Termine", "cell": f"A{row}", "value": f"2026-04-0{row}"} for row in rows]
+    result = _workbook_edit(source, written)
+    assert ("cells_in_place" == result["details"].get("edit_profile")) is in_place
+    saved = load_workbook(tmp_path / "new.xlsx").active
+    assert [saved[f"A{row}"].value for row in (3, 4, 5)] == [
+        datetime(2026, 4, 3),
+        datetime(2026, 4, 4),
+        datetime(2026, 4, 5),
+    ]
+    examples = result["details"]["revision_evidence"]["cell_edits"]["examples"]
+    assert [example["current"]["type"] for example in examples] == ["d", "d", "d", "s"]
+    # A column that keeps ISO dates as text goes on doing so, and that is said.
+    assert saved["A6"].value == "2026-04-06"
+    assert "Termine!A6 '2026-04-06'" in result["check_before_answering"][0]
+    # The look of a real date asks for one.
+    like = _workbook_edit(source, [{**written[3], "format_like": "A2"}], "like.xlsx")
+    assert load_workbook(tmp_path / "like.xlsx").active["A6"].value == datetime(2026, 4, 6)
+    assert "check_before_answering" not in like
+
+
+@pytest.mark.parametrize("in_place", [True, False])
+def test_what_leaves_out_a_new_row_is_pointed_out(tmp_path: Path, in_place, monkeypatch) -> None:
+    import xlsxwriter
+
+    monkeypatch.setenv("ALYSIS_OFFICE_SOFFICE", str(tmp_path / "missing"))
+    source = tmp_path / "Umsatz.xlsx"
+    data, other = "Umsatz '26", "Übersicht"
+    column = "'Umsatz ''26'!$B$2:$B$5"
+    with xlsxwriter.Workbook(source) as book:
+        sheet, summary = book.add_worksheet(data), book.add_worksheet(other)
+        sheet.write_row("A1", ["Monat", "Umsatz", "Kosten", "Gewinn", "Bisher"])
+        for row in range(2, 6):
+            sheet.write_row(row - 1, 0, [f"Monat {row}", row, 1])
+            sheet.write_formula(row - 1, 3, f"=B{row}-C{row}")
+            sheet.write_formula(row - 1, 4, f"=SUM(D$2:D{row})")
+        summary.write_formula("A1", f"=SUM({column})")
+        summary.write_formula("A2", "=SUM('Umsatz ''26'!B:B)")
+        summary.write_formula("A3", '=COUNTIF(A1:A2,"B2:B5")')
+        if in_place:
+            book.define_name("Umsätze", f"={column}")
+            sheet.autofilter("A1:E5")
+            sheet.data_validation(
+                "H1", {"validate": "list", "source": "=$A$2:$A$5", "input_title": "Monat"}
+            )
+            chart = book.add_chart({"type": "line"})
+            chart.add_series({"values": f"={column}"})
+            chart.set_title({"name": "Verlauf"})
+            summary.insert_chart("D2", chart)
+    row = [
+        {"sheet": data, "cell": "A6", "value": "Monat 6"},
+        {"sheet": data, "cell": "B6", "value": 6},
+        {"sheet": data, "cell": "C6", "value": 1},
+    ]
+    said = _workbook_edit(source, row, "row.xlsx")["check_before_answering"]
+    assert "D5 =B5-C5" in said[0] and "E5 =SUM(D$2:D5)" in said[0]
+    assert f"{other}!A1" in said[1] and "A2" not in said[1] and "A3" not in said[1]
+    if in_place:
+        assert "the name Umsätze" in said[2] and "_xlnm" not in said[2]
+        assert "drop-down list of Umsatz '26!H1" in said[2] and "chart Verlauf" in said[2]
+    assert len(said) == (3 if in_place else 2)
+    # A filled row leaves nothing to fill in, and changing a cell or adding totals adds no row.
+    filled = [
+        {"sheet": data, "cell": "D6", "formula": "=B6-C6"},
+        {"sheet": data, "cell": "E6", "formula": "=SUM(D$2:D6)"},
+    ]
+    said = _workbook_edit(source, [*row, *filled], "filled.xlsx")["check_before_answering"]
+    assert not any("D5 =" in item for item in said)
+    changed = _workbook_edit(source, [{"sheet": data, "cell": "B5", "value": 9}], "changed.xlsx")
+    totals = [
+        {"sheet": data, "cell": "A6", "value": "Summe"},
+        {"sheet": data, "range": "B6:D6", "formula": "=SUM(B2:B5)"},
+    ]
+    total = _workbook_edit(source, totals, "total.xlsx")
+    assert "check_before_answering" not in changed and "check_before_answering" not in total
+
+
+def test_a_subtotal_of_earlier_rows_is_not_asked_to_grow(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("ALYSIS_OFFICE_SOFFICE", str(tmp_path / "missing"))
+    source = tmp_path / "Jahr.xlsx"
+    book = Workbook()
+    book.security = None
+    for month in ("Jan", "Feb", "Mar"):
+        book.active.append([month, 1])
+    book.active.append(["Apr"])
+    book.active["D1"] = "=SUM(B1:B3)"  # The first quarter, which April is no part of.
+    book.save(source)
+    said = _workbook_edit(source, [{"sheet": "Sheet", "cell": "B4", "value": 2}])
+    assert "D1" in said["check_before_answering"][0]
+    assert "A subtotal of earlier rows" in said["check_before_answering"][0]
+
+
+def test_an_array_formula_that_leaves_out_a_new_row_is_named(tmp_path: Path, monkeypatch) -> None:
+    import xlsxwriter
+
+    monkeypatch.setenv("ALYSIS_OFFICE_SOFFICE", str(tmp_path / "missing"))
+    source = tmp_path / "Liste.xlsx"
+    with xlsxwriter.Workbook(source) as book:
+        sheet = book.add_worksheet("Liste")
+        sheet.write_column("A1", [3, 4, 5])
+        sheet.write_dynamic_array_formula("C1", "=SUM(FILTER(A1:A3,A1:A3>3))", None, 9)
+        sheet.write_array_formula("C2:C2", "{=SUM(A1:A9*2)}", None, 24)
+    said = _workbook_edit(source, [{"sheet": "Liste", "cell": "A4", "value": 6}])
+    assert "Liste!C1" in said["check_before_answering"][0]
+    assert "C2" not in said["check_before_answering"][0]
+
+
+@pytest.mark.parametrize("in_place", [True, False])
+def test_emptying_cells_below_a_list_adds_no_row(tmp_path: Path, in_place, monkeypatch) -> None:
+    monkeypatch.setenv("ALYSIS_OFFICE_SOFFICE", str(tmp_path / "missing"))
+    source = tmp_path / "Liste.xlsx"
+    book = Workbook()
+    book.security = None
+    sheet = book.active
+    for value in (3, 4, 5):
+        sheet.append([value])
+    sheet["C1"] = "=SUM(A1:A3)"
+    if in_place:
+        sheet.auto_filter.ref = "A1:A3"
+    book.save(source)
+    emptied = _workbook_edit(source, [{"sheet": "Sheet", "range": "A4:A9", "value": None}])
+    assert "check_before_answering" not in emptied
+
+
+def test_a_page_break_is_shown_and_does_not_go_unnoticed(tmp_path: Path) -> None:
+    source = tmp_path / "Bericht.docx"
+    document = Document()
+    document.add_paragraph("Titelseite")
+    document.add_page_break()
+    document.add_paragraph("")
+    document.add_paragraph("Zeile").add_run().add_break()
+    document.add_paragraph("Kapitel").paragraph_format.page_break_before = True
+    document.add_paragraph("Fazit").paragraph_format.page_break_before = False
+    document.save(source)
+    before = word.inspect(source)
+    broken = [item["locator"] for item in before["paragraphs"] if item.get("page_break")]
+    assert broken == ["paragraph:2", "paragraph:5"]
+    spec = {
+        "expected_source_sha256": before["source_sha256"],
+        "edits": [
+            {"remove": item["locator"], "expected_text_sha256": item["text_sha256"]}
+            for item in before["paragraphs"][1:4]
+        ],
+    }
+    result = word.edit(source, spec, tmp_path / "new.docx", tmp_path)
+    said = result["preservation"]["added_or_removed"]
+    assert ["page break" in line for line in said] == [True, False, False]
+
+
+def test_a_protected_form_takes_values_in_the_cells_left_open(tmp_path: Path, monkeypatch) -> None:
+    import xlsxwriter
+
+    monkeypatch.setenv("ALYSIS_OFFICE_SOFFICE", str(tmp_path / "missing"))
+    source = tmp_path / "Reisekosten.xlsx"
+    with xlsxwriter.Workbook(source) as book:
+        sheet = book.add_worksheet("Formular")
+        open_cell = book.add_format({"locked": False, "bg_color": "#FFFFCC"})
+        sheet.protect("made-up")
+        sheet.write_row("A1", ["Name", "Betrag"])
+        sheet.write_blank("B2", None, open_cell)
+        sheet.set_column("D:D", 12, open_cell)
+        sheet.write_formula("B9", "=B2*2")
+
+    def change(cell: str, **more) -> dict:
+        return {"sheet": "Formular", "cell": cell, "value": 12.5, **more}
+
+    _workbook_edit(source, [change("B2"), change("D5")])
+    saved = load_workbook(tmp_path / "new.xlsx")["Formular"]
+    assert (saved["B2"].value, saved["D5"].value, saved["B9"].value) == (12.5, 12.5, "=B2*2")
+    assert saved.protection.sheet and not saved["B2"].protection.locked
+    # What the owner locked stays locked, and so does the look of every cell.
+    for refused in (change("B9"), change("C2"), change("B2", format={"bold": True})):
+        with pytest.raises(ValueError, match="is locked"):
+            _workbook_edit(source, [refused], "refused.xlsx")
+    assert not (tmp_path / "refused.xlsx").exists()
+
+
+def test_a_slide_folded_up_in_the_outline_view_can_be_removed(tmp_path: Path) -> None:
+    deck = Presentation()
+    for title in ("Αρχή", "目次", "Ende"):
+        deck.slides.add_slide(deck.slide_layouts[5]).shapes.title.text = title
+    plain, source = tmp_path / "plain.pptx", tmp_path / "deck.pptx"
+    deck.save(str(plain))
+    # What PowerPoint saves when slides are folded up in its outline view.
+    office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    links = "".join(
+        f'<Relationship Id="rId{n}" Type="{office}/slide" Target="slides/slide{n}.xml"/>'
+        for n in (1, 2, 3)
+    )
+    folded = "".join(f'<p:sld r:id="rId{n}" collapse="1"/>' for n in (1, 2, 3))
+    with zipfile.ZipFile(plain) as old, zipfile.ZipFile(source, "w") as new:
+        for name in old.namelist():
+            if name != "ppt/viewProps.xml":
+                new.writestr(name, old.read(name))
+        new.writestr(
+            "ppt/viewProps.xml",
+            '<p:viewPr xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+            f'xmlns:r="{office}"><p:outlineViewPr><p:cViewPr><p:origin x="0" y="0"/></p:cViewPr>'
+            f"<p:sldLst>{folded}</p:sldLst></p:outlineViewPr></p:viewPr>",
+        )
+        new.writestr(
+            "ppt/_rels/viewProps.xml.rels",
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            f"{links}</Relationships>",
+        )
+    _edit(source, [{"remove_slide": 2}])
+    left = Presentation(str(tmp_path / "new.pptx"))
+    assert [slide.shapes.title.text for slide in left.slides] == ["Αρχή", "Ende"]
+    view = left.part.part_related_by(f"{office}/viewProps")
+    still_folded = [item.get(qn("r:id")) for item in etree.fromstring(view.blob).iter("{*}sld")]
+    assert still_folded == ["rId1", "rId3"]
+    assert [view.related_part(link).slide for link in still_folded] == list(left.slides)
+    assert sum("slides/slide" in name for name in _part_names(tmp_path / "new.pptx")) == 2

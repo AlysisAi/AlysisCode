@@ -4,6 +4,7 @@ import copy
 import ipaddress
 import json
 import re
+from bisect import bisect_left
 from collections.abc import Iterable
 from functools import lru_cache
 from typing import Any
@@ -25,6 +26,7 @@ _PROSE_URL_ENDS = "。、，；：？！｡､…،؛؟۔।॥“”„«»‹�
 _PROSE_URL_RE = re.compile(
     rf"https?://(?:(?![,;|]https?://)[^\s<>{{}}\"{_PROSE_URL_ENDS}])+", re.IGNORECASE
 )
+_HTTP_URL_START_RE = re.compile(r"\s*https?://", re.IGNORECASE)
 _PROSE_URL_REST_RE = re.compile(r"[^\s<>{}\"]{0,2000}")
 # The same at an address's end only: an apostrophe or middle dot can be part of a name. An
 # exclamation mark there is the address's own ("https://…/Yahoo!") unless it follows the host.
@@ -390,9 +392,8 @@ def _same_origin_bounded_derivative(source_url: str, requested_url: str) -> bool
     return False
 
 
-def _looks_like_http_url(text: str) -> bool:
-    lowered = str(text or "").strip().casefold()
-    return lowered.startswith("http://") or lowered.startswith("https://")
+def _looks_like_http_url(text: str, start: int = 0) -> bool:
+    return _HTTP_URL_START_RE.match(text, start) is not None
 
 
 def _strip_outer_markdown_url_wrappers(text: str) -> str:
@@ -482,6 +483,8 @@ def _markdown_link_label_start(text: str, *, close_bracket: int) -> int | None:
     depth = 0
     for index in range(close_bracket - 1, -1, -1):
         ch = text[index]
+        if ch == "\n":  # a label stays on its line
+            return None
         if ch == "]":
             depth += 1
             continue
@@ -490,8 +493,6 @@ def _markdown_link_label_start(text: str, *, close_bracket: int) -> int | None:
         if depth > 0:
             depth -= 1
             continue
-        if "\n" in text[index + 1 : close_bracket]:
-            return None
         return index
     return None
 
@@ -720,7 +721,7 @@ def _extract_markdown_autolink_web_urls(text: str) -> list[tuple[dict[str, str],
         if opener < 0:
             break
         url_start = opener + 1
-        if not _looks_like_http_url(text[url_start:]):
+        if not _looks_like_http_url(text, url_start):
             cursor = url_start
             continue
         candidate_end = text.find(">", url_start)
@@ -761,7 +762,7 @@ def _extract_markdown_link_web_urls(text: str) -> list[tuple[dict[str, str], tup
             raw = cleanup_structured_web_url_target(text[url_start:candidate_end])
         else:
             url_start = target_start
-            if not _looks_like_http_url(text[url_start:]):
+            if not _looks_like_http_url(text, url_start):
                 cursor = close_bracket + 2
                 continue
             candidate_end = _scan_public_web_url_candidate_end(text, start=url_start)
@@ -787,8 +788,20 @@ def _extract_markdown_link_web_urls(text: str) -> list[tuple[dict[str, str], tup
     return extracted
 
 
-def _span_overlaps(start: int, end: int, spans: list[tuple[int, int]]) -> bool:
-    return any(start < span_end and end > span_start for span_start, span_end in spans)
+def _joined_spans(spans: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+    """The spans in order, with those that overlap made one."""
+    joined: list[tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if joined and start < joined[-1][1]:
+            joined[-1] = (joined[-1][0], max(end, joined[-1][1]))
+        else:
+            joined.append((start, end))
+    return joined
+
+
+def _span_overlaps(start: int, end: int, joined: list[tuple[int, int]]) -> bool:
+    before_end = bisect_left(joined, (end,))
+    return before_end > 0 and joined[before_end - 1][1] > start
 
 
 def _expand_markdown_wrapped_url_candidate(
@@ -855,6 +868,7 @@ def _read_public_web_urls(text: Any) -> list[list[dict[str, str]]]:
         markdown_target_spans.append(span)
         candidates.append((span[0], entry))
 
+    markdown_target_spans = _joined_spans(markdown_target_spans)
     for match in _PROSE_URL_RE.finditer(body):
         if _span_overlaps(match.start(), match.end(), markdown_target_spans):
             continue

@@ -5,6 +5,7 @@ from time import sleep
 from typing import Any
 
 import pytest
+from _live_tui_helpers import STATE_TIMEOUT, run_live_tui
 
 from alysis_code.cli_impl.tui.subagent_panel import (
     ENTRY_BUFFER_CAP,
@@ -438,19 +439,10 @@ def test_alt_right_alt_left_cycle_and_escape_closes_panel(monkeypatch) -> None:
 
 
 def test_escape_closes_selected_child_without_interrupting_turn() -> None:
-    import threading
-    import time
-
-    from prompt_toolkit.input import create_pipe_input
-    from prompt_toolkit.output import DummyOutput
-
-    from alysis_code.cli_impl.tui.app import run_tui
-    from alysis_code.cli_impl.tui.state import TuiState
     from alysis_code.surface.types import SubagentStartEvent
 
     started = threading.Event()
     release = threading.Event()
-    finished = threading.Event()
     observed_cancelled: list[bool] = []
 
     class _Session:
@@ -466,35 +458,23 @@ def test_escape_closes_selected_child_without_interrupting_turn() -> None:
                 )
             )
             started.set()
-            release.wait(timeout=2.0)
+            assert release.wait(timeout=STATE_TIMEOUT)
             observed_cancelled.append(bool(cancellation_token.is_cancelled))
-            finished.set()
             return 0
 
-    with create_pipe_input() as pipe:
+    def feed(tui) -> None:
+        tui.send_text("go\r")
+        assert started.wait(timeout=STATE_TIMEOUT)
+        panel = tui.application.layout.container.content.children[2]
+        tui.send_text("\x1b[1;3C")
+        tui.wait_until(panel.filter, "the open subagent panel")
+        tui.send_text("\x1b")
+        tui.wait_until(lambda: not panel.filter(), "the closed subagent panel")
+        release.set()
+        tui.wait_for_turns(1)
+        tui.send_text("/exit\r")
 
-        def _send_keys() -> None:
-            pipe.send_text("go\r")
-            assert started.wait(timeout=2.0)
-            pipe.send_text("\x1b[1;3C")
-            time.sleep(0.05)
-            pipe.send_text("\x1b")
-            time.sleep(0.1)
-            release.set()
-            assert finished.wait(timeout=2.0)
-            time.sleep(0.05)
-            pipe.send_text("/exit\r")
-
-        sender = threading.Thread(target=_send_keys)
-        sender.start()
-        run_tui(
-            TuiState(),
-            owl_color=False,
-            input=pipe,
-            output=DummyOutput(),
-            session_builder=lambda surface: _Session(surface),
-        )
-        sender.join(timeout=2.0)
+    run_live_tui(feed, session_builder=_Session)
 
     assert observed_cancelled == [False]
 

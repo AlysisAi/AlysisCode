@@ -3,6 +3,8 @@
 from contextlib import closing
 from copy import deepcopy
 
+import pytest
+
 from alysis_code.agent.prompt_context import refresh_session_environment_context_message
 from alysis_code.agent.task_artifact_binding import TOOL_DESCRIPTION, TOOL_NAME, binding_parameters
 from tests.test_acp_agent import _owl_prompt
@@ -11,6 +13,8 @@ from tests.test_acp_resume_continuity import _offline as _offline
 from tests.test_acp_session_load import _Engine, _Model
 from tests.test_acp_session_load import workspace as workspace
 from tests.test_ide_stdio_bridge import _wait_for_job_workers
+
+pytestmark = pytest.mark.usefixtures("empty_home")
 
 
 def owned(host):
@@ -56,6 +60,9 @@ def test_owl_declaration_details_follow_the_offer_without_changing_tools(workspa
             assert offered == tools
             guidance = "\n".join(m["content"] for m in messages if m["role"] == "system")
             assert guidance.count(TOOL_DESCRIPTION) == detailed
+            # An action whose card was denied or ran out stops there, but the person may ask again.
+            assert "After a denied or expired approval, stop that action" in guidance
+            assert "asks for it again in a later message, that is a new request" in guidance
         session = host.agent._bridge._sessions[sid].agent_session
         assert TOOL_DESCRIPTION not in str(session.messages)
 
@@ -72,7 +79,10 @@ def test_disabled_shell_has_no_command_grant_instructions_on_refresh(workspace, 
                 for m in session.messages
                 if str(m.get("content")).startswith("<environment_context>")
             ]
-            assert "shell_run: disabled in this session." in environment
+            # It has a computer of its own, with a command tool: nothing here may sound as if that
+            # was off, or the owl says that it can't open its files.
+            assert "if you have a tool that runs commands there, it works" in environment
+            assert "disabled" not in environment and "\nshell: " not in environment
             assert "permissions.git_metadata=true" not in environment
             assert "deny_write_prefixes" in environment and ".git" in environment
             assert "credentials" in environment and "denial" in environment

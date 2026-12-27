@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 
 from .command_text import command_text
 from .config import ConfigError
+from .git_safe import NO_GIT_UPKEEP, with_git_config
 
 REMOTE_VERBS = frozenset({"clone", "fetch", "pull", "push", "ls-remote"})
 
@@ -50,6 +51,7 @@ class GithubCredential:
         # Values stay in the helper's stdin and process environment: never argv,
         # repository config, global preferences, permission records or disk.
         config = [
+            *NO_GIT_UPKEEP,
             ("http.https://github.com/.extraHeader", ""),
             ("http.https://github.com/.extraHeader", "Authorization: Basic " + self.basic),
             ("http.followRedirects", "false"),
@@ -58,10 +60,9 @@ class GithubCredential:
             ("url.https://github.com/.insteadOf", "ssh://git@github.com/"),
             ("url.https://github.com/.insteadOf", "ssh://git@ssh.github.com:443/"),
         ]
-        env["GIT_CONFIG_COUNT"] = str(len(config))
-        for index, (key, value) in enumerate(config):
-            env[f"GIT_CONFIG_KEY_{index}"] = key
-            env[f"GIT_CONFIG_VALUE_{index}"] = value
+        # Settings already in the environment go: one for GitHub's own address would outrank
+        # the credential's TLS and redirect rules.
+        env.update(with_git_config({}, config))
 
     def redact(self, value: str) -> str:
         for secret in (self.token, self.basic):

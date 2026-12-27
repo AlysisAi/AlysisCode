@@ -10,7 +10,13 @@ from alysis_code.person_request import (
     owl_host_action_by_request,
     own_computer_grant,
 )
-from tests.test_owl_email_receipts import GRANT, _mail_tool, _receipts, _turn_end
+from tests.test_owl_email_receipts import (
+    GRANT,
+    HOST_STARTED,
+    _mail_tool,
+    _receipts,
+    _turn_end,
+)
 
 RECEIPT = {"owlHostAction": {"kind": "routineStep"}}
 CHANGES = [
@@ -35,6 +41,7 @@ def test_the_hosts_receipt_confirms_a_change(tmp_path, tool, arguments):
     through = _automations("use_tool", RECEIPT)
     called = {"name": tool, "arguments": arguments}
     assert _receipts(tmp_path, through, called) == ["routineStep"]
+    assert _receipts(tmp_path, listed, arguments, grant=HOST_STARTED) == ["routineStep"]
     assert _receipts(tmp_path, _automations(tool, None), arguments) == [None]
 
 
@@ -56,8 +63,9 @@ def test_nothing_else_confirms_a_change(tmp_path, receipt, where, grant):
 
 @pytest.mark.parametrize(("tool", "arguments"), CHANGES)
 def test_a_receipt_never_stands_for_the_persons_approval(tool, arguments):
-    with grant_scope(GRANT):
-        assert not owl_host_action_by_request("agents", tool, arguments)
+    for grant in (GRANT, HOST_STARTED):
+        with grant_scope(grant):
+            assert not owl_host_action_by_request("agents", tool, arguments)
 
 
 @pytest.mark.parametrize("action", [None, "", "undo", ["update"], {"action": "update"}, 1])

@@ -233,11 +233,11 @@ def test_git_timeout_kills_process_and_output_is_bounded(tmp_path, monkeypatch):
     process = Process()
     monkeypatch.setattr("alysis_code.diff_view.subprocess.Popen", lambda *a, **kw: process)
     with pytest.raises(GitReviewError, match="timed out"):
-        DiffReader(tmp_path)._git(["diff"], 256)
+        DiffReader(tmp_path)._git(["ls-files"], 256)
     assert process.killed
     process.stdout = io.BytesIO(b"x" * 10000)
     process.stderr = io.BytesIO(b"e" * 10000)
-    result = DiffReader(tmp_path)._git(["diff"], 256)
+    result = DiffReader(tmp_path)._git(["ls-files"], 256)
     assert result.stdout == b"x" * 256 and result.truncated
 
 

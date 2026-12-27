@@ -214,14 +214,26 @@ def expected_output(client: Any, limit: int | None) -> int | None:
     if (
         limit is None
         or getattr(client, "provider_key", None) != "alysis"
-        or client.model == getattr(client, "_full_output_model", None)
+        or client.model in _full_output_models(client)
     ):
         return limit
     return min(limit, EXPECTED_REPLY_TOKENS)
 
 
 def allow_full_output(client: Any) -> None:
-    client._full_output_model = client.model
+    _full_output_models(client).add(client.model)
+
+
+def _full_output_models(client: Any) -> set[str]:
+    """The models whose replies were cut off at the room of a short one.
+
+    One set for a client and the copies a session makes of it (for a plan's limits, an effort,
+    a compaction): a turn runs on a copy, and the chat's later turns on other copies.
+    """
+    models = getattr(client, "_full_output_models", None)
+    if models is None:
+        models = client._full_output_models = set()
+    return models
 
 
 def planned_output_limit(client: Any, model: str, *, stream: bool = True) -> int | None:

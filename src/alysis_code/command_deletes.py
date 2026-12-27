@@ -23,6 +23,7 @@ import glob
 import itertools
 import os
 import re
+import shlex
 import stat
 import sys
 import time
@@ -34,6 +35,7 @@ from typing import Any
 from .command_scopes import Scopes
 from .command_texts import CLOSE, OPEN, commands_only, spelled_out
 from .critical_paths import _CWD_SPELLINGS, _HOME_SPELLINGS, _is_cmd_switch
+from .linked_folders import is_link
 from .powershell_name_filters import NameFilter, simple_filter, take_name_filters
 from .shell_command_lexer import (
     ShellDialect,
@@ -129,6 +131,27 @@ _ANY_REMOVE = {
 _SETS_VARIABLE = re.compile(r"^(?:\[[\w.\[\]]+\])?\$(\w+)\s*([-+*/%]|\?\?)?=(.*)$", re.DOTALL)
 _MAKES_A_VALUE = re.compile(r"\+|-(?:[ci]?(?:replace|split)|join|f)", re.IGNORECASE)
 _CHANGES_LIST = re.compile(r"\$(\w+)\.(?:add|insert|remove|clear)\w*$", re.IGNORECASE)
+# `i++` and `let i+=1` leave something else in the variable.
+_COUNTS = {
+    "posix": re.compile(r"(?:\+\+|--)\s*(\w+)|\b(\w+)\s*(?:\+\+|--|(?:[-+*/%&|^]|<<|>>)?=(?!=))"),
+    "powershell": re.compile(r"\$(?:\w+:)?(\w+)\s?(?:\+ ?\+|--)|(?:\+ *\+ *|- ?-)\$(?:\w+:)?(\w+)"),
+}
+# What stands in a text that is put together: `eval "f=$g"`.
+_SETS_IN_TEXT = re.compile(r"(?<![\w-])(\w+)\s*[-+*/%]?=(?!=)")
+# PowerShell's other ways to set one: `$script:f = …` and `$f, $g = …`.
+_SCOPED = r"\$(?:(?:script|global|local|private|variable):)?\w+"
+_SETS_OTHERS = re.compile(
+    rf"^(?:\[[\w.\[\]]+\])?({_SCOPED}(?:\s*,\s*{_SCOPED})*)\s*(?:[-+*/%]|\?\?)?=", re.IGNORECASE
+)
+_VARIABLE_COMMANDS = {
+    *("set-variable", "sv", "set", "new-variable", "nv", "clear-variable", "clv"),
+    *("remove-variable", "rv", "tee-object", "tee"),
+}
+_POSIX_LOOPS = {"for", "while", "until", "select"}
+_FULL_PATHS = {".fullname", ".path", ".pspath", ".providerpath"}
+_NET_CALL = "\0dotnet"  # among the variables: a .NET call that deletes has just been read
+# `[IO.Directory]::GetFiles` and `$f.Replace`, whose brackets hold what they are given.
+_METHOD = re.compile(r"(?:\]::|\.)\w+$")
 # `$f.Trim`, `$f[0]`: made from a variable, unlike "$folder\\a.txt".
 _MADE_FROM_VARIABLE = re.compile(r"\$\w+[.\[]")
 
@@ -235,6 +258,8 @@ class _Items:
     exact: bool = True
     #: Whether more are meant than ``targets`` names.
     missing: bool = False
+    #: Whether files or folders were moved before, so that a folder holds others by then.
+    moved: bool = False
 
 
 @dataclass(frozen=True)
@@ -335,6 +360,20 @@ class _State:
             return None
         return word
 
+    def filled(self, text: str) -> str:
+        """``text`` with the variables that are known filled in once, for a command made of them."""
+
+        used: set[str] = set()
+
+        def value(match: re.Match[str]) -> str:
+            name = self.key(next(name for name in match.groups() if name))
+            items = None if name in used else self.values.get(name)
+            used.add(name)
+            texts = [item.text for item in items.targets] if items else []
+            return "\n".join(texts) or match.group()
+
+        return _VARIABLE.sub(value, text)
+
     def named(self, words: Iterable[str], *, literal: bool = False, **more: Any) -> _Items:
         """The items a command's path arguments stand for."""
 
@@ -350,7 +389,7 @@ class _State:
             apart = (re.split("(?<=.),(?=.)", raw) if "$" in raw else [raw] for raw in words)
             words = list(itertools.chain.from_iterable(apart))
         for raw in words:
-            if self.dialect == "powershell" and raw.endswith(("@", ",")):
+            if self.dialect == "powershell" and (not raw or raw.endswith(("@", ","))):
                 # What follows comes as its own command.
                 exact, missing = False, True
                 continue
@@ -438,12 +477,14 @@ def _absolute(text: str, folder: Path | None) -> str | None:
         if folder is None or re.match(r"^[A-Za-z]:|^\w+::|^\\\\", text):
             return None
         text = os.path.join(folder, text)
-    # Looking at a network path can send the person's sign-in there.
-    if text.startswith(("\\\\", "//")):
+    path = os.path.normpath(text)
+    # Looking at a network path can send the person's sign-in there. Windows takes either slash
+    # for either of its first two, as in /\server, and reads \??\ as it reads \\?\.
+    if path.startswith(("\\\\", "//", "\\??\\")):
         return None
     if os.name != "nt" and ".." in Path(text).parts:
         return _above_links(text)
-    return os.path.normpath(text)
+    return path
 
 
 def _above_links(text: str) -> str:
@@ -452,7 +493,7 @@ def _above_links(text: str) -> str:
     path = Path(text).anchor
     for part in Path(text).parts[1:]:
         if part == "..":
-            path = os.path.dirname(os.path.realpath(path) if os.path.islink(path) else path)
+            path = os.path.dirname(os.path.realpath(path) if is_link(path) else path)
         else:
             path = os.path.join(path, part)
     return path
@@ -500,6 +541,7 @@ def _read(command: str, state: _State, *, depth: int) -> None:
     command, unread = commands_only(command, state.dialect)
     output: _Items = _UNKNOWN  # what the pipeline carries at this point
     assigned = ""  # the variable the running pipeline goes into
+    brackets = 0  # how many have opened since then
     loop = ""  # a loop variable whose list comes with the next command
     array = False  # PowerShell's @( ... ): what is in it comes as the next command
     code = False
@@ -516,28 +558,50 @@ def _read(command: str, state: _State, *, depth: int) -> None:
     def give(name: str, value: _Items, *, after: str = "") -> None:
         scopes.assign(name, _UNKNOWN if name in added else value, after=after)
 
-    scopes.written = written
+    around_it, scopes.written = scopes.written, written
     deadline = time.monotonic() + _MAX_READING_SECONDS
     stays: tuple[Path | None] | None = None  # the folder, while one command starts elsewhere
-    for item in split_simple_commands(command, dialect=state.dialect, strict=False) or []:
+    arithmetic = False
+    commands = split_simple_commands(command, dialect=state.dialect, strict=False) or []
+    for at, item in enumerate(commands):
         if stays is not None:
             scopes.folder, stays = stays[0], None
         if before is not None:
             scopes.after(before, moved=moved)
+        around = list(scopes.frames)
         state.uncertain_from(scopes.before(item, len(state.found)))
         if time.monotonic() > deadline:
             unread = written
             break
+        for inside, frame in enumerate(reversed(scopes.frames), 1):
+            if any(frame is each for each in around):
+                break
+            if frame.loop:
+                # What the loop itself sets is something else from the second round on.
+                changed = _set_in_loop(commands[at:], state.dialect, inside, scopes.setting)
+                scopes.values.update(dict.fromkeys(changed & scopes.values.keys(), _UNKNOWN))
         words, elsewhere = _command_words(item, state.dialect)
         before = words
         moved = False
         if elsewhere:
             # The program in front starts it in another folder, for this one command.
             stays, scopes.folder = (scopes.folder,), None
-        if assigned and item.separator_before != "|" and _is_next_step(item, assigned, written):
+        ended = False
+        for token in item.between:
+            brackets += (token in {"(", "{"}) - (token in {")", "}"})
+            ended = ended or (brackets <= 0 and token in {";", "\n", "&&", "||"})
+        if assigned and (
+            ended or (item.separator_before != "|" and _is_next_step(item, assigned, written))
+        ):
             assigned = ""
         if not words:
             continue
+        arithmetic = state.dialect == "posix" and _in_arithmetic(item, arithmetic)
+        for name in _changed(words, state.dialect, arithmetic):
+            scopes.assign(name, _UNKNOWN)
+            if arithmetic:  # unlike (i=1), ((i=1)) runs in the same shell
+                for frame in scopes.frames[-2:]:
+                    frame.values[name] = _UNKNOWN
         if words == ["@"]:
             array = True
             continue
@@ -576,7 +640,7 @@ def _read(command: str, state: _State, *, depth: int) -> None:
         name, words = _assignment(words, state.dialect)
         if name:
             (added.add if changes and changes.group(2) else added.discard)(name)
-            assigned = name
+            assigned, brackets = name, 0
             if words == ["@"]:  # the list follows as its own command
                 loop = name
                 continue
@@ -601,16 +665,30 @@ def _read(command: str, state: _State, *, depth: int) -> None:
             state.scopes = Scopes(
                 inner, scopes.folder, scopes.home, _UNKNOWN, state.is_there, known
             )
+            noted = len(state.found)
             _read(payload, state, depth=depth + 1)
             state.scopes = scopes
+            if len(state.found) == noted and _deletes_filled_in(payload, state, inner, depth=depth):
+                state.found.append((_UNKNOWN, False))  # c="rm -rf build"; bash -c "$c"
             continue
         if command_name(words[0]) in _EVALUATE[state.dialect] and len(words) > 1:
-            text = " ".join(words[1:])
+            named = state.dialect == "powershell" and re.match(r"-c\w*$", words[1], re.IGNORECASE)
+            text = " ".join(words[2 if named else 1 :])
             if not re.search(r"[$`]", text):  # the same shell runs it, here
                 _read(text, state, depth=depth + 1)
-                scopes.written = written
                 output = _UNKNOWN
                 continue
+            # `eval "rm -rf $d"` and `eval "$c"`: how it reads then isn't known.
+            if _removes(text, state.dialect) or _deletes_filled_in(
+                text, state, state.dialect, depth=depth
+            ):
+                state.found.append((_UNKNOWN, False))
+            for each in _SETS_IN_TEXT.findall(text):
+                scopes.assign(state.key(each), _UNKNOWN)
+        elif state.dialect == "posix" and words[0].startswith("$"):  # c="rm -rf build"; $c
+            # What it is given is no command: `$GIT commit -m "Clean up; rm old notes"`.
+            if _deletes_filled_in(words[0], state, "posix", given=words[1:], depth=depth):
+                state.found.append((_UNKNOWN, False))
         later = _run_elsewhere(words) if state.dialect == "posix" else ""
         if later:
             state.scopes = Scopes("posix", None, scopes.home, _UNKNOWN, state.is_there)
@@ -622,14 +700,47 @@ def _read(command: str, state: _State, *, depth: int) -> None:
             output = _UNKNOWN
             continue
         code = code or bool(_INTERPRETER.fullmatch(command_name(words[0])))
-        output = _one_command(words, piped, output, state, whole=bool(name), depth=depth)
+        part = words[0].lower() if item.between[-1:] == (")",) else ""
+        if not part.startswith(".") or part == ".delete" or state.dialect != "powershell":
+            output = _one_command(words, piped, output, state, whole=bool(name), depth=depth)
+        elif part not in _FULL_PATHS or len(words) > 1:
+            output = _UNKNOWN  # (Get-Item a.txt).Name, but with .FullName it is still that file
+        if state.dialect == "powershell" and at and item.between[:1] == ("(",):
+            called = commands[at - 1].words[-1:]
+            if called and _METHOD.search(called[0]):
+                output = _UNKNOWN  # what it gives is something else than what it is given
         if assigned:
             give(assigned, output, after=item.separator_before)
     if stays is not None:
         scopes.folder = stays[0]
     state.uncertain_from(scopes.finish(outer))
+    scopes.written = around_it
     if (code and _DELETING_CODE.search(source)) or _removes(unread, state.dialect):
         state.found.append((_UNKNOWN, False))
+
+
+def _deletes_filled_in(
+    text: str,
+    state: _State,
+    dialect: ShellDialect,
+    *,
+    given: Sequence[str] = (),
+    depth: int,
+) -> bool:
+    """Whether ``text``, once what its variables hold stands in it, is a command that deletes."""
+
+    filled = state.filled(text)
+    if filled == text:
+        return False
+    outer = state.scopes
+    inside = _State([], state.may_look)
+    inside.scopes = Scopes(
+        dialect, outer.folder, outer.home, _UNKNOWN, inside.is_there, dict(outer.values)
+    )
+    # A loop's variable holds one command a round, and each is given the same.
+    rounds = (" ".join([each, *map(shlex.quote, given)]) for each in filled.split("\n"))
+    _read("\n".join(rounds), inside, depth=depth + 1)
+    return bool(inside.found)
 
 
 def _removes(text: str, dialect: ShellDialect) -> bool:
@@ -740,6 +851,85 @@ def _is_next_step(item: SimpleCommand, assigned: str, written: str) -> bool:
     return not re.search(rf"[({{]\s*{variable}", tests, re.IGNORECASE)
 
 
+def _in_arithmetic(item: SimpleCommand, before: bool) -> bool:
+    """Whether a command stands in ``(( … ))`` or ``$(( … ))``, where ``i++`` counts."""
+
+    brackets = [token for token in item.between if token in "()"]
+    return brackets[-2:] == ["(", "("] if brackets else before
+
+
+def _changed(words: list[str], dialect: ShellDialect, arithmetic: bool) -> set[str]:
+    """The variables that a command changes in another way than ``i=2``, such as ``i++``."""
+
+    name = command_name(words[0]) if words else ""
+    text = " ".join(words)
+    if dialect == "posix":
+        if arithmetic or name == "let":
+            return {match[1] or match[2] for match in _COUNTS[dialect].finditer(text)}
+        if name in {"read", "mapfile", "readarray", "getopts", "unset"}:
+            return set(words[1:])
+        if name == "printf" and words[1:2] == ["-v"]:
+            return set(words[2:3])
+    elif dialect == "powershell" and words:
+        # What a command such as Write-Host is given is only text: "--- $f".
+        found = _COUNTS[dialect].finditer(text) if _is_expression(words[0]) else ()
+        names = {match[1] or match[2] for match in found}
+        others = _SETS_OTHERS.match(text)
+        if others and not _SETS_VARIABLE.match(text):
+            names |= set(re.findall(r"(\w+)(?=\s*(?:,|$))", others[1]))
+        positional, named = _parameters(words[1:])
+        if name in _VARIABLE_COMMANDS:
+            names |= {*positional, *(named[each] for each in ("name", "variable") if each in named)}
+        names |= {named[each].lstrip("+") for each in ("outvariable", "ov") if each in named}
+        return {each.lower() for each in names}
+    return set()
+
+
+def _set_in_loop(
+    commands: list[SimpleCommand],
+    dialect: ShellDialect,
+    inside: int,
+    by_function: dict[str, set[str]],
+) -> set[str]:
+    """The variables that a loop sets while it runs, also through the functions it calls.
+
+    ``commands`` start with the loop's first one, which stands in ``inside`` open brackets of it.
+    """
+
+    names: set[str] = set()
+    if dialect == "cmd":  # fills its variables in before the loop starts
+        return names
+    depth = inside if dialect == "powershell" else 0
+    arithmetic = False
+    for index, item in enumerate(commands):
+        if dialect == "powershell" and index:
+            for token in item.between:
+                depth += (token in {"(", "{"}) - (token in {")", "}"})
+                if depth <= 0:
+                    return names
+        words, _elsewhere = _command_words(item, dialect)
+        arithmetic = _in_arithmetic(item, arithmetic)
+        names |= _changed(words, dialect, arithmetic)
+        if words:
+            names |= by_function.get(command_name(words[0]), set())
+        if words and command_name(words[0]) in _DECLARE:
+            names.update(word.partition("=")[0].rstrip("+") for word in words[1:] if "=" in word)
+        elif words and dialect == "posix" and words[0] in {"for", "select"} and index:
+            names.update(words[1:2])
+        elif words and dialect == "powershell" and words[1:2] == ["in"]:
+            names.add(words[0][1:].lower())
+        elif words:
+            names.add(_assignment(words, dialect)[0])
+        if dialect == "posix":
+            for word in item.words:
+                if word not in _LEADING_WORDS | _POSIX_LOOPS | {"done", "time"}:
+                    break
+                depth += (word in _POSIX_LOOPS) - (word == "done")
+            if depth <= 0:
+                return names
+    return names
+
+
 def _is_a_command(word: str, written: str, dialect: ShellDialect) -> bool:
     """Whether the first word in PowerShell's ``@( … )`` runs, and isn't text in quotes."""
 
@@ -749,6 +939,13 @@ def _is_a_command(word: str, written: str, dialect: ShellDialect) -> bool:
     return bool(re.search(rf"\(\s*{after}", written)) and not re.search(
         rf"\(\s*['\"]{after}", written
     )
+
+
+def _runs(word: str, state: _State) -> bool:
+    """Whether a word alone is a PowerShell command, such as Get-Location, and not a text."""
+
+    text = re.escape(word.partition(",")[0])
+    return word[:1].isalpha() and not re.search(rf"['\"]{text}", state.scopes.written)
 
 
 def _is_expression(word: str) -> bool:
@@ -816,7 +1013,8 @@ def _one_command(
         return _UNKNOWN
     name = command_name(words[0])
     arguments = words[1:]
-    held = state.held(words[0]) if not arguments else None
+    # In the parentheses of a .NET call, a variable alone is what the call deletes.
+    held = state.held(words[0]) if not arguments and _NET_CALL not in state.values else None
     if held is not None:
         return held
     if _delete(name, words, piped, before, state):
@@ -862,7 +1060,7 @@ def _one_command(
         # A condition inside a script block, or a plain value that is piped or assigned.
         plain = not words[0].startswith(("$", "-")) and len(words) == 1
         return state.named(words) if plain else replace(before, exact=False)
-    if state.dialect == "powershell" and len(words) > 1:
+    if state.dialect == "powershell" and (len(words) > 1 or _runs(words[0], state)):
         return _UNKNOWN  # a command, such as Join-Path, or a value that is worked out
     if whole or len(words) == 1:
         return state.named(words)
@@ -925,7 +1123,8 @@ def _parameters(arguments: list[str]) -> tuple[list[str], dict[str, str]]:
             while value.endswith(",") and index < len(arguments):
                 value += arguments[index]
                 index += 1
-        named[full or given] = value or "true"
+        # Without one here, the value stands in brackets and comes as its own command.
+        named[full or given] = value or ("" if full in _PS_VALUES else "true")
     return positional, named
 
 
@@ -936,13 +1135,23 @@ def _paths(positional: list[str], named: dict[str, str]) -> tuple[list[str], boo
     return [named["path"]] if "path" in named else positional, False
 
 
+def _splatted(arguments: list[str], state: _State) -> set[str]:
+    """PowerShell's ``@options``, which stands for the parameters in a variable, not for a file."""
+
+    written = state.scopes.written
+    given = {word for word in arguments if re.fullmatch(r"@\w+", word)}
+    return {word for word in given if not re.search(rf"['\"]{word}['\"]", written)}
+
+
 def _listing(arguments: list[str], state: _State, *, children: bool) -> _Items:
+    if _splatted(arguments, state):
+        return _UNKNOWN
     positional, named = _parameters(arguments)
     if children and "path" not in named and "literalpath" not in named and len(positional) > 1:
         named.setdefault("filter", positional.pop())
     paths, literal = _paths(positional, named)
     only = "file" if "file" in named else "folder" if "directory" in named else ""
-    name_filter = state.expand(named["filter"]) if "filter" in named else ""
+    name_filter = (state.expand(named["filter"]) or None) if "filter" in named else ""
     items = state.named(
         paths or ["."],
         literal=literal,
@@ -953,10 +1162,25 @@ def _listing(arguments: list[str], state: _State, *, children: bool) -> _Items:
         hidden="force" in named,
         fixed=True,
     )
+    if children and "name" in named:
+        # It gives names without their folder, which mean the files where the command is by then.
+        if not all(_lists(item, state.cwd) for item in items.targets):
+            return _UNKNOWN
+        items = replace(items, targets=tuple(replace(item, fixed=False) for item in items.targets))
     narrowed = name_filter is None or named.keys() & {"include", "exclude", "attributes", "depth"}
     if narrowed and items.exact and name_filter is not None:
         return _narrowed(items)
     return replace(items, exact=items.exact and not narrowed)
+
+
+def _lists(item: _Target, folder: Path | None) -> bool:
+    """Whether what ``item`` lists stands in ``folder``: ``.`` and ``*.txt`` there, not ``sub``."""
+
+    path = _absolute(item.text, item.folder)
+    if path is None or folder is None:
+        return False
+    listed, name = os.path.split(path)
+    return str(folder) in ({path, listed} if _WILDCARD.search(name) else {path})
 
 
 def _find(arguments: list[str], state: _State) -> _Items:
@@ -1001,12 +1225,15 @@ def _delete(
             items = _narrowed(items) if many else replace(items, exact=False)
         if state.scopes.in_function():
             items = replace(items, exact=False)
+        if state.renames:
+            items = replace(items, moved=True)
         state.found.append((items, to_bin))
         return True
 
     if name in _REMOVE[state.dialect]:
         if state.dialect == "powershell":
-            positional, named = _parameters(arguments)
+            splatted = _splatted(arguments, state)
+            positional, named = _parameters([word for word in arguments if word not in splatted])
             if "whatif" in named and named["whatif"].lower() != "$false":
                 return False
             paths, literal = _paths(positional, named)
@@ -1067,15 +1294,28 @@ def _delete(
         return note(replace(state.named(arguments[1:2]), exact=False))
     if _DOTNET_DELETE.match(words[0]):
         # The path is in the parentheses, which the lexer gives as the next command.
-        state.values["\0dotnet"] = _UNKNOWN
+        state.values[_NET_CALL] = _UNKNOWN
         return True
-    if "\0dotnet" in state.values:
-        del state.values["\0dotnet"]
+    if _NET_CALL in state.values:
+        del state.values[_NET_CALL]
+        if name in _GET:  # it gives the full path
+            return note(_listing(arguments, state, children=False))
+        path = words[0].partition(",")[0]
+        made = len(words) > 1 and "," not in words[0]
+        if made or _runs(path, state) or re.match(r"\[[\w.]+\]::", path):
+            return note(_UNKNOWN)  # something else works the path out
+        items = state.named([path], literal=True)
+        # .NET keeps to the folder the shell was started in.
+        started_in = state.scopes.started_in
+        targets = [
+            item if item.fixed else replace(item, folder=started_in) for item in items.targets
+        ]
         return note(
-            # .NET keeps to the folder the shell was started in.
-            state.named([words[0].partition(",")[0]], literal=True, folder=state.scopes.started_in),
+            replace(items, targets=tuple(targets)),
             to_bin="sendtorecyclebin" in " ".join(lowered + [words[0].lower()]),
         )
+    if words[0].lower() == ".delete" and state.dialect == "powershell":
+        return note(before)  # (Get-Item a.txt).Delete()
     method = re.fullmatch(r"\$(\w+)\.delete", words[0], re.IGNORECASE)
     if method and state.dialect == "powershell":
         return note(state.values.get(method.group(1).lower(), _UNKNOWN))
@@ -1144,6 +1384,10 @@ class _Lookup:
                 if not items.exact:
                     self.leave(target, shown, some=target.narrowed)
                     continue
+                if items.moved:
+                    picks = not target.literal and _WILDCARD.search(target.text)
+                    self.others = self.others or target.children or bool(picks)
+                    self.known = self.known and not (picks or self.is_folder(shown))
                 try:
                     if not self.look_up(target):
                         self.leave(target, shown, some=bool(target.filters))

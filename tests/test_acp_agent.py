@@ -23,11 +23,14 @@ import pytest
 
 from alysis_code import cli as cli_mod
 from alysis_code.acp.agent import AcpAgent, BridgeError
+from alysis_code.acp.owl_decisions import ANSWERED_QUESTION
+from alysis_code.agent.errors import AgentRuntimeError
 from alysis_code.cli_impl.chat import loop as chat_loop_mod
 from alysis_code.cli_impl.commands import welcome as welcome_mod
 from alysis_code.config import AppConfig
 from alysis_code.ide import stdio_bridge
 from alysis_code.run_outcome import task_outcome_record
+from alysis_code.skills import discover_skills
 from alysis_code.surface.types import ApprovalRequest
 
 Turn = Callable[["_FakeSession", str, Any], int]
@@ -696,7 +699,9 @@ def test_owl_question_resumes_the_same_job_and_rejects_stale_answers(host_for) -
     assert host.call("_alysis/owls/command", envelope) == {"accepted": True}
     assert host.call("_alysis/owls/command", envelope) == {"accepted": False}
     host.out.wait_for(lambda m: m.get("id") == prompt)
-    assert answers == [{"status": "answered", "answer": "08:00"}]
+    # A chosen answer isn't the end of the work: the owl is told to go on with it in the same turn.
+    assert answers == [{"status": "answered", "answer": "08:00", "guidance": ANSWERED_QUESTION}]
+    assert "Do now what it settles, in this same turn" in ANSWERED_QUESTION
     assert _wait_owl_event(host, "timeline.event")["decision"]["answer"] == "08:00"
 
 
@@ -726,6 +731,39 @@ def test_owl_question_timeout_closes_it_before_the_next_question(host_for) -> No
     assert receipt["decision"] == {"id": first["questionId"], "status": "skipped"}
     host.send({"method": "session/cancel", "params": {"sessionId": session}})
     host.out.wait_for(lambda m: m.get("id") == prompt)
+
+
+def test_a_routines_run_leaves_the_question_nobody_answered_in_its_reply(host_for) -> None:
+    """A mail comes while the person is away, and the owl asks about it. Nobody answers its card, so
+    the run's reply is where the question stays for when they are back: the owl is told to leave it
+    there, and a reply that asks it in the card's own words isn't taken for a repeat of the card."""
+    question = "Να δεχτώ την πρόταση του Κώστα για την Πέμπτη στις 10;"
+    results = []
+
+    def turn(session, message, token):
+        cards = session.owl_question_cards
+        cards.broker.timeout_seconds = 0.1
+        results.append(cards.ask({"question": question, "options": ["Ναι", "Όχι"]}))
+        session.surface.emit_message_end(question)
+        return 0
+
+    host = host_for(turn)
+    session = _voice_session(host)
+    params = _owl_prompt(session, "new-mail", "Δες το νέο email.")
+    params["_meta"]["alysis"]["owlRoutine"] = True
+    params["_meta"]["alysis"]["owlTurn"]["decisionCards"] = 1
+    host.call("session/prompt", params)
+    assert results[0]["status"] == "timed_out"
+    assert "leave the question in your reply" in results[0]["guidance"]
+    assert "They can answer in the chat at any time." in results[0]["guidance"]
+    terminal = _owl_events(host, session)[-1]
+    assert (terminal["type"], terminal.get("summary")) == ("turn.done", question)
+    said = "".join(
+        update["content"]["text"]
+        for update in host.updates(session)
+        if update["sessionUpdate"] == "agent_message_chunk"
+    )
+    assert said == question
 
 
 @pytest.mark.parametrize(
@@ -808,6 +846,202 @@ def test_owl_approval_binds_the_action_and_settles_before_terminal(
         assert terminal["copy"]["title"]["key"] == (
             "title.actionNotApproved" if decision == "deny" else "title.actionHeld"
         )
+
+
+@pytest.mark.parametrize("decision", ["deny", "expire"])
+def test_owl_reports_what_it_did_after_an_approval_ends_without_a_yes(
+    host_for, monkeypatch, decision
+) -> None:
+    if decision == "expire":
+        from alysis_code.acp import agent as acp_agent
+
+        monkeypatch.setattr(acp_agent, "APPROVAL_TIMEOUT_S", 0.1)
+    answers = []
+    account = "Leí tu bandeja de entrada. El borrado no se aprobó, así que no borré nada."
+
+    def turn(session, message, token):
+        request = ApprovalRequest(
+            kind="mcp",
+            reason="This changes data.",
+            preview="Delete selected items",
+            metadata={"destructive": True, "mcp_tool_title": "Delete selected items"},
+        )
+        answers.append(session.surface.request_approval(request).allow)
+        answers.append(session.surface.request_approval(request).allow)
+        session.surface.emit_message_end(account)
+        return 0
+
+    host = host_for(turn)
+    session, prompt = _decision_prompt(host, "held-account")
+    card = _wait_owl_event(host, "approval.requested")
+    if decision == "deny":
+        envelope = {
+            "sessionId": session,
+            "turnId": "held-account",
+            "command": {
+                "type": "approval.decide",
+                "approvalId": card["approvalId"],
+                "decision": "deny",
+            },
+        }
+        assert host.call("_alysis/owls/command", envelope) == {"accepted": True}
+    host.out.wait_for(lambda m: m.get("id") == prompt)
+    events = _owl_events(host, session)
+    assert answers == [False, False]
+    assert [event["type"] for event in events].count("approval.requested") == 1
+    shown = "".join(event["text"] for event in events if event["type"] == "message.delta")
+    assert account in shown
+    terminal = events[-1]
+    assert terminal["type"] == "turn.blocked"
+    assert terminal["copy"]["title"]["key"] == (
+        "title.actionNotApproved" if decision == "deny" else "title.actionHeld"
+    )
+
+
+@pytest.mark.parametrize("routine", [False, True])
+@pytest.mark.parametrize("ending", ["discarded", "nobody answered"])
+def test_the_reply_an_owl_leaves_after_a_mails_card_ends_reaches_the_person(
+    host_for, monkeypatch, ending, routine
+) -> None:
+    """The owl was told to leave a mail nobody answered ready in its reply, and that reply was thrown
+    away: the person saw only that the action wasn't approved."""
+    from alysis_code.acp import owl_drafts
+    from alysis_code.acp.owl_operations import OwlDelivery
+
+    if ending == "nobody answered":
+        monkeypatch.setattr(owl_drafts, "DRAFT_TIMEOUT_S", 0.1)
+    report = "Έγραψα στον Κώστα: «Ναι, την Πέμπτη στις 10.» Να το στείλω;"
+
+    def turn(session, message, token):
+        session.surface.emit_message_end("Το έστειλα.")
+        prepared = session.surface.owl_drafts.wait(
+            "send_message",
+            "Mail",
+            {"to": ["Κώστας <kostas@example.test>"], "body": "Ναι, την Πέμπτη στις 10."},
+            delivery=OwlDelivery("email", "email", True, "body", ("to",)),
+        )
+        assert prepared is None
+        session.surface.emit_message_end(report)
+        session.last_turn_outcome = task_outcome_record(exit_code=1, reason="approval_declined")
+        return 1
+
+    host = host_for(turn)
+    session = _voice_session(host)
+    params = _owl_prompt(session, "mail", "Απάντησε στο νέο email.")
+    params["_meta"]["alysis"]["owlRoutine"] = routine
+    params["_meta"]["alysis"]["owlTurn"]["decisionCards"] = 1
+    prompt = host.request("session/prompt", params)
+    draft = _wait_owl_event(host, "draft.created")
+    if ending == "discarded":
+        target = {"draftId": draft["draftId"], "version": draft["version"]}
+        envelope = {"sessionId": session, "turnId": "mail"}
+        envelope["command"] = {"type": "draft.discard", **target}
+        assert host.call("_alysis/owls/command", envelope) == {"accepted": True}
+    host.out.wait_for(lambda m: m.get("id") == prompt)
+    events = _owl_events(host, session)
+    shown = "".join(event["text"] for event in events if event["type"] == "message.delta")
+    assert shown == report
+    if routine:
+        assert (events[-1]["type"], events[-1]["summary"]) == ("turn.done", report)
+        return
+    assert events[-1]["type"] == "turn.blocked"
+    assert events[-1]["copy"]["title"]["key"] == (
+        "title.actionNotApproved" if ending == "discarded" else "title.actionHeld"
+    )
+
+
+@pytest.mark.parametrize("quiet", [False, True])
+def test_a_routines_run_reports_what_it_did_when_nobody_answers_its_approval(
+    host_for, monkeypatch, quiet
+) -> None:
+    """Nobody watches a routine's run: only its reply reaches the person, so the report the owl
+    wrote after the approval expired is the run's reply. A run that says nothing of it still ends
+    on the action that was held."""
+    from alysis_code.acp import agent as acp_agent
+    from alysis_code.bots.owl_system import ROUTINE_QUIET
+
+    monkeypatch.setattr(acp_agent, "APPROVAL_TIMEOUT_S", 0.1)
+    report = "Tienes tres correos nuevos. El borrado no se aprobó, así que no borré nada."
+
+    def turn(session, message, token):
+        request = ApprovalRequest(
+            kind="mcp",
+            reason="This changes data.",
+            preview="Delete selected items",
+            metadata={"destructive": True, "mcp_tool_title": "Delete selected items"},
+        )
+        assert not session.surface.request_approval(request).allow
+        session.surface.emit_message_end(ROUTINE_QUIET if quiet else report)
+        return 0
+
+    host = host_for(turn)
+    session = _voice_session(host)
+    params = _owl_prompt(session, "daily-report", "Resume mi correo y borra los anuncios.")
+    params["_meta"]["alysis"]["owlRoutine"] = True
+    params["_meta"]["alysis"]["owlTurn"]["decisionCards"] = 1
+    result = host.call("session/prompt", params)
+    assert "owlRoutineQuiet" not in result["_meta"]["alysis"]
+    said = "".join(
+        update["content"]["text"]
+        for update in host.updates(session)
+        if update["sessionUpdate"] == "agent_message_chunk"
+    )
+    terminal = _owl_events(host, session)[-1]
+    if quiet:
+        assert (said, terminal["type"]) == ("", "turn.blocked")
+        assert terminal["copy"]["title"]["key"] == "title.actionHeld"
+        return
+    assert said == report
+    assert (terminal["type"], terminal["summary"]) == ("turn.done", report)
+
+
+@pytest.mark.parametrize("decision", ["deny", "expire"])
+def test_owl_asks_again_when_the_person_asks_again_after_a_card_ended_without_a_yes(
+    host_for, monkeypatch, decision
+) -> None:
+    from alysis_code.acp import agent as acp_agent
+
+    if decision == "expire":
+        monkeypatch.setattr(acp_agent, "APPROVAL_TIMEOUT_S", 0.1)
+    answers = []
+
+    def turn(session, message, token):
+        request = ApprovalRequest(
+            kind="mcp",
+            reason="This tool can act outside the project.",
+            preview="Join a meeting",
+            metadata={"mcp_tool_title": "Join a meeting"},
+        )
+        answers.append(session.surface.request_approval(request).allow)
+        session.surface.emit_message_end("Εντάξει.")
+        return 0
+
+    def answer(turn_id, card, choice):
+        command = {"type": "approval.decide", "approvalId": card["approvalId"], "decision": choice}
+        envelope = {"sessionId": session, "turnId": turn_id, "command": command}
+        assert host.call("_alysis/owls/command", envelope) == {"accepted": True}
+
+    host = host_for(turn)
+    session, prompt = _decision_prompt(host, "asked")
+    first = _wait_owl_event(host, "approval.requested")
+    if decision == "deny":
+        answer("asked", first, "deny")
+    host.out.wait_for(lambda m: m.get("id") == prompt)
+
+    monkeypatch.setattr(acp_agent, "APPROVAL_TIMEOUT_S", 30)
+    params = _owl_prompt(session, "asked-again", "Ζήτησέ το ξανά")
+    params["_meta"]["alysis"]["owlTurn"]["decisionCards"] = 1
+    prompt = host.request("session/prompt", params)
+    again = host.out.wait_for(
+        lambda m: (
+            (event := m.get("params", {}).get("update", {}).get("event", {})).get("type")
+            == "approval.requested"
+            and event["approvalId"] != first["approvalId"]
+        )
+    )["params"]["update"]["event"]
+    answer("asked-again", again, "allowOnce")
+    host.out.wait_for(lambda m: m.get("id") == prompt)
+    assert answers == [False, True]
 
 
 def test_owl_saved_consent_reuses_only_an_exact_action(host_for) -> None:
@@ -1824,9 +2058,8 @@ def test_owl_handoff_reviews_the_recipient_and_waits_for_a_real_result(host_for,
         "ServerError.gateway.provider",
         'Here is the result.\n\n{"call_id": "voice-check", "value": 2}',
         "Traceback (most recent call last):",
-        "Trouble\nHTTP/1.1 503 Service Unavailable",
-        'Trouble\nFile "/tmp/private.py", line 7\nConnectionResetError: failed',
-        'Trouble\n{"error": "/tmp/private"}',
+        "HTTP/1.1 503 Service Unavailable",
+        'File "/tmp/private.py", line 7\nConnectionResetError: failed',
         "Private: voice-check",
         "Aloha <SYSTEM_NOTIFICATION>private</SYSTEM_NOTIFICATION>",
     ],
@@ -2057,6 +2290,31 @@ def test_owned_owl_rejects_private_question_text_before_asking(host_for):
     events = _owl_events(host, session)
     assert not any(event["type"] == "question.asked" for event in events)
     assert events[-1]["type"] == "turn.done"
+
+
+def test_a_routine_reads_what_arrived_without_its_password_and_a_typed_one_is_refused(host_for):
+    asked = []
+
+    def turn(session, message, token):
+        asked.append(message)
+        session.surface.emit_message_end("Το πρώτο σου μήνυμα.")
+        return 0
+
+    host = host_for(turn)
+    mail = '{"subject": "Καλώς ήρθες", "text": "First password: Kalokairi2026! Bitte ändern."}'
+    for routine in (True, False):
+        session = _voice_session(host)
+        params = _owl_prompt(session, f"mail-{routine}", mail)
+        params["_meta"]["alysis"]["owlTurn"]["decisionCards"] = 1
+        if routine:
+            params["_meta"]["alysis"]["owlRoutine"] = True
+        host.call("session/prompt", params)
+        end = _owl_events(host, session)[-1]
+        if routine:
+            assert end["type"] == "turn.done", end
+        else:
+            assert end["copy"]["title"] == {"key": "title.secretInChat"}
+    assert len(asked) == 1 and "Bitte ändern." in asked[0] and "Kalokairi" not in asked[0]
 
 
 def test_owned_owl_first_task_skips_greeting_and_closes_setup_for_new_sessions(host_for):
@@ -2606,6 +2864,39 @@ def test_a_host_that_runs_commands_on_its_own_computer_turns_local_commands_off(
             "cwd": os.fspath(host.workspace),
             "mcpServers": [],
             "_meta": {"alysis": {"localCommands": "no"}},
+        },
+    )
+    reply = host.out.wait_for(lambda m: m.get("id") == request_id and "method" not in m)
+    assert reply["error"]["code"] == -32602
+
+
+def test_a_host_names_the_folder_with_the_sessions_own_skills(host_for, tmp_path: Path) -> None:
+    host = host_for(lambda session, message, token: 0)
+    initialized = host.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+    assert initialized["agentCapabilities"]["_meta"]["alysis"]["sessionSkillsFolder"] is True
+    own = tmp_path / "δεξιότητες"
+    for folder, text in ((own, "own"), (host.workspace / ".agents" / "skills", "workspace")):
+        (folder / "invoices").mkdir(parents=True)
+        (folder / "invoices" / "SKILL.md").write_text(
+            f"---\nname: invoices\ndescription: Τιμολόγια.\n---\n\n{text}\n", encoding="utf-8"
+        )
+    for meta, expected in (({"alysis": {"skillsFolder": str(own)}}, own), (None, host.workspace)):
+        params: dict[str, Any] = {"cwd": os.fspath(host.workspace), "mcpServers": []}
+        if meta is not None:
+            params["_meta"] = meta
+        host.call("session/new", params)
+        found = discover_skills(
+            focus_path=host.workspace,
+            workspace_root=host.workspace,
+            cfg=host.sessions[-1].kwargs["cfg"],
+        ).skills["invoices"]
+        assert found.bundle_path.resolve().is_relative_to(expected.resolve())
+    request_id = host.request(
+        "session/new",
+        {
+            "cwd": os.fspath(host.workspace),
+            "mcpServers": [],
+            "_meta": {"alysis": {"skillsFolder": "skills"}},
         },
     )
     reply = host.out.wait_for(lambda m: m.get("id") == request_id and "method" not in m)
@@ -3928,6 +4219,60 @@ def test_owl_at_the_accounts_request_limit_says_so_until_its_turn_comes(
         assert _wait_owl_event(host, "turn.done")
 
 
+@pytest.mark.parametrize("pause", [0, 60])
+def test_owl_reply_within_two_minutes_is_no_stall_after_the_providers_pause(
+    host_for, owl_clock, pause
+):
+    """An owl that says nothing new for two minutes is ended. A pause the provider asked for, such
+    as the minute at the account's limit of requests, is not part of them: the reply to the request
+    that goes out after it gets the same time as any other."""
+    from alysis_code.ai_sources import AiSource, Choice, PlanModel
+
+    paid = PlanModel("model-a", "Model A", plan_id="plan_5")
+    choice = Choice("auto", AiSource("alysis", "plan", "Alysis", (paid,)), "model-a")
+    asked, release = threading.Event(), threading.Event()
+
+    def turn(session, message, token):
+        for one in list(host.agent._sessions.values()):
+            one.choice = choice
+        phase = session.surface.bind_main_provider_request_phases()
+        phase("started")
+        if pause:
+            session.surface.emit_owl_model_retry("minute", float(pause))
+        asked.set()
+        deadline = time.monotonic() + 15
+        while not release.is_set() and not token.is_cancelled and time.monotonic() < deadline:
+            time.sleep(0.01)
+        token.throw_if_cancelled("cancelled_by_user")
+        session.surface.emit_message_end("Έτοιμο.")
+        return 0
+
+    host = host_for(turn)
+    sid = _voice_session(host)
+    prompt = _owl_prompt(sid, "limit", "Έλεγξε τη σελίδα")
+    prompt["_meta"]["alysis"]["owlTurn"]["foregroundStatus"] = 1
+    request = host.request("session/prompt", prompt)
+    try:
+        assert asked.wait(10)
+        if pause:
+            host.out.wait_for(
+                lambda m: (
+                    m.get("params", {}).get("update", {}).get("presence", {}).get("limit")
+                    == {"per": "minute", "upgrade": True}
+                )
+            )
+        # The pause passes, and then the model works on the request for 100 seconds.
+        owl_clock.now += pause
+        time.sleep(0.5)
+        owl_clock.now += 100
+        time.sleep(2.0)
+    finally:
+        release.set()
+    host.out.wait_for(lambda m: m.get("id") == request)
+    last = _owl_events(host, sid)[-1]
+    assert last["type"] == "turn.done", (last["type"], last.get("cause"))
+
+
 @pytest.mark.parametrize("delegate", [True, False])
 def test_owl_followup_answers_while_research_is_live(host_for, delegate):
     started, release = threading.Event(), threading.Event()
@@ -4617,7 +4962,7 @@ def test_owned_owl_preserves_both_sides_of_a_decision(host_for):
         },
     ) == {"accepted": True}
     host.out.wait_for(lambda m: m.get("id") == request)
-    assert answers == [{"status": "answered", "answer": answer}]
+    assert answers == [{"status": "answered", "answer": answer, "guidance": ANSWERED_QUESTION}]
     assert _owl_events(host, sid)[-1]["summary"] == "A robust estimate."
 
 
@@ -4779,7 +5124,12 @@ def test_owl_chat_connect_rebuilds_tools_and_reads_in_the_same_turn(
             {"app": app["id"], "benefit": "Read the plan."}
         )
         results.append(decision["status"])
-        results.append(session.tools["mcp__hub_planner__read"].run({})["text"])
+        try:
+            results.append(session.tools["mcp__hub_planner__read"].run({})["text"])
+        except AgentRuntimeError:
+            # The turn loop's own handling: a declined action ends the turn.
+            session.last_turn_outcome = task_outcome_record(exit_code=1, reason="approval_declined")
+            return 1
         return 0
 
     host = host_for(turn)

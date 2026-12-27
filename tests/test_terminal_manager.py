@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import os
 import shlex
 import signal
@@ -10,6 +11,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
+import psutil
 import pytest
 
 import alysis_code.terminal_manager as terminal_manager_mod
@@ -18,6 +20,7 @@ from alysis_code.background_runner import (
     DisabledBackgroundRunner,
     HostBackgroundRunner,
 )
+from alysis_code.host_programs import host_program
 from alysis_code.sandbox_settings import ShellSandboxSettings
 from alysis_code.terminal_manager import (
     BackgroundProcess,
@@ -146,7 +149,7 @@ def test_windows_process_tree_kill_uses_taskkill(monkeypatch) -> None:
 
     terminal_manager_mod._kill_windows_process_tree(popen)  # type: ignore[arg-type]
 
-    assert calls[0][0] == ["taskkill", "/PID", "12345", "/T", "/F"]
+    assert calls[0][0] == [host_program("taskkill"), "/PID", "12345", "/T", "/F"]
     assert calls[0][1]["timeout"] == 5.0
     assert popen.kill_calls == 0
 
@@ -252,6 +255,13 @@ def _manager(settings: ShellSandboxSettings | None = None) -> TerminalManager:
         runner=HostBackgroundRunner(),
         settings=settings or ShellSandboxSettings(),
     )
+
+
+def _runs(pid: int) -> bool:
+    try:
+        return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return False
 
 
 def _shell_join(args: list[str]) -> str:
@@ -709,6 +719,70 @@ def test_byte_cap_drops_oldest(tmp_path: Path) -> None:
         assert [line.text for line in snapshot.lines] == ["x7\n", "x8\n", "x9\n"]
     finally:
         manager.shutdown_all()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
+@pytest.mark.parametrize("ends_on_request", [True, False])
+@pytest.mark.parametrize("ended_by", ["kill", "shutdown_all"])
+def test_a_program_a_command_left_running_is_ended_with_it(
+    tmp_path: Path, ended_by: str, ends_on_request: bool
+) -> None:
+    server = tmp_path / "server.py"
+    server.write_text(
+        "import os, pathlib, signal, time\n"
+        + ("" if ends_on_request else "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n")
+        + "pathlib.Path('new.pid').write_text(str(os.getpid()))\n"
+        "os.replace('new.pid', 'server.pid')\n"
+        "time.sleep(60)\n"
+    )
+    manager = _manager(_settings(background_kill_timeout_s=0.3))
+    process_id = manager.start(
+        cmd=f"{shlex.quote(sys.executable)} server.py >server.log 2>&1 & echo started",
+        cwd=tmp_path,
+        root=tmp_path,
+    )
+    group = manager._get_process(process_id)._popen.pid
+    try:
+        snapshot, timed_out = manager.wait_for_output(
+            process_id, timeout_s=10.0, until="process_exited"
+        )
+        assert (snapshot.status, snapshot.exit_code, timed_out) == ("exited", 0, False)
+        deadline = time.monotonic() + 10
+        while not (tmp_path / "server.pid").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        server_pid = int((tmp_path / "server.pid").read_text())
+        assert _runs(server_pid)
+
+        if ended_by == "kill":
+            ended = manager.kill(process_id)
+            assert (ended.status, ended.exit_code) == ("exited", 0)
+        else:
+            manager.shutdown_all()
+
+        deadline = time.monotonic() + 2
+        while _runs(server_pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not _runs(server_pid)
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(group, signal.SIGKILL)
+
+
+def test_a_command_that_left_nothing_running_is_not_signalled_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = _manager()
+    process_id = manager.start(cmd=_python_cmd("print('done')"), cwd=tmp_path, root=tmp_path)
+    manager.wait_for_output(process_id, timeout_s=10.0, until="process_exited")
+    signalled: list[tuple[int, int]] = []
+    # Its number may belong to somebody else's programs by now.
+    monkeypatch.setattr(
+        os, "killpg", lambda pgid, signum: signalled.append((pgid, signum)), raising=False
+    )
+
+    assert manager.kill(process_id).status == "exited"
+    manager.shutdown_all()
+    assert signalled == []
 
 
 def test_shutdown_all_kills_running_and_is_idempotent(tmp_path: Path) -> None:

@@ -20,12 +20,15 @@ from .background_runner import (
     BackgroundTerminationMode,
 )
 from .command_text import decode_command_output
+from .host_programs import host_program
+from .process_reaping import ProcessGroupRegistry, process_group_runs
 from .sandbox_settings import ShellSandboxSettings
 from .terminal_ownership import TerminalOwnershipHandle, TerminalOwnershipLedger
 
 _LOGGER = logging.getLogger("alysis_code.terminal_manager")
 _STREAM_READ_CHUNK_SIZE = 8192
 _POST_SIGKILL_WAIT_TIMEOUT_S = 1.0
+_GROUP_END_POLL_S = 0.05
 _PARTIAL_LINE_IDLE_S = 0.2
 _PARTIAL_LINE_MAX_S = 1.0
 _MAX_OUTPUT_PIECE_BYTES = 8192
@@ -183,6 +186,11 @@ class BackgroundProcess:
             if self._termination_mode == "process_group"
             else None
         )
+        # What the command starts with "&" may run on after the command itself has ended. A
+        # sandbox ends it then; on the host it is ours to end until its group is gone.
+        self._group = ProcessGroupRegistry()
+        if self._posix_pgid is not None and self._process_tree is None:
+            self._group.register(pgid=self._posix_pgid, command=cmd, origin="shell_background")
         self._ownership_ledger = ownership_ledger
         self._ownership_handle: TerminalOwnershipHandle | None = None
         if ownership_ledger is not None:
@@ -275,19 +283,29 @@ class BackgroundProcess:
     def kill(self, timeout_s: float) -> ProcessOutputSnapshot:
         with self._kill_lock:
             with self._condition:
-                if self._is_terminal_locked():
-                    already_terminal = True
-                else:
-                    already_terminal = False
+                already_terminal = self._is_terminal_locked()
+                if not already_terminal:
                     self._kill_requested = True
-            if already_terminal:
+            if already_terminal and not self.programs_left_running():
                 return self.read()
 
+            deadline = time.perf_counter() + timeout_s
             self._send_terminate()
-            if not self.wait_for_exit(timeout_s):
+            if not (self.wait_for_exit(timeout_s) and self._wait_for_programs_left(deadline)):
                 self._send_kill()
                 self.wait_for_exit(_POST_SIGKILL_WAIT_TIMEOUT_S)
             return self.read()
+
+    def programs_left_running(self) -> bool:
+        """Whether something this command started still runs, although it may have ended itself."""
+        return any(process_group_runs(record.pgid) for record in self._group.live())
+
+    def _wait_for_programs_left(self, deadline: float) -> bool:
+        while self.programs_left_running():
+            if time.perf_counter() >= deadline:
+                return False
+            time.sleep(_GROUP_END_POLL_S)
+        return True
 
     def wait_for_exit(self, timeout_s: float | None) -> bool:
         deadline = None if timeout_s is None else time.perf_counter() + max(timeout_s, 0.0)
@@ -442,6 +460,8 @@ class BackgroundProcess:
         cleanup_reason = cleanup_reason or self._run_cleanup_once()
         if cleanup_reason is None and self._ownership_ledger is not None:
             self._ownership_ledger.release(self._ownership_handle)
+        if self._posix_pgid is not None:
+            self._group.release_if_finished(self._posix_pgid)
 
         with self._condition:
             self.exit_code = exit_code
@@ -681,8 +701,6 @@ class TerminalManager:
         with self._lock:
             processes = tuple(self._processes.values())
         for process in processes:
-            if process.is_terminal():
-                continue
             try:
                 process.kill(timeout_s)
             except Exception:  # noqa: BLE001
@@ -766,7 +784,7 @@ def _kill_windows_process_tree(popen: subprocess.Popen[bytes]) -> None:
 
     try:
         result = subprocess.run(
-            ["taskkill", "/PID", str(popen.pid), "/T", "/F"],
+            [host_program("taskkill"), "/PID", str(popen.pid), "/T", "/F"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=5.0,

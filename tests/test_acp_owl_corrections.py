@@ -212,3 +212,37 @@ def test_corrections_never_resolve_decisions_or_join_routines(field):
         session, prompt, SimpleNamespace(), correction("s", text="Yes"), lambda *_: pytest.fail()
     )
     assert getattr(owl, field) == "pending"
+
+
+@pytest.mark.parametrize(
+    ("text", "taken"),
+    [
+        ("My wifi password: currently it is too easy, so leave it out.", True),
+        ("Χρησιμοποίησε αυτό: https://files.example.com/a.pdf?token=abcdefgh12345", True),
+        ("The password: Kalokairi2026! is the one to use.", False),
+    ],
+)
+def test_a_correction_can_speak_of_a_password_and_never_holds_one(text, taken):
+    from alysis_code.acp.owl_turn import OwlTurnStream
+
+    owl = OwlTurnStream(("planets", "juniper"), lambda _: None)
+    owl.guarded = True
+    prompt = SimpleNamespace(owl=owl, cancel_requested=False, ended=None, job_id="job")
+    session = SimpleNamespace(session_id="s", followup_parent=None)
+    steered = []
+
+    def call(_method, params):
+        steered.append(params["message"])
+        return {
+            "accepted": True,
+            "job_id": "job",
+            "session_id": "s",
+            "dropped": 0,
+            "truncated": False,
+        }
+
+    record = OwlCorrections()
+    assert (
+        record.accept(session, prompt, SimpleNamespace(), correction("s", text=text), call) is taken
+    )
+    assert steered == ([text] if taken else [])

@@ -22,7 +22,6 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-import textwrap
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -125,6 +124,7 @@ from .links import (
     link_fragments,
     link_segments,
     pad_after_trailing_link,
+    wrapped_source,
 )
 from .local_action_lifecycle import TuiLocalActionLifecycle, TurnOutcome
 from .local_mode_host import ReservedIntegrationDispatcher, integration_controller
@@ -666,7 +666,7 @@ def _user_band_rows(text: str, width: int) -> list[list[tuple[str, str]]]:
     inner = max(1, width - 2)  # room for the "› " / "  " prefix
     wrapped: list[tuple[str, list[tuple[str, str | None]]]] = []
     for line in text.split("\n") or [""]:
-        chunks = (textwrap.wrap(line, inner) or [""]) if line else [""]
+        chunks = _wrap_line(line, inner)
         wrapped.extend(zip(chunks, link_segments(line, chunks), strict=True))
     if not wrapped:
         wrapped = [("", [("", None)])]
@@ -677,11 +677,12 @@ def _user_band_rows(text: str, width: int) -> list[list[tuple[str, str]]]:
     for index, (line, segments) in enumerate(wrapped):
         prefix = "› " if index == 0 else "  "
         text_width = width - len(prefix)
+        missing = " " * (text_width - get_cwidth(line))
         if any(target for _text, target in segments):
-            padding = [(band, " " * (text_width - len(line)))] if len(line) < text_width else []
+            padding = [(band, missing)] if missing else []
             rows.append([(prompt, prefix), *link_fragments(band, segments), *padding])
         else:
-            rows.append([(prompt, prefix), (band, line.ljust(text_width))])
+            rows.append([(prompt, prefix), (band, line + missing)])
     rows.append([(band, " " * width)])
     return rows
 
@@ -993,6 +994,19 @@ def _scroll_target(current_row: int, last_row: int, delta: int) -> tuple[int, bo
     return target, target >= last
 
 
+_SPACE_RUNS = re.compile("( +)")
+
+
+def _split_at_column(text: str, columns: int) -> int:
+    """How many characters of ``text`` fit into ``columns``; a wide one takes two."""
+    used = 0
+    for index, char in enumerate(text):
+        used += get_cwidth(char)
+        if used > columns:
+            return index
+    return len(text)
+
+
 def _wrap_line(line: str, width: int) -> list[str]:
     """Wrap one logical line to ``<= width`` columns, preserving blank lines.
 
@@ -1002,13 +1016,31 @@ def _wrap_line(line: str, width: int) -> list[str]:
     That undercount makes auto-follow undershoot, pushing the live "thinking"
     line below the fold so it reads as hidden behind the footer. Pre-wrapping
     every emitted row keeps logical rows == screen rows so follow lands on the
-    true last line. ``break_long_words`` guarantees even a single long token
-    (e.g. a URL) is hard-broken to ``<= width``.
+    true last line. A single long token (e.g. a URL) is hard-broken to
+    ``<= width``. This is ``textwrap.wrap`` in columns: that one counts characters,
+    and in Chinese, Japanese and Korean one takes two columns.
     """
     width = max(1, int(width))
-    if not line:
-        return [""]
-    return textwrap.wrap(line, width, break_long_words=True, break_on_hyphens=False) or [""]
+    pieces = [part for part in _SPACE_RUNS.split(wrapped_source(line)) if part][::-1]
+    rows: list[str] = []
+    while pieces:
+        if rows and pieces[-1].startswith(" "):
+            pieces.pop()
+            continue
+        row, room = "", width
+        # Never the width of all that is left: a text without spaces would be measured for each row.
+        while pieces and _split_at_column(pieces[-1], room) == len(pieces[-1]):
+            room -= get_cwidth(pieces[-1])
+            row += pieces.pop()
+        if pieces and _split_at_column(pieces[-1], width) < len(pieces[-1]):
+            word = pieces.pop()
+            # A character wider than the whole row still has to go somewhere.
+            split = _split_at_column(word, room) or (0 if row else 1)
+            row += word[:split]
+            pieces.append(word[split:])
+        if row := row.rstrip(" "):
+            rows.append(row)
+    return rows or [""]
 
 
 def _plain_role_rows(style: str, text: str, width: int) -> list[list[tuple[str, str]]]:
@@ -1132,7 +1164,7 @@ def _reasoning_rows(
         return rows
     inner = max(1, int(width) - 2)  # room for the "│ " rail
     for line in text.split("\n"):
-        chunks = (textwrap.wrap(line, inner) if line else [""]) or [""]
+        chunks = _wrap_line(line, inner)
         for segments in link_segments(line, chunks):
             rows.append([(rail, f"{_THINK_RAIL} "), *link_fragments(body, segments)])
     return rows
@@ -1596,14 +1628,14 @@ def _help_rows_for_sections(sections: list[HelpSection], width: int) -> list[lis
                                 (pad, " " * gap),
                                 (desc_style, chunk),
                             ],
-                            cmd_w + gap + len(chunk),
+                            cmd_w + gap + get_cwidth(chunk),
                         )
                     )
                 else:
                     out.append(
                         _pad(
                             [(pad, " " * (cmd_w + gap)), (desc_style, chunk)],
-                            cmd_w + gap + len(chunk),
+                            cmd_w + gap + get_cwidth(chunk),
                         )
                     )
     out.append([(pad, " " * width)])
@@ -1611,7 +1643,7 @@ def _help_rows_for_sections(sections: list[HelpSection], width: int) -> list[lis
     # re-wrap to column 0 — on any narrower panel. Both sibling builders wrap theirs.
     for segment in str(_HELP_HINT).split("\n"):
         for hline in _wrap_line(segment, width):
-            out.append(_pad([(hint_style, hline)], len(hline)))
+            out.append(_pad([(hint_style, hline)], get_cwidth(hline)))
     return out
 
 
@@ -1680,14 +1712,14 @@ def _render_kv_panel_rows(
                                 (pad, " " * gap),
                                 (val_style, chunk),
                             ],
-                            indent + key_w + gap + len(chunk),
+                            indent + key_w + gap + get_cwidth(chunk),
                         )
                     )
                 else:
                     out.append(
                         _pad(
                             [(pad, " " * (indent + key_w + gap)), (val_style, chunk)],
-                            indent + key_w + gap + len(chunk),
+                            indent + key_w + gap + get_cwidth(chunk),
                         )
                     )
     out.append([(pad, " " * width)])
@@ -1696,7 +1728,7 @@ def _render_kv_panel_rows(
         # never cut off at the right edge.
         for segment in str(hint).split("\n"):
             for hline in _wrap_line(segment, width):
-                out.append(_pad([(hint_style, hline)], len(hline)))
+                out.append(_pad([(hint_style, hline)], get_cwidth(hline)))
     return out
 
 
@@ -1894,7 +1926,7 @@ def _render_picker_rows(
                 out.append(
                     [
                         ("class:tui.picker.hint", hline),
-                        ("class:tui.picker", " " * max(0, width - len(hline))),
+                        ("class:tui.picker", " " * max(0, width - get_cwidth(hline))),
                     ]
                 )
     return out
@@ -1921,13 +1953,14 @@ def _approval_page_size(budget: int) -> int:
     return budget - 2 if budget > 3 else budget
 
 
-def _elide_middle(lines: list[str], budget: int, *, hint: str = "") -> list[str]:
+def _elide_middle(lines: list[str], budget: int, *, width: int) -> list[str]:
     """Trim ``lines`` to ``budget`` rows, dropping the MIDDLE and saying so.
 
     Both ends are kept on purpose: this renders shell commands for a consent
     prompt, where the part that matters is as likely to be at the end
     (``… && rm -rf /``) as at the start, so truncating the tail could hide
-    exactly what the user needs to see before approving.
+    exactly what the user needs to see before approving. The note fits ``width`` like
+    every other row: one that the window wraps pushes the last rows out of sight.
     """
     if budget <= 0:
         return []
@@ -1937,7 +1970,10 @@ def _elide_middle(lines: list[str], budget: int, *, hint: str = "") -> list[str]
     head = budget // 2
     tail = budget - 1 - head
     kept_tail = lines[len(lines) - tail :] if tail > 0 else []
-    return [*lines[:head], f"… {hidden} more lines hidden{hint} …", *kept_tail]
+    note = f"… {hidden} more lines hidden, PgDn shows them …"
+    if get_cwidth(note) > width:
+        note = f"… {hidden} more, PgDn …"
+    return [*lines[:head], note, *kept_tail]
 
 
 def _approval_is_destructive(kind: str, command: str) -> bool:
@@ -2008,7 +2044,7 @@ def _render_approval_rows(
 
     out: list[list[tuple[str, str]]] = [[(base, " " * width)]]
     head = f"⚠ {title}"
-    out.append(_pad([(base, " " * indent), (head_style, head)], indent + len(head)))
+    out.append(_pad([(base, " " * indent), (head_style, head)], indent + get_cwidth(head)))
     out.append([(base, " " * width)])
     target_lines, reason_lines = _approval_body(request, inner, folder)
     fits = max_body_lines is None or len(target_lines) + len(reason_lines) <= max_body_lines
@@ -2026,18 +2062,22 @@ def _render_approval_rows(
         # The target is what is being consented to, so it keeps the lion's share;
         # the reason is capped at a third and elided first.
         if reason_lines:
-            reason_lines = _elide_middle(
-                reason_lines, max(1, max_body_lines // 3), hint=", PgDn shows them"
-            )
+            reason_lines = _elide_middle(reason_lines, max(1, max_body_lines // 3), width=inner)
         room = max(1, max_body_lines - len(reason_lines))
-        target_lines = _elide_middle(target_lines, room, hint=", PgDn shows them")
+        target_lines = _elide_middle(target_lines, room, width=inner)
     for chunk in (*above, *target_lines):
         out.append(
-            _pad([(base, " " * indent), ("class:tui.approve.target", chunk)], indent + len(chunk))
+            _pad(
+                [(base, " " * indent), ("class:tui.approve.target", chunk)],
+                indent + get_cwidth(chunk),
+            )
         )
     for chunk in (*reason_lines, *below):
         out.append(
-            _pad([(base, " " * indent), ("class:tui.approve.reason", chunk)], indent + len(chunk))
+            _pad(
+                [(base, " " * indent), ("class:tui.approve.reason", chunk)],
+                indent + get_cwidth(chunk),
+            )
         )
     out.append([(base, " " * width)])
     # Folder-wide grant: offered only when the request's files share one

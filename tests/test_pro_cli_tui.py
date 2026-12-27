@@ -44,7 +44,8 @@ EFFORTS = {
 def test_full_screen_pro_picker_saves_reduced_sonnet_thinking(monkeypatch):
     import threading
 
-    from test_tui_config import _FakeSession, _run_live_headless
+    from _live_tui_helpers import STATE_TIMEOUT, run_live_tui
+    from test_tui_config import _FakeSession
 
     from alysis_code.cli_impl.tui.app import ConfigReloadOutcome
 
@@ -81,14 +82,14 @@ def test_full_screen_pro_picker_saves_reduced_sonnet_thinking(monkeypatch):
         reloaded.set()
         return ConfigReloadOutcome.APPLIED
 
-    def feed(pipe):
-        assert opened.wait(5)
-        pipe.send_text("1")
-        pipe.send_text("s")
-        assert reloaded.wait(5)
-        pipe.send_text("/exit\r")
+    def feed(tui):
+        assert opened.wait(STATE_TIMEOUT)
+        tui.send_text("1")
+        tui.send_text("s")
+        assert reloaded.wait(STATE_TIMEOUT)
+        tui.send_text("/exit\r")
 
-    result, _ = _run_live_headless(
+    result, _ = run_live_tui(
         feed,
         config_flow_factory=factory,
         open_config_on_start=True,
