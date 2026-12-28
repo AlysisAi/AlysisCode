@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import threading
 from contextlib import closing
 
 import pytest
 
+from alysis_code.agent.owl_outcome_check import (
+    OUTCOME_CHECK_INSTRUCTIONS,
+    RESULT_CHECK_INSTRUCTIONS,
+)
+from alysis_code.agent.tool_definition import ToolDef
 from alysis_code.llm.types import LLMResponse, ToolCall
 from tests.test_acp_agent import _PNG, _owl_events, _owl_prompt
 from tests.test_acp_resume_continuity import _offline as _offline
@@ -119,6 +125,101 @@ def test_valid_read_does_not_prove_a_failed_grouping(workspace, monkeypatch, rep
             ]
         else:
             assert terminal["type"] in {"turn.failed", "turn.blocked"}, terminal
+
+
+def _reading(steps, reply="Listo."):
+    class Model(_Model):
+        def chat(self, *, messages, **kwargs):
+            answer = super().chat(messages=messages, **kwargs)
+            if steps:
+                return LLMResponse(content="", tool_calls=[steps.pop(0)], raw={})
+            return answer
+
+    return Model(reply)
+
+
+DATA_TOOL = "mcp__data__data_sql"
+
+
+@pytest.mark.parametrize(
+    ("result", "shown"),
+    [({"rows": [["Ταξί", 7]]}, True), ({"error": "No such table.", "recoverable": True}, False)],
+)
+def test_a_list_worked_out_with_the_data_tools_after_a_refusal_is_an_answer(
+    workspace, monkeypatch, result, shown
+):
+    group = {"name": "amounts.csv", "groupColumn": "Item", "sumColumn": "Missing"}
+    steps = [ToolCall("group", "group_owl_csv", group), ToolCall("sql", DATA_TOOL, {"sql": "s"})]
+    model = _reading(steps, "Τα ταξί κόστισαν 7 €.")
+    with closing(_Engine(workspace, monkeypatch, model)) as host:
+        sid, session = _open(host)
+        session.tools[DATA_TOOL] = ToolDef(
+            DATA_TOOL,
+            "Work out figures from the loaded data.",
+            {"type": "object"},
+            lambda _args: result,
+            {"tool_type": "mcp", "mcp_server_id": "data", "owl_observed_read": True},
+        )
+        host.call("session/prompt", _csv(sid, "Item,Cost\nTaxi,7\n", "Πόσο κόστισαν τα ταξί;"))
+        terminal = _terminal(host, sid)
+        assert (terminal["type"] == "turn.done") is shown, terminal
+        assert (model.reply in str(_owl_events(host, sid))) is shown
+
+
+def _last_result(model):
+    fenced = [m["content"] for m in model.requests[-1] if m["role"] == "tool"][-1]
+    return json.loads(fenced.partition("\n")[2].rpartition("\n")[0])
+
+
+def test_a_long_csv_reaches_the_model_in_whole_pages(workspace, monkeypatch):
+    rows = [f"{n:05},Παπαδόπουλος Γεώργιος,{'Οδός Ερμού ' * 6}{n}" for n in range(400)]
+    text = "\n".join(["Αριθμός,Όνομα,Διεύθυνση", *rows]) + "\n"
+    seen, offset, reads = [], 0, 0
+    while offset is not None:
+        step = ToolCall("read", "read_owl_csv", {"name": "amounts.csv", "offset": offset})
+        model = _reading([step])
+        with closing(_Engine(workspace, monkeypatch, model)) as host:
+            sid, _ = _open(host)
+            host.call("session/prompt", _csv(sid, text, "Διάβασέ το."))
+            _terminal(host, sid)
+        result = _last_result(model)
+        seen += [row[0] for row in result["rows"]]
+        offset = result.get("next_offset")
+        reads += 1
+    assert seen == [f"{n:05}" for n in range(400)]
+    assert reads < 5
+
+
+def test_every_sum_of_a_grouped_csv_reaches_the_model(workspace, monkeypatch):
+    names = [f"Πελάτης με μεγάλη επωνυμία {n:03}" for n in range(300)]
+    text = "Πελάτης;Ποσό\n" + "".join(f"{name};1,50\n" for name in names)
+    call = {"name": "amounts.csv", "groupColumn": "Πελάτης", "sumColumn": "Ποσό"}
+    model = _reading([ToolCall("group", "group_owl_csv", call)])
+    with closing(_Engine(workspace, monkeypatch, model)) as host:
+        sid, _ = _open(host)
+        host.call("session/prompt", _csv(sid, text, "Σύνολο ανά πελάτη;"))
+        _terminal(host, sid)
+    assert _last_result(model)["rows"] == [[name, 1.5, 1] for name in names]
+
+
+def test_a_saved_file_reaches_the_model_whole_to_be_changed(workspace, monkeypatch):
+    rows = [["Artikel", "Preis"], *([f"Schraube Größe {n}", n + 0.5] for n in range(400))]
+    sheets = [{"name": "Preise", "rows": rows}]
+    model = _reading(
+        [
+            ToolCall(
+                "make",
+                "make_owl_file",
+                {"name": "Preise.xlsx", "summary": "Preisliste", "sheets": sheets},
+            ),
+            ToolCall("open", "read_owl_file", {"name": "Preise.xlsx"}),
+        ]
+    )
+    with closing(_Engine(workspace, monkeypatch, model)) as host:
+        sid, _ = _open(host)
+        host.call("session/prompt", _owl_prompt(sid, "prices", "Setz die Preise um 5 % hoch."))
+        _terminal(host, sid)
+    assert _last_result(model)["sheets"][0]["rows"] == rows
 
 
 def _context(text):
@@ -264,6 +365,30 @@ def test_only_marked_workspace_files_survive_as_earlier_references(workspace, mo
             assert absent not in str(request)
 
 
+def test_a_file_that_came_with_this_message_is_said_to(workspace, monkeypatch):
+    """After a chat about other tables, "add a total" was answered with their numbers: the new
+    file stood there as a bare path."""
+    from alysis_code.owls_artifacts import create_output
+
+    pdf = create_output(workspace, "juniper", {"name": "Λίστα.pdf", "summary": "Λ", "text": "Λ"})
+    descriptor = json.dumps({"files": [{"path": pdf["path"], "name": "Λίστα.pdf"}], "images": []})
+    model = _Model("Έτοιμο.")
+    with closing(_Engine(workspace, monkeypatch, model)) as engine:
+        sid, _ = _open(engine)
+        prompt = _owl_prompt(sid, "now", "Βάλε σύνολο.")
+        attached = {**_context(descriptor), "_meta": {"alysis": {"owlAttachments": True}}}
+        prompt["prompt"].append(attached)
+        engine.call("session/prompt", prompt)
+        engine.call("session/prompt", _owl_prompt(sid, "later", "Και τώρα;"))
+    said = "attached this to the message they just sent"
+    [note] = [str(m["content"]) for m in model.requests[0] if said in str(m["content"])]
+    assert note.index(said) < note.index(descriptor)
+    # The next message came without it. The chat still knows the file, at its own message.
+    later = str(model.requests[1])
+    assert said not in later
+    assert later.index("Βάλε σύνολο.") < later.index(pdf["path"]) < later.index("Και τώρα;")
+
+
 @pytest.mark.parametrize("ending", ["turn.failed", "turn.blocked", "turn.stopped"])
 def test_a_turn_that_ends_badly_keeps_the_places_of_the_persons_files(
     workspace, monkeypatch, ending
@@ -278,7 +403,8 @@ def test_a_turn_that_ends_badly_keeps_the_places_of_the_persons_files(
 
     class Model(_Model):
         def chat(self, *, messages, **kwargs):
-            if self.requests:
+            # An answer that can't be shown is asked for once more.
+            if len(self.requests) >= (2 if ending == "turn.blocked" else 1):
                 return super().chat(messages=messages, **kwargs)
             if ending == "turn.stopped":
                 self.requests.append(messages)
@@ -342,3 +468,101 @@ def test_descriptors_cannot_grant_file_access(workspace, monkeypatch):
     policy = HostFilePolicy(private_roots=(restricted,), readonly_roots=())
     monkeypatch.setattr(HostFilePolicy, "capture", lambda: policy)
     assert attachment_reference(workspace, descriptor, []) == ""
+
+
+def test_every_file_of_a_message_stays_known_to_later_turns(workspace):
+    from alysis_code.acp.owl_files import attachment_reference
+
+    files = []
+    for index in range(12):
+        path = workspace / ".alysis_files" / f"upload{index}" / f"Τιμολόγιο {index}.pdf"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"%PDF")
+        files.append({"path": str(path), "name": f"{'Ω' * 170}.pdf" if index == 0 else path.name})
+    hidden = workspace / ".git" / "config.pdf"
+    nested = workspace / "docs" / ".alysis_files" / "a.pdf"
+    for path in (hidden, nested):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"%PDF")
+        files.append({"path": str(path), "name": path.name})
+    linked = workspace / ".alysis_files" / "linked"
+    linked.symlink_to(hidden.parent)
+    files.append({"path": str(linked / "config.pdf"), "name": "config.pdf"})
+
+    kept = attachment_reference(workspace, json.dumps({"files": files, "images": []}), [])
+
+    refs = json.loads(kept[kept.index("[") : kept.rindex("]") + 1])
+    assert refs == [
+        {"path": f".alysis_files/upload{i}/Τιμολόγιο {i}.pdf", "name": f"Τιμολόγιο {i}.pdf"}
+        for i in range(12)
+    ]
+
+
+def test_an_owl_keeps_working_in_a_folder_full_of_files(workspace, monkeypatch):
+    model = _Model("Έτοιμο.")
+    with closing(_Engine(workspace, monkeypatch, model)) as first:
+        sid, _ = _open(first)
+        first.call("session/prompt", _owl_prompt(sid, "one", "Φτιάξε τα τιμολόγια."))
+    for index in range(30):
+        (workspace / f"Τιμολόγιο {index}.pdf").write_bytes(b"%PDF")
+    with closing(_Engine(workspace, monkeypatch, model)) as second:
+        _resume(second, sid)
+        second.call("session/prompt", _owl_prompt(sid, "two", "Πόσα είναι;"))
+        assert _terminal(second, sid)["type"] == "turn.done"
+        fresh, _ = _open(second)
+        assert fresh != sid
+
+
+def test_adding_a_list_up_makes_good_a_read_that_needed_its_encoding(workspace, monkeypatch):
+    group = {
+        "name": "amounts.csv",
+        "encoding": "cp1253",
+        "groupColumn": "Item",
+        "sumColumn": "Cost",
+    }
+    steps = [
+        ToolCall("read", "read_owl_csv", {"name": "amounts.csv"}),
+        ToolCall("group", "group_owl_csv", group),
+    ]
+    model = _reading(steps, "Τα ταξί κόστισαν 7 €.")
+    with closing(_Engine(workspace, monkeypatch, model)) as host:
+        sid, _ = _open(host)
+        prompt = _csv(sid, "", "Πόσο κόστισαν τα ταξί;")
+        data = base64.b64encode("Item,Cost\nΤαξί,7\n".encode("cp1253")).decode()
+        prompt["_meta"]["alysis"]["owlFiles"] = [{"name": "amounts.csv", "data": data}]
+        host.call("session/prompt", prompt)
+        terminal = _terminal(host, sid)
+        assert [e["ok"] for e in _owl_events(host, sid) if e["type"] == "step.finished"] == [
+            False,
+            True,
+        ]
+        assert (terminal["type"], terminal.get("summary")) == ("turn.done", model.reply), terminal
+
+
+@pytest.mark.parametrize("read_first", [False, True])
+@pytest.mark.parametrize("claims", [False, True])
+def test_an_answer_that_says_the_column_is_missing_is_shown(
+    workspace, monkeypatch, read_first, claims
+):
+    group = {"name": "amounts.csv", "groupColumn": "Región", "sumColumn": "Cost"}
+    steps = [ToolCall("group", "group_owl_csv", group)]
+    if read_first:
+        steps.insert(0, ToolCall("read", "read_owl_csv", {"name": "amounts.csv"}))
+    model = _reading(steps, "La lista no tiene columna de región. ¿Te lo sumo por artículo?")
+    chat = model.chat
+
+    def reviewed(*, messages, **kwargs):
+        if messages[0]["content"] == RESULT_CHECK_INSTRUCTIONS:
+            return LLMResponse('{"claims_result": false}', [], {})
+        if messages[0]["content"] == OUTCOME_CHECK_INSTRUCTIONS:
+            assert [step["id"] for step in json.loads(messages[1]["content"])["steps"]] == ["group"]
+            verdict = {"id": "group", "claims_done": claims, "sentence": None}
+            return LLMResponse(json.dumps({"steps": [verdict]}), [], {})
+        return chat(messages=messages, **kwargs)
+
+    model.chat = reviewed
+    with closing(_Engine(workspace, monkeypatch, model)) as host:
+        sid, _ = _open(host)
+        host.call("session/prompt", _csv(sid, "Item,Cost\nTaxi,7\n", "¿Cuánto por región?"))
+        terminal = _terminal(host, sid)
+        assert (terminal["type"] == "turn.done") is not claims, terminal

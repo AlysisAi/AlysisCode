@@ -22,7 +22,9 @@ from ..owls_failures import display_name
 from ..person_request import schedule_target_matches
 from ..private_text import holds_private_text
 from ..user_questions import MAX_ANSWER_CHARS, UserQuestionBroker
+from .owl_files import UPLOAD_FOLDER
 from .owl_first_run import OwlFirstRun
+from .owl_schedule_words import schedule_words
 from .owl_text import screened_prose
 from .owl_turn import _PRIVATE_ENVELOPE, _public_text
 
@@ -262,22 +264,22 @@ def _approval_card(
     files = _files(payload, workspace)
     named = {os.path.normpath(file) for file in (*_files(payload), *files)}
     scope = [
-        _with_hidden_signs(_public_text(str(value))).strip()
+        _shown_file(value)
+        if key in {"path", "source"} and isinstance(value, str)
+        else _with_hidden_signs(_public_text(str(value))).strip()[:180]
         for key, value in arguments.items()
-        if key in {"account", "target", "path", "label", "count", "limit", "name", "query"}
+        # A count or a limit is a bare number here, and "(20)" names nothing the step touches.
+        if key in {"account", "target", "path", "source", "label", "name", "query"}
         and type(value) in {str, int}
         # The approval names its files itself, below.
         and not (key == "path" and os.path.normpath(str(value)) in named)
     ]
     scope = [value for value in scope if value and len(value.splitlines()) == 1]
-    shown = [_shown_file(file) for file in files[:4]]
+    scope.extend(_shown_file(file) for file in files[:4])
     # Each thing is named once. Complete names are compared, never shortened or case-folded ones.
-    # A long path or name keeps its end, which says what kind of file it is.
-    scope = [
-        f"…{value[-179:]}" if len(value) > 180 and value in shown else value[:180]
-        for value in dict.fromkeys([*scope, *shown])
-        if value
-    ]
+    scope = [value for value in dict.fromkeys(scope) if value]
+    if len(files) > 4:
+        scope.append(f"+{len(files) - 4}")
     destructive = (
         risk == "destructive"
         or payload.get("destructive") is True
@@ -288,8 +290,14 @@ def _approval_card(
     if unverified:
         operation = _public_text(str(metadata.get("mcp_tool_id") or "")).strip()
         app = app or _public_text(str(metadata.get("mcp_server_id") or "")).strip()
+    elif not operation:
+        # A tool that declares no title still says what it does through its name.
+        operation = _spoken_name(metadata.get("mcp_tool_id"))
     if not unverified and metadata.get("mcp_server_id") == "agents":
         host_tool = metadata.get("host_mcp_tool")
+        if host_tool == "delete_trigger":
+            if card := _routine_card({**arguments, "action": "delete"}, owl_names or {}):
+                return {**card, **_severity(destructive, risk)}
         if host_tool == "trigger" and not destructive:
             if card := schedule_review(metadata.get("owl_schedule_preview")):
                 return card
@@ -302,16 +310,23 @@ def _approval_card(
         if not destructive:
             if card := _picture_card(host_tool, arguments, risk):
                 return card
+            if host_tool == "select_computer":
+                return _computer_card(arguments, risk)
     if not unverified and metadata.get("mcp_server_id") == "email":
         if card := _email_card(metadata.get("host_mcp_tool"), arguments):
             return card
     if not (app or operation or metadata.get("mcp_server_id")):
         if card := _file_card(payload, arguments, files, destructive=destructive, risk=risk):
             return card
+        if card := _outside_card(payload, arguments, destructive=destructive, risk=risk):
+            return card
     computer = call.get("kind") == "execute"
     title_copy: dict[str, Any] | None = None
     scope_copy: dict[str, Any] | None = None
     if metadata.get("owl_file_replace") is True:
+        # The question names the owl's own file as its card does. Where the app keeps it is no
+        # place the person knows.
+        scope = []
         preview = _with_hidden_signs(_public_text(str(payload.get("preview") or ""))).rstrip(" ?")
         title = (preview or card_words("title.replaceFile")) + "?"
         action = "action.replaceFile"
@@ -366,6 +381,7 @@ def _approval_card(
             # card's warning says that it can't be undone.
             allow = card_words("title.allowChange")
             title = "Allow an action that can't be undone" + title.removeprefix(allow)
+    requested = " · ".join(scope) or ("" if app or operation else _asked_for(payload))
     return {
         "title": title,
         "action": card_words(action),
@@ -373,8 +389,13 @@ def _approval_card(
             _detail(label, value, value_copy)
             for label, value, value_copy in (
                 ("label.app", app, None),
-                ("label.action", operation or title.rstrip("?"), None if operation else title_copy),
-                ("label.scope", " · ".join(scope), scope_copy),
+                ("label.action", operation, None),
+                # The title said it already.
+                (
+                    "label.scope",
+                    "" if requested.rstrip(" ?") == title.rstrip("?") else requested,
+                    scope_copy,
+                ),
             )
             if value
         ],
@@ -386,6 +407,23 @@ def _approval_card(
             else {}
         ),
     }
+
+
+def _spoken_name(value: Any) -> str:
+    """A tool's identifier as words: ``publish_page`` and ``publishPage`` are "Publish page"."""
+    words = re.sub(r"(?<=[^\W\dA-Z_])(?=[A-Z])|[\W_]+", " ", str(value or "")).strip()
+    return _public_text(words[:1].upper() + words[1:].lower()).strip()[:120]
+
+
+def _asked_for(payload: dict[str, Any]) -> str:
+    """What a step without a name or a file of its own would run, or else why it asks: nobody can
+    decide on a card that says neither."""
+    for key in ("command", "preview", "reason"):
+        value = payload.get(key)
+        text = _with_hidden_signs(_public_text(value)).strip() if isinstance(value, str) else ""
+        if text:
+            return text if len(text) <= 600 else text[:599] + "…"
+    return ""
 
 
 def _severity(destructive: bool, risk: Any) -> dict[str, str]:
@@ -417,10 +455,16 @@ def _shown_file(file: str) -> str:
     Where the file is belongs to what the person decides about, so the check that keeps local paths
     out of other labels sees each part of the path by itself. A sign that would turn the name around
     shows as one, or "invoice<it>fdp.exe" would read as "invoiceexe.pdf".
+    A very long one keeps its end, where the name is, and a file sent with a message goes by its
+    name: the folder its copy is in is Alysis's own.
     """
+    folder, _, sent = file.replace("\\", "/").removeprefix("./").partition("/")
+    if folder == UPLOAD_FOLDER and "/" in sent:
+        file = sent.partition("/")[2]
     parts = re.split(r"([\\/])", redact_secrets(file))
     shown = "".join(_public_text(part) or "…" if part else "" for part in parts)
-    return _with_hidden_signs(" ".join(shown.split("\n"))).strip()
+    text = _with_hidden_signs(" ".join(shown.split("\n"))).strip()
+    return text if len(text) <= 180 else "…" + text[-179:]
 
 
 #: The Engine's own file steps as the person reads them: title, what they allow, and the step's own
@@ -447,6 +491,16 @@ _FILE_STEPS = {
     "artifact_check": _FILE_OPEN,
     "consumer_verification": _FILE_OPEN,
 }
+_PAGE_PICTURES = (
+    "Save pictures of this file's pages to look at them?",
+    "save pictures of this file's pages",
+    "filePictures",
+)
+_FILE_AND_PAGE_PICTURES = (
+    "Allow this file change, and save pictures of its pages to look at them?",
+    "change this file and save pictures of its pages",
+    "fileChangePictures",
+)
 #: The names a card lists; the request under them has the rest.
 _FILES_SHOWN = 20
 
@@ -471,6 +525,13 @@ def _file_card(
     if steps is None or not names or metadata.get("owl_file_replace") is True:
         return None
     title, action, operation = steps[len(names) > 1]
+    if metadata.get("purpose") == "verification_files" and metadata.get("source_artifact"):
+        # They go to a folder with a random name, which tells nobody whose pages they show.
+        title, action, operation = _PAGE_PICTURES
+        names = [_shown_file(str(metadata["source_artifact"])) or "…"]
+    elif metadata.get("purpose") == "document_with_verification_files":
+        title, action, operation = _FILE_AND_PAGE_PICTURES
+        names = names[:1]  # The other is the folder for its pictures.
     if kind in ("fs_move", "fs_copy") and len(names) == 2:
         details = [{"label": "From", "value": names[0]}, {"label": "To", "value": names[1]}]
     else:
@@ -489,6 +550,260 @@ def _file_card(
                 if arguments
                 else {}
             ),
+        },
+    }
+
+
+#: A file step outside the owl's folder, which asks for the place: title, what it allows, and the
+#: step's own id, which a client translates. First for one file or folder, then for several.
+_OUTSIDE_READ = (
+    (
+        "Read this file outside the owl's folder?",
+        "read this file outside the owl's folder",
+        "fileReadOutside",
+    ),
+    (
+        "Read these files outside the owl's folder?",
+        "read these files outside the owl's folder",
+        "filesReadOutside",
+    ),
+)
+_OUTSIDE_LOOK = (
+    (
+        "Look through this folder outside the owl's folder?",
+        "look through this folder",
+        "folderReadOutside",
+    ),
+) * 2
+_OUTSIDE_CHANGE = (
+    (
+        "Change this file outside the owl's folder?",
+        "change this file outside the owl's folder",
+        "fileChangeOutside",
+    ),
+) * 2
+_OUTSIDE_STEPS = {
+    "fs_read": _OUTSIDE_READ,
+    "asset_view": _OUTSIDE_READ,
+    "artifact_check": _OUTSIDE_READ,
+    "document_operation": _OUTSIDE_READ,
+    "fs_list": _OUTSIDE_LOOK,
+    "search_rg": _OUTSIDE_LOOK,
+    "symbol_search": _OUTSIDE_LOOK,
+    "fs_write": _OUTSIDE_CHANGE,
+    "fs_edit": _OUTSIDE_CHANGE,
+    "fs_delete": (
+        (
+            "Delete this file outside the owl's folder?",
+            "delete this file outside the owl's folder",
+            "fileDeleteOutside",
+        ),
+        (
+            "Delete these files outside the owl's folder?",
+            "delete these files outside the owl's folder",
+            "filesDeleteOutside",
+        ),
+    ),
+    "fs_move": (
+        (
+            "Move this file outside the owl's folder?",
+            "move this file outside the owl's folder",
+            "fileMoveOutside",
+        ),
+    )
+    * 2,
+    "fs_copy": (
+        (
+            "Copy this file outside the owl's folder?",
+            "copy this file outside the owl's folder",
+            "fileCopyOutside",
+        ),
+    )
+    * 2,
+    "fs_mkdir": (
+        (
+            "Create this folder outside the owl's folder?",
+            "create this folder outside the owl's folder",
+            "folderCreateOutside",
+        ),
+    )
+    * 2,
+}
+
+
+def _outside_card(
+    payload: dict[str, Any], arguments: dict[str, Any], *, destructive: bool, risk: Any
+) -> dict[str, Any] | None:
+    """A file step in a folder that isn't the owl's: what it does, and to what.
+
+    The folder is named once and whole, as the same end of a path can be on another disk. A read
+    also opens the rest of the folder to the owl for a while, so the card says so.
+    """
+    metadata = payload.get("metadata") or {}
+    tool, access = metadata.get("tool"), metadata.get("access")
+    steps = _OUTSIDE_STEPS.get(tool) if isinstance(tool, str) else None
+    files = _files(payload)
+    if payload.get("approval_kind") != "sandbox_access" or not files:
+        return None
+    if steps is None:
+        if access != "read":
+            return None
+        return _command_reads_outside(payload, files, destructive=destructive, risk=risk)
+    reads = steps in (_OUTSIDE_READ, _OUTSIDE_LOOK)
+    # The approval's own word decides: a step that gets more than reading is never called a read.
+    if access != ("read" if reads else "write"):
+        return None
+    # The engine lists the files the step names, and then the folder it gets access to. They are one
+    # when the step is about a whole folder.
+    *named, folder = files
+    look = steps is _OUTSIDE_LOOK or not named
+    title, action, operation = (_OUTSIDE_LOOK if reads and look else steps)[len(named) > 1]
+    if tool in ("fs_move", "fs_copy") and len(named) == 2:
+        rows = [("From", _shown_file(named[0])), ("To", _shown_file(named[1]))]
+    elif reads and look:
+        rows = [("Folder", _shown_file(folder))]
+    else:
+        names = [_shown_file(_name_in(folder, file)) or "…" for file in named]
+        more = [f"+{len(names) - _FILES_SHOWN}"] if len(names) > _FILES_SHOWN else []
+        label = "Folder" if tool == "fs_mkdir" else "Files" if len(names) > 1 else "File"
+        rows = [
+            (label, "\n".join([*names[:_FILES_SHOWN], *more])),
+            ("In" if tool == "fs_mkdir" else "Folder", _shown_file(folder)),
+        ]
+    # Only the approval's reason says that it holds beyond this one step (agent/scoped_access.py).
+    if reads and "until your next message" in str(payload.get("reason") or ""):
+        rows.append(
+            (
+                "Also allows",
+                "reading any file in this folder and the folders in it until your next message",
+            )
+        )
+    request = {**arguments, "files": [redact_secrets(file) for file in files]}
+    return {
+        "title": title,
+        "action": action,
+        "details": [{"label": label, "value": value} for label, value in rows if value],
+        **_severity(destructive, risk),
+        "raw": {
+            "operationId": operation,
+            "request": json.dumps(request, ensure_ascii=False, indent=2)[:8000],
+        },
+    }
+
+
+#: How long a command's extra access lasts, by the approval's own scope.
+_ACCESS_LASTS = {
+    "operation": "For this step only",
+    "turn": "Until this reply ends",
+    "session": "In this chat, until you take it back",
+}
+
+
+def _command_reads_outside(
+    payload: dict[str, Any], folders: list[str], *, destructive: bool, risk: Any
+) -> dict[str, Any] | None:
+    """A command that gets to read more folders, and what else it does as far as the engine knows."""
+    command = _as_sent(str(payload.get("command") or ""))
+    metadata = payload.get("metadata") or {}
+    lasts = _ACCESS_LASTS.get(str(metadata.get("scope")))
+    if not command or lasts is None:
+        return None
+    deletes = metadata.get("deletes")
+    sentence = deletes.get("sentence") if isinstance(deletes, dict) else None
+    rows = (
+        ("Command", command if len(command) <= 600 else command[:599] + "…"),
+        ("What it deletes", _as_sent(sentence) if isinstance(sentence, str) else ""),
+        (
+            "Folders" if len(folders) > 1 else "Folder",
+            "\n".join(_shown_file(folder) or "…" for folder in folders),
+        ),
+        ("May read there", lasts),
+    )
+    request = redact_secrets({"command": payload.get("command"), "folders": folders})
+    return {
+        "title": "Run this command and let it read outside the owl's folder?",
+        "action": "run this command and let it read there",
+        "details": [{"label": label, "value": value} for label, value in rows if value],
+        **_severity(destructive, risk),
+        "raw": {
+            "operationId": "commandReadOutside",
+            "request": json.dumps(request, ensure_ascii=False, indent=2)[:8000],
+        },
+    }
+
+
+def _name_in(folder: str, file: str) -> str:
+    """A file's name counted from the folder the card shows, or its whole path elsewhere."""
+    start = folder.rstrip("\\/")
+    inside = file.startswith(start) and file[len(start) : len(start) + 1] in ("/", "\\")
+    return file[len(start) + 1 :] if inside else file
+
+
+#: The places an owl can choose for a chat: title, what it allows, the step's own id, which a client
+#: translates, where that is, and what changes. A choice holds from the owl's next step on, for this
+#: chat alone.
+_COMPUTERS = {
+    "local": (
+        "Continue this chat on your own computer?",
+        "continue this chat on your own computer",
+        "computerYours",
+        "Your own computer, the one Alysis runs on",
+        "The owl's next steps in this chat happen there, not on the owl's own computer.",
+    ),
+    "vm": (
+        "Continue this chat on the owl's own computer?",
+        "continue this chat on the owl's own computer",
+        "computerOwls",
+        "The owl's own private computer, separate from yours",
+        "The owl's next steps in this chat happen there, not on your computer.",
+    ),
+    "cloud": (
+        "Continue this chat on the owl's cloud computer?",
+        "continue this chat on the owl's cloud computer",
+        "computerCloud",
+        "The owl's own computer in the cloud, separate from yours",
+        "The owl's next steps in this chat happen there, not on your computer.",
+    ),
+    "auto": (
+        "Let the owl choose the computer for this chat?",
+        "let the owl choose the computer for this chat",
+        "computerAuto",
+        "The computer you chose for this owl, if it is available. Otherwise one of the owl's own",
+        "The owl's next steps in this chat happen there. "
+        "That is your own computer only if you had already chosen it for this owl.",
+    ),
+}
+_OTHER_COMPUTER = (
+    "Continue this chat on another computer?",
+    "continue this chat on another computer",
+    "computerOther",
+)
+
+
+def _computer_card(arguments: dict[str, Any], risk: Any) -> dict[str, Any]:
+    """Which computer the owl goes on working on, and that its next steps happen there."""
+    surface = arguments.get("surface")
+    known = _COMPUTERS.get(surface) if isinstance(surface, str) and len(arguments) == 1 else None
+    if known is not None:
+        title, action, operation, where, then = known
+    else:
+        title, action, operation = _OTHER_COMPUTER
+        where = ", ".join(
+            f"{_field_name(key)}: {_setting(value)}" for key, value in arguments.items()
+        )
+        then = "The owl's next steps in this chat happen there."
+    return {
+        "title": title,
+        "action": action,
+        "details": [
+            {"label": label, "value": value}
+            for label, value in (("Where", where), ("What changes", then))
+            if value
+        ],
+        **_severity(False, risk),
+        "raw": {
+            "operationId": operation,
+            "request": json.dumps(arguments, ensure_ascii=False, indent=2)[:8000],
         },
     }
 
@@ -595,8 +910,8 @@ def _with_hidden_signs(value: str) -> str:
 
 
 def _as_sent(value: str) -> str:
-    """An outgoing message's own words, whatever they look like: the person answers for them, so a field that is sent is never
-    left off the card. Only a secret is replaced, and a character that would hide something shows as one."""
+    """The words of a message or a task as they are, whatever they look like: the person answers for them, so a field that is
+    sent is never left off the card. Only a secret is replaced, and a character that would hide something shows as one."""
     shown = _with_hidden_signs(redact_secrets(value)).strip()
     return shown or ("…" if value.strip() else "")
 
@@ -743,7 +1058,8 @@ def schedule_review(
 
     def field(key: str) -> str:
         value = preview.get(key)
-        if not isinstance(value, str) or _public_text(value).strip() != value.strip():
+        # A text with a key in it isn't one the person could read in full.
+        if not isinstance(value, str) or redact_secrets(value) != value:
             return ""
         return value.strip()
 
@@ -774,10 +1090,14 @@ def schedule_review(
         ("label.task", instructions, None),
     ]
     return {
-        "title": name,
+        "title": _with_hidden_signs(name),
         "action": card_words("action.createRoutine"),
         "raw": {"operationId": "scheduleCreate"},
-        "details": [_detail(label, value, copy) for label, value, copy in fields if value],
+        "details": [
+            _detail(label, _with_hidden_signs(value), copy)
+            for label, value, copy in fields
+            if value
+        ],
         **_card_copy(None, "action.createRoutine"),
         "intent": "warning",
     }
@@ -791,6 +1111,7 @@ _ROUTINE_STEPS = {
     "pause": ("Pause this routine?", "pause this routine", "routinePause"),
     "resume": ("Turn this routine back on?", "turn this routine back on", "routineResume"),
     "run_now": ("Run this routine now?", "run this routine now", "routineRun"),
+    "delete": ("Delete this routine?", "delete this routine", "routineDelete"),
 }
 
 
@@ -888,13 +1209,15 @@ def _setting(value: Any) -> str:
         return ", ".join(filter(None, map(_setting, value)))
     if isinstance(value, bool):
         return "yes" if value else "no"
-    return "" if value is None else _public_text(str(value)).strip()
+    return "" if value is None else _as_sent(str(value))
 
 
 def _schedule(value: Any) -> str:
     """A time in a line. Its words speak for themselves; a number or a yes needs its name."""
     if not isinstance(value, dict):
         return _setting(value)
+    if words := schedule_words(value):
+        return _public_text(words)
     parts = []
     for key, item in value.items():
         name = str(key).replace("_", " ")
@@ -938,7 +1261,7 @@ def _owl_approval(
         "details": [
             _detail(label, value)
             for label, key in fields
-            if isinstance(raw := arguments.get(key), str) and (value := _public_text(raw).strip())
+            if isinstance(raw := arguments.get(key), str) and (value := _as_sent(raw))
         ],
         **_card_copy(_ref(title, **words), action),
         "intent": "warning",
@@ -1127,11 +1450,10 @@ class OwlQuestions:
         text = {part: {"type": "string", "maxLength": limit} for part, limit in CARD_CHARS.items()}
         return ToolDef(
             QUESTION_TOOL,
-            "Pause for one consequential decision with 2 to 4 short distinct options "
-            + REPLY_LANGUAGE
-            + ". Put the expected choice first. Do not include an Other option. Check supplied "
-            "memory and the shared profile first. Ask for the missing time before scheduling work "
-            "when the person supplied only a day. Ask open-ended questions in plain chat. "
+            "Pause for one consequential decision with 2 to 4 short distinct options in the language "
+            "you reply in. Put the expected choice first. Do not include an Other option. Check "
+            "supplied memory and the shared profile first. Ask for the missing time before "
+            "scheduling work when the person supplied only a day. "
             "Use this by itself. The answer is the person's decision on this question. A tool "
             "step that needs approval shows its own card, so call that tool instead of asking "
             "about the step here: a yes here doesn't stand in for it. For a step that shows no "

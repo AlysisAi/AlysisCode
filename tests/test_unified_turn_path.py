@@ -517,6 +517,27 @@ def test_repro_gate_binds_only_after_observed_failing_pre_fix_run() -> None:
     )
 
 
+def test_a_new_script_that_failed_until_it_was_corrected_reproduces_nothing() -> None:
+    state = TurnExecutionState(execution_requested=True)
+    state.repro_runs.append(_repro_run(phase=ReproPhase.PRE_FIX, passed=False))
+    state.repro_runs.append(_repro_run(phase=ReproPhase.PRE_FIX, passed=True))
+    assert not state.repro_protocol_applicable(
+        enabled=True, turn_intent="execute", engagement_based=True
+    )
+    # Another file that still fails is not answered by it.
+    state.repro_runs.append(
+        ReproRun(
+            command="python άλλο.py",
+            artifact_paths=("άλλο.py",),
+            phase=ReproPhase.PRE_FIX,
+            passed=False,
+        )
+    )
+    assert state.repro_protocol_applicable(
+        enabled=True, turn_intent="execute", engagement_based=True
+    )
+
+
 class _CapturingReplyClient(_FinalReplyClient):
     def __init__(self, reply: str) -> None:
         super().__init__(reply)
@@ -552,6 +573,31 @@ def test_unified_readonly_turn_gets_no_repro_directive(tmp_path: Path, monkeypat
 
     try:
         assert session.run_turn("What does the parser module do?") == 0
+    finally:
+        session.close()
+
+    assert not any(
+        REPRODUCTION_FIRST_CONDITIONAL_DIRECTIVE in content
+        for content in client.seen_system_messages
+    )
+
+
+@pytest.mark.parametrize(
+    "instruction", ["Fix the crash in the parser.", "Arregla el error del analizador."]
+)
+def test_execute_turn_without_a_way_to_run_commands_gets_no_repro_directive(
+    tmp_path: Path, instruction: str
+) -> None:
+    # An owl's chat or a run without a usable sandbox cannot run a reproduction, so the
+    # directive would only cost prompt on every step.
+    session = _unified_session(tmp_path, mode="review")
+    for name in ("shell_run", "verify_run"):
+        session.tools.pop(name, None)
+    client = _CapturingReplyClient("Done.")
+    session.client = client  # type: ignore[assignment]
+
+    try:
+        assert session.run_turn(instruction) == 0
     finally:
         session.close()
 

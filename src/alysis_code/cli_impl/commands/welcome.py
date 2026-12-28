@@ -572,12 +572,6 @@ def printWelcome(
     return banner
 
 
-def _chat_session_info_line(*, workspace: Path, model: str, mode: str) -> str:
-    workspace_name = workspace.name or os.fspath(workspace)
-    parts = [workspace_name, str(model or "?").strip() or "?", str(mode or "?").strip() or "?"]
-    return " · ".join(parts)
-
-
 def _render_command_sections_panel(
     *,
     title: str,
@@ -672,22 +666,6 @@ def _chat_visible_commands() -> list[str]:
     return list(_CHAT_GLOBAL_VISIBLE_COMMANDS)
 
 
-def _chat_completer_commands() -> list[str]:
-    return _ordered_unique_strings(
-        _CHAT_GLOBAL_VISIBLE_COMMANDS
-        + [
-            "/usage hud",
-            "/usage hud on",
-            "/usage hud off",
-            "/usage hud status",
-            "/terminals list",
-            "/terminals show",
-            "/terminals kill",
-            "/terminals help",
-        ]
-    )
-
-
 def _suggest_chat_command(raw_command: str) -> str | None:
     candidate = raw_command.strip().lower()
     if not candidate.startswith("/"):
@@ -713,6 +691,7 @@ def _rebuild_session_tools_for_mode(*, session: Any, mode: str) -> None:
     execution = prepare_session_execution(session, mode)
     build_kwargs = _session_build_tools_kwargs(session=session, mode=mode)
     build_kwargs["cfg"] = execution.cfg
+    build_kwargs["model_window"] = lambda: session.model_window()
     build_kwargs["shell_runner"] = execution.shell_runner
     build_kwargs["shell_environment"] = execution.shell_environment
     build_kwargs["subagent_coordinator_sink"] = lambda coordinator: coordinator_holder.__setitem__(

@@ -52,7 +52,7 @@ def replace_part(path: Path, name: str, transform) -> None:
         {"merge_ranges": ["A1:C1", "B1:C1"]},
         {"merge_ranges": ["A1:C1"], "cells": {"B1": "0002"}},
         {"merge_ranges": ["A1:C1"], "cells": {"C1": {"formula": "=1+2"}}},
-        {"merge_ranges": ["A1:C1"], "cells": {"B1": {"value": None, "format": {"bold": True}}}},
+        {"merge_ranges": ["A1:C1"], "cells": {"B1": {"value": 0, "format": {"bold": True}}}},
         {"merge_ranges": ["A1:C1"], "tables": [{"name": "Cases", "range": "A1:A2"}]},
         {"row_heights": {"1": False}},
         {"row_heights": {"9999": 16}},
@@ -63,6 +63,83 @@ def test_unsafe_or_destructive_heading_geometry_fails_before_publication(tmp_pat
     with pytest.raises(ValueError):
         create(tmp_path, {"sheets": [{"name": "Å", "rows": [["Étapes"], [2]], **extra}]})
     assert not (tmp_path / "source.xlsx").exists()
+
+
+@pytest.mark.parametrize("filler", ["", None])
+def test_a_title_may_span_the_empty_cells_that_fill_up_its_row(tmp_path, filler):
+    rows = [["Σύνοψη τιμολογίων", filler, filler], ["Αρ.", "Ημ/νία", "Ποσό"], ["Τ-1", "", 12.5]]
+    path, _ = create(tmp_path, {"sheets": [{"name": "Å", "rows": rows, "merge_ranges": ["A1:C1"]}]})
+    with closing(openpyxl.load_workbook(path)) as book:
+        assert str(book.active.merged_cells) == "A1:C1"
+        assert book.active["A1"].value == "Σύνοψη τιμολογίων"
+        assert book.active["C3"].value == 12.5
+
+
+@pytest.mark.parametrize("covered", [" ", 0, False, "Σ", {"value": " ", "format": {"bold": True}}])
+def test_a_merge_that_would_hide_something_names_the_cell(tmp_path, covered):
+    rows = [["Titre", None, covered]]
+    with pytest.raises(ValueError, match="cell with content: C1"):
+        create(tmp_path, {"sheets": [{"name": "Å", "rows": rows, "merge_ranges": ["A1:C1"]}]})
+    assert not (tmp_path / "source.xlsx").exists()
+
+
+@pytest.mark.parametrize("empty", [None, ""])
+def test_a_format_for_the_whole_range_of_a_merge_goes_to_the_merged_cell(tmp_path, empty):
+    look = {"bold": True, "fill": "#DDEEFF"}
+    rows = [
+        [{"value": "Budget für März", "format": {"font_size": 16}}]
+        + [{"value": empty, "format": look}] * 2,
+        ["Miete", 800, "ok"],
+    ]
+    spec = {"name": "Å", "rows": rows, "merge_ranges": ["A1:C1"]}
+    path, _ = create(tmp_path, {"sheets": [spec]})
+    with closing(openpyxl.load_workbook(path)) as book:
+        title = book.active["A1"]
+        assert str(book.active.merged_cells) == "A1:C1"
+        assert (title.value, title.font.sz, title.font.b) == ("Budget für März", 16, True)
+        assert title.fill.fgColor.rgb == "FFDDEEFF"
+        assert book.active["C2"].value == "ok"
+
+
+@pytest.mark.parametrize("widths", [[30, 12, 12], {"A": 30, "B:C": 12}])
+def test_widths_of_a_new_sheet_are_named_as_in_an_edit(tmp_path, widths):
+    sheet = {"name": "Τιμές", "rows": [["Προϊόν", "2025", "2026", 123456789012345]]}
+    sheets.create({"sheets": [{**sheet, "column_widths": widths}]}, tmp_path / "a.xlsx", tmp_path)
+    columns = openpyxl.load_workbook(tmp_path / "a.xlsx").active.column_dimensions
+    shown = {
+        number: round(entry.width)
+        for entry in columns.values()
+        for number in range(entry.min, entry.max + 1)
+    }
+    assert [shown[1], shown[2], shown[3]] == [31, 13, 13]
+    assert shown[4] > 13  # Without a given width a long number still gets its room.
+
+
+@pytest.mark.parametrize("widths", [{"2": 9}, {"C:B": 9}, {"b": 9}, {"B": True}, [101], "B"])
+def test_widths_that_name_no_column_or_size_are_refused(widths):
+    with pytest.raises(ValueError, match="column"):
+        sheets._create_spec({"sheets": [{"name": "A", "rows": [[1]], "column_widths": widths}]})
+
+
+def test_a_merge_without_content_is_named():
+    sheet = {"name": "数据", "rows": [["标题"], [], [1, 2]], "merge_ranges": ["A1:B1", "A2:B2"]}
+    with pytest.raises(ValueError, match="A2:B2 has no content in A2"):
+        sheets._create_spec({"sheets": [sheet]})
+
+
+def test_a_range_can_be_formatted_and_merged_in_one_edit(tmp_path):
+    rows = [["Προϋπολογισμός"], ["Ενοίκιο", 800, "ok"]]
+    path, saved = create(tmp_path, {"sheets": [{"name": "Å", "rows": rows}]})
+    changes = [
+        {"sheet": "Å", "range": "A1:C1", "format": {"bold": True, "fill": "#DDEEFF"}},
+        {"sheet": "Å", "merge_ranges": ["A1:C1"]},
+    ]
+    edit(tmp_path, path, saved["source_sha256"], changes)
+    with closing(openpyxl.load_workbook(tmp_path / "revised.xlsx")) as book:
+        assert str(book.active.merged_cells) == "A1:C1"
+        assert book.active["A1"].value == "Προϋπολογισμός"
+        assert book.active["A1"].fill.fgColor.rgb[-6:] == "DDEEFF"
+        assert [cell.value for cell in book.active[2]] == ["Ενοίκιο", 800, "ok"]
 
 
 def test_merged_multiline_heading_gets_native_height_and_leaves_header_cells_sortable(tmp_path):
@@ -569,10 +646,9 @@ def test_parts_of_other_programs_survive_a_cell_edit(tmp_path, part):
         assert book["Έσοδα"]["B2"].value == 10
 
 
-@pytest.mark.parametrize("part", ["xl/vbaProject.bin", "_xmlsignatures/sig1.xml"])
-def test_macros_and_signatures_reject_edit_without_losing_source(tmp_path, part):
+def test_a_signature_rejects_an_edit_without_losing_source(tmp_path):
     source, _ = create(tmp_path)
-    replace_part(source, part, lambda _: b"<unsupported />" if part.endswith(".xml") else b"macro")
+    replace_part(source, "_xmlsignatures/sig1.xml", lambda _: b"<unsupported />")
     original = source.read_bytes()
     with pytest.raises(ValueError, match="safely edited"):
         edit(
@@ -652,14 +728,6 @@ def test_a_workbook_with_web_links_is_edited_and_keeps_them(tmp_path):
     with closing(openpyxl.load_workbook(output)) as book:
         assert book["Data"]["B2"].value == 10
         assert book["Data"]["A1"].hyperlink.target == "https://example.com"
-
-
-def test_macro_extension_rejected(tmp_path):
-    source, _ = create(tmp_path)
-    macro = source.with_suffix(".xlsm")
-    source.rename(macro)
-    with pytest.raises(ValueError, match="macro-enabled"):
-        sheets.inspect(macro)
 
 
 @pytest.mark.parametrize(
@@ -806,15 +874,8 @@ def test_inspect_non_finite_values_stays_json_safe_and_a_cell_can_be_repaired(tm
     assert sheets.inspect(output)["editable"]
 
 
-def test_edit_table_header_and_non_anchor_merge_rejected(tmp_path):
+def test_edit_non_anchor_merge_rejected(tmp_path):
     source, result = create(tmp_path)
-    with pytest.raises(ValueError, match="table header"):
-        edit(
-            tmp_path,
-            source,
-            result["source_sha256"],
-            [{"sheet": "Έσοδα", "cell": "A1", "value": "changed"}],
-        )
     with closing(openpyxl.load_workbook(source)) as book:
         book.active.merge_cells("A6:B6")
         book.save(source)
@@ -980,7 +1041,7 @@ def test_columns_without_a_width_show_their_numbers(tmp_path, value, number_form
     with closing(openpyxl.load_workbook(source)) as book:
         widths = [d.width for d in book.active.column_dimensions.values() if d.min <= 2 <= d.max]
     assert widths and widths[0] >= len(shown) + 1
-    # A width the request gives is kept, as is the ordinary width of short numbers and text.
+    # A width the request gives is kept, as is the ordinary width of short numbers.
     sheet = {"name": "Α", "column_widths": [5], "rows": [[formatted, 7, "Μακρύ κείμενο " * 9]]}
     given = tmp_path / "given.xlsx"
     if not isinstance(value, str):
@@ -988,7 +1049,9 @@ def test_columns_without_a_width_show_their_numbers(tmp_path, value, number_form
         with closing(openpyxl.load_workbook(given)) as book:
             assert 5 <= book.active.column_dimensions["A"].width < 6
             assert "B" not in book.active.column_dimensions
-            assert "C" not in book.active.column_dimensions
+            # A long text at the end of a row wraps, or a printed page would cut it off.
+            assert book.active.column_dimensions["C"].width > 40
+            assert book.active["C1"].alignment.wrap_text
 
 
 @pytest.mark.parametrize(
@@ -1167,3 +1230,183 @@ def test_every_openpyxl_module_with_a_notice_about_reading_is_heard():
         "openpyxl.xml.__init__",  # the installed lxml is too old
     }
     assert speaking - not_about_reading == set(sheets._OPENPYXL_READERS)
+
+
+def _saved(tmp_path, sheet):
+    output = tmp_path / "made.xlsx"
+    result = sheets.create({"sheets": [{"name": "Λίστα", **sheet}]}, output, tmp_path)
+    return openpyxl.load_workbook(output)["Λίστα"], result
+
+
+def test_columns_without_a_width_show_their_text(tmp_path):
+    rows = [["Monthly orders of all our shops in every city, 2026"], ["Product", "City", "Units"]]
+    rows += [
+        ["Σοκολάτα γάλακτος με αμύγδαλα", "上海市浦东新区世纪大道一百号", 3],
+        ["x " * 60, "y", 4],
+    ]
+    ws, _ = _saved(tmp_path, {"rows": rows})
+    # The title runs over the empty cells beside it; the note wraps instead of a very wide column.
+    assert 28 <= ws.column_dimensions["A"].width <= 46
+    assert ws["A4"].alignment.wrap_text
+    assert ws.column_dimensions["B"].width >= 25
+    assert ws.column_dimensions["C"].width <= 13
+    given, _ = _saved_in(tmp_path, "given", {"rows": rows, "column_widths": [12, 12, 12]})
+    assert given.column_dimensions["A"].width == pytest.approx(12, abs=1)
+
+
+def test_a_last_column_of_notes_stays_on_the_printed_page_and_clear_of_the_numbers(tmp_path):
+    note = "Καλή προσέλευση, χρειάζονται περισσότερες καρέκλες"
+    rows = [["Εκδήλωση", "Έσοδα", "Σημείωση"], ["Χορός", 150.5, note], ["Έκθεση", 99, None]]
+    ws, _ = _saved(tmp_path, {"rows": rows, "header_row": True})
+    assert ws.column_dimensions["C"].width > 40
+    assert ws["C1"].alignment.indent == ws["C2"].alignment.indent == 1
+    assert not ws["A2"].alignment.indent
+    # A line alone in its row still runs over the empty cells beside it.
+    alone, _ = _saved_in(tmp_path, "alone", {"rows": [[note], ["Χορός", 1]]})
+    assert "A" not in alone.column_dimensions
+
+
+def test_a_format_alone_is_laid_over_cells_that_are_filled_elsewhere(tmp_path):
+    money = {"number_format": '#,##0.00 "€"'}
+    rows = [
+        ["Πόλη", "Ποσό", "Ημέρα"],
+        [{"value": "Αθήνα", "format": {"bold": True}}, 3, "2026-06-05"],
+    ]
+    cells = {
+        "A1:C1": {"format": {"fill": "#DDEEFF"}},
+        "A2": {"format": {"italic": True}},
+        "B2:B3": {"format": money},
+        "B3": {"formula": "=SUM(B2:B2)", "format": {"bold": True}},
+        "C2": {"format": {"number_format": "dd/mm/yyyy"}},
+    }
+    ws, _ = _saved(tmp_path, {"rows": rows, "header_row": True, "cells": cells})
+    assert [cell.value for cell in ws[1]] == rows[0]
+    assert {cell.fill.fgColor.rgb for cell in ws[1]} == {"FFDDEEFF"}
+    assert ws["A2"].value == "Αθήνα" and ws["A2"].font.bold and ws["A2"].font.italic
+    assert ws["B2"].value == 3 and ws["B2"].number_format == ws["B3"].number_format
+    assert ws["B3"].value == "=SUM(B2:B2)" and ws["B3"].font.bold
+    assert ws["C2"].value == datetime(2026, 6, 5)
+    # Fitting one of the headings to its column leaves the others as they are.
+    assert ws["B1"].alignment.horizontal == "right"
+    assert ws["A1"].alignment.horizontal is None
+
+
+def test_a_cell_given_twice_with_the_same_content_is_one_cell_with_both_formats(tmp_path):
+    rows = [
+        [{"value": "Προϋπολογισμός", "format": {"bold": True}}, "2025"],
+        ["Miete", 800],
+        ["Summe", {"formula": "=SUM(B2:B2)"}],
+        [{"value": None, "format": {"italic": True}}, True],
+    ]
+    cells = {
+        "A1": {"value": "Προϋπολογισμός", "format": {"fill": "#DDEEFF"}},
+        "B2": {"value": 800.0, "format": {"number_format": "#,##0"}},
+        "B3": {"formula": "=SUM(B2:B2)", "format": {"bold": True}},
+        "A4": "Rest",
+        "B4": True,
+    }
+    ws, _ = _saved(tmp_path, {"rows": rows, "cells": cells})
+    assert ws["A1"].value == "Προϋπολογισμός"
+    assert ws["A1"].font.bold and ws["A1"].fill.fgColor.rgb[-6:] == "DDEEFF"
+    assert ws["B2"].value == 800 and ws["B2"].number_format == "#,##0"
+    assert ws["B3"].value == "=SUM(B2:B2)" and ws["B3"].font.bold
+    assert ws["A4"].value == "Rest" and ws["A4"].font.italic
+    assert ws["B4"].value is True
+
+
+def test_every_cell_given_two_contents_is_named_at_once(tmp_path):
+    rows = [["Πόλη", 1], ["Αθήνα", 2], ["1", "=B1"]]
+    cells = {"A1": "City", "B1": True, "B2": {"formula": "=B1"}, "A2": "Αθήνα", "A3": 1}
+    with pytest.raises(ValueError, match="twice with different contents") as refused:
+        _saved(tmp_path, {"rows": rows, "cells": cells})
+    said = str(refused.value)
+    for named in (
+        'A1 ("Πόλη" and "City")',
+        "B1 (1 and true)",
+        'B2 (2 and "=B1")',
+        'A3 ("1" and 1)',
+    ):
+        assert named in said
+    assert "A2" not in said
+
+    column = {f"A{row}": "x" * 500 for row in range(1, 31)}
+    with pytest.raises(ValueError, match="and 20 more") as refused:
+        _saved(tmp_path, {"rows": [["y"]] * 30, "cells": column})
+    assert len(str(refused.value)) < 1500
+
+
+@pytest.mark.parametrize(
+    ("words", "from_right"),
+    [
+        (["الفعالية", "ID", "ملاحظة"], True),
+        (["אירוע", "הכנסות", "2025"], True),
+        (["Εκδήλωση", "Έσοδα", "ملاحظة"], False),
+        ([1, 2, 3], False),
+    ],
+)
+def test_a_sheet_in_a_right_to_left_script_starts_at_the_right(tmp_path, words, from_right):
+    ws, _ = _saved(tmp_path, {"rows": [words, ["A-17", "Alysis", "Κείμενο"]]})
+    assert bool(ws.sheet_view.rightToLeft) is from_right
+
+
+def _saved_in(tmp_path, name, sheet):
+    (tmp_path / name).mkdir()
+    return _saved(tmp_path / name, sheet)
+
+
+def test_headings_repeat_on_printed_pages_and_the_file_stays_editable(tmp_path):
+    rows = [["Πόλη", "Ποσό"]] + [["Αθήνα", number] for number in range(80)]
+    ws, result = _saved(tmp_path, {"rows": rows, "header_row": True})
+    assert ws.print_title_rows == "$1:$1"
+    assert ws["B1"].alignment.horizontal == "right"
+    assert ws["A1"].alignment.horizontal is None
+    assert result["editable"]
+    tabled = {"rows": [["Report"], *rows], "tables": [{"range": "A2:B82", "name": "T"}]}
+    ws, _ = _saved_in(tmp_path, "tabled", tabled)
+    assert ws.print_title_rows == "$2:$2"
+
+
+@pytest.mark.parametrize("columns", [2, 12])
+def test_a_new_sheet_prints_on_a4_unless_another_paper_is_given(tmp_path, columns):
+    rows = [[f"Überschrift {n}" for n in range(columns)]] * 3
+    ws, _ = _saved_in(tmp_path, "plain", {"rows": rows})
+    assert int(ws.page_setup.paperSize) == 9
+    ws, _ = _saved_in(tmp_path, "letter", {"rows": rows, "page_setup": {"paper": "Letter"}})
+    assert int(ws.page_setup.paperSize) == 1
+    # Naming the paper alone still keeps a wide sheet on one page's width.
+    assert bool(ws.sheet_properties.pageSetUpPr.fitToPage) is (columns > 2)
+
+
+def test_a_wide_sheet_prints_with_all_its_columns_side_by_side(tmp_path):
+    few = [[f"Heading number {n}" for n in range(6)]] * 3
+    ws, _ = _saved_in(tmp_path, "few", {"rows": few})
+    assert ws.page_setup.orientation == "portrait"
+    assert (ws.page_setup.fitToWidth or 1, ws.page_setup.fitToHeight) == (1, 0)
+    rows = [[f"Heading number {n}" for n in range(12)]] * 3
+    ws, _ = _saved(tmp_path, {"rows": rows})
+    assert ws.page_setup.orientation == "landscape"
+    assert (ws.page_setup.fitToWidth or 1, ws.page_setup.fitToHeight) == (1, 0)
+    assert ws.sheet_properties.pageSetUpPr.fitToPage
+    ws, _ = _saved_in(tmp_path, "own", {"rows": rows, "page_setup": {"orientation": "portrait"}})
+    assert ws.page_setup.orientation == "portrait"
+    assert not (ws.sheet_properties.pageSetUpPr and ws.sheet_properties.pageSetUpPr.fitToPage)
+
+
+@pytest.mark.parametrize(
+    "name", ["Κινήσεις", "Übersicht_2026", "Sales2026", "支出", "बिक्री", "Q1.Ventas"]
+)
+def test_table_names_in_every_language_are_kept(tmp_path, name):
+    rows = [["Τύπος", "Ποσό"], ["α", 3], ["β", 4]]
+    table = {"name": name, "range": "A1:B3"}
+    path, _ = create(tmp_path, {"sheets": [{"name": "Φύλλο", "rows": rows, "tables": [table]}]})
+    with closing(openpyxl.load_workbook(path)) as book:
+        assert [(t.name, t.displayName) for t in book.active.tables.values()] == [(name, name)]
+
+
+@pytest.mark.parametrize(
+    "name", ["B12", "xfd1", "R1C1", "r", "C5", "2026", "Δύο λέξεις", "a-b", ""]
+)
+def test_table_names_excel_refuses_are_named(tmp_path, name):
+    table = {"name": name, "range": "A1:A2"}
+    with pytest.raises(ValueError, match="without spaces"):
+        create(tmp_path, {"sheets": [{"name": "S", "rows": [["x"], [1]], "tables": [table]}]})

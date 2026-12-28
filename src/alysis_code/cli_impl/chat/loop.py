@@ -772,9 +772,7 @@ def _load_resumed_persona(session: Any, log_path: Path | None = None) -> str | N
         return None
     persona: str | None = None
     try:
-        for event in read_session_events(log_path):
-            if str(event.get("type") or "") != "persona_switch_applied":
-                continue
+        for event in read_session_events(log_path, kind="persona_switch_applied"):
             payload = event.get("payload")
             if isinstance(payload, dict):
                 candidate = str(payload.get("persona") or "").strip().lower()
@@ -1047,6 +1045,7 @@ def _apply_config_menu_changes_to_session_mutating(*, session: Any, cfg: AppConf
         resolve_prompt_cache_retention,
         resolve_role_temperature,
     )
+    from ...llm.answer_wait import bind_answer_wait
     from ...llm.cache_capabilities import resolve_effective_cache_capability
     from ...llm.cache_policy import build_prompt_cache_namespace, resolve_prompt_cache_policy
     from ...llm.factory import (
@@ -1191,6 +1190,7 @@ def _apply_config_menu_changes_to_session_mutating(*, session: Any, cfg: AppConf
         client.api_key = session.api_key
         client.model = model
         client.timeout_s = timeout_s
+        bind_answer_wait(client, session.cfg, base_url=effective_base_url)
         if temperature is not None:
             client.temperature = temperature
         capabilities = get_provider_protocol_capabilities(

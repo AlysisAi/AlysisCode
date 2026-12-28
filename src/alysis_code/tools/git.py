@@ -21,7 +21,6 @@ from ..git_safe import (
     build_git_process_env,
     with_git_config,
 )
-from ..host_file_handles import open_host_file_read
 from .errors import GitDirectoryAccessError, GitError, GitTimeoutError
 from .fs import (
     FilePrecondition,
@@ -48,7 +47,7 @@ _GIT_HISTORY_SHOW_BODY_MAX_CHARS = 1200
 _GIT_HISTORY_SHOW_PATCH_MAX_CHARS = 6000
 _GIT_HISTORY_BLAME_MAX_LINES = 200
 _GIT_HISTORY_BLAME_LINE_MAX_CHARS = 240
-_VALID_UNIFIED_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@(?: .*)?$")
+_VALID_UNIFIED_HUNK_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@(?: .*)?$")
 _BLAME_ENTRY_RE = re.compile(r"([0-9a-f]{40,64}) \d+ (\d+)(?: \d+)?$")
 _PATCH_LOCKS_GUARD = threading.Lock()
 _PATCH_LOCKS: dict[str, threading.RLock] = {}
@@ -83,6 +82,7 @@ def _run_git(
 ) -> subprocess.CompletedProcess[str]:
     # Index writes (read-tree, add, apply --index) run hooks such as
     # post-index-change; the shared command turns the project's hooks off.
+    # Names are shown in their own letters, by default Git writes "\316\261" for an alpha.
     try:
         completed = subprocess.run(
             build_git_cmd(root, ["--no-pager", *args], env=env),
@@ -129,11 +129,16 @@ def _run_git(
         raise GitError("git not available") from e
 
 
+_NO_REPOSITORY = "not a git repository"
+# Git 2.56 and later say this instead where a ``.git`` file names repository data that isn't there.
+_UNREACHABLE_GITFILE = "gitfile does not point to a valid repository"
+
+
 def _normalize_git_error(stderr: str, *, fallback: str) -> str:
     message = stderr.strip()
     lowered = message.lower()
-    if "not a git repository" in lowered:
-        return "not a git repository"
+    if _NO_REPOSITORY in lowered:
+        return _NO_REPOSITORY
     if "unknown revision or path not in the working tree" in lowered:
         return "invalid revision or path"
     if "bad revision" in lowered or "bad object" in lowered:
@@ -648,35 +653,43 @@ def git_history(
     }
 
 
-def _patch_with_worktree_endings(
-    root: Path, patch: str, preconditions: list[FilePrecondition]
-) -> str:
-    crlf = set()
-    for item in preconditions:
-        if not item.exists:
-            continue
-        with open_host_file_read(root / item.path) as stream:
-            data = stream.read()
-        if b"\r\n" in data and b"\n" not in data.replace(b"\r\n", b""):
-            crlf.add(item.path)
+def _patch_with_file_endings(root: Path, patch: str, env: dict[str, str]) -> str:
+    """``patch`` with the line endings of each file as Git holds it in the patch's own index.
+
+    That is what Git compares the patch with. It isn't always what stands in the folder: where
+    the Git attributes ask for Windows line endings, Git holds the file without them, and gives
+    it them back when it writes.
+    """
+    listed = _run_git_checked(
+        root=root,
+        args=["-c", "core.autocrlf=false", "ls-files", "--eol", "-z"],
+        env=env,
+        fallback="git apply preflight failed",
+    ).stdout
+    entries = [entry.partition("\t") for entry in listed.split("\0")]
+    crlf = {path for kinds, _tab, path in entries if kinds.split()[:1] == ["i/crlf"]}
     current = None
-    in_hunk = False
+    old = new = 0  # lines the hunk still has, so that the next file's header isn't read as one
     output: list[str] = []
     # Only a line feed ends a patch line, as git reads it: other separators are file text.
     for line in re.findall(r"[^\n]*\n|[^\n]+", patch):
-        if in_hunk and current in crlf and line.startswith("\\") and output:
+        if line.startswith("\\") and output:
             # "No newline at end of file": the line above it has no ending to convert.
-            output[-1] = output[-1].removesuffix("\r\n") + "\n"
+            if current in crlf:
+                output[-1] = output[-1].removesuffix("\r\n") + "\n"
+        elif old > 0 or new > 0:
+            old -= not line.startswith("+")
+            new -= not line.startswith("-")
+            if current in crlf and line.startswith((" ", "+", "-", "\n")):
+                # Git reads an empty line as one that stays; its space was left out.
+                line = (line.removesuffix("\n") or " ") + "\r\n"
         elif line.startswith("diff --git "):
             current, _ = parse_diff_git_line(line)
-            in_hunk = False
-        elif not in_hunk and line.startswith("--- "):
+        elif line.startswith("--- "):
             paths = iter_patch_paths(line)
             current = paths[0] if paths else None
-        elif line.startswith("@@ "):
-            in_hunk = True
-        elif in_hunk and current in crlf and line.startswith((" ", "+", "-")):
-            line = line.removesuffix("\n") + "\r\n"
+        elif hunk := _VALID_UNIFIED_HUNK_RE.match(line.removesuffix("\n")):
+            old, new = (int(count) for count in hunk.groups("1"))
         output.append(line)
     return "".join(output)
 
@@ -730,12 +743,28 @@ def _contents_after_patch(
     return contents
 
 
+def _repository_directory(root: Path) -> str | None:
+    """Where the repository that holds ``root`` keeps its data, or None where Git finds none.
+
+    A sandbox can hold the name ``.git`` with an empty folder, and it doesn't show the data that a
+    linked worktree keeps outside the project.
+    """
+    found = _run_git(root, ["rev-parse", "--absolute-git-dir"])
+    if found.returncode == 0:
+        return found.stdout.removesuffix("\n")
+    error = _normalize_git_error(found.stderr, fallback="git apply preflight failed")
+    if error == _NO_REPOSITORY or _UNREACHABLE_GITFILE in error.lower():
+        return None
+    raise GitError(error)
+
+
 def git_apply_patch(
     *, root: Path, patch: str, isolated_object_store: bool = False
 ) -> dict[str, Any]:
     normalized_patch = _normalize_patch_text(patch)
     _validate_patch_shape(normalized_patch)
     from ..interrupted_writes import (
+        TouchedFile,
         keep_originals,
         patch_is_done,
         remove_tree,
@@ -744,7 +773,6 @@ def git_apply_patch(
 
     with _patch_lock(root):
         preconditions = _capture_patch_preconditions(root, normalized_patch)
-        normalized_patch = _patch_with_worktree_endings(root, normalized_patch, preconditions)
         # A native container can replace TEMP with its private profile location,
         # which our filesystem policy does not grant. Keep contained scratch
         # objects inside the already writable workspace and clean them on exit.
@@ -757,15 +785,11 @@ def git_apply_patch(
             # Inside a repository's folder, Git counts a patch's names from the repository's top and
             # passes over any outside the folder without a word. This patch's names count from
             # ``root``, so for this patch ``root`` is the top.
-            if worker_is_confined():
-                repository = empty_repository(Path(temporary) / "repository")
-                patch_env["GIT_DIR"] = os.fspath(repository)
-            else:
-                patch_env["GIT_DIR"] = _run_git_checked(
-                    root=root,
-                    args=["rev-parse", "--absolute-git-dir"],
-                    fallback="git apply preflight failed",
-                ).stdout.removesuffix("\n")
+            # A patch needs a repository only for its bookkeeping, so an empty one does as well.
+            repository = None if worker_is_confined() else _repository_directory(root)
+            if repository is None:
+                repository = os.fspath(empty_repository(Path(temporary) / "repository"))
+            patch_env["GIT_DIR"] = repository
             patch_env["GIT_WORK_TREE"] = os.fspath(root.resolve())
             _assert_patch_names_every_path(root, normalized_patch, patch_env)
             patch_env["GIT_INDEX_FILE"] = os.fspath(Path(temporary) / "index")
@@ -799,6 +823,7 @@ def git_apply_patch(
                     env=patch_env,
                     fallback="git apply preflight failed",
                 )
+            normalized_patch = _patch_with_file_endings(root, normalized_patch, patch_env)
             _assert_patch_preconditions(root, preconditions)
             try:
                 _run_git_checked(
@@ -833,11 +858,19 @@ def git_apply_patch(
             except GitError as exc:
                 # Git was ended, or stopped by a full disk, while it may have been writing files.
                 waiting = [item.path for item in preconditions]  # until they are known to be back
-                waiting = restore_patched_files(root, Path(temporary)).waiting
+                restored = restore_patched_files(
+                    root,
+                    Path(temporary),
+                    [
+                        TouchedFile(item.path, item.content_sha256, item.mode, None, False)
+                        for item in preconditions
+                    ],
+                )
+                waiting = [*restored.waiting, *restored.altered]
                 if waiting:
                     raise GitError(
-                        f"{exc}\nThese files could not be put back as they were. Their content "
-                        f"from before is in {temporary}: {', '.join(waiting)}"
+                        f"{exc}\nThese files could not be put back as they were. The copies made "
+                        f"of them are in {temporary}: {', '.join(waiting)}"
                     ) from exc
                 if isinstance(exc, GitTimeoutError):
                     raise

@@ -7,6 +7,8 @@ import stat
 import tempfile
 from pathlib import Path
 
+from .atomic_io import replace_file
+
 
 def _is_link_like(path: Path) -> bool:
     try:
@@ -91,7 +93,7 @@ def _atomic_private_write_text(
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp_path, path)
+        replace_file(temp_path, path)
         try:
             path.chmod(0o600)
         except OSError:

@@ -173,9 +173,7 @@ def restore_provider_usage(session: Any, path: Path) -> None:
     """Restore the recorded reading, never recount a reconstructed conversation."""
     latest = None
     try:
-        for event in read_session_events(path):
-            if event.get("type") != "llm_usage":
-                continue
+        for event in read_session_events(path, kind="llm_usage"):
             payload = event.get("payload", {})
             if isinstance(payload, dict):
                 reading = validate_provider_usage(payload.get("provider_context"))

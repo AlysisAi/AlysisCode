@@ -8,7 +8,7 @@ import shlex
 import shutil
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Literal
 
 FORMATS = {
@@ -16,6 +16,16 @@ FORMATS = {
     "xlsx": ("sheets", ("openpyxl", "xlsxwriter")),
     "pptx": ("slides", ("pptx", "PIL", "lxml")),
 }
+
+# The same files with macros in them. They are read and changed like the ones without; the macros
+# are kept as they are and never run.
+MACRO_FORMATS = {"docm": "docx", "xlsm": "xlsx", "pptm": "pptx"}
+
+
+def office_format(name: str | PurePath) -> str | None:
+    """Which of FORMATS a file's name stands for, or None."""
+    suffix = PurePath(name).suffix.lower().removeprefix(".")
+    return suffix if suffix in FORMATS else MACRO_FORMATS.get(suffix)
 
 
 class SpreadsheetAuthoringError(ValueError):
@@ -94,6 +104,6 @@ def office_capability_status() -> dict:
             + ' recalculate --source "model.xlsx" --output "model-calculated.xlsx"',
             "guidance": "Check calculation.state, errors and expected business results. A successful inspection or an old cached value is not proof of calculation. Recalculate again after changing inputs or formulas.",
         },
-        "guidance": "Use describe for the selected format's exact JSON schema and example, then use this exact interpreter through shell_run. Save editable files in the requested output folder. Inspect before editing and use source/selection hashes. Originals are preserved; choose a new output filename for a revision. When previews are configured, render then inspect every returned page image with asset_view. No automatic installs or converter launches during capability discovery. Existing shell and filesystem permissions still apply.",
-        "limits": "Bounded DOCX/XLSX/PPTX operations. Unsupported edits fail explicitly. Creating and editing formula workbooks uses installed LibreOffice to calculate displayed results. Without a calculator, results are not calculated and previews can show blank cells. Inspection alone never verifies existing caches. Rendering also requires installed LibreOffice. No macros.",
+        "guidance": "Use describe for the selected format's exact JSON schema and example, then use this exact interpreter through shell_run. Save editable files in the requested output folder. Inspect before editing and use source/selection hashes. An edit changes the file itself when output is source; a new output path leaves it as it is. No other existing file is overwritten. When previews are configured, render then inspect every returned page image with asset_view. No automatic installs or converter launches during capability discovery. Existing shell and filesystem permissions still apply.",
+        "limits": "Bounded DOCX/XLSX/PPTX operations. Unsupported edits fail explicitly. Creating and editing workbooks saves their formulas' results, worked out by installed LibreOffice. Without it, everyday formulas still get theirs; the others are not calculated, the result names them, and previews show them blank. Inspection alone never verifies existing caches. Rendering also requires installed LibreOffice. Files with macros (.docm, .xlsm, .pptm) can be inspected, edited and rendered: their macros are kept and never run.",
     }

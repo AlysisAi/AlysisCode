@@ -11,6 +11,7 @@ from __future__ import annotations
 import errno
 import os
 import platform
+import re
 import stat
 import struct
 import time
@@ -19,7 +20,7 @@ from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 
-from .bubblewrap_owner import Reserved, give_back
+from .bubblewrap_owner import Reserved, folder_mark_kept, give_back, mark_reservation
 from .config import ConfigError
 
 # Entries of a project folder that name programs for somebody outside the
@@ -224,6 +225,55 @@ def filter_descriptor(program: bytes) -> Iterator[int]:
 
 
 # ---------------------------------------------------------------------------
+# What a running command is kept from changing.
+
+
+def _mounts(process: str) -> Iterator[tuple[str, str, str, bool]]:
+    """Of each mount ``process`` sees: device, folder there, place, and whether it is read-only."""
+    with open(f"/proc/{process}/mountinfo", encoding="utf-8", errors="surrogateescape") as listing:
+        for line in listing:
+            _, _, device, source, place, options, *_ = line.split(" ")
+            yield device, _unescaped(source), _unescaped(place), "ro" in options.split(",")
+
+
+def _unescaped(name: str) -> str:
+    return re.sub(r"\\([0-7]{3})", lambda code: chr(int(code[1], 8)), name)
+
+
+def held_by_running_commands(paths: Iterable[Path]) -> frozenset[Path]:
+    """Which of ``paths`` the sandbox of a running command shows it read-only.
+
+    That hold is on the file, not on its name: once another file takes the name, or the file is
+    removed, the command can write there. The kernel lists the mounts of every program of this
+    user, so this also finds the commands of another chat or engine.
+    """
+    wanted: dict[tuple[str, str], Path] = {}
+    own = sorted(_mounts("self"), key=lambda mount: len(mount[2]))
+    for path in paths:
+        device, source, place, _ = next(
+            mount for mount in reversed(own) if path.is_relative_to(mount[2])
+        )
+        wanted[device, str(Path(source, path.relative_to(place)))] = path
+    held: set[Path] = set()
+    seen = {os.readlink("/proc/self/ns/mnt")}
+    for process in os.listdir("/proc") if wanted else ():
+        if not process.isdigit():
+            continue
+        try:
+            if (view := os.readlink(f"/proc/{process}/ns/mnt")) in seen:
+                continue
+            seen.add(view)
+            held.update(
+                wanted[device, source]
+                for device, source, _, read_only in _mounts(process)
+                if read_only and (device, source) in wanted
+            )
+        except OSError:
+            continue  # it has ended, or belongs to another user
+    return frozenset(held)
+
+
+# ---------------------------------------------------------------------------
 # Sockets and pipes of programs outside the sandbox.
 
 
@@ -279,7 +329,7 @@ def outside_channels(
 def receives_git_metadata(cmd: str) -> bool:
     """Whether a runner gives ``cmd`` a Git directory it can write as a whole.
 
-    A plain ``git add`` or ``git commit`` gets the repository's, configuration
+    A literal Git command that changes the repository gets it, configuration
     and hooks included, and a hook or filter it starts can leave a program
     there. Linux has no way to withhold just those names: Git stops at an
     empty ``commondir`` or ``rebase-merge``, so the absent ones cannot be held.
@@ -363,16 +413,36 @@ def program_folders_exposed(roots: Iterable[Path], *, timeout_s: float = 10.0) -
     return False
 
 
-def _reserve(path: Path, check_preparation: Callable[[], None]) -> int | None:
+def _make_reservation(path: Path, *, root: Path) -> None:
+    if path.parent != root:
+        try:
+            path.parent.mkdir()
+            mark_reservation(path.parent)
+        except FileExistsError:
+            pass
+    with folder_mark_kept(path.parent):
+        path.mkdir()
+        mark_reservation(path)
+
+
+def _reserve(path: Path, check_preparation: Callable[[], None], *, root: Path) -> int | None:
     """Put an empty folder at an absent ``path`` and hold it; None if there is something."""
     import fcntl
 
+    if any(parent.is_symlink() for parent in path.parents if parent.is_relative_to(root)):
+        return None
     while True:
         check_preparation()
         try:
-            path.mkdir()
+            _make_reservation(path, root=root)
         except FileExistsError:
             pass
+        except FileNotFoundError:
+            if not root.is_dir():
+                return None
+            continue  # another command just gave its parent back
+        except NotADirectoryError:
+            return None
         except OSError as exc:
             if exc.errno == errno.EROFS or path.parent.stat().st_uid != os.geteuid():
                 return None  # the command, the same user, cannot create it either
@@ -401,6 +471,8 @@ def _reserve(path: Path, check_preparation: Callable[[], None]) -> int | None:
             except FileNotFoundError:
                 keep = False
             if keep:
+                if path.name in PROGRAM_FOLDERS:
+                    mark_reservation(held)  # left empty, by whomever, it goes with this command
                 return held
         finally:
             if not keep:
@@ -412,6 +484,7 @@ def program_folders_reserved(
     roots: Iterable[Path],
     *,
     names: tuple[str, ...] = PROGRAM_FOLDERS,
+    mount_points: Callable[[Path], tuple[str, ...]] = lambda root: (),
     ended: Callable[[], bool],
     check_preparation: Callable[[], None] = lambda: None,
 ) -> Iterator[tuple[Reserved, ...]]:
@@ -425,14 +498,20 @@ def program_folders_reserved(
     the folder takes it over and removes it. Whatever got something in it
     meanwhile is the person's. Yields the folders with the descriptors that
     hold them: whoever inherits those holds them too.
+
+    ``mount_points`` names further folders and files below a root that the
+    runner protects. bwrap makes the absent ones in the project itself and
+    leaves them there, so they are reserved in the same way. An empty folder
+    holds the name of a file as well: Git passes it by, where it would add an
+    empty file and stop at a device.
     """
     held: list[Reserved] = []
     try:
-        for root in roots:
-            for name in names:
-                descriptor = _reserve(Path(root) / name, check_preparation)
+        for root in dict.fromkeys(Path(root) for root in roots):
+            for name in dict.fromkeys((*names, *mount_points(root))):
+                descriptor = _reserve(root / name, check_preparation, root=root)
                 if descriptor is not None:
-                    held.append((Path(root) / name, descriptor))
+                    held.append((root / name, descriptor))
         yield tuple(held)
     finally:
         try:

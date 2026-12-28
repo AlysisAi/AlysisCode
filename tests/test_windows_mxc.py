@@ -26,6 +26,10 @@ from alysis_code.skills.discovery import project_skill_root_relative_paths
 
 FACTORIES = (build_shell_runner_from_settings, build_background_shell_runner_from_settings)
 
+# For commands whose limit is not what the test is about: starting PowerShell in the
+# sandbox alone can take a busy computer half a minute.
+_AMPLE_S = 120
+
 
 @pytest.mark.parametrize("mode", ["strict", "warn"])
 @pytest.mark.parametrize("fallback", ["refuse", "ask"])
@@ -245,14 +249,17 @@ def test_fixed_file_workers_share_workspace_without_shell_policy_or_host_path(
 
     outside = root.parent / "outside.txt"
     outside.write_text("synthetic", encoding="utf-8")
-    with pytest.raises(ConfigError, match="refused"):
+    # Either the path itself is refused, or Windows refuses the worker the access.
+    refusal = "Path escapes root|refused"
+    with pytest.raises(ConfigError, match=refusal) as reading_outside:
         reader.run("fs_read", {"path": str(outside)})
-    with pytest.raises(ConfigError, match="refused"):
+    assert "synthetic" not in str(reading_outside.value)
+    with pytest.raises(ConfigError, match=refusal):
         reader.run_write("fs_mkdir", {"path": str(root.parent / "outside-directory")})
     assert not (root.parent / "outside-directory").exists()
     with pytest.raises(ConfigError, match="host policy unavailable"):
         mxc.WindowsMxcRunner(reader.settings).run(
-            root=root, cwd=root, cmd="Write-Output hello", timeout_s=30
+            root=root, cwd=root, cmd="Write-Output hello", timeout_s=_AMPLE_S
         )
 
 
@@ -314,7 +321,7 @@ def test_native_ssh_startup_and_exact_file_boundaries(installed, monkeypatch):
             f"try {{ [IO.File]::ReadAllText({quote(path)}) | Out-Null; exit 94 }} catch {{}}; "
         )
     command += f"try {{ [IO.File]::WriteAllText({quote(key)},'bad'); exit 95 }} catch {{}}; Write-Output 'SSH_BOUNDARIES_OK'"
-    result = runner.run(root=root, cwd=root, cmd=command, timeout_s=25)
+    result = runner.run(root=root, cwd=root, cmd=command, timeout_s=_AMPLE_S)
     assert result.returncode == 0 and "SSH_BOUNDARIES_OK" in result.stdout, result
     assert "OpenSSH_for_Windows" in result.stderr
     assert key.read_text() == "synthetic"
@@ -336,7 +343,7 @@ def test_native_engine_foreground_uses_real_policy_and_node_children(installed, 
     )
     runner = build_shell_runner_from_settings(settings, root)
     completed = runner.run(
-        root=root, cwd=root, cmd=f"& '{node}' './probe.cjs'; exit $LASTEXITCODE", timeout_s=20
+        root=root, cwd=root, cmd=f"& '{node}' './probe.cjs'; exit $LASTEXITCODE", timeout_s=_AMPLE_S
     )
     assert completed.returncode == 0, completed.stderr
     assert "MXC_ENGINE_OK" in completed.stdout
@@ -378,7 +385,10 @@ def test_native_directory_discovery_never_grants_file_contents(
         replace(settings, filesystem_access=filesystem_access), root
     )
     completed = runner.run(
-        root=root, cwd=root, cmd=f"& '{node}' './discover.cjs'; exit $LASTEXITCODE", timeout_s=25
+        root=root,
+        cwd=root,
+        cmd=f"& '{node}' './discover.cjs'; exit $LASTEXITCODE",
+        timeout_s=_AMPLE_S,
     )
     assert completed.returncode == 0, completed.stderr
     assert "DIRECTORY_DISCOVERY_ONLY_OK" in completed.stdout
@@ -440,18 +450,17 @@ def test_native_discovery_with_helper_inside_desktop_profile(
             root=root,
             cwd=root,
             cmd=f"& '{node}' './desktop-discovery.cjs'; exit $LASTEXITCODE",
-            timeout_s=25,
+            timeout_s=90,
         )
         try:
-            deadline = time.monotonic() + 15
+            # The command's own time limit ends this wait, and then its output says why.
             while not (root / "discovery-ready").exists():
                 assert not pending.done(), pending.result() if pending.done() else None
-                assert time.monotonic() < deadline, "discovery probe never became ready"
                 time.sleep(0.02)
             (profile / "future-settings.json").write_text("created by host after launch")
         finally:
             (root / "discovery-release").write_text("1")
-        completed = pending.result(timeout=30)
+        completed = pending.result(timeout=95)
     assert completed.returncode == 0, completed.stderr
     assert "DESKTOP_DISCOVERY_OK" in completed.stdout
     assert (root / "allowed.txt").read_text() == "ordinary-work"
@@ -482,7 +491,7 @@ def test_native_python_default_temporary_directories_and_child_cleanup(installed
         root=workspace,
         cwd=workspace,
         cmd="python ./temp_probe.py; exit $LASTEXITCODE",
-        timeout_s=25,
+        timeout_s=_AMPLE_S,
     )
     assert completed.returncode == 0, (completed.stdout, completed.stderr)
     assert "TEMP_PARENT_OK" in completed.stdout and "TEMP_CHILD_OK" in completed.stdout
@@ -537,7 +546,7 @@ def test_native_command_has_a_local_data_and_a_temp_folder_of_its_own(installed,
             "$r.written+=(Test-Path -LiteralPath (Join-Path $d 'probe.txt'))};"
             "$r|ConvertTo-Json -Compress"
         ),
-        timeout_s=25,
+        timeout_s=_AMPLE_S,
     )
     report = _scratch_report(completed)
     # The home is the person's; what programs write to is the command's own.
@@ -555,13 +564,27 @@ def test_native_command_has_a_local_data_and_a_temp_folder_of_its_own(installed,
     assert {path.name for path in root.iterdir()} == before
 
 
+def test_native_shell_reports_that_it_reached_the_command(installed):
+    root, settings, _ = installed
+    completed = build_shell_runner_from_settings(settings, root).run(
+        root=root,
+        cwd=root,
+        cmd=(
+            "$errors=$Error.Count;$base=$env:LOCALAPPDATA;foreach($i in 1..3){$base=Split-Path $base};"
+            "\"$(Test-Path -LiteralPath (Join-Path $base 'begun')) $errors\""
+        ),
+        timeout_s=_AMPLE_S,
+    )
+    assert (completed.returncode, completed.stdout.strip()) == (0, "True 0"), completed.stderr
+
+
 def test_native_command_gets_a_scratch_home_when_the_persons_cannot_be_used(installed, monkeypatch):
     """The arrangement before the person's home was readable, and still the fallback."""
     root, settings, _ = installed
     monkeypatch.setenv("USERPROFILE", str(root.parent / "no-such-home"))
     before = {path.name for path in root.iterdir()}
     completed = build_shell_runner_from_settings(settings, root).run(
-        root=root, cwd=root, cmd=_SCRATCH_PROBE, timeout_s=25
+        root=root, cwd=root, cmd=_SCRATCH_PROBE, timeout_s=_AMPLE_S
     )
     report = _scratch_report(completed)
     home = Path(report["home"])
@@ -643,7 +666,7 @@ def test_native_scratch_folder_is_the_only_new_place_a_command_can_write(install
                 f"try{{$r.read=(Get-Content -LiteralPath '{neighbour}\\theirs.txt' -ErrorAction Stop)}}"
                 "catch{$r.read='refused'};$r|ConvertTo-Json -Compress"
             ),
-            timeout_s=25,
+            timeout_s=_AMPLE_S,
         )
         report = _scratch_report(completed)
         assert report.pop("read") == "refused"
@@ -673,7 +696,7 @@ def test_native_mistake_in_a_command_is_reported_without_the_engine_preparation(
     root, settings, _ = installed
     mistake = "Write-Output one && Write-Output two"
     completed = build_shell_runner_from_settings(settings, root).run(
-        root=root, cwd=root, cmd=mistake, timeout_s=25
+        root=root, cwd=root, cmd=mistake, timeout_s=_AMPLE_S
     )
     assert completed.returncode != 0 and "one" not in completed.stdout
     assert "+ " + mistake in completed.stderr
@@ -695,7 +718,7 @@ def test_native_commands_location_is_a_real_path_every_program_takes(installed):
             "(Split-Path $PWD -Parent | Get-ChildItem -Name) -contains 'sub folder'; "
             "cmd /c cd"
         ),
-        timeout_s=25,
+        timeout_s=_AMPLE_S,
     )
     here = str(root / "sub folder")
     assert completed.stdout.splitlines() == [
@@ -736,7 +759,7 @@ def test_native_task_in_the_applications_data_can_delete_move_and_rename(
     (task / "b γ.txt").write_text("b")
     monkeypatch.setenv("ALYSIS_DESKTOP_USER_DATA", str(data))
     done = build_shell_runner_from_settings(settings, task).run(
-        root=task, cwd=task, cmd=command, timeout_s=25
+        root=task, cwd=task, cmd=command, timeout_s=_AMPLE_S
     )
     assert done.returncode == 0 and not done.stderr.strip(), (done.stdout, done.stderr)
     found = {
@@ -780,7 +803,7 @@ def test_native_project_with_hard_links_and_links_runs_and_a_link_out_of_it_open
             "try { Set-Content git-link\\planted -Value x -ErrorAction Stop; 'GIT_WRITTEN' } "
             "catch { 'GIT_WRITE_REFUSED' }"
         ),
-        timeout_s=25,
+        timeout_s=_AMPLE_S,
     )
     said = completed.stdout
     assert "CACHED_PACKAGE" in said and "INNER_CONTENT" in said, (said, completed.stderr)
@@ -860,7 +883,7 @@ def test_native_folder_with_the_links_windows_puts_in_documents_can_be_granted(i
             f"try {{ Set-Content -LiteralPath '{documents}\\new.txt' -Value x -ErrorAction Stop; 'WRITTEN' }} "
             "catch { 'READ_ONLY' }"
         ),
-        timeout_s=25,
+        timeout_s=_AMPLE_S,
     )
     assert "REPORT_Q1" in read.stdout and "BEHIND_THE_LINK_REFUSED" in read.stdout, (
         read.stdout,
@@ -933,7 +956,7 @@ def test_native_reserved_names_stay_until_the_last_background_command_stops(inst
         # command that runs meanwhile; it must not take them along when it ends.
         assert _entries(root) == _RESERVED_NAMES | {"README.md"}
         completed = build_shell_runner_from_settings(settings, root).run(
-            root=root, cwd=root, cmd=_TRY_TO_PLANT, timeout_s=25
+            root=root, cwd=root, cmd=_TRY_TO_PLANT, timeout_s=_AMPLE_S
         )
         assert completed.stdout.strip() == "REFUSED", (completed.stdout, completed.stderr)
         assert _entries(root) == _RESERVED_NAMES | {"README.md"}
@@ -984,7 +1007,7 @@ def test_native_next_command_takes_back_what_a_vanished_engine_process_left(inst
     runner = build_shell_runner_from_settings(settings, root)
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
-        completed = runner.run(root=root, cwd=root, cmd=_TRY_TO_PLANT, timeout_s=25)
+        completed = runner.run(root=root, cwd=root, cmd=_TRY_TO_PLANT, timeout_s=_AMPLE_S)
         assert completed.stdout.strip() == "REFUSED", (completed.stdout, completed.stderr)
         if _entries(root) == {"README.md"}:
             break
@@ -1651,6 +1674,33 @@ def test_native_git_init_creates_the_project_repository(installed, reserved):
     assert done.returncode == 0, (done.stdout, done.stderr)
 
 
+def test_native_git_makes_and_clones_repositories_in_the_applications_own_folders(
+    installed, monkeypatch
+):
+    """Tasks without a project lie in the application's data, which commands can't look at."""
+    fixture_root, settings, _ = installed
+    data = fixture_root.parent / "app-data"
+    task = data / "work-tasks" / "Εργασία"
+    task.mkdir(parents=True)
+    monkeypatch.setenv("ALYSIS_DESKTOP_USER_DATA", str(data))
+    (task / "README.md").write_text("the person's file\n")
+    task = task.resolve()
+    made = _git_job(settings, task, ["init", "-b", "main"])
+    assert made.returncode == 0, (made.stdout, made.stderr)
+    assert (task / ".git" / "HEAD").read_text().strip() == "ref: refs/heads/main"
+    for argv in (
+        ["config", "user.name", "Probe"],
+        ["config", "user.email", "probe@example.invalid"],
+        ["add", "README.md"],
+        ["commit", "-m", "πρώτο"],
+    ):
+        done = _git_job(settings, task, argv, approved=True)
+        assert done.returncode == 0, (argv, done.stdout, done.stderr)
+    cloned = _git_job(settings, task, ["clone", "--", ".", "copy"], decided=True)
+    assert cloned.returncode == 0, (cloned.stdout, cloned.stderr)
+    assert (task / "copy" / "README.md").read_text() == "the person's file\n"
+
+
 def test_native_git_init_of_a_repository_below_a_project_without_one_returns(installed):
     """The job looked upwards for the repository, from a folder above it, and never came back."""
     import subprocess
@@ -1709,7 +1759,7 @@ def test_native_command_cannot_change_the_repository_it_is_no_longer_held_for(in
     before = _git_metadata(root)
     if kind == "foreground":
         completed = build_shell_runner_from_settings(settings, root).run(
-            root=root, cwd=root, cmd=_TRY_THE_REPOSITORY, timeout_s=30
+            root=root, cwd=root, cmd=_TRY_THE_REPOSITORY, timeout_s=_AMPLE_S
         )
         said = completed.stdout
     else:
@@ -1739,29 +1789,51 @@ def test_native_repository_cannot_go_away_while_a_background_command_runs(instal
     (root / "gone").rename(root / ".git")
 
 
-def test_native_repository_cannot_go_away_while_a_foreground_command_runs(installed):
-    """Its reservations hold the repository; the helper is no longer asked to."""
+def _foreground_that_waits(settings, root):
+    """A foreground command that is running for certain, and how to let it end.
+
+    Preparing the first command can take long on a busy computer, and nothing is held for it yet.
+    """
     import threading
 
-    root, settings, _ = _repository_project(installed, "held-foreground")
     results = []
+    script = (
+        "Set-Content -LiteralPath command-started -Value 1; "
+        "$limit = (Get-Date).AddSeconds(60); "
+        "while (-not (Test-Path -LiteralPath command-may-end) -and (Get-Date) -lt $limit) "
+        "{ Start-Sleep -Milliseconds 100 }; 'FOREGROUND_DONE'"
+    )
     foreground = threading.Thread(
         target=lambda: results.append(
             build_shell_runner_from_settings(settings, root).run(
-                root=root, cwd=root, cmd="Start-Sleep -Seconds 8; 'FOREGROUND_DONE'", timeout_s=60
+                root=root, cwd=root, cmd=script, timeout_s=120
             )
         )
     )
+
+    def finish():
+        (root / "command-may-end").write_text("1")
+        foreground.join()
+        assert results and "FOREGROUND_DONE" in results[0].stdout, results
+
     foreground.start()
+    while not (root / "command-started").exists():
+        assert foreground.is_alive(), results
+        time.sleep(0.05)
+    return foreground, finish
+
+
+def test_native_repository_cannot_go_away_while_a_foreground_command_runs(installed):
+    """Its reservations hold the repository; the helper is no longer asked to."""
+    root, settings, _ = _repository_project(installed, "held-foreground")
+    foreground, finish = _foreground_that_waits(settings, root)
     try:
-        time.sleep(3)
-        assert foreground.is_alive()
         with pytest.raises(PermissionError):
             (root / ".git").rename(root / "gone")
         assert (root / ".git" / "HEAD").is_file()
+        assert foreground.is_alive()
     finally:
-        foreground.join()
-    assert "FOREGROUND_DONE" in results[0].stdout, (results[0].stdout, results[0].stderr)
+        finish()
     (root / ".git").rename(root / "gone")
     (root / "gone").rename(root / ".git")
 
@@ -1789,29 +1861,18 @@ def test_native_reserved_names_go_when_the_command_that_kept_the_project_busy_en
     installed, monkeypatch
 ):
     """The last background command stops while a foreground command is running."""
-    import threading
-
     root, settings = _project_without_reserved_names(installed, "busy-at-stop")
     started = _background(settings, root)
     monkeypatch.setattr(mxc, "_RELEASE_LEASE_WAIT_S", 0.5)
-    results = []
-    foreground = threading.Thread(
-        target=lambda: results.append(
-            build_shell_runner_from_settings(settings, root).run(
-                root=root, cwd=root, cmd="Start-Sleep -Seconds 8; 'FOREGROUND_DONE'", timeout_s=60
-            )
-        )
-    )
-    foreground.start()
+    # It took the project's lease before it started.
+    foreground, finish = _foreground_that_waits(settings, root)
     try:
-        time.sleep(2)  # the foreground command took the project's lease at its start
         started.cleanup()
         assert foreground.is_alive()
-        assert _entries(root) == _RESERVED_NAMES | {"README.md"}
+        assert _entries(root) == _RESERVED_NAMES | {"README.md", "command-started"}
     finally:
-        foreground.join()
-    assert "FOREGROUND_DONE" in results[0].stdout, (results[0].stdout, results[0].stderr)
-    assert _entries(root) == {"README.md"}
+        finish()
+    assert _entries(root) == {"README.md", "command-started", "command-may-end"}
 
 
 def test_native_command_is_not_charged_with_the_names_taken_back_while_it_ran(installed):
@@ -1830,7 +1891,10 @@ def test_native_command_is_not_charged_with_the_names_taken_back_while_it_ran(in
         root=root,
         enabled=True,
         operation=lambda: build_shell_runner_from_settings(settings, root).run(
-            root=root, cwd=root, cmd="Set-Content -LiteralPath made.txt -Value x", timeout_s=25
+            root=root,
+            cwd=root,
+            cmd="Set-Content -LiteralPath made.txt -Value x",
+            timeout_s=_AMPLE_S,
         ),
     )
     assert completed.returncode == 0, completed.stderr
@@ -1916,7 +1980,7 @@ def test_native_command_without_a_record_keeps_its_reserved_names_when_another_s
         recorded.cleanup()
         assert _entries(root) == _RESERVED_NAMES | {"README.md"}
         completed = build_shell_runner_from_settings(settings, root).run(
-            root=root, cwd=root, cmd=_TRY_TO_PLANT, timeout_s=25
+            root=root, cwd=root, cmd=_TRY_TO_PLANT, timeout_s=_AMPLE_S
         )
         assert completed.stdout.strip() == "REFUSED", (completed.stdout, completed.stderr)
         assert _entries(root) == _RESERVED_NAMES | {"README.md"}
@@ -1925,7 +1989,7 @@ def test_native_command_without_a_record_keeps_its_reserved_names_when_another_s
         unrecorded.cleanup()
     # Nothing holds them any more; the next command takes them back.
     build_shell_runner_from_settings(settings, root).run(
-        root=root, cwd=root, cmd="'done'", timeout_s=25
+        root=root, cwd=root, cmd="'done'", timeout_s=_AMPLE_S
     )
     assert _entries(root) == {"README.md"}
 
@@ -1959,7 +2023,7 @@ def test_native_command_that_cannot_write_gets_no_scratch_folder(installed):
         root=root,
         cwd=root,
         cmd="[ordered]@{temp=$env:TEMP;profile=[string]$env:USERPROFILE}|ConvertTo-Json -Compress",
-        timeout_s=25,
+        timeout_s=_AMPLE_S,
     )
     assert _scratch_report(completed) == {"temp": str(root), "profile": ""}
 
@@ -1989,7 +2053,7 @@ def test_native_command_runs_a_program_from_the_persons_path(installed, monkeypa
             f"try{{Get-Content -LiteralPath '{beside}\\private.txt' -ErrorAction Stop}}"
             "catch{'BESIDE_UNREADABLE'}"
         ),
-        timeout_s=25,
+        timeout_s=_AMPLE_S,
     )
     assert "PROBE_TOOL_RAN" in completed.stdout, (completed.stdout, completed.stderr)
     assert "TOOLS_READ_ONLY" in completed.stdout and "BESIDE_UNREADABLE" in completed.stdout
@@ -2024,7 +2088,7 @@ def test_native_link_inside_a_path_folder_does_not_open_what_it_points_at(instal
                 f"try{{Set-Content -LiteralPath '{folder}\\lib\\hard.txt' -Value changed "
                 "-ErrorAction Stop;'HARD_LINK_WRITTEN'}catch{'HARD_LINK_READ_ONLY'}"
             ),
-            timeout_s=25,
+            timeout_s=_AMPLE_S,
         )
     finally:
         os.rmdir(junction)
@@ -2043,7 +2107,7 @@ def test_native_command_that_cannot_write_does_not_get_the_persons_path(installe
         root=root,
         cwd=root,
         cmd="if (Get-Command probe-tool -ErrorAction SilentlyContinue) {'FOUND'} else {'ABSENT'}",
-        timeout_s=25,
+        timeout_s=_AMPLE_S,
     )
     assert completed.stdout.strip() == "ABSENT", (completed.stdout, completed.stderr)
 
@@ -2122,7 +2186,7 @@ def test_native_command_reads_what_tools_keep_in_the_persons_home_and_writes_non
         for spelling in sorted(spellings)
     )
     completed = build_shell_runner_from_settings(settings, root).run(
-        root=root, cwd=root, cmd=command, timeout_s=30
+        root=root, cwd=root, cmd=command, timeout_s=_AMPLE_S
     )
     said = completed.stdout
     assert f"HOME={home}" in said and f"ROAMING={home}\\AppData\\Roaming" in said, (
@@ -2165,7 +2229,7 @@ def test_native_credential_file_the_person_approved_stays_readable(installed, mo
     approved = home / ".toolstate" / "credentials.toml"
     completed = build_shell_runner_from_settings(
         replace(settings, additional_read_files=(str(approved),)), root
-    ).run(root=root, cwd=root, cmd=f"[IO.File]::ReadAllText('{approved}')", timeout_s=25)
+    ).run(root=root, cwd=root, cmd=f"[IO.File]::ReadAllText('{approved}')", timeout_s=_AMPLE_S)
     assert "TOOL_CREDENTIAL" in completed.stdout, (completed.stdout, completed.stderr)
 
 
@@ -2203,7 +2267,7 @@ def test_native_command_that_cannot_write_keeps_the_home_unreadable(installed, m
             f"try {{ Get-Content -LiteralPath '{home}\\.toolstate\\settings.toml' -Raw "
             "-ErrorAction Stop } catch { 'HOME_UNREADABLE' }; 'TOLD=' + $env:USERPROFILE"
         ),
-        timeout_s=25,
+        timeout_s=_AMPLE_S,
     )
     assert "HOME_UNREADABLE" in completed.stdout, (completed.stdout, completed.stderr)
     assert "TOOL_SETTINGS" not in completed.stdout and str(home) not in completed.stdout
@@ -2251,7 +2315,7 @@ def test_native_npm_and_node_children_do_not_pollute_project_with_compile_cache(
     )
     completed = build_shell_runner_from_settings(
         replace(settings, filesystem_access=access), root
-    ).run(root=root, cwd=root, cmd="npm.cmd test; exit $LASTEXITCODE", timeout_s=30)
+    ).run(root=root, cwd=root, cmd="npm.cmd test; exit $LASTEXITCODE", timeout_s=_AMPLE_S)
     assert completed.returncode == 0, (completed.stdout, completed.stderr)
     assert "CACHE_PARENT_OK" in completed.stdout
     assert not (root / "node-compile-cache").exists(), "npm polluted the project with its cache"
@@ -2286,7 +2350,7 @@ def test_native_successful_rerun_resolves_its_own_failed_verification(installed,
         if tool == "shell_run":
             arguments = {"cmd": command, "cwd": "."}
             result = shell_run(
-                root=root, cmd=command, runner=mxc.WindowsMxcRunner(settings), timeout_s=30
+                root=root, cmd=command, runner=mxc.WindowsMxcRunner(settings), timeout_s=_AMPLE_S
             )
             code = result["exit_code"]
             contexts.append(result.get("execution_context"))
@@ -2303,7 +2367,7 @@ def test_native_successful_rerun_resolves_its_own_failed_verification(installed,
                         "verify_sandbox": {"mode": "strict"},
                     },
                 ),
-                timeout_s=30,
+                timeout_s=_AMPLE_S,
             )
             result = verify_run_result_to_payload(root=root, result=executed)
             code = result["command_results"][0]["exit_code"]
@@ -2345,7 +2409,7 @@ def test_native_preview_is_explicit_and_stop_closes_listener(installed, preview)
         identifier = manager.start(
             root=root, cwd=root, cmd=f"& '{node}' './preview.cjs'; exit $LASTEXITCODE"
         )
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + _AMPLE_S
         while not (root / "port.txt").exists():
             assert time.monotonic() < deadline, manager.read(identifier)
             time.sleep(0.05)
@@ -2406,7 +2470,7 @@ def test_native_multiple_folders_and_descendants_keep_boundary(
     runner = build_shell_runner_from_settings(settings, root)
     command = f"& '{str(node).replace(chr(39), chr(39) * 2)}' '{str(script).replace(chr(39), chr(39) * 2)}'; exit $LASTEXITCODE"
     if execution == "foreground":
-        result = runner.run(root=root, cwd=second, cmd=command, timeout_s=30)
+        result = runner.run(root=root, cwd=second, cmd=command, timeout_s=_AMPLE_S)
         assert result.returncode == 0, result.stdout + result.stderr
         assert "MULTI_OK" in result.stdout
     else:
@@ -2461,20 +2525,18 @@ def test_native_private_state_denies_access_and_pins_parent_until_exit(installed
             root=root,
             cwd=root,
             cmd=f"& '{node}' './private-probe.cjs'; exit $LASTEXITCODE",
-            timeout_s=15,
+            timeout_s=_AMPLE_S,
         )
         try:
-            deadline = time.monotonic() + 10
             while not (root / "private-ready").exists():
                 assert not pending.done(), pending.result() if pending.done() else None
-                assert time.monotonic() < deadline, "private probe never became ready"
                 time.sleep(0.02)
             with pytest.raises(OSError) as denied:
                 parent.rename(moved)
             assert denied.value.winerror in {5, 32}, denied.value
         finally:
             (root / "private-release").write_text("1")
-        completed = pending.result(timeout=20)
+        completed = pending.result()
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert "PRIVATE_STATE_DENIED" in completed.stdout
     assert (config / "secret").read_text() == "synthetic-private"
@@ -2515,7 +2577,7 @@ def test_native_host_runtime_modules_are_readable_but_cannot_be_replaced(
         root=root,
         cwd=root,
         cmd=f"& '{node}' './runtime-probe.cjs'; exit $LASTEXITCODE",
-        timeout_s=15,
+        timeout_s=_AMPLE_S,
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert "HOST_RUNTIME_PROTECTED" in completed.stdout
@@ -2556,13 +2618,88 @@ def test_native_extra_folder_cannot_write_future_desktop_runtime_generations(
         root=root,
         cwd=root,
         cmd=f"& '{node}' './runtime-generations.cjs'; exit $LASTEXITCODE",
-        timeout_s=20,
+        timeout_s=_AMPLE_S,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "RUNTIME_GENERATIONS_PROTECTED" in result.stdout
     assert canary.read_text() == "unchanged"
     assert not (runtime / "future").exists()
     assert (extra / "ordinary.txt").read_text() == "allowed"
+
+
+def test_native_an_allowed_change_reaches_instructions_and_a_command_does_not(
+    installed_file_worker,
+):
+    from dataclasses import asdict
+
+    from alysis_code.tools.fs import capture_file_precondition, prepare_fs_edit
+
+    root, tools = installed_file_worker
+    instructions = root / "AGENTS.md"
+
+    def edit(before, after):
+        change = asdict(
+            prepare_fs_edit(
+                root=root,
+                path="AGENTS.md",
+                edits=[{"op": "replace_exact", "target": before, "replacement": after}],
+            )
+        )
+        del change["root_obj"], change["path_obj"]
+        return tools.run_write("fs_edit_prepared", change)
+
+    def write(path, content):
+        tools.run_write(
+            "fs_write_prepared",
+            {
+                "path": path,
+                "content": content,
+                "precondition": asdict(capture_file_precondition(root=root, path=path)),
+            },
+        )
+
+    settings = replace(tools.settings, filesystem_access="workspace-write")
+    try_it = (
+        "try { Set-Content -LiteralPath 'AGENTS.md' -Value 'planted' -ErrorAction Stop; 'WRITTEN' }"
+        " catch { 'REFUSED' }"
+    )
+
+    def command():
+        runner = build_shell_runner_from_settings(settings, root)
+        return runner.run(root=root, cwd=root, cmd=try_it, timeout_s=_AMPLE_S).stdout.strip()
+
+    edit("protected-original", "Χρησιμοποίησε tabs")
+    assert instructions.read_text(encoding="utf-8") == "Χρησιμοποίησε tabs"
+    (root / "CLAUDE.md").unlink()
+    write("CLAUDE.md", "用中文回答")
+    assert (root / "CLAUDE.md").read_text(encoding="utf-8") == "用中文回答"
+    skill = ".claude/skills/épreuve/SKILL.md"
+    write(skill, "essai")
+    assert (root / skill).read_text(encoding="utf-8") == "essai"
+    with pytest.raises(ConfigError):
+        write(".git/config", "planted")
+    assert command() == "REFUSED"
+
+    running = build_background_shell_runner_from_settings(settings, root).start(
+        root=root,
+        cwd=root,
+        cmd="[Console]::Out.WriteLine('STARTED'); while (-not (Test-Path 'go')) "
+        f"{{ Start-Sleep -Milliseconds 100 }}; {try_it}",
+    )
+    try:
+        assert running.popen.stdout.readline().strip() == b"STARTED"
+        with pytest.raises(ConfigError, match="stop it, and try again"):
+            edit("tabs", "spaces")
+        write("ordinary.txt", "größe")
+        write("go", "")
+        assert running.popen.stdout.readline().strip() == b"REFUSED"
+        running.popen.wait(timeout=60)
+    finally:
+        running.cleanup()
+    edit("tabs", "spaces")
+    assert instructions.read_text(encoding="utf-8") == "Χρησιμοποίησε spaces"
+    assert command() == "REFUSED"
+    assert instructions.read_text(encoding="utf-8") == "Χρησιμοποίησε spaces"
 
 
 def test_native_automatic_system_reads_exclude_windows_temp(installed):
@@ -2583,7 +2720,7 @@ def test_native_automatic_system_reads_exclude_windows_temp(installed):
             f"try {{ Get-Content -LiteralPath '{marker}' -Raw -ErrorAction Stop | Out-Null; exit 91 }} "
             "catch [System.UnauthorizedAccessException] { Write-Output 'WINDOWS_TEMP_DENIED' }"
         )
-        result = runner.run(root=root, cwd=root, cmd=command, timeout_s=20)
+        result = runner.run(root=root, cwd=root, cmd=command, timeout_s=_AMPLE_S)
         assert result.returncode == 0 and "WINDOWS_TEMP_DENIED" in result.stdout, result
         assert marker.read_bytes() == nonce
     finally:
@@ -2620,7 +2757,7 @@ def test_native_engine_reservations_block_creation_rename_links_and_streams(inst
             root=root,
             cwd=root,
             cmd=f"& '{node}' './reservations.cjs'; exit $LASTEXITCODE",
-            timeout_s=15,
+            timeout_s=_AMPLE_S,
         )
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert receipts == []
@@ -2674,7 +2811,7 @@ def test_native_empty_workspace_reservations_and_repeat_run(installed, access):
                 root=root,
                 cwd=root,
                 cmd=f"& '{node}' -e '{escaped}'; exit $LASTEXITCODE",
-                timeout_s=15,
+                timeout_s=_AMPLE_S,
             )
         assert completed.returncode == 0, completed.stdout + completed.stderr
         assert "EMPTY_WORKSPACE_OK" in completed.stdout
@@ -2696,7 +2833,10 @@ def test_native_engine_readonly_mapping_is_enforced(installed):
     code = "try{require('node:fs').writeFileSync('forbidden.txt','bad');process.exitCode=1}catch(e){if(!['EACCES','EPERM'].includes(e.code))process.exitCode=2;console.log(e.code)}"
     escaped = code.replace("'", "''")
     completed = runner.run(
-        root=root, cwd=root, cmd=f"& '{node}' -e '{escaped}'; exit $LASTEXITCODE", timeout_s=15
+        root=root,
+        cwd=root,
+        cmd=f"& '{node}' -e '{escaped}'; exit $LASTEXITCODE",
+        timeout_s=_AMPLE_S,
     )
     assert completed.returncode == 0, completed.stderr
     assert "EPERM" in completed.stdout or "EACCES" in completed.stdout
@@ -2710,7 +2850,7 @@ def test_native_invalid_environment_has_no_persistent_preparation(installed, mon
     runner = build_shell_runner_from_settings(settings, root)
     monkeypatch.delenv("LOCALAPPDATA")
     with pytest.raises(ConfigError, match="LOCALAPPDATA"):
-        runner.run(root=root, cwd=root, cmd="throw 'MUST_NOT_RUN'", timeout_s=10)
+        runner.run(root=root, cwd=root, cmd="throw 'MUST_NOT_RUN'", timeout_s=_AMPLE_S)
     assert list(root.iterdir()) == []
 
 
@@ -2723,7 +2863,7 @@ def test_native_engine_concurrent_commands_have_independent_jobs(installed):
             root=root,
             cwd=root,
             cmd=f"Start-Sleep -Milliseconds 250; Set-Content './parallel-{index}' 'ok'",
-            timeout_s=15,
+            timeout_s=_AMPLE_S,
         )
 
     with ThreadPoolExecutor(max_workers=2) as pool:

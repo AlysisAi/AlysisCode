@@ -1,6 +1,7 @@
 ---
 name: code-review
 description: Review a diff or branch broadly across correctness, tests, security, and conventions; use when no narrower review workflow is requested.
+uses_tools: [shell_run]
 ---
 
 Use when: The user requests a broad structured review of a diff, commit, or branch and no narrower review workflow governs the request.

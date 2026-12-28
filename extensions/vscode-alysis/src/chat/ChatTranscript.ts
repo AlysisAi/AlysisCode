@@ -369,10 +369,6 @@ export class ChatTranscript {
     }
   }
 
-  public expireApproval(approvalId: string): void {
-    this.resolveApprovalDecision(approvalId, "expired");
-  }
-
   public pendingApprovals(): ApprovalPrompt[] {
     return [...this.approvals.values()].filter((approval) => !approval.resolved);
   }

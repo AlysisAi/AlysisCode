@@ -621,27 +621,11 @@ def test_chat_visible_command_lists_match_curated_surface() -> None:
         "/exit",
     ]
     assert cli_mod._chat_visible_commands() == cli_mod._CHAT_GLOBAL_VISIBLE_COMMANDS
-    assert cli_mod._chat_completer_commands() == cli_mod._ordered_unique_strings(
-        cli_mod._CHAT_GLOBAL_VISIBLE_COMMANDS
-        + [
-            "/usage hud",
-            "/usage hud on",
-            "/usage hud off",
-            "/usage hud status",
-            "/terminals list",
-            "/terminals show",
-            "/terminals kill",
-            "/terminals help",
-        ]
-    )
 
 
 def test_removed_subagent_command_is_absent_from_chat_registries() -> None:
     assert "/subagent" not in cli_mod._CHAT_GLOBAL_VISIBLE_COMMANDS
     assert "/subagent" not in cli_mod._CHAT_COMMANDS
-    assert not any(
-        command.startswith("/subagent ") for command in cli_mod._chat_completer_commands()
-    )
     suggestion = cli_mod._suggest_chat_command("/subagen")
     assert suggestion != "/subagent"
     assert suggestion is None or suggestion in cli_mod._CHAT_COMMANDS
@@ -653,7 +637,6 @@ def test_removed_subagent_command_is_absent_from_chat_registries() -> None:
 def test_plural_subagents_command_is_in_every_chat_registry() -> None:
     assert "/subagents" in cli_mod._CHAT_GLOBAL_VISIBLE_COMMANDS
     assert "/subagents" in cli_mod._CHAT_COMMANDS
-    assert "/subagents" in cli_mod._chat_completer_commands()
     stream = io.StringIO()
     Console(file=stream, force_terminal=False).print(cli_mod._chat_help_panel())
     assert "/subagents" in stream.getvalue()
@@ -1029,7 +1012,7 @@ def test_model_command_without_config_refuses_unsafe_bare_client_mutation(tmp_pa
 
     assert result == "handled"
     assert client.model == "verified-model"
-    assert "cannot safely refresh" in stream.getvalue()
+    assert "this session can't switch it" in stream.getvalue()
 
 
 def test_explicit_chat_defers_subscription_readiness_to_tui(
@@ -1391,9 +1374,7 @@ def test_chat_command_registry_keeps_hidden_commands_known() -> None:
         "/plan status",
     }
     assert retired_plan_commands.isdisjoint(set(cli_mod._CHAT_COMMANDS))
-    assert retired_plan_commands.isdisjoint(set(cli_mod._chat_completer_commands()))
     assert "/plan" not in cli_mod._CHAT_GLOBAL_VISIBLE_COMMANDS
-    assert "/plan" not in cli_mod._chat_completer_commands()
 
 
 def test_clear_command_wipes_conversation_but_preserves_session_identity(monkeypatch) -> None:

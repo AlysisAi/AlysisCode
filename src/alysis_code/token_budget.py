@@ -114,7 +114,12 @@ def estimate_tokens(text: str) -> int:
     return _fallback_estimate_tokens(text)
 
 
-def trim_text_to_budget(text: str, max_tokens: int) -> tuple[str, bool]:
+_TRIM_MARKER = "\n\n...[TRUNCATED FOR TOKEN BUDGET]...\n\n"
+
+
+def trim_text_to_budget(
+    text: str, max_tokens: int, *, marker: str = _TRIM_MARKER
+) -> tuple[str, bool]:
     if max_tokens <= 0:
         return "", bool(text)
 
@@ -122,7 +127,6 @@ def trim_text_to_budget(text: str, max_tokens: int) -> tuple[str, bool]:
     if current <= max_tokens:
         return text, False
 
-    marker = "\n\n...[TRUNCATED FOR TOKEN BUDGET]...\n\n"
     marker_tokens = max(1, estimate_tokens(marker))
 
     if max_tokens <= marker_tokens + 2:

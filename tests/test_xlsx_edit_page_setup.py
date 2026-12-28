@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+from contextlib import closing
 
 import pytest
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
 
 from alysis_code.office import sheets
 
@@ -84,6 +85,7 @@ def test_edit_print_setup_keeps_source_archive_and_formulas(workbook, tmp_path):
     ("setup", "error"),
     [
         ({"orientation": "sideways"}, "page_setup.orientation"),
+        ({"paper": ["A4"]}, "A4 or Letter"),
         ({"fit_to_pages": [True, 1]}, "page_setup.fit_to_pages"),
         ({"fit_to_pages": [0, 11]}, "page_setup.fit_to_pages"),
         ({"fit_to_pages": [1]}, "page_setup.fit_to_pages"),
@@ -143,7 +145,7 @@ def test_print_setup_does_not_make_protected_source_editable(tmp_path):
         sheet.protect("sample-password")
     digest = hashlib.sha256(source.read_bytes()).hexdigest()
     output = tmp_path / "result.xlsx"
-    with pytest.raises(ValueError, match="sheetProtection"):
+    with pytest.raises(ValueError, match="Sheet1 is protected"):
         sheets.edit(
             source,
             {
@@ -155,3 +157,29 @@ def test_print_setup_does_not_make_protected_source_editable(tmp_path):
         )
     assert not output.exists()
     assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
+
+
+def test_a_sheet_whose_page_is_set_for_the_first_time_names_its_paper(tmp_path):
+    # An orientation without a size would print on Letter, whatever the sheet printed on before.
+    source, output = tmp_path / "ausgaben.xlsx", tmp_path / "result.xlsx"
+    book = Workbook()
+    book.active.title = "Übersicht"
+    for name in ("Größen", "Bestand"):
+        book.create_sheet(name)
+    book["Bestand"].page_setup.paperSize = 8
+    book.save(source)
+    sheets.edit(
+        source,
+        {
+            "expected_source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+            "changes": [
+                {"sheet": "Übersicht", "page_setup": {"orientation": "landscape"}},
+                {"sheet": "Größen", "page_setup": {"paper": "Letter"}},
+                {"sheet": "Bestand", "page_setup": {"orientation": "landscape"}},
+            ],
+        },
+        output,
+        tmp_path,
+    )
+    with closing(load_workbook(output)) as book:
+        assert [int(ws.page_setup.paperSize) for ws in book] == [9, 1, 8]

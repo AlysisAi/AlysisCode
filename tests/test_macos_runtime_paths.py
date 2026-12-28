@@ -7,6 +7,7 @@ import os
 import shlex
 import sys
 import uuid
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 import pytest
@@ -207,16 +208,70 @@ def test_workspace_executable_alias_cannot_read_host_target(tmp_path, monkeypatc
 
 
 def test_homebrew_openssl_configuration_does_not_grant_adjacent_settings(monkeypatch):
-    original_exists = Path.exists
+    original_exists, original_glob = Path.exists, Path.glob
+    etc = [Path("/usr/local/etc"), Path("/opt/homebrew/etc")]
+    versions = ("openssl@1.1", "openssl@3", "openssl@4", "openssl@12")
     configurations = {
-        Path(prefix) / "etc/openssl@3" / name
-        for prefix in ("/usr/local", "/opt/homebrew")
+        folder / version / name
+        for folder in etc
+        for version in versions
         for name in ("openssl.cnf", "cert.pem")
     }
+    others = {
+        folder / name
+        for folder in etc
+        for name in ("openssl@4/private", "openssl@4/openssl.cnf.dist", "openssl@x/openssl.cnf")
+        + ("openssl/openssl.cnf", "my.cnf")
+    }
     monkeypatch.setattr(
-        Path, "exists", lambda path: path in configurations or original_exists(path)
+        Path, "exists", lambda path: path in configurations | others or original_exists(path)
     )
+
+    def glob(path, pattern):
+        if path not in etc:
+            return original_glob(path, pattern)
+        names = (*versions, "openssl@x", "openssl", "my.cnf")
+        return (path / name for name in names if fnmatchcase(name, pattern))
+
+    monkeypatch.setattr(Path, "glob", glob)
     paths = runtime_read_paths("")
     assert configurations <= set(paths)
-    for config in configurations:
-        assert not any(config.parent.is_relative_to(path) for path in paths)
+    for private in (*others, *(config.parent for config in configurations)):
+        assert not any(private.is_relative_to(path) for path in paths)
+
+
+def test_the_gems_of_the_macs_own_ruby_are_readable_and_not_their_neighbours(monkeypatch):
+    original = Path.exists
+    neighbours = {Path("/Library") / name for name in ("Preferences", "Keychains", "Caches")}
+    shown = neighbours | {Path("/Library"), Path("/Library/Ruby")}
+    monkeypatch.setattr(Path, "exists", lambda path: path in shown or original(path))
+    paths = runtime_read_paths("")
+    assert Path("/Library/Ruby") in paths
+    assert not any(place.is_relative_to(path) for place in neighbours for path in paths)
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin" or not os.path.exists("/usr/bin/ruby"), reason="macOS' Ruby required"
+)
+def test_the_macs_own_ruby_starts_with_its_gems(tmp_path, monkeypatch):
+    project = tmp_path / "έργο"
+    project.mkdir()
+    monkeypatch.setenv("ALYSIS_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("ALYSIS_DATA_DIR", str(tmp_path / "data"))
+    for command in ("/usr/bin/ruby -e 'puts Gem::VERSION'", "/usr/bin/gem list --local"):
+        result = SeatbeltShellRunner().run(root=project, cwd=project, cmd=command, timeout_s=60)
+        assert result.returncode == 0 and result.stdout.strip(), result.stderr
+
+
+@pytest.mark.parametrize("roots", [(), ("/opt/node",), ("/",), ("/home/épreuve/λ", "/usr")])
+def test_below_any_answers_like_is_relative_to(roots):
+    from alysis_code.posix_runtime_paths import below_any
+
+    roots = tuple(map(Path, roots))
+    below = below_any(roots)
+    for name in ("/", "/opt", "/opt/node", "/opt/node22/bin", "/opt/node/bin", "/usr/lib"):
+        path = Path(name)
+        assert below(path) is any(path.is_relative_to(root) for root in roots), name
+    for name in ("/home/épreuve", "/home/épreuve/λ/bin", "/home/épreuve/λx"):
+        path = Path(name)
+        assert below(path) is any(path.is_relative_to(root) for root in roots), name

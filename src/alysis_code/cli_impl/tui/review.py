@@ -230,16 +230,6 @@ class ReviewModal:
             revision=self.revision.text,
         )
 
-    def _scope_text(self):
-        mode = self.scope.current_value
-        if mode == "working_tree":
-            return "Selected: all working-tree changes. Revision fields ignored."
-        if mode == "commit":
-            return f"Selected: commit {self.revision.text} (first-parent comparison). Base/head ignored."
-        return f"Selected: {mode} {self.base.text or '(base required)'} to {self.head.text}" + (
-            " via merge base" if mode == "branch" else ""
-        )
-
     def start(self):
         if not self.eligible():
             self.controller.status = (

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import shutil
 import tempfile
 from collections.abc import Callable
@@ -8,6 +7,7 @@ from contextlib import suppress
 from pathlib import Path
 from uuid import uuid4
 
+from ..atomic_io import replace_file
 from .state import SkillLifecycleError
 
 
@@ -36,8 +36,8 @@ def commit_managed_bundle_update(
         try:
             if existing_target:
                 backup_path = _backup_path_for(target_path)
-                os.replace(target_path, backup_path)
-            os.replace(staged_path, target_path)
+                replace_file(target_path, backup_path)
+            replace_file(staged_path, target_path)
             installed_target = True
             persist_state()
         except Exception as exc:  # noqa: BLE001
@@ -64,13 +64,13 @@ def commit_managed_bundle_removal(
 
     backup_path = _backup_path_for(target_path)
     try:
-        os.replace(target_path, backup_path)
+        replace_file(target_path, backup_path)
         persist_state()
     except Exception as exc:  # noqa: BLE001
         rollback_errors: list[str] = []
         if backup_path.exists() or backup_path.is_symlink():
             try:
-                os.replace(backup_path, target_path)
+                replace_file(backup_path, target_path)
             except Exception as restore_exc:  # noqa: BLE001
                 rollback_errors.append(f"failed to restore backup: {restore_exc}")
         if rollback_errors:
@@ -98,7 +98,7 @@ def _rollback_managed_bundle_update(
             rollback_errors.append(f"failed to remove staged bundle: {cleanup_exc}")
     if backup_path is not None and (backup_path.exists() or backup_path.is_symlink()):
         try:
-            os.replace(backup_path, target_path)
+            replace_file(backup_path, target_path)
         except Exception as restore_exc:  # noqa: BLE001
             rollback_errors.append(f"failed to restore previous bundle: {restore_exc}")
     if rollback_errors:

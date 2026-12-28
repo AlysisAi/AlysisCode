@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,7 @@ from alysis_code.ide.protocol import (
     PROTOCOL_VERSION,
     ProtocolError,
     parse_request_line,
+    redact_secrets,
     response_message,
 )
 from alysis_code.surface.events import MessageDelta, ToolCallStarted
@@ -424,6 +426,47 @@ def test_protocol_redacts_bearer_and_authorization_strings() -> None:
     assert payload["result"]["assignment"] == "authorization=<redacted>"
 
 
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        (
+            "postgres://ana:κωδικός1@db.example.test/shop",
+            "postgres://<redacted>@db.example.test/shop",
+        ),
+        ("mysql://:hunter22@10.0.0.4:3306/x", "mysql://<redacted>@10.0.0.4:3306/x"),
+        ("mongodb+srv://a:b%40c@h.example.test", "mongodb+srv://<redacted>@h.example.test"),
+        # No password: a name alone, an address without one, and an email later in the text.
+        ("ssh://git@example.test/repo.git", "ssh://git@example.test/repo.git"),
+        ("s3://bucket/key:1/a@b.test", "s3://bucket/key:1/a@b.test"),
+        ("file:///home/ana/a:b@c.txt", "file:///home/ana/a:b@c.txt"),
+    ],
+)
+def test_a_password_in_any_address_is_redacted(text: str, shown: str) -> None:
+    assert redact_secrets(text) == shown
+
+
+@pytest.mark.parametrize("piece", ["a-b.", "Zm9vYmFyLWJhei1xdXV4LWNvcmdl-", "token-"])
+def test_reading_a_long_text_for_secrets_stays_quick(piece: str) -> None:
+    started = time.monotonic()
+    redact_secrets(piece * (200_000 // len(piece)))
+    assert time.monotonic() - started < 10
+
+
+@pytest.mark.parametrize(
+    ("line", "shown"),
+    [
+        ('db_password: str = "Καλοκαίρι 2026"', "db_password: str = <redacted>"),
+        ("let apiKey: string | null = 'q8Zx81kd';", "let apiKey: string | null = <redacted>;"),
+        ('const API_KEY: &str = "q8Zx81kd";', "const API_KEY: &str = <redacted>;"),
+        ('token: str = ""', 'token: str = ""'),
+        ("token: str = self.read_token()", "token: str = self.read_token()"),
+        ('password: str\ncity = "Αθήνα"', 'password: str\ncity = "Αθήνα"'),
+    ],
+)
+def test_a_secret_behind_a_type_is_redacted(line: str, shown: str) -> None:
+    assert redact_secrets(line) == shown
+
+
 def test_protocol_redacts_secret_assignments_and_url_userinfo() -> None:
     payload = response_message(
         "req-1",
@@ -731,3 +774,21 @@ def test_artifact_store_list_is_bounded(tmp_path) -> None:
 
     assert listed["truncated"] is True
     assert len(listed["artifacts"]) == 2
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        ("**Password:** hunter2 (WLAN)", "**Password:** <redacted> (WLAN)"),
+        ("- __Token:__ Ωμέγα-77", "- __Token:__ <redacted>"),
+        ("**api_key**: abc123, και μετά", "**api_key**: <redacted>, και μετά"),
+        ("`DB_PASSWORD`: abc123", "`DB_PASSWORD`: <redacted>"),
+        ("password=abc123&next=1", "password=<redacted>&next=1"),
+        # What is in bold for another reason is still read as text.
+        ("**Passwords** are checked at the door", "**Passwords** are checked at the door"),
+    ],
+)
+def test_a_value_behind_a_name_in_bold_or_code_is_redacted_and_the_marks_are_not(
+    text: str, shown: str
+) -> None:
+    assert redact_secrets(text) == shown

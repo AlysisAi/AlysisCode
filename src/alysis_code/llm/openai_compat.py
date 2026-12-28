@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from ..cancellation import CooperativeCancellationError
+from ..cancellation import CooperativeCancellationError, note_progress
 from ..error_text import sanitize_error_text_for_output
 from ..execution_deadline import DeadlineExhausted
 from ..failure_category import provider_unavailable_retry_reason
@@ -58,7 +58,13 @@ from .cache_control_blocks import (
 )
 from .cache_policy import merge_cache_policy_metadata
 from .cancellable_http import cancellation_aware_httpx_client, provider_httpx_client
-from .error_metadata import apply_provider_error_metadata, raise_if_web_page, stream_error_status
+from .error_metadata import (
+    apply_provider_error_metadata,
+    provider_error_code,
+    raise_if_web_page,
+    stream_error_status,
+    text_with_named_cause,
+)
 from .hosted_request_limits import hosted_chat_capacity_ratio, validate_hosted_chat_capacity
 from .http_cancellation import (
     cancellable_httpx_request,
@@ -133,7 +139,8 @@ from .rate_limit_metadata import (
 )
 from .reasoning_trace import CompatibleReasoningTrace
 from .reflection_history import reflection_history_for_transport
-from .request_headers import sendable_headers
+from .request_capture import record_provider_request
+from .request_headers import request_headers_to_send
 from .request_plan import LLMRequestPlan, RequestCachePlan, WireRequestDiagnostics
 from .request_shape import build_request_shape_report
 from .streaming import (
@@ -153,8 +160,11 @@ from .tool_call_ids import (
 from .types import (
     InputTokenCount,
     LLMError,
+    LLMMalformedReplyError,
+    LLMReplyWithheldError,
     LLMResponse,
     LLMStreamNoProgressError,
+    LLMStreamTruncatedError,
     LLMUsage,
     ReasoningOutput,
     ToolCall,
@@ -193,12 +203,11 @@ _DEEPSEEK_REASONING_DIALECT_HOSTS = frozenset(
     {"api.xiaomimimo.com", "token-plan-ams.xiaomimimo.com"}
 )
 _GEMINI_REASONING_EFFORTS = frozenset({"minimal", "low", "medium", "high"})
-_DEFAULT_ACCEPT_ENCODING = "identity"
 _DEFAULT_CONNECT_TIMEOUT_S = 2.0
 _LOGGER = logging.getLogger(__name__)
 
 
-class _StreamProtocolError(LLMError):
+class _StreamProtocolError(LLMMalformedReplyError):
     """Invalid response framing/content, distinct from interrupted transport."""
 
 
@@ -260,12 +269,12 @@ def _stream_events(lines: Iterator[str], attempt: _HTTPAttempt) -> Iterator[dict
 
     def invalid() -> _StreamProtocolError:
         attempt.values["terminal_reason"] = "malformed_event"
-        error = _StreamProtocolError("LLM stream returned a malformed JSON event")
-        mark_provider_call_non_retryable(error)
-        return error
+        return _StreamProtocolError("LLM stream returned a malformed JSON event")
 
     for line in lines:
         attempt.increment("line_count")
+        # Lines keep their ending, so without this a blank one, which ends the event, isn't seen.
+        line = line.rstrip("\r\n")
         if not line:
             if pending:
                 raise invalid()
@@ -372,16 +381,11 @@ _PROVIDER_RETRY_WALL_CLOCK_CAP_SECONDS = DEFAULT_PROVIDER_RETRY_WALL_CLOCK_CAP_S
 _ERROR_BODY_DISPLAY_LIMIT = 1000
 
 
-def _headers_with_default_accept_encoding(headers: dict[str, str]) -> dict[str, str]:
-    request_headers = sendable_headers(headers)
-    if not any(key.lower() == "accept-encoding" for key in request_headers):
-        request_headers["accept-encoding"] = _DEFAULT_ACCEPT_ENCODING
-    return request_headers
-
-
-def _httpx_request_timeout(timeout_s: float) -> httpx.Timeout:
+def _httpx_request_timeout(
+    timeout_s: float, connect_s: float = _DEFAULT_CONNECT_TIMEOUT_S
+) -> httpx.Timeout:
     request_timeout = max(float(timeout_s), 0.001)
-    connect_timeout = min(request_timeout, _DEFAULT_CONNECT_TIMEOUT_S)
+    connect_timeout = min(request_timeout, connect_s)
     return httpx.Timeout(request_timeout, connect=connect_timeout)
 
 
@@ -1704,6 +1708,8 @@ _REQUESTS_AT_ONCE = (
     "Your account has reached its hosted request limit.",
     "Four hosted requests are already running for your account.",
 )
+# What it names the limit by, where it does; the wording is for people and may change.
+_REQUEST_LIMITS = {"requests_a_minute": "minute", "requests_at_once": "at_once"}
 _EDGE_PAUSE = re.compile(r"Too many requests\. Retry in \d+ seconds\. No generation was started")
 
 
@@ -1719,6 +1725,9 @@ def alysis_request_limit(err: BaseException) -> str | None:
     error = _json_error_payload(_llm_error_body(err)).get("error")
     if not isinstance(error, dict) or error.get("code") != "rate_limit_exceeded":
         return None
+    named = error.get("limit")
+    if isinstance(named, str) and named in _REQUEST_LIMITS:
+        return _REQUEST_LIMITS[named]
     message = error.get("message")
     if not isinstance(message, str):
         return None
@@ -1727,6 +1736,25 @@ def alysis_request_limit(err: BaseException) -> str | None:
     if message.startswith(_REQUESTS_AT_ONCE):
         return "at_once"
     return "" if _EDGE_PAUSE.match(message) else None
+
+
+# How the gateway words that its own servers have no room for the moment.
+_HOSTED_CAPACITY_BUSY = "Hosted model capacity is busy. Retry in "
+
+
+def alysis_capacity_busy(err: BaseException) -> bool:
+    """Whether the hosted gateway had no room for this request and asks to try again shortly.
+
+    Nothing was started and nothing was charged. It is not the account's own limit.
+    """
+    if not isinstance(err, LLMError):
+        return False
+    error = _json_error_payload(_llm_error_body(err)).get("error")
+    return (
+        isinstance(error, dict)
+        and error.get("code") == "hosted_capacity_exceeded"
+        and str(error.get("message")).startswith(_HOSTED_CAPACITY_BUSY)
+    )
 
 
 def alysis_trial_error_message(err: LLMError) -> str | None:
@@ -1750,7 +1778,7 @@ def alysis_trial_error_message(err: LLMError) -> str | None:
     if (
         code == "hosted_capacity_exceeded"
         and isinstance(message, str)
-        and message.startswith("Hosted model capacity is busy. Retry in ")
+        and message.startswith(_HOSTED_CAPACITY_BUSY)
     ):
         return message[:2048]
     # Paid-plan answers are written for people and carry the
@@ -2177,12 +2205,12 @@ def _compat_error_detail(data: Any, provider: str | None, status: int | None) ->
     detail = provider_error_detail(data)
     # Business codes belong to the emitting API. Translate them before applying
     # the shared policy, including for localized errors inside a successful stream.
-    if (
-        provider in ("zai", "zai_coding_plan")
-        and status in (None, 429)
-        and detail.get("code") in ("1113", 1113)
-    ):
-        return {**detail, "code": BILLING_ERROR_CODE}
+    if provider in ("zai", "zai_coding_plan"):
+        code = str(detail.get("code") or "")
+        if status in (None, 429) and code == "1113":
+            return {**detail, "code": BILLING_ERROR_CODE}
+        if status in (None, 400) and code == "1211":
+            return {**detail, "code": "model_not_found"}
     return detail
 
 
@@ -2194,14 +2222,18 @@ def _error_from_status_body(
     provider: str | None = None,
 ) -> LLMError:
     safe_body = sanitize_error_text_for_output(body)
-    err = LLMError(f"LLM error {status_code}: {_display_error_body(safe_body)}")
-    err.provider_status_code = int(status_code)
-    err.provider_error_body = safe_body
     try:
         data = json.loads(body)
     except (TypeError, ValueError):
         data = body
     detail = _compat_error_detail(data, provider, status_code)
+    code = provider_error_code(detail, status=status_code)
+    shown = sanitize_error_text_for_output(
+        text_with_named_cause(code, detail, _display_error_body(safe_body))
+    )
+    err = LLMError(f"LLM error {status_code}: {shown}")
+    err.provider_status_code = int(status_code)
+    err.provider_error_body = safe_body
     if _plan_allowance_used_up(status_code, body):
         # The hard-quota code is never retried (provider_limits) and names the cause (QA-011).
         detail = {**detail, "code": "usage_limit_reached"}
@@ -2239,7 +2271,7 @@ def _error_from_stream_error_event(
 def _raise_if_withheld(finish_reason: Any, *, has_output: bool) -> None:
     """A filtered reply with nothing in it is a refusal, not an empty answer to ask for again."""
     if finish_reason == "content_filter" and not has_output:
-        raise LLMError(
+        raise LLMReplyWithheldError(
             "The model provider withheld its answer (finish_reason=content_filter). "
             "Rephrase the request, or choose another model."
         )
@@ -2321,6 +2353,7 @@ class OpenAICompatClient(DeclaredOutputLimit):
         self._output_allowances: dict[str, int] = {}
         self._output_allowance_lock = threading.Lock()
         self.timeout_s = timeout_s
+        self.connect_wait_s = _DEFAULT_CONNECT_TIMEOUT_S
         self.temperature = temperature
         self.prompt_cache_key = str(prompt_cache_key or "").strip() or None
         self.prompt_cache_retention = str(prompt_cache_retention or "").strip() or None
@@ -2406,7 +2439,7 @@ class OpenAICompatClient(DeclaredOutputLimit):
         self._tool_calling_compat_lock = threading.Lock()
 
     def _http_client_context(self, *, url: str, headers: dict[str, str]) -> Any:
-        timeout = _httpx_request_timeout(self.timeout_s)
+        timeout = _httpx_request_timeout(self.timeout_s, self.connect_wait_s)
         if self._transport is not None:
             return provider_httpx_client(timeout=timeout, transport=self._transport)
         trust = managed_gateway_trust(url)
@@ -2722,7 +2755,7 @@ class OpenAICompatClient(DeclaredOutputLimit):
             },
             self.extra_headers,
         )
-        headers = _headers_with_default_accept_encoding(headers)
+        headers = request_headers_to_send(headers)
         resolved_temperature = self.temperature if temperature is None else float(temperature)
         transport_provider_key = _transport_provider_key(
             base_url=self.base_url,
@@ -3191,6 +3224,7 @@ class OpenAICompatClient(DeclaredOutputLimit):
             # the comparator remains the previous logical request across retries.
             request_plan_metadata.update(wire_diagnostics(payload, history_key="messages"))
             telemetry.set_request_plan(request_plan_metadata)
+            record_provider_request(OPENAI_COMPAT_PROTOCOL, payload, model=self.model)
             attempt = _HTTPAttempt(stream=bool(kwargs.get("stream")))
             # 0 for the first provider-level attempt, n for its n-th retry;
             # compatibility re-sends inside one attempt share its index.
@@ -3253,7 +3287,7 @@ class OpenAICompatClient(DeclaredOutputLimit):
             try:
                 client_context = (
                     cancellation_aware_httpx_client(
-                        timeout_s=_httpx_request_timeout(self.timeout_s),
+                        timeout_s=_httpx_request_timeout(self.timeout_s, self.connect_wait_s),
                         transport=self._transport,
                         cancellation_token=cancellation_token,
                     )
@@ -3654,6 +3688,7 @@ class OpenAICompatClient(DeclaredOutputLimit):
         result = stamp_response_for_route(
             telemetry.run(
                 lambda: run_provider_limited_call(
+                    client=self,
                     call=_send_request,
                     provider_key=provider_key,
                     provider_concurrency_caps=self.provider_concurrency_caps,
@@ -3947,10 +3982,13 @@ class OpenAICompatClient(DeclaredOutputLimit):
                 attempt.increment("body_bytes_received", len(chunk))
                 if chunk:
                     attempt.first("first_byte_ms")
-                _check_stream_liveness(check_progress=True)
+                _check_stream_liveness(check_progress=False)
                 if not event_count:
                     before_first_event.append(chunk)
                 yield chunk
+                # Only now is it known whether this chunk held anything: after a long silence it
+                # can be the answer.
+                _check_stream_liveness(check_progress=True)
 
         text_chunks = decode_text_chunks(
             _observed_byte_chunks(),
@@ -4099,6 +4137,7 @@ class OpenAICompatClient(DeclaredOutputLimit):
 
                 if event_progress:
                     last_meaningful_progress = progress_clock()
+                    note_progress(cancellation_token)
         except Exception:
             raise_if_cancelled(cancellation_token)
             raise
@@ -4120,7 +4159,7 @@ class OpenAICompatClient(DeclaredOutputLimit):
                 if unstreamed is not None:
                     return unstreamed
             attempt.values["terminal_reason"] = "stream_truncated"
-            raise LLMError("LLM stream truncated before [DONE]")
+            raise LLMStreamTruncatedError("LLM stream truncated before [DONE]")
         streamed_tool_calls = _parse_stream_tool_calls(tool_calls.ordered())
         streamed_content = "".join(content_parts)
         _raise_if_withheld(finish_reason, has_output=bool(streamed_content or streamed_tool_calls))

@@ -205,21 +205,14 @@ class AnytimeCheckpointManager:
         if git_listing_may_apply(self.root):
             import subprocess
 
-            from ..git_safe import build_git_process_env
-            from ..host_programs import host_program
+            from ..git_safe import build_git_cmd, build_git_process_env
 
             try:
                 listing = subprocess.run(
-                    [
-                        host_program("git"),
-                        "-C",
-                        str(self.root),
-                        "ls-files",
-                        "-z",
-                        "--cached",
-                        "--others",
-                        "--exclude-standard",
-                    ],
+                    build_git_cmd(
+                        self.root,
+                        ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                    ),
                     capture_output=True,
                     # Reading the index starts the repository's core.fsmonitor
                     # program unless the host Git settings turn it off.

@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict
 
 from alysis_code import __version__
 
-from ..atomic_io import atomic_write_json, atomic_write_text
+from ..atomic_io import atomic_write_json, atomic_write_text, replace_file
 from ..config import _config_dir
 from ..custom_tools.discovery import global_custom_tools_root, project_custom_tools_root
 from ..custom_tools.trust import (
@@ -682,7 +682,7 @@ def _read_project_extensions_raw(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {"schema_version": 1}
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"Invalid JSON in {path}") from exc
     except OSError as exc:
@@ -1079,12 +1079,12 @@ def _install_plugin_tree(
         backup_path = target_root.parent / f".{target_root.name}.backup-{os.getpid()}"
         if backup_path.exists():
             _remove_path(backup_path)
-        os.replace(target_root, backup_path)
+        replace_file(target_root, backup_path)
 
     def rollback_plugin_tree() -> None:
         _remove_path(target_root)
         if backup_path is not None and (backup_path.exists() or backup_path.is_symlink()):
-            os.replace(backup_path, target_root)
+            replace_file(backup_path, target_root)
 
     rollback.append(rollback_plugin_tree)
     shutil.copytree(source_root, target_root, ignore=shutil.ignore_patterns(".git"))
@@ -1699,7 +1699,7 @@ def _safe_component_slug(value: str) -> str:
 def _read_json_config(path: Path, *, default: dict[str, Any]) -> dict[str, Any]:
     if not path.exists():
         return dict(default)
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(raw, dict):
         raise PluginInstallError(f"Invalid JSON config format: {path}")
     return raw

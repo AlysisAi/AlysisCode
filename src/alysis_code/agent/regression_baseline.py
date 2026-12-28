@@ -32,13 +32,13 @@ runs that actually happened pre-edit.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from typing import Any
 
 from ..branding import env_get
 from ..config import split_command_words
-from ..pipeline_facts import pipeline_meaningful_stage
+from ..pipeline_facts import first_top_level_command, pipeline_meaningful_stage
 from .verification_commands import _normalize_shell_command_for_match
 
 # ---------------------------------------------------------------------------
@@ -459,6 +459,43 @@ def command_is_test_runner(command: str) -> bool:
     return False
 
 
+def runner_setting(command: str) -> tuple[str, ...] | None:
+    """The variables a line sets for the test runner it starts with, else ``None``.
+
+    What follows the runner (``pytest; python -c …``, ``pytest | tail``) can't change what the
+    runner saw. What comes before it can: another folder gives other files the same test ids,
+    and an exported variable changes the tests. Such a line has no known setting.
+    """
+    first = first_top_level_command(command)
+    if first is None or not command_is_test_runner(first):
+        return None
+    setting: list[str] = []
+    for word in split_command_words(first) or []:
+        if _ENV_ASSIGNMENT_RE.match(word):
+            setting.append(word)
+        elif word != "env":
+            break
+    return tuple(sorted(setting))
+
+
+def failing_before(command: str, earlier: Iterable[tuple[str, TestReport]]) -> frozenset[str]:
+    """Tests that already failed in a run before the change, whatever that run was called.
+
+    Which tests *passed* before only a comparable run can tell. That a test failed is a fact of
+    its own: the same test, from the same folder and with the same variables, didn't break
+    through the change. Only reports whose failing ids are fully known count.
+    """
+    setting = runner_setting(command)
+    if setting is None:
+        return frozenset()
+    return frozenset(
+        test_id
+        for earlier_command, report in earlier
+        if report.usable_as_baseline and runner_setting(earlier_command) == setting
+        for test_id in report.failing_ids
+    )
+
+
 @dataclass(frozen=True)
 class BaselineRecord:
     """A test run recorded before any verification-relevant edit (a baseline)."""
@@ -590,12 +627,15 @@ def classify_regression_diff(
     post_report: TestReport,
     baseline: BaselineRecord | None,
     agent_created_paths: Iterable[str] = (),
+    failed_before: Collection[str] = (),
 ) -> RegressionDiffResult:
     """Classify one post-edit run's failures against its same-command baseline.
 
     A comparable baseline requires both the baseline and the post-edit report to
-    be counts-known with complete ids; otherwise every failure is
-    ``unattributed`` (honest — never guessed as pre-existing or regression).
+    be counts-known with complete ids; otherwise a failure is pre-existing when
+    another run saw that very test fail before the change (``failed_before``) and
+    ``unattributed`` when none did (honest — never guessed as pre-existing or
+    regression).
     Agent-authored test files win first: a failing test the agent just wrote is
     signal, not a regression.
     """
@@ -615,7 +655,7 @@ def classify_regression_diff(
         if _id_file_is_agent_created(test_id, created_components):
             agent_authored.append(test_id)
         elif not comparable:
-            unattributed.append(test_id)
+            (pre_existing if test_id in failed_before else unattributed).append(test_id)
         elif test_id in baseline_failing:
             pre_existing.append(test_id)
         else:

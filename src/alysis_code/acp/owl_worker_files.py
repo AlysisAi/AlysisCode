@@ -16,7 +16,15 @@ from datetime import UTC, date, datetime
 from pathlib import Path, PureWindowsPath
 
 from ..config import _data_dir
-from ..owls_artifacts import MAX_BYTES, create_output, output_format, safe_content, safe_name
+from ..owls_artifacts import (
+    MAX_BYTES,
+    OutputError,
+    OutputVerificationError,
+    create_output,
+    output_format,
+    safe_content,
+    safe_name,
+)
 from ..surface.types import ApprovalRequest
 from .owl_files import CREATE_TOOL, OwlFileTools
 from .owl_text import screened_prose
@@ -37,7 +45,8 @@ FILE_SCHEMA = {
     },
     "description": (
         "Only for a requested deliverable. Assign one new file by name or the exact existing Owl "
-        "output the person explicitly asked to replace. One approval per assignment. No resume or retry."
+        "output the person explicitly asked to replace. One background file per message: "
+        "make any other requested file yourself, in this turn. Not with resume_task."
     ),
 }
 
@@ -232,9 +241,13 @@ class Assignment:
         return replace(
             base,
             description=(
-                "Submit only the assigned file once. Use text for documents or source, rows for CSV, "
-                "named sheets for XLSX. Give a short factual summary in the person's language. "
-                "Never include secrets. The person must approve. Do not retry."
+                "Submit only the assigned file, whole. Use text for documents or source, rows for CSV, "
+                "named sheets for XLSX, where a number that follows from other cells is a formula "
+                'cell: {"formula": "=SUM(B2:B9)"}. Text for .docx and .pdf is Markdown, never HTML; '
+                "style sets size (points), color (#RRGGBB) and alignment by part: title, headings, "
+                "body. Give a short factual summary in the person's language. "
+                "Never include secrets. The person must approve. Submit again only when the result "
+                "says what to correct."
             ),
             run=lambda args: self.submit(activity, worker, args),
         )
@@ -248,13 +261,22 @@ class Assignment:
         if (
             not isinstance(args, dict)
             or args.get("name") != name
-            or set(args) - {"name", "summary", "text", "rows", "sheets"}
+            or set(args) - {"name", "summary", "text", "style", "rows", "sheets"}
         ):
             return {"error": "Only the assigned output is allowed."}
         try:
             # Convert and reopen off the dispatcher, with no authority over the output tree.
             with tempfile.TemporaryDirectory() as tmp:
-                receipt = create_output(Path(tmp), worker.owl_id, args)
+                try:
+                    receipt = create_output(Path(tmp), worker.owl_id, args)
+                except OutputVerificationError:
+                    raise
+                except OutputError as exc:
+                    # Its content can't be made into that file. Nothing left the private folder
+                    # and nobody was asked, so the task may correct it.
+                    with activity.lock:
+                        self.attempted = False
+                    return {"error": f"{exc} Nothing was saved. Correct this and submit again."}
                 _target(worker.owl_id, name, receipt["path"])
                 if (
                     receipt.get("verified") is not True

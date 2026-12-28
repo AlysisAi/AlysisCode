@@ -227,7 +227,9 @@ _DOCUMENT_ACTION_SEMANTICS = {
     "describe": ToolSemantic(
         "read", "describe_document_tools", "Inspect document tools", ("format",)
     ),
+    "read": ToolSemantic("read", "inspect_document", "Inspect document", ("source",)),
     "inspect": ToolSemantic("read", "inspect_document", "Inspect document", ("source",)),
+    "extract": ToolSemantic("edit", "create_document", "Create document", ("output",)),
     "create": ToolSemantic("edit", "create_document", "Create document", ("output",)),
     "edit": ToolSemantic("edit", "edit_document", "Edit document", ("output", "source")),
     "recalculate": ToolSemantic(

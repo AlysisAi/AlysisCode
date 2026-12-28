@@ -72,6 +72,18 @@ def test_selected_project_folders_are_local_until_detached(access, tool):
     assert len(requests) == 1
 
 
+def test_files_for_one_pdf_are_asked_for_like_any_other_file(access):
+    manager, extra, requests, _ = access
+    sources = [{"path": "inside.pdf"}, {"path": str(extra / "Αναφορά.docx"), "pages": "2"}]
+    args = {"action": "create", "sources": sources, "output": "all.pdf"}
+    with pytest.raises(ConfigError, match="only from one folder"):
+        manager.external_file_root("document_operation", args)
+    del sources[0]
+    identity = manager.external_file_root("document_operation", args)
+    assert identity is not None and identity.path == str(extra)
+    assert len(requests) == 1
+
+
 def test_copy_between_selected_project_folders_needs_no_external_grant(access):
     from alysis_code.project_folders import folder_scope
 
@@ -1036,7 +1048,7 @@ def test_a_document_outside_the_project_is_read_with_one_request(access, monkeyp
     canvas = Canvas(str(source))
     canvas.drawString(50, 700, "Total 42")
     canvas.showPage()
-    canvas.showPage()  # an empty page, whose picture is written for review
+    canvas.showPage()  # an empty page, to be looked at
     canvas.save()
     Image.new("RGB", (8, 8)).save(extra / "photo.png")
     kept = sorted(path.name for path in extra.iterdir())
@@ -1056,12 +1068,15 @@ def test_a_document_outside_the_project_is_read_with_one_request(access, monkeyp
         approval_reviewer=reviewer,
         verification_enabled=False,
     )
+    # The folder as a whole asks for that folder, not for the one around it.
+    everything = tools["document_operation"].run({"action": "read", "source": str(extra)})
+    assert everything["source"] == str(extra) and "Total 42" in everything["text"]
     result = tools["document_operation"].run({"action": "inspect", "source": str(source)})
     assert "Total 42" in result["pages"][0]["content"]
     assert result["source"] == str(source)
-    assert (manager.root / result["page_images"][0]["image"]).is_file()
-    viewed = tools["asset_view"].run({"path": str(extra / "photo.png")})
-    assert "outside" not in str(viewed.get("error", ""))
+    assert result["look_at"] == [2]
+    for asked in ({"path": str(extra / "photo.png")}, {"path": str(source), "page": 2}):
+        assert "outside" not in str(tools["asset_view"].run(asked).get("error", ""))
     granted = [e for e in store.events_snapshot() if e["type"] == "sandbox_access_granted"]
     assert len(granted) == 1 and granted[0]["payload"]["read_folders"] == [str(extra)]
     # A finished document is checked where it was put, and only its preview is made here.
@@ -1072,6 +1087,16 @@ def test_a_document_outside_the_project_is_read_with_one_request(access, monkeyp
     # What a host asks for later is about its own workspace's files.
     check = next(tool for tool in tools.values() if tool.name == "artifact_check")
     assert check.metadata["artifact_reports"] == []
+    assert len([e for e in store.events_snapshot() if e["type"] == "sandbox_access_granted"]) == 1
+    # Its pages can go into a PDF of this task, together with another file from there.
+    joined = tools["document_operation"].run(
+        {
+            "action": "create",
+            "sources": [{"path": str(source), "pages": "1"}, {"path": str(extra / "photo.png")}],
+            "output": "together.pdf",
+        }
+    )
+    assert joined["page_count"] == 2 and joined["sources"][0]["path"] == str(source)
     assert len([e for e in store.events_snapshot() if e["type"] == "sandbox_access_granted"]) == 1
     # Reading a folder never lets a document be written there.
     (manager.root / "draft.md").write_text("# x\n", encoding="utf-8")

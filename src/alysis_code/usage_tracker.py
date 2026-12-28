@@ -353,18 +353,6 @@ class _ModelUsageTotals:
     prompt_estimate_overestimate_calls: int = 0
 
 
-def _calibration_group_key(record: UsageRecord) -> tuple[str, str, str, str, str, str, str]:
-    return (
-        record.requested_model.strip() or "unknown-model",
-        record.provider_key or "",
-        record.protocol or "",
-        record.base_url_host or "",
-        record.operation or "",
-        record.request_mode or "",
-        record.cache_strategy or "",
-    )
-
-
 def _record_matches_calibration_filters(
     record: UsageRecord,
     *,
@@ -1753,30 +1741,6 @@ class UsageSummary:
         }
         return snapshot
 
-    def calibration_group_rows(self, *, limit: int = 200) -> list[dict[str, Any]]:
-        max_items = max(1, int(limit or 200))
-        with self._lock:
-            records = self._records[-max_items:]
-        groups: dict[tuple[str, str, str, str, str, str, str], list[UsageRecord]] = {}
-        for record in records:
-            groups.setdefault(_calibration_group_key(record), []).append(record)
-        rows: list[dict[str, Any]] = []
-        for key, group_records in sorted(groups.items()):
-            snapshot = self._calibration_snapshot_from_records(group_records)
-            rows.append(
-                {
-                    "requested_model": key[0],
-                    "provider_key": key[1],
-                    "protocol": key[2],
-                    "base_url_host": key[3],
-                    "operation": key[4],
-                    "request_mode": key[5],
-                    "cache_strategy": key[6],
-                    **snapshot,
-                }
-            )
-        return rows
-
     def _calibration_snapshot_from_records(
         self,
         records: list[UsageRecord],
@@ -1979,11 +1943,6 @@ def format_usd(cost: float | None, style: str = "table") -> str:
         return "n/a"
     decimals = 3 if style == "hud" else 4
     return f"${cost:.{decimals}f}"
-
-
-def format_cost(cost: float | None) -> str:
-    # Backward-compatible alias for existing call sites.
-    return format_usd(cost, style="table")
 
 
 def format_context_percent(ctx: ContextLeft) -> str:

@@ -9,10 +9,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from .check_programs import check_program_family
 from .file_classification import (
-    BROAD_SOURCE_EXTENSIONS,
     CODE_SCAN_SKIP_DIR_NAMES,
-    SOURCE_EXTENSIONS_BY_LANGUAGE,
     source_extensions_for_languages,
 )
 from .runtime_artifacts import RUNTIME_ARTIFACT_DIR_NAMES
@@ -71,6 +70,7 @@ _MANIFEST_SPECS: tuple[tuple[str, str], ...] = (
     ("pnpm-lock.yaml", "node"),
     ("yarn.lock", "node"),
     ("package-lock.json", "node"),
+    ("bun.lock", "node"),
     ("bun.lockb", "node"),
     ("tsconfig.json", "typescript"),
     ("pom.xml", "java"),
@@ -89,14 +89,13 @@ _RECURSIVE_MANIFEST_FILENAMES = {
     "package-lock.json",
     "pnpm-lock.yaml",
     "yarn.lock",
+    "bun.lock",
     "bun.lockb",
     "tsconfig.json",
     "pom.xml",
 }
 _README_NAMES = ("README.md", "README.rst", "README.txt", "README")
 _MAKE_TARGET_RE = re.compile(r"^([A-Za-z0-9_.-]+)\s*::?\s*$")
-_SOURCE_EXTENSIONS_BY_LANGUAGE = SOURCE_EXTENSIONS_BY_LANGUAGE
-_BROAD_SOURCE_EXTENSIONS = BROAD_SOURCE_EXTENSIONS
 
 
 @dataclass(frozen=True)
@@ -211,67 +210,6 @@ def scan_workspace(*, context: WorkspaceContext) -> RepoScanResult:
         likely_test_commands=likely_test_commands,
         observed_paths=observed_paths,
     )
-
-
-def render_repo_scan_markdown(scan: RepoScanResult) -> str:
-    branch_label = scan.current_branch or ("(no HEAD)" if not scan.has_head_commit else "(unknown)")
-    lines = [
-        "# Workspace Summary",
-        "",
-        f"- Workspace Root: `{scan.workspace_root}`",
-        f"- Focus Directory: `{scan.focus_relpath or '.'}`",
-        f"- Workspace Kind: `{scan.workspace_kind}`",
-        f"- Git Root: `{scan.git_root or '(none)'}`",
-        f"- Current Branch: `{branch_label}`",
-        "",
-        "## Important Files",
-        "",
-    ]
-    important_files: list[str] = []
-    important_files.extend(item.get("path", "") for item in scan.manifests[:8])
-    important_files.extend(scan.readme_paths[:4])
-    if scan.conventions_path:
-        important_files.append(scan.conventions_path)
-    important_files.extend(_representative_observed_source_paths(scan.observed_paths)[:8])
-    important_files = _unique_nonempty(important_files)
-    if important_files:
-        for rel_path in important_files:
-            lines.append(f"- `{rel_path}`")
-    else:
-        lines.append("- (none)")
-
-    lines.extend(["", "## Language Hints", ""])
-    if scan.language_hints:
-        for hint in scan.language_hints:
-            lines.append(f"- `{hint}`")
-    else:
-        lines.append("- (none)")
-
-    lines.extend(["", "## Likely Verification Commands", ""])
-    if scan.likely_test_commands:
-        for command in scan.likely_test_commands:
-            lines.append(f"- `{command}`")
-    else:
-        lines.append("- (none)")
-
-    if scan.readme_excerpts:
-        lines.extend(["", "## README Excerpts", ""])
-        for item in scan.readme_excerpts:
-            rel_path = str(item.get("path") or "").strip() or "(unknown)"
-            excerpt = str(item.get("excerpt") or "").strip()
-            lines.append(f"### `{rel_path}`")
-            lines.append("")
-            lines.append(excerpt or "(empty)")
-            lines.append("")
-
-    if scan.conventions_path:
-        lines.extend(["## CONVENTIONS.md Excerpt", ""])
-        lines.append(f"`{scan.conventions_path}`")
-        lines.append("")
-        lines.append(scan.conventions_excerpt or "(empty)")
-        lines.append("")
-
-    return "\n".join(lines).rstrip() + "\n"
 
 
 def render_repo_scan_summary_lines(scan: RepoScanResult) -> list[str]:
@@ -931,7 +869,9 @@ def _package_json_safe_verification_scripts(path: Path) -> list[str]:
             trusted=True,
             workspace_root=path.parent,
         )
-        if analysis.is_valid_verifier:
+        # A script that starts a browser test or a linter is a check when somebody runs it. Found
+        # here, it would be asked for after every change.
+        if analysis.is_valid_verifier and check_program_family(analysis.parts) is None:
             safe_names.append(name)
     return safe_names
 
@@ -964,11 +904,22 @@ def _node_package_manager(
             return "pnpm"
         if f"{prefix}yarn.lock" in manifest_paths:
             return "yarn"
-        if f"{prefix}bun.lockb" in manifest_paths:
+        if manifest_paths & {f"{prefix}bun.lock", f"{prefix}bun.lockb"}:
             return "bun"
         if f"{prefix}package-lock.json" in manifest_paths:
             return "npm"
     return "npm"
+
+
+def bun_script_command(package_json_path: str, script_name: str) -> str:
+    """Run a script of a package with Bun.
+
+    ``bun test`` starts Bun's own test runner and not the package's script, and with the folder
+    before ``run`` Bun only prints its help and ends with success.
+    """
+    package_dir = PurePosixPath(package_json_path).parent.as_posix()
+    folder = "" if package_dir in {"", "."} else f"--cwd={shlex.quote(package_dir)} "
+    return f"bun run {folder}{shlex.quote(script_name)}"
 
 
 def _node_test_command(
@@ -980,6 +931,8 @@ def _node_test_command(
     manager = _node_package_manager(
         root=root, package_json_path=package_json_path, manifests=manifests
     )
+    if manager == "bun":
+        return bun_script_command(package_json_path, "test")
     package_dir = PurePosixPath(package_json_path).parent.as_posix()
     if package_dir in {"", "."}:
         return f"{manager} test"
@@ -988,8 +941,6 @@ def _node_test_command(
         return f"pnpm --dir {quoted_dir} test"
     if manager == "yarn":
         return f"yarn --cwd {quoted_dir} test"
-    if manager == "bun":
-        return f"bun --cwd {quoted_dir} test"
     return f"npm --prefix {quoted_dir} test"
 
 
@@ -1005,6 +956,8 @@ def _node_script_command(
         package_json_path=package_json_path,
         manifests=manifests,
     )
+    if manager == "bun":
+        return bun_script_command(package_json_path, script_name)
     quoted_script = shlex.quote(script_name)
     package_dir = PurePosixPath(package_json_path).parent.as_posix()
     if package_dir in {"", "."}:
@@ -1014,8 +967,6 @@ def _node_script_command(
         return f"pnpm --dir {quoted_dir} run {quoted_script}"
     if manager == "yarn":
         return f"yarn --cwd {quoted_dir} run {quoted_script}"
-    if manager == "bun":
-        return f"bun --cwd {quoted_dir} run {quoted_script}"
     return f"npm --prefix {quoted_dir} run {quoted_script}"
 
 
@@ -1119,12 +1070,6 @@ def _observed_paths(
         + representative_source_paths
     )
     return observed
-
-
-def _representative_observed_source_paths(paths: list[str]) -> list[str]:
-    return [
-        path for path in paths if PurePosixPath(path).suffix.casefold() in _BROAD_SOURCE_EXTENSIONS
-    ]
 
 
 def _relpath(root: Path, path: Path) -> str:

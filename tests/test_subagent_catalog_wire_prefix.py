@@ -64,7 +64,8 @@ def _children(
     def create_child(**kwargs: Any) -> session_mod.AgentSession:
         kwargs.update(
             api_key_override="offline-test-key",
-            session_log_dir_override=tmp_path / "sessions",
+            # Beside the project, as for a person: a folder made in it would be one of its folders.
+            session_log_dir_override=tmp_path.with_name(f"{tmp_path.name}-sessions"),
             enable_compaction=False,
             verification_enabled=False,
         )

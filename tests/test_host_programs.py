@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import ast
 import os
 import re
 from pathlib import Path
 
 import pytest
 
+import alysis_code
 import alysis_code.host_programs as host_programs
 
 
@@ -72,3 +74,18 @@ def test_no_program_is_started_by_its_bare_name():
     ]
 
     assert bare == []
+
+
+def test_windows_programs_are_started_by_their_full_path():
+    """A new ``["taskkill", …]`` belongs in ``[host_program("taskkill"), …]``."""
+    source = Path(alysis_code.__file__).parent
+    bare = {
+        (path.relative_to(source).as_posix(), node.elts[0].value)
+        for path in source.rglob("*.py")
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if isinstance(node, ast.List)
+        and len(node.elts) > 1
+        and isinstance(node.elts[0], ast.Constant)
+        and node.elts[0].value in {"rg", "taskkill", "powershell", "powershell.exe"}
+    }
+    assert not bare

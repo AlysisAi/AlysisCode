@@ -39,9 +39,9 @@ from alysis_code.agent.blast_radius import (
     apply_scope_shrink_rounds,
     assess_blast_radius,
     blast_radius_blocks_finalization,
+    blast_radius_findings,
     build_blast_radius_nudge_line,
     build_blast_radius_scope_advisory,
-    build_blast_radius_status_summary,
     build_repo_test_index,
     classify_scope_phase,
     command_path_selectors,
@@ -69,6 +69,7 @@ from alysis_code.agent.verification import (
 from alysis_code.agent_loop import create_session
 from alysis_code.config import AppConfig, ConfigError, set_config_value
 from alysis_code.llm.openai_compat import LLMResponse, ToolCall
+from alysis_code.run_outcome import CHECK_NOTES, check_note_line, check_notes
 from alysis_code.sandbox_runner import HostShellRunner
 from alysis_code.session_store import read_session_events
 from alysis_code.surface import ApprovalDecision
@@ -97,6 +98,11 @@ _REPO_FILES = {
     "tests/helpers/test_fmt.py": "from pkg.helpers.fmt import fmt\n\ndef test_fmt():\n    assert fmt(1)\n",
     "docs/guide.md": "# guide\n",
 }
+
+
+def _told(assessment) -> str:
+    """The lines a reply gets for this assessment, in English."""
+    return " ".join(check_note_line(n) for n in check_notes(blast_radius_findings(assessment)))
 
 
 @pytest.fixture()
@@ -696,10 +702,9 @@ def test_over_broad_breakage_switches_to_the_narrow_rewrite_directive(repo: Path
     assert nudge.count("::") <= 12
 
     # The summary carries the same verdict, also bounded.
-    summary = build_blast_radius_status_summary(assessment)
-    assert "REGRESSIONS INTRODUCED" in summary
-    assert "over-broad and should be rewritten narrowly" in summary
-    assert summary.count("::") <= 12
+    summary = _told(assessment)
+    assert "21 tests that passed before the change now fail" in summary
+    assert summary.count("::") <= 12 and "…" in summary
 
 
 def test_breakage_below_the_threshold_asks_for_a_targeted_repair(repo: Path) -> None:
@@ -753,13 +758,10 @@ def test_summary_lists_uncleared_regressions(repo: Path) -> None:
     _edit(state, repo, "src/pkg/core.py")
     _run_tests(state, repo, command, failed=broken)
 
-    summary = build_blast_radius_status_summary(
-        state.compute_blast_radius_assessment(enabled=True, turn_intent="execute")
-    )
-    assert "REGRESSIONS INTRODUCED" in summary
+    summary = _told(state.compute_blast_radius_assessment(enabled=True, turn_intent="execute"))
+    assert "2 tests that passed before the change now fail" in summary
     for node_id in broken:
         assert node_id in summary
-    assert "KNOWN BREAKAGE" in summary
 
 
 def test_summary_reports_a_clean_blast_radius_too(repo: Path) -> None:
@@ -771,11 +773,9 @@ def test_summary_reports_a_clean_blast_radius_too(repo: Path) -> None:
     _edit(state, repo, "src/pkg/core.py")
     _run_tests(state, repo, command)
 
-    summary = build_blast_radius_status_summary(
-        state.compute_blast_radius_assessment(enabled=True, turn_intent="execute")
-    )
-    assert "Blast radius:" in summary
-    assert "nothing that passed before it fails now" in summary
+    summary = _told(state.compute_blast_radius_assessment(enabled=True, turn_intent="execute"))
+    assert "were run again" in summary
+    assert "none that passed before fails now" in summary
 
 
 def test_summary_names_an_unattributed_result_as_unattributed(repo: Path) -> None:
@@ -788,12 +788,30 @@ def test_summary_names_an_unattributed_result_as_unattributed(repo: Path) -> Non
         failed=["tests/test_core.py::test_widen"],
     )
 
-    summary = build_blast_radius_status_summary(
-        state.compute_blast_radius_assessment(enabled=True, turn_intent="execute")
+    summary = _told(state.compute_blast_radius_assessment(enabled=True, turn_intent="execute"))
+    assert "A test fails after the change: `tests/test_core.py::test_widen`" in summary
+    assert "not known whether the change caused this" in summary
+
+
+def test_summary_knows_a_failure_from_a_run_with_more_on_its_line(repo: Path) -> None:
+    """Models check the reported case on the same line as the tests; that run counts too."""
+    state = _scoped_state(repo)
+    failing = "tests/test_core.py::test_πλάτος"
+    _run_tests(state, repo, "python -m pytest -q; python -c 'print(1)'", failed=[failing])
+    _edit(state, repo, "src/pkg/core.py")
+    _run_tests(
+        state,
+        repo,
+        _pytest_scope_command(state.blast_radius_scope),
+        failed=[failing, "tests/test_consumer.py::test_consumer"],
     )
-    assert "UNATTRIBUTED" in summary
-    assert "tests/test_core.py::test_widen" in summary
-    assert "failures are mine: tests/test_core.py::test_widen" in summary
+
+    assessment = state.compute_blast_radius_assessment(enabled=True, turn_intent="execute")
+    assert assessment.pre_existing == (failing,)
+    # What that run selected isn't known, so it can't say that the other test had passed.
+    assert assessment.unattributed == ("tests/test_consumer.py::test_consumer",)
+    assert assessment.new_failures == ()
+    assert f"A test failed before the change too: `{failing}`" in _told(assessment)
 
 
 def test_summary_handles_unattributed_run_with_no_failures(repo: Path) -> None:
@@ -802,16 +820,13 @@ def test_summary_handles_unattributed_run_with_no_failures(repo: Path) -> None:
     _run_tests(state, repo, _pytest_scope_command(state.blast_radius_scope))
 
     assessment = state.compute_blast_radius_assessment(enabled=True, turn_intent="execute")
-    summary = build_blast_radius_status_summary(assessment)
+    summary = _told(assessment)
 
     assert assessment.status == BlastRadiusStatus.UNATTRIBUTED
     assert not assessment.satisfied
-    assert "Checks passed:" in summary
-    assert "no failures were reported" in summary
-    assert "before/after comparison is unavailable" in summary
-    assert "UNATTRIBUTED" not in summary
-    assert "⚠" not in summary
-    assert "failures are mine: ." not in summary
+    # Only that they passed: without a run from before, nothing is said about what did before.
+    assert "The tests closest to the change passed" in summary
+    assert "before" not in summary and "fail" not in summary
 
 
 @pytest.mark.parametrize("column", ["agent_authored", "pre_existing", "unattributed"])
@@ -821,16 +836,15 @@ def test_summary_does_not_hide_other_failure_columns(repo: Path, column: str) ->
     _run_tests(state, repo, _pytest_scope_command(state.blast_radius_scope))
     assessment = state.compute_blast_radius_assessment(enabled=True, turn_intent="execute")
     failure = "tests/test_core.py::test_widen"
-    summary = build_blast_radius_status_summary(replace(assessment, **{column: (failure,)}))
+    summary = _told(replace(assessment, **{column: (failure,)}))
     assert failure in summary
-    assert "Checks passed:" not in summary
-    assert "no failures were reported" not in summary
+    assert "passed (" not in summary
 
 
 def test_summary_is_silent_when_the_protocol_does_not_apply(repo: Path) -> None:
     state = _scoped_state(repo)
     assessment = state.compute_blast_radius_assessment(enabled=False, turn_intent="execute")
-    assert build_blast_radius_status_summary(assessment) == ""
+    assert _told(assessment) == ""
 
 
 def test_new_failures_rank_the_certificate_contradicted() -> None:
@@ -983,8 +997,8 @@ def test_the_summary_admits_a_shrunk_scope(repo: Path) -> None:
         ],
         applicable=True,
     )
-    summary = build_blast_radius_status_summary(assessment)
-    assert "shrunk to stay inside the runtime cap" in summary
+    summary = _told(assessment)
+    assert "1 more test file near the change was not run, to keep the check short" in summary
 
 
 def test_a_shrink_survives_the_scope_being_reselected(repo: Path) -> None:
@@ -1050,8 +1064,8 @@ def test_an_unreadable_scope_run_is_not_reported_as_never_run(repo: Path) -> Non
         )
         == []
     )
-    summary = build_blast_radius_status_summary(assessment)
-    assert "could not read per-test results" in summary
+    summary = _told(assessment)
+    assert "does not show which of them passed" in summary
 
 
 def test_structured_verify_pass_overrides_truncated_runner_output(repo: Path) -> None:
@@ -1086,11 +1100,11 @@ def test_structured_verify_pass_overrides_truncated_runner_output(repo: Path) ->
     )
 
     assessment = state.compute_blast_radius_assessment(enabled=True, turn_intent="execute")
-    summary = build_blast_radius_status_summary(assessment)
+    summary = _told(assessment)
 
     assert assessment.status == BlastRadiusStatus.CLEAN
-    assert "nothing that passed before it fails now" in summary
-    assert "could not read per-test results" not in summary
+    assert "none that passed before fails now" in summary
+    assert "does not show which of them passed" not in summary
 
 
 def test_the_file_cap_records_what_it_dropped(repo: Path) -> None:
@@ -1101,7 +1115,7 @@ def test_the_file_cap_records_what_it_dropped(repo: Path) -> None:
     )
     assert len(scope.entries) == 1
     assert scope.dropped_for_cap, "a silent cap reads as full coverage"
-    assert "Scope was capped" in build_blast_radius_status_summary(
+    assert "to keep the check short" in _told(
         assess_blast_radius(
             scope=scope,
             runs=[
@@ -1273,7 +1287,13 @@ class _ScriptedClient:
         return response
 
 
-def _scripted_session(root: Path, session_id: str) -> Any:
+def _scripted_session(
+    root: Path,
+    session_id: str,
+    *,
+    required_check: str | None = "pytest -q",
+    one_shot: bool = True,
+) -> Any:
     class ScriptedSurface(NoopSurface):
         def request_approval(self, request):
             return ApprovalDecision(request.kind == "shell_run")
@@ -1282,7 +1302,7 @@ def _scripted_session(root: Path, session_id: str) -> Any:
         cfg=AppConfig(
             model="test-model",
             routing_mode="code_only",
-            verify_commands=["pytest -q"],
+            **({"verify_commands": [required_check]} if required_check else {}),
             extra_fields={"shell_sandbox": {"mode": "off"}},
         ),
         root=root,
@@ -1291,7 +1311,8 @@ def _scripted_session(root: Path, session_id: str) -> Any:
         max_steps=10,
         no_log=False,
         api_key_override="override-key",
-        one_shot_execution=True,
+        one_shot_execution=one_shot,
+        enable_chat_turn_step_budget=not one_shot,
         session_log_dir_override=root / "sessions",
         session_id_override=session_id,
         surface=ScriptedSurface(),
@@ -1395,9 +1416,68 @@ def test_scripted_run_reports_breakage_it_could_not_clear(
     assert "blast_radius_scope_advisory" in _event_types(repo, "blast-radius-broken")
     # And the breakage is stated in the visible summary, not swallowed.
     final_text = _final_text(repo, "blast-radius-broken")
-    assert "REGRESSIONS INTRODUCED" in final_text
+    assert "A test that passed before the change now fails" in final_text
     assert "tests/test_consumer.py::test_consumer" in final_text
-    assert "KNOWN BREAKAGE" in final_text
+
+
+def test_scripted_fix_beside_an_older_failing_test_is_not_called_a_failed_check(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The one test that fails had failed before: the reply names it, and nothing else failed."""
+    older = "tests/test_consumer.py::test_ελέγχει_την_ημερομηνία"
+
+    def fake_shell_run(*, root: Path, cmd: str, cwd: str | None = None, runner=None):
+        reported = "check_reported.py" in cmd
+        failed = reported and "or value" not in (root / "src/pkg/core.py").read_text("utf-8")
+        return {
+            "cmd": cmd,
+            "effective_cmd": cmd,
+            "exit_code": int(failed) if reported else 1,
+            "stdout": f"widen: {'wrong' if failed else 'right'}"
+            if reported
+            else _pytest_output(failed=[older]),
+            "stderr": "",
+        }
+
+    def shell(call_id: str, command: str) -> LLMResponse:
+        call = ToolCall(id=call_id, name="shell_run", arguments={"cmd": command})
+        return LLMResponse(content="", tool_calls=[call], raw={})
+
+    monkeypatch.setattr(agent_loop_mod, "shell_run", fake_shell_run)
+    session = _scripted_session(repo, "older-failure", required_check=None)
+    edit = {
+        "path": "src/pkg/core.py",
+        "content": "def widen(value):\n    return value or value\n",
+    }
+    session.client = _ScriptedClient(
+        [
+            shell("tc1", "python -m pytest -q; echo fertig"),
+            shell("tc2", "python check_reported.py"),
+            LLMResponse(
+                content="",
+                tool_calls=[ToolCall(id="tc3", name="fs_write", arguments=edit)],
+                raw={},
+            ),
+            shell("tc4", "python check_reported.py"),
+            shell("tc5", _SCOPE_COMMAND),
+            LLMResponse(content="Διορθώθηκε.", tool_calls=[], raw={}),
+        ]
+    )
+    try:
+        assert session.run_turn("Fix widen in src/pkg/core.py.") == 0
+        nudges = session.client.calls - 6
+        outcome = session.last_turn_outcome
+    finally:
+        session.close()
+
+    final_text = _final_text(repo, "older-failure")
+    assert f"A test failed before the change too: `{older}`" in final_text
+    assert "observed check" not in final_text and "not known" not in final_text
+    assert nudges == 0  # Nothing is left to find out, so no further round is asked for.
+    assert outcome["verified_success"] is False
+    assert outcome["verification_failures"]["observed_count"] == 1
+    assert outcome["verification_failures"]["from_before_count"] == 1
 
 
 def test_scripted_clean_run_reports_a_clean_blast_radius(
@@ -1448,8 +1528,126 @@ def test_scripted_clean_run_reports_a_clean_blast_radius(
 
     assert exit_code == 0
     final_text = _final_text(repo, "blast-radius-clean")
-    assert "nothing that passed before it fails now" in final_text
-    assert "REGRESSIONS INTRODUCED" not in final_text
+    assert "none that passed before fails now" in final_text
+    assert "passed before the change now" not in final_text
+
+
+@pytest.mark.parametrize("breaks", [True, False])
+def test_a_later_request_in_a_chat_has_its_own_before_and_after(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    breaks: bool,
+) -> None:
+    """The first request changed code too. That doesn't make every later test run an "after"."""
+    monkeypatch.setattr(agent_loop_mod, "shell_run", _fake_shell_run_breaking_a_neighbour(repo))
+    session_id = f"blast-radius-second-request-{breaks}"
+    session = _scripted_session(repo, session_id)
+    intact = "def widen(value):\n    return value or {}\n"
+
+    def call(name: str, **arguments: Any) -> LLMResponse:
+        call_id = f"tc{len(responses)}"
+        return LLMResponse(
+            content="",
+            tool_calls=[ToolCall(id=call_id, name=name, arguments=arguments)],
+            raw={},
+        )
+
+    responses: list[LLMResponse] = []
+    for content in (intact.format("value"), _BREAKING_EDIT if breaks else intact.format("0")):
+        responses.append(call("shell_run", cmd=_SCOPE_COMMAND))
+        responses.append(call("fs_write", path="src/pkg/core.py", content=content))
+        responses.append(call("shell_run", cmd=_SCOPE_COMMAND))
+        responses.append(LLMResponse(content="Έτοιμο.", tool_calls=[], raw={}))
+    session.client = _ScriptedClient(responses)
+    try:
+        session.run_turn("Διόρθωσε το widen στο src/pkg/core.py.")
+        assert "none that passed before fails now" in _final_text(repo, session_id)
+        session.client = _ScriptedClient(responses[4:])
+        session.run_turn("Άλλαξε ξανά το src/pkg/core.py.")
+    finally:
+        session.close()
+
+    final_text = _final_text(repo, session_id)
+    assert "not known whether" not in final_text
+    if breaks:
+        assert (
+            "passed before the change now fails: `tests/test_consumer.py::test_consumer`."
+            in final_text
+        )
+    else:
+        assert "none that passed before fails now" in final_text
+
+
+def test_a_test_an_earlier_request_broke_is_not_said_to_have_failed_before_the_change(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first request broke it and ran no test; only the second one sees it fail."""
+    monkeypatch.setattr(agent_loop_mod, "shell_run", _fake_shell_run_breaking_a_neighbour(repo))
+    session_id = "blast-radius-broken-one-request-earlier"
+    session = _scripted_session(repo, session_id)
+
+    def client(*calls: tuple[str, dict[str, Any]]) -> _ScriptedClient:
+        steps = [
+            LLMResponse(
+                content="",
+                tool_calls=[ToolCall(id=f"tc{at}", name=name, arguments=arguments)],
+                raw={},
+            )
+            for at, (name, arguments) in enumerate(calls)
+        ]
+        done = LLMResponse(content="完了しました。", tool_calls=[], raw={})
+        return _ScriptedClient([*steps, *[done] * 8])
+
+    def write(content: str) -> tuple[str, dict[str, Any]]:
+        return "fs_write", {"path": "src/pkg/core.py", "content": content}
+
+    run = ("shell_run", {"cmd": _SCOPE_COMMAND})
+    try:
+        session.client = client(write(_BREAKING_EDIT))
+        session.run_turn("src/pkg/core.py の widen を変えて。")
+        session.client = client(run, write(_BREAKING_EDIT + "# 整理\n"), run)
+        session.run_turn("続けて。")
+        final_text = _final_text(repo, session_id)
+        session.client = client(write(_BREAKING_EDIT))
+        session.run_turn("もう一度。")
+    finally:
+        session.close()
+    # Each request that edits before it has run a test is reminded once: the first and the third.
+    events = read_session_events(repo / "sessions" / f"{session_id}.jsonl")
+    reminders = [e for e in events if e.get("type") == "regression_baseline_pre_edit_nudge"]
+    assert len(reminders) == 2
+    assert (
+        "already failed when this request began: `tests/test_consumer.py::test_consumer`. An "
+        "earlier change in this chat may be the cause." in final_text
+    )
+    assert "failed before the change too" not in final_text
+
+
+def test_what_an_earlier_request_changed_is_not_this_ones_change() -> None:
+    from alysis_code.agent.task_evidence import TaskEvidenceState, seed_execution_state
+
+    earlier = TaskEvidenceState(
+        task_id="chat",
+        workspace_root="/work",
+        snapshot=None,  # type: ignore[arg-type]
+        verification_relevant_edit_generation=3,
+        touched_repo_paths={"src/pkg/core.py"},
+    )
+    state = TurnExecutionState(execution_requested=True)
+    seed_execution_state(state, earlier)
+    report = parse_test_report(_pytest_output(failed=[]))
+    state.note_test_execution(command="pytest -q", report=report)
+    state.note_blast_radius_run(command="pytest -q", report=report)
+    assert state.has_usable_pre_edit_baseline()
+    assert state.blast_radius_runs[-1].phase == ScopePhase.BASELINE
+    assert not state.post_edit_test_runs
+
+    state.turn_touched_repo_paths.add("src/pkg/core.py")
+    state.note_verification_relevant_edit()
+    state.note_test_execution(command="pytest -q", report=report)
+    state.note_blast_radius_run(command="pytest -q", report=report)
+    assert state.blast_radius_runs[-1].phase == ScopePhase.GATE
+    assert len(state.current_post_edit_test_runs()) == 1
 
 
 def test_scripted_run_with_the_gate_disabled_is_untouched(
@@ -1491,7 +1689,7 @@ def test_scripted_run_with_the_gate_disabled_is_untouched(
     assert not any(
         "Blast-radius protocol" in prompt for prompt in session.client.seen_system_prompts
     )
-    assert "REGRESSIONS INTRODUCED" not in _final_text(repo, "blast-radius-off")
+    assert "passed before the change now" not in _final_text(repo, "blast-radius-off")
 
 
 def test_config_key_round_trips() -> None:
@@ -1529,8 +1727,7 @@ def test_both_blast_radius_stages_share_one_repair_budget(repo: Path) -> None:
     state.increment_repair_attempts_for_stage("blast_radius_unverified")
     state.increment_repair_attempts_for_stage("blast_radius_regressions")
     # Two faces of one protocol: alternating between them must not buy extra rounds.
-    assert state.repair_attempts_for_stage("blast_radius_unverified") == 2
-    assert state.repair_attempts_for_stage("blast_radius_regressions") == 2
+    assert state.completion_gate_blast_radius_repair_attempts == 2
     assert state.completion_gate_repair_attempts == 2
     assert state.completion_gate_regression_repair_attempts == 0
 
@@ -1555,3 +1752,105 @@ def test_an_unmeasured_blast_radius_yields_to_the_verification_stages() -> None:
 def test_turn_directive_is_skipped_silently_for_work_that_is_not_code() -> None:
     # QA-004: on a spreadsheet task the model told the person why the protocol did not apply.
     assert "skip it silently: never mention this protocol" in BLAST_RADIUS_TURN_DIRECTIVE
+
+
+@pytest.mark.parametrize(
+    ("named", "as_data"),
+    [(CHECK_NOTES, True), ({"nearby_tests_ok"}, False), ((), False)],
+    ids=["knows-them", "knows-another", "knows-none"],
+)
+def test_a_host_that_knows_the_note_gets_the_broken_tests_as_data(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, named: Any, as_data: bool
+) -> None:
+    monkeypatch.setattr(agent_loop_mod, "shell_run", _fake_shell_run_breaking_a_neighbour(repo))
+    session = _scripted_session(repo, "notes-for-the-host")
+    session.surface.host_shows_outcome_notes = frozenset(named)
+
+    def call(name: str, **arguments: Any) -> LLMResponse:
+        return LLMResponse(
+            content="", tool_calls=[ToolCall(id=name, name=name, arguments=arguments)], raw={}
+        )
+
+    session.client = _ScriptedClient(
+        [
+            call("shell_run", cmd=_SCOPE_COMMAND),
+            call("fs_write", path="src/pkg/core.py", content=_BREAKING_EDIT),
+            call("shell_run", cmd=_SCOPE_COMMAND),
+            LLMResponse(content="Έτοιμο.", tool_calls=[], raw={}),
+        ]
+    )
+    try:
+        session.run_turn("Διόρθωσε το widen στο src/pkg/core.py.")
+        final = [e for e in read_session_events(session.store.path) if e["type"] == "final"][-1]
+    finally:
+        session.close()
+    note = {
+        "note": "tests_broken",
+        "count": 1,
+        "items": ["tests/test_consumer.py::test_consumer"],
+    }
+    assert (note in final["payload"].get("outcome_notes", [])) is as_data
+    assert ("passed before the change now fails" in final["payload"]["content"]) is not as_data
+
+
+@pytest.mark.parametrize("broken", [2, 21], ids=["a-few", "over-broad"])
+def test_the_repair_nudge_leaves_a_change_the_person_asked_for(repo: Path, broken: int) -> None:
+    """An undo can be meant to break a test; a repair would bring back what was undone."""
+    scope = select_blast_radius_scope(
+        touched_paths=["src/pkg/core.py"], index=build_repo_test_index(repo)
+    )
+    assessment = assess_blast_radius(
+        scope=scope,
+        runs=[
+            _scope_run(repo, "pytest -q", phase=ScopePhase.BASELINE),
+            _scope_run(repo, "pytest -q", phase=ScopePhase.GATE, failed=_many_failures(broken)),
+        ],
+        applicable=True,
+    )
+    nudge = build_blast_radius_nudge_line(assessment)
+    # Said before the repair is asked for, so it is not read as an afterthought.
+    assert 0 < nudge.index("the user asked for exactly this change") < nudge.index("Otherwise")
+    assert "do not bring the old behaviour back" in nudge
+    assert "the user asked for exactly this change" in BLAST_RADIUS_TURN_DIRECTIVE
+
+
+@pytest.mark.parametrize(
+    ("after_the_note", "shown"),
+    [
+        ("UNCHANGED", "Το διόρθωσα. Δεν έτρεξα τις δοκιμές, όπως ζήτησες."),
+        ("Οι δοκιμές δεν έτρεξαν.", "Οι δοκιμές δεν έτρεξαν."),
+    ],
+    ids=["the-reply-stands", "says-it-again"],
+)
+def test_a_person_who_wants_no_test_run_gets_the_reply_and_one_note(
+    repo: Path, after_the_note: str, shown: str
+) -> None:
+    """Told not to run the tests, a model is asked once, not until its reply is about the asking."""
+    session = _scripted_session(repo, "no-run-wanted", required_check=None, one_shot=False)
+    first = "Το διόρθωσα. Δεν έτρεξα τις δοκιμές, όπως ζήτησες."
+    edit = ToolCall(
+        id="w",
+        name="fs_write",
+        arguments={"path": "src/pkg/core.py", "content": _BREAKING_EDIT},
+    )
+    client = session.client = _ScriptedClient(
+        [
+            LLMResponse(content="", tool_calls=[edit], raw={}),
+            LLMResponse(content=first, tool_calls=[], raw={}),
+            LLMResponse(content=after_the_note, tool_calls=[], raw={}),
+        ]
+    )
+    try:
+        session.run_turn("Διόρθωσε το widen στο src/pkg/core.py. Μην τρέξεις τις δοκιμές.")
+        events = list(read_session_events(session.store.path))
+    finally:
+        session.close()
+    notes = [e["payload"] for e in events if e["type"] == "completion_gate_nudge"]
+    assert len(notes) == 1 and "blast_radius_unverified" in notes[0]["problems"]
+    assert "answer with only the word UNCHANGED" in notes[0]["message"]
+    assert client.calls == 3
+    final = [e for e in events if e["type"] == "final"][-1]["payload"]["content"]
+    assert final.split("\n\n")[0] == shown
+    # The exact line is there, and none that only says that something is open.
+    assert "The tests closest to the change were not run after it" in final
+    assert "remain unconfirmed" not in final

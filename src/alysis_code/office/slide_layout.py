@@ -29,7 +29,7 @@ def preset_font_size(
     Width and height are the usable space in points. Explicitly positioned text retains
     its requested typography. This selects a default and cannot certify a rendering.
     """
-    lines = ["".join(text for text, _ in runs) for runs in paragraphs]
+    lines = ["".join(text for text, *_ in runs) for runs in paragraphs]
 
     def too_dense():
         return ValueError(

@@ -79,8 +79,10 @@ def _without_error(data: bytes, cells: set[tuple[str, str]]) -> set[tuple[str, s
         book.close()
 
 
+# A sheet's name is looked for only where a word or its quotes begin. From every letter of a long
+# word, the time would grow with the square of its length.
 _RANGE = re.compile(
-    r"(?:(?:'((?:[^']|'')+)'|([^\W\d][\w.]*))!)?"
+    r"(?:(?:(?<!')'((?:[^']|'')+)'|(?<![\w.])([^\W\d][\w.]*))!)?"
     r"\$?([A-Z]{1,3})\$?([0-9]+):\$?([A-Z]{1,3})\$?([0-9]+)(?![\w(])"
 )
 
@@ -252,7 +254,7 @@ def findings(
             if value is None:
                 continue
             columns.setdefault(name, set()).add(column)
-            if not isinstance(value, str) or not value.startswith("="):
+            if sheet.cell(row, column).data_type != "f" or not isinstance(value, str):
                 if (
                     isinstance(value, str)
                     and is_date_format(sheet.cell(row, column).number_format)

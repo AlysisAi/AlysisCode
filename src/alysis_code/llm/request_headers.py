@@ -11,6 +11,7 @@ from .types import LLMError
 # HTTP allows no line break or other control character except a tab inside a header value, and
 # the HTTP client encodes text headers as ASCII.
 _UNSENDABLE = re.compile(r"[^\t\x20-\x7e]")
+_DEFAULT_ACCEPT_ENCODING = "identity"
 _CREDENTIAL_HEADERS = frozenset({"authorization", "x-api-key", "x-goog-api-key"})
 
 
@@ -40,3 +41,10 @@ def sendable_headers(headers: Mapping[str, str]) -> dict[str, str]:
             raise error
         checked[name] = text
     return checked
+
+
+def request_headers_to_send(headers: dict[str, str]) -> dict[str, str]:
+    request_headers = sendable_headers(headers)
+    if not any(key.lower() == "accept-encoding" for key in request_headers):
+        request_headers["accept-encoding"] = _DEFAULT_ACCEPT_ENCODING
+    return request_headers

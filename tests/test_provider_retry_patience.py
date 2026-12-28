@@ -93,6 +93,17 @@ def test_a_busy_account_is_not_asked_forever() -> None:
     assert len(timeline.sleeps) == 1
 
 
+def test_a_busy_account_is_asked_again_after_a_request_that_ran_for_minutes() -> None:
+    cut_off = LLMError("LLM error 504: ")
+    timeline = _Timeline([(_busy(2), 2)] * 3 + [(cut_off, 163), *[(_busy(2), 2)] * 5])
+    assert timeline.run() == "ok"
+    # However often that happens, the waits it named still end.
+    timeline = _Timeline([(cut_off, 163), *[(_busy(5), 0.3)] * 100])
+    with pytest.raises(LLMError, match="429"):
+        timeline.run()
+    assert timeline.now < 163 + 185
+
+
 def test_waits_a_provider_named_leave_the_other_retries_untouched() -> None:
     down = LLMError("LLM error 503: servers are currently overloaded")
     timeline = _Timeline([(_busy(3), 0.1)] * 8 + [(down, 0.1)] * 5)

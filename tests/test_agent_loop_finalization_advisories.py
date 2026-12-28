@@ -84,6 +84,9 @@ class _FakeTerminalManager:
     def list(self) -> tuple[SimpleNamespace, ...]:
         return tuple(SimpleNamespace(status=status) for status in self._statuses)
 
+    def ask_all_to_stop(self) -> None:
+        pass
+
     def shutdown_all(self) -> None:
         pass
 

@@ -1,29 +1,23 @@
-"""Finding a phrase in an owl's messages the same way for every language and script.
+"""Finding a phrase in messages, memories and saved chats the same way for every language and script.
 
 The exact match is Unicode-normalised (NFC) and case-folded, as the database's
 ``unicode_fold`` does. When nothing matches exactly, a loose match also ignores accents and
-other combining marks, compatibility forms (full-width letters, ligatures) and differences in
+other marks on letters, compatibility forms (full-width letters, ligatures) and differences in
 whitespace. Excerpts are cut from the message around its first match.
 """
 
 from __future__ import annotations
 
-import sys
 import unicodedata
-from functools import cache
+
+from .unicode_text import WITHOUT_MARKS
 
 EXCERPT_BEFORE = 60
 EXCERPT_AFTER = 140
 
 
-@cache
-def _marks() -> dict[int, None]:
-    """Every combining mark (a nonzero canonical combining class), built once on first use."""
-    return {code: None for code in range(sys.maxunicode + 1) if unicodedata.combining(chr(code))}
-
-
 def _without_marks(text: str) -> str:
-    return text if text.isascii() else text.translate(_marks())
+    return text if text.isascii() else text.translate(WITHOUT_MARKS)
 
 
 def _loose_piece(text: str) -> str:
@@ -44,7 +38,7 @@ def loose_contains(content: str, folded_query: str) -> bool:
     return bool(folded_query) and folded_query in loose_fold(content)
 
 
-def _fold_with_origins(text: str, *, loose: bool) -> tuple[str, list[int]]:
+def fold_with_origins(text: str, *, loose: bool) -> tuple[str, list[int]]:
     """The folded text, and for each of its characters the index it came from in ``text``.
 
     Folding a character at a time gives the same text as folding the whole message, apart
@@ -75,7 +69,7 @@ def excerpt(content: str, query: str, *, loose: bool) -> dict:
     """
     text = unicodedata.normalize("NFC", content)
     needle = loose_fold(query) if loose else exact_fold(query)
-    folded, origins = _fold_with_origins(text, loose=loose)
+    folded, origins = fold_with_origins(text, loose=loose)
     at = folded.find(needle) if needle else -1
     if at < 0:
         head = text[: EXCERPT_BEFORE + EXCERPT_AFTER]

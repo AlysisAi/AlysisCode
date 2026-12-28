@@ -1,6 +1,7 @@
 """The computer host's loopback API, its MCP server and its start: who may do what, and how
 the owl's model sees its tools."""
 
+import base64
 import io
 import json
 import threading
@@ -364,6 +365,68 @@ def test_a_bad_bootstrap_is_refused_with_a_code_and_a_good_one_answers_ready(tmp
     writer.close()  # the owner goes away: the host stops
     thread.join(10)
     assert not thread.is_alive()
+
+
+def test_a_host_started_while_the_last_one_still_saves_finds_all_of_its_owls_work(
+    tmp_path, monkeypatch
+):
+    """The app was closed and opened again at once (or updated): both hosts use one folder."""
+    monkeypatch.setattr("alysis_code.bots.local_resources.host_resources", lambda: (8, 16384))
+    saving, may_save, made = threading.Event(), threading.Event(), []
+
+    class Slow(Guest):
+        def run(self, ref, argv, *, timeout):
+            if argv[4] == "request":
+                request = json.loads(base64.b64decode(argv[-1]))
+                if request["operation"] == "workspace_snapshot":
+                    saving.set()
+                    assert may_save.wait(10)
+            return super().run(ref, argv, timeout=timeout)
+
+    def start():
+        reader, writer = _pipe()
+        answers, ready, guest = io.StringIO(), threading.Event(), Slow()
+
+        def provider(*_):
+            made.append(guest)
+            return guest
+
+        thread = threading.Thread(
+            target=serve,
+            args=(reader, answers),
+            kwargs={"provider_for": provider, "ready": ready},
+            daemon=True,
+        )
+        thread.start()
+        writer.write((json.dumps(settings) + "\n").encode())
+        writer.flush()
+        return writer, ready, answers, thread
+
+    def work(answers, command):
+        client = ComputerHostClient(json.loads(answers.getvalue())["url"], TOKEN)
+        body = {"command": command, "timeout": 10}
+        return client.request("POST", "/v1/owls/owl/run", body, timeout=10)
+
+    settings = {
+        "directory": str(tmp_path / "data"),
+        "token": TOKEN,
+        "bundle": str(tmp_path / "image"),
+        "idle_seconds": None,
+    }
+    owner, ready, first, ending = start()
+    assert ready.wait(10)
+    work(first, "write σημείωση.txt Αθήνα")
+    owner.close()
+    assert saving.wait(10)
+    owner, ready, second, running = start()
+    assert not ready.wait(0.5)
+    assert len(made) == 1  # it touches nothing of the first one's
+    may_save.set()
+    assert ready.wait(10)
+    ending.join(10)
+    assert "Αθήνα" in json.dumps(work(second, "cat σημείωση.txt"), ensure_ascii=False)
+    owner.close()
+    running.join(10)
 
 
 def test_bootstrap_fields_are_checked(tmp_path):

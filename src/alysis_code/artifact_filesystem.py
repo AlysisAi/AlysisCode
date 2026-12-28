@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 
 ARTIFACT_HANDLE_INDEX_DIR = ".artifact_handles"
@@ -89,7 +90,13 @@ class ArtifactFilesystemOperations:
             raise FileNotFoundError("artifact handle is no longer available")
         return locator
 
-    def available_handles(self, *, limit: int = 20, after_handle: str = "") -> list[dict[str, str]]:
+    def available_handles(
+        self,
+        *,
+        limit: int = 20,
+        after_handle: str = "",
+        left_out: Callable[[Path], bool] | None = None,
+    ) -> list[dict[str, str]]:
         """List bounded current-session references, skipping corrupt or foreign entries."""
         try:
             index_root = self.resolve_locator(self.artifact_locator(ARTIFACT_HANDLE_INDEX_DIR))
@@ -107,6 +114,8 @@ class ArtifactFilesystemOperations:
                 continue
             try:
                 locator = self.resolve_handle(handle)
+                if left_out and left_out(self.resolve_locator(locator)):
+                    continue
             except (OSError, ValueError, TypeError, KeyError):
                 continue
             references.append({"handle": handle, "locator": locator})

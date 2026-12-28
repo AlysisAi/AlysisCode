@@ -521,7 +521,7 @@ def verdict(decision="allow", effect="none", reason="Fixture assessment.", **ext
     return {
         "decision": decision,
         "risk": "low",
-        "user_authorization": "high",
+        "user_authorization": "medium",
         "effect": effect,
         "reason": reason,
         **extra,

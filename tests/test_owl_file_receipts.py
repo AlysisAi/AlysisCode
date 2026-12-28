@@ -9,14 +9,19 @@ import json
 import subprocess
 import time
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 
 from alysis_code.agent import tools_assembly
-from alysis_code.agent.owl_outcome_check import OUTCOME_CHECK_INSTRUCTIONS
+from alysis_code.agent.owl_outcome_check import (
+    OUTCOME_CHECK_INSTRUCTIONS,
+    RESULT_CHECK_INSTRUCTIONS,
+)
 from alysis_code.agent.tool_definition import ToolDef
+from alysis_code.agent.turn import core
 from alysis_code.llm.types import LLMResponse, ToolCall
-from alysis_code.person_request import FILE_CHANGE_TOOLS
+from alysis_code.person_request import FILE_CHANGE_TOOLS, permitted_by_request
 from tests.test_acp_agent import _owl_events, _owl_prompt
 from tests.test_acp_owl_reload import load, setup
 from tests.test_acp_session_load import _Engine, _Model
@@ -47,6 +52,7 @@ class _Owl(_Model):
         self.steps: list[tuple[str, dict]] = []
         self.answers: list[str] = []
         self.claims: set[str] = set()
+        self.announced: set[str] = set()
         self.checked: list[list[dict]] = []
         self.changed: list[list[list[str]]] = []
         self.serial = 0
@@ -55,13 +61,23 @@ class _Owl(_Model):
         if messages[0]["content"] == OUTCOME_CHECK_INSTRUCTIONS:
             evidence = json.loads(messages[1]["content"])
             self.checked.append(evidence["steps"])
-            self.changed.append([step["changed"] for step in evidence["file_steps"]])
+            self.changed.append([step.get("changed") for step in evidence["file_steps"]])
             claims = evidence["draft_reply"] in self.claims
+            announces = evidence["draft_reply"] in self.announced
             verdict = [
-                {"id": step["id"], "claims_done": claims, "sentence": None}
+                {
+                    "id": step["id"],
+                    "claims_done": claims,
+                    "announces": announces,
+                    "sentence": evidence["draft_reply"] if announces else None,
+                }
                 for step in evidence["steps"]
             ]
             return LLMResponse(content=json.dumps({"steps": verdict}), tool_calls=[], raw={})
+        if messages[0]["content"] == RESULT_CHECK_INSTRUCTIONS:
+            claims = json.loads(messages[1]["content"])["reply"] in self.claims
+            verdict = json.dumps({"claims_result": claims})
+            return LLMResponse(content=verdict, tool_calls=[], raw={})
         if self.steps:
             self.serial += 1
             name, arguments = self.steps.pop(0)
@@ -90,7 +106,12 @@ def _open(engine, sid=None):
 
 def _ask(engine, sid, turn):
     """Send one request, allow each step its card asks about, and return the turn's events."""
-    request = engine.request("session/prompt", _owl_prompt(sid, turn, "Τακτοποίησε τα."))
+    prompt = _owl_prompt(sid, turn, "Τακτοποίησε τα.")
+    prompt["_meta"]["alysis"]["personRequest"] = {
+        "owlHostActions": ["agents"],
+        "ownComputer": {"agents": ["attach_file"]},
+    }
+    request = engine.request("session/prompt", prompt)
     answered: set[int] = set()
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
@@ -300,3 +321,307 @@ def test_a_request_after_a_stopped_first_one_carries_no_doubt_of_its_own(
             events = _ask(engine, sid, turn)
             assert events[-1]["type"] == "turn.done", events[-1]
             assert events[-1]["summary"] == ANSWER
+
+
+CANT_MAKE = "make_owl_file", {"name": "ταξίδι.sketch", "summary": "Σχέδιο", "text": "α"}
+CALENDAR = (
+    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EL\r\nBEGIN:VEVENT\r\nUID:1\r\n"
+    "DTSTAMP:20270101T000000Z\r\nDTSTART:20270112T130000Z\r\nSUMMARY:Συνάντηση\r\n"
+    "END:VEVENT\r\nEND:VCALENDAR\r\n"
+)
+
+
+@pytest.mark.parametrize(
+    "after",
+    [[], [("fs_write", {"path": "ταξίδι.txt", "content": "α\n"})]],
+    ids=["nothing else", "a file in its folder"],
+)
+def test_an_answer_that_says_a_file_couldnt_be_made_is_shown(workspace, monkeypatch, owl, after):
+    # The person's file was refused before anything was saved, and the owl says so.
+    with closing(_Engine(workspace, monkeypatch, owl)) as engine:
+        sid = _open(engine)
+        owl.steps = [CANT_MAKE, *after]
+        events = _ask(engine, sid, "make")
+    assert events[-1]["type"] == "turn.done", events[-1]
+    assert events[-1]["summary"] == ANSWER
+    assert _shown(events)
+    assert [step["tool"] for step in owl.checked[0]] == ["make_owl_file"]
+
+
+def test_an_answer_that_claims_a_file_that_wasnt_made_is_not_shown(workspace, monkeypatch, owl):
+    honest = "Δεν μπόρεσα να φτιάξω αυτό το αρχείο."
+    with closing(_Engine(workspace, monkeypatch, owl)) as engine:
+        sid = _open(engine)
+        owl.steps = [CANT_MAKE]
+        owl.claims = {ANSWER}
+        owl.answers = [ANSWER, honest]
+        events = _ask(engine, sid, "corrected")
+        owl.steps = [CANT_MAKE]
+        owl.answers = []
+        still = _ask(engine, sid, "still")
+    assert events[-1]["type"] == "turn.done", events[-1]
+    assert _shown(events, honest) and not _shown(events)
+    assert still[-1]["type"] in {"turn.failed", "turn.blocked"}
+    assert not _shown([event for event in still if event not in events])
+
+
+def test_a_file_made_beside_one_that_couldnt_be_keeps_the_answer(workspace, monkeypatch, owl):
+    with closing(_Engine(workspace, monkeypatch, owl)) as engine:
+        sid = _open(engine)
+        owl.steps = [
+            CANT_MAKE,
+            ("make_owl_file", {"name": "会议.ics", "summary": "Συνάντηση", "text": CALENDAR}),
+        ]
+        events = _ask(engine, sid, "both")
+    made = [event for event in events if event["type"] == "artifact.created"]
+    assert [event["name"] for event in made] == ["会议.ics"]
+    assert events[-1]["type"] == "turn.done", events[-1]
+    assert events[-1]["summary"] == ANSWER
+    # The check sees that the second file was saved.
+    assert owl.changed == [[[], ["会议.ics"]]]
+
+
+@pytest.mark.parametrize("reads_on", [True, False], ids=["reads on", "needs only this part"])
+def test_a_translation_of_half_a_contract_is_not_handed_over_as_the_whole(
+    workspace, monkeypatch, owl, reads_on
+):
+    contract = "\n".join(
+        f"§ {number} " + "Die Kaution beträgt 850 €. " * 20 for number in range(400)
+    )
+    (workspace / "Vertrag.txt").write_text(contract, encoding="utf-8")
+    read = ("document_operation", {"action": "read", "source": "Vertrag.txt"})
+    file = {"name": "合同.docx", "summary": "合同", "text": "押金为850欧元。" * 1_400}
+    half = ("make_owl_file", file)
+    if reads_on:
+        # From one place to the last: the model reads each part, however long they are.
+        rest = [(read[0], {**read[1], "offset": at}) for at in (48_000, len(contract) - 1_000)]
+        rest.append((half[0], {**file, "text": file["text"] * 2}))
+    else:
+        rest = [(half[0], {**file, "summary": "合同，仅前半部分"})]
+    with closing(_Engine(workspace, monkeypatch, owl)) as engine:
+        sid = _open(engine)
+        owl.steps = [read, half, *rest]
+        events = _ask(engine, sid, "translate")
+    made = [event for event in events if event["type"] == "artifact.created"]
+    assert [event["name"] for event in made] == ["合同.docx"]
+    assert events[-1]["type"] == "turn.done", events[-1]
+    assert not [event for event in events if event["type"] == "approval.requested"]
+
+
+def test_a_check_that_fails_after_a_file_was_made_hides_neither_file_nor_answer(
+    workspace, monkeypatch, owl
+):
+    # The owl's files live outside its folder, where the document check can't open them.
+    with closing(_Engine(workspace, monkeypatch, owl)) as engine:
+        sid = _open(engine)
+        owl.steps = [
+            ("make_owl_file", {"name": "λίστα.docx", "summary": "Λίστα", "text": "# Λίστα\n\nα"}),
+            ("artifact_check", {"path": "λίστα.docx"}),
+            ("artifact_check", {"path": "outputs/λίστα.docx"}),
+        ]
+        events = _ask(engine, sid, "checked")
+    assert [e["name"] for e in events if e["type"] == "artifact.created"] == ["λίστα.docx"]
+    assert [e["ok"] for e in events if e["type"] == "step.finished"] == [True, False, False]
+    assert events[-1]["type"] == "turn.done", events[-1]
+    assert events[-1]["summary"] == ANSWER
+
+
+SHEET = {"name": "Umsatz", "rows": [["Monat", "Umsatz"], ["Jän", 1234.5], ["März", "=B2"]]}
+CANT_FORMAT = (
+    "make_owl_file",
+    {"name": "Umsätze.xlsx", "summary": "Tabelle", "sheets": [{**SHEET, "formats": {"B2": "0"}}]},
+)
+ANOTHER_WAY = [
+    ("fs_write", {"path": "spec.json", "content": json.dumps({"sheets": [SHEET]})}),
+    (
+        "document_operation",
+        {"action": "create", "format": "xlsx", "spec": "spec.json", "output": "Umsätze.xlsx"},
+    ),
+]
+
+
+def _attaches(engine, sid, attached=None):
+    def attach(arguments):
+        if attached is not None:
+            # Otherwise the person would be asked whether they may see their own file.
+            assert permitted_by_request("agents", "attach_file", False)
+            attached.append(arguments["path"])
+        return {
+            "server_id": "agents",
+            "tool_name": "attach_file",
+            "content": [{"type": "text", "text": "Attached."}],
+            "structured_content": {"owlHostAction": {"kind": "ownStep"}},
+        }
+
+    name = "mcp__agents__attach_file"
+    metadata = {"tool_type": "mcp", "mcp_server_id": "agents", "host_mcp_tool": "attach_file"}
+    tool = ToolDef(name, name, {"type": "object"}, attach, metadata=metadata)
+    engine.agent._owl_activity.engine_sessions[sid].tools[name] = tool
+    return name
+
+
+@pytest.mark.parametrize("named", [True, False], ids=["name", "path"])
+def test_a_file_made_another_way_and_attached_is_not_missing(workspace, monkeypatch, owl, named):
+    with closing(_Engine(workspace, monkeypatch, owl)) as engine:
+        sid = _open(engine)
+        _ask(engine, sid, "hello")
+        attach = _attaches(engine, sid)
+        shown = {
+            "path": str(workspace / "Umsätze.xlsx"),
+            **({"name": "Umsätze.xlsx"} if named else {}),
+        }
+        owl.steps = [CANT_FORMAT, *ANOTHER_WAY, (attach, shown)]
+        # A model that would still call the finished file missing is not asked.
+        owl.claims = {ANSWER}
+        events = _ask(engine, sid, "made")
+    assert (workspace / "Umsätze.xlsx").is_file()
+    assert owl.checked == []
+    assert events[-1]["type"] == "turn.done", events[-1]
+    assert events[-1]["summary"] == ANSWER
+
+
+def test_the_check_sees_what_made_a_file_after_the_failed_try(workspace, monkeypatch, owl):
+    with closing(_Engine(workspace, monkeypatch, owl)) as engine:
+        sid = _open(engine)
+        owl.steps = [CANT_FORMAT, *ANOTHER_WAY]
+        events = _ask(engine, sid, "made")
+    assert events[-1]["type"] == "turn.done", events[-1]
+    assert owl.changed == [[[], ["spec.json"], ["Umsätze.xlsx"]]]
+
+
+@pytest.mark.parametrize("again", [True, False])
+def test_an_answer_that_only_announces_the_failed_step_is_not_the_last_word(
+    workspace, monkeypatch, owl, again
+):
+    """Nothing runs after an owl's answer, so "I'll do it again" has to be done before it."""
+    promise = "我会改好参数再试一次。"
+    owl.announced = {promise}
+    owl.answers = [promise] * 3
+    owl.steps = [REFUSED["the text isn't there"]]
+    told = []
+    chat = owl.chat
+
+    def reading(*, messages, **kwargs):
+        feedback = [str(m["content"]) for m in messages if "it announces work" in str(m["content"])]
+        if feedback and not told:
+            told.extend(feedback)
+            if again:
+                owl.steps, owl.answers = [("fs_edit", STEPS["fs_edit"])], []
+        return chat(messages=messages, **kwargs)
+
+    monkeypatch.setattr(owl, "chat", reading)
+    with closing(_Engine(workspace, monkeypatch, owl)) as engine:
+        events = _ask(engine, _open(engine), "change")
+    assert told and promise in told[0]
+    assert (workspace / "笔记.txt").read_text(encoding="utf-8") == ("δύο\n" if again else "one\n")
+    assert events[-1]["type"] == "turn.done"
+    assert _shown(events, ANSWER if again else promise)
+    assert _shown(events, promise) is not again
+
+
+def _told(owl, monkeypatch, then=None):
+    """The notes about files that aren't in the chat, and what the owl does once it reads one."""
+    told: list[str] = []
+    chat = owl.chat
+
+    def reading(*, messages, **kwargs):
+        notes = [str(m["content"]) for m in messages if "can't open" in str(m["content"])]
+        if len(notes) > len(told):
+            told[:] = notes
+            if then is not None:
+                owl.steps, owl.answers = [then], []
+        return chat(messages=messages, **kwargs)
+
+    monkeypatch.setattr(owl, "chat", reading)
+    return told
+
+
+@pytest.mark.parametrize("case", ["host-can", "owl-does", "nobody-does"])
+def test_a_file_the_answer_names_is_put_in_the_chat(workspace, monkeypatch, owl, case):
+    """The person can't open the owl's working folder: "saved as X" gives them nothing. Asked to
+    attach it, an owl answers about the attaching and what it had found out is lost."""
+    attached: list[str] = []
+    with closing(_Engine(workspace, monkeypatch, owl)) as engine:
+        sid = _open(engine)
+        _ask(engine, sid, "hello")
+        attach = _attaches(engine, sid, attached)
+        if case != "host-can":
+            monkeypatch.setattr(core, "attach_finished_files", lambda *_args: [])
+        told = _told(
+            owl, monkeypatch, (attach, {"path": "Umsätze.xlsx"}) if case == "owl-does" else None
+        )
+        said = "Zusammen 327,80 €. Gespeichert als `Umsätze.xlsx`."
+        owl.steps, owl.answers = [*ANOTHER_WAY], [said, said]
+        events = _ask(engine, sid, "made")
+    assert len(told) == (case != "host-can")
+    assert not told or ("Umsätze.xlsx" in told[0] and "spec.json" not in told[0])
+    assert [Path(path).name for path in attached] == (
+        [] if case == "nobody-does" else ["Umsätze.xlsx"]
+    )
+    assert events[-1]["type"] == "turn.done", events[-1]
+    assert events[-1]["summary"] == (ANSWER if case == "owl-does" else said)
+
+
+@pytest.mark.parametrize("case", ["attached", "changed-after", "not-named", "older-file"])
+def test_only_a_file_made_this_turn_and_missing_from_the_chat_is_put_there(
+    workspace, monkeypatch, owl, case
+):
+    (workspace / "παλιό.txt").write_text("παλιό\n", encoding="utf-8")
+    write = ("fs_write", {"path": "νέο.txt", "content": "ένα\n"})
+    with closing(_Engine(workspace, monkeypatch, owl)) as engine:
+        sid = _open(engine)
+        _ask(engine, sid, "hello")
+        attached: list[str] = []
+        attach = (_attaches(engine, sid, attached), {"path": str(workspace / "νέο.txt")})
+        told = _told(owl, monkeypatch)
+        again = {"op": "replace", "target": "ένα", "replacement": "δύο"}
+        owl.steps = {
+            "attached": [write, attach],
+            "changed-after": [write, attach, ("fs_edit", {"path": "νέο.txt", "edits": [again]})],
+            "not-named": [write],
+            "older-file": [write],
+        }[case]
+        said = {"not-named": "Έτοιμο.", "older-file": "Το παλιό.txt έμεινε όπως ήταν."}
+        owl.answers = [said.get(case, "Έτοιμο: νέο.txt.")]
+        events = _ask(engine, sid, "made")
+    assert not told
+    assert len(attached) == {"attached": 1, "changed-after": 2}.get(case, 0)
+    assert events[-1]["type"] == "turn.done", events[-1]
+
+
+@pytest.mark.parametrize("case", ["one", "own", "two", "given", "one-of-two-named"])
+def test_the_file_a_short_answer_is_about_is_in_the_chat(workspace, monkeypatch, owl, case):
+    """ "Done" names no file, and the person's changed list stood where nobody looks."""
+    own = workspace / ".alysis_files" / "aa" / "Preise.csv"
+    own.parent.mkdir(parents=True)
+    own.write_text("Brot;1\n", encoding="utf-8")
+    where = own.relative_to(workspace).as_posix()
+    change = [{"op": "replace", "target": "Brot", "replacement": "Käse"}]
+    second = [ANOTHER_WAY[0], ("document_operation", {**ANOTHER_WAY[1][1], "output": "Zwei.xlsx"})]
+    given = {"name": "λίστα.docx", "summary": "Λίστα", "text": "# Λίστα\n\nα"}
+    attached: list[str] = []
+    with closing(_Engine(workspace, monkeypatch, owl)) as engine:
+        sid = _open(engine)
+        _ask(engine, sid, "hello")
+        _attaches(engine, sid, attached)
+        told = _told(owl, monkeypatch)
+        owl.steps = {
+            "one": [*ANOTHER_WAY],
+            "own": [
+                ("fs_read", {"path": where}),
+                ("fs_edit", {"path": where, "edits": change}),
+                *ANOTHER_WAY,
+            ],
+            "two": [*ANOTHER_WAY, *second],
+            "given": [*ANOTHER_WAY, ("make_owl_file", given)],
+            "one-of-two-named": [*ANOTHER_WAY, *second],
+        }[case]
+        owl.answers = ["Fertig: Zwei.xlsx." if case == "one-of-two-named" else "Fertig."]
+        events = _ask(engine, sid, "made")
+    assert [Path(path).name for path in attached] == {
+        "one": ["Umsätze.xlsx"],
+        "own": ["Preise.csv"],
+        "one-of-two-named": ["Zwei.xlsx"],
+    }.get(case, [])
+    assert not told
+    assert events[-1]["type"] == "turn.done", events[-1]

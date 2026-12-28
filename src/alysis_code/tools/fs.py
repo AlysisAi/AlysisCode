@@ -5,22 +5,26 @@ import ctypes
 import errno
 import hashlib
 import io
+import itertools
 import os
 import re
 import secrets
 import stat
-import subprocess
 import sys
 import unicodedata
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from fnmatch import fnmatch, fnmatchcase
+from functools import partial
 from pathlib import Path, PurePath
 from typing import Any, BinaryIO
 
 from .. import committed_edits
+from ..atomic_io import retry_while_held
+from ..bubblewrap_owner import is_reservation
 from ..file_classification import (
     binary_content_description,
     derived_artifact_reason,
@@ -35,7 +39,6 @@ from ..host_file_handles import (
     open_host_file_read,
     rename_host_file_no_replace,
 )
-from ..host_programs import host_program
 from ..linked_folders import walk_without_links
 from ..project_folders import containing_root
 from ..runtime_artifacts import RUNTIME_ARTIFACT_DIR_NAMES
@@ -43,11 +46,16 @@ from ..sensitive_paths import in_key_folder, sensitive_path_category
 from ..text_file_encoding import (
     UNKNOWN_ENCODING,
     UTF8,
+    characters_without_a_place,
     decode_text_file,
     encode_text_file,
+    other_encoding_hint,
+    text_codec,
+    usual_encoding,
 )
-from ..unicode_text import well_formed_text
+from ..unicode_text import plain_characters, well_formed_text, words_as_stored
 from .errors import ToolError
+from .path_globs import glob_spellings, without_alternatives
 
 
 class FsError(ToolError):
@@ -71,11 +79,15 @@ _DEFAULT_IGNORE_DIRS = {
     ".git",
     ".venv",
     "venv",
+    "node_modules",
     "dist",
     "build",
     ".idea",
     ".vscode",
 } | set(RUNTIME_ARTIFACT_DIR_NAMES)
+# People name folders like this too. What programs build there is mostly more than a few files.
+_ALSO_PERSONAL_DIR_NAMES = frozenset({"build", "dist"})
+_FEW_FILES = 20
 _DEFAULT_READ_WINDOW_MAX_LINES = 200
 _READ_CHUNK_BYTES = 8_192
 _MAX_FILE_NAME_BYTES = 255
@@ -107,7 +119,6 @@ _FS_EDIT_OPERATION_ALIASES = {
 }
 _DEFAULT_FS_READ_MAX_BYTES = 12_000
 _DEFAULT_FS_LIST_MAX_RESULTS = 150
-_GIT_PROBE_TIMEOUT_S = 2.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,6 +149,10 @@ class PreparedFsWrite:
     path_obj: Path
     content: str
     precondition: FilePrecondition
+    #: How the file that is replaced was saved, by :func:`decode_text_file`'s names.
+    encoding: str = UTF8
+    #: The replaced file ended its lines as Windows does, and so does this text now.
+    kept_crlf: bool = False
 
 
 @dataclass(frozen=True)
@@ -160,14 +175,6 @@ class PreparedFsEdit:
     def updated_text(self) -> str:
         return well_formed_text(self.updated_content)
 
-    @property
-    def original_content_sha256(self) -> str:
-        return str(self.precondition.content_sha256 or "")
-
-    @property
-    def original_file_identity_sha256(self) -> str:
-        return str(self.precondition.identity_sha256 or "")
-
 
 def _content_sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -188,6 +195,8 @@ def _identity_sha256(path_stat: os.stat_result) -> str:
 
 
 def _snapshot_existing_file(path_obj: Path, user_path: str) -> tuple[bytes, FilePrecondition]:
+    if is_reservation(path_obj):
+        raise FsError(f"Not found: {user_path}")
     try:
         with open_host_file_read(path_obj) as handle:
             before = os.fstat(handle.fileno())
@@ -208,12 +217,18 @@ def _snapshot_existing_file(path_obj: Path, user_path: str) -> tuple[bytes, File
     )
 
 
+def _is_there(path: Path) -> bool:
+    """Whether something is at ``path``, other than a folder that only holds the name for a
+    command that runs in the sandbox."""
+    return path.exists() and not is_reservation(path)
+
+
 def capture_file_precondition(*, root: Path, path: str) -> FilePrecondition:
     path_obj = _resolve_under_root(root, path)
     try:
         data, precondition = _snapshot_existing_file(path_obj, path)
     except FsError:
-        if path_obj.exists():
+        if _is_there(path_obj):
             raise
         return FilePrecondition(
             path=path,
@@ -229,7 +244,7 @@ def capture_file_precondition(*, root: Path, path: str) -> FilePrecondition:
 def assert_file_precondition(*, root: Path, precondition: FilePrecondition) -> None:
     path_obj = _resolve_under_root(root, precondition.path)
     if not precondition.exists:
-        if path_obj.exists():
+        if _is_there(path_obj):
             raise StaleFileError(precondition.path)
         return
     try:
@@ -296,12 +311,12 @@ class _Replayed:
         return data + self._handle.read(size - len(data)) if len(data) < size else data
 
 
-class _Utf16AsUtf8:
-    """A UTF-16 file's text as a bounded stream of UTF-8 bytes."""
+class _AsUtf8:
+    """The text of a file in another encoding as a bounded stream of UTF-8 bytes."""
 
-    def __init__(self, raw: _Replayed) -> None:
+    def __init__(self, raw: _Replayed, encoding: str) -> None:
         self._raw = raw
-        self._decoder = codecs.getincrementaldecoder("utf-16")(errors="replace")
+        self._decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
         self._pending = b""
         self._ended = False
 
@@ -316,13 +331,20 @@ class _Utf16AsUtf8:
 
 @contextmanager
 def _open_text_read(
-    path_obj: Path, user_path: str, *, head_bytes: int = _READ_CHUNK_BYTES
+    path_obj: Path,
+    user_path: str,
+    *,
+    head_bytes: int = _READ_CHUNK_BYTES,
+    encoding: str | None = None,
 ) -> Iterator[tuple[Any, dict[str, Any]]]:
     """A file's text as UTF-8 bytes, with what to tell the reader about its encoding.
 
     Decoding a document or picture as text gives pages of noise that look like a finished
     read, so a file that isn't text is refused by what it is.
     """
+    codec = text_codec(encoding)
+    if encoding is not None and codec is None:
+        raise FsError(f"Unknown text encoding: {encoding}")
     with open_host_file_read(path_obj) as handle:
         head = handle.read(min(head_bytes, _READ_CHUNK_BYTES))
         stream = _Replayed(head, handle)
@@ -335,24 +357,53 @@ def _open_text_read(
             )
         if is_utf16_text(head):
             yield (
-                _Utf16AsUtf8(stream),
+                _AsUtf8(stream, "utf-16"),
                 {
                     "encoding": "utf-16",
                     "encoding_note": "This file is saved as UTF-16; its text is shown converted.",
+                },
+            )
+        elif codec is not None and codec != "utf-8":
+            yield (
+                _AsUtf8(stream, codec),
+                {
+                    "encoding": codec,
+                    "encoding_note": (
+                        "The text is shown as this encoding reads it. If its words make no "
+                        "sense, it was saved in another one. fs_edit and fs_write keep the file in "
+                        "this encoding."
+                    ),
                 },
             )
         else:
             yield stream, {}
 
 
-_UNKNOWN_ENCODING = {
-    "encoding": "unknown",
-    "encoding_note": (
-        "This file is not UTF-8. Characters shown as \ufffd were not read: they are not in the "
-        "file, and their real letters are missing here. Read it again with its own encoding "
-        "before using or changing its text."
-    ),
-}
+def _read_as_usual_here(
+    data: bytes, again: Callable[[str], dict[str, Any]]
+) -> dict[str, Any] | None:
+    """The same read in the encoding older programs on this computer save in, if it fits."""
+    codec = usual_encoding(data)
+    if codec is None:
+        return None
+    result = again(codec)
+    result["encoding_note"] = (
+        f"This file is not UTF-8. It is shown as {codec} reads it, the encoding older programs on "
+        f"this computer use. If its words make no sense, read it again with "
+        f"{other_encoding_hint(data)}. fs_edit and fs_write keep the file in this encoding."
+    )
+    return result
+
+
+def _unknown_encoding(data: bytes) -> dict[str, str]:
+    return {
+        "encoding": "unknown",
+        "encoding_note": (
+            "This file is not UTF-8. Characters shown as \ufffd were not read: they are not in the "
+            "file, and their real letters are missing here. Before using or changing its text, "
+            f"read it again with {other_encoding_hint(data)}."
+        ),
+    }
 
 
 def _is_utf8(data: bytes, *, complete: bool) -> bool:
@@ -368,6 +419,22 @@ def _head_line_metadata(text: str) -> tuple[int, bool]:
     count = sum(1 for _line in io.StringIO(text, newline=""))
     # A trailing CR may be the first half of CRLF; repeat that line safely.
     return count, not text.endswith("\n")
+
+
+def rest_of_file(*, end_line: int, size_bytes: int | None) -> str:
+    """Said with every part of a file that ends before the file does.
+
+    A model that asked for lines 1 to 500 and got them took the last one for the end of the file.
+    """
+    size = "" if size_bytes is None else f" The whole file has {size_bytes} bytes."
+    return f"The file goes on after line {end_line}; what follows is not in this result.{size}"
+
+
+def _size_bytes(path: Path) -> int | None:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return None
 
 
 def _truncated_line_ranges(
@@ -418,6 +485,7 @@ def fs_read(
     end_line: int | None = None,
     max_lines: int | None = None,
     include_line_numbers: bool | None = None,
+    encoding: str | None = None,
 ) -> dict[str, Any]:
     if max_bytes < 1:
         raise FsError(f"Invalid max_bytes: {max_bytes} (must be >= 1)")
@@ -437,9 +505,10 @@ def fs_read(
             max_lines=_DEFAULT_READ_WINDOW_MAX_LINES if max_lines is None else max_lines,
             include_line_numbers=True if include_line_numbers is None else include_line_numbers,
             max_bytes=max_bytes,
+            encoding=encoding,
         )
     p = _resolve_under_root(root, path)
-    if not p.exists():
+    if not _is_there(p):
         raise FsError(f"Not found: {path}")
     if p.is_dir():
         raise FsError(f"Is a directory: {path}")
@@ -447,15 +516,15 @@ def fs_read(
     if not allow_derived:
         derived_reason = derived_artifact_reason(path)
         if derived_reason is not None:
-            try:
-                size_bytes: int | None = p.stat().st_size
-            except OSError:
-                size_bytes = None
+            size_bytes = _size_bytes(p)
             if size_bytes is None or size_bytes > _DERIVED_ARTIFACT_STUB_MIN_BYTES:
                 # The head sample honors an explicit smaller max_bytes: the
                 # caller's ceiling bounds every read shape, stub included.
                 head_bytes = min(_DERIVED_ARTIFACT_HEAD_BYTES, max(0, max_bytes))
-                with _open_text_read(p, path, head_bytes=head_bytes) as (fh, encoding):
+                with _open_text_read(p, path, head_bytes=head_bytes, encoding=encoding) as (
+                    fh,
+                    encoding_facts,
+                ):
                     head = fh.read(head_bytes)
                 content = head.decode("utf-8", errors="ignore")
                 returned_end_line, line_clipped = _head_line_metadata(content)
@@ -471,7 +540,7 @@ def fs_read(
                     "derived_artifact_reason": derived_reason,
                     "size_bytes": size_bytes,
                     "note": _DERIVED_ARTIFACT_NOTE,
-                    **encoding,
+                    **encoding_facts,
                 }
                 if line_clipped:
                     result["line_clipped"] = True
@@ -487,13 +556,19 @@ def fs_read(
                 return result
 
     # Read only what we need (+1 byte lookahead for truncation detection).
-    with _open_text_read(p, path, head_bytes=max_bytes + 1) as (fh, encoding):
+    with _open_text_read(p, path, head_bytes=max_bytes + 1, encoding=encoding) as (
+        fh,
+        encoding_facts,
+    ):
         data = fh.read(max_bytes + 1)
     truncated = len(data) > max_bytes
     if truncated:
         data = data[:max_bytes]
     if not _is_utf8(data, complete=not truncated):
-        encoding = _UNKNOWN_ENCODING
+        again = partial(fs_read, root=root, path=path, max_bytes=max_bytes, allow_derived=True)
+        if read := _read_as_usual_here(data, lambda codec: again(encoding=codec)):
+            return read
+        encoding_facts = _unknown_encoding(data)
     # A character the byte ceiling cut in half is left out, not shown as damage.
     text = codecs.getincrementaldecoder("utf-8")(errors="replace").decode(data, final=not truncated)
     # Replacement glyphs and a split multibyte character must not expand the
@@ -507,7 +582,7 @@ def fs_read(
         "truncated": truncated,
         "bytes_read": len(data),
         "max_bytes": max_bytes,
-        **encoding,
+        **encoding_facts,
     }
     if truncated:
         returned_end_line, line_clipped = _head_line_metadata(text)
@@ -526,6 +601,7 @@ def fs_read(
                 line_clipped=bool(result.get("line_clipped")),
             )
         )
+        result["rest_of_file"] = rest_of_file(end_line=returned_end_line, size_bytes=_size_bytes(p))
     return result
 
 
@@ -538,6 +614,7 @@ def _read_line_window(
     max_lines: int = _DEFAULT_READ_WINDOW_MAX_LINES,
     include_line_numbers: bool = True,
     max_bytes: int,
+    encoding: str | None = None,
 ) -> dict[str, Any]:
     if start_line < 1:
         raise FsError(f"Invalid start_line: {start_line} (must be >= 1)")
@@ -551,7 +628,7 @@ def _read_line_window(
         raise FsError(f"Invalid max_bytes: {max_bytes} (must be >= 1)")
 
     p = _resolve_under_root(root, path)
-    if not p.exists():
+    if not _is_there(p):
         raise FsError(f"Not found: {path}")
     if p.is_dir():
         raise FsError(f"Is a directory: {path}")
@@ -562,6 +639,7 @@ def _read_line_window(
         effective_end_line = min(effective_end_line, requested_end_line)
 
     content_lines: list[str] = []
+    not_utf8 = b""
     actual_end_line = start_line - 1
     total_lines: int | None = None
     lineno = 1
@@ -575,7 +653,7 @@ def _read_line_window(
     # Locating a later line still scans its prefix, but skipped and minified
     # lines never grow memory beyond a chunk. Selected lines are accumulated
     # only up to the remaining output budget. At most one chunk is read ahead.
-    with _open_text_read(p, path) as (fh, encoding):
+    with _open_text_read(p, path, encoding=encoding) as (fh, encoding_facts):
         for fragment, ends_line in _physical_line_chunks(fh):
             if lineno > effective_end_line:
                 truncated = requested_end_line is None or lineno <= requested_end_line
@@ -591,7 +669,8 @@ def _read_line_window(
             text = decoder.decode(fragment, final=ends_line)
             decoded = text.encode("utf-8")
             if "\ufffd" in text and b"\xef\xbf\xbd" not in fragment:
-                encoding = _UNKNOWN_ENCODING
+                if len(not_utf8) < _READ_CHUNK_BYTES:
+                    not_utf8 += fragment
             remaining = max_bytes - bytes_used
             if len(line_buffer) + len(decoded) > remaining:
                 if not content_lines:
@@ -614,7 +693,22 @@ def _read_line_window(
         else:
             total_lines = lineno - 1
 
-    if total_lines is not None and total_lines < start_line:
+    if not_utf8:
+        again = partial(
+            _read_line_window,
+            root=root,
+            path=path,
+            start_line=start_line,
+            end_line=end_line,
+            max_lines=max_lines,
+            include_line_numbers=include_line_numbers,
+            max_bytes=max_bytes,
+        )
+        if read := _read_as_usual_here(not_utf8, lambda codec: again(encoding=codec)):
+            return read
+
+    # An empty file read from its start has nothing wrong with it: its content is empty.
+    if total_lines is not None and total_lines < start_line and (total_lines or start_line > 1):
         raise FsError(
             f"Start line {start_line} is beyond end of file ({total_lines} lines): {path}"
         )
@@ -626,7 +720,7 @@ def _read_line_window(
         "total_lines": total_lines,
         "content": "".join(content_lines),
         "truncated": truncated,
-        **encoding,
+        **(_unknown_encoding(not_utf8) if not_utf8 else encoding_facts),
     }
     if byte_truncated:
         result["byte_truncated"] = True
@@ -649,6 +743,8 @@ def _read_line_window(
                 requested_end_line=requested_end_line,
             )
         )
+    if total_lines is None:
+        result["rest_of_file"] = rest_of_file(end_line=actual_end_line, size_bytes=_size_bytes(p))
     return result
 
 
@@ -690,12 +786,66 @@ def private_sibling_of(name: str, candidate: str, *, operation: str) -> bool:
     return ending is not None and candidate == _private_name(name, ending.group())
 
 
+def _write_into_file(
+    path_obj: Path, data: bytes, *, root: Path, precondition: FilePrecondition
+) -> None:
+    """Give the file a new text without giving its name to another file.
+
+    Copies of both texts lie beside it meanwhile. With them an interrupted change is taken back
+    (``interrupted_writes``): only a file that is a mix of the two is this change's own work.
+    """
+    guard_host_mutation(path_obj)
+    assert_file_precondition(root=root, precondition=precondition)
+    with os.fdopen(os.open(path_obj, os.O_RDWR | os.O_NOFOLLOW), "r+b", buffering=0) as stream:
+        old = stream.read()
+        if _content_sha256(old) != precondition.content_sha256:
+            raise StaleFileError(precondition.path)
+        new_copy = old_copy = None
+        try:
+            new_copy = _private_copy(path_obj, data)
+            old_copy = _private_copy(path_obj, old)
+            # Only a whole copy gets the name that says so.
+            old_copy = old_copy.replace(_private_sibling(path_obj, ".displaced"))
+            try:
+                overwrite(stream.fileno(), data)
+            except OSError:
+                overwrite(stream.fileno(), old)
+                raise
+        finally:
+            if old_copy is None or path_obj.read_bytes() in (data, old):
+                for copy in filter(None, (old_copy, new_copy)):
+                    copy.unlink()
+
+
+def _private_copy(path_obj: Path, data: bytes) -> Path:
+    copy = _private_sibling(path_obj, ".tmp")
+    with os.fdopen(os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+        try:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        except OSError:
+            copy.unlink()
+            raise
+    return copy
+
+
+def overwrite(descriptor: int, data: bytes) -> None:
+    os.lseek(descriptor, 0, os.SEEK_SET)
+    left = memoryview(data)
+    while left:
+        left = left[os.write(descriptor, left) :]
+    os.ftruncate(descriptor, len(data))
+    os.fsync(descriptor)
+
+
 def _atomic_replace_bytes(
     path_obj: Path,
     data: bytes,
     *,
     root: Path,
     precondition: FilePrecondition,
+    in_place: bool = False,
 ) -> None:
     """Durably stage the bytes and commit it without clobbering a racing writer.
 
@@ -705,8 +855,14 @@ def _atomic_replace_bytes(
     verify the *displaced* bytes, and install the staged inode with a no-clobber
     publication. A racing version is either restored or left at the public path;
     it is never overwritten by the prepared content.
+
+    ``in_place``: a running command is kept from this file by a hold on the file itself, so
+    it must stay the same one (``linux_containment.held_by_running_commands``).
     """
 
+    if in_place:
+        _write_into_file(path_obj, data, root=root, precondition=precondition)
+        return
     guard_host_mutation(path_obj)
     mkdir_host_path(path_obj.parent)
     fd = -1
@@ -795,6 +951,10 @@ def _displace_regular_file_if_matches(
     """Move a matching file aside, restoring it when the displaced bytes are stale."""
 
     if not precondition.exists:
+        if is_reservation(target_path):
+            # The name now goes to the file. The command keeps running without a hold on it.
+            with suppress(OSError):
+                target_path.rmdir()
         if os.path.lexists(target_path):
             raise StaleFileError(precondition.path)
         return None
@@ -809,7 +969,7 @@ def _displace_regular_file_if_matches(
                 for _attempt in range(20):
                     candidate = _private_sibling(target_path, ".displaced")
                     try:
-                        rename_host_file_no_replace(target_path, candidate)
+                        retry_while_held(rename_host_file_no_replace, target_path, candidate)
                     except FileExistsError:
                         continue
                     displaced_path = candidate
@@ -869,7 +1029,7 @@ def _publish_regular_file_no_replace(source: Path, destination: Path) -> None:
 
     if os.name == "nt":
         # Use the opened source's parent, retaining MXC's directory protections.
-        rename_host_file_no_replace(source, destination)
+        retry_while_held(rename_host_file_no_replace, source, destination)
     elif sys.platform == "darwin":
         # Seatbelt can refuse cross-directory hardlinks even when both folders
         # permit writes. Use macOS's atomic no-replace rename instead of a
@@ -978,25 +1138,70 @@ def _restore_displaced_no_replace(displaced: Path, target: Path) -> bool:
     return True
 
 
-def prepare_fs_write(*, root: Path, path: str, content: str) -> PreparedFsWrite:
+def _refuse_characters_without_a_place(path: str, text: str, encoding: str) -> None:
+    if missing := characters_without_a_place(text, encoding):
+        raise FsError(
+            f"Nothing was saved: {path} would be a file in {encoding}, which does not have "
+            f"{' '.join(missing[:20])}. Write the text without these characters, or write the "
+            "file with encoding utf-8 if every program that opens it can read that."
+        )
+
+
+def prepare_fs_write(
+    *,
+    root: Path,
+    path: str,
+    content: str,
+    encoding: str | None = None,
+    read_as: str | None = None,
+) -> PreparedFsWrite:
+    """Without ``encoding``, a file that is there keeps its own.
+
+    ``read_as`` is the encoding in which the file's words were read, if it states none."""
+    wanted = text_codec(encoding)
+    if encoding is not None and wanted is None:
+        raise FsError(f"Unknown text encoding: {encoding}")
     path_obj = _resolve_under_root(root, path)
-    if path_obj.exists() and path_obj.is_dir():
+    if _is_there(path_obj) and path_obj.is_dir():
         raise FsError(f"Is a directory: {path}")
+    saved_as = UTF8
+    before_text = ""
+    try:
+        before, precondition = _snapshot_existing_file(path_obj, path)
+        before_text, saved_as = decode_text_file(before, read_as=read_as)
+    except FsError:
+        precondition = capture_file_precondition(root=root, path=path)
+    saved_as = wanted or saved_as
+    if saved_as not in {UTF8, UNKNOWN_ENCODING}:
+        content = content.removeprefix("\ufeff")  # the mark is put there with the encoding
+    crlf = "\n" in content and "\r" not in content and _uses_crlf_only(before_text)
+    if crlf:
+        # Written with plain line breaks because that is how a model writes, not to change them:
+        # otherwise every line of the file counts as changed, and a batch file may stop working.
+        content = content.replace("\n", "\r\n")
+    _refuse_characters_without_a_place(path, content, saved_as)
     return PreparedFsWrite(
         root_obj=root.resolve(),
         path=path,
         path_obj=path_obj,
         content=content,
-        precondition=capture_file_precondition(root=root, path=path),
+        precondition=precondition,
+        encoding=saved_as,
+        kept_crlf=crlf,
     )
 
 
-def write_prepared_fs_write(prepared: PreparedFsWrite, *, root: Path) -> dict[str, Any]:
-    data = prepared.content.encode("utf-8")
+def write_prepared_fs_write(
+    prepared: PreparedFsWrite, *, root: Path, in_place: bool = False
+) -> dict[str, Any]:
+    # An older encoding can't be told from the bytes, so such a file becomes UTF-8.
+    unknown = prepared.encoding == UNKNOWN_ENCODING
+    data = encode_text_file(prepared.content, UTF8 if unknown else prepared.encoding)
     _atomic_replace_bytes(
         prepared.path_obj,
         data,
         root=root,
+        in_place=in_place,
         precondition=prepared.precondition,
     )
     committed_edits.committed(
@@ -1010,11 +1215,38 @@ def write_prepared_fs_write(prepared: PreparedFsWrite, *, root: Path) -> dict[st
         "path": prepared.path,
         "bytes": len(data),
         "created": not prepared.precondition.exists,
+        **_written_encoding(prepared.encoding),
+        **({"line_endings_note": _KEPT_CRLF} if prepared.kept_crlf else {}),
     }
 
 
-def fs_write(*, root: Path, path: str, content: str) -> dict[str, Any]:
-    prepared = prepare_fs_write(root=root, path=path, content=content)
+_KEPT_CRLF = (
+    "Saved with Windows line endings (CRLF), as the file was before. Only a script can change that."
+)
+
+
+def _written_encoding(before: str) -> dict[str, Any]:
+    if before == UTF8:
+        return {}
+    if before == UNKNOWN_ENCODING:
+        note = (
+            "This file was not UTF-8 before and is UTF-8 now. The program it is for may show "
+            "letters outside English wrongly: if it needs the old encoding, write the text again "
+            "with that encoding."
+        )
+        return {"encoding_note": note}
+    name = {
+        "utf-8-marked": "UTF-8 with a byte order mark",
+        "utf-16-le-marked": "UTF-16",
+        "utf-16-be-marked": "UTF-16",
+    }.get(before, before)
+    return {
+        "encoding_note": f"Saved as {name}. To save it in another encoding, write it with encoding."
+    }
+
+
+def fs_write(*, root: Path, path: str, content: str, encoding: str | None = None) -> dict[str, Any]:
+    prepared = prepare_fs_write(root=root, path=path, content=content, encoding=encoding)
     result = write_prepared_fs_write(prepared, root=root)
     # ``created`` distinguishes a brand-new file from an overwrite. Regression
     # attribution uses it to mark a failing test the agent just authored this
@@ -1034,6 +1266,16 @@ def fs_mkdir(
     if p.exists():
         if not p.is_dir():
             raise FsError(f"Target exists as a file: {path}")
+        if is_reservation(p):
+            # Asked for now, so it stays when the command that held the name ends.
+            os.utime(p)
+            return {
+                "path": path,
+                "created": True,
+                "already_exists": False,
+                "parents": bool(parents),
+                "exist_ok": bool(exist_ok),
+            }
         if not exist_ok:
             raise FsError(f"Directory already exists and exist_ok is false: {path}")
         return {
@@ -1136,6 +1378,9 @@ def _content_lines(content: str) -> list[str]:
     return list(io.StringIO(content, newline=""))
 
 
+_LINE_BREAK = re.compile(r"\r\n|\n|\r")
+
+
 def _uses_crlf_only(content: str) -> bool:
     crlf = content.count("\r\n")
     return crlf > 0 and crlf == content.count("\n") == content.count("\r")
@@ -1153,8 +1398,8 @@ def _edit_for_file(
     if encoding == UNKNOWN_ENCODING and not all(value.isascii() for value in texts.values()):
         raise FsError(
             f"Edit {index}: this file is not UTF-8 text, so only ASCII text can be edited in it "
-            "without damaging it. Convert the file to UTF-8 from its real encoding first, or edit "
-            "it with a script that opens it in that encoding."
+            "without damaging it. Read it with fs_read and the encoding in which its words make "
+            "sense; then this edit works and keeps the file in that encoding."
         )
     if encoding != UTF8:
         # The byte order mark is kept apart from the text.
@@ -1162,6 +1407,151 @@ def _edit_for_file(
     if crlf and not any("\r" in value for value in texts.values()):
         texts = {key: value.replace("\n", "\r\n") for key, value in texts.items()}
     return {**edit, **texts}
+
+
+def _edit_with_file_accents(content: str, edit: dict[str, Any]) -> dict[str, Any]:
+    """The edit with its accented letters stored the way the file stores them.
+
+    "é" can be one character or a letter and an accent. Files from a Mac often hold the second
+    form and models write the first: the two look the same, so an edit could never match.
+    """
+    texts = {
+        key: value
+        for key in ("target", "replacement", "content", "expected_old")
+        if isinstance(value := edit.get(key), str) and not value.isascii()
+    }
+    target = edit.get("target")
+    if not texts or (isinstance(target, str) and not target.isascii() and target in content):
+        return edit
+    if "target" in texts:
+        forms = [
+            form
+            for form in ("NFD", "NFC")
+            if unicodedata.normalize(form, texts["target"]) in content
+        ]
+    else:
+        # Nothing to find by its spelling: only a file that keeps to the second form decides.
+        kept = not unicodedata.is_normalized("NFC", content)
+        forms = ["NFD"] if kept and unicodedata.is_normalized("NFD", content) else []
+    if not forms:
+        return edit
+    return {**edit, **{key: unicodedata.normalize(forms[0], text) for key, text in texts.items()}}
+
+
+def _edit_with_file_line_ends(content: str, edit: dict[str, Any]) -> dict[str, Any]:
+    """The edit with the line breaks of the lines it is meant for.
+
+    A file two programs wrote can end some lines one way and some another. The lines look the
+    same when read, so a target of several lines could never match.
+    """
+    target = edit.get("target")
+    if not isinstance(target, str) or "\r" not in content or target in content:
+        return edit
+    parts = _LINE_BREAK.split(target)
+    if len(parts) == 1:
+        return edit
+    found = re.findall(f"(?:{_LINE_BREAK.pattern})".join(map(re.escape, parts)), content)
+    if not found:
+        return edit
+    if len(set(found)) > 1:
+        raise FsError(
+            f"The target fits {len(found)} places that end their lines differently. Give more of "
+            "the lines around the one you mean, or use replace_lines."
+        )
+    newline = _LINE_BREAK.findall(found[0])[-1]
+    texts = {
+        key: _LINE_BREAK.sub(lambda _: newline, value)
+        for key in ("replacement", "content")
+        if isinstance(value := edit.get(key), str)
+    }
+    return {**edit, **texts, "target": found[0]}
+
+
+def _spelled_as_stored(given: str, stored: str, text: str) -> str:
+    """``text``, written to replace ``given``, with the file's characters where both are the same.
+
+    ``stored`` is what the file has for ``given``, of the same length.
+    """
+    before, after = given.splitlines(True), text.splitlines(True)
+    starts = [0, *itertools.accumulate(map(len, before))]
+    lines: list[str] = []
+    for tag, i1, i2, j1, j2 in SequenceMatcher(None, before, after).get_opcodes():
+        if tag == "equal":
+            lines.append(stored[starts[i1] : starts[i2]])
+        elif tag == "replace":
+            # As many lines as before are the same lines, each with its own change.
+            step = 1 if i2 - i1 == j2 - j1 else max(i2 - i1, j2 - j1)
+            for offset in range(0, max(i2 - i1, j2 - j1), step):
+                old = slice(starts[i1 + offset], starts[min(i1 + offset + step, i2)])
+                new = "".join(after[j1 + offset : min(j1 + offset + step, j2)])
+                lines.append(words_as_stored(given[old], stored[old], new))
+        else:
+            lines.extend(after[j1:j2])
+    return "".join(lines)
+
+
+def _stored_forms(text: str) -> list[tuple[Callable[[str], str], str]]:
+    """``text`` as given and with its accents stored either way, each with what makes it so."""
+    ways: list[Callable[[str], str]] = [
+        str,
+        lambda value: unicodedata.normalize("NFD", value),
+        lambda value: unicodedata.normalize("NFC", value),
+    ]
+    return [(way, way(text)) for way in (ways[:1] if text.isascii() else ways)]
+
+
+def _edit_with_file_characters(content: str, edit: dict[str, Any]) -> dict[str, Any]:
+    """The edit with the file's own spaces, quotes and dashes, where only those differ.
+
+    A model reads a price with a no-break space and writes it with a plain one, so its target
+    was never found. What the edit leaves as it is keeps the file's characters.
+    """
+    target = edit.get("target")
+    if (
+        not isinstance(target, str)
+        or not target
+        or target in content
+        or edit.get("expected_match_count") == 0
+    ):
+        return edit
+    plain = plain_characters(content)
+    for way, given in _stored_forms(target):
+        found = [
+            content[match.start() : match.end()]
+            for match in re.finditer(re.escape(plain_characters(given)), plain)
+        ]
+        if not found:
+            continue
+        if len(set(found)) > 1:
+            raise FsError(
+                f"The target fits {len(found)} places that differ in their kind of space, quote "
+                "or dash. Give more of the text around the one you mean, or use replace_lines."
+            )
+        texts = {"target": found[0]}
+        if isinstance(added := edit.get("content"), str):
+            texts["content"] = way(added)
+        if isinstance(replacement := edit.get("replacement"), str):
+            texts["replacement"] = _spelled_as_stored(given, found[0], way(replacement))
+        return {**edit, **texts}
+    return edit
+
+
+def _lines_with_file_characters(selected: str, edit: dict[str, Any]) -> dict[str, Any]:
+    """The same for an edit that names its lines by number and gives the text they had."""
+    expected, replacement = edit.get("expected_old"), edit.get("replacement")
+    if (
+        not isinstance(expected, str)
+        or not isinstance(replacement, str)
+        or _same_lines(_canonical_line_text(selected), _canonical_line_text(expected))
+    ):
+        return edit
+    for way, given in _stored_forms(expected):
+        if _same_lines(plain_characters(selected), plain_characters(given)):
+            # Only one of them may end its last line.
+            given = given[: len(selected)]
+            replacement = _spelled_as_stored(given, selected, way(replacement))
+            return {**edit, "expected_old": selected, "replacement": replacement}
+    return edit
 
 
 def _ended_line(text: str, newline: str) -> str:
@@ -1197,7 +1587,7 @@ def _line_selection(lines: list[str], *, start_line: int, end_line: int) -> str:
 
 
 def _canonical_line_text(text: str) -> str:
-    return text.replace("\r\n", "\n").replace("\r", "\n")
+    return unicodedata.normalize("NFC", text.replace("\r\n", "\n").replace("\r", "\n"))
 
 
 def _same_lines(selected: str, expected: str) -> bool:
@@ -1254,6 +1644,7 @@ def _apply_line_edit(content: str, edit: dict[str, Any], *, index: int, op: str)
             op=op,
         )
         selected = _line_selection(lines, start_line=start_line, end_line=end_line)
+        edit = _lines_with_file_characters(selected, edit)
         _validate_expected_old(selected=selected, edit=edit, index=index, op=op)
         replacement = _require_edit_string(edit, "replacement", index=index, op=op)
         if selected.endswith(("\n", "\r")):
@@ -1318,25 +1709,32 @@ def _apply_single_fs_edit(content: str, edit: dict[str, Any], *, index: int) -> 
     return content.replace(target, target + insert_content)
 
 
-def prepare_fs_edit(*, root: Path, path: str, edits: list[dict[str, Any]]) -> PreparedFsEdit:
+def prepare_fs_edit(
+    *, root: Path, path: str, edits: list[dict[str, Any]], read_as: str | None = None
+) -> PreparedFsEdit:
+    """``read_as`` is the encoding in which the file's words were read, if it states none."""
     if not isinstance(edits, list) or not edits:
         raise FsError("edits must be a non-empty array of edit objects")
 
     path_obj = _resolve_under_root(root, path)
-    if not path_obj.exists():
+    if not _is_there(path_obj):
         raise FsError(f"Not found: {path}")
     if path_obj.is_dir():
         raise FsError(f"Is a directory: {path}")
 
     original_bytes, precondition = _snapshot_existing_file(path_obj, path)
-    original_content, encoding = decode_text_file(original_bytes)
+    original_content, encoding = decode_text_file(original_bytes, read_as=read_as)
     updated_content = original_content
     crlf = _uses_crlf_only(original_content)
     for index, raw_edit in enumerate(edits, start=1):
         if not isinstance(raw_edit, dict):
             raise FsError(f"Edit {index} must be an object")
         edit = _edit_for_file(raw_edit, index=index, encoding=encoding, crlf=crlf)
+        edit = _edit_with_file_accents(updated_content, edit)
+        edit = _edit_with_file_line_ends(updated_content, edit)
+        edit = _edit_with_file_characters(updated_content, edit)
         updated_content = _apply_single_fs_edit(updated_content, edit, index=index)
+    _refuse_characters_without_a_place(path, updated_content, encoding)
 
     return PreparedFsEdit(
         root_obj=root.resolve(),
@@ -1350,13 +1748,16 @@ def prepare_fs_edit(*, root: Path, path: str, edits: list[dict[str, Any]]) -> Pr
     )
 
 
-def write_prepared_fs_edit(prepared: PreparedFsEdit, *, root: Path | None = None) -> dict[str, Any]:
+def write_prepared_fs_edit(
+    prepared: PreparedFsEdit, *, root: Path | None = None, in_place: bool = False
+) -> dict[str, Any]:
     effective_root = (root or prepared.root_obj).resolve()
     data = encode_text_file(prepared.updated_content, prepared.encoding)
     _atomic_replace_bytes(
         prepared.path_obj,
         data,
         root=effective_root,
+        in_place=in_place,
         precondition=prepared.precondition,
     )
     committed_edits.committed(
@@ -1380,7 +1781,7 @@ def fs_edit(*, root: Path, path: str, edits: list[dict[str, Any]]) -> dict[str, 
 
 
 def _require_existing_file(path_obj: Path, user_path: str) -> None:
-    if not path_obj.exists():
+    if not _is_there(path_obj):
         raise FsError(f"Not found: {user_path}")
     if path_obj.is_dir():
         raise FsError(f"Is a directory: {user_path}")
@@ -1390,7 +1791,7 @@ def _prepare_destination_file(
     destination_obj: Path, destination_path: str, *, overwrite: bool
 ) -> bool:
     overwritten = False
-    if destination_obj.exists():
+    if _is_there(destination_obj):
         if destination_obj.is_dir():
             raise FsError(f"Destination is a directory: {destination_path}")
         if not overwrite:
@@ -1599,18 +2000,12 @@ def _git_repo_root(root: Path, *, boundary: Path) -> Path | None:
     marker_root = _find_git_marker_root(root, boundary=boundary)
     if marker_root is None:
         return None
-    from ..git_safe import build_git_process_env
+    from ..bounded_capture import ask_git
 
-    try:
-        cp = subprocess.run(
-            [host_program("git"), "-C", str(root), "rev-parse", "--show-toplevel"],
-            check=False,
-            capture_output=True,
-            env=build_git_process_env(),
-            timeout=_GIT_PROBE_TIMEOUT_S,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+    cp = ask_git(root, ["rev-parse", "--show-toplevel"])
+    if cp is None:
+        # Its .git is there, and what it ignores still has to stay out of a listing.
+        return marker_root
     if cp.returncode != 0:
         return None
     raw_root = os.fsdecode(cp.stdout.removesuffix(b"\n"))
@@ -1630,21 +2025,15 @@ def _git_check_ignored(
     *,
     evidence_sources: set[str] | None = None,
 ) -> set[str]:
-    from ..git_safe import build_git_process_env
+    from ..bounded_capture import ask_git
 
     if not rel_paths:
         return set()
-    try:
-        cp = subprocess.run(
-            [host_program("git"), "-C", str(repo_root), "check-ignore", "--stdin", "-z"],
-            input=b"\0".join(os.fsencode(path) for path in rel_paths) + b"\0",
-            check=False,
-            capture_output=True,
-            env=build_git_process_env(),
-            timeout=_GIT_PROBE_TIMEOUT_S,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        cp = None
+    cp = ask_git(
+        repo_root,
+        ["check-ignore", "--stdin", "-z"],
+        input=b"\0".join(os.fsencode(path) for path in rel_paths) + b"\0",
+    )
     if cp is None or cp.returncode not in (0, 1):
         if evidence_sources is not None:
             evidence_sources.add("approximate_root_gitignore_fallback")
@@ -1658,22 +2047,26 @@ def _git_check_ignored(
     return {Path(os.fsdecode(path)).as_posix() for path in cp.stdout.split(b"\0") if path}
 
 
+def _git_ignored_folders(base: Path) -> set[str]:
+    """The folders below ``base`` of which Git ignores every file, as paths from ``base``."""
+    from ..bounded_capture import ask_git
+
+    answer = ask_git(
+        base, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]
+    )
+    if answer is None or answer.returncode != 0:
+        return set()
+    names = (os.fsdecode(name) for name in answer.stdout.split(b"\0"))
+    return {name[:-1] for name in names if name.endswith("/") and name != "./"}
+
+
 def _git_tracked_paths(repo_root: Path, rel_paths: list[str]) -> set[str]:
-    from ..git_safe import build_git_process_env
+    from ..bounded_capture import ask_git
 
     if not rel_paths:
         return set()
-    try:
-        cp = subprocess.run(
-            [host_program("git"), "-C", str(repo_root), "ls-files", "-z", "--", *rel_paths],
-            check=False,
-            capture_output=True,
-            env=build_git_process_env(),
-            timeout=_GIT_PROBE_TIMEOUT_S,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return set()
-    if cp.returncode != 0:
+    cp = ask_git(repo_root, ["ls-files", "-z", "--", *rel_paths])
+    if cp is None or cp.returncode != 0:
         return set()
     return {Path(os.fsdecode(item)).as_posix() for item in cp.stdout.split(b"\0") if item}
 
@@ -1750,6 +2143,25 @@ def _files_beside_links(base: Path, pattern: str) -> Iterator[Path]:
                 yield path
 
 
+_MAX_LISTED_FOLDERS = 100
+
+
+def _listed_patterns(patterns: list[str], *, accents_alike: bool) -> list[str]:
+    """The patterns of a listing in all their spellings, without braces.
+
+    Where names are compared with their accents alike, the other form would only walk the
+    folders again.
+    """
+    return list(
+        dict.fromkeys(
+            unicodedata.normalize("NFC", spelling) if accents_alike else spelling
+            for pattern in patterns
+            for one in without_alternatives(pattern)
+            for spelling in glob_spellings(one)
+        )
+    )
+
+
 def lists_one_level(globs: Any) -> bool:
     """Whether every pattern of a listing names files directly in its folder."""
     return (
@@ -1766,6 +2178,46 @@ def lists_one_level(globs: Any) -> bool:
     )
 
 
+def _holds_few_files(folder: Path) -> bool:
+    """Whether a listing can show everything in ``folder``, or ``folder`` is a file itself."""
+    if folder.is_symlink() or os.path.isjunction(folder):
+        return False
+    files = folders = 0
+    for _, names, file_names in os.walk(folder):
+        files += len(file_names)
+        folders += len(names)
+        if max(files, folders) > _FEW_FILES:
+            return False
+    return True
+
+
+def _folders_directly_in(
+    base: Path,
+    *,
+    left_out: Callable[[tuple[str, ...]], int | None],
+    repo_root: Path | None,
+    without_keys: bool,
+) -> list[str]:
+    """Names of the folders in ``base`` whose files a listing of it could show."""
+    names = []
+    with os.scandir(base) as found:
+        for item in found:
+            # A link or junction leads elsewhere; its own place says nothing about this folder.
+            if item.is_symlink() or os.path.isjunction(item.path):
+                continue
+            if without_keys and in_key_folder(item.name):
+                continue
+            if item.is_dir(follow_symlinks=False) and left_out((item.name,)) is None:
+                names.append(item.name)
+    if repo_root and names:
+        as_git_names = {
+            name: Path(os.path.relpath(base / name, repo_root)).as_posix() for name in names
+        }
+        ignored = _git_check_ignored(repo_root, list(as_git_names.values()))
+        names = [name for name in names if as_git_names[name] not in ignored]
+    return sorted(names)
+
+
 def fs_list(
     *,
     root: Path,
@@ -1777,6 +2229,8 @@ def fs_list(
     without_keys: bool = False,
 ) -> dict[str, Any]:
     base = _resolve_under_root(root, root_path)
+    if base.is_file():
+        raise FsError(f"{root_path} is a file, not a folder. fs_read shows what is in it.")
     patterns = globs or ["**/*"]
     ignore_set = set(ignore or [])
 
@@ -1789,9 +2243,30 @@ def fs_list(
     batch_size = max(256, max_results or 0) if repo_root else 1
     excluded_parts = _DEFAULT_IGNORE_DIRS | ignore_set
     pending: list[tuple[Path, str, str | None]] = []
+    folders_not_opened: set[str] = set()
+    git_ignored: set[str] = set()
+    # Asked for once the first batch held ignored files. Installed packages can be tens of
+    # thousands of files, and asking Git about each batch of them takes many seconds.
+    ignored_folders: set[str] | None = None
+
+    few_files: dict[tuple[str, ...], bool] = {}
+
+    def _left_out(parts: tuple[str, ...]) -> int | None:
+        """Which of ``parts`` is a folder that this listing leaves out."""
+        for index, part in enumerate(parts):
+            if part not in excluded_parts:
+                continue
+            if part in ignore_set or part not in _ALSO_PERSONAL_DIR_NAMES:
+                return index
+            folder = parts[: index + 1]
+            if folder not in few_files:
+                few_files[folder] = _holds_few_files(base.joinpath(*folder))
+            if not few_files[folder]:
+                return index
+        return None
 
     def _flush_pending() -> bool:
-        nonlocal truncated
+        nonlocal truncated, ignored_folders
         ignored_by_git: set[str] = set()
         if repo_root:
             rels = [rel_git for _, _, rel_git in pending if rel_git]
@@ -1803,6 +2278,9 @@ def fs_list(
         # visible result window and `truncated` only reflects hidden extra visible files.
         for path_obj, rel, rel_git in pending:
             if rel_git and rel_git in ignored_by_git:
+                git_ignored.add(rel)
+                if ignored_folders is None:
+                    ignored_folders = _git_ignored_folders(base)
                 continue
             if rel in seen_paths:
                 continue
@@ -1817,13 +2295,24 @@ def fs_list(
             entries.append({"path": rel, "size": size})
         return False
 
-    for pat in patterns:
+    for pat in _listed_patterns(patterns, accents_alike=without_links):
         for p in _files_beside_links(base, pat) if without_links else base.glob(pat):
             rel_path = p.relative_to(base)
             traverse_parent = os.pardir in rel_path.parts
             # A lexical exclusion cannot become visible unless the pattern traverses "..".
-            if not traverse_parent and not excluded_parts.isdisjoint(rel_path.parts):
+            parts = rel_path.parts
+            if not traverse_parent and (left_out := _left_out(parts)) is not None:
+                name = parts[left_out]
+                known = name in RUNTIME_ARTIFACT_DIR_NAMES or name.startswith(".")
+                if name not in ignore_set and not known:
+                    folders_not_opened.add("/".join(parts[: left_out + 1]))
                 continue
+            if ignored_folders and not traverse_parent:
+                above = itertools.accumulate(parts[:-1], lambda folder, part: f"{folder}/{part}")
+                if not ignored_folders.isdisjoint(above):
+                    if not p.is_dir():
+                        git_ignored.add(rel_path.as_posix())
+                    continue
             try:
                 resolved_path = p.resolve()
                 resolved_rel = resolved_path.relative_to(base)
@@ -1835,7 +2324,7 @@ def fs_list(
             if traverse_parent:
                 p = resolved_path
                 rel_path = resolved_rel
-                if not excluded_parts.isdisjoint(rel_path.parts):
+                if _left_out(rel_path.parts) is not None:
                     continue
             if p.is_dir() or (without_keys and in_key_folder(resolved_rel)):
                 continue
@@ -1866,9 +2355,40 @@ def fs_list(
 
     if not truncated and pending:
         _flush_pending()
+    # The system hands files out in any order it likes. The same folder reads the same every time.
+    entries.sort(key=lambda entry: entry["path"])
+
+    # A listing names files only, so a folder that holds nothing but folders would look empty,
+    # and an empty folder would look missing.
+    folders: list[str] = []
+    if base.is_dir() and (not entries or lists_one_level(patterns) or "**/*" in patterns):
+        shown = {PurePath(entry["path"]).parts[0] for entry in entries}
+        folders = [
+            name
+            for name in _folders_directly_in(
+                base, left_out=_left_out, repo_root=repo_root, without_keys=without_keys
+            )
+            if name not in shown
+        ]
 
     return {
         "root": os.fspath(base),
+        **(
+            {
+                "folders_here": folders[:_MAX_LISTED_FOLDERS],
+                "folders_here_note": (
+                    "Folders directly in root; their files are not in entries. List one with it "
+                    "as root_path."
+                    + (
+                        f" {len(folders) - _MAX_LISTED_FOLDERS} more are not named."
+                        if len(folders) > _MAX_LISTED_FOLDERS
+                        else ""
+                    )
+                ),
+            }
+            if folders
+            else {}
+        ),
         "entries": entries,
         "truncated": truncated,
         "returned_count": len(entries),
@@ -1879,10 +2399,12 @@ def fs_list(
             "path_boundary": "resolved targets stay within root_path",
             "ignored_path_components": sorted(ignore_set),
             "default_ignored_path_components": sorted(_DEFAULT_IGNORE_DIRS),
+            "folders_not_opened": sorted(folders_not_opened),
             "gitignore": {
                 "policy": "best_effort",
                 "git_repository_resolved": repo_root is not None,
                 "evidence_sources": sorted(gitignore_evidence_sources),
+                "ignored_files": len(git_ignored),
                 **(
                     {
                         "limitation": (

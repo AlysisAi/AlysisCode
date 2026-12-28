@@ -27,12 +27,18 @@ from .acceptance_contract import (
     _path_source_literal,
     _resolve_acceptance_path,
 )
+from .finish_facts import names_many_files
 
 TOOL_NAME = "task_artifacts"
+#: The tool is listed in every turn, so its own text is short.
 TOOL_DESCRIPTION = (
-    "Call this only in a turn whose host instructions ask for task_artifacts or say it is "
-    "optional; in any other turn the host has read the request's files itself and the call "
-    "is not needed. "
+    "Declare named local paths and checkable requirements once before work, only when the host "
+    "asks for task_artifacts or offers it this turn; in any other turn the host has read the "
+    "request's files itself. A declaration grants no access, performs no actions and never "
+    "proves completion."
+)
+#: How to fill it in: said in the turns that ask for it or offer it.
+TOOL_RULES = (
     "Declare exact user-named files and directories once per user request, before working on them. "
     "After a successful declaration, continue the task without declaring it again. "
     "When the task names files to create/change, inputs to use, or files to preserve, "
@@ -52,7 +58,8 @@ TOOL_DESCRIPTION = (
     "inputs to the workspace root. Use preservation_target for inputs the user says "
     "to preserve unchanged. When name is a complete path, directory must be empty; "
     "do not also supply its parent. For a name relative to the workspace, directory "
-    "is also empty. Use directory only to combine a separately stated folder and name. Do not "
+    "is also empty. Use directory only to combine a separately stated folder and name; for a "
+    "new file beside a file the user named with its path, directory is that file's folder. Do not "
     "declare both an unqualified workspace path and a containing-folder interpretation "
     "of the same file mention; choose its intended location before working. "
     "For a bare new deliverable, location task_output selects the host's fixed default "
@@ -233,10 +240,40 @@ def _joined_literal(name: str, directory: str) -> str:
     return directory + ("" if directory.endswith(("/", "\\")) else separator) + name
 
 
+def _folder_of_a_written_file(text: str, directory: str) -> bool:
+    """Whether ``text`` names a file that lies directly in ``directory``.
+
+    "Make b.docx next to /reports/a.docx" names the folder /reports only that way.
+    """
+    if not directory.strip("/\\"):
+        return False
+    folder = directory.rstrip("/\\")
+    start = text.find(folder)
+    while start >= 0:
+        before = text[start - 1] if start else ""
+        rest = text[start + len(folder) :]
+        # One name follows the separator, up to where the text goes on, and no further folder.
+        inside = re.match(r"[^\s/\\]+", rest[1:]) if rest[:1] in ("/", "\\") else None
+        if (
+            inside
+            and not (before.isalnum() or (before and before in "_./\\:-"))
+            and rest[1 + inside.end() :][:1] not in ("/", "\\")
+            and any(char.isalnum() for char in inside.group())
+        ):
+            return True
+        start = text.find(folder, start + 1)
+    return False
+
+
 def _components_in(text: str, name: str, directory: str) -> bool:
     joined = _joined_literal(name, directory)
     return (bool(directory) and _complete_literal(text, joined)) or (
-        _complete_literal(text, name) and (not directory or _complete_literal(text, directory))
+        _complete_literal(text, name)
+        and (
+            not directory
+            or _complete_literal(text, directory)
+            or _folder_of_a_written_file(text, directory)
+        )
     )
 
 
@@ -378,7 +415,8 @@ def request_needs_path_interpretation(
     * a mention, or a path named earlier in the chat, lies outside the
       workspace or does not resolve to a location in it;
     * a mention the user wrote as a path, with a folder or in quotes, does not
-      exist yet: a file to create, whose place and role the model declares.
+      exist yet: a file to create, whose place and role the model declares. A
+      pattern for several names ("note NNN.txt") is no such file.
 
     Otherwise the host needs nothing from the model. A request that names
     existing workspace files, or none, goes straight to work, and so does one
@@ -396,7 +434,7 @@ def request_needs_path_interpretation(
         relative = ref.workspace_relative_path
         if ref.path_kind not in inside or not relative:
             return True
-        if not _written_as_a_path(ref):
+        if not _written_as_a_path(ref) or names_many_files(relative):
             continue
         try:
             if not (root / relative).exists():
@@ -473,7 +511,7 @@ def bind_declared_requirements(
     entries = arguments.get("paths") or ()
     for index, entry in enumerate(entries):
         fmt = entry.get("format") if isinstance(entry, dict) else None
-        if fmt is None:
+        if fmt is None or names_many_files(str(entry.get("name") or "")):
             continue
         ref = entry_refs[index] if entry_refs is not None and index < len(entry_refs) else None
         if entry_refs is None:
@@ -581,6 +619,9 @@ def bind_path_interpretation(
         name = _literal(entry["name"], label="name")
         directory = _literal(entry["directory"], label="directory", allow_empty=True)
         location = entry.get("location", "workspace")
+        if location == "task_output" and not output_directory:
+            # This host has no folder of its own for new files: they go where the task works.
+            location = "workspace"
         path_base = entry.get("path_base", "active_workdir")
         literal_root = (
             root / working_directory
@@ -687,10 +728,10 @@ def bind_path_interpretation(
                 or directory
                 or PurePosixPath(name).name != name
                 or PureWindowsPath(name).name != name
-                or not output_directory
             ):
                 raise ValueError(
-                    "The task output location needs a bare new output name and host default"
+                    f"{name!r}: location task_output is for a new output named without a folder. "
+                    "Use location workspace."
                 )
             path = _compose(name, validated_output_directory(root, output_directory))
         elif (
@@ -704,6 +745,9 @@ def bind_path_interpretation(
         ref = _resolve_acceptance_path(root=root, raw_text=path, role=role, clause=context)
         if ref is None or ref.path_kind == AcceptancePathKind.UNRESOLVED:
             raise ValueError("The supplied components do not resolve to an exact path")
+        if role == AcceptancePathRole.REQUIRED_OUTPUT and names_many_files(name):
+            # "note NNN.txt" says how the files are to be called. No file has that name.
+            role = AcceptancePathRole.UNKNOWN_REFERENCE
         # Keep original spelling/provenance: normalization is only path identity.
         ref = AcceptancePathRef(
             raw_text=name,

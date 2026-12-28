@@ -11,8 +11,6 @@ CANONICAL_APP_NAME = "alysis"
 CANONICAL_SERVER_APP_NAME = "alysis-code-server"
 PYTHON_PACKAGE_NAME = "alysis-code"
 PROJECT_SOURCE_URL = "https://github.com/AlysisAi/AlysisCode"
-ENV_PREFIX = "ALYSIS_"
-PROJECT_DIR_NAME = ".alysis"
 PLUGIN_MANIFEST_NAME = "alysis-plugin.toml"
 
 

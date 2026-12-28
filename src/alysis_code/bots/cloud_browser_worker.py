@@ -5,21 +5,65 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
+import threading
 from uuid import uuid4
 
 from ..ide.browser_profiles import BrowserProfileError, BrowserProfileStore
-from ..ide.managed_browser import BrowserStaleFrameError
+from ..ide.managed_browser import BrowserLimitError, BrowserStaleFrameError
 from .browser_linux import LinuxBrowserComputer
-from .cloud_browser import BROWSER_EXECUTABLE, METHODS, OPERATIONS
-from .cloud_desktop_worker import Transfers
+from .cloud_browser import BROWSER_EXECUTABLE, DOWNLOAD_WAIT, METHODS, OPERATIONS
+from .cloud_desktop_worker import Transfers, new_export
 from .compute import transfer_chunks
+from .desktop_linux import HUMAN_KEYS
 from .files import MAX_FILE_BYTES
 from .models import FileInput
 
 # Declared to the host when the browser starts. "site_data": the browser lists its cookies by
-# identity and clears one site's data while it runs (sign-ins). OPERATIONS: what its browser
+# identity and clears one site's data while it runs (sign-ins). HUMAN_KEYS: its display takes
+# the person's clicks with keys held and runs of presses. OPERATIONS: what its browser
 # does beyond the first images' (cloud_browser.py).
-FEATURES = ("site_data", *OPERATIONS)
+# "download_wait": a download that takes longer than one request answers "pending" and is asked
+# for again (DOWNLOAD_WAIT).
+FEATURES = ("site_data", HUMAN_KEYS, DOWNLOAD_WAIT, *OPERATIONS)
+# How long one request waits for a download: well inside the host's own limit for a reply.
+DOWNLOAD_WAIT_SECONDS = 25.0
+
+
+class _Download:
+    """One download, going on while the host asks for its outcome in as many requests as it
+    takes. The browser refuses other work meanwhile, as it does during any step."""
+
+    def __init__(self, work):
+        self.id = uuid4().hex
+        self._stop = threading.Event()
+        self._done = threading.Event()
+        self._result = self._error = None
+
+        def run():
+            try:
+                self._result = work(self._stop.is_set)
+            except BaseException as exc:
+                self._error = exc
+            finally:
+                self._done.set()
+
+        self._thread = threading.Thread(target=run, name="alysis-download", daemon=True)
+        self._thread.start()
+
+    def outcome(self):
+        if not self._done.wait(DOWNLOAD_WAIT_SECONDS):
+            return {"pending": self.id}
+        if self._error is not None:
+            raise self._error
+        return self._result
+
+    @property
+    def done(self):
+        return self._done.is_set()
+
+    def end(self):
+        self._stop.set()
+        self._thread.join(10)
 
 
 class BrowserBridge:
@@ -41,6 +85,7 @@ class BrowserBridge:
         self.transfers = Transfers(root, uploads)
         self.upload_names = {}
         self.frame = None
+        self.downloading = None
         self.profiles = BrowserProfileStore(root / "browser-profiles") if persistent else None
         if restore is not None:
             from .workspace_archive import restore_workspace
@@ -72,6 +117,8 @@ class BrowserBridge:
         )
 
     def close(self):
+        if self.downloading is not None:
+            self.downloading.end()
         self.computer.close()
 
     def snapshot(self):
@@ -88,12 +135,16 @@ class BrowserBridge:
                 raise BrowserProfileError(
                     "Browser shutdown was unclean; the previous saved state was retained."
                 )
-            target = self.root / ("export-" + uuid4().hex)
+            target = new_export(self.root)
             return {**pack_workspace(lease.path, target), "path": str(target)}
         finally:
             lease.release()
 
     def call(self, args):
+        if args["method"] == DOWNLOAD_WAIT:
+            if self.downloading is None or self.downloading.id != args["id"]:
+                raise ValueError("There is no such download.")
+            return self.downloading.outcome()
         self.computer.ensure_browser()
         method = args["method"]
         browser, owner, sid = self.computer.browser, self.session, self.computer.session_id
@@ -159,7 +210,7 @@ class BrowserBridge:
             def collect(chunks, size):
                 if not 0 <= size <= MAX_FILE_BYTES:
                     raise ValueError("Download exceeds the transfer allowance.")
-                path = self.root / ("export-" + uuid4().hex)
+                path = new_export(self.root)
                 digest = hashlib.sha256()
                 try:
                     with path.open("xb") as stream:
@@ -173,12 +224,21 @@ class BrowserBridge:
                     path.unlink(missing_ok=True)
                     raise
 
-            return browser.download(
-                owner,
-                sid,
-                args["selector"],
-                max_bytes=args["max_bytes"],
-                collect=collect,
-                **args["options"],
-            )
+            def work(cancel):
+                return browser.download(
+                    owner,
+                    sid,
+                    args["selector"],
+                    max_bytes=args["max_bytes"],
+                    collect=collect,
+                    cancel=cancel,
+                    **args["options"],
+                )
+
+            if not args.get("wait"):
+                return work(None)  # a host that asks once and waits for the outcome
+            if self.downloading is not None and not self.downloading.done:
+                raise BrowserLimitError("Another download is still going on.")
+            self.downloading = _Download(work)
+            return self.downloading.outcome()
         raise ValueError("Unsupported browser operation.")

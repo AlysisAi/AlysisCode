@@ -208,7 +208,7 @@ def test_a_refusal_unrelated_to_the_request_is_not_tried_without_the_image(statu
 
 
 def test_a_chat_survives_a_picture_its_model_cannot_take(tmp_path: Path) -> None:
-    (tmp_path / "φωτο.png").write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    Image.new("RGB", (4, 4)).save(tmp_path / "φωτο.png")
     client, bodies = _client(OpenAICompatClient, lambda body: "data:image" in body)
     session = create_session(
         cfg=AppConfig(model="my-own-model", routing_mode="code_only", stream=False),

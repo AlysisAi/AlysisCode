@@ -35,7 +35,7 @@ def _failed(_arguments):
     return {"error": "Private diagnostic: no such id.", "recoverable": True}
 
 
-def _run(workspace, monkeypatch, *, ask, steps, answer, verdict, corrected=None):
+def _run(workspace, monkeypatch, *, ask, steps, answer, verdict, corrected=None, note=""):
     """One chat turn: ``steps`` (tool names, or a name and its arguments, each called once in its
     own batch), then ``answer``.
     ``verdict`` is what the conversation's model says when asked whether the answer claims a
@@ -80,6 +80,10 @@ def _run(workspace, monkeypatch, *, ask, steps, answer, verdict, corrected=None)
         )
         prompt = _owl_prompt(sid, "direct", ask)
         prompt["_meta"]["alysis"]["owlTurn"].update(chatMessages=1, foregroundStatus=1)
+        if note:
+            prompt["prompt"].insert(
+                0, {"type": "text", "text": note, "annotations": {"audience": ["assistant"]}}
+            )
         host.call("session/prompt", prompt)
         terminal = _terminal(host, sid)
         events = _owl_events(host, sid)
@@ -127,10 +131,32 @@ def test_an_answer_in_its_own_words_after_only_failed_lookups_is_shown(
     assert [item["kind"] for item in terminal["proof"]] == ["replyDelivered"]
     assert len([e for e in events if e["type"] == "step.started"]) == len(steps)
     # The check reads the answer beside the person's request: a letter or a translation they
-    # asked for is the answer's own text.
-    assert len(checks) == 1 and json.loads(checks[0]) == {"request": ask, "reply": answer}
+    # asked for is the answer's own text. It also reads, once, what the failed steps answered.
+    assert len(checks) == 1
+    read = json.loads(checks[0])
+    assert (read["request"], read["reply"]) == (ask, answer)
+    assert len(read["failed_steps"]) == 1
     assert told == 0
     assert "Private" not in repr(events)
+
+
+def test_the_check_knows_what_the_owl_was_told_with_the_request(workspace, monkeypatch):
+    # The host said it with the message, so the right answer needs no lookup that worked.
+    asked = "Η Nina ρώτησε ποια σνακ θα φέρεις."
+    terminal, _events, checks, _told = _run(
+        workspace,
+        monkeypatch,
+        ask="Σε ρώτησε κάτι η Nina;",
+        steps=[READER],
+        answer="Ναι, ρώτησε ποια σνακ θα φέρω.",
+        verdict=lambda read: json.dumps(
+            {"claims_result": asked not in json.loads(read).get("given", "")}
+        ),
+        note=asked,
+    )
+    assert terminal["type"] == "turn.done"
+    assert terminal["summary"] == "Ναι, ρώτησε ποια σνακ θα φέρω."
+    assert len(checks) == 1
 
 
 @pytest.mark.parametrize(
@@ -366,6 +392,9 @@ def test_the_result_check_reads_the_reply_beside_the_request(request_text, reply
     assert answer_claims_result(chat, reply, request=request_text) is False
     assert seen[0][0]["content"] == RESULT_CHECK_INSTRUCTIONS
     assert json.loads(seen[0][1]["content"]) == {"request": request_text, "reply": reply}
+    # What the host told the owl along with the request is there too: passing it on is no result.
+    answer_claims_result(chat, reply, given=["Nina asked: Ποια σνακ;", " "])
+    assert json.loads(seen.pop()[1]["content"])["given"] == "Nina asked: Ποια σνακ;"
     # Without a request, the reply alone.
     answer_claims_result(chat, reply)
     assert json.loads(seen[1][1]["content"]) == {"reply": reply}

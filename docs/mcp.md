@@ -56,6 +56,15 @@ Project configuration lives at:
 
 Both files use `schema_version: 1`. User config is authoritative for server connection details. Project config is lower-trust and can only narrow or disable an existing user-defined server.
 
+One entry of a project file that can't be applied costs only itself; the session starts and
+the other entries stay in force. An entry for a server the user doesn't have is left out. A
+server whose entry is invalid, or allows more than the user's settings do, does not start in
+that project, because the entry may have been meant to limit it. A warning names the file and
+the server, and `alysis mcp status --json` lists each one under `config_problems`. The
+same goes for a mistake in one server of the user's own file: that server does not start and
+its name stays taken. A file that can't be read as a whole is still refused, and commands that
+change the user's file refuse one with a mistake in it, so that no entry is lost.
+
 ## User Config Example
 
 ```json

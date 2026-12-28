@@ -106,19 +106,44 @@ def _brief(value: Any) -> Any:
     return value
 
 
+def saved_file_record(arguments: dict[str, Any], result: dict[str, Any]) -> FileChangeRecord:
+    """The record of a step that saves one new file for the person, whole or not at all: its
+    result says whether it did, and under which name."""
+    record = FileChangeRecord()
+    saved = result.get("saved") is True
+    name = str((result if saved else arguments).get("name") or "").strip()
+    if name:
+        record.names([name])
+    if saved:
+        record.changed |= record.named
+    return record
+
+
+def attached_file_record(arguments: dict[str, Any]) -> FileChangeRecord:
+    """The record of a step that put a finished file in the chat, under the name it shows there."""
+    record = FileChangeRecord()
+    shown = arguments.get("name") or posixpath.basename(
+        str(arguments.get("path") or "").replace("\\", "/")
+    )
+    if name := str(shown or "").strip():
+        record.changed |= record.names([name])
+    return record
+
+
 class OwlFileOutcomes:
     """What an owl's file steps did this turn, and those that left a file as it was.
 
     Only the same step again settles one that left a file as it was. Whether another change did
     what it was to do (the right text this time, another tool), or something else beside it, is the
-    outcome check's to read: it gets every step in order. A file handed to the person is another
-    matter: saved whole under its name, it is what an earlier try at that name was for.
+    outcome check's to read: it gets every step in order. A step that hands the person a whole file
+    (``whole``) and couldn't is settled by the file itself, once it reaches them under that name.
     """
 
     def __init__(self) -> None:
         #: Each step that changed a file, or was to: what it was asked and what became of it.
         self.steps: list[dict[str, Any]] = []
         self._undone: list[tuple[dict[str, Any], UnconfirmedStep]] = []
+        self._whole: set[str] = set()
 
     def record(
         self,
@@ -128,20 +153,19 @@ class OwlFileOutcomes:
         arguments: dict[str, Any],
         result: str,
         changes: FileChangeRecord,
-        handed_over: bool = False,
+        whole: bool = False,
     ) -> None:
-        asked = {"tool": tool, **{k: v for k, v in arguments.items() if k != "description"}}
-        # The shortest values first, so that a cut leaves out no path.
-        brief = sorted(_brief(asked).items(), key=lambda item: len(str(item[1])))
-        entry = json.dumps(dict(brief), ensure_ascii=False)[:MAX_ASKED_CHARS]
+        asked, entry = _asked(tool, arguments)
         if changes.settled:
+            self._undone = [item for item in self._undone if item[0] != asked]
+        if whole:
+            self._whole.add(call_id)
             self._undone = [
-                (earlier, step)
-                for earlier, step in self._undone
-                if earlier != asked
-                and not (
-                    handed_over and step.tool == tool and changes.changed.issuperset(step.files)
-                )
+                (was, step)
+                for was, step in self._undone
+                if step.id not in self._whole
+                or not step.files
+                or not changes.changed.issuperset(step.files)
             ]
         if changes.undone or changes.nothing_changed:
             step = UnconfirmedStep(
@@ -157,8 +181,27 @@ class OwlFileOutcomes:
             {"id": call_id, "asked": entry, "changed": sorted(changes.changed)[:MAX_FILES]}
         )
 
+    def after(self, *, call_id: str, tool: str, arguments: dict[str, Any], result: str) -> None:
+        """Note another step that ran after a whole file couldn't be made: it may have made it."""
+        if any(step.id in self._whole for _asked, step in self._undone):
+            _, entry = _asked(tool, arguments)
+            self.steps.append({"id": call_id, "asked": entry, "result": result[:MAX_ASKED_CHARS]})
+
     def undone(self) -> list[UnconfirmedStep]:
         return [step for _asked, step in self._undone]
 
 
-__all__ = ["FILE_CHANGE_RECORD_ARG", "FileChangeRecord", "OwlFileOutcomes"]
+def _asked(tool: str, arguments: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    asked = {"tool": tool, **{k: v for k, v in arguments.items() if k != "description"}}
+    # The shortest values first, so that a cut leaves out no path.
+    brief = sorted(_brief(asked).items(), key=lambda item: len(str(item[1])))
+    return asked, json.dumps(dict(brief), ensure_ascii=False)[:MAX_ASKED_CHARS]
+
+
+__all__ = [
+    "FILE_CHANGE_RECORD_ARG",
+    "FileChangeRecord",
+    "OwlFileOutcomes",
+    "attached_file_record",
+    "saved_file_record",
+]

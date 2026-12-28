@@ -314,6 +314,18 @@ def test_actual_agent_turn_tools_and_fresh_ephemeral_memory(tmp_path, monkeypatc
         agent.close()
 
 
+def test_a_note_about_an_earlier_chats_language_is_read_with_the_rule_about_replies(store):
+    store.change({"action": "save", "content": "Ο χρήστης γράφει ελληνικά, απάντα στα ελληνικά."})
+    prompt = memory_turn(session()).context()
+    rule, data = prompt.split("\nCurrent saved memory", 1)
+    # Models follow such a note unless the rule stands right before the entries.
+    assert "Reply language: use the language of the user's latest message" in rule[-700:]
+    # Said only for the other language, it made a model answer Greek with English.
+    assert "is in X, reply in X; when it is in Y, reply in Y" in rule[-700:]
+    assert "do not save it. Save a reply language only when the user asks" in rule
+    assert "απάντα στα ελληνικά" in data
+
+
 def _snapshot_context(memory):
     return json.loads(
         memory.context().split(
@@ -380,6 +392,32 @@ def test_search_finds_unicode_matches_beyond_first_page_and_reports_matching_cov
     assert len(ids) == len(set(ids)) == 102
     missing = memory.tools["memory_read"].run({"query": "a different wording"})
     assert missing["total"] == 0 and missing["general_total"] == 103
+
+
+@pytest.mark.parametrize(
+    ("content", "other", "typed"),
+    [
+        ("Η Μαρία πίνει σκέτο καφέ.", "Ο Νίκος πίνει τσάι.", "ΚΑΦΕ"),
+        ("Rendez-vous au café Écluse.", "Rendez-vous à la gare.", "cafe ecluse"),
+        ("Sống ở Hà Nội.", "Sống ở Huế.", "ha noi"),
+    ],
+)
+def test_search_finds_words_typed_without_their_accents(store, content, other, typed):
+    saved = store.change({"action": "save", "content": content})
+    store.change({"action": "save", "content": other})
+    result = memory_turn(session()).tools["memory_read"].run({"query": typed})
+    assert [e["id"] for e in result["entries"]] == [saved["id"]]
+    assert result["total"] == 1 and result["general_total"] == 2
+
+
+def test_search_prefers_words_as_typed_and_ignores_a_blank_query(store):
+    accented = store.change({"action": "save", "content": "Πότε φεύγουμε;"})
+    plain = store.change({"action": "save", "content": "Ποτε δεν αργεί."})
+    found = lambda query: {e["id"] for e in store.snapshot(query=query)["entries"]}  # noqa: E731
+    assert found("ποτε") == {plain["id"]}
+    assert found("πότε") == {accented["id"]}
+    assert found("ποτέ") == {accented["id"], plain["id"]}
+    assert store.snapshot(query="\u0301")["total"] == 0
 
 
 def test_device_and_project_scope_apply_before_counts_search_and_pagination(store):

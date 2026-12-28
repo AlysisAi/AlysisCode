@@ -873,7 +873,7 @@ def test_nvidia_default_model_rows_merge_live_third_party_catalog_once(
     assert "meta/llama-3.3-70b-instruct" in model_values
     live_meta_row = next(row for row in first if row[0] == "meta/llama-3.3-70b-instruct")
     assert live_meta_row[1].endswith("(chat compatibility unverified)")
-    assert "does not declare endpoint compatibility" in live_meta_row[2]
+    assert "doesn't say whether this model works in chat" in live_meta_row[2]
     assert model_values.index(config_menu_mod._CUSTOM_MODEL_VALUE) < model_values.index(
         "meta/llama-3.3-70b-instruct"
     )

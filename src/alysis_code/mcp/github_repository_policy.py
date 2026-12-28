@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
 
-from ..host_actions import HostActionError
+from ..host_actions import GITHUB_OWNER, HostActionError
 
 NATIVE = {
     "connectors.status": (
@@ -59,7 +59,8 @@ REPOSITORY_ACTIONS = frozenset(NATIVE) - {"connectors.status"} | {
     "mcp.github.describe",
     "mcp.github.call",
 }
-OWNER = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\Z")
+# GITHUB_OWNER in small letters: the app saves names that way.
+OWNER = re.compile(rf"(?!.*[A-Z]){GITHUB_OWNER}\Z")
 REPO = re.compile(r"[a-z0-9_.-]{1,100}\Z")
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
 WHITESPACE = frozenset(range(33)) | {

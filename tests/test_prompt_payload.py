@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
+import platform
+import re
 import sys
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 from _prompt_profile_cases import DISTINCT_PARENT_PROFILES
@@ -17,6 +21,7 @@ from alysis_code.agent.prompt_guidance import render_guidance
 from alysis_code.agent_loop import create_session
 from alysis_code.config import AppConfig
 from alysis_code.prompt_guidance_catalog import PromptGuidanceProfile
+from alysis_code.sandbox_runner import SEATBELT_EXECUTABLE
 from alysis_code.session_store import read_session_events
 from alysis_code.skills import SkillBundle, build_explicit_skill_context_message
 from alysis_code.skills.prompting import EXPLICIT_SKILL_CONTEXT_TOTAL_MAX_CHARS
@@ -70,10 +75,12 @@ def _estimated_tokens(text: str) -> int:
 
 
 def _normalized_bootstrap_json(value: object, root: Path) -> str:
-    # Compare prompt growth, independent of the OS or pytest's temporary path length.
-    return json.dumps(value, ensure_ascii=True).replace(
+    # Compare prompt growth, independent of the OS or pytest's temporary path length, and of the
+    # session's own number, which takes some tokens more or fewer each time.
+    text = json.dumps(value, ensure_ascii=True).replace(
         json.dumps(str(root.resolve()), ensure_ascii=True)[1:-1], "/workspace"
     )
+    return re.sub(r"Task notes/[0-9a-f]{24}/", f"Task notes/{'0a' * 12}/", text)
 
 
 def test_subagent_prompt_context_omits_empty_task_placeholder(tmp_path: Path) -> None:
@@ -421,9 +428,9 @@ def test_create_session_respects_explicit_skills_auto_invoke_false_for_discovery
 # 14,252/14,827/15,833. Keep a small fixed allowance, not a dynamic self-budget.
 # One-shot adds a separate fixed 450 below.
 # Windows native sandbox permissions, shell schemas and boundary guidance add
-# about 3,878 units, including the PowerShell runtime and reserved-path contracts.
+# about 3,692 units, including the PowerShell runtime and reserved-path contracts.
 # Seatbelt folder, network and Git contracts add about
-# 4,847 units on macOS. Keep fixed allowances for these required contracts.
+# 4,589 units on macOS. Keep fixed allowances for these required contracts.
 _NATIVE_BOOTSTRAP_ALLOWANCE = {"win32": 3_900, "darwin": 4_900}
 # Two lines of work each added model-visible text within the limits below and
 # then met in the 0.17.0 release: step descriptions for commands, next steps,
@@ -457,6 +464,28 @@ def test_bootstrap_budget_contract_covers_every_distinct_profile() -> None:
     assert set(profiles) == {None, *DISTINCT_PARENT_PROFILES}
 
 
+def _module_on(module: ModuleType, **facts: str) -> ModuleType:
+    """The same module with another system's answers, for the one that asks it."""
+    stand_in = ModuleType(module.__name__)
+    stand_in.__dict__.update(vars(module))
+    stand_in.__dict__.update(facts)
+    return stand_in
+
+
+def _act_on(monkeypatch: pytest.MonkeyPatch, system: str) -> None:
+    """Let a session made on Linux get the instructions and tools of another system."""
+    monkeypatch.setattr(tools_assembly, "sys", _module_on(sys, platform=system))
+    if system == "win32":
+        monkeypatch.setattr(tools_assembly, "os", _module_on(os, name="nt"))
+        monkeypatch.setattr(platform, "system", lambda: "Windows")
+    else:
+        exists = os.path.exists
+        monkeypatch.setattr(platform, "system", lambda: "Darwin")
+        monkeypatch.setattr(
+            os.path, "exists", lambda path: path == SEATBELT_EXECUTABLE or exists(path)
+        )
+
+
 @pytest.mark.parametrize(("profile", "token_limit"), _BOOTSTRAP_PROFILE_LIMITS)
 def test_interactive_bootstrap_payload_stays_bounded(
     tmp_path: Path,
@@ -465,6 +494,76 @@ def test_interactive_bootstrap_payload_stays_bounded(
     profile: PromptGuidanceProfile | None,
     token_limit: int,
 ) -> None:
+    _assert_bootstrap_bounded(
+        tmp_path, monkeypatch, record_property, profile, token_limit, system=sys.platform
+    )
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Windows and macOS measure their own above")
+@pytest.mark.parametrize("system", sorted(_NATIVE_BOOTSTRAP_ALLOWANCE))
+@pytest.mark.parametrize(("profile", "token_limit"), _BOOTSTRAP_PROFILE_LIMITS)
+def test_bootstrap_payload_of_other_systems_stays_bounded(
+    tmp_path: Path,
+    monkeypatch,
+    record_property,
+    profile: PromptGuidanceProfile | None,
+    token_limit: int,
+    system: str,
+) -> None:
+    """Text that only Windows or macOS shows is seen growing before a run on those systems."""
+    _act_on(monkeypatch, system)
+    names = _assert_bootstrap_bounded(
+        tmp_path, monkeypatch, record_property, profile, token_limit, system=system
+    )
+    assert "sandbox_permissions" in names  # only offered on the systems acted here
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="acts the other systems from Linux")
+@pytest.mark.parametrize("system", sorted(_NATIVE_BOOTSTRAP_ALLOWANCE))
+def test_command_tools_say_each_access_rule_once(tmp_path: Path, monkeypatch, system: str) -> None:
+    """The permission field carries these rules, so the tool's description doesn't repeat them."""
+    _act_on(monkeypatch, system)
+    session = create_session(
+        cfg=AppConfig(model="test-model", web_search_mode="off"),
+        root=tmp_path,
+        mode="auto",
+        yes=True,
+        max_steps=1,
+        no_log=True,
+        api_key_override="override-key",
+    )
+    try:
+        shown = {
+            tool["function"]["name"]: json.dumps(tool, ensure_ascii=False)
+            for tool in session.tool_list
+        }
+    finally:
+        session.close()
+    for name in ("shell_run", "shell_background"):
+        for rule in (
+            "reviewed under the current approval mode",
+            "The OS sandbox stays on",
+            "The default scope is this operation",
+            "scope=turn reuses access until the next user turn",
+            "scope=session until revoked",
+            "never bypass an approval or policy denial",
+            "reusable workspace profile after a person's approval",
+            "Use sandbox_permissions to list or revoke",
+        ):
+            assert shown[name].count(rule) == 1, (name, rule)
+        # One system's command never has to read about another's certificates.
+        assert ("certificate validation" in shown[name]) is (system == "darwin")
+
+
+def _assert_bootstrap_bounded(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    record_property,
+    profile: PromptGuidanceProfile | None,
+    token_limit: int,
+    *,
+    system: str,
+) -> set[str]:
     _fake_git_repo(tmp_path)
     monkeypatch.setattr(
         tools_assembly,
@@ -498,8 +597,9 @@ def test_interactive_bootstrap_payload_stays_bounded(
         assert session.prompt_guidance_profile == expected_profile
         assert render_guidance("workflow", expected_profile) in _system_prompt(session)
         _assert_dependency_scout_visible(session)
-        platform_allowance = _NATIVE_BOOTSTRAP_ALLOWANCE.get(sys.platform, 0)
+        platform_allowance = _NATIVE_BOOTSTRAP_ALLOWANCE.get(system, 0)
         assert estimated_tokens <= token_limit + platform_allowance + _MERGED_FEATURES_ALLOWANCE
+        return {tool["function"]["name"] for tool in session.tool_list}
     finally:
         session.close()
 

@@ -71,7 +71,7 @@ def test_refresh_tracks_live_connection_and_disabled_configuration():
     manager.connected = False
     row = inspect_mcp(manager).rows[0]
     assert row.state == "disconnected"
-    assert "currently unavailable" in " ".join(row.details)
+    assert "not available now" in " ".join(row.details)
     manager.closed = True
     assert inspect_mcp(manager).rows[0].actions == ()
 

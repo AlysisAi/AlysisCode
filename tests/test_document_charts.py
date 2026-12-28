@@ -307,29 +307,17 @@ def rewrite(path: Path, changes: dict[str, bytes]) -> None:
             archive.writestr(name, data)
 
 
-def test_only_a_charts_own_plain_workbook_is_accepted_as_embedded_data(tmp_path):
+def test_embedded_files_are_kept_but_never_reach_the_converter(tmp_path):
     source, _ = docx_with_chart(tmp_path)
     with zipfile.ZipFile(source) as archive:
         workbook = archive.read("word/embeddings/Microsoft_Excel_Sheet1.xlsx")
-    # A workbook no chart cites is an embedded file like any other.
-    stray = tmp_path / "stray.docx"
-    stray.write_bytes(source.read_bytes())
-    rewrite(stray, {"word/embeddings/other.xlsx": workbook})
-    with pytest.raises(ValueError, match="embedded files"):
-        word.inspect(stray)
-    # A chart's data workbook that carries a program is refused.
-    with zipfile.ZipFile(io.BytesIO(workbook)) as inner:
-        inner_parts = {name: inner.read(name) for name in inner.namelist()}
-    inner_parts["xl/vbaProject.bin"] = b"program"
-    packed = io.BytesIO()
-    with zipfile.ZipFile(packed, "w") as inner:
-        for name, data in inner_parts.items():
-            inner.writestr(name, data)
-    macro = tmp_path / "macro.docx"
-    macro.write_bytes(source.read_bytes())
-    rewrite(macro, {"word/embeddings/Microsoft_Excel_Sheet1.xlsx": packed.getvalue()})
-    with pytest.raises(ValueError, match="must not hold programs"):
-        word.inspect(macro)
+    packed = io.BytesIO(workbook)
+    with zipfile.ZipFile(packed, "a") as inner:
+        inner.writestr("xl/vbaProject.bin", b"program")
+    rewrite(source, {"word/embeddings/Microsoft_Excel_Sheet1.xlsx": packed.getvalue()})
+    assert word.inspect(source)["charts"]
+    with pytest.raises(ValueError, match="Embedded programs and macros"):
+        _check_renderable(source)
 
 
 def test_an_invalid_word_chart_writes_nothing(tmp_path):
@@ -434,9 +422,8 @@ def test_listed_values_are_written_beside_the_data_and_the_chart_refers_to_them(
     assert listed["anchor"] == "H1"  # beside the data area
     assert [(s["name"], s["points"]) for s in listed["series"]] == [("Δίκτυο", 4), ("网络", 4)]
     assert listed["series"][1]["values_range"] == "Σύνοψη!$F$2:$F$5"
-    # A chart is not kept by openpyxl's cell edits, so editing says to create it again.
-    assert not result["editable"]
-    assert any("create the workbook again" in item for item in result["edit_blockers"])
+    # openpyxl would drop the chart, so edits change the file in place, and inspection says so.
+    assert not result["editable"] and "charts" in result["editing"]
 
 
 def test_a_chart_can_refer_to_cells_already_in_the_workbook(tmp_path):
@@ -543,6 +530,36 @@ def test_charts_are_placed_so_that_no_page_cuts_one_when_printed(tmp_path):
     xml = zipfile.ZipFile(output).read("xl/worksheets/sheet1.xml").decode()
     assert f'scale="{layout["scale"]}"' in xml or layout["scale"] == 100
     assert f'<brk id="{page_rows}"' in xml
+
+
+@pytest.mark.parametrize(
+    ("asked", "anchor", "printed"),
+    [
+        ("A1:O4", "D2", "A1:M19"),  # It ended in the middle of the chart.
+        ("A1:Z90", "D2", "A1:M19"),  # Blank pages would follow.
+        ("A1:B4", "D2", "A1:B4"),  # The chart is left out on purpose.
+        ("A1:B12", "A6", "A1:J23"),
+    ],
+)
+def test_a_print_area_takes_in_whole_charts(tmp_path, asked, anchor, printed):
+    made = chart(chart="column", categories="A2:A4", anchor=anchor)
+    made["series"] = [{"name": "Ποσό", "values": "B2:B4"}]
+    sheet = {
+        "name": "Έξοδα",
+        "rows": [["Μήνας", "Ποσό"], ["Μάιος", 3], ["Ιούνιος", 4], ["Ιούλιος", 5]],
+        "column_widths": [8.43, 8.43],
+        "charts": [made],
+        "page_setup": {"print_area": asked, "fit_to_pages": [1, 1]},
+    }
+    sheets.create({"sheets": [sheet]}, tmp_path / "a.xlsx", tmp_path)
+    book = openpyxl.load_workbook(tmp_path / "a.xlsx")
+    assert book.active.print_area.replace("$", "").rpartition("!")[2] == printed
+
+
+def test_a_print_area_past_the_cells_of_a_sheet_without_charts_says_where_they_end():
+    sheet = {"name": "数据", "rows": [["a", "b"], [1, 2]], "page_setup": {"print_area": "A1:C2"}}
+    with pytest.raises(ValueError, match="which end at B2"):
+        sheets._create_spec({"sheets": [sheet]})
 
 
 def test_the_print_scale_fits_a_renderer_that_draws_wider_columns():

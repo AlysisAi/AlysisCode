@@ -3,12 +3,15 @@
 import base64
 import json
 import threading
+import time
 import types
 from uuid import uuid4
 
 import pytest
 
+from alysis_code.bots.compute import CommandReceipt
 from alysis_code.bots.desktop_linux import DesktopError
+from alysis_code.cancellation import CooperativeCancellationError
 from alysis_code.owl_computer.host import TOOL_NAMES, Busy, NoTurn, OwlComputers
 from alysis_code.owl_computer.state import HostState
 from tests._owl_computer_fakes import Clock, Guest
@@ -192,6 +195,42 @@ def test_deleting_an_owl_removes_its_computer_workspace_and_shelf(host, tmp_path
     assert run(computers, again, "cat secret.txt")["stdout"] == ""
 
 
+def test_an_owl_deleted_while_its_computer_waits_for_a_place_is_gone_at_once(tmp_path):
+    guest = Guest()
+    computers = OwlComputers(
+        guest, tmp_path / "host", max_computers=1, clock=Clock(), idle_check_seconds=None
+    )
+    try:
+        computers.start("πρώτη")
+        ended = []
+
+        def start():
+            try:
+                computers.start("δεύτερη")
+            except CooperativeCancellationError as stopped:
+                ended.append(stopped)
+
+        waiting = threading.Thread(target=start, daemon=True)
+        waiting.start()
+        for _ in range(500):
+            if computers.status("δεύτερη")["state"] == "waiting":
+                break
+            waiting.join(0.01)
+        assert computers.status("δεύτερη")["state"] == "waiting"
+        deleting = threading.Thread(target=computers.delete, args=("δεύτερη",), daemon=True)
+        deleting.start()
+        deleting.join(10)
+        gone = not deleting.is_alive()
+        computers.stop("πρώτη")  # frees the place, so nothing is left waiting either way
+        waiting.join(10)
+        deleting.join(10)
+        assert gone and len(ended) == 1
+        assert guest.created == ["πρώτη"]
+        assert computers.status("δεύτερη")["state"] == "off"
+    finally:
+        computers.close()
+
+
 def test_a_stopped_turn_ends_its_tool_call_that_is_still_running(tmp_path):
     guest = Guest()
     entered, release = threading.Event(), threading.Event()
@@ -266,6 +305,20 @@ def test_a_workspace_file_is_handed_over_as_a_shelf_copy_from_anywhere_in_the_wo
             computers.export("owl", outside)
     with pytest.raises(DesktopError):
         computers.export("owl", "missing/nothing.txt")
+
+
+@pytest.mark.parametrize("folder", ["", "/workspace/αρχεία/"])
+@pytest.mark.parametrize("stem", ["ω" * 120, "a" * 200], ids=["two-byte letters", "long"])
+def test_a_file_with_a_long_name_is_handed_over(host, folder, stem):
+    guest, _, computers = host
+    path = f"{folder}{stem}.csv"
+    computers.run("owl", f"write {path.removeprefix('/workspace/')} 2,3,5", 10)
+    saved = computers.export("owl", path)
+    assert saved["saved"] is True and saved["name"].endswith(".csv")
+    assert b"".join(computers.state.file_chunks("host", "owl", saved["id"])) == b"2,3,5"
+    # The copy is gone and the owl's own file is as it was.
+    (workspace,) = guest.workspaces.values()
+    assert list(workspace) == [path.removeprefix("/workspace/")]
 
 
 def test_the_owls_browser_is_on_its_own_computer_and_its_tools_go_there(host, tmp_path):
@@ -579,3 +632,236 @@ def test_a_submission_refused_before_anything_was_sent_leaves_the_next_one_free(
         computers.call_in_turn(turn.id, "browser_click", {"source_id": "s1", "node": 12})
     computers.call_in_turn(turn.id, "browser_click", {"source_id": "s2", "node": 12})
     assert sent == ["refused", "browser_click"]
+
+
+def test_the_owl_hears_once_what_its_last_save_could_not_keep(tmp_path):
+    class Limited(Guest):
+        """An image whose save leaves out what no archive can hold, and says so."""
+
+        def run(self, ref, argv, *, timeout):
+            receipt = super().run(ref, argv, timeout=timeout)
+            reply = json.loads(receipt.stdout)
+            if self.full and str(reply.get("result", {}).get("path", "")).find("export-") > 0:
+                reply["result"]["left_out"] = {"count": 3, "names": ["τελευταίο", "env/lib64"]}
+            return type(receipt)(receipt.exit_code, json.dumps(reply), receipt.stderr)
+
+    guest = Limited()
+    guest.full = True
+    computers = OwlComputers(guest, tmp_path / "host", idle_seconds=None, idle_check_seconds=None)
+    try:
+        assert "note" not in computers.run("owl", "write kept.txt Ναι", 10)
+        computers.stop("owl")
+        first = computers.run("owl", "cat kept.txt", 10)
+        assert first["stdout"] == "Ναι"
+        assert "τελευταίο, env/lib64 and 1 more" in first["note"]
+        assert "note" not in computers.run("owl", "cat kept.txt", 10)
+        looked = computers.call("owl", "computer_observe", {}).observation
+        assert looked["workspace_not_saved"]["count"] == 3
+        # The next save keeps everything: nothing is missing the time after.
+        guest.full = False
+        computers.stop("owl")
+        assert "note" not in computers.run("owl", "cat kept.txt", 10)
+    finally:
+        computers.close()
+
+
+@pytest.mark.parametrize("declared", [(), ("human_keys",)], ids=["older image", "this image"])
+def test_a_person_can_click_with_a_key_held_and_type_fast_on_every_image(tmp_path, declared):
+    class Image(Guest):
+        def run(self, ref, argv, *, timeout):
+            receipt = super().run(ref, argv, timeout=timeout)
+            reply = json.loads(receipt.stdout)
+            if (reply.get("result") or {}).get("features") == []:
+                reply["result"]["features"] = list(declared)
+            return type(receipt)(receipt.exit_code, json.dumps(reply), receipt.stderr)
+
+    guest = Image()
+    computers = OwlComputers(guest, tmp_path / "host", idle_seconds=None, idle_check_seconds=None)
+    click = {"kind": "pointer", "x": 5, "y": 6, "buttons": 1, "keys": ["0xffe3"]}
+    typed = {"kind": "presses", "presses": [["0x10003b1"], ["0xffe1", "0x10003b2"]]}
+    try:
+        computers.run("owl", "write kept.txt Ναι", 10)
+        computers.take_control("owl")
+        computers.human_input("owl", click)
+        computers.human_input("owl", typed)
+        sent = [event for _, event in guest.inputs if event["kind"] != "release"]
+        if declared:
+            assert sent == [click, typed]
+        else:
+            # The click and each letter arrive all the same, as that image takes them.
+            assert sent == [
+                {"kind": "pointer", "x": 5, "y": 6, "buttons": 1},
+                {"kind": "key", "keys": ["0x10003b1"]},
+                {"kind": "key", "keys": ["0xffe1", "0x10003b2"]},
+            ]
+    finally:
+        computers.close()
+
+
+class Working(Guest):
+    """A computer whose command runs on until the test ends it, waited for in short looks as the
+    image's worker waits: each look holds the computer for the ``wait`` it asks for."""
+
+    def __init__(self):
+        super().__init__()
+        self.done = threading.Event()
+        self.looks = threading.Semaphore(0)
+
+    def run(self, ref, argv, *, timeout):
+        request = json.loads(base64.b64decode(argv[-1])) if argv[4] == "request" else {}
+        if request.get("operation") not in {"command_start", "command_wait"}:
+            receipt = super().run(ref, argv, timeout=timeout)
+            if not request:
+                return receipt
+            reply = {**json.loads(receipt.stdout), "desktop_features": ["long_commands"]}
+            return type(receipt)(receipt.exit_code, json.dumps(reply), receipt.stderr)
+        self.looks.release()
+        ended = self.done.wait(request["arguments"]["wait"])
+        result = {"running": not ended, "command_id": "c1", "exit_code": 0, "stdout": "έτοιμο"}
+        reply = {"id": request["id"], "session": argv[5], "result": result}
+        return CommandReceipt(0, json.dumps(reply), "")
+
+
+def test_the_persons_hands_do_not_wait_for_the_owls_long_command(tmp_path):
+    guest = Working()
+    computers = OwlComputers(guest, tmp_path / "host", idle_seconds=None, idle_check_seconds=None)
+    try:
+        computers.start("owl")
+        finished = []
+        command = threading.Thread(
+            target=lambda: finished.append(computers.run("owl", "make όλα", 60)), daemon=True
+        )
+        command.start()
+        assert guest.looks.acquire(timeout=10)
+        taking = threading.Thread(target=computers.take_control, args=("owl",), daemon=True)
+        taking.start()
+        while computers.status("owl")["control"] != "person":
+            taking.join(0.01)
+        # The first gesture may find the computer in a look; none after it does.
+        computers.human_input("owl", {"kind": "pointer", "x": 1, "y": 1, "buttons": 0})
+        slowest = 0.0
+        for x in range(12):
+            started = time.monotonic()
+            computers.human_input("owl", {"kind": "pointer", "x": x, "y": 1, "buttons": 0})
+            slowest = max(slowest, time.monotonic() - started)
+        assert command.is_alive() and slowest < 1
+        guest.done.set()
+        command.join(10)
+        taking.join(10)
+        assert finished[0]["stdout"] == "έτοιμο"
+        assert computers.give_back("owl")["control"] == "owl"
+    finally:
+        guest.done.set()
+        computers.close()
+
+
+class Failing(Guest):
+    """A computer one of whose steps ends badly, while its disk is still readable."""
+
+    ending = None
+
+    def run(self, ref, argv, *, timeout):
+        if argv[4] == "request" and self.ending is not None:
+            request = json.loads(base64.b64decode(argv[-1]))
+            if "last step" in str(request["arguments"]):
+                receipt = self.ending()
+                if receipt is not None:
+                    return receipt
+        return super().run(ref, argv, timeout=timeout)
+
+
+@pytest.mark.parametrize("ending", ["stopped", "no answer", "computer failed", "switched off"])
+def test_the_files_of_a_session_survive_a_step_that_ends_its_computer(tmp_path, ending):
+    guest = Failing()
+    computers = OwlComputers(guest, tmp_path / "host", idle_seconds=None, idle_check_seconds=None)
+    try:
+        turn = computers.begin_turn("owl")
+        run(computers, turn, "write αναφορά.txt Τρίτη")
+        if ending == "no answer":
+            guest.ending = lambda: CommandReceipt(1, "", "")
+        elif ending == "computer failed":
+
+            def failed():
+                reply = {"id": request_id[0], "session": session[0]}
+                return CommandReceipt(0, json.dumps({**reply, "error": "x", "fatal": True}), "")
+
+            request_id, session, original = [None], [None], Failing.run
+
+            def run_and_note(ref, argv, *, timeout):
+                if argv[4] == "request":
+                    request_id[0] = json.loads(base64.b64decode(argv[-1]))["id"]
+                    session[0] = argv[5]
+                return original(guest, ref, argv, timeout=timeout)
+
+            guest.run = run_and_note
+            guest.ending = failed
+        elif ending == "stopped":
+            guest.ending = lambda: computers.end_turn(turn.id, cancelled=True)
+        else:
+            guest.ending = lambda: turn.cancel.set()
+        with pytest.raises((DesktopError, CooperativeCancellationError)):
+            run(computers, turn, "echo the last step")
+        guest.ending = None
+        if ending == "switched off":
+            computers.stop("owl", force=True)
+        else:
+            computers.end_turn(turn.id)
+        assert guest.running() == []
+        again = computers.begin_turn("owl")
+        assert run(computers, again, "cat αναφορά.txt")["stdout"] == "Τρίτη"
+        assert guest.created == ["owl", "owl"]
+    finally:
+        computers.close()
+
+
+def test_the_browsers_sign_ins_survive_a_stopped_step(tmp_path):
+    guest = Failing()
+    computers = OwlComputers(
+        guest, tmp_path / "host", browser=True, idle_seconds=None, idle_check_seconds=None
+    )
+    try:
+        turn = computers.begin_turn("owl")
+        run(computers, turn, "write kept.txt ja")
+        computers.factory._instances["owl"][0].start_browser((), lambda: False)
+        guest.visit("owl", "https://τράπεζα.example")
+        guest.ending = lambda: turn.cancel.set()
+        with pytest.raises(CooperativeCancellationError):
+            run(computers, turn, "echo the last step")
+        computers.end_turn(turn.id)
+        again = computers.begin_turn("owl")
+        assert run(computers, again, "cat kept.txt")["stdout"] == "ja"
+        computers.factory._instances["owl"][0].start_browser((), lambda: False)
+        assert guest.browser_of("owl") == {"https://τράπεζα.example": "signed in"}
+    finally:
+        computers.close()
+
+
+def test_a_deleted_owl_leaves_nothing_behind_in_the_middle_of_a_step(tmp_path):
+    guest = Failing()
+    computers = OwlComputers(guest, tmp_path / "host", idle_seconds=None, idle_check_seconds=None)
+    try:
+        turn = computers.begin_turn("owl")
+        run(computers, turn, "write private.txt x")
+        entered, gone = threading.Event(), threading.Event()
+
+        def ending():
+            entered.set()
+            gone.wait(5)
+
+        guest.ending = ending
+        step = threading.Thread(
+            target=lambda: pytest.raises(
+                CooperativeCancellationError, run, computers, turn, "echo the last step"
+            )
+        )
+        step.start()
+        assert entered.wait(5)
+        computers.delete("owl")
+        gone.set()
+        step.join(5)
+        assert guest.rescued == [] and guest.running() == []
+        guest.ending = None
+        again = computers.begin_turn("owl")
+        assert run(computers, again, "cat private.txt")["stdout"] == ""
+    finally:
+        computers.close()

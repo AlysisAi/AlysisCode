@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from alysis_code import account_login, ai_sources
+from alysis_code.account_model_list import forget_model_lists
 from alysis_code.ai_sources import (
     AUTO,
     MAXI,
@@ -300,6 +301,174 @@ def test_a_list_that_is_slow_or_broken_never_holds_up_the_others(
         sources.pick("some-model")
 
 
+@pytest.mark.parametrize("answer", ["fails", "slow", "empty", "full"])
+def test_an_account_list_that_was_not_read_says_so(
+    monkeypatch: pytest.MonkeyPatch, answer: str
+) -> None:
+    from alysis_code import provider_auth
+    from alysis_code.provider_auth import store
+
+    cfg = load_config()
+    add_profile(
+        cfg,
+        ProfileSpec(
+            name="chatgpt-codex",
+            auth_provider="openai-codex",
+            base_url="https://x.example.test/v1",
+            default_model="std",
+        ),
+        allow_auth_profile_update=True,
+    )
+    save_config(cfg)
+    _add(_MINE)
+    save_persisted_profile_key("mine", "sk-made-up")
+    monkeypatch.setattr(store, "load_provider_token", lambda _id: object())
+    effort = provider_auth.ProviderReasoningEffort("medium", "Medium")
+    release = threading.Event()
+
+    class Account:
+        display_name = "ChatGPT"
+
+        def route_credential_scope(self):
+            return "first-sign-in"
+
+        def list_models(self):
+            if answer == "fails":
+                raise provider_auth.ProviderAuthError("Could not load models.")
+            if answer == "slow":
+                release.wait(30)
+            if answer != "full":
+                return ()
+            return (provider_auth.ProviderModel("std", "Std", reasoning_efforts=(effort,)),)
+
+    monkeypatch.setattr(provider_auth, "create_provider_auth", lambda _id: Account())
+    try:
+        sources = ai_sources.read_sources(seconds=0.2 if answer == "slow" else 10)
+    finally:
+        release.set()
+    account = sources.get("chatgpt-codex")
+    assert [model.id for model in account.models] == ["std"]
+    assert account.discovery_incomplete is (answer != "full")
+    assert account.models[0].efforts == (("medium",) if answer == "full" else ())
+    # A key's models are the ones this computer knows, so there is nothing left to read.
+    assert sources.get("mine").discovery_incomplete is False
+
+
+class _SlowAccount:
+    """A ChatGPT account on a busy computer: ``answers`` holds what each read brings, and an
+    Event is a read that only answers once it is set."""
+
+    display_name = "ChatGPT"
+    sign_in = "first-sign-in"
+
+    def __init__(self, *answers) -> None:
+        self.answers = list(answers)
+        self.reads = 0
+
+    def route_credential_scope(self):
+        return self.sign_in
+
+    def list_models(self):
+        from alysis_code import provider_auth
+
+        self.reads += 1
+        answer = self.answers.pop(0)
+        if isinstance(answer, threading.Event):
+            answer.wait(30)
+        elif isinstance(answer, Exception):
+            raise answer
+        effort = provider_auth.ProviderReasoningEffort("medium", "Medium")
+        return tuple(
+            provider_auth.ProviderModel(model, model, reasoning_efforts=(effort,))
+            for model in ("std", "другая")
+        )
+
+
+@pytest.fixture
+def slow_account(monkeypatch: pytest.MonkeyPatch):
+    from alysis_code import provider_auth
+    from alysis_code.provider_auth import store
+
+    cfg = load_config()
+    profile = ProfileSpec(
+        name="chatgpt-codex",
+        auth_provider="openai-codex",
+        base_url="https://x.example.test/v1",
+        default_model="std",
+    )
+    add_profile(cfg, profile, allow_auth_profile_update=True)
+    save_config(cfg)
+    monkeypatch.setattr(store, "load_provider_token", lambda _id: object())
+
+    def signed_in(*answers) -> _SlowAccount:
+        account = _SlowAccount(*answers)
+        monkeypatch.setattr(provider_auth, "create_provider_auth", lambda _id: account)
+        return account
+
+    return signed_in
+
+
+def test_an_account_list_that_comes_late_is_used_at_the_next_look(slow_account) -> None:
+    late = threading.Event()
+    account = slow_account(late)
+    logged: list[str] = []
+    catalog = SourceCatalog(clock=lambda: 0.0, read_seconds=0.1, log=logged.append)
+    try:
+        first = catalog.sources().get("chatgpt-codex")
+        assert first.discovery_incomplete and [m.id for m in first.models] == ["std"]
+        assert catalog.sources().get("chatgpt-codex") == first  # nobody waits for it again
+    finally:
+        reader = catalog._pending["chatgpt-codex:first-sign-in"]
+        late.set()
+    reader.result(timeout=10)
+    read = catalog.sources().get("chatgpt-codex")
+    assert not read.discovery_incomplete and account.reads == 1
+    assert [(m.id, m.efforts) for m in read.models] == [
+        ("std", ("medium",)),
+        ("другая", ("medium",)),
+    ]
+    assert logged == ["the models of chatgpt-codex were not read: no answer within 0.1 seconds"]
+
+
+def test_an_account_keeps_its_last_list_when_a_later_read_fails(slow_account) -> None:
+    broken = RuntimeError("Κωδικός: sk-made-up")
+    account = slow_account(None, broken, broken)
+    now = [0.0]
+    logged: list[str] = []
+    catalog = SourceCatalog(clock=lambda: now[0], log=logged.append)
+    good = catalog.sources().get("chatgpt-codex")
+    now[0] = 301
+    kept = catalog.sources().get("chatgpt-codex")
+    assert kept.discovery_incomplete and kept.models == good.models
+    assert len(logged) == 1 and "RuntimeError in list_models, line " in logged[0]
+    assert "sk-made-up" not in logged[0] and "Κωδικός" not in logged[0]
+    # Another sign-in is another account: it never shows the previous one's models.
+    account.sign_in = "second-sign-in"
+    now[0] = 400
+    assert [m.id for m in catalog.sources().get("chatgpt-codex").models] == ["std"]
+
+
+def test_an_unread_account_list_is_asked_for_again_soon() -> None:
+    from dataclasses import replace
+
+    reads = iter(
+        (AiSources((replace(_CHATGPT, discovery_incomplete=True),)), AiSources((_CHATGPT,)))
+    )
+    now = [0.0]
+    catalog = SourceCatalog(
+        read=lambda: next(reads),
+        connected=lambda: frozenset({_CHATGPT.profile}),
+        clock=lambda: now[0],
+    )
+    assert catalog.sources().get("chatgpt").discovery_incomplete
+    now[0] = 10  # not at every message: a source that doesn't answer would hold each of them up
+    assert catalog.sources().get("chatgpt").discovery_incomplete
+    now[0] = 31
+    assert not catalog.sources().get("chatgpt").discovery_incomplete
+    now[0] = 200
+    assert catalog.sources().get("chatgpt") == _CHATGPT
+
+
 def test_the_list_is_read_again_when_a_source_is_connected_and_from_time_to_time() -> None:
     connected = {"alysis"}
     reads: list[int] = []
@@ -473,14 +642,16 @@ def listing(monkeypatch):
                 code, payload = state["status"]
             elif request.full_url.endswith("/models"):
                 state["reads"].append(True)
-                code, payload = state["gateway"]
+                busy = state.get("busy")
+                code, payload = busy.pop(0) if busy else state["gateway"]
             elif request.full_url.endswith("/capabilities"):
                 code, payload = 200, {"available": True, "models": {"generate": "picture"}}
             else:
                 pytest.fail("Unexpected discovery endpoint")
             body = io.BytesIO(json.dumps(payload).encode())
             if code != 200:
-                raise urllib.error.HTTPError(request.full_url, code, "", {}, body)
+                headers = {"Retry-After": state["wait"]} if "wait" in state else {}
+                raise urllib.error.HTTPError(request.full_url, code, "", headers, body)
             return body
 
     monkeypatch.setenv("ALYSIS_CLOUD_API_URL", "https://relay.example.invalid/functions/v1")
@@ -512,7 +683,7 @@ def test_listing_obeys_served_models_without_inferring_a_limit_from_funding(list
     assert bool(plan.models[0].plan_id) is paid
 
 
-@pytest.mark.parametrize("code", [401, 403, 429, 503])
+@pytest.mark.parametrize("code", [403, 429, 503])
 def test_status_read_failure_never_invents_plan_access_or_weekly_limit(listing, code):
     listing["status"] = (code, {"error": "rate_limited"})
     plan = SourceCatalog().sources().plan
@@ -571,6 +742,7 @@ def test_model_limit_is_typed_scoped_and_recovers(listing, code, body, limit):
     success = listing["gateway"]
     assert catalog.sources().plan.models
     now[0] += 301
+    forget_model_lists()  # The list other processes share is as old.
     listing["gateway"] = (code, body)
     denied = catalog.sources()
     assert not denied.plan.models and not denied.plan.discovery_pending
@@ -592,6 +764,66 @@ def test_model_limit_is_typed_scoped_and_recovers(listing, code, body, limit):
         listing["gateway"] = success
         assert catalog.sources().plan.models
         assert len(listing["reads"]) == 4
+
+
+@pytest.mark.parametrize("asked_before", [False, True])
+@pytest.mark.parametrize("refused_by", [("gateway", "status"), ("status",)])
+def test_a_sign_in_the_account_ended_asks_for_a_new_one(listing, refused_by, asked_before):
+    """It is neither an outage, where waiting helps, nor a model that is gone."""
+    from alysis_code.acp.agent import _first_choice, _picked
+    from alysis_code.acp.errors import AcpError
+
+    _add(_ALYSIS, _MINE)
+    save_persisted_profile_key("mine", "fixture-provider")
+    now = [0.0]
+    catalog = SourceCatalog(clock=lambda: now[0])
+    working = {name: listing[name] for name in refused_by}
+    if asked_before:
+        assert catalog.sources().plan.models
+        now[0] += 301
+    listing.update(dict.fromkeys(refused_by, (401, {"error": "invalid_key"})))
+    refused = catalog.sources()
+    for choose in (_first_choice, lambda found: _picked(found, "glm-5.3-flash")):
+        with pytest.raises(AcpError) as failure:
+            choose(refused)
+        source = failure.value.data["alysis"]["aiSource"]
+        # As when nobody is signed in: the host offers the sign-in.
+        assert source["reason"] == "notConnected" and not source.get("name")
+    # The person's own key doesn't depend on the plan's sign-in.
+    assert refused.pick("mine::model-a").source.kind == "key"
+    # Accepted again, by a new sign-in or a restored account, it works from the next message.
+    listing.update(working)
+    assert catalog.sources().plan.models
+
+
+_BUSY = (429, {"error": {"code": "rate_limit_exceeded"}})
+
+
+def test_a_listing_turned_away_for_a_moment_is_asked_again(listing, monkeypatch):
+    waits = []
+    monkeypatch.setattr(account_login.time, "sleep", waits.append)
+    listing.update(busy=[_BUSY, _BUSY], wait="1")
+    plan = SourceCatalog().sources().plan
+    assert [model.id for model in plan.models] == ["glm-5.3-flash"]
+    assert len(listing["reads"]) == 3
+    # Never sooner than the gateway asked for.
+    assert len(waits) == 2 and all(1 <= wait <= 2 for wait in waits)
+
+
+@pytest.mark.parametrize(
+    "refusal, wait, limit",
+    [
+        (_BUSY, "3600", "rateLimited"),
+        ((429, {"error": {"code": "plan_limit_reached"}}), "1", "usageLimit"),
+    ],
+)
+def test_a_listing_refused_for_longer_is_reported_at_once(
+    listing, monkeypatch, refusal, wait, limit
+):
+    monkeypatch.setattr(account_login.time, "sleep", lambda wait: pytest.fail("It waited"))
+    listing.update(gateway=refusal, wait=wait)
+    assert SourceCatalog().sources().plan.discovery_limit == limit
+    assert len(listing["reads"]) == 1
 
 
 def test_account_replaced_while_discovery_in_flight_discards_old_result(monkeypatch):

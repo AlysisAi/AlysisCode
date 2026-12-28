@@ -602,9 +602,9 @@ def _print_chat_usage(*, console: Console, session: Any) -> None:
             f"{largest_text}.[/dim]"
         )
     console.print(
-        "[dim]Processed tokens are cumulative input + output across calls; they are not the "
-        "current context-window size. Cache read/write are input subdivisions and appear only "
-        "when the provider reports them. A ~ dollar amount is a catalog estimate, not an invoice.[/dim]"
+        "[dim]Processed tokens add up the input and output of all calls; they are not the size of "
+        "the current context. Cache read/write is part of the input and appears only when the "
+        "provider reports it. A ~ dollar amount is an estimate, not an invoice.[/dim]"
     )
     if unknown_total > 0:
         console.print(
@@ -621,15 +621,14 @@ def _print_chat_usage(*, console: Console, session: Any) -> None:
         totals.get("cache_creation_input_tokens") or 0
     ):
         console.print(
-            "[dim]Cache read/write tokens can reduce provider cost or latency, but they still "
-            "occupy the current request context window.[/dim]"
+            "[dim]Cached tokens can make a call cheaper or faster, but they still fill the "
+            "context.[/dim]"
         )
     corrected_total = int(totals.get("corrected_usage_calls") or 0)
     if corrected_total > 0:
         console.print(
             "[yellow]Usage corrected:[/yellow] "
-            f"{corrected_total} provider usage record(s) contained inconsistent or character-like "
-            "token fields and were corrected before display."
+            f"{corrected_total} usage record(s) from the provider had wrong token counts."
         )
     request_estimate = totals.get("request_token_estimate")
     if isinstance(request_estimate, dict):

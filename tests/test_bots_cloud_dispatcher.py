@@ -106,3 +106,30 @@ def test_a_replayed_request_still_ends_the_dispatcher(dispatcher):
         client.sendall(ping(session, identity))
         assert ended.wait(10)
     assert isinstance(failure[0], ValueError)
+
+
+def test_a_computer_kept_for_months_answers_its_next_request(dispatcher):
+    """A Cloud owl's computer sleeps and wakes with its memory, and so does its dispatcher: a
+    count of the requests it has answered must never end it with everything open on it."""
+    session, root, release, ended, failure = dispatcher
+    release.set()
+    for _ in range(4100):
+        assert ask(root, ping(session))["result"]["ready"] is True
+    assert not ended.is_set(), failure
+
+
+def test_files_the_host_has_read_do_not_stay_on_the_computer(dispatcher):
+    session, root, release, ended, failure = dispatcher
+    release.set()
+    (root / "workspace" / "αναφορά.txt").write_text("Καλημέρα", encoding="utf-8")
+    paths = []
+    for operation, arguments in (
+        ("workspace_checkpoint", {}),
+        ("export", {"name": "αναφορά.txt"}),
+        ("workspace_checkpoint", {}),
+    ):
+        request = {"id": uuid4().hex, "session": session, "operation": operation}
+        reply = ask(root, (json.dumps({**request, "arguments": arguments}) + "\n").encode())
+        paths.append(reply["result"]["path"])
+        assert [str(path) for path in root.glob("export-*")] == [paths[-1]]
+    assert len(set(paths)) == 3

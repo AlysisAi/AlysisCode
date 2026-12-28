@@ -35,6 +35,39 @@ def test_structure_checks_bound_to_hash_and_unavailable_render_is_not_passed(tmp
         service.check("report.docx", expected_sha256="0" * 64)
 
 
+@pytest.mark.parametrize(
+    "written",
+    [
+        lambda sha: sha[:12],
+        lambda sha: sha[:48] + "0?",
+        lambda sha: sha[:30] + sha[34:],
+        lambda sha: sha[:40] + sha[20:40] * 9,
+    ],
+)
+def test_a_digest_copied_with_a_slip_still_names_this_version(tmp_path, written):
+    sha = hashlib.sha256(document(tmp_path / "αναφορά.docx")).hexdigest()
+    service = ArtifactChecks(tmp_path)
+
+    result = service.check("αναφορά.docx", expected_sha256=written(sha))
+
+    assert result["documentSha256"] == sha
+
+
+def test_a_digest_of_another_version_or_none_at_all_is_refused(tmp_path):
+    earlier = hashlib.sha256(document(tmp_path / "αναφορά.docx")).hexdigest()
+    (tmp_path / "αναφορά.docx").write_bytes(b"a later version")
+    service = ArtifactChecks(tmp_path)
+
+    for expected in (
+        earlier,
+        earlier[:12],
+        hashlib.sha256(b"a later version").hexdigest()[:11],
+        "",
+    ):
+        with pytest.raises(ValueError, match="changed"):
+            service.check("αναφορά.docx", expected_sha256=expected)
+
+
 def test_invalid_structure_and_unsafe_paths(tmp_path):
     (tmp_path / "bad.docx").write_bytes(b"not a document")
     service = ArtifactChecks(tmp_path)

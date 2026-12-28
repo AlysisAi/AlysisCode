@@ -17,6 +17,7 @@ import sys
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,7 @@ from .patient_wait import PatientLimit, stop_requested, stopping_with
 from .process_reaping import (
     CommandCancelledError,
     CommandCleanupError,
+    Preparation,
     communicate_until_cancelled,
     run_patiently,
 )
@@ -41,6 +43,7 @@ SECURITY_REVISION = 6
 CONTAINMENT = "lpac-write-restricted"
 _PROTECTED_DIRS = (".git", ".alysis", ".sylliptor", ".codex", ".claude", ".agents")
 _PROTECTED_FILES = PROTECTED_INSTRUCTION_FILES
+_NEVER_FREED = (".git", ".alysis")
 
 
 def protected_project_names() -> list[tuple[str, ...]]:
@@ -474,6 +477,8 @@ class FileWorkerCommand:
 
     arguments: tuple[str, ...] = field(repr=False)
     tool: str | None = None
+    # What the allowed step changes, as the tool names it: relative to the project or absolute.
+    changes: tuple[str, ...] = ()
 
     def uses_only_filesystem(self) -> bool:
         from .host_read_worker import FILESYSTEM_ONLY_TOOLS
@@ -487,6 +492,25 @@ class FileWorkerCommand:
         if not Path(prefix[0]).is_absolute():
             raise ConfigError("Cannot identify the contained file worker executable.")
         return [*prefix, *self.arguments]
+
+    def frees(self, protected: Path, *, root: Path, workspaces: list[Path]) -> bool:
+        """Whether the step changes ``protected`` itself, something in it or a folder around it.
+
+        The person or the approval rules allowed exactly this change, so an instruction file or a
+        skill is an ordinary file for it. Every other protected name stays closed to the worker,
+        and all of them to commands. The repository's and Alysis' own folders are never freed.
+        """
+        if any(protected == folder / name for folder in workspaces for name in _NEVER_FREED):
+            return False
+        for value in self.changes:
+            changed = Path(os.path.normpath(root / value))
+            if protected == changed or protected in changed.parents:
+                return True
+            if changed in protected.parents and not any(
+                folder.is_relative_to(changed) for folder in workspaces
+            ):
+                return True
+        return False
 
     def __str__(self) -> str:
         return "contained file worker"
@@ -830,7 +854,8 @@ def build_request(
     # A .git file can keep the repository somewhere else. Only exact paths are
     # protected here, so that folder is named explicitly. Git run later on the
     # host takes its configuration and hooks from there.
-    for directory in pointed_git_directories(roots)[0]:
+    repositories = pointed_git_directories(roots)[0]
+    for directory in repositories:
         if not any(directory.is_relative_to(existing) for existing in protected_dirs):
             protected_dirs.append(directory)
     for workspace in roots:
@@ -840,7 +865,6 @@ def build_request(
                 path.is_relative_to(existing) for existing in protected_dirs
             ):
                 protected_dirs.append(path)
-    deny_write = [str(path) + (os.sep if not path.exists() else "") for path in protected_dirs]
     # Reserve absent instruction files too: otherwise a command could plant
     # trusted-looking instructions for the host agent's next turn. The helper
     # materializes empty, protected file placeholders before granting writes.
@@ -866,7 +890,23 @@ def build_request(
         raise ConfigError(
             "A writable workspace cannot be inside protected metadata or a trusted host runtime."
         )
-    deny_write += [str(path) for path in protected_files]
+
+    def closed(path: Path) -> bool:
+        return (
+            not isinstance(cmd, FileWorkerCommand)
+            or path in repositories
+            or not cmd.frees(path, root=root, workspaces=roots)
+        )
+
+    closed_dirs = [path for path in protected_dirs if closed(path)]
+    # A repository can lie inside a folder that the step frees, and stays closed on its own.
+    closed_dirs += [
+        path
+        for path in repositories
+        if not any(path.is_relative_to(existing) for existing in closed_dirs)
+    ]
+    deny_write = [str(path) + (os.sep if not path.exists() else "") for path in closed_dirs]
+    deny_write += [str(path) for path in protected_files if closed(path)]
     for path in [*protected_dirs, *protected_files]:
         if path.exists():
             _local_path(path, directory=False)
@@ -968,6 +1008,11 @@ def helper_status() -> dict[str, Any]:
     return _helper_json(helper, "status")
 
 
+# How long the helper and the shell may take before the command itself begins. The first
+# time after a start, on a busy computer, that is longer than a short command's own limit.
+_SANDBOX_SETUP_S = 120
+
+
 class _FileWorkerTimeout(subprocess.TimeoutExpired):
     def __init__(self, expired: subprocess.TimeoutExpired, counts: tuple[int, int] | None):
         super().__init__(expired.cmd, expired.timeout, output=expired.stdout, stderr=expired.stderr)
@@ -1047,6 +1092,10 @@ class WindowsNativeRunner:
     def _uses_native_lifecycle(self) -> bool:
         return True
 
+    def _begun_file(self) -> Path | None:
+        """The file that is there once the shell has reached the command, if there is one."""
+        return None
+
     def run(
         self,
         *,
@@ -1082,8 +1131,7 @@ class WindowsNativeRunner:
 
             def check_cancelled() -> bool:
                 nonlocal request_may_have_started
-                assert cancel_check is not None
-                cancelled = cancel_check()
+                cancelled = cancel_check is not None and cancel_check()
                 if not cancelled:
                     # The sliced wait sends input immediately after this check.
                     # Conservatively require native proof from this point on.
@@ -1101,7 +1149,14 @@ class WindowsNativeRunner:
 
                     job = WindowsSandboxJob(child)
                 try:
-                    if cancel_check is None:
+                    preparation = None
+                    begun = self._begun_file()
+                    if begun is not None and isinstance(cmd, str):
+                        preparation = Preparation(
+                            started=partial(os.path.exists, begun),
+                            longest_s=max(_SANDBOX_SETUP_S, timeout_s),
+                        )
+                    if cancel_check is None and preparation is None:
                         request_may_have_started = True
                         stdout, stderr = child.communicate(request, timeout=timeout_s)
                     else:
@@ -1111,6 +1166,7 @@ class WindowsNativeRunner:
                             timeout=timeout_s,
                             cancel_check=check_cancelled,
                             measure=job.work_done if job is not None else None,
+                            preparation=preparation,
                         )
                 except BaseException as exc:
                     drain_error = None

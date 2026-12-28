@@ -122,12 +122,10 @@ class _Text:
         self.supported = supported
 
     def runs(self, text: str, bold: bool) -> list[tuple[str, str]]:
-        from .__main__ import _SHAPING_RANGES, _fallback_fonts, _font_runs
+        from .__main__ import _SHAPING_RANGES, ShapingError, _fallback_fonts, _font_runs
 
         if any(start <= ord(c) <= end for c in text for start, end in _SHAPING_RANGES):
-            raise ValueError(
-                "This text requires complex-script shaping. Use a renderer with shaping support."
-            )
+            raise ShapingError
         body = self.bold if bold else self.regular
         fallbacks = _fallback_fonts(text, self.supported)
         return [(font or body, part) for font, part in _font_runs(text, self.supported, fallbacks)]

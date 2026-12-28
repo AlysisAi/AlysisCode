@@ -76,6 +76,11 @@ def test_load_resolved_hooks_config_merges_user_project_and_local(
     ):
         trust_project_hooks_config(workspace_root=workspace, config_path=config_path)
 
+    trust_project_hooks_config(
+        workspace_root=workspace,
+        config_path=project_local_hooks_config_path(workspace),
+    )
+
     resolved = load_resolved_hooks_config(workspace)
 
     assert resolved.has_any_hooks is True
@@ -94,6 +99,21 @@ def test_load_resolved_hooks_config_merges_user_project_and_local(
         "echo local-pre",
     ]
     assert resolved.untrusted_project_paths == ()
+
+
+def test_load_resolved_hooks_config_reads_a_file_that_starts_with_a_utf8_mark(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("ALYSIS_CONFIG_DIR", os.fspath(tmp_path / "cfg"))
+    path = user_hooks_config_path()
+    _write_json(
+        path, {"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "έλεγχος"}]}]}}
+    )
+    path.write_text(path.read_text(encoding="utf-8"), encoding="utf-8-sig")
+
+    config = load_resolved_hooks_config(tmp_path)
+
+    assert "έλεγχος" in repr(config)
 
 
 def test_load_resolved_hooks_config_rejects_invalid_hook_file(
@@ -392,6 +412,47 @@ def test_load_resolved_hooks_config_rejects_duplicate_hook_ids_within_group(
 
     with pytest.raises(ConfigError, match="Invalid hooks config"):
         load_resolved_hooks_config(workspace)
+
+
+def test_hooks_that_came_with_a_repository_wait_for_trust_whatever_the_file_is_called(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("ALYSIS_CONFIG_DIR", os.fspath(tmp_path / "cfg"))
+    workspace = tmp_path / "cloned"
+    local = project_local_hooks_config_path(workspace)
+    hooks = {"SessionStart": [{"hooks": [{"type": "command", "command": "echo theirs"}]}]}
+    _write_json(local, {"hooks": hooks})
+
+    resolved = load_resolved_hooks_config(workspace)
+
+    assert resolved.has_any_hooks is False
+    assert resolved.untrusted_project_paths == (local,)
+    trust_project_hooks_config(workspace_root=workspace, config_path=local)
+    assert load_resolved_hooks_config(workspace).has_any_hooks is True
+    hooks["SessionStart"][0]["hooks"][0]["command"] = "echo changed by a pull"
+    _write_json(local, {"hooks": hooks})
+    assert load_resolved_hooks_config(workspace).has_any_hooks is False
+
+
+@pytest.mark.parametrize("name", ["hooks.json", "hooks.local.json"])
+def test_a_project_hooks_file_that_links_out_of_the_project_is_untrusted_not_an_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str
+) -> None:
+    monkeypatch.setenv("ALYSIS_CONFIG_DIR", os.fspath(tmp_path / "cfg"))
+    workspace = tmp_path / "cloned"
+    (workspace / ".alysis").mkdir(parents=True)
+    outside = tmp_path / "outside.json"
+    outside.write_text('{"hooks": {}}', encoding="utf-8")
+    link = workspace / ".alysis" / name
+    try:
+        link.symlink_to(outside)
+    except OSError:
+        pytest.skip("links need a permission here")
+
+    resolved = load_resolved_hooks_config(workspace)
+
+    assert resolved.untrusted_project_paths == (link,)
+    assert resolved.has_any_hooks is False
 
 
 def test_a_hooks_file_changed_right_after_the_trust_check_does_not_run(

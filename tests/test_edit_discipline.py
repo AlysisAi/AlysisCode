@@ -1,15 +1,5 @@
 """Tests for edit discipline: rewrite guard, thrash guard, scratch report.
 
-Runnable two ways:
-
-    python3 tests/test_edit_discipline.py     # standalone, stdlib only
-    pytest tests/test_edit_discipline.py
-
-The module under test is loaded directly from its file path so that importing
-it never executes ``alysis_code/__init__`` or any of the package's
-dependency-heavy import chain. That keeps these tests runnable in a bare
-interpreter with no third-party packages installed.
-
 The fixtures are shaped after the two production failures this PR exists for:
 the Terminal-Bench ``filter-js-from-html`` rewrite (semantically right, byte
 wrong) and the ``gcode-to-text`` thrash (45 actions, 52 scratch files, no
@@ -18,28 +8,9 @@ answer).
 
 from __future__ import annotations
 
-import importlib.util
-import sys
 import unittest
-from pathlib import Path
 
-_MODULE_PATH = Path(__file__).resolve().parent.parent / "src" / "alysis_code" / "edit_discipline.py"
-
-
-def _load_module():
-    spec = importlib.util.spec_from_file_location("_edit_discipline", _MODULE_PATH)
-    if spec is None or spec.loader is None:  # pragma: no cover - defensive
-        raise RuntimeError(f"cannot load {_MODULE_PATH}")
-    module = importlib.util.module_from_spec(spec)
-    # Registered before execution because the module defines dataclasses, and
-    # ``dataclasses`` resolves annotations via ``sys.modules[cls.__module__]``.
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-ed = _load_module()
-
+from alysis_code import edit_discipline as ed
 
 # The filter-js-from-html shape: the agent's output is the same document, but
 # re-serialized. Indentation stripped, attributes reordered, `<br>` written as

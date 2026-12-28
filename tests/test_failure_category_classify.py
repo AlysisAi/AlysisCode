@@ -148,6 +148,12 @@ def test_extract_status_code_walks_exception_chain() -> None:
         "LLM error 400: context_size_limit_exceeded",
         "LLM error 400: context_token_limit_exceeded",
         "LLM error 400: max_context_tokens_exceeded",
+        "LLM error 400: Please reduce the length of the messages or completion.",
+        'LLM error 413: {"type":"error","error":{"type":"request_too_large","message":'
+        '"Request exceeds the maximum size"}}',
+        "LLM error 413: <html><title>413 Request Entity Too Large</title></html>",
+        "LLM error 413: Request too large for this model on tokens per minute (TPM): Limit 6000, "
+        "Requested 7012, please reduce your message size and try again.",
         pytest.param(
             "LLM error 400: prompt is too long. " + "παράθεση " * 900,
             id="quotes-a-long-text",

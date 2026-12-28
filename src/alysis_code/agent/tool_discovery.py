@@ -36,6 +36,13 @@ def model_visible(tool: Any) -> bool:
     return not metadata.get("deferred_schema") or bool(metadata.get("schema_loaded"))
 
 
+def offer_tool(tools: dict[str, Any], name: str) -> None:
+    """Show the model a tool that a result tells it to use next, as if it had searched for it."""
+    tool, search = tools.get(name), tools.get("tool_search")
+    if tool is not None and search is not None and not model_visible(tool):
+        search.run({"names": [name]})
+
+
 def discovery_scope(client: Any, *, mode: str, yes: bool) -> tuple[str, str, bool] | None:
     fingerprint = getattr(getattr(client, "route_identity", None), "fingerprint", "")
     return (fingerprint, mode, yes) if fingerprint else None
@@ -409,8 +416,8 @@ def _deferred_note(up_front: list[dict[str, Any]]) -> str:
     )
 
 
-def _owl_catalog_note(connected: dict[str, Any]) -> str:
-    """Keep optional names visible without repeating descriptions and schemas."""
+def _owl_catalog_names(connected: dict[str, Any]) -> list[str]:
+    """The optional tools an owl sees by name, without their descriptions and schemas."""
     from .owl_team import TEAM_ACTIONS
 
     team_tools = {name.removeprefix("mcp__agents__") for name in TEAM_ACTIONS}
@@ -431,7 +438,7 @@ def _owl_catalog_note(connected: dict[str, Any]) -> str:
         if remaining < 0:
             break
         names.append(name)
-    return " Optional names include " + ", ".join(names) + "." if names else ""
+    return names
 
 
 def install_session_tool_discovery(
@@ -525,6 +532,9 @@ def install_tool_discovery(
     # Host priorities apply only to already registered built-ins. Count them before fitting
     # connected tools so adding a priority cannot spend another slot in the provider's limit.
     eager_builtins = _EAGER_BUILTIN_TOOLS | eager_builtin_tool_names
+    if compact_owl_catalog:
+        # A project's own checks: tool_search has it for the rare owl that works on code.
+        eager_builtins -= {"verify_run"}
     # The session's own tools that go with every request, and tool_search itself.
     other_tools = 1 + sum(
         1
@@ -611,14 +621,19 @@ def install_tool_discovery(
         if names:
             matches = [name for name in dict.fromkeys(names) if name in connected]
         else:
-            matches = _rank(query, connected, owl=compact_owl_catalog)
+            offered_now = _offered(current, connected)
+            # A query that says the exact name of a tool it has asks for that one alone.
+            exact = any(
+                (_owl_host_name(tools, word) if compact_owl_catalog else word) in offered_now
+                for word in query.split()
+            )
+            matches = [] if exact else _rank(query, connected, owl=compact_owl_catalog)
             # The tools it already has whose own names the query's words name, as for exact
             # names above: told only of others, a model concludes what it asked for can't be done.
-            have = _offered(current, connected)
-            available = _named_by(query, have, owl=compact_owl_catalog)[:limit]
-            if compact_owl_catalog and query.strip():
+            available = _named_by(query, offered_now, owl=compact_owl_catalog)[:limit]
+            if compact_owl_catalog and query.strip() and not exact:
                 # An owl also hears of the few whose descriptions fit best.
-                available += _fitting(query, have, available)
+                available += _fitting(query, offered_now, available)
         selected = matches[offset : offset + limit]
         changed = False
         unloaded: list[str] = []
@@ -672,9 +687,10 @@ def install_tool_discovery(
         }
         if available:
             result["already_available"] = [_summary(current[name]) for name in available]
-            result["guidance"] += (
-                " The tools under already_available were offered to you from the start:"
-                " call them directly, no search needed."
+            # Told first of results there are none of, a model searched for the same tools again.
+            result["guidance"] = (guidance + " " if selected else "") + (
+                "You already have the tools under already_available: call them directly on your "
+                "next step. Another search for them changes nothing."
             )
         # An owl looks for its files in many words and languages, few of which are in any tool's
         # description, and then says that it can't open them.
@@ -686,6 +702,9 @@ def install_tool_discovery(
             )
         return result
 
+    # As the only names to choose from, a model asks less often for tools it already has than with
+    # the same names in the description.
+    offered = _owl_catalog_names(connected) if compact_owl_catalog else []
     tools["tool_search"] = ToolDef(
         name="tool_search",
         description=(
@@ -701,7 +720,7 @@ def install_tool_discovery(
                 else ""
             )
             + _deferred_note(up_front)
-            + (_owl_catalog_note(connected) if compact_owl_catalog else "")
+            + (" names takes the ones not loaded yet; find others with query." if offered else "")
         ),
         parameters={
             "type": "object",
@@ -712,7 +731,7 @@ def install_tool_discovery(
                 },
                 "names": {
                     "type": "array",
-                    "items": {"type": "string"},
+                    "items": {"type": "string", **({"enum": offered} if offered else {})},
                     "maxItems": SEARCH_RESULT_MAX_TOOLS,
                 },
                 "offset": {"type": "integer", "minimum": 0},

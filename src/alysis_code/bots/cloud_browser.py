@@ -18,13 +18,19 @@ from uuid import uuid4
 
 from ..ide.managed_browser import (
     BrowserCancelledError,
+    BrowserDestinationTimeoutError,
+    BrowserDestinationUnresolvedError,
     BrowserDialogOpenError,
     BrowserDownloadRequiredError,
+    BrowserDownloadTooLargeError,
     BrowserError,
+    BrowserFieldValueError,
     BrowserInputUnconfirmedError,
     BrowserLimitError,
     BrowserNoDialogError,
+    BrowserNoDownloadError,
     BrowserNotFoundError,
+    BrowserPageCrashedError,
     BrowserPageUnavailableError,
     BrowserPageUnreachableError,
     BrowserPointInFrameError,
@@ -37,6 +43,7 @@ from ..ide.managed_browser import (
     BrowserTimeoutError,
     BrowserValidationError,
     BrowserWaitTimeoutError,
+    preflight_browser_start_url,
 )
 from .cloud_desktop import CloudDesktopFiles, worker_argv
 from .compute import transfer_chunks
@@ -116,17 +123,25 @@ OPERATIONS = (
     "file_chooser",
     "own_page_click",
 )
+# Declared by a browser whose download can take more than one request (cloud_browser_worker.py).
+DOWNLOAD_WAIT = "download_wait"
 ERRORS = {
     cls.__name__: cls
     for cls in (
         BrowserError,
         BrowserCancelledError,
+        BrowserDestinationTimeoutError,
+        BrowserDestinationUnresolvedError,
         BrowserDialogOpenError,
         BrowserDownloadRequiredError,
+        BrowserDownloadTooLargeError,
+        BrowserFieldValueError,
         BrowserInputUnconfirmedError,
         BrowserLimitError,
         BrowserNoDialogError,
+        BrowserNoDownloadError,
         BrowserNotFoundError,
+        BrowserPageCrashedError,
         BrowserPageUnavailableError,
         BrowserPageUnreachableError,
         BrowserPointInFrameError,
@@ -143,10 +158,21 @@ ERRORS = {
 }
 
 
+# A site whose name leads nowhere, in this host's words.
+_UNRESOLVED = {
+    BrowserDestinationUnresolvedError: (
+        "The website's address could not be found: no website has this name, or this computer "
+        "has no internet connection right now."
+    ),
+    BrowserDestinationTimeoutError: "Looking up the website's address took too long.",
+}
+
+
 def remote_error(reply: dict) -> BrowserError:
     """The typed browser error a computer reported, rebuilt from its reply.
 
-    Only the error's type and fixed details cross: never the guest's own message. A dialog's
+    Only the error's type and fixed details cross: never the guest's own message. A field's type
+    is one of HTML's own names, checked by the error itself. A dialog's
     type, message and frame address are the page's text (the guest bounds them), kept as page
     data, with the frame's id (checked again by the error itself); a network error is
     Chromium's identifier, validated again by the error itself."""
@@ -157,7 +183,14 @@ def remote_error(reply: dict) -> BrowserError:
 
 
 def _remote_error(reply: dict) -> BrowserError:
-    error = ERRORS.get(reply.get("error_type"), BrowserError)
+    # The class itself, when this host knows it: ``error_type`` is what the computer's own (maybe
+    # older) image knew to name.
+    named = [reply.get(key) for key in ("error_class", "error_type")]
+    error = next(
+        (ERRORS[name] for name in named if isinstance(name, str) and name in ERRORS), BrowserError
+    )
+    if error in _UNRESOLVED:
+        return error(_UNRESOLVED[error])
     if error is BrowserDialogOpenError:
         dialog = reply.get("dialog")
         dialog = dialog if isinstance(dialog, dict) else {}
@@ -167,6 +200,8 @@ def _remote_error(reply: dict) -> BrowserError:
             dialog.get("url"),
             dialog.get("frame_id"),
         )
+    if error is BrowserFieldValueError:
+        return BrowserFieldValueError(reply.get("field_type"))
     if error is BrowserPageUnreachableError:
         found = re.search(r"net::ERR_[A-Z0-9_]{1,64}", str(reply.get("error_detail") or ""))
         return BrowserPageUnreachableError(found.group(0) if found else None)
@@ -300,6 +335,23 @@ class RemoteBrowser:
 
         return invoke
 
+    def navigate(self, owner, sid, url, *, cancel=None, **options):
+        self._owned(owner, sid)
+        try:
+            return self._rpc("navigate", {"args": [url], "kwargs": options}, cancel)
+        except (BrowserSecurityError, BrowserValidationError) as exc:
+            if getattr(exc, "input_sent", False):
+                raise
+            # The computer's refusal crosses without its reason. What the address itself says is
+            # found again here, in this host's own words.
+            preflight_browser_start_url(url, self.executor.preview_urls)
+            if type(exc) is not BrowserSecurityError:
+                raise
+            raise BrowserSecurityError(
+                "This browser opens public websites only, and this address was refused: its name "
+                "may lead to a private or local network."
+            ) from None
+
     def status(self, owner, sid):
         self._owned(owner, sid)
         return SimpleNamespace(**self._rpc("status", {}))
@@ -345,9 +397,18 @@ class RemoteBrowser:
         self._owned(owner, sid)
         executor = self.executor._surface
         check = cancel or (lambda: False)
-        receipt = self._rpc(
-            "download", {"selector": selector, "max_bytes": max_bytes, "options": options}, check
+        wait = (
+            {"wait": True}
+            if DOWNLOAD_WAIT in getattr(self.executor, "browser_features", ())
+            else {}
         )
+        receipt = self._rpc(
+            "download",
+            {"selector": selector, "max_bytes": max_bytes, "options": options, **wait},
+            check,
+        )
+        while wait and set(receipt) == {"pending"}:
+            receipt = self._rpc(DOWNLOAD_WAIT, {"id": receipt["pending"]}, check)
         path = CloudDesktopFiles._path(executor, receipt["path"], "export-")
         size = receipt["bytes"]
         if type(size) is not int or not 0 <= size <= max_bytes:

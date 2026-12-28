@@ -11,14 +11,21 @@ import io
 import posixpath
 import re
 import tempfile
+import warnings
 import zipfile
 from collections.abc import Collection
+from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from lxml import etree as ET
 
 from alysis_code.office import renderer_path, sheets
+from alysis_code.office.macros import without_macros
 from alysis_code.office.rendering import _check_renderable, _convert
+
+if TYPE_CHECKING:
+    from alysis_code.office.formula_results import FormulaResults
 
 NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -122,6 +129,221 @@ def _write_parts(original: bytes, changed: dict[str, bytes], output: Path) -> No
             target.writestr(entry, changed.get(entry.filename, source.read(entry.filename)))
 
 
+def save_result(cell, result: Any) -> bool:
+    """Save a formula's result in its cell, and say whether the file format can hold it."""
+    if isinstance(result, bool):
+        kind, text = "b", str(int(result))
+    elif isinstance(result, str):
+        kind, text = "str", result
+        if _NOT_AS_TEXT.search(text):
+            return False
+    else:
+        whole = isinstance(result, float) and result.is_integer()
+        kind, text = None, repr(int(result) if whole else result)
+    _set_result(cell, kind, text)
+    return True
+
+
+# Characters XML can't hold, and the way a workbook writes them instead.
+_NOT_AS_TEXT = re.compile("[\x00-\x08\x0b-\x1f\ud800-\udfff\ufffe\uffff]|_x[0-9A-Fa-f]{4}_")
+
+
+def _set_result(cell, kind: str | None, text: str) -> None:
+    for old in cell.findall(f"{{{NS}}}v"):
+        cell.remove(old)
+    cell.attrib.pop("t", None)
+    if kind is not None:
+        cell.set("t", kind)
+    ET.SubElement(cell, f"{{{NS}}}v").text = text
+
+
+# Stands for a formula nobody can work out here, whatever its cell holds.
+_UNKNOWN = ("",)
+
+
+def _formula_results(
+    data: bytes, trees: dict[str, object], kept: dict[tuple[str, str], tuple[str | None, str]]
+) -> FormulaResults:
+    """The results of a workbook's formulas. Each sheet is read when one first needs it. ``kept``
+    are saved results that still hold."""
+    from openpyxl import load_workbook
+    from openpyxl.utils.cell import range_boundaries
+
+    from alysis_code.office.formula_results import FormulaResults
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # Features this reading does not need.
+        book = load_workbook(io.BytesIO(data), read_only=True, keep_links=False)
+    names = {name.casefold(): name for name in trees}
+    read: dict[str, tuple[dict, list, list, tuple[int, int]]] = {}
+
+    def sheet_of(sheet: str) -> tuple[dict, list, list, tuple[int, int]]:
+        if sheet in read:
+            return read[sheet]
+        name = names[sheet]
+        filled, growing = [], []
+        for formula in trees[name].iter(f"{{{NS}}}f"):
+            if formula.get("t", "normal") not in {"normal", "shared"}:
+                # The cells it fills hold its old results, and look like typed values.
+                bounds = range_boundaries(formula.get("ref") or formula.getparent().get("r"))
+                filled.append(bounds)
+                if formula.getparent().get("cm"):
+                    growing.append(bounds[:2])  # It fills as many cells as it then needs.
+        rows = book[name]
+        rows.reset_dimensions()
+        cells = {
+            (cell.row, cell.column): (
+                _saved(*kept[name, cell.coordinate])
+                if (name, cell.coordinate) in kept
+                else _held(cell)
+            )
+            for row in rows.iter_rows()
+            for cell in row
+            if cell.value is not None
+        }
+        used = zip(*cells, strict=True) if cells else ((1,), (1,))
+        last_row, last_column = map(max, used)
+        read[sheet] = cells, filled, growing, (last_row, last_column)
+        return read[sheet]
+
+    def value(sheet: str, row: int, column: int) -> Any:
+        if sheet not in names:  # Another workbook, or several sheets at once.
+            return _UNKNOWN
+        cells, filled, growing, _ = sheet_of(sheet)
+        if any(left <= column <= right and top <= row <= low for left, top, right, low in filled):
+            return _UNKNOWN
+        found = cells.get((row, column))
+        if found is None and any(left <= column and top <= row for left, top in growing):
+            return _UNKNOWN
+        return found
+
+    def last_cell(sheet: str) -> tuple[int, int]:
+        return sheet_of(sheet)[3] if sheet in names else (1, 1)
+
+    return FormulaResults(value, last_cell)
+
+
+def _saved(kind: str | None, text: str) -> Any:
+    if kind == "str":
+        return _UNKNOWN if _NOT_AS_TEXT.search(text) else text
+    if kind == "b":
+        return text == "1"
+    if kind not in (None, "n"):
+        return _UNKNOWN
+    number = float(text)
+    return int(number) if number.is_integer() else number
+
+
+def _held(cell) -> Any:
+    value = cell.value
+    if cell.data_type == "f":
+        return (value,) if isinstance(value, str) else _UNKNOWN
+    if cell.data_type == "e":
+        return _UNKNOWN
+    if isinstance(value, datetime) and value == datetime.combine(value.date(), datetime.min.time()):
+        return value.date()
+    return value
+
+
+def work_out(
+    source: Path, output: Path, *, made_from: Path | None = None, saved_here: bool = False
+) -> dict:
+    """Save the results of the formulas that FormulaResults is sure of, where no spreadsheet
+    program can calculate them. The others are left without one, and named under `missing`.
+    `made_from` is the workbook an edit started from, when `source` is the edited one: the
+    results it holds stay where no cell they rest on has changed. `saved_here`: see kept_results.
+    Whatever opens the workbook is asked to calculate it anew, as after any edit here."""
+    from openpyxl.utils.cell import coordinate_to_tuple
+
+    from alysis_code.office.kept_results import kept_results
+
+    original = sheets._snapshot(source)
+    with zipfile.ZipFile(io.BytesIO(original)) as archive:
+        originals = _worksheets(archive)
+        workbook = _xml(archive.read("xl/workbook.xml"))
+    trees = {name: tree for name, (_, tree) in originals.items()}
+    formulas = [
+        (name, cell)
+        for name, tree in trees.items()
+        for cell in tree.iter(f"{{{NS}}}c")
+        if cell.find(f"{{{NS}}}f") is not None
+    ]
+    results, kept = None, {}
+    if (
+        _counts_as_usual(workbook)
+        and len({name.casefold() for name in trees}) == len(trees)
+        and all(cell.get("r") for _, cell in formulas)  # A file may leave out where a cell is.
+    ):
+        results = _formula_results(original, trees, {})
+        unsure = {
+            (name, cell.get("r"))
+            for name, cell in formulas
+            if results.of(*(place := (name, *coordinate_to_tuple(cell.get("r"))))) is None
+            and not results.divides_by_zero(*place)
+        }
+        if unsure and made_from is not None:
+            before = kept_results(sheets._snapshot(made_from), original, saved_here=saved_here)
+            kept = {place: before[place] for place in unsure & before.keys()}
+        if kept:
+            results = _formula_results(original, trees, kept)  # Others can rest on them.
+    changed, missing, errors, values = set(), [], [], []
+    for name, cell in formulas:
+        reference = cell.get("r")
+        place = (name, *coordinate_to_tuple(reference)) if results else None
+        old = kept.get((name, reference))
+        result = results.of(*place) if results and old is None else None
+        if old is not None:
+            _set_result(cell, *old)
+        elif result is not None and save_result(cell, result):
+            pass
+        elif results and results.divides_by_zero(*place):
+            _set_result(cell, "e", "#DIV/0!")
+        else:
+            missing.append(f"{name}!{reference}" if reference else name)
+            continue
+        changed.add(name)
+        shown = cell.find(f"{{{NS}}}v").text or ""
+        record = {
+            "sheet": name,
+            "cell": reference,
+            "type": cell.get("t", "n"),
+            # A spreadsheet program shows no more digits either.
+            "value": f"{result:.15g}" if type(result) is float else shown,
+        }
+        if record["type"] == "e":
+            errors.append(record)
+        if len(values) < sheets.MAX_PREVIEW_CELLS:
+            values.append(record)
+    parts = {
+        originals[name][0]: ET.tostring(trees[name], xml_declaration=True, encoding="UTF-8")
+        for name in changed
+    }
+    _write_parts(original, parts, output)
+    return {
+        "state": "failed" if errors else "unavailable" if missing else "passed",
+        "engine": "Alysis",
+        "basis": "Worked out from the cells of the workbook, without a spreadsheet program. "
+        "Results counted under kept_from_source were saved in the source, and no cell they rest "
+        "on changed.",
+        "formula_count": len(formulas),
+        "error_count": len(errors),
+        "errors": errors[: sheets.MAX_PREVIEW_CELLS],
+        "results": values,
+        "results_truncated": len(formulas) - len(missing) > len(values),
+        "missing": missing,
+        **({"kept_from_source": len(kept)} if kept else {}),
+    }
+
+
+def _counts_as_usual(workbook) -> bool:
+    """Whether the workbook counts days from 1900 and with all digits, as FormulaResults does."""
+    properties = workbook.find(f"{{{NS}}}workbookPr")
+    settings = workbook.find(f"{{{NS}}}calcPr")
+    return (properties is None or properties.get("date1904", "0") in {"0", "false"}) and (
+        settings is None or settings.get("fullPrecision", "1") in {"1", "true"}
+    )
+
+
 class UnknownToCalculator(ValueError):
     """The calculator doesn't know something in a formula that worked where the file was made.
     `errors` are the other cells that showed an error here."""
@@ -146,7 +368,9 @@ def recalculate(
     # only ordinary cell-result caches are replaced. Print titles, custom
     # properties and formatting must not prevent a fresh calculation.
     sheets._package(original)
-    _check_renderable(source)
+    # The calculator gets the workbook without its macros; the result keeps them.
+    plain = without_macros(original)
+    _check_renderable(io.BytesIO(plain))
     with zipfile.ZipFile(io.BytesIO(original)) as archive:
         originals = _worksheets(archive)
         local = _names(archive)
@@ -161,7 +385,7 @@ def recalculate(
     with tempfile.TemporaryDirectory(prefix=".alysis-office-calc-", dir=root) as temporary:
         stage = Path(temporary)
         calculation_input = stage / "input.xlsx"
-        _write_parts(original, cleared, calculation_input)
+        _write_parts(plain, cleared, calculation_input)
         converted = stage / "converted"
         converted.mkdir()
         _convert(

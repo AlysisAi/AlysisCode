@@ -42,7 +42,8 @@ def build_plugin_activation_index(repo_root: Path) -> PluginActivationIndex:
     own_slugs, own_skills = _claims(load_global_state())
     try:
         workspace_slugs, workspace_skills = _claims(load_project_state(repo_root))
-    except RuntimeError:
+    except (RuntimeError, ValueError):
+        # The project's file can't be read or isn't in the expected form; the person's own counts.
         workspace_slugs, workspace_skills = {}, {}
     return PluginActivationIndex(
         slug_to_plugin_id=own_slugs,

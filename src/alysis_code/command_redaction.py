@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import re
+from bisect import bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
@@ -33,7 +34,11 @@ COMMAND_APPROVAL_KINDS = frozenset(
 _MARK = re.compile(
     r"<redacted(?:-private-key)?>|\[redacted\]|«redacted:[^»\s|<>()&;`$\\'\"{}]{0,200}»"
 )
-_ACCOUNT = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s]*@")
+# An address with a name or password in it: a scheme from a word's start, "://", and on to the last
+# "@" before the next "/" or blank. See ``_accounts``.
+_SCHEME_SIGN = re.compile(r"(?i)[a-z0-9+.-]")
+_SCHEME_START = re.compile(r"(?i)\b[a-z]")
+_ACCOUNT_REST = re.compile(r"[^/\s]*@")
 _HERE_DOCUMENT = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\?([^\s'\"|<>()&;`$]+))")
 _HERE_STRING = re.compile(r"@(['\"])[ \t]*\r?\n")
 _SINGLE = {"posix": "'", "windows": "'‘’‚‛"}
@@ -105,6 +110,20 @@ def _shape(text: str, shell: CommandShell) -> _Shape:
         for here in range(at, min(at + count, size)):
             shape.depth[here], shape.ends[here], shape.quoted[here] = depth, ends, quoted
         at += count
+
+    # Where the last "${" and the last "}" before the reading stand, read once as the reading moves
+    # on: looking back from each "}" read a long command again for each of its braces.
+    seen, last_open, last_close = 0, -1, -1
+
+    def in_braces() -> bool:
+        nonlocal seen, last_open, last_close
+        for here in range(seen, at):
+            if text[here] == "}":
+                last_close = here
+            elif text.startswith("${", here):
+                last_open = here
+        seen = at
+        return last_open > last_close
 
     while at < size:
         char, state = text[at], open_[-1]
@@ -189,7 +208,7 @@ def _shape(text: str, shell: CommandShell) -> _Shape:
             # The braces of a variable belong to the word.
             put(2)
             continue
-        if char == "}" and windows and text.rfind("${", 0, at) > text.rfind("}", 0, at):
+        if char == "}" and windows and in_braces():
             put(1)
             continue
         if not windows and text.startswith("<<", at) and not text.startswith("<<<", at):
@@ -263,10 +282,8 @@ def hide_in_command(
     # What a value that ends with its word already hides: a name of a secret in there adds nothing.
     in_value = [False] * len(text)
     # Where the name and password in each address end: the place it leads to isn't one of them.
-    accounts = [
-        (match.end(1), match.end(1) + match[0].rindex("@") - len(match[1]))
-        for match in _ACCOUNT.finditer(text)
-    ]
+    accounts = _accounts(text)
+    account_starts = [first for first, _ in accounts]
     code = _read_as_code(text) if shell == "windows" else frozenset()
     for secret in patterns:
         at = 0
@@ -285,7 +302,10 @@ def hide_in_command(
                 unclear = unclear or apart
                 continue
             if secret.open:
-                end = next((last for first, last in accounts if first <= start < last), len(text))
+                # Addresses don't overlap: the one that begins last before the value is the only one
+                # it can stand in.
+                index = bisect_right(account_starts, start) - 1
+                end = accounts[index][1] if index >= 0 and start < accounts[index][1] else len(text)
             spans = _word(text, shape, start, end, open_=secret.open)
             if all(_QUOTES.fullmatch(text, first, last) for first, last in spans):
                 continue  # Nothing, or only what runs in there.
@@ -314,6 +334,29 @@ def hide_in_command(
             shown.append(mark)
     result = "".join(shown)
     return HiddenCommand(result, hidden=result != original, unclear=unclear)
+
+
+def _accounts(text: str) -> list[tuple[int, int]]:
+    """Where the name and password stand in each address: from after its "://" to its last "@".
+
+    A scheme ends right before "://", so each "://" is read once: back over the signs a scheme can
+    have, for the first place where one can begin. A later place in the same run ends in the same
+    "://", so it can't make an address where that one didn't. Trying each place in the text, each
+    reading to the end of its run, took time that grew with the square of a long word's length.
+    The addresses are the ones ``(?i)\\b([a-z][a-z0-9+.-]*://)[^/\\s]*@`` finds, in turn."""
+    found: list[tuple[int, int]] = []
+    after = 0  # Where the last address ended: the next one begins after it.
+    at = text.find("://")
+    while at >= 0:
+        run = at
+        while run > after and _SCHEME_SIGN.match(text, run - 1):
+            run -= 1
+        if any(_SCHEME_START.match(text, here) for here in range(run, at)):
+            if rest := _ACCOUNT_REST.match(text, at + 3):
+                found.append((at + 3, rest.end() - 1))
+                after = rest.end()
+        at = text.find("://", max(at + 1, after))
+    return found
 
 
 def _read_as_code(text: str) -> frozenset[int]:

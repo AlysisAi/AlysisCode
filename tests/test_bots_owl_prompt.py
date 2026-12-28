@@ -266,11 +266,12 @@ def test_every_owl_request_carries_the_cache_marker(tmp_path, text):
     assert len(sent) == 2
     guidance = [payload["system"][0] for payload in sent]
     # The standing guidance is a system block of its own with a cache marker, the same bytes
-    # in both turns; the task's own state follows in later blocks.
+    # in both turns; the task's own state follows later.
     assert guidance[0] == guidance[1]
     assert guidance[0]["cache_control"] == {"type": "ephemeral"}
     assert guidance[0]["text"].startswith("## Who you are")
     assert owl_prompt.TASK_STATE_HEADING not in guidance[0]["text"]
     for payload in sent:
-        assert payload["system"][1]["text"].startswith(owl_prompt.TASK_STATE_HEADING.strip())
+        later = json.dumps([payload["system"][1:], payload["messages"]], ensure_ascii=False)
+        assert owl_prompt.TASK_STATE_HEADING.strip() in later
         assert text in json.dumps(payload["messages"], ensure_ascii=False)

@@ -35,6 +35,7 @@ from .compute import (
 from .computer import ComputerLocks
 from .computer_context import opening_task
 from .desktop_linux import (
+    HUMAN_KEYS,
     ComputerActionUncertain,
     ComputerReplyTooLarge,
     DesktopCapacityBusy,
@@ -85,6 +86,10 @@ OUTPUT_MARGIN = 4096
 # The largest reply read in parts: twice the bridge's own wire allowance (cloud_desktop_worker).
 MAX_KEPT_REPLY = 8 * 1024 * 1024
 PART_ATTEMPTS = 3
+# While a person who took control uses the computer, a command that runs on is looked at this often
+# (_wait_beside_person); a person who pauses this long between gestures is not waiting for it.
+PERSON_TURN_SECONDS = 0.25
+PERSON_SECONDS = 3
 
 
 def worker_argv(mode, session, *args, output_bytes=None):
@@ -202,6 +207,25 @@ class ComputerReadUnconfirmed(DesktopError):
     the computer keeps working and the reader may look again or ask for less."""
 
 
+def left_out(receipt):
+    """What the computer could not save with its workspace (workspace_archive.save_workspace): how
+    many entries and a few of their names, or None when it saved everything or did not say."""
+    value = receipt.get("left_out") if isinstance(receipt, dict) else None
+    if not isinstance(value, dict) or type(value.get("count")) is not int or value["count"] < 1:
+        return None
+    names = value.get("names")
+    names = names if isinstance(names, list) else []
+    return {
+        "count": value["count"],
+        "names": [name[:200] for name in names[:5] if isinstance(name, str)],
+    }
+
+
+class _MemoryGone(DesktopError):
+    """A computer that slept with its memory woke without its dispatcher: every program that was
+    open on it is gone, and nothing on it can answer again."""
+
+
 class _UnmatchedReceipt(ValueError):
     """The guest command ended, but without this request's complete receipt."""
 
@@ -250,6 +274,21 @@ print(json.dumps({{
 }}))
 """
 PROBE_SECONDS = 10
+# Packs the workspace of a computer whose dispatcher is gone, as the dispatcher itself would have:
+# its files are still on its disk, newer than the copy kept when it last went to sleep. An image
+# from before ``save_workspace`` can only pack a workspace without anything an archive can't hold.
+RESCUE_WORKSPACE = (
+    "import json, os, sys, uuid\n"
+    "if os.geteuid() == 0:\n"
+    "    os.setgroups([]); os.setgid(1000); os.setuid(1000)\n"
+    f"sys.path.insert(0, {SOURCE_ROOT!r})\n"
+    "from alysis_code.bots.cloud_desktop_worker import root_for\n"
+    "from alysis_code.bots import workspace_archive\n"
+    'save = getattr(workspace_archive, "save_workspace", workspace_archive.pack_workspace)\n'
+    "root = root_for(sys.argv[1])\n"
+    'target = root / ("export-" + uuid.uuid4().hex)\n'
+    'print(json.dumps({**save(root / "workspace", target), "path": str(target)}))\n'
+)
 
 
 def _size(value):
@@ -366,6 +405,10 @@ class CloudDesktopFactory:
         # idle expiry, so an approved click still finds it. Cloud computers close (billing).
         self.retain_browser_while_waiting = retain_browser_while_waiting
         self.lifecycle = lambda bot_id, phase: None
+        # Whether an owl's files are also kept when its computer ends without finishing its work
+        # (a step was stopped, its browser or a reply failed). A task store decides by the
+        # task's outcome instead; a host whose computer serves many conversations keeps them.
+        self.keeps_unfinished = lambda bot_id: False
         # The phase each task opening a computer was last told (PHASE_EVENT), until it is ready.
         self._told = {}
         from .browser_state import BrowserStates
@@ -851,7 +894,7 @@ class CloudSurface:
         # The viewer captures the shared computer's active display. Human input
         # must follow that display even when its manager was bound to the other
         # surface. Agent operations select their own display in _request.
-        with computer._lock:
+        with computer._person_acts(), computer._lock:
             if isinstance(event, dict) and event.get("kind") == "surface":
                 if self._unified_desktop:
                     raise DesktopError("This computer has one desktop. Open apps from its dock.")
@@ -908,10 +951,15 @@ class CloudDesktop:
         self._completed = True
         self.workspace_persistent = factory.persist_workspace
         self.workspace_reopened = False
+        # What the save this computer's workspace was reopened from had to leave out, if anything.
+        self.workspace_left_out = None
         self.memory_reopened = False
         self._resume_surface = None
         self._store = factory.store
         self._lifecycle = factory.lifecycle
+        self._keeps_unfinished = factory.keeps_unfinished
+        self._files_settled = False  # its files are saved, or were tried to be, as it ends
+        self._answers = True  # its dispatcher has answered every request so far
         self._objects = getattr(self._store, "objects", None)
         self._remote_snapshot = None
         self._account = factory.owner
@@ -930,6 +978,11 @@ class CloudDesktop:
         self.desktop_features = frozenset()
         self._unified_desktop = True
         self._lock = threading.RLock()
+        # The person's hands on it now: how many of their gestures wait or run, and when the last
+        # one ended (_person_acts, _wait_beside_person).
+        self._gestures = 0
+        self._last_gesture = float("-inf")
+        self._gestures_lock = threading.Lock()
         self._stop = threading.Event()
         self._keepalive_thread = None
         self._view_lock = threading.Lock()
@@ -967,6 +1020,7 @@ class CloudDesktop:
             self._shared_ledger = AllocationLedger(self._store, self._account)
         self._record = Path(self._lease.name) / "allocation.json"
         self._snapshot = Path(self._lease.name) / "workspace.tar"
+        self._left_out = Path(self._lease.name) / "left-out.json"
         self._candidate = Path(self._lease.name) / "candidate.tar"
         self._candidate_record = Path(self._lease.name) / "candidate.json"
         # The paused task's own candidate, when that same task is now resuming.
@@ -1001,9 +1055,17 @@ class CloudDesktop:
                         asleep = False
                 if asleep:
                     self._retained_memory = True
-                    self._resume_memory(factory, previous, cancel)
-                    self._opened = True
-                    return
+                    try:
+                        self._resume_memory(factory, previous, cancel)
+                    except _MemoryGone as gone:
+                        # Nothing of its memory is left to keep: the owl starts again from its
+                        # files, instead of a computer that could never answer it again.
+                        diagnostics.record("computer_memory_gone", gone)
+                        self._replace_without_memory()
+                        previous = {**previous, "state": "deleted"}
+                    else:
+                        self._opened = True
+                        return
                 if previous["state"] != "deleted":
                     self.identity = ComputerIdentity(
                         factory.owner, bot_id, previous["allocation_id"]
@@ -1171,6 +1233,8 @@ class CloudDesktop:
             ),
             timeout=30,
         )
+        if receipt.exit_code != 0 and self._kept and self._probe_guest().get("guest_bridges") == 0:
+            raise _MemoryGone("The computer woke without anything that was open on it.")
         reply = json.loads(receipt.stdout)
         restored = reply.get("result", {})
         surface = restored.get("surface")
@@ -1193,6 +1257,63 @@ class CloudDesktop:
         )
         self._keepalive_thread.start()
         self._retained_memory = False
+
+    def _rescue_files(self):
+        """Keep what is on this computer's disk, without its dispatcher. Files that can't be read
+        leave the last copy in place."""
+        try:
+            receipt = self.provider.run(
+                self.ref,
+                [PYTHON, "-I", "-c", RESCUE_WORKSPACE, self.identity.allocation_id],
+                timeout=REQUEST_SECONDS,
+            )
+            if receipt.exit_code != 0:
+                raise DesktopError("The computer's files could not be packed.")
+            self._keep_copy(json.loads(receipt.stdout))
+        except (ComputeError, DesktopError, OSError, ValueError, TypeError, KeyError) as exc:
+            diagnostics.record("workspace_copy_not_kept", exc)
+
+    def _keep_unfinished(self):
+        """This computer ends without finishing its work: keep its files, and its browser's
+        sign-ins when it can still hand them over, for the owl's next one (keeps_unfinished)."""
+        if (
+            self._files_settled
+            or not self._opened
+            or self._closed
+            or self.ref is None
+            or not self.workspace_persistent
+            or self._objects is not None
+            or not self._keeps_unfinished(self.owner)
+        ):
+            return
+        # Once: a request below that fails ends this computer itself.
+        self._files_settled = True
+        try:
+            if self.provider.status(self.ref).state != "running":
+                return
+        except ComputeError as exc:
+            diagnostics.record("workspace_copy_not_kept", exc)
+            return
+        self._rescue_files()
+        if self._answers and self._browser_started and self._browser_states is not None:
+            try:
+                data = self._browser_snapshot(lambda: False)
+                if data is not None:
+                    self._stage_browser_state(data, lambda: False)
+            except Exception as exc:
+                self._browser_state_unsaved(exc)
+
+    def _replace_without_memory(self):
+        """Take what is on the disk of a computer that lost its memory, and delete it, so that a
+        fresh one starts from its files."""
+        self._rescue_files()
+        self._retire()
+        self._retained_memory = self._wake_marked = False
+        self._browser_started = self._browser_declared = False
+        self.browser_features = frozenset()
+        self._unified_desktop = True
+        self._task_id = None
+        self.ref = self.identity = None
 
     def _return_to_sleep(self, failure):
         """A wake-up that did not finish leaves the computer asleep, not "resuming".
@@ -1445,7 +1566,7 @@ class CloudDesktop:
                 self._resume_source = source
                 return
             if source == self._candidate:
-                os.replace(self._candidate, self._snapshot)
+                self._publish_snapshot(self._candidate, record)
         elif task["status"] in {"failed", "cancelled", "interrupted"}:
             self._candidate.unlink(missing_ok=True)
         else:
@@ -1812,6 +1933,7 @@ class CloudDesktop:
                         fatal=bool(reply.get("fatal")),
                     )
                     if reply.get("fatal"):
+                        self._answers = False
                         self._lifecycle(self.owner, "failed")
                         self.close()
                     if operation.startswith("browser_"):
@@ -1865,6 +1987,7 @@ class CloudDesktop:
                         "nothing, so the computer and its pages are as they were. A smaller read (a page's "
                         "text, or a part of it) has a smaller answer."
                     ) from None
+                self._answers = False
                 self._lifecycle(self.owner, "failed")
                 self.close()
                 raise ComputerActionUncertain(
@@ -1935,8 +2058,39 @@ class CloudDesktop:
             raise mismatch
         return data.decode("utf-8")
 
+    @contextmanager
+    def _person_acts(self):
+        """One of the person's gestures, from before it waits for its turn."""
+        with self._gestures_lock:
+            self._gestures += 1
+        try:
+            yield
+        finally:
+            with self._gestures_lock:
+                self._gestures -= 1
+                self._last_gesture = time.monotonic()
+
+    def _wait_beside_person(self, arguments):
+        """The next look at a command that runs on. Each look holds the computer while it waits,
+        so for a person who took control meanwhile every gesture would wait for one, as long as
+        the command runs: while they use the computer, wait here, with it free, and only look."""
+        with self._gestures_lock:
+            using = self._gestures or time.monotonic() - self._last_gesture < PERSON_SECONDS
+        if not using:
+            return arguments
+        self._stop.wait(PERSON_TURN_SECONDS)
+        return {**arguments, "wait": 0}
+
     def human_input(self, event, *, surface="desktop"):
         with self._lock:
+            if HUMAN_KEYS not in self.browser_features | self.desktop_features:
+                # An older image takes a click or the wheel alone, and one press at a time.
+                if event.get("kind") in {"pointer", "scroll"}:
+                    event = {key: value for key, value in event.items() if key != "keys"}
+                elif event.get("kind") == "presses":
+                    for keys in event["presses"]:
+                        done = self.human_input({"kind": "key", "keys": keys}, surface=surface)
+                    return done
             if self._input_key is None:
                 receipt = self._request("human_input_key", {}, cancel=lambda: False)
                 self._input_key = receipt.get("public_key")
@@ -2009,6 +2163,8 @@ class CloudDesktop:
             "read_clipboard",
         }:
             raise ValueError("Unsupported remote computer action.")
+        if operation == "command_wait":
+            arguments = self._wait_beside_person(arguments)
         return self._request(operation, arguments, cancel=cancel)
 
     def rfb(self, args):
@@ -2156,6 +2312,18 @@ class CloudDesktop:
             )
         self._request("workspace_restore", {"transfer_id": prepared["transfer_id"]}, cancel=cancel)
         self.workspace_reopened = True
+        if self._left_out.exists():
+            self.workspace_left_out = left_out(json.loads(self._left_out.read_text()))
+
+    def _publish_snapshot(self, saved, receipt):
+        """``saved`` is the owl's last saved workspace now, with what it had to leave out."""
+        missing = left_out(receipt)
+        if missing is None:
+            self._left_out.unlink(missing_ok=True)
+        else:
+            self._left_out.write_text(json.dumps({"left_out": missing}))
+        os.replace(saved, self._snapshot)
+        sync_directory(self._snapshot.parent)
 
     def checkpoint(self, session):
         """Commit saved human work before the paused task can execute again.
@@ -2263,6 +2431,7 @@ class CloudDesktop:
                             raise DesktopError("Workspace snapshot integrity check failed.")
                         stream.flush()
                         os.fsync(stream.fileno())
+                self._files_settled = True
                 # Delete the disposable machine BEFORE publishing a replacement.
                 # A cleanup failure must not claim successful durable completion.
                 self._retire()
@@ -2311,7 +2480,12 @@ class CloudDesktop:
                 candidate_record = self._candidate_record.with_suffix(".pending")
                 with candidate_record.open("w") as stream:
                     json.dump(
-                        {"task_id": self._task_id, "bytes": size, "sha256": digest.hexdigest()},
+                        {
+                            "task_id": self._task_id,
+                            "bytes": size,
+                            "sha256": digest.hexdigest(),
+                            "left_out": left_out(receipt),
+                        },
                         stream,
                     )
                     stream.flush()
@@ -2388,36 +2562,39 @@ class CloudDesktop:
 
     def copy_workspace(self):
         """Keep a copy of the workspace beside this computer's record, with the computer still on."""
-        temporary = self._snapshot.with_suffix(".copy")
         with self._lock:
-            receipt = self._request("workspace_checkpoint", {}, cancel=lambda: False)
-            path = CloudDesktopFiles._path(self, receipt["path"], "export-")
-            size = receipt["bytes"]
-            if type(size) is not int or not 0 <= size <= MAX_FILE_BYTES:
-                raise DesktopError("Workspace copy exceeds its allowance.")
-            try:
-                digest = hashlib.sha256()
-                with (
-                    closing(
-                        self.provider.download(self.ref, path, size=size, cancel=lambda: False)
-                    ) as chunks,
-                    temporary.open("wb") as stream,
-                ):
-                    for chunk in chunks:
-                        digest.update(chunk)
-                        stream.write(chunk)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                if digest.hexdigest() != receipt["sha256"]:
-                    raise DesktopError("Workspace copy integrity check failed.")
-                os.replace(temporary, self._snapshot)
-                sync_directory(self._snapshot.parent)
-            finally:
-                temporary.unlink(missing_ok=True)
+            self._keep_copy(self._request("workspace_checkpoint", {}, cancel=lambda: False))
+
+    def _keep_copy(self, receipt):
+        """Download the workspace archive the computer made, in place of the last copy."""
+        temporary = self._snapshot.with_suffix(".copy")
+        path = CloudDesktopFiles._path(self, receipt["path"], "export-")
+        size = receipt["bytes"]
+        if type(size) is not int or not 0 <= size <= MAX_FILE_BYTES:
+            raise DesktopError("Workspace copy exceeds its allowance.")
+        try:
+            digest = hashlib.sha256()
+            with (
+                closing(
+                    self.provider.download(self.ref, path, size=size, cancel=lambda: False)
+                ) as chunks,
+                temporary.open("wb") as stream,
+            ):
+                for chunk in chunks:
+                    digest.update(chunk)
+                    stream.write(chunk)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if digest.hexdigest() != receipt["sha256"]:
+                raise DesktopError("Workspace copy integrity check failed.")
+            self._publish_snapshot(temporary, receipt)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def close(self):
         if not self._cleaned and (self._sleep_intent or (self._kept and self._opened)):
             return self.hibernate()
+        self._keep_unfinished()
         self._stop.set()
         if self._stream:
             self._stream.close()

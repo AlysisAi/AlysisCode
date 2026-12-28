@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import threading
 import time
+import traceback
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
@@ -78,10 +79,18 @@ class AiSource:
     name: str
     models: tuple[SourceModel, ...] = ()
     default_model: str = ""
+    # The models are only what this computer knows: the source's own list wasn't read, so what is
+    # missing here (a model, a model's effort levels) says nothing about what the source offers.
     discovery_incomplete: bool = field(default=False, kw_only=True)
     discovery_pending: bool = field(default=False, kw_only=True)
     discovery_limit: Literal["rateLimited", "usageLimit"] | None = field(default=None, kw_only=True)
+    # The account itself answered that this sign-in is no longer valid.
+    sign_in_refused: bool = field(default=False, kw_only=True)
     account_scope: str = field(default="", kw_only=True, repr=False)
+    # Whose list this is: the plan's key or the account's sign-in, as a fingerprint.
+    reader: str = field(default="", kw_only=True, repr=False, compare=False)
+    # Why the list wasn't read, for the host's log: kinds of errors, never their text.
+    failure: str = field(default="", kw_only=True, compare=False)
 
     def has(self, model: str) -> bool:
         return any(one.id == model for one in self.models)
@@ -106,6 +115,16 @@ class SourceNotConnected(Exception):
             else "No AI is connected. Sign in to Alysis, or add an API key."
         )
         self.name = name
+        self.profile = profile
+
+
+class SignInRefused(SourceNotConnected):
+    """The plan is set up here and its account no longer accepts the sign-in. Nothing but
+    signing in again helps, so a host offers that, as it does when nobody is signed in."""
+
+    def __init__(self, *, profile: str = "") -> None:
+        Exception.__init__(self, "Your Alysis sign-in is no longer accepted. Sign in again.")
+        self.name = None
         self.profile = profile
 
 
@@ -149,6 +168,8 @@ class AiSources:
             plan = self.plan
             if plan is None:
                 raise SourceNotConnected("Alysis", profile=_plan_profile())
+            if plan.sign_in_refused:
+                raise SignInRefused(profile=_plan_profile())
             if value in (AUTO, MAXI):
                 routed = route_plan(plan, value, images=images)
                 if routed is None:
@@ -329,6 +350,15 @@ class Connection:
     kind: SourceKind
     name: str
     secret: str = field(default="", repr=False)
+    # The account's sign-in, as its provider names it: another sign-in is another one.
+    sign_in: str = field(default="", kw_only=True, repr=False)
+
+    @property
+    def reader(self) -> str:
+        """Whose list of models this is. Empty where none is asked for."""
+        if self.kind == "account":
+            return f"{self.profile.name}:{self.sign_in}" if self.sign_in else ""
+        return self.account_scope
 
     @property
     def account_scope(self) -> str:
@@ -366,18 +396,17 @@ def connections(cfg: AppConfig | None = None) -> tuple[Connection, ...]:
             if key:
                 found.append(Connection(profile, "plan", "Alysis", key))
         elif profile.auth_provider:
-            name = _account_name(profile.auth_provider)
-            if name is not None:
-                found.append(Connection(profile, "account", name))
+            account = _account(profile.auth_provider)
+            if account is not None:
+                name, sign_in = account
+                found.append(Connection(profile, "account", name, sign_in=sign_in))
         elif _has_own_key(cfg, profile):
             found.append(Connection(profile, "key", _key_name(profile)))
     order = {"plan": 0, "account": 1, "key": 2}
     found.sort(key=lambda one: (order[one.kind], one.name.casefold(), one.profile.name))
     names = [one.name for one in found]
     return tuple(
-        one
-        if names.count(one.name) == 1
-        else Connection(one.profile, one.kind, f"{one.name} ({one.profile.name})", one.secret)
+        one if names.count(one.name) == 1 else replace(one, name=f"{one.name} ({one.profile.name})")
         for one in found
     )
 
@@ -387,7 +416,8 @@ def read_sources(
     *,
     pending: dict[str, Future[AiSource]] | None = None,
 ) -> AiSources:
-    """Read independent sources within one deadline. A running plan query can finish later."""
+    """Read independent sources within one deadline. A list that takes longer goes on being
+    read, and the next call with the same ``pending`` uses it."""
     cfg = load_config()
     found = connections(cfg)
     readers: dict[str, Future[AiSource]] = {}
@@ -398,13 +428,15 @@ def read_sources(
     if seconds is None:
         seconds = _SESSION_READ_SECONDS if pending is not None else _READ_SECONDS
     deadline = time.monotonic() + seconds
+    if pending is not None:
+        for gone in set(pending) - {one.reader for one in found}:
+            del pending[gone]
     for one in found:
-        scope = one.account_scope
-        reader = pending.get(scope) if pending is not None and scope else None
+        reader = pending.get(one.reader) if pending is not None and one.reader else None
         if reader is None:
             reader = Future()
-            if scope and pending is not None:
-                pending[scope] = reader
+            if one.reader and pending is not None:
+                pending[one.reader] = reader
             threading.Thread(
                 target=read, args=(one, reader), name="alysis-ai-source", daemon=True
             ).start()
@@ -414,13 +446,13 @@ def read_sources(
         try:
             source = readers[one.profile.name].result(timeout=max(0.0, deadline - time.monotonic()))
         except TimeoutError:
-            source = _offline(one)
-            if source.discovery_incomplete and pending is not None and one.account_scope:
+            source = replace(_offline(one), failure=f"no answer within {seconds:g} seconds")
+            if source.discovery_incomplete and pending is not None and one.reader:
                 # The next read in this process joins the same account's future.
                 source = replace(source, discovery_pending=True)
         else:
             if pending is not None:
-                pending.pop(one.account_scope, None)
+                pending.pop(one.reader, None)
         sources.append(source)
     return AiSources(
         tuple(sources), active=str((cfg.extra_fields or {}).get("active_profile") or "").strip()
@@ -438,15 +470,19 @@ class SourceCatalog:
         keep_seconds: float = 300.0,
         read_seconds: float | None = None,
         clock: Callable[[], float] = time.monotonic,
+        log: Callable[[str], None] | None = None,
     ) -> None:
         self._pending: dict[str, Future[AiSource]] = {}
         self._read = read or (lambda: read_sources(read_seconds, pending=self._pending))
         self._connected = connected
         self._keep_seconds = keep_seconds
         self._clock = clock
+        self._log = log
         self._lock = threading.Lock()
         self._known: tuple[frozenset[str], float, AiSources] | None = None
         self._scope = ""
+        # Each signed-in account's last list that was read, by whose it is.
+        self._account_lists: dict[str, AiSource] = {}
 
     def _identity(self) -> tuple[frozenset[str], str]:
         if self._connected is not None:
@@ -476,11 +512,19 @@ class SourceCatalog:
                     ):
                         return cached
                     previous = cached.previous_plan
-                elif names == connected and now - read_at < self._keep_seconds:
+                elif names == connected and (
+                    now - read_at < min(self._keep_seconds, _LIMIT_RECHECK_SECONDS)
+                    and not any(late.done() for late in self._pending.values())
+                    if any(source.discovery_incomplete for source in cached.sources)
+                    else now - read_at < self._keep_seconds
+                ):
                     return cached
                 else:
                     previous = cached.plan
-            sources = self._read()
+            sources = self._with_last_lists(self._read())
+            for source in sources.sources if self._log else ():
+                if source.failure:
+                    self._log(f"the models of {source.profile} were not read: {source.failure}")
             if (
                 sources.plan
                 and sources.plan.account_scope
@@ -492,6 +536,10 @@ class SourceCatalog:
                 return AiSources(
                     tuple(_offline(one) for one in connections()), active=sources.active
                 )
+            if sources.plan and sources.plan.sign_in_refused:
+                # Nothing to keep: the next message asks the account again.
+                self._known = None
+                return sources
             if sources.plan and sources.plan.discovery_limit:
                 # Keep only the refusal for this account, never the previous plan's routes.
                 now = self._clock()
@@ -509,6 +557,24 @@ class SourceCatalog:
             self._known = (connected, now, sources)
             return sources
 
+    def _with_last_lists(self, sources: AiSources) -> AiSources:
+        """An account whose list couldn't be read now keeps the one read last under the same
+        sign-in, still marked as unread: a choice doesn't vanish because a computer is busy. The
+        provider judges every request itself. The plan's list grants access, so it isn't kept."""
+        lists: dict[str, AiSource] = {}
+        shown = []
+        for source in sources.sources:
+            if source.kind == "account" and source.reader:
+                last = self._account_lists.get(source.reader)
+                if source.discovery_incomplete and last is not None:
+                    source = replace(source, models=last.models, default_model=last.default_model)
+                    lists[source.reader] = last
+                elif not source.discovery_incomplete:
+                    lists[source.reader] = source
+            shown.append(source)
+        self._account_lists = lists
+        return replace(sources, sources=tuple(shown))
+
     def signed_in(self) -> bool:
         """Whether the Alysis plan is connected right now."""
         from .alysis_cloud import PROFILE_KEY
@@ -524,15 +590,16 @@ class SourceCatalog:
             raise SourceNotConnected(source.name, profile=source.profile)
 
 
-def _account_name(provider_id: str) -> str | None:
-    """The account's name when it is signed in."""
+def _account(provider_id: str) -> tuple[str, str] | None:
+    """The account's name and which sign-in it is, when it is signed in."""
     from .provider_auth import ProviderAuthError, create_provider_auth
     from .provider_auth.store import load_provider_token
 
     try:
         if load_provider_token(provider_id) is None:
             return None
-        return create_provider_auth(provider_id).display_name
+        account = create_provider_auth(provider_id)
+        return account.display_name, account.route_credential_scope()
     except (ProviderAuthError, ValueError):
         return None
 
@@ -615,8 +682,10 @@ def _offline(one: Connection) -> AiSource:
         one.name,
         tuple(unique),
         default,
-        discovery_incomplete=one.kind == "plan",
+        # A key's models are the ones known here; nothing else is asked for them.
+        discovery_incomplete=one.kind != "key",
         account_scope=one.account_scope,
+        reader=one.reader,
     )
 
 
@@ -624,7 +693,7 @@ def _read_models(one: Connection) -> AiSource:
     offline = _offline(one)
     try:
         if one.kind == "plan":
-            from .account_login import ModelListRateLimited
+            from .account_login import ModelListRateLimited, ModelListSignInRefused
 
             try:
                 models: tuple[SourceModel, ...] | None = _plan_models(one.secret)
@@ -632,18 +701,32 @@ def _read_models(one: Connection) -> AiSource:
                 return replace(
                     offline, discovery_limit="usageLimit" if limit.plan_limit else "rateLimited"
                 )
+            except ModelListSignInRefused:
+                return replace(offline, sign_in_refused=True, discovery_incomplete=False)
         elif one.kind == "account":
             models = _account_models(one.profile.auth_provider or "")
         else:
             return offline
-    except Exception:  # noqa: BLE001 - a list that can't be read never stops a session
-        return offline
+    except Exception as error:  # noqa: BLE001 - a list that can't be read never stops a session
+        return replace(offline, failure=raised_at(error))
     if models is None or (not models and one.kind != "plan"):
-        return offline
+        return replace(offline, failure="an empty answer" if models == () else "no answer")
     default = offline.default_model
     if not any(model.id == default for model in models):
         default = models[0].id if one.kind == "account" else ""
     return replace(offline, models=models, default_model=default, discovery_incomplete=False)
+
+
+def raised_at(error: BaseException | None) -> str:
+    """What was raised and where, without its text, which can hold what the person wrote."""
+    raised: list[str] = []
+    while error is not None and len(raised) < 4:
+        code = getattr(error, "code", None)
+        frames = traceback.extract_tb(error.__traceback__)
+        place = f" in {frames[-1].name}, line {frames[-1].lineno}" if frames else ""
+        raised.append(f"{type(error).__name__}{f' {code}' if type(code) is int else ''}{place}")
+        error = error.__cause__ or error.__context__
+    return ", after ".join(raised)
 
 
 def _account_models(provider_id: str) -> tuple[SourceModel, ...]:

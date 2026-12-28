@@ -25,19 +25,14 @@ from alysis_code.agent.completion_certificate import (
     evaluate_completion_certificate,
 )
 from alysis_code.agent.turn_contract import (
-    DEFAULT_ADVISORY_COMPLETION_EXPLANATION,
     MAX_EXPECTATIONS,
-    AdvisoryCompletion,
-    AdvisoryCompletionReason,
     DispositionRecord,
     Expectation,
     ExpectationDisposition,
     ExpectationKind,
     _turn_contract_v2_enabled,
     assess_expectations,
-    build_advisory_completion_summary,
     match_expectation_evidence,
-    resolve_advisory_completion,
 )
 from alysis_code.agent.verification import (
     TurnExecutionState,
@@ -638,33 +633,6 @@ def test_certificate_blocked_turn_exempt_from_expectations() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Test 4: apply-don't-advise (advisory completion) — pure resolution + enums
-# ---------------------------------------------------------------------------
-
-
-def test_resolve_advisory_completion_synthesizes_other_when_absent() -> None:
-    advisory = resolve_advisory_completion(None)
-    assert advisory.reason == AdvisoryCompletionReason.OTHER
-    assert advisory.explanation
-
-
-def test_resolve_advisory_completion_uses_recorded() -> None:
-    recorded = AdvisoryCompletion(AdvisoryCompletionReason.NO_CHANGE_NEEDED, "already correct")
-    advisory = resolve_advisory_completion(recorded)
-    assert advisory.reason == AdvisoryCompletionReason.NO_CHANGE_NEEDED
-    assert advisory.explanation == "already correct"
-
-
-def test_advisory_summary_surfaces_reason_and_explanation() -> None:
-    summary = build_advisory_completion_summary(
-        AdvisoryCompletionReason.CANNOT_REPRODUCE, "the bug does not reproduce locally"
-    )
-    # The agent's own explanation, in plain words; the machine reason label is not shown.
-    assert summary == "\n\n---\nNo files were changed: the bug does not reproduce locally."
-    assert "cannot_reproduce" not in summary
-
-
-# ---------------------------------------------------------------------------
 # Test 5a: kill-switch (env + config)
 # ---------------------------------------------------------------------------
 
@@ -747,25 +715,3 @@ def test_prompt_norms_identical_across_runtime_kinds(monkeypatch) -> None:
     for anchor in _PROMPT_ANCHORS:
         assert interactive.count(anchor) == 1
         assert one_shot.count(anchor) == 1
-
-
-# ---------------------------------------------------------------------------
-# Test 6: markers are visible and distinct
-# ---------------------------------------------------------------------------
-
-
-def test_advisory_completion_summary_format() -> None:
-    summary = build_advisory_completion_summary(
-        AdvisoryCompletionReason.NO_CHANGE_NEEDED, "already right"
-    )
-    assert summary == "\n\n---\nNo files were changed: already right."
-
-
-def test_advisory_summary_without_a_recorded_reason_says_only_what_happened() -> None:
-    summary = build_advisory_completion_summary(
-        AdvisoryCompletionReason.OTHER, DEFAULT_ADVISORY_COMPLETION_EXPLANATION
-    )
-    assert summary == "\n\n---\nNo files were changed in this turn."
-    assert build_advisory_completion_summary(AdvisoryCompletionReason.NO_CHANGE_NEEDED, "") == (
-        "\n\n---\nNo files were changed: no change was needed."
-    )

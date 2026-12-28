@@ -11,6 +11,7 @@ from typing import Any, Literal
 import yaml
 
 from ..frontmatter_utils import split_frontmatter
+from ..text_file_encoding import UNKNOWN_ENCODING, decode_text_file
 from .prompting import (
     EXPLICIT_SKILL_CONTEXT_TOTAL_MAX_CHARS,
     EXPLICIT_SKILL_DESCRIPTION_DISPLAY_MAX_CHARS,
@@ -23,6 +24,7 @@ SKILL_NAME_WARNING_CHARS = EXPLICIT_SKILL_NAME_DISPLAY_MAX_CHARS
 SKILL_DESCRIPTION_WARNING_CHARS = EXPLICIT_SKILL_DESCRIPTION_DISPLAY_MAX_CHARS
 # A tool name as model providers accept it in a function declaration.
 _TOOL_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
+_TOP_LEVEL_VALUE = re.compile(r"([A-Za-z_][\w-]*):[ \t]+(\S.*?)[ \t]*")
 
 
 @dataclass(frozen=True)
@@ -123,12 +125,13 @@ def _validate_skill_bundle(bundle_path: Path) -> SkillValidationResult:
             issues=tuple(issues),
         )
     try:
-        raw_text = entry_path.read_text(encoding="utf-8")
-    except UnicodeDecodeError:
+        # Windows programs may save it with a byte order mark, also as UTF-16.
+        raw_text, encoding = decode_text_file(entry_path.read_bytes())
+    except OSError as exc:
         issues.append(
             SkillValidationIssue(
                 severity="error",
-                message="SKILL.md is not valid UTF-8 text.",
+                message=f"Failed to read SKILL.md: {exc}",
                 path=entry_path,
             )
         )
@@ -138,11 +141,11 @@ def _validate_skill_bundle(bundle_path: Path) -> SkillValidationResult:
             valid=False,
             issues=tuple(issues),
         )
-    except OSError as exc:
+    if encoding == UNKNOWN_ENCODING:
         issues.append(
             SkillValidationIssue(
                 severity="error",
-                message=f"Failed to read SKILL.md: {exc}",
+                message="SKILL.md is not valid UTF-8 text.",
                 path=entry_path,
             )
         )
@@ -170,9 +173,7 @@ def _validate_skill_bundle(bundle_path: Path) -> SkillValidationResult:
         )
 
     try:
-        if any(isinstance(token, yaml.tokens.AliasToken) for token in yaml.scan(frontmatter)):
-            raise ValueError("Expand YAML aliases before importing this skill.")
-        meta = yaml.safe_load(frontmatter)
+        meta = _load_frontmatter(frontmatter)
         if not isinstance(meta, dict) or any(not isinstance(key, str) for key in meta):
             raise ValueError("Frontmatter must be a mapping with string keys.")
         for key in ("name", "description"):
@@ -323,6 +324,43 @@ def _validate_skill_bundle(bundle_path: Path) -> SkillValidationResult:
         metadata=meta,
         issues=tuple(issues),
     )
+
+
+def _load_frontmatter(frontmatter: str) -> Any:
+    try:
+        return _load_yaml(frontmatter)
+    except yaml.YAMLError as original:
+        # Skills written for other agents often have a value that needs quotes in YAML, such as
+        # ``description: Use when: ...`` or ``argument-hint: [file] [mode]``. Those agents take
+        # the line as text, so do the same before calling the skill broken.
+        plain = _quote_unreadable_values(frontmatter)
+        if plain == frontmatter:
+            raise
+        try:
+            return _load_yaml(plain)
+        except yaml.YAMLError:
+            raise original from None
+
+
+def _load_yaml(text: str) -> Any:
+    if any(isinstance(token, yaml.tokens.AliasToken) for token in yaml.scan(text)):
+        raise ValueError("Expand YAML aliases before importing this skill.")
+    return yaml.safe_load(text)
+
+
+def _quote_unreadable_values(frontmatter: str) -> str:
+    """Quote each one-line ``key: value`` that isn't YAML by itself; leave every other line."""
+    lines = frontmatter.splitlines()
+    for index, line in enumerate(lines):
+        match = _TOP_LEVEL_VALUE.fullmatch(line)
+        following = lines[index + 1] if index + 1 < len(lines) else ""
+        if match is None or following[:1].isspace() and following.strip():
+            continue
+        try:
+            yaml.safe_load(line)
+        except yaml.YAMLError:
+            lines[index] = f"{match[1]}: {json.dumps(match[2], ensure_ascii=False)}"
+    return "\n".join(lines)
 
 
 def _inspect_bundle_contents(bundle: Path, entry_path: Path) -> tuple[int, int, Path | None]:

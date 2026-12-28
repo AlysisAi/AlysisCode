@@ -640,3 +640,128 @@ def test_unwritable_intent_blocks_publication(workspace, monkeypatch):
         wait(engine, "worker.failed")
         root = _data_dir() / "owl-outputs"
         assert not any(path.is_file() for path in root.rglob("*"))
+
+
+@pytest.mark.parametrize(
+    ("name", "refused", "corrected"),
+    [
+        (
+            "έξοδα.xlsx",
+            {"sheets": [{"name": "A", "rows": [["Ποσό"], [3], ["=A2"]]}]},
+            {"sheets": [{"name": "A", "rows": [["Ποσό"], [3], [{"formula": "=A2"}]]}]},
+        ),
+        (
+            "指南.docx",
+            {"text": "<h1>指南</h1>"},
+            {"text": "# 指南", "style": {"title": {"size": 28, "align": "center"}}},
+        ),
+    ],
+)
+def test_a_task_corrects_content_that_could_not_become_the_file(
+    workspace, monkeypatch, name, refused, corrected
+):
+    class Corrects(Author):
+        def chat(self, *, messages, tools=None, **kwargs):
+            if len(self.calls) == 2:
+                self.told = str(messages)
+                self.calls.append({})
+                self.output = {"name": name, "summary": "Έτοιμο.", **corrected}
+                return LLMResponse(
+                    content="", tool_calls=[ToolCall("again", "make_owl_file", self.output)], raw={}
+                )
+            return super().chat(messages=messages, tools=tools, **kwargs)
+
+    model = Corrects({"operation": "create", "name": name})
+    model.output = {"name": name, "summary": "Έτοιμο.", **refused}
+    with closing(_Engine(workspace, monkeypatch, model)) as engine:
+        launch(engine)
+        # The person is asked once, for the file that can be made.
+        answer(engine, approval(engine))
+        artifact = wait(engine, "worker.done")["artifact"]
+    assert "submit again" in model.told
+    assert artifact["name"] == name
+    asked = [m for m in engine.out.messages if m.get("method") == "session/request_permission"]
+    assert len(asked) == 1
+
+
+def test_a_changed_request_replaces_the_task_that_was_making_the_file(workspace, monkeypatch):
+    first, second = "Feiertage.md", "Feiertage Bayern.md"
+
+    class Changes(Author):
+        def chat(self, *, messages, tools=None, **kwargs):
+            names = {t["function"]["name"] for t in tools or []}
+            if (
+                "start_owl_worker" in names
+                and not getattr(self, "changed", False)
+                and "Doch nur Bayern" in str(messages)
+            ):
+                self.changed = True
+                call = ToolCall(
+                    "change",
+                    "start_owl_worker",
+                    {
+                        "brief": "Nur Bayern.",
+                        "file": {"operation": "create", "name": second},
+                        "replace_task": self.running,
+                        "handoff_reply": "Ich stelle um.",
+                    },
+                )
+                return LLMResponse(content="", tool_calls=[call], raw={})
+            if "make_owl_file" in names and "start_owl_worker" not in names:
+                name = second if getattr(self, "changed", False) else first
+                output = {"name": name, "text": CONTENT, "summary": SUMMARY}
+                return LLMResponse(
+                    content="", tool_calls=[ToolCall("publish", "make_owl_file", output)], raw={}
+                )
+            return super().chat(messages=messages, tools=tools, **kwargs)
+
+    model = Changes({"operation": "create", "name": first})
+    with closing(_Engine(workspace, monkeypatch, model)) as engine:
+        sid = launch(engine)
+        old = approval(engine)
+        model.running = old["params"]["_meta"]["alysis"]["owlWorker"]["id"]
+        prompt = _owl_prompt(sid, "next", "Doch nur Bayern.")
+        source = "person-message-18"
+        prompt["_meta"]["alysis"].update(
+            owlSource={"id": source}, owlWorkerFiles={"sourceId": source}
+        )
+        engine.call("session/prompt", prompt)
+        wait(engine, "worker.cancelled")
+        new = engine.out.wait_for(
+            lambda m: m.get("method") == "session/request_permission" and m["id"] != old["id"],
+            timeout=5,
+        )
+        # A late yes to the replaced task saves nothing.
+        answer(engine, old)
+        answer(engine, new)
+        artifact = wait(engine, "worker.done")["artifact"]
+    assert artifact["name"] == second
+    saved = [p.name for p in (_data_dir() / "owl-outputs").rglob("*") if p.is_file()]
+    assert saved == [second]
+
+
+def test_a_second_file_of_one_message_is_made_by_the_owl_itself(workspace, monkeypatch):
+    class Both(Author):
+        def chat(self, *, messages, tools=None, **kwargs):
+            names = {t["function"]["name"] for t in tools or []}
+            if "start_owl_worker" in names:
+                self.calls.append({})
+                files = {1: self.target, 2: {**self.target, "name": "Αντίγραφο.docx"}}
+                if target := files.get(len(self.calls)):
+                    args = {"brief": self.brief, "file": target}
+                    call = ToolCall(target["name"], "start_owl_worker", args)
+                    return LLMResponse(content="", tool_calls=[call], raw={})
+                self.told = str(messages)
+                return super().chat(messages=messages)
+            if "make_owl_file" in names and "start_owl_worker" not in names:
+                call = ToolCall("publish", "make_owl_file", self.output)
+                return LLMResponse(content="", tool_calls=[call], raw={})
+            return super().chat(messages=messages, tools=tools, **kwargs)
+
+    model = Both()
+    with closing(_Engine(workspace, monkeypatch, model)) as engine:
+        launch(engine)
+        answer(engine, approval(engine))
+        assert wait(engine, "worker.done")["artifact"]["name"] == NAME
+    assert f"{NAME} is already being made" in model.told
+    assert "make_owl_file" in model.told

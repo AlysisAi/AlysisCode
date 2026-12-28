@@ -554,6 +554,55 @@ def test_a_turn_without_a_step_limit_stops_repeating_a_blocked_call(
     assert finals == ["Δεν υπάρχει το αρχείο."]
 
 
+@pytest.mark.parametrize("recovers", [False, True])
+def test_a_turn_stops_when_the_model_only_writes_damaged_calls(
+    tmp_path: Path, recovers: bool
+) -> None:
+    from alysis_code.agent.turn.core import MAX_BLOCKED_STEPS_IN_A_ROW
+
+    (tmp_path / "σημειώσεις.txt").write_text("καλημέρα", encoding="utf-8")
+    session = create_session(
+        cfg=AppConfig(model="test-model", routing_mode="code_only"),
+        root=tmp_path,
+        mode="auto",
+        yes=True,
+        max_steps=None,
+        no_log=False,
+        api_key_override="override-key",
+        session_log_dir_override=tmp_path / "sessions",
+        session_id_override="damaged-calls",
+    )
+
+    class _Damaged:
+        model = "test-model"
+        calls = 0
+
+        def chat(self, *, messages, tools, stream=False, on_text_delta=None, **_):
+            if not tools:
+                return LLMResponse(content="Δεν ολοκληρώθηκε.", tool_calls=[], raw={})
+            type(self).calls += 1
+            assert self.calls < 40, "the turn never stopped"
+            if recovers and self.calls == 30:
+                return LLMResponse(content="Έτοιμο.", tool_calls=[], raw={})
+            arguments: dict[str, Any] = {"path": "σημειώσεις.txt"}
+            # A model that gets a call right now and then is still working.
+            if not recovers or self.calls % 5:
+                arguments = {"_raw_arguments": f'{{"path": "part {self.calls}'}
+            call = ToolCall(id=f"tc{self.calls}", name="fs_read", arguments=arguments)
+            return LLMResponse(content="", tool_calls=[call], raw={})
+
+    session.client = _Damaged()  # type: ignore[assignment]
+    try:
+        exit_code = session.run_turn("Διάβασε τις σημειώσεις.")
+    finally:
+        session.close()
+    if recovers:
+        assert (exit_code, _Damaged.calls) == (0, 30)
+    else:
+        assert exit_code == 1
+        assert _Damaged.calls == 2 + MAX_BLOCKED_STEPS_IN_A_ROW
+
+
 def _run_commands(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calls: list[tuple[str, dict[str, Any]]], ends
 ) -> tuple[int, list[float], list[dict[str, Any]], list[str]]:

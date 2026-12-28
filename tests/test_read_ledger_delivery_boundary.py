@@ -53,7 +53,7 @@ def _session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, client: _Client, *
             "models": {client.model: {"context_window_tokens": 128_000, "max_output_tokens": 4096}},
         },
     }
-    return session_mod.create_session(
+    session = session_mod.create_session(
         cfg=cfg,
         root=root,
         mode="auto",
@@ -69,6 +69,9 @@ def _session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, client: _Client, *
         subagents_enabled=False,
         **kwargs,
     )
+    # A model with little room gets the beginning of what it read and a stored copy.
+    session.tool_output_offloader._document_room = lambda: 6000
+    return session
 
 
 def _messages(session) -> dict[str, dict[str, Any]]:

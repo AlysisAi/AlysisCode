@@ -176,6 +176,11 @@ def exception_facts(error: BaseException, *, structured: bool = False) -> dict[s
     from .execution_deadline import DeadlineExhausted
     from .llm.openai_compat import alysis_request_limit
     from .llm.provider_limits import waited_request_limit
+    from .llm.types import (
+        LLMMalformedReplyError,
+        LLMStreamInterruptedError,
+        LLMStreamNoProgressError,
+    )
     from .provider_auth.base import ProviderLoginRequiredError
 
     diagnostic = provider_failure_diagnostic(error)
@@ -184,6 +189,7 @@ def exception_facts(error: BaseException, *, structured: bool = False) -> dict[s
     unreachable = False
     sign_in_required = False
     timed_out = False
+    dropped = False
     request_limit = None
     status = diagnostic.status
     current: BaseException | None = error
@@ -212,25 +218,31 @@ def exception_facts(error: BaseException, *, structured: bool = False) -> dict[s
             current,
             (socket.gaierror, ConnectionRefusedError, httpx.ConnectError, httpcore.ConnectError),
         )
-        # A broken response means the request reached a server. Keep that distinction
-        # through transport and provider wrappers, even if a nested socket failed.
+        dropped |= isinstance(
+            current,
+            (
+                LLMStreamInterruptedError,
+                httpx.RemoteProtocolError,
+                httpcore.RemoteProtocolError,
+                httpx.ReadError,
+                httpcore.ReadError,
+                httpx.WriteError,
+                httpcore.WriteError,
+                ConnectionResetError,
+                ConnectionAbortedError,
+                BrokenPipeError,
+            ),
+        ) and not isinstance(current, LLMMalformedReplyError)
         timed_out |= (
             isinstance(
                 current,
                 (
                     TimeoutError,
                     DeadlineExhausted,
+                    LLMMalformedReplyError,
+                    LLMStreamNoProgressError,
                     httpx.TimeoutException,
                     httpcore.TimeoutException,
-                    httpx.RemoteProtocolError,
-                    httpcore.RemoteProtocolError,
-                    httpx.ReadError,
-                    httpcore.ReadError,
-                    httpx.WriteError,
-                    httpcore.WriteError,
-                    ConnectionResetError,
-                    ConnectionAbortedError,
-                    BrokenPipeError,
                 ),
             )
             or type(current).__name__ == "APITimeoutError"
@@ -238,7 +250,10 @@ def exception_facts(error: BaseException, *, structured: bool = False) -> dict[s
         current = current.__cause__ or current.__context__
     common = {
         "resetAt": diagnostic.reset_at,
-        "offline": unreachable and not timed_out,
+        # A broken response means the request reached a server. Keep that distinction
+        # through transport and provider wrappers, even if a nested socket failed.
+        "offline": unreachable and not timed_out and not dropped,
+        "interrupted": dropped and not timed_out,
         "timeout": timed_out,
         "authRejected": sign_in_required or diagnostic.error_class == "ProviderAuthError",
         **({"requestLimit": request_limit} if request_limit else {}),
@@ -249,7 +264,8 @@ def exception_facts(error: BaseException, *, structured: bool = False) -> dict[s
             "status": status or None,
             "code": code,
             **common,
-            "planLimit": code in {"plan_limit_reached", "plan_credits_exhausted"},
+            "planLimit": code in {"plan_limit_reached", "plan_credits_exhausted"}
+            or (code == "rate_limit_exceeded" and diagnostic.retry_after > _PLAN_THROTTLE_SECONDS),
             "planInactive": code == "plan_inactive",
             "throttled": code == "rate_limit_exceeded",
             "unavailable": transport_error
@@ -285,6 +301,11 @@ def exception_facts(error: BaseException, *, structured: bool = False) -> dict[s
     }
 
 
+# The plan's requests-per-minute limit clears within a minute. A plan that asks for a longer
+# wait has used up its allowance, under the same code: "try again in a minute" would be false.
+_PLAN_THROTTLE_SECONDS = 60
+
+
 def model_cause(facts: Mapping[str, Any], route: str) -> ErrorCause:
     status, code = facts.get("status"), facts.get("code")
     if facts.get("offline") and not status:
@@ -316,6 +337,9 @@ def model_cause(facts: Mapping[str, Any], route: str) -> ErrorCause:
         return ErrorCause.PROVIDER_RATE_LIMITED
     if status in (408, 504) or facts.get("timeout"):
         return ErrorCause.TIMEOUT
+    if facts.get("interrupted") and not status:
+        # Not a slow model: the connection broke before its answer was there.
+        return ErrorCause.OFFLINE
     if facts.get("unavailable") or isinstance(status, int) and status >= 500:
         return ErrorCause.PROVIDER_OUTAGE
     if status in (403, 404) or code in {"permission_denied", "model_not_found"}:

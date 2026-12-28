@@ -43,7 +43,6 @@ from alysis_code.config import (
     resolve_prompt_cache_mode,
     resolve_prompt_cache_retention,
     resolve_run_deadline,
-    resolve_run_deadline_seconds,
     resolve_web_search_adapter,
     resolve_web_search_base_url,
     resolve_web_search_mode,
@@ -1763,20 +1762,20 @@ def test_run_deadline_config_env_and_cli_precedence(
     monkeypatch.delenv("ALYSIS_RUN_DEADLINE_SECONDS", raising=False)
     cfg = AppConfig(run_deadline_seconds=17.5)
 
-    assert resolve_run_deadline_seconds(AppConfig()) is None
+    assert resolve_run_deadline(AppConfig()).seconds is None
     assert resolve_run_deadline(AppConfig()).source == "absent"
-    assert resolve_run_deadline_seconds(cfg) == 17.5
+    assert resolve_run_deadline(cfg).seconds == 17.5
     assert resolve_run_deadline(cfg).source == "config"
 
     monkeypatch.setenv("ALYSIS_RUN_DEADLINE_SECONDS", "42.0")
-    assert resolve_run_deadline_seconds(cfg) == 42.0
+    assert resolve_run_deadline(cfg).seconds == 42.0
     assert resolve_run_deadline(cfg).source == "environment"
-    assert resolve_run_deadline_seconds(cfg, cli_deadline_seconds=8.0) == 8.0
+    assert resolve_run_deadline(cfg, cli_deadline_seconds=8.0).seconds == 8.0
     assert resolve_run_deadline(cfg, cli_deadline_seconds=8.0).source == "explicit_cli"
 
     monkeypatch.setenv("ALYSIS_RUN_DEADLINE_SECONDS", "0")
     with pytest.raises(ConfigError):
-        resolve_run_deadline_seconds(cfg)
+        resolve_run_deadline(cfg)
 
 
 def test_set_run_deadline_validation() -> None:

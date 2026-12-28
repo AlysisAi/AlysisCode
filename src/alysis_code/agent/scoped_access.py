@@ -35,7 +35,7 @@ from typing import Any
 from uuid import uuid4
 
 from ..command_deletes import MAX_LISTED
-from ..config import ConfigError
+from ..config import ConfigError, split_verify_command_parts
 from ..host_file_policy import HostFilePolicy, SecondPlaceError
 from ..macos_access import FileIdentity, environment_identity, environment_names, file_identity
 from ..macos_network import (
@@ -174,7 +174,7 @@ _FILE_TOOL_PATHS = {
     "fs_list": ("root_path",),
     "search_rg": ("root_path",),
     "symbol_search": ("root_path",),
-    "document_operation": ("source",),
+    "document_operation": ("source", "compare_with"),
     "asset_view": ("path",),
     "artifact_check": ("path",),
 }
@@ -197,11 +197,11 @@ PERMISSIONS_SCHEMA = {
     "properties": {
         "network": {
             "type": "boolean",
-            "description": "Outbound internet for this command and its children; not a domain allowlist. On macOS, combining broad networking with local_preview also enables system certificate validation and its daemon network fetches.",
+            "description": "Outbound internet for this command and its children; not a domain allowlist.",
         },
         "local_preview": {
             "type": "boolean",
-            "description": "Localhost access for this command tree, including host access to its preview server. Does not allow LAN ingress. On macOS, combining this with broad network access also enables system certificate validation and its daemon network fetches.",
+            "description": "Localhost access for this command tree, including host access to its preview server. Does not allow LAN ingress.",
         },
         "read_folders": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
         "write_folders": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
@@ -261,6 +261,19 @@ PERMISSIONS_SCHEMA = {
             "description": "Request writes to the parts of Git metadata that decide what a later Git runs: configuration, hooks, a rebase, remotes and upstream tracking, submodule and worktree setup. Staging, committing and branching need no permission. macOS: for this exact shell command/script, also when it mixes Git with shell builtins (including cd) or other programs. Windows: for one literal Git command. write_folders does not grant Git metadata access. Prefer cwd with a literal Git command when possible. A person approves the whole command; other protected app state stays protected. Operation scope only.",
         },
     },
+}
+
+# What only macOS adds to a field above. Its tools alone say it, because the text is
+# part of every request.
+MACOS_PERMISSION_NOTES = {
+    "network": (
+        " On macOS, combining broad networking with local_preview also enables system "
+        "certificate validation and its daemon network fetches."
+    ),
+    "local_preview": (
+        " On macOS, combining this with broad network access also enables system "
+        "certificate validation and its daemon network fetches."
+    ),
 }
 
 # permissions.git_metadata as one system's tools describe it. The schema above
@@ -474,6 +487,9 @@ class ScopedAccess:
         self._turn_file_reads: tuple[DirectoryIdentity, ...] = ()
         # Outside files that approved file-tool writes left in this user turn.
         self._turn_written: dict[Path, WrittenFile] = {}
+        # Outside folders that needed an approval, whatever it allowed. Never an authority:
+        # they only say where a check without access of its own cannot work.
+        self._reviewed_folders: set[Path] = set()
         # What the last approval showed the call would do, until that call takes it.
         self._approved_change: NewFile | DeletedFiles | None = None
 
@@ -1216,6 +1232,7 @@ class ScopedAccess:
         )
         grant.check()
         self.record("sandbox_access_granted", details)
+        self._reviewed_folders.update(Path(path).resolve() for path in (*reads, *writes))
         if asks_once:
             self._approved_change = change
         saved_payload = None
@@ -1238,6 +1255,52 @@ class ScopedAccess:
             self._turn_profile = (save_as, saved_payload) if save_as else source_profile
         return grant
 
+    def folder_out_of_reach(self, commands: list[str]) -> Path | None:
+        """An outside folder these checks name and cannot use, or None when none is known.
+
+        Checks run with the session's own access only. A folder that needed an approval is
+        outside it, and that approval was for another step.
+        """
+        if not self._reviewed_folders:
+            return None
+        inside = (
+            *allowed_roots(self.root),
+            *map(Path, self.settings.additional_workspace_roots),
+            *map(Path, self.settings.additional_read_roots),
+            *map(Path, self.settings.windows_read_roots),
+        )
+        for command in commands:
+            base = self.root
+            tokens = split_verify_command_parts(command) or []
+            if tokens[:1] == ["cd"] and "&&" in tokens:
+                base = self.root / os.path.expanduser(tokens[1])
+            named: list[str] = []
+            before_program = True
+            for token in tokens:
+                name, equal, value = token.partition("=")
+                if token in {"&&", "||", ";", "|"}:
+                    before_program = True
+                elif equal and (token.startswith("-") or (before_program and name.isidentifier())):
+                    named += value.split(os.pathsep)
+                elif before_program:
+                    # The program itself may lie in a tool folder every command can read.
+                    before_program = token == "env"
+                else:
+                    named.append(token)
+            for value in named:
+                if not value or not ({"/", "\\"} & set(value) or value == ".."):
+                    continue
+                try:
+                    path = (base / os.path.expanduser(value)).resolve()
+                    if any(path.is_relative_to(folder) for folder in inside):
+                        continue
+                except (OSError, RuntimeError, ValueError):
+                    continue
+                for folder in self._reviewed_folders:
+                    if path.is_relative_to(folder):
+                        return folder
+        return None
+
     def turn(self) -> int:
         """Changes with every user message, and when retained access is taken back."""
         try:
@@ -1255,6 +1318,12 @@ class ScopedAccess:
         ]
         if name == "fs_delete" and isinstance(args.get("paths"), list):
             values.extend(value for value in args["paths"] if isinstance(value, str))
+        if name == "document_operation" and isinstance(args.get("sources"), list):
+            values.extend(
+                part["path"]
+                for part in args["sources"]
+                if isinstance(part, dict) and isinstance(part.get("path"), str) and part["path"]
+            )
         return [Path(value) if Path(value).is_absolute() else self.root / value for value in values]
 
     def external_file_root(self, name: str, args: dict[str, Any]) -> DirectoryIdentity | None:
@@ -1294,7 +1363,10 @@ class ScopedAccess:
         target = (
             external[0].resolve() if self.full_access or sys.platform == "darwin" else external[0]
         )
-        candidate = target if name in {"fs_list", "search_rg", "symbol_search"} else target.parent
+        whole_folder = name in {"fs_list", "search_rg", "symbol_search"} or (
+            name == "document_operation" and target.is_dir()
+        )
+        candidate = target if whole_folder else target.parent
         if self.full_access and len(paths) > 1:
             # A grant never widens to a common parent. Here none is made: the folder is only
             # where the tool counts its names from.
@@ -1307,6 +1379,11 @@ class ScopedAccess:
         )
         candidate = Path(identity.path)
         if any(not path.resolve().is_relative_to(candidate) for path in paths):
+            if name == "document_operation":
+                raise ConfigError(
+                    "Documents outside the workspace can be used together only from one folder. "
+                    "Copy the others into the workspace and use the copies."
+                )
             raise ConfigError(
                 "A copy or move between drives needs shell_run."
                 if self.full_access

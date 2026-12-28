@@ -1,6 +1,7 @@
 ---
 name: fix-ci
 description: Use for a failing automated build or repository check with run output/logs; reproduce the failed step, repair it, and verify the check.
+uses_tools: [shell_run]
 ---
 
 Use when: The user asks to repair an observed automated build or repository check failure using its run output or logs.

@@ -983,21 +983,6 @@ def canonical_subagent_name(raw: str) -> str | None:
     return _SUBAGENT_NAME_ALIASES.get(normalized, normalized)
 
 
-def allowed_subagent_tool_names(
-    *,
-    tool_names: list[str],
-    allow_tools: tuple[str, ...],
-    deny_tools: tuple[str, ...],
-) -> list[str]:
-    return list(
-        resolve_subagent_tool_scope(
-            tool_names=tool_names,
-            allow_tools=allow_tools,
-            deny_tools=deny_tools,
-        ).allowed_names
-    )
-
-
 def resolve_subagent_tool_scope(
     *,
     tool_names: list[str],

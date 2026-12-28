@@ -474,6 +474,11 @@ and `.github\skills`. A command sees them in a directory listing. Only
 `.github\skills` is reserved, not `.github`; when the project has no
 `.github`, an empty one appears as the folder above it.
 
+Commands never write to these names. The engine's own file tools do, once the
+change is allowed: for that one step only the file or folder it names is
+open, never `.git` or `.alysis`. While a background command runs in the
+folder, such a change waits, and the message says so.
+
 After an ordinary command they are removed again. A background command keeps
 them for as long as it runs. They are removed when the last background
 command in the folder has stopped; if another command is running there at
@@ -873,6 +878,13 @@ given to a command that creates another one, also when the new one lies
 inside it: `git init docs` in a project leaves the project's own Git
 directory write-protected as a whole. A `.git` entry that is a link is
 never taken for a new repository, and one that leads nowhere is refused.
+
+Git looks at every folder above a repository it makes, from the drive down,
+and gives up after half of it where it can't. The sandbox hides the
+application's own data, which holds the folders of tasks without a project,
+and drives that aren't fixed. For a folder there, the job lets Git make or
+clone the repository in a temporary folder, in the same sandbox, and copies
+the finished one into place. An `init` that fails leaves no half-made `.git`.
 
 One Git command at a time changes a repository, whichever of its worktrees
 it runs in: what is kept in place in the shared Git directory is kept for

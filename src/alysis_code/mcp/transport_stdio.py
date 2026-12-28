@@ -18,6 +18,7 @@ from typing import Any
 
 from ..cancellation import raise_if_cancelled
 from ..host_programs import host_program
+from ..patient_wait import PatientLimit, ProgressWatch, process_tree_work
 from .cancellation import current_mcp_cancellation_token
 from .errors import McpProcessError, McpProtocolError, McpTimeoutError
 from .jsonrpc import (
@@ -34,7 +35,7 @@ from .jsonrpc import (
     parse_jsonrpc_line,
 )
 from .launch_path import resolve_launch
-from .models import ResolvedMcpServer
+from .models import DEFAULT_STARTUP_TIMEOUT_S, ResolvedMcpServer
 from .server_requests import (
     McpServerRequestContext,
     McpServerRequestHandler,
@@ -42,6 +43,10 @@ from .server_requests import (
     McpUnsupportedServerRequestError,
 )
 
+# A server that `npx` or `uvx` first has to install can need long on a busy computer, and
+# giving up leaves its tools out of the whole session. One that hangs still ends after the
+# plain limit, so it holds the session up no longer than before.
+_STARTUP_LIMIT = PatientLimit(quiet_s=DEFAULT_STARTUP_TIMEOUT_S, longest_s=120, busy_s=60)
 _STDERR_LINE_LIMIT = 80
 _STDERR_CHAR_LIMIT = 4000
 _SHUTDOWN_WAIT_S = 0.75
@@ -1252,6 +1257,11 @@ class McpStdioTransport:
         self._raise_if_fatal()
         request_id = self._id_generator.next()
         response_queue: queue.Queue[Any] = queue.Queue()
+        watch = None
+        if method == "initialize" and self.server.has_default_startup_timeout:
+            pid = self._process.pid
+            watch = ProgressWatch(_STARTUP_LIMIT, lambda: process_tree_work(pid))
+            timeout_s = _STARTUP_LIMIT.longest_s
         response_deadline = time.monotonic() + timeout_s
         with self._pending_lock:
             self._pending[request_id] = _PendingRequest(
@@ -1280,6 +1290,7 @@ class McpStdioTransport:
                 response_deadline=response_deadline,
                 response_queue=response_queue,
                 cancellation_token=cancellation_token,
+                watch=watch,
             )
         except BaseException:
             # Only this request is revoked. A pooled MCP connection (and other
@@ -1319,13 +1330,16 @@ class McpStdioTransport:
         response_deadline: float,
         response_queue: queue.Queue[Any],
         cancellation_token: Any | None,
+        watch: ProgressWatch | None,
     ) -> JsonRpcResponse:
         current_deadline = response_deadline
         observed_response = False
+        poll_s = 0.05 if cancellation_token is not None or watch is not None else None
         while True:
             raise_if_cancelled(cancellation_token)
             remaining = current_deadline - time.monotonic()
-            if remaining <= 0:
+            stuck = watch.verdict() if watch is not None and not observed_response else None
+            if remaining <= 0 or stuck is not None:
                 try:
                     response = response_queue.get_nowait()
                 except queue.Empty as exc:
@@ -1339,6 +1353,8 @@ class McpStdioTransport:
                             f"timed out waiting for post-response stdout follow-up for "
                             f"'{method}' after {timeout_s:.3f}s"
                         )
+                    elif stuck is not None:
+                        message = f"gave no response to '{method}' and was stopped: {stuck}"
                     raise self._build_error(
                         message,
                         exc_type=McpStdioTransportTimeoutError,
@@ -1346,9 +1362,7 @@ class McpStdioTransport:
             else:
                 try:
                     response = response_queue.get(
-                        timeout=min(remaining, 0.05)
-                        if cancellation_token is not None
-                        else remaining
+                        timeout=remaining if poll_s is None else min(remaining, poll_s)
                     )
                 except queue.Empty:
                     continue

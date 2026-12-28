@@ -38,8 +38,9 @@ def capability_status() -> dict:
             "guidance": "Give the file tools the full path of the user-named file; each asks for the access it needs. "
             "document_operation reads a Word, Excel, PowerPoint or PDF file there, fs_read a text file and asset_view a picture. "
             "For another kind of file, copy it into the workspace with one shell_run and permissions.read_folders for its folder. "
-            "Results are written in the workspace. Only when the request asks to save in the user's own file: check the result, "
-            "then copy it over that file with one shell_run and permissions.write_folders for its folder. "
+            "Results are written in the workspace. Only when the request asks for the result elsewhere, in the user's own file "
+            "or as a new file such as one beside it: check the result, then copy it there with one shell_run and "
+            "permissions.write_folders for that folder. "
             "An approval or policy denial stands; do not try another way around it.",
         }
     return {
@@ -48,7 +49,9 @@ def capability_status() -> dict:
         "max_bytes": MAX_BYTES,
         "guidance": "Only the exact user-named file: --source <absolute-or-tilde-path> --output <new-workspace-filename>. "
         "Use shell_run under existing permissions. No shell/import in readonly; already-provided attachment text remains usable. "
-        "No overwrite, source symlinks, traversal, external changes or parent-directory grant. Stop on denial; do not retry by another technique.",
+        "No overwrite, source symlinks, traversal, external changes or parent-directory grant. Stop on denial; do not retry by another technique. "
+        "Only when the request asks for the result outside the workspace, in the user's own file or as a new file such as one beside it: "
+        "check the result in the workspace, then copy it there with one shell_run, which asks for the access it needs.",
     }
 
 

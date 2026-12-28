@@ -14,8 +14,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..git_safe import build_git_process_env
-from ..host_programs import host_program
+from ..git_safe import build_git_cmd, build_git_process_env
 
 GENERATED_DIRS = frozenset(
     {
@@ -74,7 +73,7 @@ def scan_workspace(
     truncated = False
     pending = deque([(root, 0)])
     env = build_git_process_env()
-    command = [host_program("git"), "-C", str(root)]
+    options: list[str] = []
 
     def run(args, data=None):
         remaining = deadline - time.monotonic()
@@ -95,12 +94,12 @@ def scan_workspace(
             return FileIndexSnapshot(unavailable=True)
         pending = deque([(root, 0)])
         with tempfile.TemporaryDirectory(prefix="alysis-mention-git-") as scratch:
-            probe = run([*command, "rev-parse", "--git-dir"])
+            probe = run(build_git_cmd(root, ["rev-parse", "--git-dir"]))
             if probe.returncode != 0:
-                initialized = run([host_program("git"), "init", "--bare", "--quiet", scratch])
+                initialized = run(build_git_cmd(root, ["init", "--bare", "--quiet", scratch]))
                 if initialized.returncode != 0:
                     return FileIndexSnapshot(unavailable=True)
-                command += [f"--git-dir={scratch}", f"--work-tree={root}"]
+                options = [f"--git-dir={scratch}", f"--work-tree={root}"]
             while pending and visited < max_entries:
                 directory, depth = pending.popleft()
                 if cancelled() or time.monotonic() >= deadline:
@@ -137,7 +136,9 @@ def scan_workspace(
                         if not batch:
                             continue
                         result = run(
-                            [*command, "check-ignore", "--no-index", "--stdin", "-z"],
+                            build_git_cmd(
+                                root, [*options, "check-ignore", "--no-index", "--stdin", "-z"]
+                            ),
                             b"\0".join(os.fsencode(rel) for _, rel, _ in batch) + b"\0",
                         )
                         if result.returncode not in (0, 1):

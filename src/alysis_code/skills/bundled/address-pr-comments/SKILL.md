@@ -1,6 +1,7 @@
 ---
 name: address-pr-comments
 description: Resolve review threads on an existing pull request and prepare a response summary.
+uses_tools: [shell_run]
 ---
 
 Use when: The user asks to address unresolved review comments on a pull request.

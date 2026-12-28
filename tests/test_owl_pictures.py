@@ -410,7 +410,7 @@ def test_a_picture_that_cannot_be_changed_is_never_sent(
 ):
     source = "πηγή.png"
     if case == "no picture":
-        (workspace / source).write_text("όχι εικόνα")
+        (workspace / source).write_text("όχι εικόνα", encoding="utf-8")
     elif case == "outside":
         source = str(tmp_path / "ξένη.png")
         Path(source).write_bytes(_picture())

@@ -91,16 +91,6 @@ class ExpectationDisposition(StrEnum):
     NOT_APPLICABLE = "not_applicable"
 
 
-class AdvisoryCompletionReason(StrEnum):
-    """Why an execute-intent turn finalized with zero verification-relevant edits."""
-
-    NO_CHANGE_NEEDED = "no_change_needed"
-    CANNOT_REPRODUCE = "cannot_reproduce"
-    BLOCKED_MISSING_INFORMATION = "blocked_missing_information"
-    OUT_OF_SCOPE_REQUEST = "out_of_scope_request"
-    OTHER = "other"
-
-
 class TurnOutcome(StrEnum):
     """The semantic result the user asked the agent to produce.
 
@@ -246,18 +236,6 @@ class TurnSemantics:
 
         return _OUTCOME_EXECUTION_POSTURES[self.outcome]
 
-    @property
-    def requests_workspace_write(self) -> bool:
-        return TurnEffect.WRITE_WORKSPACE in self.requested_effects
-
-    @property
-    def workspace_target_paths(self) -> tuple[str, ...]:
-        return tuple(
-            target.value
-            for target in self.targets
-            if target.kind is TurnTargetKind.WORKSPACE_PATH and target.value
-        )
-
     def as_payload(self) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
@@ -351,20 +329,6 @@ class DispositionRecord:
 
 
 @dataclass(frozen=True)
-class AdvisoryCompletion:
-    """A recorded reason for finalizing an execute turn with no material edits."""
-
-    reason: AdvisoryCompletionReason
-    explanation: str = ""
-
-    def as_payload(self) -> dict[str, Any]:
-        return {
-            "reason": self.reason.value,
-            "explanation": self.explanation,
-        }
-
-
-@dataclass(frozen=True)
 class ExpectationAssessment:
     """The mechanical disposition of every expectation at finalization."""
 
@@ -372,10 +336,6 @@ class ExpectationAssessment:
     superseded: tuple[str, ...] = ()
     not_applicable: tuple[str, ...] = ()
     unaddressed: tuple[str, ...] = ()
-
-    @property
-    def has_unaddressed(self) -> bool:
-        return bool(self.unaddressed)
 
     def as_payload(self) -> dict[str, Any]:
         return {
@@ -534,64 +494,3 @@ def assess_expectations(
         not_applicable=tuple(not_applicable),
         unaddressed=tuple(unaddressed),
     )
-
-
-# ---------------------------------------------------------------------------
-# Finalization markers / summary lines (fail honest, never silent)
-# ---------------------------------------------------------------------------
-
-
-# What the markers below say is read by the person who asked: never internal labels (gate stages,
-# turn intents). What the request named and the turn did not show is in the closing note
-# (run_outcome.OUTCOME_NOTES), in the words of the request.
-
-
-DEFAULT_ADVISORY_COMPLETION_EXPLANATION = (
-    "This execute-intent turn finalized with no material edits, and no explicit "
-    "reason was recorded."
-)
-
-
-def resolve_advisory_completion(
-    recorded: AdvisoryCompletion | None,
-) -> AdvisoryCompletion:
-    """Return the recorded advisory completion, or a synthesized ``other`` default.
-
-    The gate never lets an execute turn finalize with zero material edits *silently*
-    — it always resolves an advisory-completion disposition. When the agent recorded
-    one it is used verbatim; otherwise a factual ``other`` reason is synthesized so
-    the finalization is honest and non-silent (never omission).
-    """
-    if recorded is not None:
-        return recorded
-    return AdvisoryCompletion(
-        reason=AdvisoryCompletionReason.OTHER,
-        explanation=DEFAULT_ADVISORY_COMPLETION_EXPLANATION,
-    )
-
-
-_ADVISORY_REASON_TEXT = {
-    AdvisoryCompletionReason.NO_CHANGE_NEEDED.value: "no change was needed",
-    AdvisoryCompletionReason.CANNOT_REPRODUCE.value: "the problem could not be reproduced",
-    AdvisoryCompletionReason.BLOCKED_MISSING_INFORMATION.value: "more information is needed",
-    AdvisoryCompletionReason.OUT_OF_SCOPE_REQUEST.value: "the request is outside this project",
-}
-
-
-def build_advisory_completion_summary(
-    reason: AdvisoryCompletionReason | str,
-    explanation: str,
-) -> str:
-    """Visible line appended when an execute turn finalizes with no material edits.
-
-    The agent's own explanation is shown when it recorded one; the synthesized default
-    (no reason recorded) is not, because it describes the gate rather than the work.
-    """
-    reason_value = reason.value if isinstance(reason, AdvisoryCompletionReason) else str(reason)
-    clean_explanation = " ".join(str(explanation or "").split())
-    if clean_explanation == DEFAULT_ADVISORY_COMPLETION_EXPLANATION:
-        clean_explanation = ""
-    detail = clean_explanation or _ADVISORY_REASON_TEXT.get(reason_value, "")
-    if not detail:
-        return "\n\n---\nNo files were changed in this turn."
-    return f"\n\n---\nNo files were changed: {detail.rstrip('.')}."

@@ -401,6 +401,14 @@ def _mcp_status_payload(
         "table_rows": rows,
         "tool_server_approval": {"version": 1, "active": approval is not None},
         "bootstrap_errors": bootstrap_errors,
+        "config_problems": [
+            {
+                "path": str(problem.path),
+                "server_id": problem.server_id,
+                "message": problem.message,
+            }
+            for problem in manager.resolved_config.problems
+        ],
         "prompt_errors": prompt_errors,
         "metadata": metadata,
     }
@@ -615,12 +623,20 @@ def mcp_status(
                 payload={key: value for key, value in payload.items() if key != "table_rows"},
             )
             return
+        from rich.markup import escape
+
+        shown = {
+            str(json_row["startup_error"])
+            for json_row in payload.get("rows") or []
+            if json_row.get("startup_error")
+        }
+        for problem in payload["config_problems"]:
+            if problem["message"] not in shown:
+                console.print(f"[yellow]MCP config warning:[/yellow] {escape(problem['message'])}")
         table_rows = list(payload.get("table_rows") or [])
         if not table_rows:
             console.print("No active MCP servers for this runtime.")
             return
-        from rich.markup import escape
-
         console.print(_mcp_status_table(rows=table_rows))
         for json_row in payload.get("rows") or []:
             if json_row.get("startup_error"):

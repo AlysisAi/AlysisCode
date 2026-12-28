@@ -19,6 +19,14 @@ class LLMEmptyResponseError(LLMError):
     """The provider finished a response that held neither text nor a tool call."""
 
 
+class LLMReplyWithheldError(LLMError):
+    """The provider refused to answer or filtered the answer, perhaps after part of it streamed.
+
+    That part must not go into a later request: with a declined reply in the history a provider
+    can go on declining.
+    """
+
+
 class LLMStreamNoProgressError(LLMError):
     """A streaming attempt produced no meaningful provider payload in time."""
 
@@ -27,10 +35,18 @@ class LLMStreamInterruptedError(LLMError):
     """The provider's stream ended before it said the response was complete. The response
     never finished, so none of it was used: asking again repeats no work."""
 
+    retry_reason = "provider_stream_interrupted"
+
+
+class LLMStreamTruncatedError(LLMStreamInterruptedError):
+    """The connection closed cleanly before the stream's end marker."""
+
+    retry_reason = "provider_stream_truncated"
+
 
 class LLMMalformedReplyError(LLMStreamInterruptedError):
-    """The provider said the response was complete, but a tool call in it can't be read. As with
-    an interrupted one, none of it was used, so it is asked for again."""
+    """What the provider sent can't be read: an event in its stream, or a tool call in a complete
+    response. As with an interrupted one, none of it was used, so it is asked for again."""
 
 
 class LLMOutputLimitError(LLMError):

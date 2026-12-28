@@ -6,6 +6,7 @@ import hashlib
 import io
 import re
 import sys
+import time
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -25,7 +26,7 @@ from pptx.chart.data import CategoryChartData
 from pptx.enum.chart import XL_CHART_TYPE
 from pptx.util import Inches
 
-from alysis_code.office import sheets, slides, word
+from alysis_code.office import edit_review, package_parts, sheets, slides, word
 
 
 def _texts(path: Path) -> list[list[str]]:
@@ -138,6 +139,144 @@ def test_a_slide_change_written_in_the_wrong_place_is_told_where_it_goes(tmp_pat
             slides.edit(source, spec, tmp_path / "new.pptx", tmp_path)
     shown = slides.GUIDE["add_move_or_remove_slides"]["edits"]
     assert [next(iter(entry)) for entry in shown] == ["add_slide", "remove_slide", "move_slide"]
+
+
+def _notes(path: Path) -> list[str | None]:
+    return [
+        slide.notes_slide.notes_text_frame.text if slide.has_notes_slide else None
+        for slide in Presentation(str(path)).slides
+    ]
+
+
+def _parts(path: Path) -> dict[str, bytes]:
+    with zipfile.ZipFile(path) as package:
+        assert len(set(package.namelist())) == len(package.namelist())
+        return {name: package.read(name) for name in package.namelist()}
+
+
+def _check_links(path: Path) -> None:
+    """Every part a deck points at is there, and has a content type of its own or by its ending."""
+    parts = _parts(path)
+    types = etree.fromstring(parts["[Content_Types].xml"])
+    declared = [item.get("PartName") for item in types if item.get("PartName")]
+    assert len(set(declared)) == len(declared)
+    assert {name.lstrip("/") for name in declared} <= parts.keys()
+    for name in (name for name in parts if name.endswith(".rels")):
+        owner = name.replace("_rels/", "", 1)[: -len(".rels")]
+        for link in etree.fromstring(parts[name]):
+            if link.get("TargetMode") != "External":
+                assert package_parts.target_part(owner, link.get("Target")) in parts
+
+
+def test_a_new_deck_has_the_speaker_notes_it_was_given(tmp_path: Path) -> None:
+    spec = {
+        "slides": [
+            {"title": "Αρχή", "speaker_notes": "Καλημέρα σε όλους.\nΔύο λόγια για εμάς."},
+            {"title": "No notes"},
+            {"title": "البداية", "speaker_notes": "مرحبا بكم"},
+        ]
+    }
+    created = slides.create(spec, tmp_path / "deck.pptx", tmp_path)
+    assert [slide.get("speaker_notes") for slide in created["slides"]] == [
+        "Καλημέρα σε όλους.\nΔύο λόγια για εμάς.",
+        None,
+        "مرحبا بكم",
+    ]
+    _check_links(tmp_path / "deck.pptx")
+    deck = Presentation(str(tmp_path / "deck.pptx"))
+    paragraph = deck.slides[2].notes_slide.notes_text_frame.paragraphs[0]._p
+    assert paragraph.pPr.get("rtl") == "1"
+    masters = deck.part._element.findall(qn_p("notesMasterIdLst") + "/" + qn_p("notesMasterId"))
+    assert len(masters) == 1
+
+
+def qn_p(name: str) -> str:
+    return "{http://schemas.openxmlformats.org/presentationml/2006/main}" + name
+
+
+@pytest.mark.parametrize("order", [None, [2, 0, 1]])
+def test_speaker_notes_are_added_changed_and_emptied(tmp_path: Path, order) -> None:
+    path = tmp_path / "deck.pptx"
+    _deck(path, ["Α", "Β", "Γ"], order)
+    slides_before = {k: v for k, v in _parts(path).items() if k.startswith("ppt/slides/slide")}
+    first = _edit(path, [{"slide": n, "speaker_notes": f"Σημείωση {n}"} for n in (1, 3)])
+    path = tmp_path / "new.pptx"
+    assert first["edited_slides"] == [1, 3]
+    assert _notes(path) == ["Σημείωση 1", None, "Σημείωση 3"]
+    _check_links(path)
+    # The slides themselves stay byte for byte what they were.
+    assert slides_before.items() <= _parts(path).items()
+
+    _edit(
+        path,
+        [
+            {"slide": 1, "speaker_notes": ""},
+            {"slide": 2, "speaker_notes": "eins\nzwei"},
+            {"slide": 3, "speaker_notes": "neu"},
+        ],
+        "again.pptx",
+    )
+    assert _notes(tmp_path / "again.pptx") == ["", "eins\nzwei", "neu"]
+    _check_links(tmp_path / "again.pptx")
+    assert sum("notesMasters/notesMaster" in name for name in _parts(tmp_path / "again.pptx")) == 1
+
+
+def test_new_notes_keep_the_look_of_the_old_ones_and_the_deck_its_notes_master(tmp_path) -> None:
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[1])
+    slide.shapes.title.text = "Title"
+    run = slide.notes_slide.notes_text_frame.paragraphs[0].add_run()
+    run.text, run.font.bold = "old", True
+    deck.slides.add_slide(deck.slide_layouts[1]).shapes.title.text = "Second"
+    path = tmp_path / "deck.pptx"
+    deck.save(str(path))
+    master = _parts(path)["ppt/notesMasters/notesMaster1.xml"]
+    _edit(path, [{"slide": n, "speaker_notes": "one\ntwo"} for n in (1, 2)])
+    saved = Presentation(str(tmp_path / "new.pptx"))
+    frame = saved.slides[0].notes_slide.notes_text_frame
+    assert [(p.runs[0].text, p.runs[0].font.bold) for p in frame.paragraphs] == [
+        ("one", True),
+        ("two", True),
+    ]
+    assert _notes(tmp_path / "new.pptx") == ["one\ntwo", "one\ntwo"]
+    parts = _parts(tmp_path / "new.pptx")
+    assert [parts[name] for name in parts if "/notesMasters/notesMaster" in name] == [master]
+    _check_links(tmp_path / "new.pptx")
+
+
+def test_a_new_slide_gets_notes_of_its_own_and_a_removed_one_takes_its_notes_along(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "deck.pptx"
+    _deck(path, ["A", "B"])
+    _edit(path, [{"slide": n, "speaker_notes": f"old {n}"} for n in (1, 2)], "noted.pptx")
+    _edit(
+        tmp_path / "noted.pptx",
+        [
+            {"add_slide": {"after": 1, "speaker_notes": "new"}},
+            {"add_slide": {"after": 2}},
+            {"remove_slide": 1},
+        ],
+    )
+    assert _notes(tmp_path / "new.pptx") == ["new", "old 2", None]
+    _check_links(tmp_path / "new.pptx")
+
+
+@pytest.mark.parametrize(
+    "edits, message",
+    [
+        ([{"slide": 1, "speaker_notes": ["a"]}], "speaker_notes must be text"),
+        ([{"slide": 4, "speaker_notes": "a"}], "slide"),
+        ([{"slide": 1, "speaker_notes": "a", "text": "b"}], "Allowed: slide, speaker_notes"),
+        ([{"slide": 1, "speaker_notes": "a"}, {"slide": 1, "speaker_notes": "b"}], "once"),
+    ],
+)
+def test_speaker_notes_that_cannot_be_written_say_why(tmp_path: Path, edits, message) -> None:
+    path = tmp_path / "deck.pptx"
+    _deck(path, ["A"])
+    with pytest.raises(ValueError, match=message):
+        _edit(path, edits)
+    assert not (tmp_path / "new.pptx").exists()
 
 
 def test_a_copied_slide_keeps_its_picture_but_never_shares_a_chart(tmp_path: Path) -> None:
@@ -302,6 +441,18 @@ def test_a_new_word_row_says_where_it_went(tmp_path: Path, place, said) -> None:
     assert change.split("now ")[1].split(", below")[0].split(" (")[0] in new["in_table"]
 
 
+def test_a_row_after_the_heading_row_of_a_new_table_is_an_ordinary_row(tmp_path: Path) -> None:
+    source = tmp_path / "a.docx"
+    rows = [["Θέση", "ποσό"], ["Ενοίκιο", "850"]]
+    word.create({"blocks": [{"kind": "table", "rows": rows}]}, source, tmp_path)
+    inspected = word.inspect(source)
+    _word_edit(source, inspected, [{"insert_row_after": "paragraph:1", "cells": ["Ρεύμα", "95"]}])
+    table = Document(tmp_path / "new.docx").tables[0]
+    assert [cell.text for cell in table.rows[1].cells] == ["Ρεύμα", "95"]
+    shaded = [any(True for _ in row._tr.iter(qn("w:shd"))) for row in table.rows]
+    assert shaded == [True, False, False]
+
+
 def test_every_other_word_change_says_where_it_went_too(tmp_path: Path) -> None:
     source = tmp_path / "a.docx"
     result = _word_edit(
@@ -455,6 +606,46 @@ def _excel_workbook(path: Path) -> dict:
     return sheets.inspect(path)
 
 
+@pytest.mark.parametrize("from_excel", [False, True])
+def test_a_cell_gets_its_content_and_every_format_named_for_it(tmp_path: Path, from_excel) -> None:
+    source = tmp_path / "Έξοδα.xlsx"
+    before = (_excel_workbook if from_excel else _workbook)(source)
+    name = "Έξοδα" if from_excel else "Πωλήσεις"
+    changes = [
+        {"range": "H1:H3", "format": {"number_format": "#,##0.00", "font_color": "#112233"}},
+        {"cell": "H3", "formula": "=1+1"},
+        {"range": "H2:H3", "format": {"bold": True, "font_color": "#445566"}},
+    ]
+    spec = {
+        "expected_source_sha256": before["source_sha256"],
+        "changes": [{"sheet": name, **change} for change in changes],
+    }
+    sheets.edit(source, spec, tmp_path / "new.xlsx", tmp_path)
+    sheet = load_workbook(tmp_path / "new.xlsx")[name]
+    assert [sheet[f"H{row}"].number_format for row in (1, 2, 3)] == ["#,##0.00"] * 3
+    assert [bool(sheet[f"H{row}"].font.bold) for row in (1, 2, 3)] == [False, True, True]
+    assert [sheet[f"H{row}"].font.color.rgb[-6:] for row in (1, 3)] == ["112233", "445566"]
+    assert sheet["H3"].value == "=1+1"
+
+
+@pytest.mark.parametrize("from_excel", [False, True])
+def test_two_contents_for_one_cell_are_refused_and_the_cell_is_named(
+    tmp_path: Path, from_excel
+) -> None:
+    source = tmp_path / "Έξοδα.xlsx"
+    before = (_excel_workbook if from_excel else _workbook)(source)
+    name = "Έξοδα" if from_excel else "Πωλήσεις"
+    spec = {
+        "expected_source_sha256": before["source_sha256"],
+        "changes": [
+            {"sheet": name, "range": "H1:H9", "value": "–"},
+            {"sheet": name, "cell": "H4", "formula": "=1+1"},
+        ],
+    }
+    with pytest.raises(ValueError, match=f"{name}!H4 gets two contents"):
+        sheets.edit(source, spec, tmp_path / "new.xlsx", tmp_path)
+
+
 def test_cells_of_a_workbook_from_excel_change_and_the_rest_of_it_stays(tmp_path: Path) -> None:
     source = tmp_path / "Έξοδα.xlsx"
     before = _excel_workbook(source)
@@ -523,7 +714,10 @@ def test_an_edit_the_calculator_cannot_check_is_still_delivered(tmp_path, monkey
         json.dumps(
             {
                 "expected_source_sha256": before["source_sha256"],
-                "changes": [{"sheet": "Έξοδα", "cell": "B2", "value": 7}],
+                "changes": [
+                    {"sheet": "Έξοδα", "cell": "B2", "value": 7},
+                    {"sheet": "Έξοδα", "cell": "H9", "formula": "=TODAY()"},
+                ],
             }
         ),
         encoding="utf-8",
@@ -654,7 +848,7 @@ def test_word_text_beside_links_bookmarks_and_tabs_can_be_replaced(tmp_path: Pat
     with zipfile.ZipFile(tmp_path / "new.docx") as package:
         saved = package.read("word/document.xml").decode()
     assert "bookmarkStart" in saved and "w:hyperlink" in saved and "<w:tab/>" in saved
-    with pytest.raises(ValueError, match="tab or line break"):
+    with pytest.raises(ValueError, match="tab, line break"):
         _word_edit(source, before, [{"locator": "paragraph:1", "find": "1\tΠ", "replace": "x"}])
 
 
@@ -1335,6 +1529,32 @@ def test_an_empty_text_is_a_result_and_not_a_missing_one(tmp_path: Path) -> None
         cell_reading.copied_rows(data, "A1:C1")
 
 
+def test_a_saved_csv_holds_dates_times_and_durations_as_a_spreadsheet_shows_them(tmp_path):
+    import csv
+    from datetime import date, datetime, time, timedelta
+
+    from alysis_code.office import cell_reading
+
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["Ημερομηνία", "Έναρξη", "Ώρα", "Διάρκεια", "Πληρώθηκε", "Ποσό"])
+    sheet.append(
+        [date(2026, 6, 5), datetime(2026, 6, 5, 14, 30), time(9, 5), timedelta(hours=30), True, 4.5]
+    )
+    sheet["D2"].number_format = "[h]:mm:ss"
+    sheet.append([None, None, None, timedelta(minutes=1, seconds=5), False, 0])
+    sheet["D3"].number_format = "[h]:mm:ss"
+    stream = io.BytesIO()
+    book.save(stream)
+    output = tmp_path / "ώρες.csv"
+    result = cell_reading.save_csv(stream.getvalue(), "A1:F3", output)
+    assert list(csv.reader(output.read_text("utf-8").splitlines()))[1:] == [
+        ["2026-06-05", "2026-06-05 14:30:00", "09:05:00", "30:00:00", "TRUE", "4.5"],
+        ["", "", "", "00:01:05", "FALSE", "0"],
+    ]
+    assert "YYYY-MM-DD" in result["note"]
+
+
 def _workbook_edit(source: Path, changes: list[dict], output: str = "new.xlsx") -> dict:
     """An edit as an agent makes it."""
     import json
@@ -1446,6 +1666,16 @@ def test_what_leaves_out_a_new_row_is_pointed_out(tmp_path: Path, in_place, monk
     ]
     total = _workbook_edit(source, totals, "total.xlsx")
     assert "check_before_answering" not in changed and "check_before_answering" not in total
+
+
+@pytest.mark.parametrize(
+    "long", ["A" * 100_000, "'" * 100_000, "x.1" * 40_000], ids=["letters", "quotes", "dots"]
+)
+def test_a_very_long_name_in_a_formula_is_read_at_once(long: str) -> None:
+    started = time.monotonic()
+    found = list(edit_review._ranges(f"=SUM(Daten!A2:A5,'It''s'!$B$2:$C$9)+{long}", "Blatt"))
+    assert time.monotonic() - started < 5
+    assert found == [("daten", (1, 2, 1, 5)), ("it's", (2, 2, 3, 9))]
 
 
 def test_a_subtotal_of_earlier_rows_is_not_asked_to_grow(tmp_path: Path, monkeypatch) -> None:

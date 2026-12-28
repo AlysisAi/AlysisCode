@@ -114,13 +114,13 @@ class _RecordingGuard:
         self.calls.append(tool_name)
 
 
-def _session(tmp_path, *, guard, surface=None, stream=False):
+def _session(tmp_path, *, guard, surface=None, stream=False, mode="readonly"):
     cfg = _cfg()
     cfg.stream = stream
     return create_session(
         cfg=cfg,
         root=tmp_path,
-        mode="readonly",
+        mode=mode,
         yes=True,
         max_steps=4,
         no_log=False,
@@ -287,5 +287,64 @@ def test_denied_sensitive_read_cannot_deliver_or_retain_pixels(tmp_path):
         assert client.image_counts == [0]
         assert not session.tools["asset_view"].visual_delivery._pending
         assert "asset_visual_delivered" not in _assert_clean_logs(session, client)
+    finally:
+        session.close()
+
+
+def _pdf(path, pages):
+    from reportlab.pdfgen.canvas import Canvas
+
+    canvas = Canvas(str(path), pagesize=(200, 200))
+    for number in range(1, pages + 1):
+        canvas.setFillColorRGB(number / 10, 0, 0)
+        canvas.rect(0, 0, 200, 200, stroke=0, fill=1)
+        canvas.showPage()
+    canvas.save()
+
+
+@pytest.mark.parametrize("sees,pages,shown", [(True, 1, 1), (True, 6, 3), (False, 6, 0)])
+def test_checking_a_finished_file_brings_its_first_pages_along(tmp_path, sees, pages, shown):
+    _pdf(tmp_path / "Αναφορά.pdf", pages)
+    session = _session(tmp_path, guard=_RecordingGuard(), mode="auto")
+    overrides = session.cfg.extra_fields["model_metadata_overrides"]["models"]
+    overrides["visual-fixture"]["supports_vision"] = sees
+    try:
+        tool = session.tools["artifact_check"]
+        result = tool.run({"path": "Αναφορά.pdf"})
+        images = [page["image"] for page in result["preview"]["pages"]]
+        assert len(images) == pages
+        assert result.get("pagesShown", []) == images[:shown]
+        # What isn't shown has to be opened, and a model that sees nothing isn't told otherwise.
+        assert ("asset_view" in result["next"]) == (shown < pages)
+        message = tool.visual_delivery.take_visual_message(result.get("visual_delivery_id"))
+        assert len(_image_parts([message] if message else [])) == shown
+        for number, part in enumerate(_image_parts([message] if message else []), 1):
+            png = base64.b64decode(part["image_url"]["url"].partition(",")[2])
+            red = Image.open(io.BytesIO(png)).convert("RGB").getpixel((5, 5))[0]
+            assert abs(red - number * 25.5) < 2
+        # The host's own copy of the report has nothing to do with the model's pictures.
+        assert "visual_delivery_id" not in tool.metadata["artifact_reports"][0]
+    finally:
+        session.close()
+
+
+def test_page_pictures_of_a_check_reach_the_next_request(tmp_path):
+    _pdf(tmp_path / "raport.pdf", 2)
+
+    class Client(_Client):
+        def chat(self, *, messages, **kwargs):
+            response = super().chat(messages=messages, **kwargs)
+            if len(self.requests) == 1:
+                response.tool_calls[0] = ToolCall(
+                    id="view-local", name="artifact_check", arguments={"path": self.path}
+                )
+            return response
+
+    session = _session(tmp_path, guard=_RecordingGuard(), mode="auto")
+    session.client = client = Client(path="raport.pdf")
+    try:
+        assert session.run_turn("Sprawdź raport.pdf.") == 0
+        assert client.image_counts == [0, 2, 2]
+        _assert_clean_logs(session, client)
     finally:
         session.close()

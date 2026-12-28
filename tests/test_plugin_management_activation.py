@@ -5,6 +5,7 @@ import json
 
 import pytest
 
+from alysis_code.extensions.component_activation import build_plugin_activation_index
 from alysis_code.extensions.models import RegistryEntry, RegistryFile
 from alysis_code.extensions.workspace_trust import grant_workspace_trust
 from alysis_code.ide.management_protocol import ProtocolError, handle_management_method
@@ -72,3 +73,23 @@ def test_management_enablement_matches_runtime_workspace_trust(tmp_path, monkeyp
     listing, info = status()
     assert not listing["extensions"][0]["enabled_effective"]
     assert not info["enabled_effective"]
+
+
+@pytest.mark.parametrize("content", ["<<<<<<< HEAD", '{"enabled": 1}'])
+def test_a_broken_project_plugin_file_does_not_stop_the_list_or_a_session(
+    tmp_path, monkeypatch, content
+):
+    monkeypatch.setenv("ALYSIS_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("ALYSIS_DATA_DIR", str(tmp_path / "data"))
+    overrides = tmp_path / "project" / ".alysis" / "extensions.json"
+    overrides.parent.mkdir(parents=True)
+    overrides.write_text(content, encoding="utf-8")
+
+    listed = handle_management_method(
+        "ext.list", {"workspace": str(tmp_path / "project")}, request_id=1
+    )
+
+    assert listed["extensions"] == []
+    assert listed["workspace_trust"]["state"] == "untrusted"
+    assert build_plugin_activation_index(tmp_path / "project").slug_to_plugin_id == {}
+    assert overrides.read_text(encoding="utf-8") == content

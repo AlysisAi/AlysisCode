@@ -8,7 +8,7 @@ import pytest
 
 from alysis_code.bots.models import BotInput, HistoryQuery, TaskInput
 from alysis_code.bots.store import Store
-from alysis_code.bots.text_search import excerpt, loose_fold
+from alysis_code.text_search import excerpt, loose_fold
 
 
 @pytest.fixture
@@ -144,6 +144,9 @@ def test_excerpts_cut_around_the_match_on_whole_characters():
         ("Straße ﬁle İstanbul", "strasse file istanbul"),
         ("  many\t\nspaces  ", "many spaces"),
         ("مَرْحَبًا", "مرحبا"),
+        ("Łódź, SØREN, Đorđević", "lodz, soren, dordevic"),
+        ("ısparta ISPARTA", "isparta isparta"),
+        ("Қазақстан", "казакстан"),
     ],
 )
 def test_loose_folding_drops_marks_forms_and_extra_spacing(text, folded):

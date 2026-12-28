@@ -159,6 +159,21 @@ def test_posix_sandbox_shells_report_posix_syntax(
     assert f"backend={backend}; shell=sh; use POSIX shell syntax" in line
 
 
+def test_the_mac_shell_line_leaves_git_to_the_git_policy_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Git policy allows lists of literal Git commands. The shell line once told the model
+    the opposite, one command per call, in the same prompt."""
+    monkeypatch.setattr(prompt_context.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(sandbox_runner.shutil, "which", lambda _name: "/bin/test-backend")
+    monkeypatch.setattr(sandbox_runner.os.path, "exists", lambda _path: True)
+    cfg = _config(backend="seatbelt")
+    policy = prompt_context._sandbox_git_policy_line(cfg)
+    assert policy is not None and "lists of them joined by &&, || or ;" in policy
+    shell = prompt_context._shell_execution_context_line(cfg, mode="auto")
+    assert "backend=seatbelt" in shell and "git" not in shell.casefold()
+
+
 def test_unavailable_backend_does_not_claim_host_execution_or_powershell(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

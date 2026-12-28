@@ -41,6 +41,7 @@ _MAX_MODELS = 5_000
 _MAX_MODEL_ID_LENGTH = 512
 _STREAM_CHUNK_SIZE = 64 * 1024
 _USER_AGENT = "alysis-code"
+_STATUS_REASONS = {401: "refused", 403: "refused", 404: "address_not_found"}
 _ANTHROPIC_VERSION = "2023-06-01"
 
 _NON_CHAT_MODES = frozenset(
@@ -150,7 +151,12 @@ class ProviderModelCatalogError(RuntimeError):
 
     Messages intentionally contain neither response bodies nor request exception
     details because both can echo credentials supplied by a user-controlled endpoint.
+    ``reason`` is ``unreachable``, ``refused`` (the key) or ``address_not_found`` where that is known.
     """
+
+    def __init__(self, message: str, *, reason: str = "") -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 def provider_model_catalog_strategy(profile: ProfileSpec) -> ProviderModelCatalogStrategy:
@@ -409,6 +415,8 @@ def _discover_openai_models(
         raw_models = payload
     elif isinstance(payload, dict):
         raw_models = payload.get("data")
+        if raw_models is None and "data" in payload:
+            return ()  # Ollama writes null while it has no model.
         if raw_models is None:
             raw_models = payload.get("models")
     else:
@@ -480,7 +488,8 @@ def _get_json(
         ) as response:
             if not 200 <= response.status_code < 300:
                 raise ProviderModelCatalogError(
-                    f"Provider model catalog request failed (HTTP {response.status_code})."
+                    f"Provider model catalog request failed (HTTP {response.status_code}).",
+                    reason=_STATUS_REASONS.get(response.status_code, ""),
                 )
             content_length = _positive_int(response.headers.get("content-length"))
             if content_length is not None and content_length > _MAX_RESPONSE_BYTES:
@@ -498,12 +507,17 @@ def _get_json(
         raise
     except Exception as exc:  # noqa: BLE001 - never leak request details from provider errors
         raise ProviderModelCatalogError(
-            f"Provider model catalog request failed ({type(exc).__name__})."
+            f"Provider model catalog request failed ({type(exc).__name__}).",
+            reason="unreachable"
+            if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
+            else "",
         ) from None
     try:
         return json.loads(bytes(body))
     except Exception:  # noqa: BLE001 - body is untrusted and must not appear in the error
-        raise ProviderModelCatalogError("Provider model catalog returned malformed JSON.") from None
+        raise ProviderModelCatalogError(
+            "Provider model catalog returned malformed JSON.", reason="address_not_found"
+        ) from None
 
 
 def _gemini_catalog_base_url(base_url: str) -> str:

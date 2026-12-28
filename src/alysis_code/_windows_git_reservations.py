@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import os
 import time
+from collections.abc import Iterator
 from ctypes import wintypes as w
 from pathlib import Path
 
@@ -57,16 +59,45 @@ class GitLease:
         self.api.CloseHandle(self.handle)
 
 
+def _names_to_reserve(root: Path, paths: list[str]) -> Iterator[tuple[tuple[str, ...], bool]]:
+    """Each entry below ``root`` that ``paths`` need, as (parts, is a directory), parents first."""
+    seen = set()
+    for value in paths:
+        path = Path(value)
+        if not path.is_relative_to(root) or path == root:
+            continue
+        parts = path.relative_to(root).parts
+        for end in range(1, len(parts) + 1):
+            if parts[:end] not in seen:
+                seen.add(parts[:end])
+                yield (
+                    parts[:end],
+                    end < len(parts) or value.endswith(("/", "\\")) or path.is_dir(),
+                )
+
+
 class GitReservations:
-    def __init__(self, on_made=None):
-        """``on_made`` hears about the entries as soon as they exist (``ForegroundRecords``)."""
+    def __init__(self, on_made=None, on_planned=None):
+        """``on_planned`` hears which entries are about to be made, ``on_made`` which exist now.
+
+        Both are for the records that outlive this process (``ForegroundRecords``).
+        """
         self.on_made = on_made
+        self.on_planned = on_planned
         self.api = _Api()
         self.pins = []
         self.created = []
 
     def reserve(self, root: Path, paths: list[str]):
         known = len(self.created)
+        if self.on_planned is not None:
+            names = [
+                (root.joinpath(*parts), directory)
+                for parts, directory in _names_to_reserve(root, paths)
+            ]
+            missing = [(path, directory) for path, directory in names if not os.path.lexists(path)]
+            if missing:
+                self.on_planned(missing)
         try:
             self._reserve(root, paths)
         finally:
@@ -92,54 +123,42 @@ class GitReservations:
                 )
             )
             pin.validate()
-        root_handle = pin.handles[-1]
-        opened = {}
-        for value in paths:
-            path = Path(value)
-            if not path.is_relative_to(root) or path == root:
-                continue
-            parent = root_handle
-            parts = path.relative_to(root).parts
-            for index, part in enumerate(parts):
-                key = parts[: index + 1]
-                directory = index < len(parts) - 1 or value.endswith(("/", "\\")) or path.is_dir()
-                if key in opened:
-                    parent = opened[key]
-                    continue
-                try:
-                    handle = api.open_relative(
-                        parent,
-                        part,
-                        directory=directory,
-                        create=True,
-                        create_new=True,
-                        metadata_only=True,
-                        read_data=True,
-                    )
-                    info = api.info(handle)
-                    self.created.append((root.joinpath(*key), handle, info.identity(), directory))
-                    if not directory:
-                        # A command watched for the files it changes, in another
-                        # thread, is not charged with this file appearing.
-                        from .sandbox_bookkeeping import note_reservation_file
-
-                        note_reservation_file(root.joinpath(*key), api.stat(handle), removed=False)
-                except FileExistsError:
-                    handle = api.open_relative(
-                        parent,
-                        part,
-                        directory=directory,
-                        create=False,
-                        metadata_only=True,
-                        read_data=True,
-                    )
+        opened = {(): pin.handles[-1]}
+        for key, directory in _names_to_reserve(root, paths):
+            parent, part = opened[key[:-1]], key[-1]
+            try:
+                handle = api.open_relative(
+                    parent,
+                    part,
+                    directory=directory,
+                    create=True,
+                    create_new=True,
+                    metadata_only=True,
+                    read_data=True,
+                )
                 info = api.info(handle)
-                if info.attributes & 0x400:
-                    api.close(handle)
-                    raise ValueError("Protected Git path cannot be a reparse point")
-                opened[key] = handle
-                pin.handles.append(handle)
-                parent = handle
+                self.created.append((root.joinpath(*key), handle, info.identity(), directory))
+                if not directory:
+                    # A command watched for the files it changes, in another
+                    # thread, is not charged with this file appearing.
+                    from .sandbox_bookkeeping import note_reservation_file
+
+                    note_reservation_file(root.joinpath(*key), api.stat(handle), removed=False)
+            except FileExistsError:
+                handle = api.open_relative(
+                    parent,
+                    part,
+                    directory=directory,
+                    create=False,
+                    metadata_only=True,
+                    read_data=True,
+                )
+            info = api.info(handle)
+            if info.attributes & 0x400:
+                api.close(handle)
+                raise ValueError("Protected Git path cannot be a reparse point")
+            opened[key] = handle
+            pin.handles.append(handle)
 
     def detach(self) -> list[tuple[Path, tuple[int, bytes], bool]]:
         """Stop holding the entries without removing them, and say which ones were made here.

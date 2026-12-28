@@ -4,10 +4,11 @@ import hashlib
 import os
 import re
 import shlex
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
 
+from .check_programs import NODE_FAMILIES, check_program_family
 from .config import (
     VERIFY_PYTHON_LAUNCHER_RE,
     normalize_verify_module_invocation,
@@ -88,7 +89,8 @@ class VerificationCommandAnalysis:
     @property
     def uses_opaque_inline_code(self) -> bool:
         """Whether a non-shell interpreter receives opaque inline source."""
-        return _command_uses_opaque_inline_code(self.normalized_command)
+        source = program_from_here_document(self.normalized_command) or self.normalized_command
+        return _command_uses_opaque_inline_code(source)
 
 
 _ENV_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
@@ -192,11 +194,13 @@ _TOOLCHAIN_BASENAMES: dict[str, frozenset[str]] = {
     "broad": frozenset({"makefile", "justfile"}),
 }
 _VERIFICATION_FAMILY_TOOLCHAINS: dict[str, str] = {
+    **dict.fromkeys(NODE_FAMILIES, "node"),
     "pytest": "python",
     "unittest": "python",
     "mypy": "python",
     "ruff:check": "python",
     "node:test": "node",
+    **{f"bun:{script}": "node" for script in _NODE_ASSERTIVE_SCRIPTS},
     "npm:test": "node",
     "npm:build": "node",
     "npm:lint": "node",
@@ -325,7 +329,30 @@ def analyze_verification_command(
             source=source,
             contract_type=contract_type,
         )
-    if "\n" in original or "\r" in original:
+    program = program_from_here_document(normalized)
+    if program is not None:
+        return replace(
+            analyze_verification_command(
+                program,
+                source=source,
+                contract_type=contract_type,
+                trusted=trusted,
+                workspace_root=workspace_root,
+                capture_checker_fingerprints=capture_checker_fingerprints,
+            ),
+            original_command=original,
+            normalized_command=normalized,
+        )
+
+    unwrapped = normalized
+    several_commands = _has_line_break_between_commands(unwrapped)
+    while not several_commands:
+        wrapped = _unwrap_shell_wrapper_command(unwrapped)
+        if not wrapped or wrapped == unwrapped:
+            break
+        unwrapped = wrapped
+        several_commands = _has_line_break_between_commands(unwrapped)
+    if several_commands:
         return _analysis(
             original,
             normalized,
@@ -338,13 +365,6 @@ def analyze_verification_command(
             source=source,
             contract_type=contract_type,
         )
-
-    unwrapped = normalized
-    while True:
-        wrapped = _unwrap_shell_wrapper_command(unwrapped)
-        if not wrapped or wrapped == unwrapped:
-            break
-        unwrapped = wrapped
 
     tokens = _shell_tokens(unwrapped)
     if tokens is None:
@@ -540,6 +560,7 @@ _BENIGN_NON_EXECUTION_REASONS = frozenset(
         "maven_test_zero_tests",
         "maven_verify_zero_tests",
         "no_applicable_verification",
+        "no_tests_run",
         "npm_test_zero_tests",
         "pnpm_test_zero_tests",
         "pytest_no_tests_collected",
@@ -565,6 +586,11 @@ def is_benign_non_execution_reason(reason: str | None) -> bool:
 # solve to two 60-minute timeouts). Each message names the concrete fix:
 # re-run the single underlying command so its own exit code is the verdict.
 _VERIFICATION_REJECTION_GUIDANCE: dict[str, str] = {
+    "unknown_verification_capability": (
+        "Nothing shows that this command fails on a wrong result. Pass a test runner or a "
+        "short script that asserts the result, or run it with shell_run. It is not a failure "
+        "of your code."
+    ),
     "unsafe_pipeline": (
         "A pipeline reports only the last stage's exit code, so a failing test "
         "piped into `tail`/`head`/`grep` looks like a pass. Pass just the test "
@@ -669,6 +695,64 @@ def _normalize_command(command: str) -> str:
     # The shell parser handles spacing between tokens; spacing inside an
     # operand, quoted expression, or inline program must reach it unchanged.
     return str(command or "").strip()
+
+
+def _has_line_break_between_commands(command: str) -> bool:
+    """Whether the shell reads more than one command here: a line break inside quotes, as in a
+    short program after ``python -c``, is part of an argument."""
+    if "\n" not in command and "\r" not in command:
+        return False
+    if is_windows_verifier_command(command):
+        return True
+    quote = ""
+    escaped = False
+    for character in command:
+        if escaped:
+            escaped = False
+        elif character == "\\" and quote != "'":
+            escaped = True
+            continue
+        elif quote:
+            quote = "" if character == quote else quote
+            continue
+        elif character in "'\"":
+            quote = character
+            continue
+        if not quote and character in "\r\n":
+            return True
+    return False
+
+
+_HERE_DOCUMENT = re.compile(
+    r"(?P<command>[^\n<]+?)[ \t]*<<[ \t]*(?P<quote>['\"]?)(?P<end>\w+)(?P=quote)[ \t]*\r?\n"
+    r"(?P<text>.*)\n(?P=end)",
+    re.DOTALL,
+)
+
+
+def program_from_here_document(command: str) -> str | None:
+    """``python - <<'END' … END`` as the ``python -c '…'`` that does the same."""
+    match = _HERE_DOCUMENT.fullmatch(command)
+    if match is None:
+        return None
+    text = match["text"].replace("\r\n", "\n")
+    if match["end"] in text.split("\n"):
+        # The document ends earlier, and commands follow it.
+        return None
+    if not match["quote"] and re.search(r"[$`\\]", text):
+        # The shell changes the text before the program gets it.
+        return None
+    words = _shell_tokens(match["command"])
+    if words and words[-1] == "-":
+        words.pop()
+        start = match["command"].rstrip()[:-1].rstrip()
+    else:
+        start = match["command"]
+    if not words:
+        return None
+    head = _command_head(words[-1])
+    option = "-c" if head in _PYTHON_EXECUTABLES else "-e" if head == "node" else ""
+    return f"{start} {option} {shlex.quote(text)}" if option else None
 
 
 def _shell_tokens(command: str) -> list[str] | None:
@@ -885,15 +969,11 @@ def _command_family(parts: list[str], *, trusted: bool) -> str | None:
         return "node:test"
     if head == "cargo" and tail and tail[0] in {"test", "check"}:
         return f"cargo:{tail[0]}"
-    if head in {"mvn", "mvnw", "./mvnw"} and tail and tail[0] in {"test", "verify"}:
-        return f"maven:{tail[0]}"
-    if head in {"gradle", "gradlew", "./gradlew"} and tail and tail[0] == "test":
-        return "gradle:test"
     if head == "dotnet" and tail and tail[0] == "test":
         return "dotnet:test"
     if head == "mix" and tail and tail[0] == "test":
         return "mix:test"
-    if head in {"npm", "pnpm", "yarn"}:
+    if head in {"bun", "npm", "pnpm", "yarn"}:
         script = _node_assertive_script(parts)
         if script:
             return f"{head}:{script}"
@@ -916,6 +996,10 @@ def _command_family(parts: list[str], *, trusted: bool) -> str | None:
         return "assertion:http_readiness"
     if _is_assertive_python_snippet(parts):
         return "assertion:python_snippet"
+    if _is_assertive_node_snippet(parts):
+        return "assertion:node_snippet"
+    if program_family := check_program_family(parts):
+        return program_family
     if _repo_local_validation_executable(parts):
         return "assertion:repo_local_executable"
     if _interpreter_validation_script(parts):
@@ -958,7 +1042,12 @@ def _node_assertive_script(parts: list[str]) -> str | None:
         return None
     command = parts[idx].casefold()
     if command == "run" and idx + 1 < len(parts):
-        script = parts[idx + 1].casefold()
+        # The folder and other options can also stand between "run" and the script.
+        rest = [part.casefold() for part in parts[idx + 1 :]]
+        script = next((part for part in rest if not part.startswith("-")), "")
+    elif head == "bun":
+        # Without "run", Bun starts a program of its own ("bun test", "bun build").
+        return None
     elif head == "yarn" and command not in {"run", "exec"}:
         script = command
     else:
@@ -974,12 +1063,34 @@ def _unknown_capability_reason(parts: list[str]) -> str:
     return "unknown_verification_capability"
 
 
+# The statement, where one can begin: not a word in a text or a comment.
+_PYTHON_ASSERTION = re.compile(r"(?m)(?:^|[;:])[ \t]*assert\b")
+
+
 def _is_assertive_python_snippet(parts: list[str]) -> bool:
     if not _is_python_interpreter_snippet(parts):
         return False
-    snippet = " ".join(parts[2:]).strip()
-    compact = snippet.replace(" ", "")
-    return "assert " in snippet or ";assert" in compact or compact.startswith("assert")
+    return bool(_PYTHON_ASSERTION.search(parts[2]))
+
+
+# A call of Node's assert module. ``console.assert`` only prints, so it checks nothing.
+_NODE_ASSERTION = re.compile(r"(?<![\w$.])assert\s*(?:\.\s*\w+\s*)*\(")
+
+
+def _is_assertive_node_snippet(parts: list[str]) -> bool:
+    if not parts or _command_head(parts[0]) != "node":
+        return False
+    tail = parts[1:]
+    if not _interpreter_uses_inline_code("node", tail):
+        return False
+    options = _INTERPRETER_INLINE_CODE_OPTIONS["node"]
+    for option, code in zip(tail, [*tail[1:], ""], strict=True):
+        if option in options:
+            return bool(_NODE_ASSERTION.search(code))
+        name, separator, code = option.partition("=")
+        if separator and name in options:
+            return bool(_NODE_ASSERTION.search(code))
+    return False
 
 
 def _repo_local_validation_executable(parts: list[str]) -> bool:

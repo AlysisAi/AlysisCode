@@ -557,7 +557,7 @@ def requested_result_summary_text(response: Any, protected_taints: Collection[st
         return None
     # Only narrative results use this path. Raw tool envelopes/screenshots are
     # never a final-answer format, even under the explicit summary contract.
-    if re.search(r"(?:^|\n)\s*(?:```(?:json)?\s*\n)?[\[{]", text) or any(
+    if re.search(r"(?m)^[^\S\n]*[\[{]", text) or any(
         marker in text
         for marker in (
             "[MCP_UNTRUSTED_TEXT]",

@@ -17,13 +17,18 @@ from typing import Any
 import pytest
 
 from alysis_code import token_budget
+from alysis_code.agent.llm_calls import without_host_message_keys
 from alysis_code.agent.steering import build_steer_messages
+from alysis_code.compaction.spans import (
+    UNFINISHED_REPLY_CUT_OFF,
+    UNFINISHED_REPLY_KEY,
+)
 from alysis_code.config import AppConfig
 from alysis_code.ide import stdio_bridge
 from alysis_code.ide.prompt_queue import DurablePromptQueue
 from alysis_code.ide.stdio_bridge import StdioBridge
 from alysis_code.llm.http_cancellation import raise_if_cancelled
-from alysis_code.llm.types import LLMResponse, ToolCall
+from alysis_code.llm.types import LLMError, LLMResponse, ToolCall
 from alysis_code.user_questions import QUESTION_TIMEOUT_SECONDS
 
 CHAT = "saved-chat"
@@ -221,11 +226,90 @@ def test_the_part_of_a_reply_seen_before_stop_stays_in_the_conversation(
 
     engine.settled(engine.send("Go on from there"))
 
-    assert _said(model.requests[-1], "Tell me a story") == [
-        "Tell me a story",
-        "".join(parts),
-        "Go on from there",
+    *before, asked = _said(model.requests[-1], "Tell me a story")
+    assert before == ["Tell me a story", "".join(parts)]
+    assert "the user stopped it" in asked and asked.endswith("\n\nGo on from there")
+
+
+def _stream_then_fail(
+    model: _Model, *attempts: tuple[str, ...], error: str = "LLM request failed: disconnected"
+) -> None:
+    """The connection breaks in the middle of the reply, once for each attempt, and stays away."""
+
+    def during(*, on_text_delta=None, **_kwargs):
+        for number, parts in enumerate(attempts):
+            if number:
+                on_text_delta.stream_restart()
+            for part in parts:
+                on_text_delta(part)
+        model.during = None
+        raise LLMError(error)
+
+    model.during = during
+
+
+@pytest.mark.parametrize("reopened", [False, True])
+@pytest.mark.parametrize(
+    ("attempts", "seen"),
+    [
+        ([("Ο φαροφύλακας", " λεγόταν Μάρκος 🗼 και")], "Ο φαροφύλακας λεγόταν Μάρκος 🗼 και"),
+        ([("灯台守の名前は", "健太で、")], "灯台守の名前は健太で、"),
+        ([("The keeper was Mark", " and")], "The keeper was Mark and"),
+        # The new attempts never write: what the first one wrote is still on the screen.
+        ([("Ο Μάρκος",), (), ("\n",)], "Ο Μάρκος"),
+        ([("Ο Μάρκος",), ("Η", " Ελένη")], "Η Ελένη"),
+    ],
+)
+def test_the_part_of_a_reply_seen_before_it_failed_stays_in_the_conversation(
+    engines, attempts, seen: str, reopened: bool
+) -> None:
+    model = _Model()
+    engine = engines(model)
+    engine.create(stream=True)
+    _stream_then_fail(model, *attempts)
+    assert engine.settled(engine.send("Tell me a story"))["status"] == "failed"
+    if reopened:
+        engine.close()
+        engine = engines(model)
+        engine.create(stream=True)
+        engine.resume()
+
+    engine.settled(engine.send("Πώς τον έλεγαν;"))
+    engine.settled(engine.send("Ευχαριστώ"))
+
+    first, later = (_said(r, "Tell me a story") for r in model.requests[-2:])
+    assert first[:2] == ["Tell me a story", seen]
+    assert "cut off by an error" in first[2] and first[2].endswith("\n\nΠώς τον έλεγαν;")
+    assert later == [*first, "Έγινε.", "Ευχαριστώ"], "said once, and the same in every request"
+    assert not any("_alysis_unfinished_reply" in m for m in model.requests[-1])
+
+
+def test_a_reply_that_failed_before_anything_was_shown_adds_nothing(engines) -> None:
+    model = _Model()
+    engine = engines(model)
+    engine.create(stream=True)
+    _stream_then_fail(model, ("\n", " "))
+    engine.settled(engine.send("First"))
+
+    engine.settled(engine.send("Second"))
+
+    assert _said(model.requests[-1], "First") == ["First", "Second"]
+
+
+def test_the_note_on_an_unfinished_reply_goes_with_a_message_that_has_images() -> None:
+    picture = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+    history = [
+        {"role": "assistant", "content": "Ο Μάρ", UNFINISHED_REPLY_KEY: UNFINISHED_REPLY_CUT_OFF},
+        {"role": "system", "content": "setup"},
+        {"role": "user", "content": [{"type": "text", "text": "Και αυτός;"}, picture]},
     ]
+
+    sent = without_host_message_keys(history)
+
+    assert sent[:2] == [{"role": "assistant", "content": "Ο Μάρ"}, history[1]]
+    note, *rest = sent[2]["content"]
+    assert note["type"] == "text" and "unfinished" in note["text"]
+    assert rest == history[2]["content"]
 
 
 def test_a_reply_stopped_before_anything_was_shown_adds_nothing(engines) -> None:

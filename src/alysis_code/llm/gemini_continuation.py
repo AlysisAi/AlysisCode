@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 
+from ..cancellation import note_progress
 from ..mcp import github_policy_json
 from .error_metadata import apply_provider_error_metadata, stream_error_status
 from .gemini_generate_content import GeminiGenerateContentClient, error_body_text
@@ -177,6 +178,7 @@ def generate(
                     seen.add(digest)
                     cursor = token
                 accept(frame, data)
+                note_progress(cancellation_token)
         raise_if_cancelled(cancellation_token)
         if reason not in ("STOP", "MAX_TOKENS", "CONTINUATION"):
             raise LLMError("Gemini generation ended without a completed candidate")

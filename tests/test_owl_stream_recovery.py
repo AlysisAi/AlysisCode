@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from contextlib import closing
 from dataclasses import replace
 
@@ -334,6 +335,73 @@ def test_waiting_for_a_first_byte_releases_the_session(
         final = _owl_events(host, sid)[-1]
         assert final["type"] == "turn.done" and final["summary"] == model.reply
         assert model.attempts == 2 and "Private diagnostic" not in repr(model.requests)
+
+
+def test_a_connection_closed_at_once_is_not_called_a_slow_model(workspace, monkeypatch, owl_clock):
+    class Model(_Model):
+        attempts = 0
+
+        def chat(self, *, messages, **kwargs):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise LLMError("Private diagnostic") from httpx.RemoteProtocolError("Closed")
+            return super().chat(messages=messages, **kwargs)
+
+    with closing(_Engine(workspace, monkeypatch, Model("Καλημέρα!"))) as host:
+        sid, _ = _open(host)
+        cut = host.request("session/prompt", _owl_prompt(sid, "cut", "Τι άλλαξε;"))
+        assert "error" in host.answer(cut)
+        failed = _terminal(host, sid)
+        assert failed["type"] == "turn.failed" and failed["retryable"]
+        assert failed["cause"] == "networkOffline"
+        assert failed["copy"]["title"]["key"] == "title.networkInterrupted"
+        assert failed["next"]["action"] == "retry"
+        host.call("session/prompt", _owl_prompt(sid, "again", "Τι άλλαξε;"))
+        assert _owl_events(host, sid)[-1]["type"] == "turn.done"
+
+
+def test_a_model_that_got_more_time_is_not_cut_off(workspace, monkeypatch, owl_clock):
+    started, release = threading.Event(), threading.Event()
+    checks = []
+    real_phase = ModelWait.phase
+
+    def phase(wait, request, name, now):
+        real_phase(wait, request, name, now)
+        if name == "started":
+            started.set()
+
+    monkeypatch.setattr(ModelWait, "phase", phase)
+
+    class Model(_Model):
+        timeout_s = 300.0
+
+        def chat(self, *, messages, **kwargs):
+            assert release.wait(10)
+            assert not kwargs["cancellation_token"].is_cancelled
+            return super().chat(messages=messages, **kwargs)
+
+    model = Model("Καλημέρα!")
+    with closing(_Engine(workspace, monkeypatch, model)) as host:
+        sid, _ = _open(host)
+        check = host.agent._check_job
+
+        def counted(session):
+            check(session)
+            checks.append(owl_clock.now)
+
+        monkeypatch.setattr(host.agent, "_check_job", counted)
+        job = host.request("session/prompt", _owl_prompt(sid, "slow", "Τι άλλαξε;"))
+        try:
+            assert started.wait(10)
+            owl_clock.now += 299
+            deadline = time.monotonic() + 5
+            while owl_clock.now not in checks and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert owl_clock.now in checks
+        finally:
+            release.set()
+        assert host.answer(job)["result"]["stopReason"] == "end_turn"
+        assert _terminal(host, sid)["summary"] == model.reply
 
 
 @pytest.mark.parametrize("kind", ["unconfirmed", "draft", "worker", "memory", "file"])

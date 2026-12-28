@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from ...atomic_io import replace_file
 from ...config import default_chat_history_path
 from .attachments import Attachment
 
@@ -165,7 +166,7 @@ class PromptHistory:
                 ) as stream:
                     temporary = Path(stream.name)
                     stream.write(payload)
-                temporary.replace(self.path)
+                replace_file(temporary, self.path)
                 self._pending.clear()
                 self.persistence_error = None
         except OSError as exc:

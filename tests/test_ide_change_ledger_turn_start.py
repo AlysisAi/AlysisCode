@@ -8,14 +8,18 @@ import sqlite3
 import stat
 import subprocess
 import unicodedata
-from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from alysis_code.ide import change_ledger, stdio_bridge
-from alysis_code.ide.change_ledger import ChangeLedger, ChangeLedgerError, StaleWorkspaceError
+from alysis_code.ide.change_ledger import (
+    ChangeLedger,
+    ChangeLedgerError,
+    StaleWorkspaceError,
+    TurnFiles,
+)
 
 SESSION = "session-1"
 
@@ -61,9 +65,9 @@ def test_undo_and_redo_keep_what_the_person_wrote_in_the_same_file(tmp_path: Pat
 def _cut_off_turn(ledger: ChangeLedger, **files: str | None) -> None:
     """A turn that changes ``files`` and whose engine is ended before it is saved."""
     ledger.begin_turn(SESSION)
-    session = SimpleNamespace(change_ledger=ledger, session_id=SESSION)
+    session, turn = SimpleNamespace(change_ledger=ledger, session_id=SESSION), TurnFiles()
     touched = stdio_bridge._TurnTouchedPathSet(
-        on_touch=partial(stdio_bridge._note_touched_paths, session)
+        on_touched=lambda paths: stdio_bridge._note_touched_files(session, turn, paths)
     )
     for name, content in files.items():
         path = ledger.workspace_root / f"{name}.md"
@@ -250,6 +254,53 @@ def test_a_file_name_that_cannot_be_never_ends_the_turn(tmp_path: Path, name: st
     assert "notes.md" in ledger._open_turns[SESSION].touched
 
 
+@pytest.mark.parametrize("name", ["σ" * 200, "x" * 300, "a\0b"], ids=["greek", "long", "nul"])
+def test_a_refused_file_name_leaves_the_rest_of_the_turn_undoable(
+    tmp_path: Path, name: str
+) -> None:
+    workspace = _workspace(tmp_path, notes="one\n")
+    ledger, turn = _ledger(workspace), TurnFiles()
+    ledger.begin_turn(SESSION)
+    ledger.save_outside_changes(SESSION, turn, paths=[f"{name}.md"])
+    ledger.note_left(SESSION, turn, [f"{name}.md"])
+    ledger.save_outside_changes(SESSION, turn, paths=["notes.md"])
+    (workspace / "notes.md").write_text("two\n", encoding="utf-8")
+    ledger.note_left(SESSION, turn, ["notes.md"])
+    saved = ledger.capture_turn(SESSION, turn, turn_id="turn")
+
+    assert saved is not None and [record.path for record in saved.changes] == ["notes.md"]
+    ledger.revert(SESSION, saved.checkpoint_id)
+    assert (workspace / "notes.md").read_text(encoding="utf-8") == "one\n"
+
+
+@pytest.mark.parametrize("looks_first", [True, False])
+def test_an_undo_takes_back_a_cut_off_reply_and_keeps_what_the_person_did_since(
+    tmp_path: Path, looks_first: bool
+) -> None:
+    workspace = _workspace(tmp_path, notes="πρώτο\n", mine="παλιό\n", old="old\n")
+    _cut_off_turn(_ledger(workspace), notes="μισό\n", made="μισό\n", old=None)
+    (workspace / "mine.md").write_text("δικό μου\n", encoding="utf-8")
+
+    ledger, turn = _ledger(workspace), TurnFiles()
+    ledger.begin_turn(SESSION)
+    if looks_first:
+        ledger.save_outside_changes(SESSION, turn)
+    ledger.save_outside_changes(SESSION, turn, paths=["notes.md"])
+    (workspace / "notes.md").write_text("όλο\n", encoding="utf-8")
+    ledger.note_left(SESSION, turn, ["notes.md"])
+    (workspace / "mine.md").write_text("δικό μου, ξανά\n", encoding="utf-8")
+    ledger.save_outside_changes(SESSION, turn)
+    saved = ledger.capture_turn(SESSION, turn, turn_id="again")
+    assert saved is not None
+    ledger.revert(SESSION, saved.checkpoint_id)
+
+    assert (workspace / "notes.md").read_text(encoding="utf-8") == "πρώτο\n"
+    assert (workspace / "old.md").read_text(encoding="utf-8") == "old\n"
+    assert not (workspace / "made.md").exists()
+    assert (workspace / "mine.md").read_text(encoding="utf-8") == "δικό μου, ξανά\n"
+    assert not any(ledger.files_left_out(saved))
+
+
 def test_undo_in_one_chat_keeps_what_another_chat_did_before(tmp_path: Path) -> None:
     workspace = _workspace(tmp_path, page="title\n")
     page = workspace / "page.md"
@@ -375,7 +426,7 @@ def test_a_crash_while_a_turn_is_saved_recovers_both_parts(
         return result
 
     monkeypatch.setattr(ledger, "_git", git_then_crash)
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(ChangeLedgerError):
         ledger.capture(SESSION, turn_id="turn-2", paths=("notes.md",))
 
     restarted = _ledger(workspace)

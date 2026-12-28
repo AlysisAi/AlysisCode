@@ -366,3 +366,142 @@ def test_a_patch_changes_the_files_of_a_folder_inside_a_repository(
     # The file of the same name at the top is another file.
     assert top.read_text(encoding="utf-8") == "old\n"
     assert _git(tmp_path, "diff", "--cached", "--name-only").stdout == ""
+
+
+@pytest.mark.parametrize(
+    "attributes",
+    [
+        "* text=auto eol=crlf",
+        "*.txt text eol=crlf",
+        "*.txt text=auto eol=crlf working-tree-encoding=UTF-8",
+    ],
+)
+def test_a_patch_fits_where_the_project_asks_for_windows_line_endings(
+    tmp_path: Path, attributes: str
+) -> None:
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / ".gitattributes").write_bytes(attributes.encode() + b"\n")
+    (tmp_path / "Τιμές.txt").write_bytes("α\r\nβ\r\nγ\r\n".encode())
+    (tmp_path / "旧.txt").write_bytes("一\r\n二\r\n".encode())
+    patch = """\
+diff --git a/Τιμές.txt b/Τιμές.txt
+--- a/Τιμές.txt
++++ b/Τιμές.txt
+@@ -1,3 +1,3 @@
+ α
+-β
++νέο
+ γ
+diff --git a/旧.txt b/新.txt
+rename from 旧.txt
+rename to 新.txt
+--- a/旧.txt
++++ b/新.txt
+@@ -1,2 +1,2 @@
+ 一
+-二
++三
+diff --git a/new.txt b/new.txt
+new file mode 100644
+--- /dev/null
++++ b/new.txt
+@@ -0,0 +1 @@
++新しい
+"""
+    git_apply_patch(root=tmp_path, patch=patch)
+    assert (tmp_path / "Τιμές.txt").read_bytes() == "α\r\nνέο\r\nγ\r\n".encode()
+    assert (tmp_path / "新.txt").read_bytes() == "一\r\n三\r\n".encode()
+    assert (tmp_path / "new.txt").read_bytes() == "新しい\r\n".encode()
+    assert not (tmp_path / "旧.txt").exists()
+
+
+@pytest.mark.parametrize("git_line", [True, False])
+@pytest.mark.parametrize(("first", "second"), [("\n", "\r\n"), ("\r\n", "\n")])
+def test_each_file_of_a_patch_keeps_its_own_line_endings(
+    tmp_path: Path, git_line: bool, first: str, second: str
+) -> None:
+    _init_patch_repo(tmp_path)
+    endings = {"α.sql": first, "b.sql": second}
+    patch = ""
+    for name, ending in endings.items():
+        (tmp_path / name).write_bytes(f"one{ending}-- δύο{ending}{ending}end{ending}".encode())
+        patch += f"diff --git a/{name} b/{name}\n" if git_line else ""
+        # The line that goes reads like a file's header, and the empty one has lost its space.
+        patch += f"--- a/{name}\n+++ b/{name}\n@@ -1,4 +1,4 @@\n one\n--- δύο\n+-- 二\n\n end\n"
+    if git_line:
+        patch += "diff --git a/new/旧.sql b/new/旧.sql\nnew file mode 100644\n"
+    patch += "--- /dev/null\n+++ b/new/旧.sql\n@@ -0,0 +1 @@\n+x\n"
+
+    git_apply_patch(root=tmp_path, patch=patch)
+
+    for name, ending in endings.items():
+        expected = f"one{ending}-- 二{ending}{ending}end{ending}"
+        assert (tmp_path / name).read_bytes() == expected.encode()
+    assert (tmp_path / "new" / "旧.sql").read_bytes() == b"x\n"
+
+
+@pytest.mark.parametrize("own_objects", [False, True])
+def test_a_patch_works_in_a_folder_without_a_repository(tmp_path: Path, own_objects: bool) -> None:
+    folder = tmp_path / "έργο"
+    folder.mkdir()
+    (folder / "α.txt").write_bytes(b"one\r\ntwo\r\n")
+    patch = "--- a/α.txt\n+++ b/α.txt\n@@ -1,2 +1,2 @@\n one\n-two\n+δύο\n"
+
+    git_apply_patch(root=folder, patch=patch, isolated_object_store=own_objects)
+
+    assert (folder / "α.txt").read_bytes() == "one\r\nδύο\r\n".encode()
+    assert [item.name for item in folder.iterdir()] == ["α.txt"]
+    with pytest.raises(GitError, match="does not apply"):
+        git_apply_patch(root=folder, patch=patch, isolated_object_store=own_objects)
+
+
+def test_a_git_name_the_sandbox_only_holds_is_no_repository(tmp_path: Path) -> None:
+    """While a contained tool runs, the folder can have an empty ``.git`` in it."""
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "σημειώσεις.txt").write_text("α\nβ\n", encoding="utf-8")
+    patch = "--- a/σημειώσεις.txt\n+++ b/σημειώσεις.txt\n@@ -1,2 +1,2 @@\n-α\n+γ\n β\n"
+
+    git_apply_patch(root=tmp_path, patch=patch, isolated_object_store=True)
+
+    assert (tmp_path / "σημειώσεις.txt").read_text(encoding="utf-8") == "γ\nβ\n"
+    assert list((tmp_path / ".git").iterdir()) == []
+
+
+def test_a_patch_works_where_the_repositorys_data_can_not_be_reached(tmp_path: Path) -> None:
+    """A linked worktree keeps it outside the project, where a contained tool cannot look."""
+    (tmp_path / ".git").write_text("gitdir: ../λείπει/.git/worktrees/x\n", encoding="utf-8")
+    (tmp_path / "α.txt").write_text("a\n", encoding="utf-8")
+    patch = "--- a/α.txt\n+++ b/α.txt\n@@ -1 +1 @@\n-a\n+β\n"
+
+    git_apply_patch(root=tmp_path, patch=patch, isolated_object_store=True)
+
+    assert (tmp_path / "α.txt").read_text(encoding="utf-8") == "β\n"
+    assert sorted(item.name for item in tmp_path.iterdir()) == [".git", "α.txt"]
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "fatal: not a git repository: ../missing/.git/worktrees/x\n",
+        "fatal: gitfile does not point to a valid repository: /project/.git\n",
+    ],
+)
+def test_each_git_wording_for_unreachable_repository_data_uses_the_empty_repository(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stderr: str
+) -> None:
+    """Git 2.56 words a linked worktree's missing data differently from earlier versions."""
+    monkeypatch.setattr(
+        git_module,
+        "_run_git",
+        lambda root, args, **kwargs: subprocess.CompletedProcess(args, 128, "", stderr),
+    )
+    assert git_module._repository_directory(tmp_path) is None
+
+
+def test_a_repository_git_refuses_to_use_is_still_reported(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", "."], cwd=tmp_path, check=True)
+    (tmp_path / ".git" / "config").write_text("[broken", encoding="utf-8")
+    (tmp_path / "a.txt").write_text("a\n", encoding="utf-8")
+    with pytest.raises(GitError, match="config"):
+        git_apply_patch(root=tmp_path, patch="--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+b\n")
+    assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "a\n"

@@ -80,9 +80,10 @@ _REVIEWED_HOST_STEPS = frozenset({"trigger", "memory_update", "create_bot", "coo
 def _tool_key(owl_id: str, payload: dict[str, Any]) -> str | None:
     """An "Always allow" for one tool of one server: that owl's later calls of the same tool, in the
     same approval mode, run without asking, whatever their arguments. A call through a server's
-    call-through tool counts as the tool it names, never as the door itself."""
+    call-through tool counts as the tool it names, never as the door itself. The folder takes no
+    part: a tool's call isn't tied to it, and every run of a routine works in a folder of its own."""
     action, metadata = payload.get("action"), payload.get("metadata") or {}
-    project, policy = payload.get("project_fingerprint"), payload.get("policy_fingerprint")
+    policy = payload.get("policy_fingerprint")
     identity = action.get("tool_identity") if isinstance(action, dict) else None
     if (
         not isinstance(action, dict)
@@ -100,8 +101,6 @@ def _tool_key(owl_id: str, payload: dict[str, Any]) -> str | None:
                 or identity.get("mcp_called_tool") in _REVIEWED_HOST_STEPS
             )
         )
-        or not isinstance(project, str)
-        or not project
         or not isinstance(policy, str)
         or not policy
         or not isinstance(identity.get("mcp_server_id"), str)
@@ -110,7 +109,7 @@ def _tool_key(owl_id: str, payload: dict[str, Any]) -> str | None:
     ):
         return None
     data = json.dumps(
-        [owl_id, "tool", project, policy, payload.get("version"), action.get("command"), identity],
+        [owl_id, "tool", policy, payload.get("version"), action.get("command"), identity],
         sort_keys=True,
         ensure_ascii=False,
     )

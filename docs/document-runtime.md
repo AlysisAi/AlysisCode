@@ -10,14 +10,30 @@ For an agent session, prefer the built-in `document_operation` tool. It runs the
 bounded document libraries in the installed engine environment, even when shell
 commands run inside a separate container. It preserves workspace boundaries,
 read/write permission rules, sensitive-file checks and the no-overwrite policy.
-It is hidden in read-only sessions. Start with `{"action":"describe","format":"pdf"}`,
+A read-only session can only `describe` and `inspect`. Start with `{"action":"describe","format":"pdf"}`,
 then write the editable Markdown source and call
 `{"action":"create","format":"pdf","source":"draft.md","output":"report.pdf"}`.
 
 To read an existing PDF, call `{"action":"inspect","source":"report.pdf","pages":"1-20"}`.
 It accepts PDFs of any length up to 50 MiB, returns the text of the pages that fit in one
-read (including form answers and notes), and names the rest in `next_pages`. Pages without
-text come back as images under `Task reviews/`, at most 10 per call.
+read (including form answers and notes), and names the rest in `next_pages`. `look_at` names
+the pages that are scans or mostly a picture. See one with `asset_view`:
+`{"path":"report.pdf","page":12}`, with `crop` for small print. Reading writes no files.
+
+To turn a PDF into a Word or Excel file, call `create` with format `docx` or `xlsx` and the
+PDF as `source`; `pages` takes only some pages. The words' places on the page show what is a
+paragraph, a heading, a column or a table. Numbers and dates become real ones only where the
+document shows what they mean, and the result lists what stayed text or behind. Scans have no
+text to take: they go into Word as pictures.
+
+To change an existing PDF, call `edit` with `source`, `output` and `spec`, for example
+`{"edits": [{"black_out": ["Anna Berg"]}]}`; `describe` with the PDF as `source` lists all
+changes: blacking out, filling in forms and printed forms, stamps, page numbers, taking out,
+reordering and turning pages, passwords and compressing. Everything else in the file stays. A
+blacked-out word is taken out of the page's content, links, notes, fields, bookmarks, properties
+and attached texts; the new file is then read again and saved only if the word is gone. A page
+whose letters can't be taken out one by one becomes a picture. This work uses pypdf in a
+process of its own, which is ended after 150 seconds or at 2 GB of memory.
 
 The CLI remains available in a host terminal with the engine's interpreter. Its
 absolute interpreter path is not necessarily accessible inside a shell container:
@@ -38,14 +54,19 @@ claiming layout review, and report any checks that could not be completed.
 
 Paths must remain inside the chosen workspace, with no symlinks. Read-only inputs
 may have hardlinks, including attachment snapshots; outputs still reject hardlinks.
-The PDF helper downloads nothing, executes no subprocesses and never installs
+The PDF command downloads nothing, executes no subprocesses and never installs
 dependencies. Native operations retain filesystem authorization; direct CLI commands
 retain their shell authorization.
 It supports at most 1 MiB of Markdown, 50 PDF pages and 50 MiB for PDF review. A page
 longer than 20 inches is drawn at a smaller scale, so a preview is at most 2160 pixels
-on its longer side. Unsupported images, font glyphs and complex scripts fail
+on its longer side. Unsupported images, font glyphs and complex scripts (make a .docx, then the PDF from it) fail
 explicitly. Raw HTML is literal text. This renderer does not replace image-led
-design, Word conversion or complex-script shaping.
+design or complex-script shaping.
+
+`document_operation` can also create a PDF from an existing DOCX, XLSX or PPTX: give that
+file as `source`. The installed LibreOffice converts a private copy, as for `artifact_check`,
+so the PDF keeps the look of the file. Without LibreOffice nothing is written and the
+result says so.
 
 The four unmodified Liberation Sans 1.07.4 fonts are bundled with their own license,
 the Liberation Fonts license (GNU GPL v2 with Red Hat's font exception), in
@@ -87,8 +108,11 @@ Equivalent host-terminal commands:
 <engine-python> -m alysis_code.office render --source forecast-calculated.xlsx --preview-dir scratch/forecast-review
 ```
 
-Office creation and conservative editing work without LibreOffice. Real formula
-calculation and Office previews require an installed LibreOffice executable on
+Office creation and conservative editing work without LibreOffice. The formulas of
+everyday tables (arithmetic, totals, averages, conditions, rounding, dates) then still get
+their results, worked out by the engine and saved in the file. A formula it can't be sure of
+is left without one and named in `tell_the_person`; Excel calculates it on opening.
+The `recalculate` action and Office previews require an installed LibreOffice executable on
 macOS or Linux. Discovery checks `PATH` and standard macOS Applications folders;
 `ALYSIS_OFFICE_SOFFICE` can select an absolute executable path. An explicit invalid
 path does not silently fall back to another program. Capability discovery never

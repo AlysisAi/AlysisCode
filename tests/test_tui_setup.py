@@ -305,7 +305,7 @@ def test_flow_subscription_skips_api_key_provider_steps(monkeypatch, tmp_path):
     assert flow.stage == "runtime_login_confirm"
     connect_screen = flow.screen()
     assert connect_screen.confirm_default is True
-    assert "immediate external side effect" in " ".join(text for text, _ in connect_screen.lines)
+    assert "takes effect at once" in " ".join(text for text, _ in connect_screen.lines)
     flow.request_cancel()
     cancel_copy = " ".join(text for text, _tone in flow.screen().lines)
     assert "settings are already saved" in cancel_copy

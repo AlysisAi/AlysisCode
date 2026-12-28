@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
+from ..text_search import excerpt, loose_contains, loose_fold
 from . import failures
 from .assistant_profile import ASSISTANT_PROFILE, continued_lead_work
 from .browser_tools import STEP_VARIANTS
@@ -79,7 +80,6 @@ from .task_events import (
     checked_progress,
     public_activity,
 )
-from .text_search import excerpt, loose_contains, loose_fold
 from .worker_events import progress as project_worker_progress
 
 # What a reserved model call was for, as its model_started event says, so a turn's time and

@@ -16,6 +16,7 @@ import pytest
 
 import alysis_code.contained_read_tools as contained
 from alysis_code.config import ConfigError
+from alysis_code.interrupted_writes import TouchedFile
 from alysis_code.patient_wait import PatientLimit
 from alysis_code.process_reaping import CommandCancelledError, run_in_tracked_process_group
 from alysis_code.sandbox_runner import SandboxBackendChoice
@@ -533,7 +534,13 @@ def test_a_file_that_is_back_is_left_alone_while_another_one_waits(tmp_path, mon
 
     def settle():
         return interrupted_writes.settle(
-            root=tmp_path, operation=operation, tool="git_apply_patch", files=[]
+            root=tmp_path,
+            operation=operation,
+            tool="git_apply_patch",
+            files=[
+                asdict(TouchedFile(file.path, file.content_sha256, file.mode, None, False))
+                for file in files
+            ],
         )
 
     with monkeypatch.context() as only_now:
@@ -544,7 +551,7 @@ def test_a_file_that_is_back_is_left_alone_while_another_one_waits(tmp_path, mon
         # Then somebody goes on working with the file, also with the very same change.
         first.unlink() if since is None else first.write_text(since, encoding="utf-8")
         assert len(settle()["waiting"]) == 1
-    assert settle() == {"kept": [], "waiting": []}
+    assert settle() == {"kept": [], "waiting": [], "altered": []}
     assert (first.read_text(encoding="utf-8") if first.exists() else None) == since
     assert (tmp_path / names[1]).read_text(encoding="utf-8") == OLD
     assert not work.exists() and not list(tmp_path.glob("*.displaced"))

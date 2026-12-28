@@ -23,7 +23,7 @@ from alysis_code.acp.owl_operations import OwlDelivery, OwlOperation
 from alysis_code.agent.errors import AgentRuntimeError
 from alysis_code.cli_impl.commands.mcp import _mcp_status_payload
 from alysis_code.mcp.manager import McpHostToolBinding, McpToolBinding
-from alysis_code.mcp.models import ResolvedMcpServer
+from alysis_code.mcp.models import ResolvedMcpConfig, ResolvedMcpServer
 from alysis_code.surface import StandingApproval
 
 ENV = "ALYSIS_DESKTOP_TOOL_SERVER_APPROVAL"
@@ -399,6 +399,14 @@ def test_without_the_desktop_rule_nothing_changes(
 class _StatusManager:
     def __init__(self, *pairs: tuple[ResolvedMcpServer, list[McpToolBinding]]) -> None:
         self.active_servers = tuple(server for server, _ in pairs)
+        self.resolved_config = ResolvedMcpConfig(
+            workspace_root=Path("/work"),
+            user_config_path=Path("/user/mcp.json"),
+            project_config_path=Path("/work/.alysis/mcp.json"),
+            user_config_present=True,
+            project_config_present=False,
+            servers=self.active_servers,
+        )
         self.tool_bindings = tuple(binding for _, bindings in pairs for binding in bindings)
 
     def catalog_snapshot_metadata(self) -> dict[str, Any]:

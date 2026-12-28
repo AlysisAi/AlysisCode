@@ -12,20 +12,30 @@ import io
 import math
 import re
 import unicodedata
+from copy import deepcopy
+from difflib import SequenceMatcher
 from itertools import combinations
 from pathlib import Path
 from typing import NamedTuple
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
-from PIL import ExifTags, Image, ImageOps
+from lxml import etree
 from pptx import Presentation
 from pptx.dml.color import RGBColor
 from pptx.enum.shapes import MSO_SHAPE_TYPE
 from pptx.enum.text import MSO_ANCHOR, MSO_AUTO_SIZE, PP_ALIGN
+from pptx.oxml import parse_xml
+from pptx.oxml.ns import nsdecls, qn
+from pptx.oxml.xmlchemy import OxmlElement
+from pptx.text.text import _Paragraph
 from pptx.util import Inches, Pt
 
-from . import charts, slide_structure
-from .digests import require_digest
+from . import charts, slide_notes, slide_structure, text_format
+from .column_widths import column_widths
+from .digests import require_digest, shown_digest
+from .everywhere import new_pieces, whole_matches
+from .numeric_columns import number_columns
+from .pictures import image_bytes
 from .slide_layout import preset_font_size
 from .slide_links import annotated_frame, click_url, run_url, shape_url
 from .source_links import source_url
@@ -38,8 +48,6 @@ MAX_SHAPES = 100
 MAX_OVERLAP_EXAMPLES = 20
 MAX_TEXT = 20_000
 MAX_TOTAL_TEXT = 200_000
-MAX_IMAGE_BYTES = 20 * 1024 * 1024
-MAX_IMAGE_PIXELS = 25_000_000
 EMU_PER_INCH = 914400
 
 
@@ -52,9 +60,11 @@ class _TextBounds(NamedTuple):
 
 
 TEXT_EDITING = (
-    "whole_text_editable describes whether this tool can replace the entire text frame in one "
-    "operation. For multi-paragraph or multi-run text, select the paragraph and run to preserve "
-    "formatting. People can edit this native text directly in PowerPoint."
+    "To add, remove or change lines of a text, such as the points of a list, give text as the list "
+    "of all its lines with the text_sha256 of the whole text: lines that stay the same keep their "
+    "formatting, and a new one gets that of the line it stands at. whole_text_editable says whether "
+    "every line can change this way. A line with several runs (bold words, links) or a field changes "
+    "only by its paragraph and run. People can edit this native text directly in PowerPoint."
 )
 
 
@@ -74,6 +84,7 @@ GUIDE = {
                         ]
                     },
                 ],
+                "speaker_notes": "What to say on this slide",
             }
         ],
     },
@@ -85,7 +96,7 @@ GUIDE = {
             "y": 1.5,
             "width": 5,
             "height": 2,
-            "font_size": 24,
+            "format": {"font_size": 24, "font_color": "#C00000", "align": "center"},
         },
         {
             "type": "table",
@@ -113,16 +124,30 @@ GUIDE = {
                 "shape_id": 3,
                 "bounds": {"x": 1, "y": 2, "width": 6, "height": 2},
             },
+            {"slide": 1, "speaker_notes": "What to say on this slide"},
+            {"find": "Old name", "replace": "New name on every slide and in all notes"},
+            {
+                "slide": 2,
+                "shape_id": 2,
+                "expected_text_sha256": "...",
+                "format": {"bold": True, "font_color": "#1F4E79"},
+            },
         ],
     },
     "add_move_or_remove_slides": slide_structure.GUIDE,
-    "locators": "slide, paragraph, run, row and column are 1-based; shape_id is the PPTX shape ID. Include both paragraph and run for precise run edits. Include both row and column for a table cell.",
+    "locators": "slide, paragraph, run, row and column are 1-based; shape_id is the PPTX shape ID. Include both paragraph and run for precise run edits. Several runs of one shape can be changed together, one edit for each run. Include both row and column for a table cell.",
     "text_editing": TEXT_EDITING,
-    "source_links": "Use short clickable labels for observed sources. Body paragraphs and table "
-    "cells accept a string or {runs: [{text, url?}, ...]}. A positioned text element accepts text, "
+    "speaker_notes": "Plain text the audience does not see, one paragraph per line. In an edit it "
+    "replaces all notes of that slide; an empty text removes them. Inspect returns saved notes.",
+    "text_format": text_format.GUIDE
+    + " Takes one: a title, body paragraph or table cell as {text or runs, format}, a run, a "
+    "positioned text element, and an edit, with or without text.",
+    "source_links": "Use short clickable labels for observed sources. Titles, body paragraphs and "
+    "table cells accept a string or {runs: [{text, url?}, ...]}. A positioned text element accepts text, "
     "runs or paragraphs. Each url is an absolute http, https or mailto address. Inspect returns "
     "saved run and shape URLs. Put references in a short row when a slide has several sources.",
-    "preset_layout": "The built-in title and body select a readable font size for the available "
+    "preset_layout": "Give each slide its title in title, not as a positioned text: PowerPoint's outline and screen readers go by it. Two or more body paragraphs become points with bullets; don't type bullets "
+    "into the text. Slides from the second on show their number at the bottom right. The built-in title and body select a readable font size for the available "
     "space. A body that will not fit at 16 pt should be shortened, split across slides or arranged "
     "with positioned elements. Positioned text keeps its requested font size. Render to verify fit.",
     "limits": {
@@ -135,7 +160,7 @@ GUIDE = {
         "table_columns": 10,
         "inspection": "At most 5000 table cells, 20000 paragraph/run nodes, 8 group levels; imported tables at most 100 rows and 100 columns.",
         "images": "Local workspace PNG/JPEG only, <=20 MiB, <=25 million pixels; contain-fit preserves aspect ratio.",
-        "editing": "Text, layout, and adding, removing or moving slides. Whole-target replacement requires one paragraph and at most one plain run. Rich text requires a paragraph/run locator. Grouped shapes, fields, merged cells and non-text shapes cannot be edited.",
+        "editing": "Text, layout, speaker notes, and adding, removing or moving slides. A line with several runs requires a paragraph/run locator. Grouped shapes, fields, merged cells and non-text shapes cannot be edited. The macros of a .pptm stay as they are and never run.",
         "layout": "New decks use a 16:9 slide. Positions and sizes use inches. Inspect reports intersecting text boxes for visual review. To move or resize an unrotated, top-level text box, edit its bounds on the inspected file. The text and formatting are preserved. Review the rendered page after a layout edit.",
     },
 }
@@ -206,23 +231,39 @@ def _check_text_frame(width: int, height: int) -> None:
     # the supplied text and report layout as unchecked until page review.
 
 
-def _text_content(values: list, label: str) -> tuple[list[list[tuple[str, str | None]]], int]:
+class _Piece(NamedTuple):
+    """Text of one look inside a paragraph; align is the whole paragraph's."""
+
+    text: str
+    url: str | None
+    style: dict
+
+
+def _text_content(values: list, label: str) -> tuple[list[list[_Piece]], int]:
     """One editable paragraph per source line, with links attached to their own labels."""
     if not isinstance(values, list) or len(values) > 100:
         raise ValueError("Provide at most 100 text paragraphs")
     paragraphs = []
     characters = max(0, len(values) - 1)
     for value in values:
+        style = {}
         if isinstance(value, dict):
-            _keys(value, {"runs"}, label)
-            runs = value.get("runs")
+            _keys(value, {"text", "runs", "format"}, label)
+            if ("text" in value) == ("runs" in value):
+                raise ValueError(f"A {label} requires one of text or runs")
+            if "format" in value:
+                style = text_format.parse(value["format"])
+            runs = value["runs"] if "runs" in value else [{"text": value["text"]}]
             if not isinstance(runs, list) or not 1 <= len(runs) <= 256:
                 raise ValueError("Provide 1-256 inline runs")
         else:
             runs = [{"text": value}]
         current = []
         for run in runs:
-            _keys(run, {"text", "url"}, "inline run")
+            _keys(run, {"text", "url", "format"}, "inline run")
+            look = style
+            if "format" in run:
+                look = style | text_format.parse(run["format"], aligned=False)
             text = _text(run.get("text"), label)
             url = None
             if "url" in run:
@@ -235,7 +276,7 @@ def _text_content(values: list, label: str) -> tuple[list[list[tuple[str, str | 
                 if index:
                     paragraphs.append(current)
                     current = []
-                current.append((part, url))
+                current.append(_Piece(part, url, look))
                 characters += len(part) + len(url or "") + int(index > 0)
                 if characters > MAX_TEXT:
                     raise ValueError(
@@ -247,12 +288,14 @@ def _text_content(values: list, label: str) -> tuple[list[list[tuple[str, str | 
 
 def _write_text(
     frame,
-    paragraphs: list[list[tuple[str, str | None]]],
+    paragraphs: list[list[_Piece]],
     font_size: float,
     *,
     bold: bool = False,
     color: str = "243247",
+    style: dict | None = None,
     from_right: bool = False,
+    bullets: bool = False,
 ) -> None:
     """Write paragraphs; from_right places text without a direction of its own, such as numbers."""
     frame.clear()
@@ -265,11 +308,14 @@ def _write_text(
         paragraph = frame.paragraphs[0] if index == 0 else frame.add_paragraph()
         paragraph.line_spacing = 1.2
         paragraph.space_before = paragraph.space_after = Pt(0)
-        direction = right_to_left("".join(text for text, _ in contents))
+        direction = right_to_left("".join(piece.text for piece in contents))
         if from_right if direction is None else direction:
             paragraph.alignment = PP_ALIGN.RIGHT
             paragraph._p.get_or_add_pPr().set("rtl", "1")
-        for text, url in contents:
+        if bullets:
+            _add_bullet(paragraph)
+        for text, url, own_style in contents:
+            look = (style or {}) | own_style
             run = paragraph.add_run()
             run.text = text
             run.font.name = "Arial"
@@ -279,56 +325,83 @@ def _write_text(
             if url:
                 run.hyperlink.address = url
                 run.font.underline = True
+            _format_run(run, look)
+            if "align" in look:
+                _place(paragraph, look["align"])
 
 
-def _image_bytes(value: object, workspace: Path) -> tuple[bytes, int, int]:
-    if not isinstance(value, str) or not value or ":" in value or "\\" in value:
-        raise ValueError("Image path must be a relative workspace path")
-    relative = Path(value)
-    if relative.is_absolute() or ".." in relative.parts:
-        raise ValueError("Image path must be inside the workspace without traversal")
-    root = workspace.resolve()
-    candidate = root
-    for part in relative.parts:
-        candidate /= part
-        if candidate.is_symlink():
-            raise ValueError("Image path must not contain symbolic links")
-    if not candidate.resolve().is_relative_to(root) or not candidate.is_file():
-        raise ValueError("Image must be a regular file inside the workspace")
-    info = candidate.stat()
-    if info.st_size > MAX_IMAGE_BYTES:
-        raise ValueError("Image must be at most 20 MiB")
-    data = candidate.read_bytes()
-    if len(data) > MAX_IMAGE_BYTES:
-        raise ValueError("Image must be at most 20 MiB")
-    try:
-        # The size is checked before anything is decoded. Pillow's own warning about large
-        # images can't do it: turning it into an error changes every thread of the process.
-        with Image.open(io.BytesIO(data)) as image:
-            width, height = image.size
-            # Phone photos with extra data (depth, HDR) are JPEG files Pillow names MPO.
-            if image.format not in {"PNG", "JPEG", "MPO"} or width * height > MAX_IMAGE_PIXELS:
-                raise ValueError("Image must be PNG/JPEG with at most 25 million pixels")
-            image.verify()
-        with Image.open(io.BytesIO(data)) as image:
-            image.load()
-            if image.format == "MPO" or image.getexif().get(ExifTags.Base.Orientation, 1) != 1:
-                # Cameras store a turned photo as a note beside unturned pixels. Slides
-                # show the pixels, so turn them.
-                upright = io.BytesIO()
-                icc = image.info.get("icc_profile")
-                turned = ImageOps.exif_transpose(image)
-                file_format = "PNG" if image.format == "PNG" else "JPEG"
-                turned.save(upright, file_format, quality=95, icc_profile=icc)
-                data, (width, height) = upright.getvalue(), turned.size
-    except (
-        OSError,
-        SyntaxError,
-        Image.DecompressionBombError,
-        Image.DecompressionBombWarning,
-    ) as exc:
-        raise ValueError("Image could not be safely decoded") from exc
-    return data, width, height
+BULLET_INDENT = Inches(0.3)
+# Where a slide's title stands, in inches: x, y, width and height.
+TITLE_BOUNDS = (0.5, 0.3, 12.3, 1.0)
+
+
+def _are_points(paragraphs: list[list[_Piece]]) -> bool:
+    """Whether a slide's body is a list whose points still need their bullets."""
+    texts = ["".join(piece.text for piece in contents).strip() for contents in paragraphs]
+    return len(texts) > 1 and not any(
+        # Text that brings its own mark or number, or is set apart by empty lines, stays as written.
+        not text
+        or unicodedata.category(text[0]) in {"Po", "Pd", "So", "Sm"}
+        or _NUMBERED.match(text)
+        for text in texts
+    )
+
+
+_NUMBERED = re.compile(r"\(?\w{1,3}[.):]\s")
+
+
+def _add_bullet(paragraph) -> None:
+    properties = paragraph._p.get_or_add_pPr()
+    # In a right-to-left paragraph the same margin counts from the right.
+    properties.set("marL", str(BULLET_INDENT))
+    properties.set("indent", str(-BULLET_INDENT))
+    for tag, attributes in (
+        ("a:buFont", {"typeface": "Arial"}),
+        ("a:buChar", {"char": "•"}),
+    ):
+        bullet = OxmlElement(tag)
+        for name, value in attributes.items():
+            bullet.set(name, value)
+        properties.append(bullet)
+
+
+def _number_slides(presentation, layout) -> None:
+    """Show each slide's number at the bottom right, from the layout: a slide that moves gets its
+    new number, and the slides themselves hold only their own content."""
+    width, height = Inches(1), Inches(0.35)
+    box = layout.shapes._spTree.add_textbox(
+        max((int(value) for value in layout._element.xpath("//@id") if value.isdigit()), default=1)
+        + 1,
+        "Slide number",
+        presentation.slide_width - width - Inches(0.5),
+        presentation.slide_height - height - Inches(0.15),
+        width,
+        height,
+    )
+    body = box.get_or_add_txBody()
+    paragraph = body.p_lst[0]
+    paragraph.append(parse_xml(f'<a:pPr {nsdecls("a")} algn="r"/>'))
+    paragraph.append(
+        parse_xml(
+            f'<a:fld {nsdecls("a")} id="{{B6F15528-21DE-4FAA-801E-634DDDAF4B2B}}" type="slidenum">'
+            '<a:rPr lang="en-US" sz="1100"><a:solidFill><a:srgbClr val="6B7785"/></a:solidFill>'
+            '<a:latin typeface="Arial"/></a:rPr><a:t>‹#›</a:t></a:fld>'
+        )
+    )
+
+
+def _format_run(run, style: dict) -> None:
+    for name in text_format.SWITCHES:
+        if name in style:
+            setattr(run.font, name, style[name])
+    if "font_size" in style:
+        run.font.size = Pt(style["font_size"])
+    if "font_color" in style:
+        run.font.color.rgb = RGBColor.from_string(style["font_color"][1:].upper())
+
+
+def _place(paragraph, align: str) -> None:
+    paragraph.alignment = getattr(PP_ALIGN, align.upper())
 
 
 def create(spec: dict, output: Path, workspace: Path, *, read_guard=None) -> dict:
@@ -343,10 +416,21 @@ def create(spec: dict, output: Path, workspace: Path, *, read_guard=None) -> dic
     if len(title) > 255:
         raise ValueError("Presentation metadata title must be at most 255 characters")
     presentation.core_properties.title = title
+    # With a title, a slide has a real title field: outlines and screen readers go by it.
+    titled, untitled = presentation.slide_layouts[5], presentation.slide_layouts[6]
+    place = titled.placeholders[0]
+    place.left, place.top, place.width, place.height = map(Inches, TITLE_BOUNDS)
+    if len(slides) > 1:
+        _number_slides(presentation, titled)
+        _number_slides(presentation, untitled)
     total_text = 0
     chart_count = 0
+    notes: dict[int, str] = {}
     for slide_number, slide_spec in enumerate(slides, 1):
-        _keys(slide_spec, {"title", "body", "elements"}, "slide")
+        _keys(slide_spec, {"title", "body", "elements", "speaker_notes"}, "slide")
+        if "speaker_notes" in slide_spec:
+            notes[slide_number] = _text(slide_spec["speaker_notes"], "speaker_notes")
+            total_text += len(notes[slide_number])
         elements = slide_spec.get("elements", [])
         if not isinstance(elements, list):
             raise ValueError("elements must be a list")
@@ -357,11 +441,8 @@ def create(spec: dict, output: Path, workspace: Path, *, read_guard=None) -> dic
                 (
                     {
                         "type": "text",
-                        "text": slide_spec["title"],
-                        "x": 0.5,
-                        "y": 0.3,
-                        "width": 12.3,
-                        "height": 1.0,
+                        "paragraphs": [slide_spec["title"]],
+                        **dict(zip(("x", "y", "width", "height"), TITLE_BOUNDS, strict=True)),
                         "font_size": 32,
                         "bold": True,
                     },
@@ -378,33 +459,39 @@ def create(spec: dict, output: Path, workspace: Path, *, read_guard=None) -> dic
                 (
                     {
                         "type": "text",
-                        **({"paragraphs": body} if isinstance(body, list) else {"text": body}),
+                        "paragraphs": body if isinstance(body, list) else [body],
                         "x": 0.6,
                         "y": 1.5,
                         "width": 12.1,
                         "height": 5.4,
                         "font_size": 24,
+                        "bullets": True,
                     },
                     16,
                 ),
             )
         if not 1 <= len(elements) <= MAX_SHAPES:
             raise ValueError(f"Each slide must contain 1 to {MAX_SHAPES} shapes")
-        slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+        slide = presentation.slides.add_slide(titled if "title" in slide_spec else untitled)
+        title_shape = slide.shapes.title
+        if slide_number == 1:
+            # The opening slide goes without its number.
+            slide._element.set("showMasterSp", "0")
         for element, preset_minimum in elements:
             if not isinstance(element, dict):
                 raise ValueError("Each element must be an object")
             kind = element.get("type")
             common = {"type", "x", "y", "width", "height"}
             allowed = {
-                "text": {"text", "runs", "paragraphs", "font_size", "bold", "color"},
+                "text": {"text", "runs", "paragraphs", "font_size", "bold", "color", "format"},
                 "table": {"rows", "font_size", "header"},
                 "image": {"path"},
                 "chart": set(charts.FIELDS),
             }
             if not isinstance(kind, str) or kind not in allowed:
                 raise ValueError("Supported element types are text, table, image and chart")
-            _keys(element, common | allowed[kind], "element")
+            preset = {"bullets"} if preset_minimum is not None else set()
+            _keys(element, common | allowed[kind] | preset, "element")
             x, y, width, height = _bounds(
                 element, presentation.slide_width, presentation.slide_height
             )
@@ -420,21 +507,39 @@ def create(spec: dict, output: Path, workspace: Path, *, read_guard=None) -> dic
                 paragraphs, characters = _text_content(values, "text")
                 size = _number(element.get("font_size", 24), "font_size", 10, 72)
                 bold = _bool(element.get("bold", False), "bold")
+                style = text_format.parse(element["format"]) if "format" in element else {}
                 color = element.get("color", "243247")
                 if not isinstance(color, str) or not re.fullmatch(r"[0-9A-Fa-f]{6}", color):
                     raise ValueError("color must be six hexadecimal RGB digits")
                 _check_text_frame(width, height)
+                bullets = element.get("bullets", False) and _are_points(paragraphs)
                 if preset_minimum is not None:
                     size = preset_font_size(
                         paragraphs,
-                        width / EMU_PER_INCH * 72 - 14.4,
+                        (width - bullets * BULLET_INDENT) / EMU_PER_INCH * 72 - 14.4,
                         height / EMU_PER_INCH * 72 - 7.2,
                         int(size),
                         preset_minimum,
                         bold=bold,
                     )
-                shape = slide.shapes.add_textbox(x, y, width, height)
-                _write_text(shape.text_frame, paragraphs, size, bold=bold, color=color)
+                # The title is the first element.
+                is_title = title_shape is not None
+                shape = title_shape if is_title else slide.shapes.add_textbox(x, y, width, height)
+                title_shape = None
+                _write_text(
+                    shape.text_frame,
+                    paragraphs,
+                    size,
+                    bold=bold,
+                    color=color,
+                    style=style,
+                    bullets=bullets,
+                )
+                if is_title:
+                    shape.left, shape.top, shape.width, shape.height = x, y, width, height
+                    for paragraph in shape.text_frame.paragraphs:
+                        # A title field centres text that says nothing about it.
+                        paragraph.alignment = paragraph.alignment or PP_ALIGN.LEFT
                 total_text += characters
             elif kind == "table":
                 rows = element.get("rows")
@@ -452,6 +557,15 @@ def create(spec: dict, output: Path, workspace: Path, *, read_guard=None) -> dic
                 header = _bool(element.get("header", True), "header")
                 table = slide.shapes.add_table(len(rows), columns, x, y, width, height).table
                 contents = [[_text_content([value], "table cell") for value in row] for row in rows]
+                texts = [
+                    ["".join(piece.text for line in cell for piece in line) for cell, _ in row]
+                    for row in contents
+                ]
+                numbers = number_columns(texts[1:] if header else texts)
+                # The text's average character is about 0.56 em wide.
+                widths = column_widths(texts, width, EMU_PER_INCH / 72 * size * 0.56)
+                for column, column_width in zip(table.columns, widths, strict=True):
+                    column.width = column_width
                 from_right = bool(
                     right_to_left(
                         "".join(
@@ -459,7 +573,7 @@ def create(spec: dict, output: Path, workspace: Path, *, read_guard=None) -> dic
                             for row in contents
                             for paragraphs, _ in row
                             for paragraph in paragraphs
-                            for text, _ in paragraph
+                            for text, *_ in paragraph
                         )
                     )
                 )
@@ -467,7 +581,7 @@ def create(spec: dict, output: Path, workspace: Path, *, read_guard=None) -> dic
                     table._tbl.tblPr.set("rtl", "1")
                 for r, row in enumerate(contents):
                     for c, (paragraphs, characters) in enumerate(row):
-                        _check_text_frame(width // columns, height // len(rows))
+                        _check_text_frame(widths[c], height // len(rows))
                         cell = table.cell(r, c)
                         _write_text(
                             cell.text_frame,
@@ -475,6 +589,7 @@ def create(spec: dict, output: Path, workspace: Path, *, read_guard=None) -> dic
                             size,
                             bold=header and r == 0,
                             color="FFFFFF" if header and r == 0 else "243247",
+                            style={"align": "right"} if c in numbers else None,
                             from_right=from_right,
                         )
                         cell.fill.solid()
@@ -496,7 +611,7 @@ def create(spec: dict, output: Path, workspace: Path, *, read_guard=None) -> dic
             else:
                 if read_guard is not None:
                     read_guard(element.get("path"))
-                data, pixel_width, pixel_height = _image_bytes(element.get("path"), workspace)
+                data, pixel_width, pixel_height = image_bytes(element.get("path"), workspace)
                 scale = min(width / pixel_width, height / pixel_height)
                 image_width, image_height = round(pixel_width * scale), round(pixel_height * scale)
                 slide.shapes.add_picture(
@@ -508,36 +623,91 @@ def create(spec: dict, output: Path, workspace: Path, *, read_guard=None) -> dic
                 )
             if total_text > MAX_TOTAL_TEXT:
                 raise ValueError(f"Presentation exceeds {MAX_TOTAL_TEXT} text characters")
-    presentation.save(str(output))
+    package = io.BytesIO()
+    presentation.save(package)
+    infos, comment, parts = _package(package.getvalue())
+    if any(text.strip() for text in notes.values()):
+        _restructure(parts, [], notes)
+    _write_package(output, infos, comment, parts)
     result = inspect(output)
     result["status"] = "created"
     return result
 
 
-def _plain_frame(frame) -> bool:
-    if len(frame.paragraphs) != 1:
-        return False
-    paragraph = frame.paragraphs[0]
+def _plain_paragraph(paragraph) -> bool:
     return len(paragraph.runs) <= 1 and all(
         child.tag.rsplit("}", 1)[-1] in {"pPr", "r", "endParaRPr"} for child in paragraph._p
     )
 
 
+def _plain_frame(frame) -> bool:
+    return len(frame.paragraphs) == 1 and _plain_paragraph(frame.paragraphs[0])
+
+
+def _write_line(paragraph, text: str) -> None:
+    run = paragraph.runs[0] if paragraph.runs else paragraph.add_run()
+    run.text = text
+
+
+def _replace_lines(frame, lines: list[str]) -> None:
+    """Give the frame these lines. Those it already has stay as they are; a changed line keeps its
+    paragraph's format, and a new one takes that of the line beside it."""
+    old = list(frame.paragraphs)
+    steps = SequenceMatcher(None, [p.text for p in old], lines, autojunk=False).get_opcodes()
+    # Every paragraph to change is looked at first, so a refusal changes nothing.
+    for step, start, end, new_start, new_end in steps:
+        if step in ("replace", "insert") and any("\v" in line for line in lines[new_start:new_end]):
+            raise ValueError("A new or changed line can't hold a line break")
+        for index in range(
+            start, min(end, start + new_end - new_start) if step == "replace" else start
+        ):
+            if not _plain_paragraph(old[index]):
+                raise ValueError(
+                    f"Line {index + 1} has several runs, a link or a field. Keep it as it is in the "
+                    "list, and change it by its paragraph and run in another edit"
+                )
+    for step, start, end, new_start, new_end in steps:
+        if step == "equal":
+            continue
+        changed = min(end - start, new_end - new_start)
+        for offset in range(changed):
+            _write_line(old[start + offset], lines[new_start + offset])
+        for paragraph in old[start + changed : end]:
+            paragraph._p.getparent().remove(paragraph._p)
+        beside = old[start + changed - 1] if start + changed else old[0]
+        after = beside._p if start + changed else None
+        for line in lines[new_start + changed : new_end]:
+            element = deepcopy(beside._p)
+            for child in list(element):
+                if child.tag.rsplit("}", 1)[-1] not in {"pPr", "r", "endParaRPr"}:
+                    element.remove(child)
+            for run in element.r_lst[1:]:
+                element.remove(run)
+            for link in element.xpath(".//a:hlinkClick | .//a:hlinkMouseOver"):
+                link.getparent().remove(link)  # The old words' link is not the new ones'.
+            if after is None:
+                old[0]._p.addprevious(element)
+            else:
+                after.addnext(element)
+            after = element
+            _write_line(_Paragraph(element, beside._parent), line)
+
+
 def _frame_info(frame) -> dict:
     return {
         "text": frame.text,
-        "text_sha256": _hash(frame.text),
-        "whole_text_editable": _plain_frame(frame),
+        "text_sha256": shown_digest(_hash(frame.text)),
+        "whole_text_editable": all(map(_plain_paragraph, frame.paragraphs)),
         "paragraphs": [
             {
                 "paragraph": p_index,
                 "text": paragraph.text,
-                "text_sha256": _hash(paragraph.text),
+                "text_sha256": shown_digest(_hash(paragraph.text)),
                 "runs": [
                     {
                         "run": r_index,
                         "text": run.text,
-                        "text_sha256": _hash(run.text),
+                        "text_sha256": shown_digest(_hash(run.text)),
                         **({"url": url} if (url := run_url(run._r, run.part)) else {}),
                     }
                     for r_index, run in enumerate(paragraph.runs, 1)
@@ -747,8 +917,96 @@ def _object_keys(value) -> set:
     return set(value) if isinstance(value, dict) else set()
 
 
-def _restructure(parts: dict[str, bytes], structure: list) -> dict:
-    """Add, move and remove slides, by their numbers in the inspected deck."""
+def _package(data: bytes) -> tuple[list[ZipInfo], bytes, dict[str, bytes]]:
+    with ZipFile(io.BytesIO(data)) as package:
+        infos = package.infolist()
+        return infos, package.comment, {info.filename: package.read(info) for info in infos}
+
+
+def _write_package(
+    output: Path, infos: list[ZipInfo], comment: bytes, parts: dict[str, bytes]
+) -> None:
+    """Write the parts, those the package had before in their old order and form."""
+    known = {info.filename for info in infos}
+    with ZipFile(output, "w", ZIP_DEFLATED) as package:
+        for info in infos:
+            if info.filename in parts:
+                package.writestr(info, parts[info.filename])
+        for name in parts:
+            if name not in known:
+                package.writestr(name, parts[name])
+        package.comment = comment
+
+
+#: Text people see that isn't on a slide of its own: it stays as it is, and the person is told.
+_TEXT_ELSEWHERE = {
+    "ppt/charts/": "a chart",
+    "ppt/diagrams/data": "a SmartArt graphic",
+    "ppt/slideLayouts/": "a slide layout",
+    "ppt/slideMasters/": "the slide master",
+}
+
+
+def _pieces(paragraph) -> list[tuple[object, str, bool]]:
+    """A line's runs of text; a line break and a field can't be written into."""
+    pieces = []
+    for child in paragraph:
+        if child.tag == qn("a:br"):
+            pieces.append((None, "\v", False))
+        elif (text := child.find(qn("a:t"))) is not None:
+            pieces.append((text, text.text or "", child.tag == qn("a:r")))
+    return pieces
+
+
+def _replace_everywhere(
+    parts: dict[str, bytes], changes: list[tuple[str, str]], slides: list[str]
+) -> list[dict]:
+    found = [{"find": find, "slides": [], "times": 0} for find, _ in changes]
+    inside = [0] * len(changes)
+    notes = sorted(name for name in parts if re.fullmatch(r"ppt/notesSlides/[^/]+\.xml", name))
+    for name in [*slides, *notes]:
+        root, changed = slide_structure._xml(parts[name]), False
+        for paragraph in root.iter(qn("a:p")):
+            pieces = _pieces(paragraph)
+            texts, counts = new_pieces([(text, writable) for _, text, writable in pieces], changes)
+            for index, (times, longer) in enumerate(counts):
+                inside[index] += longer
+                found[index]["times"] += times
+                number = slides.index(name) + 1 if times and name in slides else None
+                if number and number not in found[index]["slides"]:
+                    found[index]["slides"].append(number)
+            for (element, before, _), after in zip(pieces, texts, strict=True):
+                if element is not None and before != after:
+                    element.text, changed = after, True
+        if changed:
+            parts[name] = etree.tostring(
+                root, xml_declaration=True, encoding="UTF-8", standalone=True
+            )
+    for change, longer in zip(found, inside, strict=True):
+        elsewhere = {
+            place
+            for name, part in parts.items()
+            for start, place in _TEXT_ELSEWHERE.items()
+            if name.startswith(start) and name.endswith(".xml")
+            for paragraph in slide_structure._xml(part).iter(qn("a:p"))
+            if whole_matches("".join(text for _, text, _ in _pieces(paragraph)), change["find"])[0]
+        }
+        if longer:
+            change["left_inside_longer_words"] = longer
+        if elsewhere:
+            change["tell_the_person_it_still_stands_in"] = sorted(elsewhere)
+        if not change["times"]:
+            raise ValueError(
+                f"{change['find']!r} is on no slide and in no notes"
+                + (" as words of its own, only inside longer ones" if longer else "")
+                + (f". It stands in {', '.join(sorted(elsewhere))}" if elsewhere else "")
+                + ". inspect shows how the deck writes it."
+            )
+    return found
+
+
+def _restructure(parts: dict[str, bytes], structure: list, notes: dict[int, str]) -> dict:
+    """Add, move and remove slides and write speaker notes, by the numbers in the inspected deck."""
     deck = slide_structure.Deck(parts, _text)
     originals = {number: parts[member] for number, member in enumerate(deck.members, 1)}
     added, moved, removed = [], [], []
@@ -758,9 +1016,16 @@ def _restructure(parts: dict[str, bytes], structure: list) -> dict:
             slide = originals.get(source or 1) if type(source) is int else None
             if slide is None:
                 raise ValueError("add_slide needs after, and copy_of when after is not a slide")
+            own_notes = _text(value.get("speaker_notes", ""), "speaker_notes")
             added.append(deck.add(value, slide))
+            if own_notes.strip():
+                slide_notes.write(deck, added[-1]["part"], own_notes)
         elif action == "move_slide":
             moved.append(deck.move(value))
+    for number, text in notes.items():
+        # A slide without notes has nothing to empty.
+        if text.strip() or slide_notes.of(deck, deck.members[number - 1]):
+            slide_notes.write(deck, deck.members[number - 1], text)
     # Last, so a slide can be the pattern for a new one and be removed in the same revision.
     for action, value in structure:
         if action == "remove_slide":
@@ -796,7 +1061,19 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
     changed_parts = {}
     targets = set()
     structure = []
+    notes: dict[int, str] = {}
+    everywhere: list[tuple[str, str]] = []
     for change in edits:
+        if "find" in _object_keys(change):
+            _keys(change, {"find", "replace"}, "edit of every slide")
+            find, replacement = (
+                _text(change["find"], "find"),
+                _text(change.get("replace"), "replace"),
+            )
+            if "\n" in find + replacement:
+                raise ValueError("find and replace each take words of one line")
+            everywhere.append((find, replacement))
+            continue
         action = next((a for a in slide_structure.ACTIONS if a in _object_keys(change)), None)
         if action:
             _keys(change, {action}, "slide edit")
@@ -805,6 +1082,14 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
         if isinstance(change, dict) and change.get("action") in slide_structure.ACTIONS:
             name = change["action"]
             raise ValueError(f'Write this change as {{"{name}": ...}}, without an action field')
+        if "speaker_notes" in _object_keys(change):
+            _keys(change, {"slide", "speaker_notes"}, "speaker notes edit")
+            number = _integer(change.get("slide"), "slide", 1, len(presentation.slides))
+            if number in notes:
+                raise ValueError("Give the speaker notes of a slide once")
+            notes[number] = _text(change["speaker_notes"], "speaker_notes")
+            targets.add((number, "speaker_notes"))
+            continue
         _keys(
             change,
             {
@@ -816,6 +1101,7 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
                 "run",
                 "expected_text_sha256",
                 "text",
+                "format",
                 "bounds",
             },
             "slide edit",
@@ -840,7 +1126,24 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
             )
             changed_parts[members[slide.slide_id]] = slide.part
             continue
-        text = _text(change.get("text"), "replacement text")
+        style = text_format.parse(change["format"]) if "format" in change else {}
+        only_look = bool(style) and "text" not in change
+        text = change.get("text")
+        lines = None
+        if only_look:
+            text = ""
+        elif "paragraph" not in change and (isinstance(text, list) or "\n" in str(text)):
+            lines = [
+                # Inspect shows a line break inside a line as this control character.
+                _text(line, "each line of the replacement text")
+                if not isinstance(line, str) or "\v" not in line
+                else line
+                for line in (text if isinstance(text, list) else text.split("\n"))
+            ]
+            if not 1 <= len(lines) <= 100 or any("\n" in line for line in lines):
+                raise ValueError("Give 1 to 100 lines, each without line breaks")
+        else:
+            text = _text(text, "replacement text")
         if ("row" in change) != ("column" in change) or ("paragraph" in change) != (
             "run" in change
         ):
@@ -861,10 +1164,21 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
             frame = shape.text_frame
         else:
             raise ValueError("Selected shape is not an editable text target")
-        target = (slide_index, shape_id, change.get("row"), change.get("column"))
+        place = (slide_index, shape_id, change.get("row"), change.get("column"))
+        whole = (*place, None, None)
+        target = (*place, change.get("paragraph"), change.get("run"))
         # Disallow overlapping edits to make every expected hash refer to source content.
+        # Runs hold separate text, so a shape can have several of them changed at once.
         if target in targets:
-            raise ValueError("Only one edit per shape or table cell is supported")
+            raise ValueError(
+                f"Slide {slide_index}, shape {shape_id}: this text is changed twice. "
+                "Give one edit with its final text"
+            )
+        if whole in targets or (target == whole and any(t[:4] == place for t in targets)):
+            raise ValueError(
+                f"Slide {slide_index}, shape {shape_id}: replace either the whole text or "
+                "single runs, not both"
+            )
         targets.add(target)
         if "paragraph" in change:
             p = _integer(change["paragraph"], "paragraph", 1, len(frame.paragraphs))
@@ -874,13 +1188,20 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
             if "\n" in text:
                 raise ValueError("Run replacement must not contain paragraph breaks")
             previous = run.text
+            formatted = [(paragraph, [run])]
+        elif only_look:
+            previous = frame.text
+            formatted = [(paragraph, paragraph.runs) for paragraph in frame.paragraphs]
+            run = None
+        elif lines is not None:
+            previous = frame.text
         else:
             if not _plain_frame(frame):
                 raise ValueError(
-                    "Complex text requires a precise paragraph/run locator; whole replacement would discard formatting or fields"
+                    "This text has several lines or runs. Give text as the list of all its lines, "
+                    "or name the paragraph and run to change; one text for all of it would discard "
+                    "formatting or fields"
                 )
-            if "\n" in text:
-                raise ValueError("Whole-target replacement must remain a single paragraph")
             paragraph = frame.paragraphs[0]
             run = paragraph.runs[0] if paragraph.runs else None
             previous = frame.text
@@ -890,37 +1211,43 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
             f"expected_text_sha256 of slide {slide_index}, shape {shape_id}",
             "Stale text: expected_text_sha256 does not match the selected target",
         )
-        if run is None:
-            run = paragraph.add_run()
-        font_size = run.font.size or paragraph.font.size
-        run.text = text
-        if width is not None and _plain_frame(frame) and font_size is not None:
-            _check_text_frame(width, height)
+        if lines is not None:
+            _replace_lines(frame, lines)
+            formatted = [(paragraph, paragraph.runs) for paragraph in frame.paragraphs]
+        elif not only_look:
+            if run is None:
+                run = paragraph.add_run()
+            font_size = run.font.size or paragraph.font.size
+            run.text = text
+            if width is not None and _plain_frame(frame) and font_size is not None:
+                _check_text_frame(width, height)
+            formatted = [(paragraph, [run])]
+        elif not any(runs for _, runs in formatted):
+            raise ValueError("The selected target has no text to format")
+        for styled, runs in formatted if style else ():
+            if "align" in style:
+                _place(styled, style["align"])
+            for piece in runs:
+                _format_run(piece, style)
         changed_parts[members[slide.slide_id]] = slide.part
     # Recheck the source before output creation. Publication is the caller's job.
     if source.read_bytes() != original:
         raise ValueError("Source changed while preparing edits")
-    with ZipFile(io.BytesIO(original)) as source_zip:
-        infos = source_zip.infolist()
-        comment = source_zip.comment
-        parts = {member.filename: source_zip.read(member) for member in infos}
+    infos, comment, parts = _package(original)
     before = dict(parts)
     parts.update({name: part.blob for name, part in changed_parts.items()})
-    receipt = _restructure(parts, structure) if structure else {}
-    known = {member.filename for member in infos}
-    with ZipFile(output, "w", ZIP_DEFLATED) as target_zip:
-        for member in infos:
-            if member.filename in parts:
-                target_zip.writestr(member, parts[member.filename])
-        for name in parts:
-            if name not in known:
-                target_zip.writestr(name, parts[name])
-        target_zip.comment = comment
+    replaced = _replace_everywhere(parts, everywhere, list(members.values())) if everywhere else []
+    receipt = _restructure(parts, structure, notes) if structure or notes else {}
+    if replaced:
+        receipt["replaced_everywhere"] = replaced
+    _write_package(output, infos, comment, parts)
     result = inspect(output)
     result.update(
         status="edited",
         edits_applied=len(edits),
-        edited_slides=sorted({target[0] for target in targets}),
+        edited_slides=sorted(
+            {target[0] for target in targets}.union(*(change["slides"] for change in replaced))
+        ),
         changed_package_parts=sorted(
             name for name in {*before, *parts} if before.get(name) != parts.get(name)
         ),

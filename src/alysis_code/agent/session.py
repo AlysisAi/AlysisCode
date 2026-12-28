@@ -46,6 +46,11 @@ from ..command_text import command_text
 from ..compaction.call_policy import compaction_provider_call
 from ..compaction.conversation_compactor import ConversationCompactor
 from ..compaction.settings import resolve_compaction_settings
+from ..compaction.spans import (
+    UNFINISHED_REPLY_CUT_OFF,
+    UNFINISHED_REPLY_KEY,
+    UNFINISHED_REPLY_STOPPED,
+)
 from ..compaction.tool_output_offload import ToolOutputOffloader
 from ..config import (
     AppConfig,
@@ -107,6 +112,7 @@ from ..llm.base import (
     effective_tools_for_client,
 )
 from ..llm.cache_policy import build_prompt_cache_namespace, derive_prompt_cache_stream_key
+from ..llm.error_metadata import reply_was_withheld
 from ..llm.factory import _resolve_base_url, make_llm_client
 from ..llm.metadata import (
     PROVIDER_METADATA_KEY,
@@ -136,6 +142,7 @@ from ..process_reaping import (
     ReapAction,
     ReapEvent,
     _process_reaping_enabled,
+    ask_tracked_groups_to_stop,
     reap_tracked_groups,
     resolve_reap_decision,
     survivor_payloads,
@@ -161,6 +168,7 @@ from ..request_estimation import (
 )
 from ..run_outcome import (
     TaskOutcome,
+    check_note_line,
     outcome_note_payload,
     task_outcome_notice,
     task_outcome_record,
@@ -204,6 +212,8 @@ from ..subagents import SubagentDefinition, unavailable_builtin_subagents
 from ..surface import ApprovalRequest, NoopSurface, StatusEvent
 from ..surface.base import Surface
 from ..terminal_manager import TerminalManager
+from ..token_budget import input_window
+from ..tools.artifacts import document_room_bytes
 from ..tools.availability import ToolAvailabilitySnapshot
 from ..tools.availability import (
     tool_availability_snapshot as copy_tool_availability_snapshot,
@@ -261,6 +271,7 @@ from .prompt_context import (
     _workspace_binding_context_message,
     _workspace_relpath_for_path,
     _WorkspaceGroundingDescriptor,
+    approvals_can_be_answered,
     describe_session_shell,
     prepare_session_prompt_context,
     resolve_session_active_workdir_path,
@@ -287,6 +298,7 @@ from .turn import (
 from .turn import run_turn as _run_turn
 from .turn.events import (
     _emit_assistant_message_events,
+    _emit_message_end_event,
     _legacy_message_tool_events_required,
 )
 
@@ -294,6 +306,7 @@ if TYPE_CHECKING:
     from ..ide.managed_browser import ManagedBrowserService
     from ..mcp.models import ResolvedMcpServer
     from .reply_check import OwlWorkerReview
+from .office_originals import OfficeOriginals
 from .plan_wiring import new_plan_wiring, plan_bind, plan_outcome_fields
 from .steering import SteerInbox
 from .subagent_execution import ChildScheduler, SubagentCoordinator
@@ -617,6 +630,7 @@ class AgentSession:
     # The turn takes it right after the tool, for the finish evidence.
     post_command_snapshots: dict[str, Any] = field(default_factory=dict, repr=False)
     _anytime_checkpoints: Any = field(default=None, init=False, repr=False)
+    office_originals: OfficeOriginals | None = field(default=None, repr=False)
     _task_evidence_state: Any = field(default=None, init=False, repr=False)
     _acknowledged_checkpoint: dict[str, Any] | None = field(default=None, init=False, repr=False)
     # Managed hosts supply the actual task separately from their generated context pack.
@@ -630,6 +644,9 @@ class AgentSession:
     # What the person's own request permits inside the owl's own computer, for the turn running
     # now (person_request.py); the host vouches for it per prompt and it never outlives the turn.
     own_computer_grant: Any = field(default=None, init=False, repr=False)
+    # The live voice call the owl's turn running now is on ({"room": bool}), as its host says per
+    # prompt; None when there is none. Like the grant above, it never outlives the turn.
+    owl_call: dict[str, Any] | None = field(default=None, init=False, repr=False)
     memory_scope: dict[str, Any] | None = field(default=None, init=False, repr=False)
     memory_managed_externally: bool = field(default=False, init=False, repr=False)
     # The host asks for each answer to be checked against what its turn did before it is final
@@ -638,6 +655,13 @@ class AgentSession:
     owl_turn_updates: bool = field(default=False, init=False, repr=False)
     owl_chat_messages: bool = field(default=False, init=False, repr=False)
     owl_link_notice: threading.Event | None = field(default=None, init=False, repr=False)
+    # Why the ACP host could show nothing of an answer, or None (acp/owl_turn.py).
+    owl_answer_held_back: Callable[[str], str | None] | None = field(
+        default=None, init=False, repr=False
+    )
+    # Whether an answer ends a routine's run as quiet before anything was looked at in it, asked
+    # once a run (acp/owl_turn.py).
+    owl_quiet_unlooked: Callable[[str], bool] | None = field(default=None, init=False, repr=False)
     # What the person wants to be asked about in every approval mode, for a host that keeps their
     # rules (acp/owl_permission_rules.py): a check of one request, and the rules in their own words
     # that the reviewer of "Approve for me" reads with every action.
@@ -646,6 +670,12 @@ class AgentSession:
     )
     person_ask_rules: list[dict[str, str]] | None = field(default=None, init=False, repr=False)
     owl_request_source: dict[str, str] | None = field(default=None, init=False, repr=False)
+    # What a host added to the next turn's message (ide.host_context), set by the bridge for
+    # that turn only. The turn keeps it in the conversation where it was sent.
+    kept_turn_context: Any = field(default=None, init=False, repr=False)
+    # The rest of what the host added to that message, when it asked for it after the
+    # conversation (ide.host_context): sent at the end of each request of the turn, never kept.
+    turn_context_after: str | None = field(default=None, init=False, repr=False)
     owl_worker_review: OwlWorkerReview | None = field(default=None, init=False, repr=False)
     # False when the host runs the session's commands elsewhere (on a computer it supplies): the
     # session offers no tools that run programs on this computer, and its children neither.
@@ -912,6 +942,11 @@ class AgentSession:
                 safe_payload["delay_ms"] = max(0, int(payload["delay_ms"] or 0))
             if payload.get("failure_phase") in {"connection_setup", "provider_request"}:
                 safe_payload["failure_phase"] = str(payload["failure_phase"])
+            if payload.get("no_network") is True:
+                safe_payload["no_network"] = True
+            if payload.get("request_limit") in {"at_once", "minute"}:
+                # The hosted account's own limit: the turn waits for the person's other tasks.
+                safe_payload["request_limit"] = str(payload["request_limit"])
             self.store.append("llm_call_retry", safe_payload)
             owl_retry = getattr(self.surface, "emit_owl_model_retry", None)
             if getattr(self, "owl_turn_updates", False) and callable(owl_retry):
@@ -978,7 +1013,19 @@ class AgentSession:
             except Exception:  # noqa: BLE001 - best-effort diagnostic
                 pass
 
+    def ask_processes_to_stop(self) -> None:
+        """Tell everything this session started to stop, before waiting for any of it.
+
+        A host gives the engine about a second to close. A command that takes longer to end
+        must not be the reason that a later one never hears that it should.
+        """
+        if self.terminal_manager is not None:
+            self.terminal_manager.ask_all_to_stop()
+        if _process_reaping_enabled(self.cfg):
+            ask_tracked_groups_to_stop(self.process_group_registry)
+
     def close(self, *, reason: str = "session_close") -> None:
+        self.ask_processes_to_stop()
         chat_endpoint = getattr(self, "chat_endpoint", None)
         if chat_endpoint is not None:
             chat_endpoint.close()
@@ -1201,6 +1248,10 @@ class AgentSession:
             self.pinned_prefix_len += appended_count
         return appended_count
 
+    def model_window(self) -> int:
+        """The tokens one request may hold now, with the account's limits for this model."""
+        return input_window(self.model_registry.get(self.client.model))
+
     def context_left(self) -> ContextLeft:
         compaction_settings = resolve_compaction_settings(self.cfg)
         effective_tool_list = effective_tools_for_client(self.client, self.tool_list)
@@ -1316,6 +1367,7 @@ class AgentSession:
         prior_visible_text: str = "",
         extra_payload: dict[str, Any] | None = None,
         streamed_text_emitted: bool = False,
+        ends_turn: bool = False,
     ) -> str:
         normalized_text = self._normalize_visible_assistant_text(text)
         if not normalized_text:
@@ -1337,6 +1389,10 @@ class AgentSession:
                 _emit_assistant_message_events(self.surface, text, streamed_text_emitted=True)
                 if _legacy_message_tool_events_required(self.surface):
                     self.surface.on_assistant_message_done(text)
+            elif ends_turn and (self.owl_turn_updates or self.reply_check_enabled):
+                # This host holds a reply until the turn ends on it. A later look at it may have
+                # shown thinking, which sets a held reply aside, so it is given again.
+                _emit_message_end_event(self.surface, text)
             return normalized_text
         payload = {"content": text}
         if extra_payload:
@@ -1635,6 +1691,7 @@ class AgentSession:
         internal_fallback_kind: str = "",
         allow_language_rewrite: bool = True,
         finalization_notes: tuple[str, ...] = (),
+        check_notes: Sequence[dict[str, Any]] = (),
     ) -> str:
         emitted_text = str(final_text or "").strip()
         rewrite_payload = None
@@ -1654,9 +1711,13 @@ class AgentSession:
         # Host verdicts and artifact identity are appended after any model
         # translation, so a rewrite cannot alter them or trigger an extra call.
         host_notes: list[dict[str, Any]] = []
+        shown_by_host = getattr(self.surface, "host_shows_outcome_notes", frozenset())
+        host_may_show = bool(emitted_text) and self.owl_turn_updates is not True
         if (final_event_payload or {}).get("verification_notice") is True:
             outcome = final_event_payload["task_outcome"]
-            notice = task_outcome_notice(outcome, owl=self.owl_turn_updates is True)
+            notice = task_outcome_notice(
+                outcome, owl=self.owl_turn_updates is True, beside=check_notes
+            )
             final_event_payload = {**final_event_payload, "verification_notice": bool(notice)}
             if (
                 notice
@@ -1669,21 +1730,22 @@ class AgentSession:
             elif notice and not (
                 self.owl_turn_updates and emitted_text.rstrip().endswith(notice.strip())
             ):
-                notes = outcome_note_payload(outcome)
-                shown_by_host = getattr(self.surface, "host_shows_outcome_notes", frozenset())
-                if (
-                    emitted_text
-                    and self.owl_turn_updates is not True
-                    and all(note["note"] in shown_by_host for note in notes)
-                ):
+                notes = outcome_note_payload(outcome, beside=check_notes)
+                if host_may_show and all(note["note"] in shown_by_host for note in notes):
                     # The host says it in the person's language, below this reply.
                     host_notes = notes
                 else:
                     emitted_text += notice
+        # Each of these stands on its own, so a host that knows only some gets those as data.
+        by_host = [note for note in check_notes if host_may_show and note["note"] in shown_by_host]
+        host_notes = [*host_notes, *by_host]
+        if lines := [check_note_line(note) for note in check_notes if note not in by_host]:
+            emitted_text += "\n\n" + " ".join(lines)
         # Keep the verdict in the main reply, before secondary host footers.
         # These notes are host-owned and must not pass through model rewriting.
         emitted_text += "".join(finalization_notes)
-        checkpoint = getattr(self._anytime_checkpoints, "best", None)
+        # Only the report of a turn that was cut short points to it: work that ended is in place.
+        checkpoint = getattr(self._anytime_checkpoints, "best", None) if internal_fallback else None
         contract = getattr(self._turn_execution_state, "acceptance_contract", None)
         if (
             checkpoint
@@ -1693,7 +1755,7 @@ class AgentSession:
         ):
             checkpoint_path = checkpoint["archive_path"]
             if checkpoint_path not in emitted_text:
-                emitted_text += f"\n\nPreserved verified checkpoint: [{checkpoint['archive_sha256'][:12]}](<{checkpoint_path}>)."
+                emitted_text += f"\n\nThe last version that passed its checks is saved in [this archive](<{checkpoint_path}>)."
         # Every completed reply is a turn boundary. Previously only replies with
         # provider metadata entered live history, leaving ordinary text replies
         # visible in the UI but absent from the next provider request.
@@ -1741,6 +1803,7 @@ class AgentSession:
                 prior_visible_text=prior_visible_text,
                 extra_payload=extra_payload,
                 streamed_text_emitted=streamed_text_emitted,
+                ends_turn=True,
             )
         if history_message is not None:
             self.messages.append(history_message)
@@ -2200,6 +2263,14 @@ class AgentSession:
             # Whether an owl's answer after an opening note, with no step since, says the turn
             # produced a result (agent/owl_outcome_check.py answer_claims_result).
             record["answer_claims_result"] = claims
+        if terminal and getattr(self, "owl_undone_steps_told", False) is True:
+            # An owl's answer was read against the steps of this turn that did not happen, and
+            # claims none of them (agent/owl_outcome_check.py check_outcome_claims).
+            record["undone_steps_told"] = True
+        if terminal and getattr(self, "owl_lists_settled", False) is True:
+            # Each list its own tools refused was worked out since, or the answer claims nothing
+            # from it.
+            record["lists_settled"] = True
         if terminal and getattr(self, "owl_unseen_steps_unclaimed", False) is True:
             # An owl's answer says nothing of what its last steps on its own computer led to,
             # which it didn't look at (agent/owl_outcome_check.py).
@@ -2459,6 +2530,11 @@ class AgentSession:
                     }
                     else "terminal_error",
                 )
+                if reply_was_withheld(exc):
+                    # Sent again, a declined reply can make the provider decline what follows.
+                    self._shown_reply = None
+                else:
+                    self._keep_unfinished_reply(UNFINISHED_REPLY_CUT_OFF)
                 self._emit_terminal_error(exc)
                 raise
             finally:
@@ -2492,7 +2568,7 @@ class AgentSession:
                                 # Preserve the stop and usable in-memory history even
                                 # if the diagnostic store cannot write its receipt.
                                 pass
-                        self._keep_stopped_reply()
+                        self._keep_unfinished_reply(UNFINISHED_REPLY_STOPPED)
                     if (
                         isinstance(cancellation_token, InteractiveCancellationToken)
                         and cancellation_requested
@@ -2613,11 +2689,12 @@ class AgentSession:
         ):
             self._shown_reply = None
 
-    def _keep_stopped_reply(self) -> None:
-        """Keep the part of a reply the person saw before they stopped it.
+    def _keep_unfinished_reply(self, ending: str) -> None:
+        """Keep the part of a reply the person saw before they stopped it or it failed.
 
-        They may go on from it ("continue", "shorter"), so the next turn and a resumed chat
-        need it as much as a finished reply. A reply already in the history stays as it is.
+        It stays on their screen and they may ask about it or go on from it ("continue",
+        "shorter"), so the next turn and a resumed chat need it as much as a finished reply. It is
+        marked with its ``ending``. A reply already in the history stays as it is.
         """
         shown, self._shown_reply = self._shown_reply, None
         if shown is None:
@@ -2628,15 +2705,15 @@ class AgentSession:
             message.get("role") == "assistant" for message in self.messages[history_length:]
         ):
             return
-        message = {"role": "assistant", "content": text}
+        message = {"role": "assistant", "content": text, UNFINISHED_REPLY_KEY: ending}
         self.messages.append(message)
         try:
             self.store.append(
                 "assistant_message", {"content": text, "message": message, "incomplete": True}
             )
         except Exception:
-            # The stop itself must succeed even when the log cannot take the record.
-            logging.getLogger(__name__).warning("Could not record the stopped reply")
+            # The turn must end as it does even when the log cannot take the record.
+            logging.getLogger(__name__).warning("Could not record the unfinished reply")
 
     def _release_turn_owner_thread(self, turn_thread_id: int) -> None:
         if getattr(self, "_turn_owner_thread_id", None) == turn_thread_id:
@@ -3009,6 +3086,7 @@ def create_session(
     provider_session_id: str | None = None,
     surface: Surface | None = None,
     usage_role: str = "main",
+    product: str | None = None,
     trusted_system_prompt_override: str | None = None,
     trusted_system_prompt_append: str | None = None,
     untrusted_prompt_prelude: str | None = None,
@@ -3113,6 +3191,10 @@ def create_session(
         allow_write_globs=allow_write_globs,
         persona_allow_write_globs=persona_allow_write_globs,
         non_interactive=non_interactive,
+        approvals_reach_someone=approvals_can_be_answered(
+            non_interactive=non_interactive, surface=surface
+        ),
+        product=product,
         one_shot_execution=one_shot_execution,
         verification_enabled=verification_enabled,
         authoritative_verification_commands=authoritative_verification_commands,
@@ -3405,6 +3487,18 @@ def create_session(
         else:
             warnings.warn(clean, stacklevel=2)
 
+    active_workdir_state: dict[str, Any] = {
+        "relpath": initial_active_workdir_relpath,
+        "session": None,
+    }
+
+    def _model_window() -> int:
+        # The account's limits and another model arrive after the session is made.
+        session_obj = active_workdir_state.get("session")
+        if session_obj is not None:
+            return session_obj.model_window()
+        return input_window(registry.get(session_cfg.model))
+
     tool_output_offloader: ToolOutputOffloader | None = None
     if tool_output_offload_enabled:
         tool_output_offloader = ToolOutputOffloader(
@@ -3413,6 +3507,7 @@ def create_session(
             threshold_chars=compaction_settings.tool_output_offload_threshold_chars,
             preview_chars=compaction_settings.tool_output_preview_chars,
             workspace_artifacts_enabled=True,
+            document_room=lambda: document_room_bytes(_model_window()),
         )
     system_prompt = prompt_context.system_prompt
     system_prompt_sha256 = hashlib.sha256(
@@ -3451,6 +3546,19 @@ def create_session(
         index=plugin_activation_index,
     )
     plugin_activation_dropped_counts.update(custom_tool_dropped_counts)
+    if activation_decision.project_overrides_problem and subagent_depth == 0:
+        warning_message = (
+            f"Ignoring the plugin settings of this project: "
+            f"{activation_decision.project_overrides_problem}"
+        )
+        store.append(
+            "warning",
+            {"warning": "project_plugin_overrides_unreadable", "message": warning_message},
+        )
+        if callable(surface_on_warning):
+            surface_on_warning(warning_message)
+        else:
+            warnings.warn(warning_message, stacklevel=2)
     if activation_decision.untrusted_project_plugin_ids:
         ids = ", ".join(sorted(activation_decision.untrusted_project_plugin_ids))
         warning_message = f"Ignoring untrusted project plugin overrides: {ids}"
@@ -3489,6 +3597,20 @@ def create_session(
             surface_on_warning(verification_warning_message)
         else:
             warnings.warn(verification_warning_message, stacklevel=2)
+
+    # An entry of an MCP file that can't be applied costs only itself, so the person has to hear
+    # about it. A subagent shares its parent's servers and would only say it again.
+    if subagent_depth == 0:
+        mcp_config = getattr(mcp_manager, "resolved_config", None)
+        for problem in getattr(mcp_config, "problems", ()):
+            store.append(
+                "warning",
+                {"warning": "mcp_config_entry_not_applied", "message": problem.message},
+            )
+            if callable(surface_on_warning):
+                surface_on_warning(problem.message)
+            else:
+                warnings.warn(problem.message, stacklevel=2)
 
     # Determinism controls and the effective-configuration snapshot, both
     # resolved before the first provider call so nothing is recorded against a
@@ -3761,13 +3883,10 @@ def create_session(
         root=root,
         state_dir=store.sessions_dir / "durable_services",
         settings=resolved_sandbox_settings,
+        session_id=session_id,
     )
 
     try:
-        active_workdir_state: dict[str, Any] = {
-            "relpath": initial_active_workdir_relpath,
-            "session": None,
-        }
 
         def _get_active_workdir_relpath() -> str:
             session_obj = active_workdir_state.get("session")
@@ -3879,6 +3998,7 @@ def create_session(
             return contract.outside_files() if contract is not None else []
 
         post_command_snapshot_holder: dict[str, Any] = {}
+        office_originals = OfficeOriginals()
 
         def _capture_post_command_snapshot(root: Path, snapshot: dict[str, str]) -> None:
             post_command_snapshot_holder["latest"] = (root, snapshot)
@@ -3919,6 +4039,7 @@ def create_session(
             usage_role=usage_role,
             usage_summary=usage_summary,
             model_registry=registry,
+            model_window=_model_window,
             deny_write_prefixes=deny_write_prefixes,
             allow_write_globs=allow_write_globs,
             persona_allow_write_globs=persona_allow_write_globs,
@@ -3977,6 +4098,7 @@ def create_session(
             artifact_output_access_sink=_capture_artifact_output_access,
             requested_outside_files=_requested_outside_files,
             post_command_snapshot_sink=_capture_post_command_snapshot,
+            office_originals=office_originals,
             readonly_child_web_tool_names=readonly_child_web_tool_names,
             child_managed_browser_tool_names=child_managed_browser_tool_names,
             approval_reviewer=session_approval_reviewer,
@@ -4116,7 +4238,8 @@ def create_session(
                 pinned_prefix_len += 1
         from .task_notes import task_notes_context, task_notes_enabled
 
-        if task_notes_enabled(
+        # An owl has its own memory, and its files are the person's to see.
+        if not compact_owl_catalog and task_notes_enabled(
             runtime_kind=resolved_runtime_kind,
             subagent_depth=subagent_depth,
         ):
@@ -4472,6 +4595,7 @@ def create_session(
             read_ledger=read_ledger_holder.get("ledger"),
             artifact_output_access=artifact_output_access_holder.get("access"),
             post_command_snapshots=post_command_snapshot_holder,
+            office_originals=office_originals,
             shell_runner=runner,
             shell_environment=prompt_context.shell_environment,
             command_sandbox_settings=(

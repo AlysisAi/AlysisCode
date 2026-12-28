@@ -4,8 +4,24 @@ from __future__ import annotations
 
 import os
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
+
+
+def below_any(roots: Iterable[Path]) -> Callable[[Path], bool]:
+    """Whether an absolute path is one of ``roots`` or below one.
+
+    The answer of ``is_relative_to``. It is asked of every program on PATH before every
+    command, where building the parents of each path took longer than the command.
+    """
+    names = tuple(root.as_posix() for root in roots)
+    starts = tuple(name.rstrip("/") + "/" for name in names)
+
+    def below(path: Path) -> bool:
+        name = path.as_posix()
+        return name in names or name.startswith(starts)
+
+    return below
 
 
 def path_runtime_paths(
@@ -25,7 +41,8 @@ def path_runtime_paths(
     system_paths = tuple(
         dict.fromkeys(alias for path in system_paths for alias in (path.absolute(), path.resolve()))
     )
-    workspace_roots = tuple(path.resolve() for path in workspace_roots)
+    in_system = below_any(system_paths)
+    in_workspace = below_any(path.resolve() for path in workspace_roots)
     for entry in (path_value if path_value is not None else os.defpath).split(os.pathsep):
         check_preparation()
         directory = Path(entry)
@@ -41,15 +58,13 @@ def path_runtime_paths(
             # tools. It confers no runtime read authority. Python <3.13 uses
             # RuntimeError for symlink loops rather than OSError.
             continue
-        if any(directory.is_relative_to(p) or canonical.is_relative_to(p) for p in workspace_roots):
+        if in_workspace(directory) or in_workspace(canonical):
             continue
         try:
             executables = tuple(directory.iterdir())
         except OSError:
             continue
-        directory_available = any(directory.is_relative_to(p) for p in system_paths) and any(
-            canonical.is_relative_to(p) for p in system_paths
-        )
+        directory_available = in_system(directory) and in_system(canonical)
         for executable in executables:
             check_preparation()
             # Only links can escape a directory already present at both names.
@@ -65,16 +80,16 @@ def path_runtime_paths(
                 target = executable.resolve(strict=True)
             except (OSError, RuntimeError):
                 continue
-            if any(target.is_relative_to(p) for p in workspace_roots):
+            if in_workspace(target):
                 continue
             # A mounted PATH directory can contain executable links to an
             # installation outside that mount. Inspect their targets while
             # avoiding redundant aliases inside an already mounted tree.
-            if not any(executable.is_relative_to(p) for p in system_paths):
+            if not in_system(executable):
                 candidates.append(executable)
             # Preserve a host alias, but do not rediscover libraries for a
             # target already available through a system/runtime mount.
-            if any(target.is_relative_to(p) for p in system_paths):
+            if in_system(target):
                 continue
             candidates.append(target)
             if target.parent.name in {"bin", "sbin"}:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import builtins
 import hashlib
 import json
 import os
@@ -18,6 +19,7 @@ from ..tools.availability import is_tool_unavailable_result
 from ..verification_command_analysis import (
     analyze_verification_command,
     is_benign_non_execution_reason,
+    program_from_here_document,
 )
 from ..verification_contract import VerificationCommandProvenance, VerificationCommandRequirement
 from ..verify_gate import (
@@ -26,10 +28,12 @@ from ..verify_gate import (
     extract_actionable_failure_snippet,
     extract_verification_failure_snippet,
     is_authoritative_verify_command_selection,
+    is_execution_layer_failure,
     is_generic_fallback_verify_command_selection,
     is_toolchain_unavailable_verification_output,
     resolve_project_verify_command_selection,
     resolve_verify_sandbox_mode,
+    validation_errors_for_selection,
     verification_selection_payload,
 )
 from ..verify_gate import run_task_verification as run_task_verification
@@ -43,6 +47,7 @@ from .acceptance_contract import (
 )
 from .blast_radius import (
     MAX_SCOPE_RUNS,
+    REQUESTED_BREAKAGE_GUIDANCE,
     BlastRadiusAssessment,
     BlastRadiusPolicy,
     BlastRadiusScope,
@@ -60,6 +65,7 @@ from .completion_certificate import (
     evaluate_completion_certificate,
 )
 from .completion_gate import CompletionGateControllerState
+from .finish_facts import REPLY_STANDS
 from .mutation_classification import classify_mutation_paths, material_mutation_paths
 from .prompt_context import (
     _extract_workspace_relation_paths_from_text,
@@ -80,6 +86,7 @@ from .regression_baseline import (
     baseline_command_key,
     classify_regression_diff,
     command_is_test_runner,
+    failing_before,
     parse_test_report,
 )
 from .reproduction_first import (
@@ -97,7 +104,6 @@ from .reproduction_first import (
     repro_blocks_finalization,
 )
 from .turn_contract import (
-    AdvisoryCompletion,
     DispositionRecord,
     Expectation,
     ExpectationAssessment,
@@ -109,14 +115,18 @@ from .turn_contract import (
 )
 from .turn_path import greenfield_verification_bootstrap_enabled
 from .verification_commands import (
+    VerificationCommandShape,
     _matching_effective_verification_commands,
     _normalize_shell_command_for_match,
+    _parse_verification_command_shape,
+    _verification_command_shapes_match,
 )
 from .verification_evidence import (
     VerificationEvidence,
     VerificationEvidenceCategory,
     classify_verification_evidence,
     command_is_qualifying_execution_evidence,
+    is_file_comparison,
 )
 
 if TYPE_CHECKING:
@@ -266,44 +276,10 @@ def _adversarial_finalize_enabled(cfg: Any | None) -> bool:
 # Maximum bounded repair rounds for a post-edit execution-evidence deficit before
 # the gate finalizes honestly-unverified rather than accepting prose in its place.
 EVIDENCE_REPAIR_ROUND_BOUND = 2
-# Visible marker appended when the run finalizes with regressions the change
-# introduced that a bounded action-only repair could not resolve (fail honest).
-# Leads with "REGRESSIONS UNRESOLVED".
-_REGRESSIONS_UNRESOLVED_FINALIZATION_MARKER_PREFIX = (
-    "\n\n---\n"
-    "⛔ REGRESSIONS UNRESOLVED: {ids}. These tests passed in the pre-edit baseline "
-    "of `{baseline}` and fail after my change; I could not make them pass within "
-    "this run. This result is finalized with KNOWN REGRESSIONS my change introduced."
+# Nothing is known to be wrong: only a run that would show it is missing.
+RUN_MISSING_PROBLEMS = frozenset(
+    {"verification_not_attempted", "verification_incomplete", "blast_radius_unverified"}
 )
-
-
-def build_regressions_unresolved_marker(
-    regressed_ids: list[str] | tuple[str, ...],
-    *,
-    baseline_command: str = "",
-) -> str:
-    ids = ", ".join(str(item) for item in regressed_ids if str(item).strip())
-    baseline = str(baseline_command or "").strip() or "the baseline command"
-    return _REGRESSIONS_UNRESOLVED_FINALIZATION_MARKER_PREFIX.format(ids=ids, baseline=baseline)
-
-
-# Visible marker appended when the run finalizes with test failures whose
-# relationship to the change could not be established (no comparable baseline).
-# Distinct wording again; leads with "UNATTRIBUTED FAILURES".
-_UNATTRIBUTED_FAILURES_FINALIZATION_MARKER_PREFIX = (
-    "\n\n---\n"
-    "⚠️ UNATTRIBUTED FAILURES: {ids}. These tests fail after my change, but I have "
-    "no comparable pre-edit baseline for the same command to determine whether my "
-    "change caused them. This result is finalized with their cause UNATTRIBUTED — "
-    "neither confirmed pre-existing nor confirmed a regression."
-)
-
-
-def build_unattributed_failures_marker(unattributed_ids: list[str] | tuple[str, ...]) -> str:
-    ids = ", ".join(str(item) for item in unattributed_ids if str(item).strip())
-    return _UNATTRIBUTED_FAILURES_FINALIZATION_MARKER_PREFIX.format(ids=ids)
-
-
 _COMPLETION_GATE_PROBLEM_LABELS = {
     "empty_final_response": "empty final response",
     "no_material_edits": "no material edits",
@@ -429,6 +405,14 @@ _RUNTIME_MESSAGES: dict[str, str] = {
 
 
 @dataclass(frozen=True)
+class _TestsStarted:
+    """Which tests a command starts and where, whatever starts the runner."""
+
+    shape: VerificationCommandShape
+    directory: Path
+
+
+@dataclass(frozen=True)
 class _ObservedVerificationFailure:
     snippet: str
     category: str
@@ -440,6 +424,11 @@ class _ObservedVerificationFailure:
     requirement: str = ""
     host_launcher_unavailable: bool = False
     tool_call_id: str | None = None
+    unstarted_tests: _TestsStarted | None = None
+    # The program itself is missing or can't start: that says nothing about the work.
+    program_missing: bool = False
+    # A program typed into the command broke by a mistake in its own lines, before it checked all.
+    broke_itself: bool = False
 
 
 @dataclass
@@ -454,6 +443,9 @@ class TurnExecutionState:
     material_edit_count: int = 0
     material_edit_generation: int = 0
     material_edit_tools: set[str] = field(default_factory=set)
+    # Where this turn began. Generations go on across a chat, so an earlier turn's edits do
+    # not make a test run from before this turn's own first edit a run after the change.
+    turn_start_generation: int = 0
     touched_repo_paths: set[str] = field(default_factory=set)
     # Current live turn only. Task continuation seeding deliberately does not
     # restore this set: earlier edits cannot enroll this reply's attachments or
@@ -490,6 +482,8 @@ class TurnExecutionState:
     failed_verification_command_snippets: dict[str, str] = field(default_factory=dict)
     # Execution outcomes are separate from coverage of required commands. Keys
     # fingerprint exact command/context; unknown contexts cannot be superseded.
+    # How many of the failures below the reply names as older than the change.
+    observed_failures_from_before: int = 0
     observed_verification_failures: dict[str, _ObservedVerificationFailure] = field(
         default_factory=dict
     )
@@ -540,7 +534,6 @@ class TurnExecutionState:
     # release; the gate synthesizes mechanically — see turn_contract.py).
     post_edit_run_outputs: list[dict[str, Any]] = field(default_factory=list)
     recorded_expectation_dispositions: dict[str, DispositionRecord] = field(default_factory=dict)
-    recorded_advisory_completion: AdvisoryCompletion | None = None
     latest_expectation_assessment: dict[str, Any] = field(default_factory=dict)
     latest_expectation_evidence: list[dict[str, Any]] = field(default_factory=list)
     # Reproduction-first (step 5). ``repro_task_shape`` is set once at turn start;
@@ -553,9 +546,6 @@ class TurnExecutionState:
     repro_revision_rounds: int = 0
     repro_artifacts_edited_after_fix: set[str] = field(default_factory=set)
     repro_surviving_artifacts: tuple[str, ...] = ()
-    repro_pre_edit_nudge_sent: bool = False
-    repro_not_reproducing_nudge_sent: bool = False
-    repro_edited_after_fix_nudge_sent: bool = False
     latest_repro_assessment: dict[str, Any] = field(default_factory=dict)
     pending_repro_run_events: list[dict[str, Any]] = field(default_factory=list)
     # Blast radius (step 6). ``blast_radius_scope`` is recomputed by the turn loop
@@ -757,7 +747,8 @@ class TurnExecutionState:
         does not establish coverage or comparability for another test selection.
         """
         return any(
-            record.edit_generation == 0 and record.usable for record in self.test_baselines.values()
+            record.edit_generation == self.turn_start_generation and record.usable
+            for record in self.test_baselines.values()
         )
 
     def note_test_execution(
@@ -767,9 +758,9 @@ class TurnExecutionState:
         report: Any,
         timestamp: str = "",
     ) -> None:
-        """Record a parsed test run as a baseline (gen 0) or a post-edit run.
+        """Record a parsed test run as a baseline or a post-edit run.
 
-        A run recorded before any verification-relevant edit (generation 0) with
+        A run recorded before this turn's first verification-relevant edit with
         a usable parse is a baseline for its normalized command; a later run is a
         post-edit run. Unparseable pre-edit output is noted for telemetry but can
         never serve as a baseline.
@@ -778,13 +769,13 @@ class TurnExecutionState:
         if not command_key:
             return
         generation = self.verification_relevant_edit_generation
-        if generation == 0:
+        if generation == self.turn_start_generation:
             if report.usable_as_baseline:
                 record = BaselineRecord(
                     command=str(command),
                     command_key=command_key,
                     report=report,
-                    edit_generation=0,
+                    edit_generation=generation,
                     timestamp=timestamp,
                 )
                 self.test_baselines[command_key] = record
@@ -793,7 +784,7 @@ class TurnExecutionState:
                         "kind": "baseline",
                         "command": str(command),
                         "command_key": command_key,
-                        "edit_generation": 0,
+                        "edit_generation": generation,
                         "report": report.as_payload(),
                     }
                 )
@@ -803,7 +794,7 @@ class TurnExecutionState:
                         "kind": "baseline_unusable",
                         "command": str(command),
                         "command_key": command_key,
-                        "edit_generation": 0,
+                        "edit_generation": generation,
                         "report": report.as_payload(),
                     }
                 )
@@ -834,23 +825,71 @@ class TurnExecutionState:
             if run.generation == self.verification_relevant_edit_generation
         ]
 
-    def compute_regression_diff(self, *, enabled: bool) -> RegressionDiffResult:
-        """Aggregate the same-command diff over current post-edit runs.
+    def classify_post_edit_test_run(self, run: PostEditTestRun) -> RegressionDiffResult:
+        """Attribute one run's failures.
 
-        Pure attribution: each current-generation post-edit run is compared only
-        against a baseline of the same normalized command. With ``enabled`` off,
-        returns the empty diff (legacy gate policy).
+        What broke is told only against a baseline of the same normalized command; that a
+        test had failed before, any run before the change can tell.
+        """
+        return classify_regression_diff(
+            post_report=run.report,
+            baseline=self.test_baselines.get(run.command_key),
+            agent_created_paths=self.agent_created_paths,
+            failed_before=failing_before(
+                run.command,
+                ((record.command, record.report) for record in self.test_baselines.values()),
+            ),
+        )
+
+    def attributed_observed_failures(self) -> list[RegressionDiffResult | None]:
+        """What each unresolved failed check says about its tests, ``None`` where that isn't known.
+
+        A run from before the latest edit, an unknown context or a second context of the same
+        command says nothing about the current state.
+        """
+        runs = {run.command: run for run in self.current_post_edit_test_runs()}
+        seen: set[str] = set()
+        found: list[RegressionDiffResult | None] = []
+        for key, failure in self.observed_verification_failures.items():
+            run = runs.get(failure.command)
+            known = (
+                run is not None
+                and failure.was_test_run
+                and not key.startswith("unknown:")
+                and failure.command not in seen
+                and failure.generation == self.verification_relevant_edit_generation
+            )
+            seen.add(failure.command)
+            found.append(self.classify_post_edit_test_run(run) if run and known else None)
+        return found
+
+    def note_failures_from_before(self) -> tuple[str, ...]:
+        """The failing tests of checks in which nothing else fails than before the change.
+
+        The reply names them. Such a check is then not also one that failed for this change.
+        """
+        older = [
+            attribution.pre_existing
+            for attribution in self.attributed_observed_failures()
+            if attribution is not None
+            and attribution.pre_existing
+            and not (
+                attribution.regressions or attribution.unattributed or attribution.agent_authored
+            )
+        ]
+        self.observed_failures_from_before = len(older)
+        return tuple(dict.fromkeys(test_id for ids in older for test_id in ids))
+
+    def compute_regression_diff(self, *, enabled: bool) -> RegressionDiffResult:
+        """Aggregate the diff over current post-edit runs.
+
+        With ``enabled`` off, returns the empty diff (legacy gate policy).
         """
         if not enabled:
             self.latest_regression_diff = {}
             return EMPTY_REGRESSION_DIFF
         results = [
-            classify_regression_diff(
-                post_report=run.report,
-                baseline=self.test_baselines.get(run.command_key),
-                agent_created_paths=self.agent_created_paths,
-            )
-            for run in self.current_post_edit_test_runs()
+            self.classify_post_edit_test_run(run) for run in self.current_post_edit_test_runs()
         ]
         aggregate = aggregate_regression_results(results)
         self.latest_regression_diff = aggregate.as_payload()
@@ -921,7 +960,7 @@ class TurnExecutionState:
         if not artifact_paths:
             return
         phase, product_paths = classify_repro_phase(
-            touched_repo_paths=self.touched_repo_paths,
+            touched_repo_paths=self.turn_touched_repo_paths,
             created_paths=self.agent_created_paths,
         )
         self.repro_artifact_paths.update(artifact_paths)
@@ -961,7 +1000,7 @@ class TurnExecutionState:
         if not cleaned:
             return
         phase = classify_scope_phase(
-            touched_repo_paths=self.touched_repo_paths,
+            touched_repo_paths=self.turn_touched_repo_paths,
             created_paths=self.agent_created_paths,
         )
         run = ScopeRun(
@@ -1038,9 +1077,6 @@ class TurnExecutionState:
         )
         return assessment
 
-    def note_repro_revision_round(self) -> None:
-        self.repro_revision_rounds += 1
-
     def note_repro_artifact_edited_after_fix(self, paths: set[str] | tuple[str, ...]) -> None:
         for path in paths:
             cleaned = str(path or "").strip()
@@ -1060,8 +1096,13 @@ class TurnExecutionState:
         # protocol binds exactly when the agent demonstrably reproduced a
         # failure on the unpatched tree — from then on "the same repro must
         # pass after the fix" is enforceable without interpreting language.
-        # Helper scripts that only ever passed never engage the gate.
-        return any(run.phase is ReproPhase.PRE_FIX and not run.passed for run in self.repro_runs)
+        # Helper scripts that only ever passed never engage the gate, and neither does a new
+        # script that failed until it was corrected itself: its failure was its own.
+        passed_last: dict[str, bool] = {}
+        for run in self.repro_runs:
+            if run.phase is ReproPhase.PRE_FIX:
+                passed_last.update(dict.fromkeys(run.artifact_paths, run.passed))
+        return not all(passed_last.values())
 
     def compute_repro_assessment(
         self, *, enabled: bool, turn_intent: str, engagement_based: bool = False
@@ -1147,30 +1188,6 @@ class TurnExecutionState:
             < self.verification_relevant_edit_generation
         )
 
-    def repair_attempts_for_stage(self, stage: str) -> int:
-        if stage == "no_material_edits":
-            return self.completion_gate_no_material_edits_repair_attempts
-        if stage == "verification_not_attempted":
-            return self.completion_gate_missing_verify_repair_attempts
-        if stage == "verification_incomplete":
-            return self.completion_gate_missing_verify_repair_attempts
-        if stage == "verification_failed":
-            return self.completion_gate_failed_verify_repair_attempts
-        if stage == "regressions_detected":
-            return self.completion_gate_regression_repair_attempts
-        if stage == "unattributed_failures":
-            return self.completion_gate_unattributed_repair_attempts
-        if stage == "expectations_unaddressed":
-            return self.completion_gate_expectations_repair_attempts
-        if stage == "repro_unconfirmed":
-            return self.completion_gate_repro_repair_attempts
-        # Both blast-radius stages share one repair budget: they are two faces of the
-        # same protocol, and a run that alternates between them must not get double
-        # the rounds.
-        if stage in {"blast_radius_regressions", "blast_radius_unverified"}:
-            return self.completion_gate_blast_radius_repair_attempts
-        return self.completion_gate_repair_attempts
-
     def increment_repair_attempts_for_stage(self, stage: str) -> None:
         self.completion_gate_repair_attempts += 1
         if stage == "no_material_edits":
@@ -1215,6 +1232,10 @@ class TurnExecutionState:
             "last_verification_failure_snippet": self.last_verification_failure_snippet,
             "last_verification_failure_category": self.last_verification_failure_category,
             "unresolved_observed_verification_failures": len(self.observed_verification_failures),
+            "observed_failures_from_before": self.observed_failures_from_before,
+            "observed_programs_missing": sum(
+                failure.program_missing for failure in self.observed_verification_failures.values()
+            ),
             "last_observed_verification_failure_tool_call_id": (
                 last_observed_failure.tool_call_id if last_observed_failure is not None else None
             ),
@@ -1262,41 +1283,11 @@ class TurnExecutionState:
             "blast_radius_scope": self.blast_radius_scope.as_payload(),
             "blast_radius_runs": [run.as_payload() for run in self.blast_radius_runs],
             "blast_radius_assessment": dict(self.latest_blast_radius_assessment),
-            "advisory_completion": (
-                self.recorded_advisory_completion.as_payload()
-                if self.recorded_advisory_completion is not None
-                else None
-            ),
             "completion_gate_controller": self.completion_gate_controller_state.as_payload(),
             "completion_gate_last_decision_kind": self.completion_gate_controller_state.last_decision_kind,
             "completion_certificate": dict(self.latest_completion_certificate),
             **acceptance_contract_problem_payload(self.acceptance_contract),
         }
-
-    def acceptance_problem_names(self) -> list[str]:
-        if self.acceptance_contract is None:
-            return []
-        return self.acceptance_contract.problem_names()
-
-    def acceptance_requires_execution(self) -> bool:
-        if self.acceptance_contract is None:
-            return False
-        return any(
-            criterion.required_for_finalization
-            and criterion.required
-            and (
-                criterion.commands
-                or criterion.thresholds
-                or criterion.ports
-                or criterion.kind.value
-                in {
-                    "explicit_command_io",
-                    "functional_api_protocol",
-                    "explicit_host_user_verification_command",
-                }
-            )
-            for criterion in self.acceptance_contract.criteria
-        )
 
 
 def _successful_verification_claim_kind(final_text: str) -> str | None:
@@ -1473,6 +1464,17 @@ def _extract_touched_repo_paths(
     return touched
 
 
+def _run_changed_checked_files(result: dict[str, Any]) -> bool:
+    """Whether the run itself changed files that need checking, so that its result is stale."""
+    touched = result.get("material_touched_repo_paths", result.get("touched_repo_paths"))
+    paths = {
+        str(item)
+        for item in (touched if isinstance(touched, list) else [])
+        if isinstance(item, str) and item.strip()
+    }
+    return bool(paths) and _paths_require_verification(paths)
+
+
 def _verification_attempt_passed(
     *,
     tool_name: str,
@@ -1482,14 +1484,8 @@ def _verification_attempt_passed(
     if status == "failed":
         return False
     normalized_tool = tool_name.strip().lower()
-    touched_repo_paths = result.get("material_touched_repo_paths", result.get("touched_repo_paths"))
-    normalized_touched = (
-        {str(item) for item in touched_repo_paths if isinstance(item, str) and str(item).strip()}
-        if isinstance(touched_repo_paths, list)
-        else set()
-    )
     if normalized_tool == "verify_run":
-        if normalized_touched and _paths_require_verification(normalized_touched):
+        if _run_changed_checked_files(result):
             return False
         all_passed = result.get("all_passed")
         if isinstance(all_passed, bool):
@@ -1517,7 +1513,7 @@ def _verification_attempt_passed(
         exit_code = result.get("exit_code")
         if not (isinstance(exit_code, int) and exit_code == 0):
             return False
-        if normalized_touched and _paths_require_verification(normalized_touched):
+        if _run_changed_checked_files(result):
             return False
         output = "\n".join(
             [
@@ -1850,7 +1846,10 @@ def _verification_outcome_key(
         or not isinstance(working_directory, str)
     ):
         return None
-    analysis = analyze_verification_command(command, trusted=True, workspace_root=root)
+    # A program in a here-document runs as itself, not in a shell that hides what it does.
+    analysis = analyze_verification_command(
+        program_from_here_document(command.strip()) or command, trusted=True, workspace_root=root
+    )
     if (
         analysis.rejection_reason
         or analysis.shell_control_flow not in {"none", "safe_cd_and"}
@@ -1875,6 +1874,102 @@ def _verification_outcome_key(
         return None
 
 
+_CALLED_NAME = re.compile(r"(\w+)\s*\(")
+_BUILTIN_NAMES = frozenset(dir(builtins))
+_PYTHON_PLACE = re.compile(r'^\s*File "([^"\n]+)", line \d+', re.MULTILINE)
+_NODE_PLACE = re.compile(r"^\s+at (?:.*\()?(\[\w+\]|[^()\s]+?):\d+(?::\d+)?\)?$", re.MULTILINE)
+
+
+def _broke_in_its_own_lines(output: str) -> bool:
+    """Whether a program typed into the command stopped at an error in one of its own lines, and
+    not at a failed ``assert`` or inside the code it checks."""
+    if "AssertionError" in output:
+        return False
+    if python := _PYTHON_PLACE.findall(output):
+        return python[-1] in {"<stdin>", "<string>"}
+    node = _NODE_PLACE.findall(output)
+    return bool(node) and node[0] in {"[eval]", "[stdin]"}
+
+
+def _retire_rewritten_probes(
+    root: Path, state: TurnExecutionState, passed: str, *, wrote_files: bool = False
+) -> bool:
+    """Retire failures from before the latest change of scripts that ``passed`` replaces.
+
+    A script typed into the command itself is often written anew once the change gave a function
+    another parameter, so the same command never runs again. It stands for the old one when it
+    calls everything that one called. One that broke by its own mistake is corrected without a
+    change of the work, and checked nothing: Python's own functions don't matter then. A script
+    that ``wrote_files`` proves nothing about them, only that such mistakes are corrected.
+    """
+
+    def called(command: str) -> set[str]:
+        analysis = analyze_verification_command(command, trusted=True, workspace_root=root)
+        return set(_CALLED_NAME.findall(command)) if analysis.uses_opaque_inline_code else set()
+
+    names = called(passed)
+    replaced = [
+        key
+        for key, failure in state.observed_verification_failures.items()
+        if (
+            failure.broke_itself
+            or (
+                not wrote_files and failure.generation < state.verification_relevant_edit_generation
+            )
+        )
+        and (old := called(failure.command))
+        and old - (_BUILTIN_NAMES if failure.broke_itself else frozenset()) <= names
+    ]
+    for key in replaced:
+        del state.observed_verification_failures[key]
+    return bool(replaced)
+
+
+def _tests_started(root: Path, command: str, working_directory: object) -> _TestsStarted | None:
+    shape = _parse_verification_command_shape(command)
+    if shape is None or not isinstance(working_directory, str):
+        return None
+    analysis = analyze_verification_command(command, trusted=True, workspace_root=root)
+    try:
+        directory = (root / working_directory / (analysis.cd_target or ".")).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return _TestsStarted(shape, directory)
+
+
+def _no_test_ran(tool_name: str, item: dict[str, Any]) -> bool:
+    """Whether the runner ended before any test gave a result, as when a test file can't load."""
+    if tool_name == "verify_run":
+        report = TestReport.from_payload(item.get("host_test_report"))
+    else:
+        report = parse_test_report(_verification_output_text(item))
+    return (
+        report is not None
+        and report.counts_known
+        and not (report.passed or report.failed or report.skipped)
+    )
+
+
+def _retire_unstarted_tests(state: TurnExecutionState, passed: _TestsStarted | None) -> bool:
+    """Retire failures in which no test ran, once the same tests ran and passed.
+
+    A runner started another way finds the program where the first one didn't. The first start
+    says nothing about the tests then. One in which a test failed keeps needing its own pass.
+    """
+    if passed is None:
+        return False
+    replaced = [
+        key
+        for key, failure in state.observed_verification_failures.items()
+        if (unstarted := failure.unstarted_tests) is not None
+        and unstarted.directory == passed.directory
+        and _verification_command_shapes_match(observed=passed.shape, expected=unstarted.shape)
+    ]
+    for key in replaced:
+        del state.observed_verification_failures[key]
+    return bool(replaced)
+
+
 def _record_observed_verification_outcomes(
     *,
     root: Path,
@@ -1887,7 +1982,7 @@ def _record_observed_verification_outcomes(
     environment_known: bool,
     tool_call_id: str | None,
 ) -> bool:
-    """Retire only a failed execution that a later comparable pass supersedes."""
+    """Retire only a failed execution that a later pass of it, or of what replaces it, supersedes."""
     resolved = False
     failed_in_this_attempt: set[str] = set()
     command_results = result.get("command_results")
@@ -1936,8 +2031,14 @@ def _record_observed_verification_outcomes(
             else None
         )
         code = observation.observed_exit_code
+        # One command of a batch has its own result: that another one failed says nothing about it.
+        own_result = (
+            tool_name == "verify_run"
+            and bound_to_execution
+            and not _run_changed_checked_files(result)
+        )
         if (
-            attempt_passed
+            (attempt_passed or own_result)
             and code == 0
             and evidence.real_execution is True
             and observation.observed_output
@@ -1948,6 +2049,20 @@ def _record_observed_verification_outcomes(
                 and key in state.observed_verification_failures
             ):
                 del state.observed_verification_failures[key]
+                resolved = True
+            if key is not None and _retire_rewritten_probes(root, state, command):
+                resolved = True
+            if key is not None and _retire_unstarted_tests(
+                state, _tests_started(root, command, cwd)
+            ):
+                resolved = True
+        elif (
+            code == 0
+            and key is not None
+            and evidence.real_execution is True
+            and _run_changed_checked_files(result)
+        ):
+            if _retire_rewritten_probes(root, state, command, wrote_files=True):
                 resolved = True
         elif (
             code is not None
@@ -2016,6 +2131,15 @@ def _record_observed_verification_outcomes(
                     item.get("host_launcher_unavailable") is True
                     and evidence.real_execution is False
                     and code == 127
+                ),
+                program_missing=is_execution_layer_failure(
+                    exit_code=code, output=_verification_output_text(item)
+                ),
+                broke_itself=_broke_in_its_own_lines(_verification_output_text(item)),
+                unstarted_tests=(
+                    _tests_started(root, command, cwd)
+                    if key is not None and _no_test_ran(tool_name, item)
+                    else None
                 ),
             )
     # No execution/exit observation is not a failed execution. It also cannot
@@ -2223,6 +2347,22 @@ def _verify_run_evidence_observations(
     return records
 
 
+def _compared_before_any_change(
+    state: TurnExecutionState, evidence: VerificationEvidence, code: int | None
+) -> bool:
+    """Whether a comparison only looked at files as the task found them.
+
+    That two of them differ is what it was asked to find out. After a change, the same answer can
+    mean that the result is not the expected one.
+    """
+    return (
+        code == 1  # 2 and more: the comparison itself didn't work
+        and not evidence.covered_verification_commands
+        and not state.files_changed_this_turn()
+        and is_file_comparison(evidence.normalized_command)
+    )
+
+
 def _shell_verification_evidence(
     *,
     root: Path,
@@ -2277,6 +2417,13 @@ def _shell_verification_evidence(
         evidence_v2=evidence_v2,
         working_directory=".",
     )
+    if _compared_before_any_change(state, evidence, exit_code):
+        evidence = replace(
+            evidence,
+            category=VerificationEvidenceCategory.NOT_VERIFICATION,
+            allowed_to_satisfy_contract=False,
+            reason="files_compared_before_any_change",
+        )
     if result.get("host_launcher_unavailable") is True and exit_code == 127:
         evidence = replace(
             evidence,
@@ -2505,7 +2652,7 @@ def _capture_repro_runs(
     """
     if tool_name not in _COMMAND_LIKE_MUTATION_TOOL_NAMES:
         return
-    if not state.agent_created_paths:
+    if not state.agent_created_paths or result.get("dispatch_state") == "not_dispatched":
         return
     for command, exit_code in _iter_executed_commands_with_outcome(
         tool_name=tool_name,
@@ -2539,7 +2686,7 @@ def _capture_repro_artifact_edits(
     edited_artifacts = touched_paths & state.repro_artifact_paths
     if not edited_artifacts:
         return
-    if not (state.touched_repo_paths - state.agent_created_paths):
+    if not (state.turn_touched_repo_paths - state.agent_created_paths):
         return
     state.note_repro_artifact_edited_after_fix(edited_artifacts)
 
@@ -2622,8 +2769,23 @@ def _capture_regression_test_runs(
                 if tool_name == "shell_run"
                 else None  # verify_run executes from the bound workspace root.
             ),
-            environment_known=environment_known,
+            environment_known=environment_known or _sandbox_leaves_pytest_defaults(item),
         )
+
+
+def _sandbox_leaves_pytest_defaults(command_result: dict[str, Any]) -> bool:
+    """Whether what a test command picks can be read from the project alone.
+
+    The engine's own sandboxes name their execution scope; a container or a custom runner
+    doesn't. They pass on this process's variables or fewer and add none for pytest, so
+    where none is set here, none was set there.
+    """
+    scope = command_result.get("verification_execution_scope")
+    return (
+        isinstance(scope, str)
+        and bool(re.fullmatch(r"[0-9a-f]{64}", scope))
+        and not any(os.environ.get(name) for name in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS"))
+    )
 
 
 def _structured_verify_test_report(
@@ -2832,18 +2994,22 @@ def _record_tool_effect(
             str(Path(path)) for path in (*external_edits, *external_edits.values())
         )
         state.turn_touched_external_paths.update(external_edits.values())
+    # A document can come with its check: the same observations, made by the call that saved it.
+    checked = result.get("check") if normalized_tool == "document_operation" else result
     if (
-        normalized_tool == "artifact_check"
+        normalized_tool in {"artifact_check", "document_operation"}
         and status != "failed"
-        and isinstance(result.get("items"), list)
+        and isinstance(checked, dict)
+        and isinstance(checked.get("items"), list)
     ):
         # These are engine observations about exact file bytes, not a certificate
         # that every user requirement or business assertion has been satisfied.
         state.artifact_check_observations.append(
-            {key: result[key] for key in ("path", "documentSha256", "items") if key in result}
+            {key: checked[key] for key in ("path", "documentSha256", "items") if key in checked}
         )
         state.artifact_check_observations[:] = state.artifact_check_observations[-50:]
-        return
+        if normalized_tool == "artifact_check":
+            return
     touched_paths: set[str] = set()
     benign_runtime_paths: set[str] = set()
     if normalized_tool in _COMMAND_LIKE_MUTATION_TOOL_NAMES:
@@ -2940,7 +3106,11 @@ def _record_tool_effect(
             )
         ):
             state.note_verification_relevant_edit()
-    elif status != "failed" and normalized_tool == "git_diff":
+    elif (
+        status != "failed"
+        and normalized_tool == "git_diff"
+        and result.get("repository") is not False  # no diff was there to review
+    ):
         state.record_diff_review()
 
     if normalized_tool == "verify_run" and isinstance(result.get("consumer_profile_report"), dict):
@@ -3383,29 +3553,12 @@ def _completion_gate_problems(
     # A newer attributed test cannot dispose of a different retained failure.
     # Reuse existing per-run attribution only for the same current observation;
     # old/unknown contexts and multiple contexts for one command stay unresolved.
-    retained_failures_attributable = True
-    current_runs = {run.command: run for run in state.current_post_edit_test_runs()}
-    retained_commands: set[str] = set()
-    for key, failure in state.observed_verification_failures.items():
-        run = current_runs.get(failure.command)
-        if (
-            key.startswith("unknown:")
-            or not failure.was_test_run
-            or failure.command in retained_commands
-            or failure.generation != state.verification_relevant_edit_generation
-            or run is None
-        ):
-            retained_failures_attributable = False
-            break
-        retained_commands.add(failure.command)
-        attribution = classify_regression_diff(
-            post_report=run.report,
-            baseline=state.test_baselines.get(run.command_key),
-            agent_created_paths=state.agent_created_paths,
-        )
-        if not (attribution.regressions or attribution.unattributed or attribution.pre_existing):
-            retained_failures_attributable = False
-            break
+    retained = state.attributed_observed_failures()
+    retained_failures_attributable = all(
+        attribution is not None
+        and (attribution.regressions or attribution.unattributed or attribution.pre_existing)
+        for attribution in retained
+    )
     # Let attribution supersede a non-contract "last attempt failed" block only
     # when that last attempt was itself a test run AND the diff attributes at
     # least one failure as pre-existing/regression/unattributed. The test-run
@@ -3601,6 +3754,7 @@ def _completion_gate_nudge_message(
     expectation_details: list[str] | None = None,
     repro_assessment: ReproAssessment | None = None,
     blast_radius_assessment: BlastRadiusAssessment | None = None,
+    reply_may_stand: bool = False,
 ) -> str:
     _ = (
         prefix_key,
@@ -3635,12 +3789,13 @@ def _completion_gate_nudge_message(
     blast_radius_deficit = bool(
         problem_set & {"blast_radius_regressions", "blast_radius_unverified"}
     )
-    lines = [
-        "Finalization check - one pass before you finish:",
-        "Continue the current user request. Revise your preceding draft as needed to address "
-        "these checks; retain its supported implementation and verification results, and state "
-        "any remaining limitation.",
-    ]
+    lines = ["Finalization check - one pass before you finish:"]
+    if not reply_may_stand:
+        lines.append(
+            "Continue the current user request. Revise your preceding draft as needed to address "
+            "these checks; retain its supported implementation and verification results, and state "
+            "any remaining limitation."
+        )
     if "no_material_edits" in problem_set:
         lines.append(
             "- No file changes are recorded yet. If the task required creating/modifying "
@@ -3681,8 +3836,8 @@ def _completion_gate_nudge_message(
             "- Regressions your change introduced: "
             + ", ".join(str(item) for item in regression_ids)
             + f". These tests passed in the pre-edit baseline of `{baseline}` and now fail. "
-            "Fix them and re-run so they pass again. A written explanation cannot clear this - "
-            "only making the tests pass can."
+            f"{REQUESTED_BREAKAGE_GUIDANCE}fix them and re-run so they pass again. A written "
+            "explanation cannot clear this - only making the tests pass can."
         )
     if unattributed_deficit and unattributed_ids:
         lines.append(
@@ -3715,7 +3870,7 @@ def _completion_gate_nudge_message(
             lines.append(blast_radius_line)
     if has_only_supplemental_verification_evidence:
         lines.append(f"- {SUPPLEMENTAL_VERIFICATION_ADVISORY}")
-    if has_material_edits and diff_review_stale:
+    if has_material_edits and diff_review_stale and not reply_may_stand:
         lines.append(
             "- Consider reviewing the current diff for accidental scope or quality issues before "
             "finalizing."
@@ -3726,6 +3881,15 @@ def _completion_gate_nudge_message(
     )
     if live_background_process_line:
         lines.append(live_background_process_line)
+    if reply_may_stand:
+        lines.append(
+            "If the user asked you not to run what is missing, or it can't run here, your last "
+            "reply stands, and a note below it says what was not run. Then do not write it again, "
+            f"also not in other words: answer with only the word {REPLY_STANDS}, and the person "
+            "gets that reply. Otherwise run it now, then give your whole final answer once you "
+            "have observed the result."
+        )
+        return "\n".join(lines)
     lines.append(
         "- Re-read the task statement once and confirm every explicitly named output "
         "(paths, formats, values) exists exactly as requested."
@@ -3946,7 +4110,8 @@ def maybe_bootstrap_agent_verification_contract(
         if not isinstance(exit_code, int) or exit_code != 0:
             return
         commands = [
-            command
+            # The run of a check keeps both outputs anyway.
+            re.sub(r"\s+2>&1$", "", command.strip())
             for command, _output in _iter_executed_test_commands(
                 tool_name=normalized_tool,
                 arguments=arguments,
@@ -3963,6 +4128,10 @@ def maybe_bootstrap_agent_verification_contract(
         contract_type="best_effort",
         best_effort=True,
     )
+    if validation_errors_for_selection(resolved):
+        # Several commands in one line end with the last one's exit code, so they prove little and
+        # can't be run again as a check. The next passing check is taken instead.
+        return
     current = _session_verify_command_selection(session)
     previous_payload = (
         verification_selection_payload(

@@ -34,6 +34,15 @@ def test_unusable_host_context_is_refused(value) -> None:
         host_context_param(value)
 
 
+def test_a_host_can_tell_that_this_engine_takes_the_field() -> None:
+    from alysis_code.ide.health import capabilities_payload
+
+    feature = capabilities_payload()["features"]["host_context"]
+    assert (feature["version"], feature["field"]) == (1, "host_context")
+    assert feature["max_parts"] == MAX_HOST_CONTEXT_PARTS
+    assert host_context_param(["x" * (feature["max_chars"])])
+
+
 def test_the_model_reads_host_context_under_a_line_saying_what_it_is() -> None:
     assert host_context_message([]) == ""
     message = host_context_message(["Current time: 06:10", "Recalled: n,prime"])

@@ -1,6 +1,7 @@
 ---
 name: release-notes
 description: Draft project release notes or a changelog from merged history; not for conceptual explanations about release notes.
+uses_tools: [shell_run]
 ---
 
 Use when: The user requests release notes or a changelog for a git revision range.

@@ -4,6 +4,7 @@ import base64
 import builtins
 import io
 import json
+import os
 import struct
 import zlib
 from email.parser import BytesParser
@@ -176,6 +177,7 @@ def test_partial_publication_retains_output_without_host_path_rollback(tmp_path,
             ),
         )
     assert calls[0].is_file()
+    monkeypatch.undo()  # the fixtures clean up their own files
 
 
 def test_generate_images_never_calls_provider_when_output_exists(tmp_path: Path) -> None:
@@ -310,7 +312,7 @@ def test_an_edit_refuses_a_source_that_is_not_a_picture_before_any_request(
     assert requests == []
 
 
-def _sent_to_change(tmp_path: Path, source: bytes) -> tuple[bytes, str]:
+def _sent_to_change(tmp_path: Path, source: bytes, **settings: object) -> tuple[bytes, str]:
     """The picture and its type as they reach the provider when ``source`` is to be changed."""
     sent = []
 
@@ -327,7 +329,7 @@ def _sent_to_change(tmp_path: Path, source: bytes) -> tuple[bytes, str]:
 
     generate_images(
         root=tmp_path,
-        cfg=_enabled_config(),
+        cfg=_enabled_config(**settings),
         fallback_api_key="fixture-only",
         prompt="κάν' το μπλε",
         output_path="μπλε.png",
@@ -429,6 +431,18 @@ def test_a_photo_on_its_side_is_turned_although_another_note_is_damaged(
         assert picture.size == (48, 64) and picture.getexif().get(0x0112, 1) == 1
         top, bottom = (picture.convert("RGB").getpixel((24, y)) for y in (8, 56))
     assert top[0] > 150 > top[1] and bottom[1] > 150 > bottom[0]
+
+
+def test_a_picture_that_is_almost_all_colour_profile_can_still_be_changed(tmp_path: Path) -> None:
+    # The profile doesn't get smaller with the picture, so making the picture smaller never ended.
+    turned = Image.Exif()
+    turned[0x0112] = 6
+    source = _written(
+        _photo((8, 16)), "JPEG", exif=turned, icc_profile=os.urandom(60_000), optimize=True
+    )
+    sent, _ = _sent_to_change(tmp_path, source, max_image_bytes=len(source))
+    with Image.open(io.BytesIO(sent)) as picture:
+        assert picture.size == (16, 8) and "icc_profile" not in picture.info
 
 
 def test_a_small_file_that_holds_a_giant_picture_is_refused_before_it_is_drawn(

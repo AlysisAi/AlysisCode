@@ -65,6 +65,34 @@ def test_a_long_scan_is_read_past_the_image_limit(client_type: Any) -> None:
     assert pages[0] in bodies[-1]
 
 
+@pytest.mark.parametrize("client_type", [OpenAICompatClient, AnthropicMessagesClient])
+def test_as_many_new_images_as_fit_are_shown(client_type: Any) -> None:
+    """A model that checks twelve letters at once sees ten of them, not seven."""
+    pages = [_page(number) for number in range(16)]
+    client, bodies = _client(client_type, lambda body: sum(page in body for page in pages) > 10)
+    _limited(client, 10, None)
+
+    def shown() -> list[int]:
+        return [number for number, page in enumerate(pages) if page in bodies[-1]]
+
+    history = [_user(f"Pismo {number + 1}", page) for number, page in enumerate(pages[:12])]
+    assert _ask(client, history) == _ANSWER
+    assert shown() == list(range(2, 12))
+    # The next question brings no picture: the same ones stay, so the request begins as before.
+    history += [{"role": "assistant", "content": _ANSWER}, {"role": "user", "content": "Dzięki"}]
+    assert _ask(client, history) == _ANSWER
+    assert shown() == list(range(2, 12))
+    # What it has seen makes room for what is new.
+    history += [_user(f"Pismo {number + 1}", pages[number]) for number in range(12, 16)]
+    assert _ask(client, history) == _ANSWER
+    assert shown() == list(range(10, 16))
+    # The chat was shortened: there is room for all that are left, also for an old one.
+    shorter = [_user("Pismo 1", pages[0]), *history[-4:]]
+    assert _ask(client, shorter) == _ANSWER
+    assert shown() == [0, 12, 13, 14, 15]
+    assert len(bodies) == 4
+
+
 def test_an_undeclared_limit_is_learned_from_the_refusal() -> None:
     pages = [_page(number) for number in range(12)]
     client, bodies = _client(
@@ -83,6 +111,32 @@ def _photo(size: tuple[int, int], kind: str, **options: Any) -> str:
     out = io.BytesIO()
     noise.resize(size).save(out, kind, **options)
     return f"data:image/{kind.lower()};base64," + base64.b64encode(out.getvalue()).decode()
+
+
+@pytest.mark.parametrize("together", [True, False])
+def test_large_photos_fit_a_request_when_the_model_declares_no_limit(together: bool) -> None:
+    client, bodies = _client(OpenAICompatClient, lambda body: len(body) > 20 * 1024 * 1024)
+    photos = [
+        {"type": "image_url", "image_url": {"url": _photo((2400 + n, 1800), "JPEG", quality=100)}}
+        for n in range(16)
+    ]
+    assert sum(len(photo["image_url"]["url"]) for photo in photos) > 20 * 1024 * 1024
+
+    if together:
+        messages = [
+            {"role": "user", "content": [*photos, {"type": "text", "text": "Τι δείχνουν;"}]}
+        ]
+        assert _ask(client, messages) == _ANSWER
+    else:
+        messages = []
+        for photo in photos:
+            messages.append(
+                {"role": "user", "content": [photo, {"type": "text", "text": "Κι αυτή;"}]}
+            )
+            assert _ask(client, messages) == _ANSWER
+
+    assert len(bodies) == (1 if together else len(photos))  # never refused
+    assert bodies[-1].count("data:image/") == len(photos)
 
 
 @pytest.mark.parametrize("kind", ["PNG", "JPEG", "WEBP"])

@@ -229,7 +229,51 @@ def test_waiting_for_the_folder_counts_but_leaves_the_worker_a_fair_time(
     runner.run(root=tmp_path, cwd=tmp_path, cmd="Write-Output 'γεια'", timeout_s=40)
     # A person's command keeps the time it asked for.
     assert given == [allowed, 40]
-    assert leases == [300, "closed", 40, "closed"]
+    # It also waits longer than that for another command in the folder.
+    assert leases == [300, "closed", native._SANDBOX_SETUP_S, "closed"]
+
+
+def test_a_file_a_running_command_must_not_get_waits_and_says_so(tmp_path, monkeypatch):
+    from alysis_code import windows_mxc_scratch as scratch
+    from alysis_code.config import ConfigError
+    from alysis_code.interrupted_writes import SETTLE_TOOL
+    from alysis_code.windows_mxc_reservations import records_folder
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    root = tmp_path / "project"
+    root.mkdir()
+    monkeypatch.setitem(
+        sys.modules,
+        "alysis_code._windows_git_reservations",
+        SimpleNamespace(
+            GitLease=lambda *_: SimpleNamespace(close=lambda: None),
+            GitReservations=lambda **_: SimpleNamespace(close=lambda: []),
+        ),
+    )
+    monkeypatch.setattr(scratch, "create_scratch", lambda: tmp_path)
+    monkeypatch.setattr(scratch, "remove_scratch", lambda _path: None)
+    monkeypatch.setattr(mxc, "_take_back_reservations", lambda _roots: None)
+    done = []
+    monkeypatch.setattr(
+        native.WindowsNativeRunner, "run", lambda self, *, cmd, **_: done.append(cmd.changes)
+    )
+    runner = mxc.WindowsMxcRunner(ShellSandboxSettings(filesystem_access="workspace-write"))
+
+    def change(path, tool="fs_edit_prepared"):
+        runner.run_file_worker(root=root, arguments=["x"], timeout_s=30, tool=tool, changes=(path,))
+
+    change("AGENTS.md")
+    record = records_folder(root) / "running.json"
+    record.parent.mkdir(parents=True)
+    record.write_text("{}")
+    for path in ("AGENTS.md", ".claude/skills/épreuve/SKILL.md"):
+        with pytest.raises(ConfigError, match="stop it, and try again"):
+            change(path)
+    change("größe.py")
+    change("AGENTS.md", SETTLE_TOOL)
+    record.rename(record.with_suffix(".ended"))
+    change("AGENTS.md")
+    assert done == [("AGENTS.md",), ("größe.py",), ("AGENTS.md",), ("AGENTS.md",)]
 
 
 def test_the_job_counts_work_of_all_its_processes():

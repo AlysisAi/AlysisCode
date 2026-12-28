@@ -32,7 +32,7 @@ from alysis_code.bots.desktop_linux import DesktopError
 from alysis_code.bots.desktop_worker import Computer, Rejected
 from alysis_code.cancellation import CooperativeCancellationError, EventCancellationToken
 
-HANDS = ("long_commands", "process_output", "pointer", "windows", "clipboard")
+HANDS = ("long_commands", "process_output", "pointer", "windows", "clipboard", "human_keys")
 # Process groups and pipes of a real child: POSIX only (the owl computer is Linux).
 posix_processes = pytest.mark.skipif(not hasattr(os, "killpg"), reason="needs POSIX process groups")
 GREEK = "Έγγραφο 1 — Επεξεργαστής κειμένου"
@@ -370,7 +370,7 @@ def test_clipboard_text_is_capped_whole_and_marked_untrusted(worker, monkeypatch
 @posix_processes
 def test_reading_the_clipboard_is_bounded_in_bytes_and_time(worker, monkeypatch, tmp_path):
     endless = tmp_path / "clipboard-holder"
-    endless.write_text("#!/bin/sh\nwhile :; do printf 'Ω'; done\n")
+    endless.write_text("#!/bin/sh\nwhile :; do printf 'Ω'; done\n", encoding="utf-8")
     endless.chmod(0o755)
     monkeypatch.setattr(worker_module, "XCLIP", str(endless))
     started = time.monotonic()
@@ -396,7 +396,7 @@ def test_the_desktop_declares_its_hands_and_an_older_request_stays_refused(worke
 
     monkeypatch.setattr(worker_module, "open_windows", unsupported)
     monkeypatch.setattr(worker_module.os.path, "exists", lambda path: False)
-    assert worker._hands() == ("long_commands", "process_output", "pointer")
+    assert worker._hands() == ("long_commands", "process_output", "pointer", "human_keys")
     worker.features = ()
     for operation, args in (
         ("pointer", {"action": "hover", "at": {"x": 1, "y": 1}}),

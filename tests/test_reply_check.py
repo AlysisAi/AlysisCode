@@ -986,3 +986,23 @@ def test_a_failed_owl_step_that_only_looks_is_known_to_have_changed_nothing(tmp_
     }
     assert receipts["look"]["cause"] and receipts["look"]["uncertain"] is False
     assert receipts["press"]["cause"] and receipts["press"]["uncertain"] is True
+
+
+def test_the_reply_check_knows_the_owls_own_address() -> None:
+    """An owl that says which address is its own is not taken to claim something no result shows."""
+    from types import SimpleNamespace
+
+    from alysis_code.bots.owl_system import OwlProfile
+
+    session = SimpleNamespace(
+        reply_check_enabled=True,
+        owl_turn_updates=True,
+        owl_profile=OwlProfile(owl_id="nyx", name="Νύχτα", own_email="nyxta@owls.example"),
+        owl_background_active=lambda: False,
+        store=SimpleNamespace(events_since=lambda start: ([], 0)),
+    )
+    check = turn_reply_check(
+        session, request="Έχεις δικό σου email;", context=(), log_start=0, earlier_turns=False
+    )
+    assert check is not None
+    assert check.owl_profile["own email address"] == "nyxta@owls.example"

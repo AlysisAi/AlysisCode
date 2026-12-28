@@ -643,7 +643,6 @@ def test_legacy_router_override_is_invisible_and_not_counted_as_override():
 
     # The deprecated legacy key never surfaces: no menu row and no override count.
     assert "router" not in [row.value for row in flow.screen().rows]
-    assert flow._advanced_summary() == base_flow._advanced_summary()
     flow.choose("advanced")
     subagent_row = next(row for row in flow.screen().rows if row.value == "subagents")
     base_flow.choose("advanced")

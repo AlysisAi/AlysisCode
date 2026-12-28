@@ -1,10 +1,21 @@
 import os
+import subprocess
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from alysis_code.config import ConfigError
-from alysis_code.git_native import native_argv, repository_metadata, run, safe_global_config
+from alysis_code.git_native import (
+    native_argv,
+    programs_exposed,
+    repository_metadata,
+    run,
+    safe_global_config,
+    shell_git_route,
+    takes_metadata_permission,
+)
 from alysis_code.sandbox_settings import ShellSandboxSettings
 
 
@@ -47,6 +58,46 @@ def test_explicit_ssh_command_is_literal_and_other_transport_overrides_are_rejec
     assert native_argv(command + "fetch origin; evil") is None
     for config in ("protocol.allow=always", "core.hooksPath=elsewhere", "core.sshCommand="):
         assert native_argv("git -c '" + config + "' fetch origin") is None
+
+
+def test_a_commit_can_name_its_author():
+    """Many people have no Git name; the general shell cannot write the repository."""
+    named = "git -c user.name='Ζωή Π.' -c User.Email=zoe@example.invalid "
+    commit = shell_git_route(named + "commit -m 'Πρώτο'")
+    assert commit == (
+        "native-write",
+        ["-c", "user.name=Ζωή Π.", "-c", "User.Email=zoe@example.invalid", "commit", "-m", "Πρώτο"],
+    )
+    settings = ShellSandboxSettings()
+    assert not programs_exposed(named + "commit -m x", settings)
+    assert not takes_metadata_permission(named + "status")
+    for other in ("user.signingKey=x", "user.name.x=y", "core.editor=evil", "alias.user.name=!x"):
+        assert shell_git_route(f"git -c user.name=A -c {other} commit -m x") is None
+    assert shell_git_route(named + "config core.hooksPath x") is None
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_a_commit_message_can_have_several_lines(newline):
+    message = newline.join(["Überschrift", "", '- größer; "schneller" | it\'s', "- κι άλλο"])
+    single = "'" + message.replace("'", "''") + "'"
+    double = '"' + message.replace('"', '""') + '"'
+    for text in (
+        single,
+        double,
+        f"@'{newline}{message}{newline}'@",
+        f'@"{newline}{message}{newline}"@',
+    ):
+        assert shell_git_route(f"git commit -m {text}") == (
+            "native-write",
+            ["commit", "-m", message],
+        )
+        assert shell_git_route(f"git commit -m {text}{newline}evil") is None
+        assert shell_git_route(f"git commit -m {text}; evil") is None
+    assert native_argv(f'git commit -m @"{newline}$(evil){newline}"@') is None
+    # The end mark of a text block stands at the start of a line, or the text goes on.
+    assert native_argv(f"git commit -m @'{newline}a'@") is None
+    assert native_argv(f"git commit -m x{newline}evil") is None
+    assert native_argv(f"git commit{newline}-m x") is None
 
 
 @pytest.mark.parametrize("reference", ["stash@{0}", "'stash@{0}'", '"stash@{0}"'])
@@ -479,6 +530,141 @@ def test_a_plain_init_is_new_only_where_no_repository_is(tmp_path):
         (tmp_path / "linked").mkdir()
         _winapi.CreateJunction(str(tmp_path / "empty"), str(tmp_path / "linked" / ".git"))
         assert _init_target(["init", "linked"], tmp_path, roots) == (tmp_path / "linked", False)
+
+
+@pytest.fixture
+def git_job(tmp_path, monkeypatch):
+    """The Git job with this computer's Git in place of the Windows sandbox."""
+    import json
+    import shutil
+    import tempfile
+
+    from alysis_code import git_native, windows_mxc, windows_private_state, windows_toolchain
+
+    class Nothing:
+        created = ()
+
+        def __init__(self, *_args, **_options):
+            pass
+
+        def close(self):
+            return []
+
+        def reserve(self, *_args):
+            pass
+
+    data, temporary = tmp_path / "app data", tmp_path / "tmp"
+    temporary.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temporary))
+    launched = []
+
+    class Runner:
+        breaks = False
+
+        def __init__(self, _settings):
+            pass
+
+        def _prepare(self, **_options):
+            request = {
+                **{key: [] for key in ("read", "write", "deny_read", "deny_write")},
+                "env": list(os.environ.items()),
+                "enumerate": [str(tmp_path)],
+                "discovery_deny": [str(data)],
+            }
+            return "helper", json.dumps(request).encode()
+
+        def run(self, *, cwd, **_options):
+            request = json.loads(self._prepare()[1])
+            launched.append(request)
+            if Runner.breaks:
+                (cwd / ".git" / "refs").mkdir(parents=True)
+                return subprocess.CompletedProcess([], 1, "", "cannot lock ref 'HEAD'")
+            return subprocess.run(
+                request["argv"],
+                cwd=cwd,
+                env=dict(request["env"]),
+                capture_output=True,
+                encoding="utf-8",
+            )
+
+    reservations = SimpleNamespace(GitLease=Nothing, GitReservations=Nothing)
+    monkeypatch.setitem(sys.modules, "alysis_code._windows_git_reservations", reservations)
+    monkeypatch.setattr(windows_mxc, "WindowsMxcRunner", Runner)
+    monkeypatch.setattr(windows_mxc, "_take_back_reservations", lambda _roots: None)
+    monkeypatch.setattr(windows_private_state, "protect_private_state", lambda _request: None)
+    monkeypatch.setattr(
+        windows_toolchain, "installed_tools", lambda: {"git": (Path(shutil.which("git")), tmp_path)}
+    )
+    monkeypatch.setattr(git_native, "safe_global_config", lambda path: path.write_bytes(b""))
+
+    def job(folder, *argv, decided=False):
+        folder.mkdir(parents=True, exist_ok=True)
+        return run(
+            settings=ShellSandboxSettings(filesystem_access="workspace-write"),
+            root=folder,
+            cwd=folder,
+            argv=list(argv),
+            timeout_s=30,
+            cancel_check=None,
+            whole_metadata=decided,
+        )
+
+    job.launched, job.runner, job.data, job.temporary = launched, Runner, data, temporary
+    return job
+
+
+@pytest.mark.parametrize("decided", [False, True])
+@pytest.mark.parametrize("reserved", [False, True])
+def test_a_repository_is_made_where_git_cannot_see_the_folders_above(git_job, decided, reserved):
+    task = git_job.data / "work-tasks" / "Εργασία 1"
+    if reserved:
+        (task / ".git").mkdir(parents=True)
+    made = git_job(task, "init", "-b", "main", decided=decided)
+    assert made.returncode == 0, made.stderr
+    # Git was not sent to the hidden folder, and the person reads where the repository is.
+    assert not any(str(git_job.data) in word for word in git_job.launched[-1]["argv"][-4:])
+    shown = made.stdout.replace("\\", "/")  # Git writes "/" on Windows too.
+    assert task.as_posix() in shown and git_job.temporary.as_posix() not in shown
+    assert (task / ".git" / "HEAD").read_text().strip() == "ref: refs/heads/main"
+    (task / "σημειώσεις.txt").write_text("γεια", encoding="utf-8")
+    assert git_job(task, "add", "-A", decided=True).returncode == 0
+    named = ("-c", "user.name=A", "-c", "user.email=a@example.invalid", "-c", "commit.gpgsign=0")
+    subprocess.run(["git", *named, "commit", "-qm", "πρώτο"], cwd=task, check=True)
+    clone = git_job(task, "clone", "--", ".", "αντίγραφο", decided=True)
+    assert clone.returncode == 0, clone.stderr
+    assert (task / "αντίγραφο" / "σημειώσεις.txt").read_text(encoding="utf-8") == "γεια"
+    assert (task / "αντίγραφο").as_posix() in clone.stderr.replace("\\", "/")
+    assert list(git_job.temporary.iterdir()) == []
+
+
+def test_the_git_job_commits_under_the_name_in_the_command(git_job, tmp_path):
+    project = tmp_path / "Έργο"
+    assert git_job(project, "init", "-q").returncode == 0
+    (project / "λίστα.txt").write_text("γάλα", encoding="utf-8")
+    assert git_job(project, "add", "-A", decided=True).returncode == 0
+    _, argv = shell_git_route(
+        "git -c user.name='Ζωή Π.' -c user.email=zoe@example.invalid "
+        "commit -q --no-gpg-sign -m 'Λίστα\n\n- γάλα'"
+    )
+    done = git_job(project, *argv, decided=True)
+    assert done.returncode == 0, done.stderr
+    log = ["git", "log", "-1", "--format=%an|%ae|%B"]
+    written = subprocess.run(log, cwd=project, check=True, capture_output=True).stdout.decode()
+    assert written.strip() == "Ζωή Π.|zoe@example.invalid|Λίστα\n\n- γάλα"
+
+
+def test_an_ordinary_folder_gets_its_repository_directly(git_job, tmp_path):
+    made = git_job(tmp_path / "Projekt", "init", "-q", "neu")
+    assert made.returncode == 0 and (tmp_path / "Projekt" / "neu" / ".git" / "HEAD").is_file()
+    assert git_job.launched[-1]["argv"][-3:] == ["init", "-q", "neu"]
+
+
+@pytest.mark.parametrize("decided", [False, True])
+def test_a_failed_init_leaves_no_half_made_repository(git_job, tmp_path, decided):
+    git_job.runner.breaks = True
+    folder = tmp_path / "Projekt"
+    assert git_job(folder, "init", decided=decided).returncode == 1
+    assert list(folder.iterdir()) == []
 
 
 def test_readonly_and_disabled_git_policy_refuse_before_any_preparation(tmp_path):

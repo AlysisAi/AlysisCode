@@ -44,5 +44,4 @@ export const COMMANDS = {
   sessionClear: "alysis.session.clear"
 } as const;
 
-export const GETTING_STARTED_WALKTHROUGH_ID = "alysis.gettingStarted";
 export const GETTING_STARTED_WALKTHROUGH = "alysisai.vscode-alysis#alysis.gettingStarted";

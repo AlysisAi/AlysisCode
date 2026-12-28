@@ -26,10 +26,6 @@ from .frontmatter_utils import parse_frontmatter_yaml, split_frontmatter
 
 DEFAULT_PERSONA = "code"
 
-#: Execution-mode vocabulary accepted for a persona's default. Kept as string
-#: literals like ``subagents._VALID_MODES`` to stay import-light.
-_VALID_PERSONA_EXEC_MODES = {"readonly", "review", "auto", "fullaccess"}
-
 
 @dataclass(frozen=True, slots=True)
 class PersonaDefinition:

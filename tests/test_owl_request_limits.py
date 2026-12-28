@@ -1,12 +1,18 @@
-"""An owl at its own account's limit of requests waits for its turn, and the person can see why."""
+"""Owls and tasks wait under their own account's limits of requests, and the person can see why."""
 
 import json
+import threading
+import time as clock
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from alysis_code.acp.owl_milestones import LIMIT_ANSWER_SECONDS, ModelWait
+from alysis_code.agent.session import AgentSession
 from alysis_code.ai_sources import AiSource, PlanModel, SourceModel, higher_plan_allows_more
+from alysis_code.cancellation import CooperativeCancellationError, EventCancellationToken
+from alysis_code.crash_diagnostics import build_error_event_fields
 from alysis_code.llm.anthropic_messages import AnthropicMessagesClient
 from alysis_code.llm.error_metadata import apply_provider_error_metadata
 from alysis_code.llm.openai_compat import (
@@ -15,7 +21,11 @@ from alysis_code.llm.openai_compat import (
     alysis_trial_error_message,
 )
 from alysis_code.llm.openai_responses import OpenAIResponsesClient
-from alysis_code.llm.provider_limits import owl_provider_retry_scope, run_provider_limited_call
+from alysis_code.llm.provider_limits import (
+    ProviderRetrySettings,
+    owl_provider_retry_scope,
+    run_provider_limited_call,
+)
 from alysis_code.llm.types import LLMError
 from alysis_code.owls_failures import exception_facts, failure_fields, model_cause
 
@@ -30,13 +40,13 @@ def a_minute(limit, seconds):
     )
 
 
-def refused(message, *, wait=None, status=429, code="rate_limit_exceeded", client=None):
+def refused(message, *, wait=None, status=429, code="rate_limit_exceeded", client=None, limit=None):
     """The hosted gateway's answer as the client that asked reports it."""
     client = client or OpenAIResponsesClient._llm_error_from_response
     return client(
         httpx.Response(
             status,
-            json={"error": {"message": message, "type": code, "code": code}},
+            json={"error": {"message": message, "type": code, "code": code, "limit": limit}},
             headers={} if wait is None else {"Retry-After": str(wait)},
         )
     )
@@ -52,7 +62,7 @@ class Time:
         self.now += seconds
 
 
-def ask(answers, *, owl=True, cap=180.0, events=None, settings=None):
+def ask(answers, *, owl=True, cap=180.0, events=None, settings=None, **more):
     """One model request whose tries get ``answers`` in turn, the last one again and again."""
     time, tries = Time(), []
 
@@ -75,6 +85,7 @@ def ask(answers, *, owl=True, cap=180.0, events=None, settings=None):
                 retry_wall_clock_cap_seconds=cap,
                 on_retry_event=None if events is None else events.append,
                 **({"retry_settings": settings} if settings else {}),
+                **more,
             )
 
     return run, time, tries
@@ -147,6 +158,65 @@ def test_waiting_for_a_turn_leaves_the_retries_of_a_real_failure():
     assert len(tries) == 4 + 3
 
 
+def test_a_task_waits_for_the_persons_other_tasks_however_long_they_take():
+    events = []
+    answers = [refused(AT_ONCE, wait=5), refused(PAUSE.format(5), wait=5)] * 120
+    slow = refused("Rate limit reached for requests.", wait=5)
+    run, time, _ = ask([*answers, slow, "Gata."], owl=False, events=events)
+    assert run() == "Gata."
+    assert time.now > 20 * 60
+    assert time.waits[0] == 6, "the wait the gateway names, a little spread"
+    assert [event.get("request_limit") for event in events] == [*["at_once"] * 240, None]
+    # What the provider itself refuses afterwards still has the usual time, and it ends.
+    run, time, _ = ask([*answers, slow], owl=False)
+    with pytest.raises(LLMError, match="Rate limit"):
+        run()
+    assert 100 < time.now - 240 * 6 <= 180
+
+
+@pytest.mark.parametrize(
+    "decision",
+    [
+        {"settings": ProviderRetrySettings(max_retries=1)},
+        {"retry_deadline_allows": lambda wait: False},
+    ],
+)
+def test_a_task_gives_up_on_its_own_limits_only_when_someone_said_so(decision):
+    run, time, _ = ask([refused(AT_ONCE, wait=5)], owl=False, **decision)
+    with pytest.raises(LLMError) as failed:
+        run()
+    assert time.now < 60
+    # The app can say whose limit it was; the provider is not to blame.
+    assert build_error_event_fields(failed.value)["model_failure"] == "own_requests_at_once"
+
+
+def test_stop_ends_the_wait_for_other_tasks_at_once():
+    stop, tries = threading.Event(), []
+    token = EventCancellationToken(stop)
+
+    def call():
+        tries.append(1)
+        threading.Timer(0.2, stop.set).start()
+        raise refused(AT_ONCE, wait=30)
+
+    started = clock.monotonic()
+    with pytest.raises(CooperativeCancellationError):
+        run_provider_limited_call(
+            call=call, operation="chat", provider_key=None, cancellation_token=token
+        )
+    assert clock.monotonic() - started < 10
+    assert len(tries) == 1
+
+
+@pytest.mark.parametrize(
+    ("limit", "known"),
+    [("requests_at_once", "at_once"), ("requests_a_minute", "minute"), ("other", None), (3, None)],
+)
+def test_the_gateway_can_name_the_limit_whatever_the_wording(limit, known):
+    error = refused("Vier Anfragen laufen schon.", limit=limit)
+    assert alysis_request_limit(error) == known
+
+
 @pytest.mark.parametrize("cap", [180.0, None])
 @pytest.mark.parametrize("refusal", [refused(AT_ONCE), refused(a_minute(40, 60), wait=60)])
 def test_a_limit_that_never_frees_up_still_ends(refusal, cap):
@@ -161,6 +231,51 @@ def test_a_provider_that_is_busy_is_not_the_accounts_limit():
     with pytest.raises(LLMError):
         run()
     assert len(tries) == 1
+
+
+BUSY = (
+    "Hosted model capacity is busy. Retry in {} seconds. "
+    "No generation was started or credits charged."
+)
+
+
+def busy(seconds, client=None):
+    return refused(
+        BUSY.format(seconds), wait=seconds, code="hosted_capacity_exceeded", client=client
+    )
+
+
+@pytest.mark.parametrize(
+    "client",
+    [
+        OpenAIResponsesClient._llm_error_from_response,
+        OpenAICompatClient._error_from_response,
+        AnthropicMessagesClient._llm_error_from_response,
+    ],
+)
+def test_an_owl_waits_while_alysis_servers_have_no_room(client):
+    events = []
+    answers = [refused(a_minute(30, 20), wait=20), *[busy(s, client) for s in (5, 5, 30, 5)]]
+    run, time, _ = ask([*answers, "Fertig."], events=events)
+    assert run() == "Fertig."
+    assert time.waits == [21, 6, 6, 31, 6]
+    # Only the first wait was the account's own limit, so only that one may offer a higher plan.
+    assert [event.get("request_limit") for event in events] == ["minute", None, None, None, None]
+
+
+def test_servers_that_stay_busy_still_end_the_turn():
+    run, time, _ = ask([busy(5)], cap=None)
+    with pytest.raises(LLMError) as failed:
+        run()
+    assert 115 < time.now <= 180
+    assert "requestLimit" not in exception_facts(failed.value)
+
+
+def test_servers_busy_for_long_are_reported_at_once():
+    run, time, tries = ask([busy(600)])
+    with pytest.raises(LLMError):
+        run()
+    assert len(tries) == 1 and not time.waits
 
 
 def plan(plan_id, *, kind="plan"):
@@ -225,6 +340,21 @@ def test_a_turn_that_ends_at_the_limit_never_blames_the_provider(plan_id, action
     assert fields["copy"]["body"] == {"key": "body.tryInAMinute"}
     assert fields["copy"]["action"] == {"key": key}
     assert fields["next"]["action"] == action
+
+
+@pytest.mark.parametrize(
+    ("limit", "logged"), [("at_once", "at_once"), ("minute", "minute"), ("?", None), (None, None)]
+)
+def test_the_app_learns_which_limit_a_task_waits_for(limit, logged):
+    events, client = [], SimpleNamespace()
+    session = SimpleNamespace(
+        store=SimpleNamespace(append=lambda kind, payload: events.append((kind, payload))),
+        surface=None,
+    )
+    AgentSession._bind_provider_retry_observer(session, client)
+    client._provider_retry_event_observer({"reason": "provider_throttled", "request_limit": limit})
+    ((kind, payload),) = events
+    assert (kind, payload.get("request_limit")) == ("llm_call_retry", logged)
 
 
 def test_a_turn_that_ends_on_the_pause_after_a_refusal_still_names_the_plans_limit():

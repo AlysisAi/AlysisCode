@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
+import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -15,7 +18,7 @@ from alysis_code.background_runner import (
     build_background_shell_runner,
 )
 from alysis_code.config import AppConfig, ConfigError
-from alysis_code.process_basics import apply_non_interactive_defaults
+from alysis_code.process_basics import apply_command_defaults
 
 
 @pytest.fixture(autouse=True)
@@ -98,7 +101,7 @@ def test_bwrap_background_runner_uses_extracted_argv_helper(
     spawn = BwrapBackgroundRunner().start(root=tmp_path, cwd=tmp_path, cmd="echo hi")
 
     assert _argv_from_call(calls[0]) == ["bwrap", "sentinel"]
-    assert _kwargs_from_call(calls[0])["env"] == apply_non_interactive_defaults({"BASE": "1"})
+    assert _kwargs_from_call(calls[0])["env"] == apply_command_defaults({"BASE": "1"})
     assert spawn.started_argv == ("bwrap", "sentinel")
 
 
@@ -324,3 +327,30 @@ def test_build_bwrap_argv_matches_inline_construction(
     assert second_argv == first_argv
     assert second_env == first_env
     assert first_argv[-3:] == ["sh", "-lc", "echo hi"]
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux") or shutil.which("bwrap") is None,
+    reason="needs Bubblewrap",
+)
+def test_a_sandboxed_program_goes_on_after_the_thread_of_its_turn(tmp_path: Path) -> None:
+    spawns = []
+
+    def turn() -> None:
+        spawns.append(
+            BwrapBackgroundRunner().start(root=tmp_path, cwd=tmp_path, cmd="echo έτοιμο; sleep 60")
+        )
+        # The sandbox is up, and with it the wish to end with its parent.
+        assert spawns[0].popen.stdout.readline().decode() == "έτοιμο\n"
+
+    thread = threading.Thread(target=turn)
+    thread.start()
+    thread.join()
+    spawn = spawns[0]
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            spawn.popen.wait(timeout=1)
+    finally:
+        spawn.popen.kill()
+        spawn.popen.communicate()
+        spawn.cleanup()

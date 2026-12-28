@@ -5,8 +5,10 @@ Every key here is made up, and every file is in the test's own folder.
 
 from __future__ import annotations
 
+import errno
 import json
 import multiprocessing
+import os
 from pathlib import Path
 
 import pytest
@@ -300,3 +302,40 @@ def test_the_command_names_profiles_and_never_prints_a_key() -> None:
     assert "openai" in moved.output
     for result in (shown, copied, moved):
         assert "made-up" not in result.output and "made_up" not in result.output
+
+
+@pytest.mark.parametrize("number", [errno.ENOSPC, errno.EACCES, errno.EROFS])
+def test_a_key_that_cannot_be_saved_says_why_and_keeps_the_old_one(
+    number: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config.save_config(AppConfig())
+    save_persisted_profile_key("mine", "sk-made-up-old")
+
+    def refuse(*_args: object) -> None:
+        # The system's own text is in the person's language on Windows, so only the number counts.
+        raise OSError(number, "Ο δίσκος δεν δέχεται το αρχείο")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("os.replace", refuse)
+        with pytest.raises(ConfigError) as refused:
+            save_persisted_profile_key("mine", "sk-made-up-new")
+    assert f": {os.strerror(number)}." in str(refused.value)
+    assert "sk-made-up" not in str(refused.value)
+    assert load_persisted_profile_keys()["mine"] == "sk-made-up-old"
+
+
+@pytest.mark.parametrize("damage", [b"", b"cut"])
+def test_a_damaged_key_file_does_not_keep_new_keys_from_being_saved(damage: bytes) -> None:
+    from alysis_code.mcp.token_store import filesystem_master_key_path
+
+    save_persisted_profile_key("openai", "sk-made-up-one")
+    key_file = filesystem_master_key_path(saved_keys_path())
+    if not key_file.exists():
+        pytest.skip("This computer keeps the key outside a file.")
+    key_file.write_bytes(damage)
+    saved_keys._cache = None  # As in a new engine.
+
+    save_persisted_profile_key("anthropic", "sk-made-up-two")
+
+    assert load_persisted_profile_keys()["anthropic"] == "sk-made-up-two"
+    assert damage in [path.read_bytes() for path in key_file.parent.glob("*unreadable*")]

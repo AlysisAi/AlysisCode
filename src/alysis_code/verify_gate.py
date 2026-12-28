@@ -15,6 +15,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .branding import env_get
+from .check_programs import is_test_program_family, no_test_ran
 from .command_text import decode_command_output
 from .config import (
     AppConfig,
@@ -32,8 +33,19 @@ from .failure_category import (
     is_infra_unavailable_error,
 )
 from .file_classification import SOURCE_EXTENSIONS_BY_LANGUAGE
-from .process_reaping import CommandCancelledError, ProcessGroupRegistry, runner_takes_cancel_check
-from .repo_scan import RepoScanResult, detect_fallback_test_commands, scan_workspace
+from .kept_output import start_and_end
+from .process_reaping import (
+    CommandCancelledError,
+    PreparationTimeout,
+    ProcessGroupRegistry,
+    runner_takes_cancel_check,
+)
+from .repo_scan import (
+    RepoScanResult,
+    bun_script_command,
+    detect_fallback_test_commands,
+    scan_workspace,
+)
 from .sandbox_runner import (
     HostShellRunner,
     build_shell_runner_from_settings,
@@ -67,6 +79,8 @@ from .workspace_context import WorkspaceContext, WorkspaceContextError, resolve_
 
 VERIFY_SANDBOX_MODES = {"off", "warn", "strict"}
 VERIFY_OUTPUT_PREVIEW_CHARS = 400
+# What the failed commands of one check show together.
+VERIFY_FAILED_OUTPUT_CHARS = 4_000
 VERIFICATION_FAILURE_SNIPPET_MAX_CHARS = 240
 _NODE_JS_EXTENSIONS = set(SOURCE_EXTENSIONS_BY_LANGUAGE["node"])
 _NODE_BOOTSTRAP_FILENAMES = {
@@ -152,7 +166,6 @@ _PYTEST_TEXT_COMMAND_RE = re.compile(
     re.IGNORECASE,
 )
 _VERIFY_PYTEST_ENTRYPOINTS = {"pytest", "py.test"}
-_VERIFY_SHELL_CONTROL_FLOW_TOKENS = {"||", "&&", ";", "|", "&"}
 _VERIFY_EXECUTION_LAYER_ERROR_MARKERS = (
     "command not found",
     "not recognized as an internal or external command",
@@ -162,17 +175,13 @@ _VERIFY_EXECUTION_LAYER_ERROR_MARKERS = (
     "exec format error",
     "operation not permitted",
 )
-_GO_TEST_NON_EXECUTION_MARKERS = {
-    "[no tests to run]": "go_test_no_tests_to_run",
-    "[no test files]": "go_test_no_test_files",
-}
 _PYTEST_NO_TESTS_RE = re.compile(
     r"\b(?:collected\s+0\s+items|no\s+tests\s+ran|no\s+tests\s+collected)\b",
     re.IGNORECASE,
 )
 _UNITTEST_NO_TESTS_RE = re.compile(r"\bRan\s+0\s+tests\b", re.IGNORECASE)
 _JUNIT_ZERO_TESTS_RE = re.compile(r"\bTests\s+run:\s*0\b", re.IGNORECASE)
-_NODE_ZERO_TESTS_RE = re.compile(r"^\s*[#ℹ]\s+tests\s+0\s*$", re.IGNORECASE | re.MULTILINE)
+_NODE_ZERO_TESTS_RE = re.compile(r"^[^\S\n]*[#ℹ]\s+tests\s+0\s*$", re.IGNORECASE | re.MULTILINE)
 _NOTHING_TO_DO_RE = re.compile(
     r"\b(?:nothing to be done|nothing to do|no work to do)\b",
     re.IGNORECASE,
@@ -1884,18 +1893,11 @@ def extract_verification_failure_snippet(
     return ""
 
 
-def _truncate_verify_output(
-    text: str, *, max_chars: int, timed_out: bool = False
-) -> tuple[str, bool]:
+def _truncate_verify_output(text: str, *, max_chars: int) -> tuple[str, bool]:
     if len(text) <= max_chars:
         return (text, False)
     if max_chars <= len("...(truncated)"):
         return (text[:max_chars], True)
-    if timed_out:
-        # What it printed last tells where it hangs; its first line says that it ran out of time.
-        start = text.partition("\n")[0] + "\n...(truncated)...\n"
-        if len(start) < max_chars:
-            return (start + text[len(start) - max_chars :].lstrip(), True)
     return (text[: max_chars - len("...(truncated)")].rstrip() + "...(truncated)", True)
 
 
@@ -1953,7 +1955,7 @@ def assess_verification_command_execution(
 ) -> VerificationExecutionAssessment:
     analysis = analyze_verification_command(command, trusted=True)
     family = analysis.command_family
-    if _is_execution_layer_failure(exit_code=exit_code, output=output):
+    if is_execution_layer_failure(exit_code=exit_code, output=output):
         return VerificationExecutionAssessment(
             real_execution=False,
             non_execution_reason="execution_layer_failure",
@@ -2008,6 +2010,12 @@ def assess_verification_command_execution(
 
     if exit_code != 0:
         return VerificationExecutionAssessment(real_execution=None)
+
+    if is_test_program_family(family) and no_test_ran(str(output or "")):
+        return VerificationExecutionAssessment(
+            real_execution=False,
+            non_execution_reason="no_tests_run",
+        )
 
     if analysis.evidentiary_capability == VerificationCommandEvidentiaryCapability.NON_ASSERTIVE:
         return VerificationExecutionAssessment(
@@ -2137,7 +2145,7 @@ def _expand_verification_command_globs(command: str, *, root: Path) -> str:
     return shlex.join(expanded_parts)
 
 
-def _is_execution_layer_failure(*, exit_code: int, output: str) -> bool:
+def is_execution_layer_failure(*, exit_code: int, output: str) -> bool:
     lowered = str(output or "").casefold()
     if exit_code in {126, 127}:
         return True
@@ -2243,9 +2251,11 @@ def _run_verify_command_once(
             execution_context=getattr(cp, "execution_context", None),
         )
     except subprocess.TimeoutExpired as exc:
-        message = f"Command timed out after {timeout_s:g}s" + (
-            "; process cleanup pending" if getattr(exc, "cleanup_pending", False) else ""
-        )
+        message = (
+            str(exc)
+            if isinstance(exc, PreparationTimeout)
+            else f"Command timed out after {timeout_s:g}s"
+        ) + ("; process cleanup pending" if getattr(exc, "cleanup_pending", False) else "")
         printed = decode_command_output(exc.stdout) + decode_command_output(exc.stderr)
         return VerificationCommandExecution(
             exit_code=124, stdout="", stderr=f"{message}\n{printed}" if printed else message
@@ -2265,19 +2275,22 @@ def verify_run_result_to_payload(
     output_preview_chars: int = VERIFY_OUTPUT_PREVIEW_CHARS,
 ) -> dict[str, object]:
     artifact_ref = resolve_verify_artifact_payload(root=root, artifact_path=result.artifact_path)
+    preview_chars = max(1, int(output_preview_chars))
+    failed_count = sum(1 for item in result.command_results if not item.ok)
+    failed_chars = max(preview_chars, VERIFY_FAILED_OUTPUT_CHARS // max(1, failed_count))
     primary_failure = build_primary_verification_failure(
         result=result,
-        output_preview_chars=output_preview_chars,
+        output_preview_chars=failed_chars,
     )
 
     command_results: list[dict[str, object]] = []
     fallback_details: list[dict[str, object]] = []
     primary_failure_summary: dict[str, Any] | None = None
     for item in result.command_results:
-        preview, was_truncated = _truncate_verify_output(
-            item.output,
-            max_chars=max(1, int(output_preview_chars)),
-            timed_out=item.exit_code == 124,
+        preview, was_truncated = (
+            _truncate_verify_output(item.output, max_chars=preview_chars)
+            if item.ok
+            else start_and_end(item.output, max_chars=failed_chars)
         )
         effective_command = item.effective_command or item.command
         failure_summary = None
@@ -2768,7 +2781,7 @@ def _node_package_manager_for_manifest(
             return "pnpm"
         if f"{prefix}yarn.lock" in manifest_paths:
             return "yarn"
-        if f"{prefix}bun.lockb" in manifest_paths:
+        if manifest_paths & {f"{prefix}bun.lock", f"{prefix}bun.lockb"}:
             return "bun"
         if f"{prefix}package-lock.json" in manifest_paths:
             return "npm"
@@ -2781,6 +2794,8 @@ def _node_package_script_command(
     package_json_path: str,
     script_name: str,
 ) -> str:
+    if manager == "bun":
+        return bun_script_command(package_json_path, script_name)
     package_dir = PurePosixPath(package_json_path).parent.as_posix()
     verb = "test" if script_name == "test" else f"run {script_name}"
     if package_dir in {"", "."}:
@@ -2790,8 +2805,6 @@ def _node_package_script_command(
         return f"pnpm --dir {quoted_dir} {verb}"
     if manager == "yarn":
         return f"yarn --cwd {quoted_dir} {verb}"
-    if manager == "bun":
-        return f"bun --cwd {quoted_dir} {verb}"
     return f"npm --prefix {quoted_dir} {verb}"
 
 
@@ -3030,7 +3043,7 @@ def run_task_verification(
                 and not initial_execution.admission_refused
                 and fallback_command
                 and (
-                    _is_execution_layer_failure(
+                    is_execution_layer_failure(
                         exit_code=initial_execution.exit_code,
                         output=output,
                     )

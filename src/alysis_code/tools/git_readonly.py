@@ -8,7 +8,6 @@ Do not use porcelain.diff: it materializes the index tree in the object database
 
 from __future__ import annotations
 
-import difflib
 import hashlib
 import io
 import json
@@ -29,6 +28,7 @@ from dulwich.patch import write_object_diff
 from dulwich.porcelain import get_untracked_paths
 from dulwich.repo import Repo
 
+from ..line_matching import LineMatcher
 from .git import GitError, _clip_text, _resolve_git_path
 
 
@@ -548,9 +548,7 @@ def git_history(
         # Match Git blame's default worktree view, including uncommitted lines.
         current = (Path(repo.path) / os.fsdecode(selected)).read_bytes().splitlines(keepends=True)
         values = [None] * len(current)
-        matcher = difflib.SequenceMatcher(
-            a=[line for _, line in annotations], b=current, autojunk=False
-        )
+        matcher = LineMatcher([line for _, line in annotations], current)
         for block in matcher.get_matching_blocks():
             for i in range(block.size):
                 values[block.b + i] = annotations[block.a + i][0][0]

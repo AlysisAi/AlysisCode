@@ -75,6 +75,11 @@ def available() -> bool:
         return True
 
 
+# What the person's keyboard does beyond the first images' (human_input.py): keys held with a click
+# or the wheel, and several presses in one event.
+HUMAN_KEYS = "human_keys"
+
+
 def declared_features(features) -> frozenset[str]:
     """The feature words a desktop declared (an older one declares none)."""
     if not isinstance(features, list | tuple | set | frozenset):

@@ -3,9 +3,11 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import sys
 import time
 import unicodedata
+from functools import partial
 
 import pytest
 
@@ -75,6 +77,7 @@ def test_a_search_that_runs_out_of_time_keeps_what_it_found(tmp_path, backend, m
         (tmp_path / f"{index:02d}.txt").write_text("βρέθηκε\n", encoding="utf-8")
     clock = iter(range(10_000))
     monkeypatch.setattr(search_mod.time, "monotonic", lambda: next(clock) / 4)
+    monkeypatch.setattr(search_mod, "_SEARCH_RG_LONGEST_S", 15.0)
     out = search_mod.search_rg(root=tmp_path, pattern="βρέθηκε")
     assert 0 < len(out["matches"]) < 50
     assert out["timed_out"] and out["truncated"]
@@ -185,3 +188,117 @@ def test_ripgrep_still_finds_the_windows_line_endings_themselves(
     (tmp_path / "unix.txt").write_bytes("Σύνολο;\n".encode())
     out = search_mod.search_rg(root=tmp_path, pattern=pattern)
     assert [match["path"] for match in out["matches"]] == ["windows.txt"]
+
+
+@pytest.mark.parametrize(
+    ("encoding", "text", "pattern"),
+    [
+        ("cp1253", "Τιμή: σύνολο\n", "σύνολο"),
+        ("cp1252", "Name;Größe\r\n", "Größe"),
+        ("cp1251", "итого: 42\n", "итого"),
+        ("cp932", "日本語のテキスト\r\n", "日本語"),
+        ("gbk", "合计：42\n", "合计"),
+        ("cp1255", "סה\u0022כ\n", "סה"),
+        ("cp1252", "café\n", "café"),
+    ],
+)
+def test_files_whose_letters_could_not_be_compared_are_named(
+    tmp_path, backend, encoding, text, pattern
+) -> None:
+    folder = tmp_path / "φάκελος"
+    folder.mkdir()
+    (folder / "old.csv").write_bytes(text.encode(encoding))
+    (folder / "new.txt").write_text(text, encoding="utf-8")
+    (folder / "wide.txt").write_text(text, encoding="utf-16")
+    (folder / "other.log").write_text("όλα καλά, 日本, 😀, ÿ\n", encoding="utf-8")
+    (folder / "picture.bin").write_bytes(b"\x89PNG\r\n\x00\xff\xfe\n")
+    (folder / ".hidden.csv").write_bytes(text.encode(encoding))
+
+    out = search_mod.search_rg(root=tmp_path, pattern=pattern)
+    assert {match["path"] for match in out["matches"]} == {"φάκελος/new.txt", "φάκελος/wide.txt"}
+    assert out["not_utf8"]["files"] == ["φάκελος/old.csv"]
+    assert out["not_utf8"]["count"] == 1
+    # The scope of the search is the scope of the hint, and one file is a scope too.
+    assert "not_utf8" not in search_mod.search_rg(root=tmp_path, pattern=pattern, globs=["*.txt"])
+    one = search_mod.search_rg(root=tmp_path, root_path="φάκελος/old.csv", pattern=pattern)
+    assert one["matches"] == [] and one["not_utf8"]["files"] == ["φάκελος/old.csv"]
+    # Plain letters are found in every such file.
+    assert "not_utf8" not in search_mod.search_rg(root=tmp_path, pattern="42")
+
+
+def test_many_files_in_another_encoding_are_counted_and_a_few_named(tmp_path, backend) -> None:
+    for index in range(30):
+        (tmp_path / f"{index:02d}.csv").write_bytes("Größe\n".encode("cp1252"))
+    hint = search_mod.search_rg(root=tmp_path, pattern="Größe")["not_utf8"]
+    assert hint["count"] == 30 and hint["files"] == [f"{index:02d}.csv" for index in range(10)]
+
+
+def test_files_that_could_not_be_checked_for_their_encoding_are_not_passed_over(
+    tmp_path, monkeypatch
+) -> None:
+    if not search_mod._rg_available():
+        pytest.skip("requires ripgrep")
+    (tmp_path / "old.csv").write_bytes("Größe".encode("cp1252"))
+
+    def too_slow(command, **_kwargs):
+        raise subprocess.TimeoutExpired(command, 5)
+
+    monkeypatch.setattr(search_mod, "run_patiently", too_slow)
+    out = search_mod.search_rg(root=tmp_path, pattern="Größe")
+    assert out["matches"] == []
+    assert "may still contain it" in out["encoding_not_checked"]
+    assert "encoding_not_checked" not in search_mod.search_rg(root=tmp_path, pattern="42")
+
+
+def test_a_search_goes_on_while_it_gets_somewhere(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(search_mod, "_rg_available", lambda: False)
+    for index in range(50):
+        (tmp_path / f"{index:02d}.txt").write_text("nothing\n", encoding="utf-8")
+    (tmp_path / "last.txt").write_text("needle\n", encoding="utf-8")
+    # Every file takes a second of the clock and next to no processor time.
+    now = 0.0
+    opened = search_mod._open_text
+
+    def slowly(path):
+        nonlocal now
+        now += 1.0
+        return opened(path)
+
+    monkeypatch.setattr(search_mod, "_open_text", slowly)
+    monkeypatch.setattr(search_mod.time, "monotonic", lambda: now)
+    monkeypatch.setattr(
+        search_mod, "ProgressWatch", partial(search_mod.ProgressWatch, clock=lambda: now)
+    )
+    monkeypatch.setattr(search_mod.time, "thread_time", lambda: 0.0)
+    monkeypatch.setattr(search_mod, "_SEARCH_RG_LONGEST_S", 600.0)
+    out = search_mod.search_rg(root=tmp_path, pattern="needle")
+    assert [match["path"] for match in out["matches"]] == ["last.txt"]
+    assert "timed_out" not in out
+
+
+def test_a_ripgrep_file_is_asked_once_until_it_changes(tmp_path, monkeypatch) -> None:
+    program = tmp_path / "rg-program"
+    program.write_text("one", encoding="utf-8")
+    monkeypatch.setattr(search_mod, "_RG_RUNS_WITH", {})
+    monkeypatch.setattr(search_mod.shutil, "which", lambda _name: os.fspath(program))
+    asked: list[list[str]] = []
+    answers: list[int | None] = [None, None, 0, 2]
+
+    def run(command, **_kwargs):
+        asked.append(command)
+        code = answers.pop(0) if answers else 1
+        if code is None:
+            raise subprocess.TimeoutExpired(command, 5)
+        return subprocess.CompletedProcess(command, code, b"", b"")
+
+    monkeypatch.setattr(search_mod, "run_patiently", run)
+    # Too slow to answer: no ripgrep for this search, but nothing to remember.
+    assert not search_mod._rg_available()
+    assert search_mod._rg_available() and search_mod._rg_supports_no_config()
+    assert search_mod._rg_available() and len(asked) == 3
+    # Another program in its place is asked again, and this one doesn't run.
+    program.write_text("another", encoding="utf-8")
+    assert not search_mod._rg_supports_no_config()
+    assert not search_mod._rg_available()
+    assert len(asked) == 5
+    assert not search_mod._rg_available() and len(asked) == 5

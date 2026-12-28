@@ -15,6 +15,7 @@ from uuid import UUID
 import httpx
 import pytest
 
+from alysis_code import file_lock as file_lock_mod
 from alysis_code.llm.metadata import build_provider_route_identity
 from alysis_code.llm.openai_responses import OpenAIResponsesClient
 from alysis_code.llm.protocols import (
@@ -525,7 +526,7 @@ def test_provider_store_lock_contention_fails_with_a_bounded_generic_error(
     def always_busy(_fd: int, _operation: int) -> None:
         raise BlockingIOError(provider_store_mod.errno.EAGAIN, "simulated lock contention")
 
-    monkeypatch.setattr(provider_store_mod.fcntl, "flock", always_busy)
+    monkeypatch.setattr(file_lock_mod.fcntl, "flock", always_busy)
 
     started = time.monotonic()
     with pytest.raises(ProviderAuthError, match="credential store is busy"):

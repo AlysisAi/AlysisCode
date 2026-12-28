@@ -12,6 +12,7 @@ import json
 
 from .memory_evidence import source
 from .memory_pages import serialized
+from .taken_out_files import without_files_taken_out
 
 EVENT = "memory_artifact_created"
 MAX_MEMORY_ARTIFACT_BYTES = 8 * 1024 * 1024
@@ -80,7 +81,7 @@ def _registry(session):
         state = {"cursor": 0, "artifacts": {}}
         session._memory_artifact_registry = state
     events, state["cursor"] = session.store.events_since(state["cursor"])
-    for event in events:
+    for event in without_files_taken_out(events):
         if event.get("type") in {"conversation_cleared", "subagent_history_rollover_armed"}:
             state["artifacts"].clear()
         elif event.get("type") == EVENT:

@@ -14,7 +14,7 @@ from typing import Any
 from .error_text import sanitize_error_summary
 from .failure_category import classify_failure_category, extract_status_code
 from .logging_redaction import redact_log_text
-from .transport_retry import transport_connection_failure_reason
+from .transport_retry import iter_exception_chain, transport_connection_failure_reason
 
 CRASH_DIAGNOSTIC_SCHEMA_VERSION = 1
 
@@ -47,7 +47,9 @@ _ALLOWED_FIELDS = {
     "material_edit_count",
     "max_steps",
     "model",
+    "model_failure",
     "operation",
+    "provider_free_at",
     "provider_status_code",
     "reason",
     "remaining_seconds",
@@ -248,6 +250,37 @@ def build_crash_diagnostic_logger(
     )
 
 
+_SHORT_WAIT_SECONDS = 120
+
+
+def _model_failure_fields(error: BaseException) -> dict[str, Any]:
+    # Only a failed turn needs these, so starting the engine doesn't load them.
+    import httpx
+
+    from .llm.openai_compat import alysis_request_limit
+    from .llm.types import LLMMalformedReplyError, LLMStreamNoProgressError
+    from .provider_failure_diagnostics import provider_failure_diagnostic
+
+    fields: dict[str, Any] = {}
+    for item in iter_exception_chain(error):
+        if isinstance(item, (LLMStreamNoProgressError, httpx.ReadTimeout)):
+            fields["model_failure"] = "no_answer_in_time"
+            break
+        if isinstance(item, LLMMalformedReplyError):
+            fields["model_failure"] = "unreadable_answer"
+            break
+        if limit := alysis_request_limit(item):
+            # The account's own limit, which no provider is to blame for.
+            fields["model_failure"] = f"own_requests_{limit}"
+            break
+    diagnostic = provider_failure_diagnostic(error)
+    now = int(time.time())
+    free_at = diagnostic.reset_at or (diagnostic.retry_after and now + diagnostic.retry_after)
+    if diagnostic.status == 429 and free_at > now + _SHORT_WAIT_SECONDS:
+        fields["provider_free_at"] = free_at
+    return fields
+
+
 def build_error_event_fields(
     error: BaseException | str | None,
     *,
@@ -264,7 +297,11 @@ def build_error_event_fields(
       shared :func:`sanitize_error_summary`,
     - ``failure_category``: a real :class:`FailureCategory` (never the legacy
       ``"llm_error"`` literal) so the cause joins across chat/run artifacts,
-    - ``provider_status_code``: the HTTP status when one can be recovered.
+    - ``provider_status_code``: the HTTP status when one can be recovered,
+    - ``model_failure``: ``no_answer_in_time`` when the model stayed silent for longer than
+      the request waited, ``unreadable_answer`` when what it sent can't be read,
+    - ``provider_free_at``: when a used-up limit is free again, in seconds since 1970, when
+      the provider said so and it is more than a short wait.
 
     Safe to call from inside a failure path: it never raises.
     """
@@ -284,6 +321,7 @@ def build_error_event_fields(
         transport_reason = transport_connection_failure_reason(error)
         if transport_reason is not None:
             fields["stop_reason"] = transport_reason
+        fields.update(_model_failure_fields(error))
     if operation:
         fields["operation"] = str(operation)
     if step is not None:

@@ -537,6 +537,8 @@ def _redrawn_source(opened: Any, *, max_bytes: int, max_pixels: int) -> tuple[st
     """The picture as a person sees it: its first frame, upright, in its own colours."""
     photo = opened.format in {"JPEG", "MPO"}
     colours = opened.info.get("icc_profile")
+    if colours and len(colours) > max_bytes // 2:
+        colours = None  # It stays as large however small the picture gets.
     width, height = opened.size
     # Before anything copies it: a JPEG is even read at the smaller size.
     scale = min(1.0, math.sqrt(max_pixels / (width * height)))
@@ -559,6 +561,8 @@ def _redrawn_source(opened: Any, *, max_bytes: int, max_pixels: int) -> tuple[st
         picture.save(drawn, "JPEG" if photo else "PNG", icc_profile=colours, **options)
         if drawn.tell() <= max_bytes:
             return extension, mime_type, drawn.getvalue()
+        if picture.size == (1, 1):
+            raise ImageGenerationError("The picture can't be made small enough to send.")
         picture.thumbnail((max(1, picture.width // 2), max(1, picture.height // 2)))
 
 

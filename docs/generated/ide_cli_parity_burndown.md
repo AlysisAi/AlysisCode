@@ -12,7 +12,7 @@ This report is generated from `docs/generated/ide_cli_parity_matrix.json` and th
 | `experimental_with_gate` | 0 |
 | `implemented_in_bridge_only` | 44 |
 | `implemented_in_extension` | 307 |
-| `intentionally_cli_only` | 54 |
+| `intentionally_cli_only` | 55 |
 | `not_applicable_to_ide` | 28 |
 | `planned_for_protocol` | 0 |
 
@@ -20,7 +20,7 @@ This report is generated from `docs/generated/ide_cli_parity_matrix.json` and th
 
 - Backend action metadata entries: 103
 - CLI chat slash commands: 34
-- CLI commands and groups: 139
+- CLI commands and groups: 140
 - IDE bridge methods: 177
 - VS Code package/chat commands: 45
 - VS Code slash commands and aliases: 38
@@ -379,6 +379,12 @@ _No entries._
 - Surface: `cli_command`
 - Features: `profile check`
 - Rationale: Explicit CLI provider-profile request probe. VS Code retains its typed provider diagnostics instead of executing this terminal command.
+
+### cli.profile.models
+
+- Surface: `cli_command`
+- Features: `profile models`
+- Rationale: Reads the model list of a connection's own server for the terminal and the Alysis Code desktop app. VS Code keeps its existing provider and model controls.
 
 ### cli.commands.memory_management
 

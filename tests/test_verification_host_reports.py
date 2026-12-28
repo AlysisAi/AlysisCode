@@ -75,7 +75,7 @@ def test_real_long_failing_baseline_survives_preview_and_later_pass(tmp_path: Pa
         "import unittest\nfrom sample import VALUE\n\n"
         "class Sample(unittest.TestCase):\n"
         "    def test_value(self):\n"
-        "        print('diagnostic ' * 150 + 'HOST_PARSE_ONLY_SENTINEL')\n"
+        "        print(('diagnostic ' * 7 + '\\n') * 100 + 'HOST_PARSE_ONLY_SENTINEL\\n' + ('diagnostic ' * 7 + '\\n') * 100)\n"
         "        self.assertEqual(VALUE, 123)\n"
         "    def test_existing(self):\n"
         "        self.assertEqual(2 + 2, 4)\n"
@@ -97,7 +97,7 @@ def test_real_long_failing_baseline_survives_preview_and_later_pass(tmp_path: Pa
     assert row["exit_code"] == 1
     assert row["output_truncated"] is True
     assert row["output_chars"] > 1000
-    assert not parse_test_report(row["output_preview"]).counts_known
+    assert "HOST_PARSE_ONLY_SENTINEL" not in row["output_preview"]
     report = ParsedTestReport.from_payload(row["host_test_report"])
     assert report is not None and report.usable_as_baseline
     assert report.failed == 1 and "test_value" in report.failed_ids[0]

@@ -5258,7 +5258,7 @@ def run_tui(
 
     def _open_diff() -> None:
         if diff_viewer_factory is None:
-            transcript.append("system", "The diff viewer is unavailable in this surface.")
+            transcript.append("system", "The diff viewer is unavailable here.")
             return
         input_area.buffer.cancel_completion()
         try:
@@ -5460,7 +5460,7 @@ def run_tui(
 
     def _open_planning():
         if planning_controller is None or session is None or local_lifecycle is None:
-            transcript.append("system", "Planning choices are unavailable in this surface.")
+            transcript.append("system", "Planning choices are unavailable here.")
         elif not _idle_for_navigation():
             transcript.append(
                 "system",
@@ -5476,7 +5476,7 @@ def run_tui(
             )
             return
         if session_search_provider is None or resume_session is None:
-            transcript.append("system", "Session search is unavailable in this surface.")
+            transcript.append("system", "Session search is unavailable here.")
             return
         try:
             provider = session_search_provider()

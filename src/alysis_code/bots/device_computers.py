@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
+from ..atomic_io import replace_file
 from ..process_basics import pid_alive
 
 ENV = "ALYSIS_DEVICE_COMPUTERS"
@@ -95,7 +96,7 @@ class DeviceComputers:
     def _write(self, hosts: dict[str, dict[str, int]]) -> None:
         temporary = self.path.with_name(f"{self.path.name}.{self.pid}.tmp")
         temporary.write_text(json.dumps({"version": 1, "hosts": hosts}), encoding="utf-8")
-        os.replace(temporary, self.path)
+        replace_file(temporary, self.path)
 
     def others(self) -> int:
         """Computers the device's other hosts hold now."""

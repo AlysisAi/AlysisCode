@@ -14,7 +14,7 @@ from urllib.parse import quote
 
 import httpx
 
-from ..cancellation import CooperativeCancellationError
+from ..cancellation import CooperativeCancellationError, note_progress
 from ..error_text import sanitize_error_text_for_output
 from ..mcp import github_policy_json
 from ..provider_telemetry import ProviderCallTelemetryRecorder
@@ -23,10 +23,16 @@ from ..request_estimation import estimate_provider_payload_tokens
 from ..token_budget import estimate_tokens
 from ..unicode_text import well_formed_json
 from ..web_search_adapters import AUTO_WEB_SEARCH_ADAPTER, GEMINI_GROUNDING_ADAPTER
+from .answer_wait import StreamProgress
 from .base import input_token_count_request, scoped_input_token_counter
 from .cache_policy import merge_cache_policy_metadata
 from .cancellable_http import cancellation_aware_httpx_client, provider_httpx_client
-from .error_metadata import apply_provider_error_metadata, raise_if_web_page, stream_error_status
+from .error_metadata import (
+    apply_provider_error_metadata,
+    google_error_reason,
+    raise_if_web_page,
+    stream_error_status,
+)
 from .http_cancellation import (
     cancellable_httpx_request,
     cancellable_httpx_send,
@@ -51,7 +57,8 @@ from .output_limit import (
     inline_media_estimate,
     plan_limited_output,
 )
-from .protocols import reasoning_trace_callback
+from .protocols import GEMINI_GENERATE_CONTENT_PROTOCOL, reasoning_trace_callback
+from .provider_defaults import DEFAULT_LLM_NO_PROGRESS_SECONDS
 from .provider_limits import (
     DEFAULT_PROVIDER_CONCURRENCY_CAPS,
     ProviderRetrySettings,
@@ -60,7 +67,8 @@ from .provider_limits import (
     run_provider_limited_call,
 )
 from .rate_limit_metadata import provider_error_detail
-from .request_headers import sendable_headers
+from .request_capture import record_provider_request
+from .request_headers import request_headers_to_send
 from .request_plan import LLMRequestPlan, RequestCachePlan
 from .request_shape import build_request_shape_report
 from .streaming import (
@@ -71,11 +79,13 @@ from .streaming import (
     parse_sse_json_frame,
 )
 from .temperature_compat import documented_temperature_omit_reason
+from .tool_payloads import argument_object, content_text, function_name, non_negative_int
 from .types import (
     InputTokenCount,
     LLMEmptyResponseError,
     LLMError,
     LLMOutputLimitError,
+    LLMReplyWithheldError,
     LLMResponse,
     LLMStreamInterruptedError,
     LLMUsage,
@@ -89,7 +99,6 @@ from .types import parse_token_count as _as_non_negative_int
 
 _LOGGER = logging.getLogger(__name__)
 
-_DEFAULT_ACCEPT_ENCODING = "identity"
 _GEMINI_METADATA_KEY = GEMINI_GENERATE_CONTENT_PROVIDER_METADATA_KEY
 _ALYSIS_WEB_SEARCH_FUNCTION_NAME = "web_search"
 _WEB_SEARCH_MODES_ALLOWING_GEMINI_GROUNDING = frozenset({"auto", "native"})
@@ -103,14 +112,6 @@ _GEMINI_EXPLICIT_CACHE_REFRESH_MAX_SECONDS = 60.0
 _GEMINI_EXPLICIT_CACHE_REFRESH_MIN_SECONDS = 1.0
 _GEMINI_EXPLICIT_CACHE_TRANSIENT_CREATE_FAILURE_LIMIT = 3
 _GEMINI_EXPLICIT_CACHE_EVICT_ALL_TIMEOUT_S = 5.0
-
-
-def _non_negative_int(value: Any) -> int | None:
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError):
-        return None
-    return parsed if parsed >= 0 else None
 
 
 def _normalize_cached_content_min_tokens(value: int | None) -> int:
@@ -228,13 +229,6 @@ class _GeminiCachedContentEntry:
     pending_creation_tokens: int | None = None
 
 
-def _headers_with_default_accept_encoding(headers: dict[str, str]) -> dict[str, str]:
-    request_headers = sendable_headers(headers)
-    if not any(key.lower() == "accept-encoding" for key in request_headers):
-        request_headers["accept-encoding"] = _DEFAULT_ACCEPT_ENCODING
-    return request_headers
-
-
 def _gemini_native_base_url(base_url: str) -> str:
     normalized = str(base_url or "").strip().rstrip("/")
     if normalized.endswith("/openai"):
@@ -327,43 +321,6 @@ def _response_with_cache_metadata(
     )
 
 
-def _content_to_text(raw: Any) -> str:
-    if raw is None:
-        return ""
-    if isinstance(raw, str):
-        return raw
-    if isinstance(raw, list):
-        parts: list[str] = []
-        for item in raw:
-            if isinstance(item, str):
-                parts.append(item)
-            elif isinstance(item, dict):
-                text = item.get("text") or item.get("content")
-                if isinstance(text, str):
-                    parts.append(text)
-        return "".join(parts)
-    if isinstance(raw, dict):
-        text = raw.get("text") or raw.get("content")
-        return text if isinstance(text, str) else json.dumps(raw, ensure_ascii=False)
-    return str(raw)
-
-
-def _json_arguments(args: Any) -> dict[str, Any]:
-    if isinstance(args, dict):
-        return dict(args)
-    if args is None:
-        return {}
-    if isinstance(args, str):
-        try:
-            parsed = json.loads(args)
-        except json.JSONDecodeError:
-            return {"_raw_arguments": args}
-        if isinstance(parsed, dict):
-            return parsed
-        return {"_raw_arguments": args}
-    return {"_raw_arguments": json.dumps(args, ensure_ascii=False)}
-
-
 def _json_response_payload(value: Any) -> dict[str, Any]:
     if isinstance(value, dict):
         return dict(value)
@@ -403,7 +360,7 @@ def _gemini_parts_from_content(raw: Any) -> list[dict[str, Any]]:
     if isinstance(raw, str):
         return [{"text": raw}] if raw else []
     if not isinstance(raw, list):
-        text = _content_to_text(raw)
+        text = content_text(raw)
         return [{"text": text}] if text else []
 
     parts: list[dict[str, Any]] = []
@@ -464,17 +421,8 @@ def _normalize_gemini_content_wire_keys(content: dict[str, Any]) -> dict[str, An
     return copied
 
 
-def _function_name_from_tool(tool: dict[str, Any]) -> str:
-    function = tool.get("function")
-    if isinstance(function, dict):
-        return str(function.get("name") or "").strip()
-    if str(tool.get("type") or "") == "function":
-        return str(tool.get("name") or "").strip()
-    return ""
-
-
 def _is_alysis_web_search_function(tool: dict[str, Any]) -> bool:
-    return _function_name_from_tool(tool) == _ALYSIS_WEB_SEARCH_FUNCTION_NAME
+    return function_name(tool) == _ALYSIS_WEB_SEARCH_FUNCTION_NAME
 
 
 def _is_gemini_grounding_tool(tool: dict[str, Any]) -> bool:
@@ -917,10 +865,10 @@ def _tool_call_parts_from_message(message: dict[str, Any]) -> list[dict[str, Any
         function = raw_tool_call.get("function")
         if isinstance(function, dict):
             name = str(function.get("name") or "").strip()
-            args = _json_arguments(function.get("arguments"))
+            args = argument_object(function.get("arguments"))
         else:
             name = str(raw_tool_call.get("name") or "").strip()
-            args = _json_arguments(raw_tool_call.get("arguments"))
+            args = argument_object(raw_tool_call.get("arguments"))
         if not name:
             continue
         function_call: dict[str, Any] = {"name": name, "args": args}
@@ -1011,7 +959,7 @@ def _gemini_contents_from_messages(
             continue
         role = str(message.get("role") or "").strip()
         if role in {"system", "developer"}:
-            text = _content_to_text(message.get("content")).strip()
+            text = content_text(message.get("content")).strip()
             if text:
                 system_parts.append(text)
             continue
@@ -1163,7 +1111,9 @@ def _extract_error_message(data: Any) -> str | None:
     if isinstance(error_obj, dict):
         message = str(error_obj.get("message") or "").strip()
         if message:
-            status = str(error_obj.get("status") or "").strip()
+            # Google's reason is more exact than its status, and surfaces that keep only
+            # this text need it to tell a refused key from a malformed request.
+            status = google_error_reason(error_obj) or str(error_obj.get("status") or "").strip()
             return f"{status}: {message}" if status else message
     return None
 
@@ -1247,7 +1197,7 @@ def _no_reply_error(finish_reason: Any) -> LLMError:
     reason = str(finish_reason or "").strip()
     suffix = f" (finish_reason={reason})" if reason else ""
     if reason in _WITHHELD_FINISH_REASONS:
-        return LLMError(
+        return LLMReplyWithheldError(
             f"The model provider withheld its answer{suffix}. "
             "Rephrase the request, or choose another model."
         )
@@ -1262,7 +1212,7 @@ def _blocked_prompt_error(data: Mapping[str, Any]) -> LLMError | None:
     reason = str(feedback.get("blockReason") or "").strip() if isinstance(feedback, dict) else ""
     if not reason:
         return None
-    return LLMError(
+    return LLMReplyWithheldError(
         f"The model provider blocked this request (block_reason={reason}). "
         "Rephrase it, or choose another model."
     )
@@ -1349,7 +1299,7 @@ def _parse_tool_calls(parts: list[Any], *, fallback_scope: str = "") -> list[Too
             fallback_scope=fallback_scope,
         )
         raw_args = function_call.get("args")
-        args = dict(raw_args) if isinstance(raw_args, dict) else _json_arguments(raw_args)
+        args = dict(raw_args) if isinstance(raw_args, dict) else argument_object(raw_args)
         metadata: dict[str, Any] = {"part_index": index}
         for key in ("thoughtSignature", "thought_signature"):
             if key in part:
@@ -1671,6 +1621,7 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
         api_key: str,
         model: str,
         timeout_s: float = 20.0,
+        stream_no_progress_timeout_s: float = DEFAULT_LLM_NO_PROGRESS_SECONDS,
         temperature: float = 1.0,
         prompt_cache_key: str | None = None,
         prompt_cache_retention: str | None = None,
@@ -1700,6 +1651,7 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
         self.api_key = api_key
         self.model = model
         self.timeout_s = timeout_s
+        self.stream_no_progress_timeout_s = stream_no_progress_timeout_s
         self.temperature = temperature
         self.prompt_cache_key = str(prompt_cache_key or "").strip() or None
         self.prompt_cache_retention = str(prompt_cache_retention or "").strip() or None
@@ -1770,7 +1722,7 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
             headers.pop("x-goog-api-key", None)
             headers["authorization"] = f"Bearer {self.api_key}"
             headers["accept"] = "text/event-stream"
-        return _headers_with_default_accept_encoding(headers)
+        return request_headers_to_send(headers)
 
     @staticmethod
     def _llm_error_from_response(response: httpx.Response) -> LLMError:
@@ -1851,7 +1803,7 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
                 data = response.json()
             except Exception as exc:  # noqa: BLE001
                 raise LLMError("Gemini input token count returned non-JSON response") from exc
-            count = _non_negative_int(data.get("totalTokens") if isinstance(data, dict) else None)
+            count = non_negative_int(data.get("totalTokens") if isinstance(data, dict) else None)
             if count is None:
                 raise LLMError("Gemini input token count response omitted totalTokens")
             self._input_token_count_available = True
@@ -1862,6 +1814,7 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
 
         with input_token_count_request():
             return run_provider_limited_call(
+                client=self,
                 call=_send_request,
                 provider_key=self.provider_key,
                 provider_concurrency_caps=self.provider_concurrency_caps,
@@ -2742,6 +2695,9 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
                             cache_creation_input_tokens=cache_creation_input_tokens,
                         )
                     while True:
+                        record_provider_request(
+                            GEMINI_GENERATE_CONTENT_PROTOCOL, request_payload, model=self.model
+                        )
                         if stream:
                             with cancellable_httpx_request(
                                 client=client,
@@ -2843,6 +2799,8 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
                                         )
                                         else None
                                     ),
+                                    cancellation_token=cancellation_token,
+                                    progress=StreamProgress.of(self),
                                     reasoning_is_summary=_gemini_payload_requests_thought_summaries(
                                         request_payload
                                     ),
@@ -2981,6 +2939,7 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
         result = stamp_response_for_route(
             telemetry.run(
                 lambda: run_provider_limited_call(
+                    client=self,
                     call=_send_request,
                     provider_key=provider_key,
                     provider_concurrency_caps=self.provider_concurrency_caps,
@@ -3019,12 +2978,14 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
         on_text_delta: Callable[[str], None] | None,
         on_reasoning_delta: Callable[[str], None] | None,
         reasoning_is_summary: bool = False,
+        cancellation_token: Any | None = None,
+        progress: StreamProgress | None = None,
     ) -> LLMResponse:
         accumulator = _GeminiStreamAccumulator(
             on_text_delta=on_text_delta,
             on_reasoning_delta=on_reasoning_delta if reasoning_is_summary else None,
         )
-        lines = WatchedStreamLines(iter_response_lines(response))
+        lines = WatchedStreamLines(iter_response_lines(response, progress))
         for frame in iter_sse_frames(lines):
             raw_event = parse_sse_json_frame(frame, stream_name="Gemini GenerateContent stream")
             if github_policy_json.active():
@@ -3032,6 +2993,9 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
             if not isinstance(raw_event, dict):
                 raise LLMError("Gemini GenerateContent stream emitted non-object JSON event")
             accumulator.handle(frame, raw_event)
+            note_progress(cancellation_token)
+            if progress is not None:
+                progress.note()
         if not accumulator.stream_metadata["chunks"]:
             raise_if_web_page(response)
             if (document := lines.document()) is not None:

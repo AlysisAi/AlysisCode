@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import unicodedata
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,6 +16,7 @@ from ..session_store import (
     sanitize_session_id,
     session_belongs_to_workspace,
 )
+from ..text_search import exact_fold, fold_with_origins, loose_fold
 from .protocol import redact_secrets
 
 
@@ -62,8 +64,15 @@ def search_workspace_sessions(
         if session_belongs_to_workspace(info, canonical_workspace, canonical_git)
     ]
     scoped = all_scoped[: active.max_sessions]
-    lowered = clean_query.casefold()
+    # Events are searched as the JSON they are stored as, where a quote or backslash is escaped.
+    event_query = json.dumps(clean_query, ensure_ascii=False)[1:-1]
     results: list[dict[str, Any]] = []
+    # Matches without their accents, shown only when nothing matches as it was typed.
+    loose_results: list[dict[str, Any]] = []
+
+    def wants_loose() -> bool:
+        return not results and len(loose_results) < active.max_results
+
     scanned_bytes = 0
     scanned_events = 0
     truncated = len(all_scoped) > len(scoped)
@@ -92,17 +101,18 @@ def search_workspace_sessions(
             if not isinstance(event, dict):
                 continue
             scanned_events += 1
-            searchable = _searchable_event_text(event)
-            match_index = searchable.casefold().find(lowered)
-            if match_index < 0:
+            searchable = unicodedata.normalize("NFC", _searchable_event_text(event))
+            found = _find(searchable, event_query, loose=wants_loose())
+            if found is None:
                 continue
+            match_index, exact = found
             snippet, snippet_truncated = _snippet(
                 searchable,
                 match_index,
                 len(clean_query),
                 active.max_snippet_chars,
             )
-            results.append(
+            (results if exact else loose_results).append(
                 {
                     "result_id": f"{info.session_id}:{line_number}",
                     "session_id": info.session_id,
@@ -140,10 +150,14 @@ def search_workspace_sessions(
                 artifact_size = len(artifact_raw)
             if artifact_size > len(artifact_raw):
                 truncated = True
-            artifact_text = artifact_raw.decode("utf-8", errors="replace")
-            match_index = artifact_text.casefold().find(lowered)
-            if match_index < 0:
+            # Redacted before it is cut: the tail of a secret beside a match is not recognized.
+            artifact_text = unicodedata.normalize(
+                "NFC", str(redact_secrets(artifact_raw.decode("utf-8", errors="replace")))
+            )
+            found = _find(artifact_text, clean_query, loose=wants_loose())
+            if found is None:
                 continue
+            match_index, exact = found
             snippet, snippet_truncated = _snippet(
                 artifact_text,
                 match_index,
@@ -158,7 +172,7 @@ def search_workspace_sessions(
                 ).isoformat()
             except (OSError, OverflowError, ValueError):
                 timestamp = None
-            results.append(
+            (results if exact else loose_results).append(
                 {
                     "result_id": f"{info.session_id}:tool_output:{artifact_key}",
                     "session_id": info.session_id,
@@ -171,6 +185,9 @@ def search_workspace_sessions(
                 }
             )
 
+    if not results:
+        results = loose_results
+        truncated = truncated or len(loose_results) >= active.max_results
     return {
         "workspace_root": os.fspath(canonical_workspace),
         "query": str(redact_secrets(clean_query)),
@@ -284,6 +301,23 @@ def _searchable_event_text(event: dict[str, Any]) -> str:
         return json.dumps(redact_secrets(safe), ensure_ascii=False, sort_keys=True)
     except (TypeError, ValueError):
         return str(redact_secrets(safe))
+
+
+def _find(text: str, query: str, *, loose: bool) -> tuple[int, bool] | None:
+    """Where the query stands in NFC text, and whether it stands there as typed. ``loose`` also
+    finds it without its accents, compatibility forms or exact spacing."""
+    # What matches as typed matches loosely too, so text without the words is folded once.
+    if loose and loose_fold(query) not in loose_fold(text):
+        return None
+    if exact_fold(query) in exact_fold(text):
+        return _match_index(text, exact_fold(query), loose=False), True
+    return (_match_index(text, loose_fold(query), loose=True), False) if loose else None
+
+
+def _match_index(text: str, needle: str, *, loose: bool) -> int:
+    folded, origins = fold_with_origins(text, loose=loose)
+    at = folded.find(needle)
+    return origins[at] if at >= 0 else 0
 
 
 def _snippet(text: str, index: int, query_chars: int, limit: int) -> tuple[str, bool]:

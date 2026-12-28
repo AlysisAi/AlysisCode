@@ -45,7 +45,7 @@ def test_export_rechecks_persisted_authority_before_publication(study, change):
             bot_id = other["id"]
         return saved(owner, bot_id, data, **kwargs)
 
-    (instances[0].workspace / "result.txt").write_text("東京")
+    (instances[0].workspace / "result.txt").write_text("東京", encoding="utf-8")
     store.save_file = revoke_before_save
     with pytest.raises(Conflict, match="cannot write"):
         manager.call(task, "computer_save_file", {"name": "result.txt"}, token, approved=True)

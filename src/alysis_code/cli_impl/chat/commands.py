@@ -807,8 +807,8 @@ def _handle_chat_command(
                     reloaded
                 ) != connection_fingerprint(previous_cfg):
                     console.print(
-                        "[yellow]Model access changed. This session is closing so the old and "
-                        "new connection states are never mixed. Start `alysis chat` again.[/yellow]"
+                        "[yellow]Model access changed, so this session is closing. "
+                        "Start `alysis chat` again.[/yellow]"
                     )
                     return "exit"
                 _apply_config_menu_changes_to_session(session=session, cfg=reloaded)
@@ -848,9 +848,8 @@ def _handle_chat_command(
                         config_mod.set_config_value(cfg_to_save, config_key, parts_config[2])
                     if connection_fingerprint(cfg_to_save) != previous_fingerprint:
                         console.print(
-                            "[yellow]Model access changed. This session is closing so the old "
-                            "and new connection states are never mixed. Start `alysis chat` "
-                            "again.[/yellow]"
+                            "[yellow]Model access changed, so this session is closing. "
+                            "Start `alysis chat` again.[/yellow]"
                         )
                         return "exit"
                     _apply_config_menu_changes_to_session(session=session, cfg=cfg_to_save)
@@ -1188,16 +1187,16 @@ def _handle_chat_command(
             return "handled"
         if subscription_profile:
             console.print(
-                "[yellow]Subscription model changes are managed in /config so the model and "
-                "reasoning effort stay compatible and persist together.[/yellow]"
+                "[yellow]Choose the subscription model and its reasoning effort together in "
+                "/config → Default Model.[/yellow]"
             )
             return "handled"
         previous_cfg = getattr(session, "cfg", None)
         copy_cfg = getattr(previous_cfg, "model_copy", None)
         if previous_cfg is None or not callable(copy_cfg):
             console.print(
-                "[yellow]Model was not changed because this session cannot safely refresh "
-                "its provider route. Restart chat with the desired model.[/yellow]"
+                "[yellow]The model was not changed: this session can't switch it. "
+                "Start chat again with the model you want.[/yellow]"
             )
             return "handled"
         client = getattr(session, "client", None)
@@ -1265,9 +1264,8 @@ def _handle_chat_command(
                 previous_cfg
             ) != connection_fingerprint(reloaded_cfg):
                 console.print(
-                    "[yellow]Connection saved. This session is closing so the provider "
-                    "transport, authentication, and trace capability can be rebuilt safely. "
-                    "Start `alysis chat` again.[/yellow]"
+                    "[yellow]Connection saved. This session is closing; start `alysis chat` "
+                    "again to use it.[/yellow]"
                 )
                 return "exit"
             _login_loop._apply_config_menu_changes_to_session(

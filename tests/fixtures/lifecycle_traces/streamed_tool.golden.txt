@@ -9,7 +9,6 @@ event language_decision
 event turn_intent_resolved
 event acceptance_contract
 event controller_intervention
-event controller_intervention
 model turn
 surface emit_message_delta
 surface on_assistant_token

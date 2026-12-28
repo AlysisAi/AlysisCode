@@ -9,6 +9,7 @@ from alysis_code.agent.subagent_execution import project_subagent_parent_result
 from alysis_code.agent_loop import create_session
 from alysis_code.config import AppConfig
 from alysis_code.llm.openai_compat import LLMResponse, ToolCall
+from alysis_code.safety.subagent_report import REPORT_TRUST
 from alysis_code.session_store import read_session_events
 
 
@@ -76,6 +77,7 @@ def test_subagent_run_parent_projection_keeps_protocol_and_drops_diagnostics() -
         "cleanup_pending_run_ids": ["child-1"],
         "cleanup_warning": "worktree removal must be retried",
         "report_safety": {"sanitized": False},
+        "report_trust": REPORT_TRUST,
     }
     assert raw["usage"] == {"total_tokens": 9000}
 
@@ -107,6 +109,7 @@ def test_subagent_wait_parent_projection_projects_each_completed_child() -> None
                 "subagent": "explorer",
                 "status": "success",
                 "result": "Done.",
+                "report_trust": REPORT_TRUST,
             }
         },
         "pending_run_ids": ["child-2"],
@@ -184,6 +187,7 @@ def test_parent_turn_projects_subagent_result_but_retains_full_lifecycle_diagnos
         "effects": ["delegate", "read_workspace"],
         "touched_repo_paths": [],
         "report_safety": {"sanitized": False},
+        "report_trust": REPORT_TRUST,
     }
 
     try:

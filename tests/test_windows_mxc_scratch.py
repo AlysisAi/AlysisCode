@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import subprocess
 import time
 from pathlib import Path
 
@@ -18,6 +20,8 @@ from alysis_code import windows_mxc_scratch as scratch_module
 from alysis_code import windows_sandbox as native
 from alysis_code.config import ConfigError
 from alysis_code.sandbox_settings import ShellSandboxSettings
+
+POWERSHELL = shutil.which("powershell") or shutil.which("pwsh")
 
 
 @pytest.fixture
@@ -227,7 +231,7 @@ def prepared(tmp_path, monkeypatch):
         return {
             "protocol": 3,
             "cwd": str(cwd),
-            "argv": ["powershell.exe", "-Command", "Set-Location x; " + cmd],
+            "argv": ["powershell.exe", "-Command", "Set-Location x;\n" + cmd],
             "read": [str(root)],
             "traverse": [],
             "write": [str(root)] if writable else [],
@@ -274,7 +278,7 @@ def test_a_command_is_pointed_at_its_scratch_home_and_temp(prepared, tmp_path):
         f"$env:TEMP='{temp}'; $env:TMP=$env:TEMP; $env:TMPDIR=$env:TEMP; "
         f"$env:LOCALAPPDATA='{env['LOCALAPPDATA']}'; "
     )
-    assert source.endswith("; Set-Location x; npm test")
+    assert "; Set-Location x; " in source and source.endswith(";\nnpm test")
     assert str(workspace) not in (env["TEMP"], env["USERPROFILE"])
 
 
@@ -337,6 +341,50 @@ def test_two_runs_with_the_same_rights_compare_as_the_same_execution(prepared, t
     assert first[1] == second[1]
     # Different rights still compare as different.
     assert _request(workspace)[1] != first[1]
+
+
+def test_the_shell_reports_right_before_the_command(prepared, tmp_path):
+    workspace, _ = prepared
+    scratch = tmp_path / "it's" / "φάκελος" / "ab12"
+    preparation, command = _request(workspace, scratch=scratch)[0]["argv"][-1].split("\n")
+    before, report = preparation.split("Set-Location x; ")
+    begun = native.powershell_literal(str(scratch / "begun"))
+    assert command == "npm test" and begun not in before
+    assert f"[IO.File]::Create('{begun}')" in report
+    # Nowhere to write: no report is asked for and none is waited for.
+    for options in ({}, {"scratch": scratch, "access": "read-only"}):
+        assert "begun" not in _request(workspace, **options)[0]["argv"][-1]
+
+
+@pytest.mark.skipif(not POWERSHELL, reason="requires PowerShell")
+@pytest.mark.parametrize("mode", ["FullLanguage", "ConstrainedLanguage"])
+def test_a_real_powershell_makes_the_report_and_nothing_else(prepared, tmp_path, mode):
+    workspace, _ = prepared
+    scratch = tmp_path / "it's" / "φάκελος [1]"
+    scratch.mkdir(parents=True)
+    source = _request(workspace, scratch=scratch)[0]["argv"][-1]
+    report = source.split("Set-Location x; ")[1].split("\n")[0]
+    script = tmp_path / "script.ps1"
+    script.write_text(
+        f"{report}\nif (Test-Path -LiteralPath '{native.powershell_literal(str(scratch))}/begun')"
+        " { 'reported' }",
+        encoding="utf-8-sig",
+    )
+    run = subprocess.run(
+        [
+            POWERSHELL,
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            f"$ExecutionContext.SessionState.LanguageMode = '{mode}'; "
+            f"Get-Content -Raw -LiteralPath '{native.powershell_literal(str(script))}'"
+            " | Invoke-Expression",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert (run.stdout.strip(), run.stderr) == ("reported", "")
 
 
 def test_a_quote_in_the_scratch_path_cannot_add_statements(prepared, tmp_path):

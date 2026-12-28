@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .line_matching import LineMatcher
 from .sensitive_paths import sensitive_path_category
 from .text_file_encoding import UTF8, encode_text_file
 
@@ -25,7 +26,8 @@ _observer: ContextVar[_Observer | None] = ContextVar("committed_edit_observer", 
 _original: ContextVar[tuple[str, bytes] | None] = ContextVar(
     "committed_edit_original", default=None
 )
-_MAX_COUNT_BYTES = 8192
+# Counted right after the change; larger files are data more than text someone reads.
+_MAX_COUNT_BYTES = 1_000_000
 TRACKED_WORKER_TOOLS = frozenset({"fs_write_prepared", "fs_edit_prepared", "fs_delete"})
 
 
@@ -62,12 +64,8 @@ def _line_counts(old: bytes, new: bytes) -> tuple[int, int] | None:
         right = new.decode("utf-8").splitlines(keepends=True)
     except UnicodeDecodeError:
         return None
-    if len(left) + len(right) > 512:
-        return None
-    from difflib import SequenceMatcher
-
     added = removed = 0
-    for tag, i, j, k, m in SequenceMatcher(None, left, right, autojunk=False).get_opcodes():
+    for tag, i, j, k, m in LineMatcher(left, right).get_opcodes():
         if tag != "equal":
             added += m - k
             removed += j - i
@@ -150,7 +148,7 @@ def relay_worker(root: Path, expected: dict[str, Any], evidence: object) -> None
     keys = evidence.keys() - expected.keys()
     if keys and (
         keys != {"added", "removed"}
-        or not all(type(evidence[k]) is int and 0 <= evidence[k] <= 512 for k in keys)
+        or not all(type(evidence[k]) is int and 0 <= evidence[k] <= _MAX_COUNT_BYTES for k in keys)
     ):
         return
     relay(root, evidence)

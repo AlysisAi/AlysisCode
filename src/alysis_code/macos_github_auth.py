@@ -14,7 +14,7 @@ from pathlib import Path
 
 from .command_text import command_text
 from .config import ConfigError
-from .git_github_auth import REMOTE_VERBS, GithubCredential
+from .git_github_auth import CREDENTIAL_TOO_SLOW, REMOTE_VERBS, GithubCredential
 from .macos_git import literal_git_argv
 
 
@@ -90,7 +90,9 @@ def load_credential(*, workspace_roots: tuple[Path, ...] = ()) -> GithubCredenti
             **command_text(),
             timeout=15,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        raise ConfigError(CREDENTIAL_TOO_SLOW) from None
+    except OSError:
         raise ConfigError("Could not read the saved GitHub CLI login for this operation.") from None
     token = result.stdout.strip()
     if result.returncode or not re.fullmatch(r"[A-Za-z0-9_]{20,256}", token):

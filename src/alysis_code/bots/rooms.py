@@ -36,9 +36,9 @@ from typing import Annotated
 
 from pydantic import Field, StringConstraints, field_validator, model_validator
 
+from ..text_search import _loose_piece
 from .models import MAX_MESSAGE_FILES, Input
 from .store import ACTIVE, ChatScope, Conflict, LimitReached, NotFound, Store, encode, uid
-from .text_search import _loose_piece
 
 MIN_OWLS = 2
 MAX_OWLS = 6

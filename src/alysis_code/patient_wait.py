@@ -7,8 +7,9 @@ step's processes got done instead:
 
 * it goes on for as long as they make progress,
 * it ends when they made none for ``quiet_s`` seconds,
-* it ends when they have used ``quiet_s`` seconds of processor time and are past
-  that much time on the clock, so an endless loop ends as it always did,
+* it ends when they have used ``quiet_s`` seconds of processor time (``busy_s`` for
+  work that may need more) and are past ``quiet_s`` seconds on the clock, so an
+  endless loop ends as it always did,
 * and it ends after ``longest_s`` seconds whatever happens.
 
 Nothing gets less time than a fixed limit of ``quiet_s`` seconds gave it. When the
@@ -37,10 +38,13 @@ _WORKED_PAGE_FAULTS = 256
 class PatientLimit:
     quiet_s: float
     longest_s: float
+    busy_s: float | None = None
 
 
 # One read or one prepared change of a file, run by the fixed worker.
 FILE_WORK = PatientLimit(quiet_s=30, longest_s=300)
+# One Office file turned into pages or worked out by the Office program.
+OFFICE_CONVERSION = PatientLimit(quiet_s=90, longest_s=600)
 
 
 @dataclass(frozen=True)
@@ -111,11 +115,13 @@ class ProgressWatch:
             if self._mark is None or self._moved(self._mark, current):
                 self._mark = current
                 self._quiet = 0.0
+                report_progress()
         if self._quiet >= self.limit.quiet_s:
             return f"it made no progress for {self.limit.quiet_s:g} seconds"
-        if self._watched >= self.limit.quiet_s and self._cpu_used >= self.limit.quiet_s:
+        busy_s = self.limit.quiet_s if self.limit.busy_s is None else self.limit.busy_s
+        if self._watched >= self.limit.quiet_s and self._cpu_used >= busy_s:
             return (
-                f"it did not finish with {self.limit.quiet_s:g} seconds of processor time, "
+                f"it did not finish with {busy_s:g} seconds of processor time, "
                 "which is all one step gets"
             )
         return None
@@ -193,3 +199,24 @@ def stopping_with(check: Callable[[], bool] | None) -> Iterator[None]:
         yield
     finally:
         _stop_check.reset(token)
+
+
+_progress_listener: ContextVar[Callable[[], None] | None] = ContextVar(
+    "patient_progress_listener", default=None
+)
+
+
+def report_progress() -> None:
+    """Tell whoever waits for the whole job that one of its steps got somewhere."""
+    listener = _progress_listener.get()
+    if listener is not None:
+        listener()
+
+
+@contextmanager
+def reporting_progress_to(listener: Callable[[], None]) -> Iterator[None]:
+    token = _progress_listener.set(listener)
+    try:
+        yield
+    finally:
+        _progress_listener.reset(token)

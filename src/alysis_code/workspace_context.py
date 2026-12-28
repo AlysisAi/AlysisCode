@@ -2,18 +2,15 @@ from __future__ import annotations
 
 import os
 import re
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from subprocess import CompletedProcess
 
-from .command_text import command_text
-from .git_safe import build_git_process_env
-from .host_programs import host_program
+from .bounded_capture import ask_git
 
 _HEAD_REF_PREFIX = "ref:"
 _HEADS_PREFIX = "refs/heads/"
 _OID_RE = re.compile(r"^[0-9a-fA-F]{40,64}$")
-_GIT_PROBE_TIMEOUT_S = 2.0
 
 WORKSPACE_KIND_GIT_REPO = "git_repo"
 WORKSPACE_KIND_GIT_REPO_NO_HEAD = "git_repo_no_head"
@@ -118,8 +115,12 @@ def _resolve_git_resolution(
     return _git_resolution_from_root(fs_root)
 
 
+def _ask_git(path: Path, args: list[str]) -> CompletedProcess[str] | None:
+    return ask_git(path, args, text=True)
+
+
 def _git_show_toplevel(path: Path) -> Path | None:
-    cp = _run_git(path, ["rev-parse", "--show-toplevel"])
+    cp = _ask_git(path, ["rev-parse", "--show-toplevel"])
     if cp is None or cp.returncode != 0:
         return None
     value = (cp.stdout or "").strip()
@@ -131,28 +132,17 @@ def _git_show_toplevel(path: Path) -> Path | None:
         return None
 
 
-def _run_git(path: Path, args: list[str]) -> subprocess.CompletedProcess[str] | None:
-    try:
-        return subprocess.run(
-            [host_program("git"), "-C", os.fspath(path), *args],
-            check=False,
-            capture_output=True,
-            **command_text(),
-            env=_git_probe_env(),
-            timeout=_GIT_PROBE_TIMEOUT_S,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-
-
-def _git_probe_env() -> dict[str, str]:
-    return build_git_process_env()
-
-
 def _git_resolution_from_root(workspace_root: Path) -> _GitResolution:
-    current_branch = _git_current_branch(workspace_root)
-    has_head_commit = _git_has_head_commit(workspace_root)
-    if current_branch is None and not has_head_commit:
+    symbolic = _ask_git(workspace_root, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+    commit = None
+    if symbolic is not None:
+        commit = _ask_git(workspace_root, ["rev-parse", "--verify", "HEAD"])
+    current_branch = None
+    if symbolic is not None and symbolic.returncode == 0:
+        current_branch = symbolic.stdout.strip() or None
+    has_head_commit = commit is not None and commit.returncode == 0
+    # Without both answers a repository with commits would pass for an empty one.
+    if commit is None or (current_branch is None and not has_head_commit):
         current_branch, has_head_commit = _filesystem_head_state(workspace_root)
     return _GitResolution(
         workspace_root=workspace_root,
@@ -162,33 +152,24 @@ def _git_resolution_from_root(workspace_root: Path) -> _GitResolution:
     )
 
 
-def _git_current_branch(workspace_root: Path) -> str | None:
-    symbolic = _run_git(workspace_root, ["symbolic-ref", "--quiet", "--short", "HEAD"])
-    if symbolic is not None and symbolic.returncode == 0:
-        branch = (symbolic.stdout or "").strip()
-        if branch:
-            return branch
-
-    cp = _run_git(workspace_root, ["rev-parse", "--abbrev-ref", "HEAD"])
-    if cp is None or cp.returncode != 0:
-        return None
-    branch = (cp.stdout or "").strip()
-    if not branch or branch == "HEAD":
-        return None
-    return branch
-
-
-def _git_has_head_commit(workspace_root: Path) -> bool:
-    cp = _run_git(workspace_root, ["rev-parse", "--verify", "HEAD"])
-    return cp is not None and cp.returncode == 0
-
-
 def _find_git_root_from_filesystem(path: Path) -> Path | None:
     for candidate in (path, *path.parents):
         marker = candidate / ".git"
         if marker.exists() and _is_valid_filesystem_git_root(candidate):
             return candidate
     return None
+
+
+def lies_outside_git(path: Path) -> bool:
+    """Whether nothing at ``path`` or above it could be a repository, not even a damaged one.
+
+    Only names are looked at, so where this isn't certain Git itself has to answer.
+    """
+    return not any(
+        os.path.lexists(folder / ".git")
+        or (os.path.lexists(folder / "HEAD") and os.path.lexists(folder / "objects"))
+        for folder in (path, *path.parents)
+    )
 
 
 def _is_valid_filesystem_git_root(workspace_root: Path) -> bool:

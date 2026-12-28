@@ -100,6 +100,19 @@ def test_outstanding_observed_check_failure_survives_required_checks_and_other_p
     assert "2 observed checks failed" in task_outcome_notice(
         task_outcome_record(exit_code=0, reason="completed", state=state)
     )
+    # A check in which only older failures are left has its own line, with their names. It stays
+    # in the record, and it never hides another check.
+    older = task_outcome_record(
+        exit_code=0, reason="completed", state={**state, "observed_failures_from_before": 1}
+    )
+    assert older["verification_failures"]["observed_count"] == 2
+    assert "One observed check failed" in task_outcome_notice(older)
+    older = task_outcome_record(
+        exit_code=0, reason="completed", state={**state, "observed_failures_from_before": 2}
+    )
+    assert older["verified_success"] is False
+    assert older["problems"] == ["verification_failed"]
+    assert task_outcome_notice(older) == ""
     # Only the execution ledger's successful resolution removes this failure.
     state["unresolved_observed_verification_failures"] = 0
     cleared = task_outcome_record(exit_code=0, reason="completed", state=state)

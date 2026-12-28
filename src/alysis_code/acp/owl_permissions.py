@@ -14,6 +14,7 @@ import unicodedata
 from email.utils import getaddresses
 from typing import Any
 
+from ..approval_scope import SCOPE_EXACT_FILE_SET
 from ..ide.protocol import REDACTED_PRIVATE_KEY, REDACTED_VALUE
 from .owl_consent import consent_key
 from .owl_turn import _public_text
@@ -83,10 +84,20 @@ def permission_label(
     if not isinstance(action, dict) or not isinstance(metadata, dict):
         return None
     if action.get("kind") != "mcp":
-        # The same command or file change, and nothing like it: the key is a hash of the exact step.
+        # The same command, or a change of the same files, and nothing like it: the key is a hash
+        # of the exact step. A change is named by its files, never by the text that goes into them.
         key = consent_key(owl_id, payload)
-        name = _name(payload.get("preview"), "")
-        if not key or not name:
+        if not key:
+            return None
+        named: Any = payload.get("preview")
+        if payload["scope"]["type"] == SCOPE_EXACT_FILE_SET:
+            files = payload["scope"]["files"]
+            if metadata.get("purpose") == "document_with_verification_files":
+                # The other is the folder for its pictures, whose name tells nobody anything.
+                files = [str(metadata.get("source_artifact") or files[0])]
+            named = ", ".join(re.split(r"[\\/]", path)[-1] for path in files)
+        name = _name(named, "")
+        if not name:
             return None
         rule = _asked_by(metadata)
         return {

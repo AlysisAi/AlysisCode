@@ -51,6 +51,7 @@ from alysis_code.sandbox_runner import (
     contained_backend,
 )
 from alysis_code.sandbox_settings import ShellSandboxSettings
+from alysis_code.sandbox_workspace_linux import protected_names
 from alysis_code.surface import ApprovalDecision
 from alysis_code.terminal_manager import TerminalManager
 
@@ -69,9 +70,18 @@ ORDINARY = [
 ]
 GIT_READS = ["git status", "git diff", "git log --oneline -5", "git -C sub status"]
 # The sandbox keeps .git read-only for these, so what they cannot do fails in it.
-GIT_REFUSED_BY_THE_SANDBOX = ["git checkout -b x", "git config a.b c", "git add -A && git commit"]
+GIT_REFUSED_BY_THE_SANDBOX = ["git config a.b c", "git remote add x y", "echo ok && git add -A"]
 # These get a Git directory they can write as a whole.
-GIT_WITH_METADATA = ["git add -A", "git commit -m x", "git init", "git init -b main app"]
+GIT_WITH_METADATA = [
+    "git add -A",
+    "git commit -m x",
+    "git add -A && git commit",
+    "git switch -c x",
+    "git checkout -b x",
+    "git merge λίστα",
+    "git init",
+    "git init -b main app",
+]
 STATED_REMOTE_WRITES = [
     "git push origin main",
     "pytest -q && git push",
@@ -596,6 +606,74 @@ def test_repository_the_person_creates_meanwhile_stays(tmp_path):
     assert (tmp_path / ".git" / "HEAD").exists() and not (tmp_path / ".alysis").exists()
 
 
+def _mounted(root, **options):
+    return _reserved(root, mount_points=lambda folder: sum(protected_names(folder), ()), **options)
+
+
+def test_everything_the_sandbox_mounts_is_taken_for_the_command_only(tmp_path):
+    with _mounted(tmp_path):
+        present = {p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*")}
+        assert {".git", ".claude", ".github/skills", "AGENTS.md", "CLAUDE.md"} <= present
+        with _mounted(tmp_path):
+            pass
+        assert {p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*")} == present
+    assert not list(tmp_path.iterdir())
+
+
+def test_an_engine_that_was_killed_leaves_names_the_next_command_takes_back(tmp_path):
+    with _mounted(tmp_path, ended=False):
+        pass
+    assert (tmp_path / "AGENTS.md").exists()
+    with _mounted(tmp_path):
+        pass
+    assert not list(tmp_path.iterdir())
+
+
+def test_empty_files_and_folders_of_the_person_stay(tmp_path):
+    (tmp_path / "AGENTS.md").touch()
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".github").mkdir()
+    (tmp_path / "CONVENTIONS.md").write_text("Σύντομα.\n", encoding="utf-8")
+    with _mounted(tmp_path):
+        pass
+    assert sorted(p.name for p in tmp_path.rglob("*")) == [
+        ".claude",
+        ".github",
+        "AGENTS.md",
+        "CONVENTIONS.md",
+    ]
+
+
+def test_what_the_person_writes_while_a_command_runs_stays(tmp_path):
+    with _mounted(tmp_path):
+        (tmp_path / "AGENTS.md").rmdir()  # as Git does for a branch that has the file
+        (tmp_path / "AGENTS.md").write_text("Be kind.\n")
+        (tmp_path / "CLAUDE.md").rmdir()
+        (tmp_path / "CLAUDE.md").touch()
+        (tmp_path / ".github" / "workflows").mkdir()
+        (tmp_path / ".claude" / "settings.json").write_text("{}")
+    assert sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*")) == [
+        ".claude",
+        ".claude/settings.json",
+        ".github",
+        ".github/workflows",
+        "AGENTS.md",
+        "CLAUDE.md",
+    ]
+    assert (tmp_path / "AGENTS.md").read_text() == "Be kind.\n"
+
+
+def test_nothing_is_reserved_through_a_link(tmp_path):
+    outside, root = tmp_path / "outside", tmp_path / "project"
+    outside.mkdir()
+    root.mkdir()
+    (root / ".github").symlink_to(outside)
+    (root / "AGENTS.md").symlink_to(outside / "AGENTS.md")
+    with _mounted(root):
+        assert not list(outside.iterdir())
+    assert sorted(p.name for p in root.iterdir()) == [".github", "AGENTS.md"]
+
+
 @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs a normal user")
 def test_name_that_cannot_be_taken_stops_the_command(tmp_path):
     tmp_path.chmod(0o555)
@@ -693,6 +771,42 @@ def test_name_another_program_keeps_locked_does_not_hang_the_command(launched, b
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_command_a_person_approved_can_create_the_repository(launched, backend):
     assert not _protects_git(launched(_runner(backend), "git init").args)
+
+
+@pytest.mark.parametrize("change", [{}, {"network": "on"}])
+@pytest.mark.parametrize("system_path_only", [False, True])
+def test_absent_mount_points_are_reserved_with_more_folders_too(
+    launched, tmp_path, change, system_path_only
+):
+    """bwrap would make them in the project itself, and leave them there."""
+    more = tmp_path / "more"
+    more.mkdir()
+    runner = BwrapShellRunner(additional_workspace_roots=(str(more),), **change)
+    call = launched(runner, system_path_only=system_path_only)
+    assert not list(more.iterdir())
+    mounts = set(zip(call.args, call.args[1:], call.args[2:], strict=False))
+    for name in ("AGENTS.md", ".claude", ".github/skills"):
+        # The reserved folders, not stand-ins for absent names.
+        mine, other = str(launched.root / name), str(more / name)
+        assert {
+            ("--ro-bind", mine, f"/workspace/{name}"),
+            ("--ro-bind", mine, mine),
+            ("--ro-bind", other, other),
+        } <= mounts
+    reported = int(call.args[call.args.index("--info-fd") + 1])
+    assert reported in call.options["pass_fds"]
+    assert ("--seccomp" in call.args) is not bool(change or system_path_only)
+
+
+def test_a_repository_can_be_created_with_more_folders_too(launched, tmp_path):
+    more = tmp_path / "more"
+    more.mkdir()
+    runner = BwrapShellRunner(additional_workspace_roots=(str(more),))
+    args = launched(runner, "git init").args
+    assert "/workspace/.git" not in args and f"{more}/.git" in args
+    (launched.root / ".git").mkdir()
+    (launched.root / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    assert _protects_git(launched(runner, "git init", leaves=[".git"]).args)
 
 
 @pytest.mark.parametrize("change", [{}, {"network": "on"}])
@@ -1088,3 +1202,31 @@ def test_native_socket_of_an_installed_tool_is_hidden(tmp_path, monkeypatch):
 def test_native_kernel_keyring_is_out_of_reach(sandbox):
     done = sandbox.run("python3 attempt.py", python=_KEYRING)
     assert done.stdout.strip() == "nothing", done.stdout + done.stderr
+
+
+@_NATIVE
+@pytest.mark.parametrize("network", ["off", "on"])
+@pytest.mark.parametrize("background", [False, True])
+def test_native_command_with_more_folders_leaves_nothing_behind(
+    tmp_path, monkeypatch, network, background
+):
+    for name in ("ALYSIS_CONFIG_DIR", "ALYSIS_MEMORY_HOME"):
+        monkeypatch.setenv(name, str(tmp_path / name))
+    root, more = tmp_path / "project", tmp_path / "more"
+    root.mkdir()
+    more.mkdir()
+    options = {"network": network, "additional_workspace_roots": (str(more),)}
+    cmd = "echo x > AGENTS.md; mkdir .claude/x .github/skills/x; echo ok > made.txt"
+    if background:
+        started = BwrapBackgroundRunner(**options).start(root=root, cwd=root, cmd=cmd)
+        started.popen.communicate(timeout=30)
+        started.cleanup()
+    else:
+        BwrapShellRunner(**options).run(root=root, cwd=root, cmd=cmd, timeout_s=30)
+    assert [p.name for p in root.iterdir()] == ["made.txt"] and not list(more.iterdir())
+    if not background:
+        for command in ("git init", "git add -A"):
+            done = BwrapShellRunner(**options).run(root=root, cwd=root, cmd=command, timeout_s=30)
+            assert done.returncode == 0, done.stderr
+        listed = subprocess.run(["git", "ls-files"], cwd=root, capture_output=True, text=True)
+        assert listed.stdout.split() == ["made.txt"]

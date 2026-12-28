@@ -14,7 +14,7 @@ from typing import Any
 
 import httpx
 
-from ..cancellation import CooperativeCancellationError
+from ..cancellation import CooperativeCancellationError, note_progress
 from ..error_text import sanitize_error_text_for_output
 from ..execution_deadline import DeadlineExhausted
 from ..mcp.github_policy_json import arguments as github_policy_arguments
@@ -26,6 +26,7 @@ from ..provider_auth import (
 from ..provider_telemetry import ProviderCallTelemetryRecorder
 from ..request_estimation import estimate_provider_payload_tokens
 from ..web_search_adapters import AUTO_WEB_SEARCH_ADAPTER, OPENAI_RESPONSES_ADAPTER
+from .answer_wait import StreamProgress
 from .base import (
     input_token_count_request,
     omitted_reasoning_display_required,
@@ -40,6 +41,7 @@ from .error_metadata import (
     provider_error_code,
     raise_if_web_page,
     stream_error_status,
+    text_with_named_cause,
 )
 from .focused_input_diagnostic import record_stream_diagnostic
 from .http_cancellation import (
@@ -51,6 +53,7 @@ from .http_cancellation import (
 from .metadata import (
     OPENAI_RESPONSES_PROVIDER_METADATA_KEY,
     PROVIDER_METADATA_KEY,
+    REQUEST_CONTEXT_MESSAGE_KEY,
     ProviderRouteIdentity,
     build_provider_route_identity,
     canonicalize_extra_headers,
@@ -81,7 +84,8 @@ from .provider_limits import (
     run_provider_limited_call,
 )
 from .rate_limit_metadata import HARD_QUOTA_CODES, provider_error_detail
-from .request_headers import sendable_headers
+from .request_capture import record_provider_request
+from .request_headers import request_headers_to_send
 from .request_plan import LLMRequestPlan, RequestCachePlan, WireRequestDiagnostics
 from .request_shape import build_request_shape_report
 from .streaming import (
@@ -93,15 +97,16 @@ from .streaming import (
     parse_sse_json_frame,
 )
 from .temperature_compat import documented_temperature_omit_reason
+from .tool_payloads import function_name, non_negative_int
 from .types import (
     AssistantResponsePhase,
     InputTokenCount,
     LLMEmptyResponseError,
     LLMError,
     LLMOutputLimitError,
+    LLMReplyWithheldError,
     LLMResponse,
     LLMStreamInterruptedError,
-    LLMStreamNoProgressError,
     LLMUsage,
     ReasoningOutput,
     ReasoningOutputKind,
@@ -136,7 +141,6 @@ def _callable_accepts_keyword(callable_obj: Callable[..., Any], keyword: str) ->
     )
 
 
-_DEFAULT_ACCEPT_ENCODING = "identity"
 _PROVIDER_RETRY_WALL_CLOCK_CAP_SECONDS = DEFAULT_PROVIDER_RETRY_WALL_CLOCK_CAP_SECONDS
 _OPENAI_RESPONSES_METADATA_KEY = OPENAI_RESPONSES_PROVIDER_METADATA_KEY
 _WEB_SEARCH_MODES_ALLOWING_OPENAI_BUILTIN = frozenset({"auto", "native"})
@@ -178,14 +182,6 @@ def _json_bytes(value: Any) -> bytes:
     return json.dumps(value, ensure_ascii=True, allow_nan=False, separators=(",", ":")).encode(
         "ascii"
     )
-
-
-def _non_negative_int(value: Any) -> int | None:
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError):
-        return None
-    return parsed if parsed >= 0 else None
 
 
 def _clamp_responses_max_output_tokens(value: int) -> int:
@@ -362,13 +358,6 @@ def _without_responses_reasoning_summary(payload: dict[str, Any]) -> bool:
     else:
         payload.pop("reasoning", None)
     return True
-
-
-def _headers_with_default_accept_encoding(headers: dict[str, str]) -> dict[str, str]:
-    request_headers = sendable_headers(headers)
-    if not any(key.lower() == "accept-encoding" for key in request_headers):
-        request_headers["accept-encoding"] = _DEFAULT_ACCEPT_ENCODING
-    return request_headers
 
 
 @dataclass(frozen=True)
@@ -692,9 +681,7 @@ def _responses_continuation_from_messages(
         request_plan_metadata = responses_metadata.get("request_plan")
         if not previous_response_id or not isinstance(request_plan_metadata, dict):
             continue
-        request_message_count = _non_negative_int(
-            request_plan_metadata.get("request_message_count")
-        )
+        request_message_count = non_negative_int(request_plan_metadata.get("request_message_count"))
         request_messages_signature = str(
             request_plan_metadata.get("request_messages_signature") or ""
         ).strip()
@@ -722,6 +709,27 @@ def _responses_previous_response_rejected(err: Exception) -> bool:
         marker in text
         for marker in ("not found", "invalid", "expired", "unknown", "does not exist")
     )
+
+
+def _request_context_as_developer(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Send context meant for one request only as a developer message.
+
+    The Responses API caches a conversation at the end of its latest user message or last tool
+    result, and a later request reads that cache only where the same ending is still there. Context
+    sent after the conversation for this request alone would, as a user message, become that ending,
+    and the next request, which no longer carries it, would find nothing to read and write the whole
+    conversation again. As a developer message it is never the ending, so the cache stays on the
+    conversation itself.
+    """
+
+    return [
+        {**message, "role": "developer"}
+        if isinstance(message, dict)
+        and message.get(REQUEST_CONTEXT_MESSAGE_KEY)
+        and message.get("role") == "user"
+        else message
+        for message in messages
+    ]
 
 
 def _responses_input_from_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -787,6 +795,10 @@ def _responses_input_from_messages(messages: list[dict[str, Any]]) -> list[dict[
     return input_items
 
 
+# One response can hold several messages, such as a remark on the way and then the answer.
+_BETWEEN_MESSAGES = "\n\n"
+
+
 def _assistant_output_parts(data: dict[str, Any]) -> list[dict[str, Any]]:
     output = data.get("output")
     if not isinstance(output, list):
@@ -809,19 +821,21 @@ def _assistant_output_parts(data: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _extract_answer_text(data: dict[str, Any]) -> str:
+    messages: list[str] = []
+    output = data.get("output")
+    for item in output if isinstance(output, list) else []:
+        parts = [
+            part["text"]
+            for part in _assistant_output_parts({"output": [item]})
+            if str(part.get("type") or "") in {"output_text", "text"}
+            and isinstance(part.get("text"), str)
+        ]
+        if any(parts):
+            messages.append("".join(parts))
     output_text = data.get("output_text")
-    if isinstance(output_text, str) and output_text.strip():
+    if len(messages) < 2 and isinstance(output_text, str) and output_text.strip():
         return output_text
-
-    text_parts: list[str] = []
-    for part in _assistant_output_parts(data):
-        part_type = str(part.get("type") or "")
-        if part_type not in {"output_text", "text"}:
-            continue
-        text = part.get("text")
-        if isinstance(text, str):
-            text_parts.append(text)
-    return "".join(text_parts)
+    return _BETWEEN_MESSAGES.join(messages)
 
 
 def _assistant_response_phase(data: dict[str, Any]) -> AssistantResponsePhase | None:
@@ -994,15 +1008,6 @@ def _merge_citation_sources(
     return merged
 
 
-def _function_name_from_tool(tool: dict[str, Any]) -> str:
-    function = tool.get("function")
-    if isinstance(function, dict):
-        return str(function.get("name") or "").strip()
-    if str(tool.get("type") or "") == "function":
-        return str(tool.get("name") or "").strip()
-    return ""
-
-
 def _responses_tool_from_chat_tool(tool: dict[str, Any]) -> dict[str, Any] | None:
     if not isinstance(tool, dict):
         return None
@@ -1042,7 +1047,7 @@ def _responses_tool_from_chat_tool(tool: dict[str, Any]) -> dict[str, Any] | Non
 
 
 def _is_alysis_web_search_function(tool: dict[str, Any]) -> bool:
-    return _function_name_from_tool(tool) == _ALYSIS_WEB_SEARCH_FUNCTION_NAME
+    return function_name(tool) == _ALYSIS_WEB_SEARCH_FUNCTION_NAME
 
 
 def _is_responses_hosted_web_search_tool(tool: dict[str, Any]) -> bool:
@@ -1316,6 +1321,14 @@ def _response_hit_output_limit(data: dict[str, Any]) -> bool:
     )
 
 
+def _incomplete_response_error(response: Any, message: str) -> LLMError:
+    """A response that ended without being complete: filtered by the provider, or broken off."""
+    details = response.get("incomplete_details") if isinstance(response, dict) else None
+    if isinstance(details, dict) and details.get("reason") == "content_filter":
+        return LLMReplyWithheldError(message)
+    return LLMError(message)
+
+
 def _responses_provider_metadata(data: dict[str, Any]) -> dict[str, Any] | None:
     metadata: dict[str, Any] = {}
     response_id = str(data.get("id") or "").strip()
@@ -1561,6 +1574,7 @@ class _OpenAIResponsesStreamAccumulator:
         self.unknown_events: list[dict[str, Any]] = []
         self.event_count = 0
         self.text_delta_seen = False
+        self.text_delta_index: int | None = None
         self.seen_final = False
         self.final_response: dict[str, Any] | None = None
         self.progress_revision = 0
@@ -1584,7 +1598,9 @@ class _OpenAIResponsesStreamAccumulator:
             if isinstance(response, dict) and _response_hit_output_limit(response):
                 self._handle_final_response(data)
                 return
-            raise LLMError(f"OpenAI Responses stream {event_type}: {_stream_error_message(data)}")
+            raise _incomplete_response_error(
+                response, f"OpenAI Responses stream {event_type}: {_stream_error_message(data)}"
+            )
         if event_type == "response.failed":
             raise _responses_stream_error(data, event_type, headers=self.headers)
         if event_type in {"response.created", "response.in_progress", "response.queued"}:
@@ -1821,7 +1837,10 @@ class _OpenAIResponsesStreamAccumulator:
         self.text_delta_seen = True
         self._mark_progress()
         if self.on_text_delta is not None:
+            if self.text_delta_index not in (None, output_index):
+                self.on_text_delta(_BETWEEN_MESSAGES)
             self.on_text_delta(delta)
+        self.text_delta_index = output_index
 
     def _handle_output_text_done(self, data: dict[str, Any]) -> None:
         output_index = _event_output_index(data, event_type="response.output_text.done")
@@ -2291,7 +2310,7 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
                     authorization_kwargs["cancellation_token"] = cancellation_token
                 provider_headers = authorization_headers(url, **authorization_kwargs)
             headers = merge_canonical_headers(headers, provider_headers)
-        return _headers_with_default_accept_encoding(headers)
+        return request_headers_to_send(headers)
 
     @staticmethod
     def _error_from_response(response: httpx.Response) -> ResponsesError:
@@ -2350,13 +2369,17 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
             error_text = json.dumps(data)
         else:
             error_text = error_message or repr(data)
+        detail = provider_error_detail(data)
+        error_text = text_with_named_cause(
+            provider_error_code(detail, status=response.status_code), detail, error_text
+        )
         error = LLMError(
             sanitize_error_text_for_output(f"LLM error {response.status_code}: {error_text}")
         )
         apply_provider_error_metadata(
             error,
             status=response.status_code,
-            detail=provider_error_detail(data),
+            detail=detail,
             headers=response.headers,
         )
         if error.provider_error_code in HARD_QUOTA_CODES:
@@ -2380,7 +2403,9 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
             or self._input_token_count_available is False
         ):
             return None
-        messages = gate_messages_for_provider_route(messages, self.route_identity)
+        messages = gate_messages_for_provider_route(
+            _request_context_as_developer(messages), self.route_identity
+        )
         tool_mapping = _responses_tools(
             tools,
             mode=self.web_search_mode,
@@ -2443,7 +2468,7 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
                     data = response.json()
                 except Exception as exc:  # noqa: BLE001
                     raise LLMError("OpenAI input token count returned non-JSON response") from exc
-                count = _non_negative_int(
+                count = non_negative_int(
                     data.get("input_tokens") if isinstance(data, dict) else None
                 )
                 if count is None:
@@ -2456,6 +2481,7 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
 
         with input_token_count_request():
             return run_provider_limited_call(
+                client=self,
                 call=_send_request,
                 provider_key=self.provider_key,
                 provider_concurrency_caps=self.provider_concurrency_caps,
@@ -2512,7 +2538,9 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
             and (self.prompt_cache_key or self.prompt_cache_retention)
         ):
             plan = plan.with_cache(default_cache)
-        messages = gate_messages_for_provider_route(plan.message_list(), self.route_identity)
+        messages = gate_messages_for_provider_route(
+            _request_context_as_developer(plan.message_list()), self.route_identity
+        )
         tools = plan.tool_list()
         tool_choice = plan.tool_choice
         response_format = plan.response_format
@@ -2822,6 +2850,7 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
         def _transport_payload_bytes() -> bytes:
             # This is the body actually passed to HTTPX, after authentication
             # adaptation and every retry edit. Preparation is not transport entry.
+            record_provider_request(OPENAI_RESPONSES_PROTOCOL, payload, model=self.model)
             return _json_bytes(payload)
 
         def _send_request() -> LLMResponse:
@@ -3066,6 +3095,7 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
         result = stamp_response_for_route(
             telemetry.run(
                 lambda: run_provider_limited_call(
+                    client=self,
                     call=_send_request,
                     provider_key=provider_key,
                     provider_concurrency_caps=self.provider_concurrency_caps,
@@ -3112,8 +3142,7 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
             on_reasoning_delta=on_reasoning_delta,
             headers=response.headers,
         )
-        progress_clock = self._stream_progress_clock
-        last_meaningful_progress = progress_clock()
+        progress = StreamProgress.of(self)
         body_chunks = response.iter_bytes()
 
         def _observed_byte_chunks() -> Iterator[bytes]:
@@ -3126,16 +3155,10 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
                 )
                 if callable(stream_deadline_exhausted) and stream_deadline_exhausted():
                     raise DeadlineExhausted("run deadline and in-flight provider grace elapsed")
-                progress_now = progress_clock()
-                if progress_now - last_meaningful_progress >= self.stream_no_progress_timeout_s:
-                    raise LLMStreamNoProgressError(
-                        "LLM stream produced no meaningful payload within "
-                        f"{self.stream_no_progress_timeout_s:g}s."
-                    )
                 yield chunk
 
         text_chunks = decode_text_chunks(
-            _observed_byte_chunks(),
+            progress.watch(_observed_byte_chunks()),
             encoding=response.encoding or "utf-8",
         )
         lines = WatchedStreamLines(iter_lines_from_text_chunks(text_chunks))
@@ -3153,7 +3176,8 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
                 record_stream_diagnostic(response, raw_event, event_count=accumulator.event_count)
             accumulator.handle(frame, raw_event)
             if accumulator.progress_revision != progress_revision:
-                last_meaningful_progress = progress_clock()
+                progress.note()
+                note_progress(cancellation_token)
             if (
                 accumulator.seen_final
                 and event_type in {"response.completed", "response.done", "response.incomplete"}
@@ -3191,14 +3215,16 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
 
         output_limit_reached = _response_hit_output_limit(data)
         if data.get("status") in {"failed", "incomplete"} and not output_limit_reached:
-            raise LLMError(f"OpenAI Responses: {_stream_error_message({'response': data})}")
+            raise _incomplete_response_error(
+                data, f"OpenAI Responses: {_stream_error_message({'response': data})}"
+            )
         content = _extract_answer_text(data)
         tool_calls = [] if output_limit_reached else _parse_response_tool_calls(data)
         reasoning = _responses_reasoning_outputs(data)
         if not content and not tool_calls:
             refusal = _extract_refusal(data)
             if refusal:
-                raise LLMError(f"OpenAI Responses refusal: {refusal}")
+                raise LLMReplyWithheldError(f"OpenAI Responses refusal: {refusal}")
             if not _has_responses_reasoning_output(data):
                 status = str(data.get("status") or "").strip()
                 # A completed response with no output is a valid provider result,
@@ -3297,6 +3323,7 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
                 return response
 
             return run_provider_limited_call(
+                client=self,
                 call=_send_request,
                 provider_key=provider_key,
                 provider_concurrency_caps=self.provider_concurrency_caps,

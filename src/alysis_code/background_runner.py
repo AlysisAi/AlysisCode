@@ -5,6 +5,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,7 +15,7 @@ from .command_text import use_utf8_console
 from .config import AppConfig, ConfigError
 from .macos_process_tree import MacProcessTree
 from .macos_sandbox_owner import MacSandboxOwner
-from .process_basics import apply_non_interactive_defaults
+from .process_basics import apply_command_defaults
 from .sandbox_runner import (
     _SENSITIVE_ENV_KEYS,
     _build_bwrap_argv,
@@ -30,6 +31,10 @@ from .sandbox_runner import (
 from .sandbox_settings import ShellSandboxSettings, resolve_shell_sandbox_settings
 
 BackgroundTerminationMode = Literal["process_group", "direct"]
+
+# Linux ends a --die-with-parent sandbox with the thread that started it, not with the process. A
+# turn's thread ends with the reply, so programs that go on after it are started from this one.
+_sandbox_starter = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sandbox-starter")
 
 
 @dataclass(frozen=True)
@@ -68,7 +73,7 @@ def _apply_env_overrides(
     # Defaults first so an explicit override still wins. Shared by the
     # background runners and the durable-service manager, so this covers every
     # non-foreground spawn in one place.
-    merged = apply_non_interactive_defaults(env)
+    merged = apply_command_defaults(env)
     for key, value in (env_overrides or {}).items():
         if key.upper() in blocked:
             continue
@@ -315,22 +320,21 @@ class BwrapBackgroundRunner:
         root_abs = root.resolve()
         check_preparation = _preparation_check(cmd, 30, time.monotonic() + 30, None)
         with ExitStack() as lifetime:
-            confinement = None
-            if bwrap_scope_is_closed(
-                network=self.network,
-                clear_env=self.clear_env,
-                protect_repo_meta=self.protect_repo_meta,
-                profile=self.profile,
-            ):
-                confinement = lifetime.enter_context(
-                    bwrap_confinement(
-                        root_abs,
-                        cmd,
-                        additional_workspace_roots=self.additional_workspace_roots,
-                        filesystem_access=self.filesystem_access,
-                        check_preparation=check_preparation,
-                    )
+            confinement = lifetime.enter_context(
+                bwrap_confinement(
+                    root_abs,
+                    cmd,
+                    closed=bwrap_scope_is_closed(
+                        network=self.network,
+                        clear_env=self.clear_env,
+                        protect_repo_meta=self.protect_repo_meta,
+                        profile=self.profile,
+                    ),
+                    additional_workspace_roots=self.additional_workspace_roots,
+                    filesystem_access=self.filesystem_access,
+                    check_preparation=check_preparation,
                 )
+            )
             argv, run_env = _build_bwrap_argv(
                 root=root_abs,
                 cwd=cwd,
@@ -344,7 +348,8 @@ class BwrapBackgroundRunner:
                 check_preparation=check_preparation,
                 confinement=confinement.launch if confinement is not None else None,
             )
-            popen = subprocess.Popen(
+            popen = _sandbox_starter.submit(
+                subprocess.Popen,
                 argv,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
@@ -353,8 +358,8 @@ class BwrapBackgroundRunner:
                 env=_apply_env_overrides(run_env, env_overrides),
                 bufsize=0,
                 start_new_session=True,
-                **({"pass_fds": confinement.launch} if confinement is not None else {}),
-            )
+                **({"pass_fds": confinement.inherited} if confinement is not None else {}),
+            ).result()
             # This process holds the limits until the command has ended. If it is
             # killed first, the sandbox goes with it (--die-with-parent).
             cleanup = lifetime.pop_all().close if confinement is not None else _noop_cleanup

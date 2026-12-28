@@ -33,6 +33,7 @@ from pathlib import Path
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from ..atomic_io import replace_file
 from ..bots import diagnostics
 from ..bots.files import MAX_FILE_BYTES
 from ..bots.object_storage import ObjectStorageError
@@ -178,7 +179,7 @@ class OwlBrowserStorage:
                         stream.write(sealed)
                         stream.flush()
                         os.fsync(stream.fileno())
-                    os.replace(partial, path)
+                    replace_file(partial, path)
                 finally:
                     partial.unlink(missing_ok=True)
             except OSError as exc:

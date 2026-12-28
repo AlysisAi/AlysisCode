@@ -7,17 +7,15 @@ with new text in the shapes the caller names.
 
 from __future__ import annotations
 
-import posixpath
 import re
 from copy import deepcopy
 
 from lxml import etree
 
+from .package_parts import CT, REL, R, rels_name, target_part, xml_bytes
+
 P = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
 A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
-R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
-REL = "{http://schemas.openxmlformats.org/package/2006/relationships}"
-CT = "{http://schemas.openxmlformats.org/package/2006/content-types}"
 P14 = "{http://schemas.microsoft.com/office/powerpoint/2010/main}"
 _REL_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
 SLIDE_TYPE = "application/vnd.openxmlformats-officedocument.presentationml.slide+xml"
@@ -37,6 +35,7 @@ GUIDE = {
                     {"shape_id": 3, "text": ["First point", "Second point"]},
                 ],
                 "remove_shapes": [5],
+                "speaker_notes": "What to say on the new slide",
             }
         },
         {"remove_slide": 4},
@@ -49,7 +48,8 @@ GUIDE = {
     "kept_texts. Charts, "
     "videos and embedded files can't be copied: remove such shapes from the copy. A copied "
     "table keeps its cells until you edit them in a next revision. Slide numbers are always those of the inspected "
-    "file; after 0 means first. Speaker notes and animations are not copied.",
+    "file; after 0 means first. Animations and speaker notes are not copied; speaker_notes gives "
+    "the new slide notes of its own.",
 }
 
 
@@ -60,23 +60,6 @@ def _xml(data: bytes):
     if root.getroottree().docinfo.doctype:
         raise ValueError("Presentation XML document type declarations are unsupported")
     return root
-
-
-def _bytes(root) -> bytes:
-    return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
-
-
-def _rels_name(part: str) -> str:
-    folder, name = posixpath.split(part)
-    return f"{folder}/_rels/{name}.rels"
-
-
-def _target(part: str, target: str) -> str:
-    return posixpath.normpath(
-        target.lstrip("/")
-        if target.startswith("/")
-        else posixpath.join(posixpath.dirname(part), target)
-    )
 
 
 def _integer(value, label: str, low: int, high: int) -> int:
@@ -105,12 +88,12 @@ class Deck:
             for rel in _xml(parts["_rels/.rels"])
             if str(rel.get("Type")).endswith("/officeDocument")
         )
-        self.main = _target("x", office.get("Target"))
+        self.main = target_part("x", office.get("Target"))
         self.presentation = _xml(parts[self.main])
-        self.rels = _xml(parts[_rels_name(self.main)])
+        self.rels = _xml(parts[rels_name(self.main)])
         self.types = _xml(parts["[Content_Types].xml"])
         self.ids = self.presentation.find(P + "sldIdLst")
-        targets = {rel.get("Id"): _target(self.main, rel.get("Target")) for rel in self.rels}
+        targets = {rel.get("Id"): target_part(self.main, rel.get("Target")) for rel in self.rels}
         self.entries = list(self.ids)
         self.members = [targets[entry.get(R + "id")] for entry in self.entries]
         # What removed slides used. The parts nothing else uses go with them.
@@ -119,7 +102,9 @@ class Deck:
 
     # -- new slide -----------------------------------------------------------------------------
     def add(self, spec: dict, slide_xml: bytes) -> dict:
-        _fields(spec, {"after"}, {"copy_of", "texts", "remove_shapes"}, "add_slide")
+        _fields(
+            spec, {"after"}, {"copy_of", "texts", "remove_shapes", "speaker_notes"}, "add_slide"
+        )
         count = len(self.entries)
         after = _integer(spec["after"], "after", 0, count)
         source = _integer(spec.get("copy_of", after or 1), "copy_of", 1, count)
@@ -172,8 +157,8 @@ class Deck:
             default=0,
         )
         new = f"ppt/slides/slide{number}.xml"
-        self.parts[_rels_name(new)] = self._copied_rels(member, new, slide)
-        self.parts[new] = _bytes(slide)
+        self.parts[rels_name(new)] = self._copied_rels(member, new, slide)
+        self.parts[new] = xml_bytes(slide)
         etree.SubElement(self.types, CT + "Override", PartName="/" + new, ContentType=SLIDE_TYPE)
         used = {rel.get("Id") for rel in self.rels}
         rel_id = next(f"rId{i}" for i in range(1, len(used) + 2) if f"rId{i}" not in used)
@@ -232,7 +217,7 @@ class Deck:
             for key, value in element.items()
             if key[: len(R)] == R
         }
-        old = self.parts.get(_rels_name(member))
+        old = self.parts.get(rels_name(member))
         root = etree.Element(REL + "Relationships", nsmap={None: REL[1:-1]})
         for rel in _xml(old) if old else ():
             kind = rel.get("Type")
@@ -245,8 +230,8 @@ class Deck:
                 )
             copied = etree.SubElement(root, REL + "Relationship", dict(rel.attrib))
             if rel.get("TargetMode") != "External":
-                copied.set("Target", "/" + _target(member, rel.get("Target")))
-        return _bytes(root)
+                copied.set("Target", "/" + target_part(member, rel.get("Target")))
+        return xml_bytes(root)
 
     # -- order ---------------------------------------------------------------------------------
     def _place(self, entry, after: int) -> None:
@@ -297,9 +282,9 @@ class Deck:
             if part in found or part not in self.parts:
                 continue
             found.add(part)
-            relations = self.parts.get(_rels_name(part))
+            relations = self.parts.get(rels_name(part))
             waiting += [
-                _target(part, rel.get("Target"))
+                target_part(part, rel.get("Target"))
                 for rel in (_xml(relations) if relations else ())
                 if rel.get("TargetMode") != "External"
             ]
@@ -309,15 +294,15 @@ class Deck:
         """The deck's view settings remember which slides are folded up in the outline. That is
         no link from a slide, so it goes with the slide it is about."""
         for view in [rel for rel in self.rels if str(rel.get("Type")).endswith("/viewProps")]:
-            part = _target(self.main, view.get("Target"))
-            if part not in self.parts or _rels_name(part) not in self.parts:
+            part = target_part(self.main, view.get("Target"))
+            if part not in self.parts or rels_name(part) not in self.parts:
                 continue
-            settings, relations = _xml(self.parts[part]), _xml(self.parts[_rels_name(part)])
+            settings, relations = _xml(self.parts[part]), _xml(self.parts[rels_name(part)])
             gone = [
                 rel
                 for rel in relations
                 if rel.get("TargetMode") != "External"
-                and _target(part, rel.get("Target")) in self.removed
+                and target_part(part, rel.get("Target")) in self.removed
             ]
             if not gone:
                 continue
@@ -327,15 +312,15 @@ class Deck:
                     item.getparent().remove(item)
             for rel in gone:
                 relations.remove(rel)
-            self.parts[part] = _bytes(settings)
-            self.parts[_rels_name(part)] = _bytes(relations)
+            self.parts[part] = xml_bytes(settings)
+            self.parts[rels_name(part)] = xml_bytes(relations)
 
     def _drop_orphans(self) -> None:
         """Nothing of a removed slide stays in the file: not its notes, and not the data behind
         its charts or an embedded file, which nobody opening the deck could see is still there."""
         self._close_in_outline()
         roots = [
-            _target("x", rel.get("Target"))
+            target_part("x", rel.get("Target"))
             for rel in _xml(self.parts["_rels/.rels"])
             if rel.get("TargetMode") != "External"
         ]
@@ -345,7 +330,7 @@ class Deck:
         gone = self.orphans - still_used
         for part in gone:
             del self.parts[part]
-            self.parts.pop(_rels_name(part), None)
+            self.parts.pop(rels_name(part), None)
         for override in self.types.findall(CT + "Override"):
             if str(override.get("PartName")).lstrip("/") in gone:
                 self.types.remove(override)
@@ -357,10 +342,10 @@ class Deck:
         self._sections()
         for entry in self.ids:
             entry.attrib.pop("placed", None)
-        self.parts[self.main] = _bytes(self.presentation)
-        self.parts[_rels_name(self.main)] = _bytes(self.rels)
+        self.parts[self.main] = xml_bytes(self.presentation)
+        self.parts[rels_name(self.main)] = xml_bytes(self.rels)
         self._drop_orphans()
-        self.parts["[Content_Types].xml"] = _bytes(self.types)
+        self.parts["[Content_Types].xml"] = xml_bytes(self.types)
 
     def _sections(self) -> None:
         """Keep the deck's sections in step: each slide belongs to exactly one, in slide order.

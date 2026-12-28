@@ -32,7 +32,6 @@ from .subagents import (
 
 # One frontmatter line each: the engine's frontmatter reader takes `key: value` lines.
 _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+\-]{0,199}$")
-_OVERRIDE_KEYS = ("model", "profile")
 
 
 def _resolved_choice(

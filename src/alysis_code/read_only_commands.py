@@ -623,10 +623,21 @@ def _no_positionals(arguments: list[str], dialect: ShellDialect) -> bool:
     return not _positionals(arguments)
 
 
+def _pip_option_writes(option: str) -> bool:
+    """``--log``, also spelled ``--log-file`` and ``--local-log``, writes a file. pip accepts any
+    unique abbreviation of them too (``--loca``). ``--local`` itself only narrows a list."""
+    name = option.split("=", 1)[0]
+    return (
+        name.startswith("--")
+        and len(name) > 2
+        and name != "--local"
+        and any(full.startswith(name) for full in ("--log-file", "--local-log"))
+    )
+
+
 def _pip(arguments: list[str], dialect: ShellDialect) -> bool:
-    # --log, also spelled --log-file and --local-log, writes a file.
     return _first_argument_in({"list", "show", "freeze"})(arguments, dialect) and not any(
-        a.startswith(("--log", "--local-")) for a in arguments
+        _pip_option_writes(a) for a in arguments
     )
 
 
@@ -846,13 +857,13 @@ def _git_folder_may_be_a_store(value: Sequence[str]) -> bool:
 def _git_option_writes(option: str) -> bool:
     """Options that make an inspecting Git command write a file or start a program.
 
-    Git accepts any unique abbreviation of a long option and lets short options
-    be combined, so ``--open-files-in-pa=cat`` and ``-lOcat`` name the same
-    things as the full spellings.
+    Git accepts any unique abbreviation of a long option, down to one letter, and
+    lets short options be combined, so ``--open-files-in-pa=cat``, ``--u=cat`` and
+    ``-lOcat`` name the same things as the full spellings.
     """
     name = option.split("=", 1)[0]
     if name.startswith("--"):
-        return len(name) > 3 and any(
+        return len(name) > 2 and any(
             name.startswith(full) or full.startswith(name)
             for full in _GIT_WRITING_OPTION_PREFIXES
             if full.startswith("--")
@@ -866,7 +877,7 @@ def _git_names(option: str, known: frozenset[str]) -> bool:
     name = option.split("=", 1)[0]
     if name.startswith("--"):
         return name in known or (
-            len(name) > 3 and any(full.startswith(name) for full in known if full.startswith("--"))
+            len(name) > 2 and any(full.startswith(name) for full in known if full.startswith("--"))
         )
     return name.startswith("-") and any(f"-{letter}" in known for letter in name[1:])
 

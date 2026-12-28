@@ -30,13 +30,13 @@ from alysis_code.bots.proposals import ActionDecision, ActionProposal, ProposalS
 from alysis_code.bots.runtime import TASK_STATE_HEADING, BotRuntime
 from alysis_code.bots.store import Store
 from alysis_code.llm.types import LLMResponse, LLMUsage, ToolCall
-from alysis_code.memory_evidence import GUIDANCE, RECEIPT_ID_KEY, response_key
+from alysis_code.memory_evidence import APP_NOTE, GUIDANCE, RECEIPT_ID_KEY, response_key
 
 WIRE_KEYS = ("role", "content", "tool_calls", "tool_call_id", "name")
 CLOSING_NOTES = (
-    "Historical receipt coverage",
-    "Historical memory inputs for responses no longer present",
-    "Current memory observation",
+    APP_NOTE + "Historical receipt coverage",
+    APP_NOTE + "Historical memory inputs for responses no longer present",
+    APP_NOTE + "Current memory observation",
 )
 
 
@@ -370,7 +370,7 @@ def test_the_task_being_worked_on_has_room_for_a_receipt_of_its_own(bot_chat):
         ]
         assert [receipt["turn_id"] for receipt in own] == [task["id"]]
         assert not any(
-            str(m.get("content")).startswith("Historical memory inputs for responses")
+            str(m.get("content")).startswith(APP_NOTE + "Historical memory inputs for responses")
             for request in requests[1:]
             for m in request
         )

@@ -6,7 +6,9 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -15,9 +17,14 @@ import pytest
 from alysis_code.ide import change_ledger as change_ledger_module
 from alysis_code.ide.change_ledger import (
     ChangeLedger,
+    ChangeLedgerBusyError,
     ChangeLedgerError,
+    Checkpoint,
+    LeftOut,
     StaleWorkspaceError,
+    TurnFiles,
 )
+from alysis_code.patient_wait import PatientLimit, PatientTimeout
 
 
 def _ledger(workspace: Path, storage: Path, **kwargs: object) -> ChangeLedger:
@@ -76,10 +83,140 @@ def test_missing_git_has_a_safe_checkpoint_error(
     def missing_git(*args: object, **kwargs: object) -> None:
         raise FileNotFoundError("private command path must not be displayed")
 
-    monkeypatch.setattr(change_ledger_module.subprocess, "run", missing_git)
+    monkeypatch.setattr(subprocess, "Popen", missing_git)
     with pytest.raises(ChangeLedgerError, match="Install Git") as error:
         _ledger(workspace, tmp_path / "checkpoints")
     assert "private command path" not in str(error.value)
+    assert change_ledger_module.checkpoint_storage_exists(workspace) is False
+
+
+def _half_made_store(git_dir: Path) -> None:
+    git_dir.mkdir(parents=True)
+    (git_dir / "refs").mkdir()
+    (git_dir / "HEAD.lock").write_text("ref: refs/hea", encoding="utf-8")
+    (git_dir / "config.lock").write_text("", encoding="utf-8")
+
+
+def test_a_storage_setup_that_was_ended_halfway_is_finished_by_the_next_chat(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "app.py").write_text("one\n", encoding="utf-8")
+    storage = tmp_path / "external"
+    _half_made_store(
+        change_ledger_module._checkpoint_storage_directory(workspace, storage) / "objects.git"
+    )
+
+    ledger = _ledger(workspace, storage)
+
+    assert ledger.ensure_baseline("session-1").changes
+
+
+@pytest.mark.parametrize("kept", ["objects", "database"])
+def test_an_unreadable_storage_that_holds_restore_points_is_never_made_again(
+    tmp_path: Path, kept: str
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "app.py").write_text("one\n", encoding="utf-8")
+    storage = tmp_path / "external"
+    ledger = _ledger(workspace, storage)
+    baseline = ledger.ensure_baseline("session-1")
+    head = (ledger.git_dir / "HEAD").read_bytes()
+    (ledger.git_dir / "HEAD").unlink()
+    if kept == "objects":
+        ledger.database_path.unlink()
+    else:
+        ledger.git_dir.rename(tmp_path / "away.git")
+    before = sorted(ledger.storage_dir.rglob("objects.git/**/*"))
+
+    with pytest.raises(ChangeLedgerError, match="left as they are"):
+        _ledger(workspace, storage)
+
+    assert sorted(ledger.storage_dir.rglob("objects.git/**/*")) == before
+    if kept == "database":
+        (tmp_path / "away.git").rename(ledger.git_dir)
+        (ledger.git_dir / "HEAD").write_bytes(head)
+        assert _ledger(workspace, storage).head("session-1") == baseline
+
+
+@pytest.mark.parametrize("ended", ["read-tree", "add"])
+def test_a_git_that_was_ended_for_being_slow_does_not_stop_later_restore_points(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ended: str
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "app.py"
+    target.write_text("before\n", encoding="utf-8")
+    storage = tmp_path / "external"
+    ledger = _ledger(workspace, storage)
+    ledger.ensure_baseline("session-1")
+    target.write_text("after\n", encoding="utf-8")
+    run = change_ledger_module.run_patiently
+
+    def stuck(args: list[str], **kwargs: Any) -> Any:
+        if ended in args:
+            # What Git leaves behind when it is ended while it writes the index.
+            Path(kwargs["env"]["GIT_INDEX_FILE"] + ".lock").write_bytes(b"")
+            raise PatientTimeout(args, 120, "it made no progress for 120 seconds")
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(change_ledger_module, "run_patiently", stuck)
+    with pytest.raises(ChangeLedgerBusyError, match="busy") as error:
+        ledger.capture("session-1", turn_id="turn-1", paths=("app.py",))
+    assert "Install Git" not in str(error.value)
+    monkeypatch.setattr(change_ledger_module, "run_patiently", run)
+
+    turn = _ledger(workspace, storage).capture("session-1", turn_id="turn-2", paths=("app.py",))
+    ledger.revert("session-1", turn.checkpoint_id)
+    assert target.read_text(encoding="utf-8") == "before\n"
+
+
+def test_a_slow_git_that_gets_somewhere_is_waited_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    limits: list[PatientLimit] = []
+    run = change_ledger_module.run_patiently
+
+    def watched(args: list[str], *, limit: PatientLimit, **kwargs: Any) -> Any:
+        limits.append(limit)
+        return run(args, limit=limit, **kwargs)
+
+    monkeypatch.setattr(change_ledger_module, "run_patiently", watched)
+    limit = PatientLimit(quiet_s=60, longest_s=900)
+    _ledger(workspace, tmp_path / "external", git_limit=limit).ensure_baseline("session-1")
+    assert set(limits) == {limit}
+
+
+def test_index_folders_are_removed_only_once_their_engine_is_gone(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    storage = tmp_path / "external"
+    ledger = _ledger(workspace, storage)
+    ended = subprocess.Popen([sys.executable, "-c", ""])
+    ended.wait()
+    long_ago = change_ledger_module.time.time() - 7 * 24 * 60 * 60
+    folders = {}
+    for name, age in (
+        (f"{ended.pid}-old", long_ago),
+        (f"{ended.pid}-new", None),
+        (f"{os.getpid()}-old", long_ago),
+    ):
+        folders[name] = ledger.index_dir / name
+        folders[name].mkdir()
+        (folders[name] / "index").write_bytes(b"")
+        if age is not None:
+            os.utime(folders[name], (age, age))
+
+    _ledger(workspace, storage).ensure_baseline("session-1")
+
+    assert {path.name for path in ledger.index_dir.iterdir() if path.is_dir()} == {
+        f"{ended.pid}-new",
+        f"{os.getpid()}-old",
+    }
 
 
 @pytest.mark.parametrize("object_format", ["sha1", "sha256"])
@@ -1097,6 +1234,7 @@ def test_a_repository_inside_the_project_does_not_stop_checkpoints(
     assert [change.path for change in turn.changes] == ["sample.txt"]
     # The part Undo cannot bring back is named, not passed over in silence.
     assert "υλικό/資料/" in turn.non_revertible_paths
+    assert ledger.files_left_out(turn) == LeftOut(repositories=["υλικό/資料"])
     ledger.revert("nested", turn.checkpoint_id)
     assert file.read_text(encoding="utf-8") == "before"
     assert nested.read_text(encoding="utf-8") == "inner after"
@@ -1109,7 +1247,7 @@ def test_two_chats_that_start_a_projects_store_at_once_both_get_it(
     workspace.mkdir()
     (workspace / "notes.md").write_text("one\n", encoding="utf-8")
     half_made, second_ended = threading.Event(), threading.Event()
-    run = subprocess.run
+    run = change_ledger_module.run_patiently
 
     def slow_init(command, *args, **kwargs):
         if "init" in command and not half_made.is_set():
@@ -1119,7 +1257,7 @@ def test_two_chats_that_start_a_projects_store_at_once_both_get_it(
             second_ended.wait(1.0)
         return run(command, *args, **kwargs)
 
-    monkeypatch.setattr(change_ledger_module.subprocess, "run", slow_init)
+    monkeypatch.setattr(change_ledger_module, "run_patiently", slow_init)
     failures: list[BaseException] = []
 
     def first_change(session: str) -> None:
@@ -1145,18 +1283,18 @@ def test_a_new_store_is_filled_by_one_engine_at_a_time(
     held: list[bool] = [False]
     written: dict[str, bool] = {}
     acquire, release = (
-        change_ledger_module._acquire_file_lock,
-        change_ledger_module._release_file_lock,
+        change_ledger_module.acquire_file_lock,
+        change_ledger_module.release_file_lock,
     )
     write = change_ledger_module._atomic_write
     monkeypatch.setattr(
         change_ledger_module,
-        "_acquire_file_lock",
+        "acquire_file_lock",
         lambda handle: (acquire(handle), held.__setitem__(0, True)),
     )
     monkeypatch.setattr(
         change_ledger_module,
-        "_release_file_lock",
+        "release_file_lock",
         lambda handle: (held.__setitem__(0, False), release(handle)),
     )
     monkeypatch.setattr(
@@ -1172,3 +1310,691 @@ def test_a_new_store_is_filled_by_one_engine_at_a_time(
     _ledger(workspace, tmp_path / "external")
 
     assert written == {"exclude": True, "attributes": True}
+
+
+def _two_chats(tmp_path: Path) -> tuple[Path, ChangeLedger, ChangeLedger]:
+    """A project where the second chat changed ``app.py`` and the first has not started."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "app.py"
+    target.write_bytes(b"before\n")
+    first = _ledger(workspace, tmp_path / "external")
+    second = _ledger(workspace, tmp_path / "external")
+    second.ensure_baseline("second")
+    target.write_bytes(b"after\n")
+    return target, first, second
+
+
+def _once_before(
+    monkeypatch: pytest.MonkeyPatch, ledger: ChangeLedger, command: str, action: Any
+) -> list[str]:
+    """Run ``action`` before the ledger's first ``command``; every such command is listed."""
+    original = ledger._git
+    seen: list[str] = []
+
+    def git(args: list[str], **kwargs: Any) -> Any:
+        if args[0] == command:
+            seen.append(command)
+            if len(seen) == 1:
+                action()
+        return original(args, **kwargs)
+
+    monkeypatch.setattr(ledger, "_git", git)
+    return seen
+
+
+def _saved_text(ledger: ChangeLedger, checkpoint: Any, path: str) -> str:
+    return ledger._git(["show", f"{checkpoint.commit_oid}:{path}"], check=True).stdout.decode()
+
+
+def test_a_chat_that_reads_the_project_does_not_hold_up_the_other_chats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _target, first, second = _two_chats(tmp_path)
+    monkeypatch.setattr(change_ledger_module, "_BUSY_TIMEOUT_SECONDS", 0.05)
+    turns: list[Any] = []
+
+    _once_before(
+        monkeypatch,
+        first,
+        "add",
+        lambda: turns.append(second.capture("second", turn_id="turn-1", paths=("app.py",))),
+    )
+    baseline = first.ensure_baseline("first")
+
+    assert [change.path for change in turns[0].changes] == ["app.py"]
+    assert first.head("first") == baseline
+    assert second.head("second") == turns[0]
+
+
+def test_an_undo_while_the_project_is_read_is_part_of_the_restore_point(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, first, second = _two_chats(tmp_path)
+    turn = second.capture("second", turn_id="turn-1", paths=("app.py",))
+
+    adds = _once_before(
+        monkeypatch, first, "write-tree", lambda: second.revert("second", turn.checkpoint_id)
+    )
+    baseline = first.ensure_baseline("first")
+
+    assert target.read_text(encoding="utf-8") == "before\n"
+    assert _saved_text(first, baseline, "app.py") == "before\n"
+    assert len(adds) == 2
+
+
+@pytest.mark.parametrize("command", ["ls-files", "add"])
+def test_an_undo_that_was_cut_off_leaves_no_gap_in_another_chats_restore_point(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    target, first, second = _two_chats(tmp_path)
+    turn = second.capture("second", turn_id="turn-1", paths=("app.py",))
+
+    class EngineEnded(BaseException):
+        pass
+
+    def end_engine(*args: object, **kwargs: object) -> None:
+        raise EngineEnded
+
+    def cut_off_undo() -> None:
+        monkeypatch.setattr(second, "_install_tree_entry_no_replace", end_engine)
+        with pytest.raises(EngineEnded):
+            second.revert("second", turn.checkpoint_id)
+        assert not target.exists()
+
+    _once_before(monkeypatch, first, command, cut_off_undo)
+    baseline = first.ensure_baseline("first")
+
+    assert target.read_text(encoding="utf-8") == "after\n"
+    assert _saved_text(first, baseline, "app.py") == "after\n"
+
+
+def test_two_engines_that_prepare_the_same_chat_share_one_restore_point(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _target, first, second = _two_chats(tmp_path)
+    other: list[Any] = []
+
+    _once_before(
+        monkeypatch, first, "write-tree", lambda: other.append(second.ensure_baseline("first"))
+    )
+
+    assert first.ensure_baseline("first") == other[0]
+    assert len(first.list("first")) == 1
+
+
+def test_a_database_that_another_engine_holds_is_reported_as_busy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _target, first, _second = _two_chats(tmp_path)
+    monkeypatch.setattr(change_ledger_module, "_BUSY_TIMEOUT_SECONDS", 0.05)
+    holder = sqlite3.connect(first.database_path)
+    try:
+        holder.execute("BEGIN IMMEDIATE")
+        with pytest.raises(ChangeLedgerBusyError, match="Try again"):
+            first.ensure_baseline("first")
+    finally:
+        holder.close()
+    assert first.ensure_baseline("first").kind == "baseline"
+
+
+def test_a_broken_database_is_a_checkpoint_error(tmp_path: Path) -> None:
+    _target, first, _second = _two_chats(tmp_path)
+    for path in first.storage_dir.glob("ledger.sqlite3*"):
+        path.write_bytes(b"not a database" * 100)
+    with pytest.raises(ChangeLedgerError, match="unavailable"):
+        first.head("second")
+
+
+@pytest.mark.parametrize("action", ["revert", "redo"])
+def test_an_undo_that_ends_before_its_database_entry_is_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    target, _first, second = _two_chats(tmp_path)
+    turn = second.capture("second", turn_id="turn-1", paths=("app.py",))
+    if action == "redo":
+        second.revert("second", turn.checkpoint_id)
+    finish = second._finish_restore_locked
+
+    def end_engine(db: Any) -> None:
+        finish(db)
+        raise RuntimeError("the engine ended")
+
+    monkeypatch.setattr(second, "_finish_restore_locked", end_engine)
+    with pytest.raises(RuntimeError, match="ended"):
+        second.revert("second", turn.checkpoint_id) if action == "revert" else second.redo("second")
+    monkeypatch.undo()
+
+    restarted = _ledger(target.parent, tmp_path / "external")
+
+    assert restarted.head("second").kind == action
+    assert target.read_text(encoding="utf-8") == ("before\n" if action == "revert" else "after\n")
+    if action == "revert":
+        restarted.redo("second")
+        assert target.read_text(encoding="utf-8") == "after\n"
+
+
+def _alysis_step(
+    ledger: ChangeLedger, turn: TurnFiles, paths: tuple[str, ...], change: Callable[[], object]
+) -> None:
+    ledger.save_outside_changes("chat", turn)
+    change()
+    ledger.note_left("chat", turn, paths)
+
+
+def _undo(ledger: ChangeLedger, turn: TurnFiles) -> Checkpoint:
+    checkpoint = ledger.capture_turn("chat", turn, turn_id="turn")
+    assert checkpoint is not None
+    ledger.revert("chat", checkpoint.checkpoint_id)
+    return checkpoint
+
+
+@pytest.mark.parametrize("git", [True, False])
+def test_an_undo_keeps_what_the_person_changed_between_two_messages(
+    tmp_path: Path, git: bool
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    if git:
+        subprocess.run(["git", "init", "-q"], cwd=workspace, check=True)
+    notes = workspace / "σημειώσεις.txt"
+    notes.write_text("one\ntwo\n", encoding="utf-8")
+    ledger = _ledger(workspace, tmp_path / "external")
+    ledger.ensure_baseline("chat")
+
+    notes.write_text("one\ntwo\nmine\n", encoding="utf-8")
+    own = workspace / "own.txt"
+    own.write_text("own\n", encoding="utf-8")
+    turn = TurnFiles()
+    _alysis_step(
+        ledger, turn, (notes.name,), lambda: notes.write_text("ONE\ntwo\nmine\n", encoding="utf-8")
+    )
+    _alysis_step(
+        ledger, turn, ("own.txt",), lambda: own.write_text("own, changed\n", encoding="utf-8")
+    )
+    _undo(ledger, turn)
+
+    assert notes.read_text(encoding="utf-8") == "one\ntwo\nmine\n"
+    assert own.read_text(encoding="utf-8") == "own\n"
+    ledger.redo("chat")
+    assert notes.read_text(encoding="utf-8") == "ONE\ntwo\nmine\n"
+
+
+def test_an_undo_keeps_what_the_person_changed_while_alysis_worked(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    for name in ("before.txt", "after.txt", "both.txt", "last.txt", "alysis.txt"):
+        (workspace / name).write_text("start\n", encoding="utf-8")
+    ledger = _ledger(workspace, tmp_path / "external")
+    ledger.ensure_baseline("chat")
+
+    def write(name: str, text: str) -> Callable[[], object]:
+        return lambda: (workspace / name).write_text(text, encoding="utf-8")
+
+    turn = TurnFiles()
+    _alysis_step(ledger, turn, ("alysis.txt",), write("alysis.txt", "alysis\n"))
+    _alysis_step(ledger, turn, ("both.txt",), write("both.txt", "alysis\n"))
+    write("before.txt", "mine\n")()
+    write("both.txt", "alysis\nmine\n")()
+    _alysis_step(ledger, turn, ("before.txt",), write("before.txt", "mine\nalysis\n"))
+    _alysis_step(ledger, turn, ("both.txt",), write("both.txt", "alysis\nmine\nalysis\n"))
+    _alysis_step(ledger, turn, ("last.txt",), write("last.txt", "alysis\n"))
+    write("last.txt", "alysis\nmine\n")()
+    checkpoint = _undo(ledger, turn)
+
+    # The person's change came first, so only Alysis's part goes.
+    assert (workspace / "before.txt").read_text(encoding="utf-8") == "mine\n"
+    # It came on top of Alysis's, so the file stays.
+    assert (workspace / "both.txt").read_text(encoding="utf-8") == "alysis\nmine\nalysis\n"
+    assert (workspace / "last.txt").read_text(encoding="utf-8") == "alysis\nmine\n"
+    assert ledger.files_left_out(checkpoint) == LeftOut(["both.txt", "last.txt"], [])
+    assert (workspace / "alysis.txt").read_text(encoding="utf-8") == "start\n"
+
+    # The next undo goes back to the files as they are now.
+    turn = TurnFiles()
+    _alysis_step(ledger, turn, ("both.txt",), write("both.txt", "again\n"))
+    _undo(ledger, turn)
+    assert (workspace / "both.txt").read_text(encoding="utf-8") == "alysis\nmine\nalysis\n"
+
+
+def test_a_message_that_changed_nothing_leaves_the_last_undo_in_place(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "app.py"
+    target.write_text("one\n", encoding="utf-8")
+    ledger = _ledger(workspace, tmp_path / "external")
+    ledger.ensure_baseline("chat")
+    turn = TurnFiles()
+    _alysis_step(ledger, turn, ("app.py",), lambda: target.write_text("two\n", encoding="utf-8"))
+    changed = ledger.capture_turn("chat", turn, turn_id="turn-1")
+
+    (workspace / "own.txt").write_text("own\n", encoding="utf-8")
+    turn = TurnFiles()
+    _alysis_step(ledger, turn, ("app.py",), lambda: None)
+
+    assert ledger.capture_turn("chat", turn, turn_id="turn-2") is None
+    assert turn.nothing_changed is True
+    assert ledger.head("chat") == changed
+
+
+def test_an_undo_puts_a_moved_folder_back(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    (workspace / "src" / "deep").mkdir(parents=True)
+    (workspace / "src" / "deep" / "a.txt").write_text("a\n", encoding="utf-8")
+    ledger = _ledger(workspace, tmp_path / "external")
+    ledger.ensure_baseline("chat")
+    turn = TurnFiles()
+    _alysis_step(
+        ledger, turn, ("src", "lib"), lambda: (workspace / "src").rename(workspace / "lib")
+    )
+    ledger.save_outside_changes("chat", turn)
+    _undo(ledger, turn)
+
+    assert (workspace / "src" / "deep" / "a.txt").read_text(encoding="utf-8") == "a\n"
+    assert not (workspace / "lib" / "deep" / "a.txt").exists()
+
+
+def test_a_file_someone_is_writing_to_does_not_stop_the_others_from_being_saved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    log, notes = workspace / "log.txt", workspace / "notes.txt"
+    for path in (log, notes):
+        path.write_text("start\n", encoding="utf-8")
+    ledger = _ledger(workspace, tmp_path / "external")
+    ledger.ensure_baseline("chat")
+    log.write_text("1\n", encoding="utf-8")
+    notes.write_text("mine\n", encoding="utf-8")
+    git = ledger._git
+
+    def busy(args: list[str], **options: object) -> object:
+        if args[0] == "add":
+            with log.open("a", encoding="utf-8") as stream:
+                stream.write("more\n")
+        return git(args, **options)
+
+    monkeypatch.setattr(ledger, "_git", busy)
+    turn = TurnFiles()
+    _alysis_step(
+        ledger, turn, ("notes.txt",), lambda: notes.write_text("alysis\n", encoding="utf-8")
+    )
+    _undo(ledger, turn)
+
+    assert "log.txt" in turn.shared
+    assert notes.read_text(encoding="utf-8") == "mine\n"
+
+
+@pytest.mark.parametrize("text", [b"a\r\nb\r\n", b"a\nb\n"])
+def test_an_undo_works_whatever_the_projects_line_ending_rules_say(
+    tmp_path: Path, text: bytes
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / ".gitattributes").write_text("* text=auto\n*.bat eol=crlf\n", encoding="utf-8")
+    for name in ("a.txt", "a.bat"):
+        (workspace / name).write_bytes(text)
+    ledger = _ledger(workspace, tmp_path / "external")
+    ledger.ensure_baseline("chat")
+    turn = TurnFiles()
+
+    def change() -> None:
+        for name in ("a.txt", "a.bat"):
+            (workspace / name).write_bytes(b"new " + text)
+
+    _alysis_step(ledger, turn, ("a.txt", "a.bat"), change)
+    _undo(ledger, turn)
+
+    assert (workspace / "a.txt").read_bytes() == text
+    assert (workspace / "a.bat").read_bytes() == text
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows allows no star in a name")
+def test_a_file_name_is_never_a_pattern(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    for name in ("*.txt", "own.txt"):
+        (workspace / name).write_text("start\n", encoding="utf-8")
+    ledger = _ledger(workspace, tmp_path / "external")
+    ledger.ensure_baseline("chat")
+    for name in ("*.txt", "own.txt"):
+        (workspace / name).write_text("changed\n", encoding="utf-8")
+
+    turn = ledger.capture("chat", turn_id="turn", paths=("*.txt",))
+
+    assert [record.path for record in turn.changes] == ["*.txt"]
+
+
+def test_files_a_checkpoint_never_saves_are_not_called_changed_by_others(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / ".gitignore").write_text("build/\n", encoding="utf-8")
+    (workspace / "gone.txt").write_text("gone\n", encoding="utf-8")
+    ledger = _ledger(workspace, tmp_path / "external", max_file_bytes=100)
+    ledger.ensure_baseline("chat")
+    turn = TurnFiles()
+
+    def change() -> None:
+        (workspace / "build").mkdir()
+        (workspace / "build" / "out.txt").write_text("out\n", encoding="utf-8")
+        (workspace / "large.txt").write_text("x" * 200, encoding="utf-8")
+        (workspace / "small.txt").write_text("small\n", encoding="utf-8")
+        (workspace / "gone.txt").unlink()
+
+    _alysis_step(ledger, turn, ("build/out.txt", "large.txt", "small.txt", "gone.txt"), change)
+    checkpoint = _undo(ledger, turn)
+
+    assert set(checkpoint.omitted_paths) >= {"build/", "large.txt"}
+    assert "gone.txt" not in checkpoint.omitted_paths
+    assert ledger.files_left_out(checkpoint) == LeftOut([], ["large.txt"])
+    assert (workspace / "gone.txt").read_text(encoding="utf-8") == "gone\n"
+    assert not (workspace / "small.txt").exists()
+
+
+def test_an_undo_keeps_what_another_chat_wrote_while_a_command_ran(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    for name in ("theirs.txt", "both.txt", "ours.txt", "undone.txt"):
+        (workspace / name).write_text("start\n", encoding="utf-8")
+    ledger = _ledger(workspace, tmp_path / "external")
+    other = _ledger(workspace, tmp_path / "external")
+    ledger.ensure_baseline("chat")
+    other.ensure_baseline("other")
+
+    def write(name: str, text: str) -> None:
+        (workspace / name).parent.mkdir(exist_ok=True)
+        (workspace / name).write_text(text, encoding="utf-8")
+
+    def other_chat_writes(names: tuple[str, ...]) -> Checkpoint:
+        theirs = TurnFiles()
+        for name in names:
+            other.save_outside_changes("other", theirs, paths=[name])
+            write(name, "other chat\n")
+            other.note_left("other", theirs, [name])
+        saved = other.capture_turn("other", theirs, turn_id="turn")
+        assert saved is not None
+        return saved
+
+    before = other_chat_writes(("undone.txt",))
+
+    def command() -> None:
+        other.revert("other", before.checkpoint_id)
+        other_chat_writes(("theirs.txt", "both.txt", "φάκελος/new.txt"))
+        write("both.txt", "other chat\ncommand\n")
+        write("ours.txt", "command\n")
+
+    turn = TurnFiles()
+    changed = ("theirs.txt", "both.txt", "ours.txt", "undone.txt", "φάκελος/new.txt")
+    _alysis_step(ledger, turn, changed, command)
+    # Changed on top of what the other chat wrote, and known to be there: Alysis's own part.
+    ledger.save_outside_changes("chat", turn, paths=["theirs.txt"])
+    write("theirs.txt", "other chat\nalysis\n")
+    ledger.note_left("chat", turn, ["theirs.txt"])
+    checkpoint = _undo(ledger, turn)
+
+    def text(name: str) -> str:
+        return (workspace / name).read_text(encoding="utf-8")
+
+    assert text("ours.txt") == "start\n"
+    assert text("theirs.txt") == "other chat\n"
+    assert text("φάκελος/new.txt") == "other chat\n"
+    assert text("undone.txt") == "start\n"
+    assert text("both.txt") == "other chat\ncommand\n"
+    assert ledger.files_left_out(checkpoint) == LeftOut(["both.txt"], [])
+
+
+def test_in_a_project_too_large_to_look_at_an_undo_leaves_what_it_cannot_tell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    names = ("command.txt", "named.txt", "named-and-mine.txt", "refused.txt")
+    for name in names:
+        (workspace / name).write_text("start\n", encoding="utf-8")
+    ledger = _ledger(workspace, tmp_path / "external")
+    ledger.ensure_baseline("chat")
+    monkeypatch.setattr(change_ledger_module, "_LOOK_SECONDS", 0.0)
+    looks: list[object] = []
+    look = ledger._look_at_project
+    monkeypatch.setattr(
+        ledger, "_look_at_project", lambda *arguments: looks.append(None) or look(*arguments)
+    )
+
+    def write(name: str, text: str) -> Callable[[], object]:
+        return lambda: (workspace / name).write_text(text, encoding="utf-8")
+
+    (workspace / "command.txt").write_text("mine\n", encoding="utf-8")
+    turn = TurnFiles()
+    for name in names[1:3]:
+        ledger.save_outside_changes("chat", turn, paths=[name])
+        write(name, "alysis\n")()
+        ledger.note_left("chat", turn, [name])
+    ledger.save_outside_changes("chat", turn, paths=["refused.txt"])
+    write("named-and-mine.txt", "alysis\nmine\n")()
+    write("refused.txt", "mine\n")()
+    _alysis_step(ledger, turn, names, lambda: [write(name, "command\n")() for name in names])
+    _alysis_step(ledger, turn, ("named.txt",), write("named.txt", "command again\n"))
+    checkpoint = _undo(ledger, turn)
+
+    # One look that takes too long is enough for one message.
+    assert len(looks) == 1
+    assert (workspace / "named.txt").read_text(encoding="utf-8") == "start\n"
+    assert ledger.files_left_out(checkpoint) == LeftOut(["command.txt", "named-and-mine.txt"], [])
+    assert (workspace / "refused.txt").read_text(encoding="utf-8") == "mine\n"
+
+
+def test_an_undo_works_after_a_folder_became_a_link(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    folder = workspace / "σελίδες"
+    folder.mkdir(parents=True)
+    (folder / "one.txt").write_text("one\n", encoding="utf-8")
+    notes = workspace / "notes.txt"
+    notes.write_text("start\n", encoding="utf-8")
+    ledger = _ledger(workspace, tmp_path / "external")
+    ledger.ensure_baseline("chat")
+
+    moved = tmp_path / "elsewhere"
+    folder.rename(moved)
+    try:
+        folder.symlink_to(moved, target_is_directory=True)
+    except OSError:
+        pytest.skip("This computer does not allow links.")
+    (moved / "one.txt").write_text("one, edited\n", encoding="utf-8")
+    for text in ("alysis\n", "alysis again\n"):
+        turn = TurnFiles()
+        ledger.save_outside_changes("chat", turn)
+        _alysis_step(
+            ledger, turn, ("notes.txt",), lambda text=text: notes.write_text(text, encoding="utf-8")
+        )
+        checkpoint = ledger.capture_turn("chat", turn, turn_id="turn-1")
+    assert checkpoint is not None
+    assert [change.path for change in checkpoint.changes] == ["notes.txt"]
+    ledger.revert("chat", checkpoint.checkpoint_id)
+
+    assert notes.read_text(encoding="utf-8") == "alysis\n"
+    assert folder.is_symlink()
+    assert (moved / "one.txt").read_text(encoding="utf-8") == "one, edited\n"
+
+
+def test_an_undo_never_goes_back_to_an_older_copy_of_a_file_that_grew_too_large(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    data, notes = workspace / "data.txt", workspace / "notes.txt"
+    data.write_text("small\n", encoding="utf-8")
+    notes.write_text("start\n", encoding="utf-8")
+    ledger = _ledger(workspace, tmp_path / "external", max_file_bytes=64, max_snapshot_bytes=4096)
+    ledger.ensure_baseline("chat")
+
+    data.write_text("mine " * 20, encoding="utf-8")
+    turn = TurnFiles()
+    for path in (data, notes):
+        _alysis_step(
+            ledger,
+            turn,
+            (path.name,),
+            lambda path=path: path.write_text("alysis\n", encoding="utf-8"),
+        )
+    checkpoint = _undo(ledger, turn)
+
+    assert notes.read_text(encoding="utf-8") == "start\n"
+    assert data.read_text(encoding="utf-8") == "alysis\n"
+    assert "data.txt" in [name for names in ledger.files_left_out(checkpoint) for name in names]
+
+
+def test_a_file_that_goes_away_while_the_project_is_saved_does_not_cost_the_undo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    notes, passing = workspace / "notes.txt", workspace / "passing.tmp"
+    notes.write_text("start\n", encoding="utf-8")
+    ledger = _ledger(workspace, tmp_path / "external")
+    ledger.ensure_baseline("chat")
+    notes.write_text("mine\n", encoding="utf-8")
+    passing.write_text("for a moment\n", encoding="utf-8")
+    git = ledger._git
+
+    def goes_away(args: list[str], **options: Any) -> Any:
+        if args[0] == "add":
+            passing.unlink(missing_ok=True)
+        return git(args, **options)
+
+    monkeypatch.setattr(ledger, "_git", goes_away)
+    turn = TurnFiles()
+    ledger.save_outside_changes("chat", turn)
+    _alysis_step(
+        ledger, turn, ("notes.txt",), lambda: notes.write_text("alysis\n", encoding="utf-8")
+    )
+    _undo(ledger, turn)
+
+    assert notes.read_text(encoding="utf-8") == "mine\n"
+
+
+@pytest.mark.parametrize("letter", ["a", "λ", "文"])
+def test_a_name_as_long_as_the_file_system_allows_is_undone_too(
+    tmp_path: Path, letter: str
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    # Windows counts characters, the other systems bytes.
+    size = 1 if os.name == "nt" else len(letter.encode())
+    changed, deleted = (first + letter * (200 // size) + "x" * 40 + ".txt" for first in "cd")
+    for name in (changed, deleted):
+        (workspace / name).write_text("before\n", encoding="utf-8")
+    ledger = _ledger(workspace, tmp_path / "external")
+    ledger.ensure_baseline("session-1")
+    (workspace / changed).write_text("after\n", encoding="utf-8")
+    (workspace / deleted).unlink()
+    turn = ledger.capture("session-1", turn_id="turn-1", message="change", paths=(changed, deleted))
+
+    ledger.revert("session-1", turn.checkpoint_id)
+    assert {p.name: p.read_text(encoding="utf-8") for p in workspace.iterdir()} == {
+        changed: "before\n",
+        deleted: "before\n",
+    }
+    ledger.redo("session-1")
+    assert [p.read_text(encoding="utf-8") for p in workspace.iterdir()] == ["after\n"]
+
+
+@pytest.mark.parametrize("brief", [True, False])
+def test_files_that_changed_while_a_command_ran_can_be_undone_one_by_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, brief: bool
+) -> None:
+    if not brief:
+        monkeypatch.setattr(change_ledger_module, "_BRIEF_COMMAND_NS", 0)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    names = ("named.txt", "command.txt", "worked-on.txt", "later.txt")
+    for name in names:
+        (workspace / name).write_text("start\n", encoding="utf-8")
+    ledger = _ledger(workspace, tmp_path / "external")
+    ledger.ensure_baseline("chat")
+
+    def write(name: str, text: str) -> None:
+        (workspace / name).write_text(text, encoding="utf-8")
+
+    def text(name: str) -> str:
+        return (workspace / name).read_text(encoding="utf-8")
+
+    def look() -> dict[str, tuple[int, int]]:
+        found = {path.name: path.stat() for path in workspace.iterdir()}
+        return {name: (stat.st_size, stat.st_mtime_ns) for name, stat in found.items()}
+
+    turn = TurnFiles()
+    for name in ("named.txt", "later.txt"):
+        ledger.save_outside_changes("chat", turn, paths=[name])
+        write(name, "alysis\n")
+        ledger.note_left("chat", turn, [name])
+    write("worked-on.txt", "mine\n")
+    ledger.save_outside_changes("chat", turn, project=look())
+    write("command.txt", "command\n")
+    write("worked-on.txt", "mine\nwho knows\n")
+    write("νέο.txt", "who knows\n")
+    ledger.note_left("chat", turn, ["command.txt", "worked-on.txt", "νέο.txt"])
+    checkpoint = ledger.capture_turn("chat", turn, turn_id="turn")
+    assert checkpoint is not None
+    assert ledger.changed_during_commands(checkpoint) == {
+        "command.txt": not brief,
+        "worked-on.txt": True,
+        "νέο.txt": not brief,
+    }
+
+    # A file changed again after the message no longer stands in the way of the others.
+    write("later.txt", "alysis\nmine\n")
+    assert ledger.edited_since(checkpoint) == ["later.txt"]
+    with pytest.raises(ChangeLedgerError, match="Choose files"):
+        ledger.revert("chat", checkpoint.checkpoint_id, only=["named.txt", "other.txt"])
+    undone = ledger.revert("chat", checkpoint.checkpoint_id, only=["named.txt", "command.txt"])
+    assert [text(name) for name in names] == ["start\n", "start\n", "mine\nwho knows\n"] + [
+        "alysis\nmine\n"
+    ]
+    assert text("νέο.txt") == "who knows\n"
+
+    write("command.txt", "mine\n")
+    assert ledger.edited_since(undone) == ["command.txt"]
+    redone = ledger.redo("chat", only=["named.txt"])
+    assert [text("named.txt"), text("command.txt")] == ["alysis\n", "mine\n"]
+    ledger.revert("chat", redone.checkpoint_id)
+    assert [text("named.txt"), text("command.txt")] == ["start\n", "mine\n"]
+    assert text("νέο.txt") == "who knows\n"
+
+
+def test_restore_points_start_git_only_as_often_as_needed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Starting Git takes seconds on a busy Windows computer, and nothing else runs meanwhile."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "Γειά ? σου.txt").write_text("one\n", encoding="utf-8")
+    (workspace / "gone.txt").write_text("one\n", encoding="utf-8")
+    started: list[str] = []
+    run_git = ChangeLedger._run_git
+
+    def counting(self: ChangeLedger, args: list[str], **kwargs: Any) -> Any:
+        started.append(args[0])
+        return run_git(self, args, **kwargs)
+
+    monkeypatch.setattr(ChangeLedger, "_run_git", counting)
+    ledger = _ledger(workspace, tmp_path / "external")
+    assert started == ["init", "rev-parse"]
+    started.clear()
+    ledger.ensure_baseline("session")
+    saving = ["ls-files", "ls-files", "add", "write-tree", "commit-tree", "diff-tree", "update-ref"]
+    assert started == ["for-each-ref", *saving]
+
+    (workspace / "Γειά ? σου.txt").write_text("two\n", encoding="utf-8")
+    (workspace / "gone.txt").unlink()
+    (workspace / "new.txt").write_text("new\n", encoding="utf-8")
+    ledger = _ledger(workspace, tmp_path / "external")
+    started.clear()
+    changed = ledger.capture(
+        "session", turn_id="turn", paths=["Γειά ? σου.txt", "gone.txt", "new.txt"]
+    )
+    assert started == ["for-each-ref", "read-tree", *saving[:2], "update-index", *saving[2:]]
+    assert {(change.path, change.status) for change in changed.changes} == {
+        ("Γειά ? σου.txt", "M"),
+        ("gone.txt", "D"),
+        ("new.txt", "A"),
+    }

@@ -61,5 +61,5 @@ def pdf_capability_status() -> dict:
             '"series": [{"name": "Δίκτυο", "values": [12, 9, 14]}, '
             '{"name": "Email", "values": [5, 7, 4]}], "y_title": "Αιτήματα"}\n```',
         },
-        "limits": "Text-led Markdown only; no images (charts come from ```chart blocks), raw HTML layout, Word conversion or complex-script shaping. Chinese, Japanese and Korean characters have a single regular weight: bold, italic and headings do not change them. Unsupported glyphs fail explicitly. Maximum 50 pages and 1 MiB Markdown. Rendering is not visual approval.",
+        "limits": "Markdown sources are text-led: no images (charts come from ```chart blocks), raw HTML layout or complex-script shaping (for Arabic, Hebrew, Hindi, Thai and similar, create a .docx and make the PDF from it). Chinese, Japanese and Korean characters have a single regular weight: bold, italic and headings do not change them. Unsupported glyphs fail explicitly. Maximum 50 pages and 1 MiB Markdown. Rendering is not visual approval.",
     }

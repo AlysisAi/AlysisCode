@@ -19,6 +19,10 @@ from .output_limit import _GUESSED_SOURCE_SUFFIX, declared_model_limit
 
 # What every provider that takes images reads. WebP and others are taken only by some.
 _COMMON_IMAGE_TYPES = ("image/png", "image/jpeg", "image/gif")
+# For a model that declares no limit of its own. Providers refuse a request that is too large, some
+# from 20 MB, and base64 makes a picture a third larger. The pictures stay in the chat, so every
+# later request would be refused too.
+_UNDECLARED_REQUEST_BYTES = 12 * 1024 * 1024
 _LONGEST_SIDES = (2048, 1536, 1024)
 _UNDECLARED_SOURCES = frozenset({"", "fallback"})
 
@@ -56,12 +60,12 @@ def reads_text_only(client: Any) -> bool:
     return isinstance(model, str) and model == getattr(client, "model", None)
 
 
-def request_image_limits(client: Any) -> tuple[int | None, int | None]:
+def request_image_limits(client: Any) -> tuple[int | None, int]:
     """The most images, and bytes of images, one request to the client's current model may carry."""
     limits = getattr(client, "_image_limits", None)
     if not isinstance(limits, tuple) or limits[0] != getattr(client, "model", None):
-        return None, None
-    return limits[1], limits[2]
+        return None, _UNDECLARED_REQUEST_BYTES
+    return limits[1], limits[2] or _UNDECLARED_REQUEST_BYTES
 
 
 @functools.lru_cache(maxsize=32)

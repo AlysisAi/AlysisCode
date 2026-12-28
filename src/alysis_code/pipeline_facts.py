@@ -96,6 +96,12 @@ def command_has_top_level_pipe(command: str) -> bool:
     return "|" in separators
 
 
+def first_top_level_command(command: str) -> str | None:
+    """The command a line starts with, up to its first ``&&``/``||``/``;``/``|``/``&``."""
+    split = _split_top_level(command)
+    return split[0][0].strip() or None if split is not None else None
+
+
 def split_top_level_pipeline(command: str) -> list[str] | None:
     """Return the stages of a *pure* top-level pipeline, else ``None``.
 

@@ -41,7 +41,7 @@ def review_response(decision, reason="Fixture assessment", **fields):
             {
                 "decision": decision,
                 "risk": "low",
-                "user_authorization": "high",
+                "user_authorization": "medium",
                 "reason": reason,
                 **fields,
             }

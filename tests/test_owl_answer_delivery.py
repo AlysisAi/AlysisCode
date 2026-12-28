@@ -2,6 +2,7 @@
 
 import json
 from contextlib import closing
+from threading import Event
 
 import pytest
 
@@ -11,6 +12,7 @@ from alysis_code.acp.updates import SessionUpdates
 from alysis_code.agent.owl_messages import CUT_REPLY_UNSEEN
 from alysis_code.agent.owl_outcome_check import RESULT_CHECK_INSTRUCTIONS
 from alysis_code.agent.tool_definition import ToolDef
+from alysis_code.cancellation import note_progress
 from alysis_code.llm.types import LLMOutputLimitError, LLMResponse, ToolCall
 from tests.test_acp_agent import _delegate, _owl_events, _owl_prompt, _voice_session
 from tests.test_acp_agent import host_for as _host_fixture
@@ -21,6 +23,43 @@ from tests.test_owl_stream_recovery import _open, _terminal
 
 host_for = _host_fixture
 workspace = _workspace_fixture
+
+
+def test_the_host_hears_that_the_model_answers_before_anything_is_shown(workspace, monkeypatch):
+    called, streams, finish = Event(), Event(), Event()
+
+    class Slow(_Model):
+        def chat(self, *, cancellation_token=None, **kwargs):
+            called.set()
+            assert streams.wait(30)
+            # What every provider does for each piece it receives, a thought or a tool argument too.
+            note_progress(cancellation_token)
+            assert finish.wait(30)
+            return LLMResponse(content="Η απάντηση είναι μεγάλη.", tool_calls=[], raw={})
+
+    with closing(_Engine(workspace, monkeypatch, Slow(""))) as host:
+        sid, _ = _open(host)
+
+        def heard():
+            return [u for u in host.updates(sid) if u.get("presence", {}).get("answering")]
+
+        request = host.request("session/prompt", _owl_prompt(sid, "slow", "Γράψε μου κάτι μεγάλο."))
+        try:
+            assert called.wait(30)
+            assert heard() == []
+            streams.set()
+            host.out.wait_for(
+                lambda m: (
+                    (m.get("params", {}).get("update") or {}).get("presence", {}).get("answering")
+                )
+            )
+            assert not any(e["type"] == "message.delta" for e in _owl_events(host, sid))
+        finally:
+            streams.set()
+            finish.set()
+        host.answer(request)
+        assert len(heard()) == 1 and heard()[0]["turnId"] == "slow"
+        assert _terminal(host, sid)["type"] == "turn.done"
 
 
 @pytest.mark.parametrize("flow", ["short", "retry", "discovery", "search", "missing"])
@@ -79,9 +118,12 @@ def test_direct_answer_follows_only_public_progress(workspace, monkeypatch, flow
         terminal = _terminal(host, sid)
         events = _owl_events(host, sid)
         assert len(calls) == len(lookups) + 1
-        # The result check reads the answer beside the person's request.
+        # The result check reads the answer beside the person's request and what a failed step said.
+        failed = {"failed_steps": ["Private diagnostic."]} if flow == "missing" else {}
         assert [json.loads(check) for check in checks] == (
-            [{"request": request, "reply": answer}] if flow in {"discovery", "missing"} else []
+            [{"request": request, **failed, "reply": answer}]
+            if flow in {"discovery", "missing"}
+            else []
         )
         assert all(request in messages for messages in calls)
         assert "Private" not in repr(events)

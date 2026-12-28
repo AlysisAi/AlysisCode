@@ -296,7 +296,8 @@ def test_only_a_turn_that_asks_for_approval_copy_gets_it(host_for, approval_copy
             "title": {"key": "title.allowChangeIn", "params": {"app": "Drive"}},
             "action": {"key": "action.takeAction"},
         }
-        assert [d["copy"]["label"]["key"] for d in card["details"]] == ["label.app", "label.action"]
+        # Nothing says what the action is, so no line stands for it.
+        assert [d["copy"]["label"]["key"] for d in card["details"]] == ["label.app"]
     else:
         assert "copy" not in card
         assert all("copy" not in detail for detail in card["details"])

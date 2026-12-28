@@ -235,6 +235,27 @@ def test_an_http_plugin_that_checks_the_connection_is_answered(
         assert {"jsonrpc": "2.0", "id": "check", "result": {}} in server.messages
 
 
+@pytest.mark.parametrize(
+    ("written", "is_error"), [("None", False), ("False", False), ("True", True)]
+)
+def test_a_plugin_may_write_null_for_a_call_without_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, written: str, is_error: bool
+) -> None:
+    server = _stdio_server(
+        tmp_path,
+        "plugin",
+        f"""
+        def call(request, arguments):
+            content = [{{"type": "text", "text": "βρέθηκε"}}]
+            reply(request, {{"content": content, "isError": {written}}})
+        """,
+    )
+    with _manager(tmp_path, monkeypatch, plugin=server) as manager:
+        result = _tool(manager).run({})
+    assert result["is_error"] is is_error
+    assert "βρέθηκε" in result["content"][0]["text"]
+
+
 @pytest.mark.parametrize("text", ["", "    indented:\n  - item\n"])
 def test_a_plugin_tool_result_keeps_its_text_as_sent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str

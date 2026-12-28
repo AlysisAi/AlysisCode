@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from docx import Document
+from openpyxl import Workbook, load_workbook
 from PIL import Image
 
 from alysis_code.agent.errors import AgentRuntimeError
@@ -61,10 +62,12 @@ def test_native_operation_creates_and_inspects_without_a_shell(tmp_path, format_
         assert set(description) == {
             "format",
             "guide",
+            "on_this_computer",
             "example",
             "edit_call",
             "edit_example",
             "edit_guidance",
+            *(["to_turn_a_pdf_into_one"] if format_name == "docx" else []),
         }
     spec = description["example"]
     (tmp_path / "request.json").write_text(json.dumps(spec))
@@ -80,7 +83,8 @@ def test_native_operation_creates_and_inspects_without_a_shell(tmp_path, format_
     assert result["sha256"]
     inspected = tool.run({"action": "inspect", "source": f"result.{format_name}"})
     assert inspected["source_sha256"] == result["sha256"]
-    with pytest.raises(ValueError, match="never overwritten"):
+    (tmp_path / f"result.{format_name}").write_bytes(b"changed by the person")
+    with pytest.raises(ValueError, match="left as it is"):
         tool.run(
             {
                 "action": "create",
@@ -94,16 +98,16 @@ def test_native_operation_creates_and_inspects_without_a_shell(tmp_path, format_
 
 def test_native_pdf_creation_uses_local_markdown_and_keeps_source(tmp_path):
     source = "# Έκθεση\n\nRevenue EUR 31,700. Contribution excludes overhead.\n"
-    (tmp_path / "draft.md").write_text(source)
+    (tmp_path / "draft.md").write_text(source, encoding="utf-8")
     tool = tools_for(tmp_path)["document_operation"]
     description = tool.run({"action": "describe", "format": "pdf"})
-    assert set(description) == {"format", "guide", "example"}
+    assert set(description) == {"format", "guide", "example", "edit"}
     assert "spec" not in description["example"]
     result = tool.run(description["example"])
     assert result["status"] == "created"
     assert result["page_count"] == 1
     assert (tmp_path / result["pages"][0]["image"]).is_file()
-    assert (tmp_path / "draft.md").read_text() == source
+    assert (tmp_path / "draft.md").read_text(encoding="utf-8") == source
 
 
 def test_native_document_capabilities_do_not_advertise_a_host_interpreter_to_container_tools(
@@ -124,9 +128,28 @@ def test_native_document_capabilities_do_not_advertise_a_host_interpreter_to_con
     assert "/host-only/engine-python" in office_capability_status()["command"]
 
 
-def test_native_mutation_is_hidden_in_readonly_and_respects_write_scope(tmp_path):
-    assert "document_operation" not in tools_for(tmp_path, mode="readonly")
-    assert "artifact_check" not in tools_for(tmp_path, mode="readonly")
+def test_readonly_reads_documents_and_can_not_write_them(tmp_path):
+    _long_pdf(tmp_path / "Σύμβαση.pdf", 3, scans=(2,))
+    (tmp_path / "draft.md").write_text("# Draft\n")
+    (tmp_path / "request.json").write_text(json.dumps(_adapter("docx").GUIDE["create"]))
+    before = sorted(tmp_path.rglob("*"))
+    tools = tools_for(tmp_path, mode="readonly")
+    assert "artifact_check" not in tools
+    tool = tools["document_operation"]
+    assert tool.parameters["properties"]["action"]["enum"] == ["describe", "read", "inspect"]
+    assert "output" not in tool.parameters["properties"]
+    read = tool.run({"action": "inspect", "source": "Σύμβαση.pdf"})
+    assert "Σελίδα 3, άρθρο 39:" in read["pages"][2]["content"] and read["look_at"] == [2]
+    for call in (
+        {"format": "pdf", "source": "draft.md", "output": "draft.pdf"},
+        {"format": "docx", "spec": "request.json", "output": "report.docx"},
+    ):
+        with pytest.raises(AgentRuntimeError, match="permission rules"):
+            tool.run({"action": "create", **call})
+    assert sorted(tmp_path.rglob("*")) == before
+
+
+def test_native_mutation_respects_write_scope(tmp_path):
     tool = tools_for(tmp_path, deny_write_prefixes=["protected/"])["document_operation"]
     (tmp_path / "request.json").write_text(json.dumps(_adapter("docx").GUIDE["create"]))
     with pytest.raises(AgentRuntimeError, match="protected path"):
@@ -208,27 +231,36 @@ def test_artifact_preview_requires_review_approval_before_writing(tmp_path):
     assert not (tmp_path / "Task reviews").exists()
 
 
-def test_pdf_preview_approval_names_the_document_it_checks(tmp_path):
-    # QA-009: the page previews go to a random Task reviews folder; the approval names the PDF.
+def test_a_pdf_asks_once_for_itself_and_the_pictures_of_its_pages(tmp_path):
+    # QA-009: the page previews go to a folder with a random name; the approval names the PDF.
     (tmp_path / "draft.md").write_text("# New document\n\nReviewable content.\n")
-
-    class AllowsTheOutputOnly(Surface):
-        def request_approval(self, request):
-            self.requests.append(request)
-            return ApprovalDecision(allow=len(self.requests) == 1)
-
-    surface = AllowsTheOutputOnly()
+    surface = Surface(allow=False)
     tool = tools_for(tmp_path, surface=surface, mode="review")["document_operation"]
     with pytest.raises(AgentRuntimeError):
         tool.run(
             {"action": "create", "format": "pdf", "source": "draft.md", "output": "report.pdf"}
         )
-    assert surface.requests[0].files == ["report.pdf"]
-    assert surface.requests[0].metadata == {}
-    preview = surface.requests[1]
-    assert preview.files[0].startswith("Task reviews/")
-    assert preview.metadata == {"purpose": "verification_files", "source_artifact": "report.pdf"}
+    [request] = surface.requests
+    assert request.files[0] == "report.pdf"
+    assert request.files[1].startswith("Task reviews/")
+    assert "Create verification files for report.pdf" in request.preview
+    assert request.metadata == {
+        "purpose": "document_with_verification_files",
+        "source_artifact": "report.pdf",
+        "new_document": True,
+    }
     assert not (tmp_path / "report.pdf").exists()
+    assert not (tmp_path / "Task reviews").exists()
+
+
+def test_reading_a_scan_asks_nothing_and_leaves_no_pictures_behind(tmp_path):
+    # A scan has no text. Its pages are looked at with asset_view, which saves nothing.
+    Image.new("RGB", (200, 300), "gray").save(tmp_path / "λογαριασμός.pdf")
+    surface = Surface(allow=False)
+    tool = tools_for(tmp_path, surface=surface, mode="review")["document_operation"]
+    assert tool.run({"action": "inspect", "source": "λογαριασμός.pdf"})["look_at"] == [1]
+    assert surface.requests == []
+    assert [path.name for path in tmp_path.iterdir()] == ["λογαριασμός.pdf"]
 
 
 def test_native_operation_rejects_source_symlinks_and_outside_output(tmp_path):
@@ -279,7 +311,7 @@ def test_native_slides_recheck_sensitive_embedded_image_access(tmp_path):
         tool.run(
             {"action": "create", "format": "pptx", "spec": "request.json", "output": "report.pptx"}
         )
-    assert any(r.files == [".ssh/picture.png"] for r in surface.requests)
+    assert any(r.files == [str(Path(".ssh/picture.png"))] for r in surface.requests)
     assert not (tmp_path / "report.pptx").exists()
 
 
@@ -407,8 +439,8 @@ def test_offloaded_describe_exposes_valid_native_edit_recipe(tmp_path, format_na
     assert result["edit_call"] == {
         "action": "edit",
         "source": f"original.{format_name}",
-        "spec": "edit.json",
-        "output": f"revised.{format_name}",
+        "spec": "edit_example as JSON text",
+        "output": f"original.{format_name}",
     }
     assert "expected_source_sha256" in result["edit_example"]
     if format_name != "xlsx":
@@ -490,6 +522,23 @@ def test_native_inspect_exposes_scope_not_global_editability(tmp_path, format_na
     assert f'"scope":"{scope}"' in preview
 
 
+@pytest.mark.parametrize("format_name", ["docx", "xlsx", "pptx"])
+def test_inspecting_a_file_is_enough_to_change_it(tmp_path, format_name):
+    tool = tools_for(tmp_path)["document_operation"]
+    example = tool.run({"action": "describe", "format": format_name})["example"]
+    source = f"Έξοδα.{format_name}"
+    tool.run(
+        {"action": "create", "format": format_name, "spec": json.dumps(example), "output": source}
+    )
+    result = tool.run({"action": "inspect", "source": source})
+    recipe = result["edit_feasibility"]["edit"]
+    preview = _document_preview(tmp_path, result)
+    assert json.dumps(recipe, ensure_ascii=False, separators=(",", ":")) in preview
+    assert recipe["spec"]["expected_source_sha256"] == result["source_sha256"]
+    # What isn't in the recipe is one call away, and the recipe says so.
+    assert "describe with this source" in recipe["call"]
+
+
 def _long_pdf(path, pages, *, scans=()):
     from reportlab.pdfbase import pdfmetrics
     from reportlab.pdfbase.ttfonts import TTFont
@@ -533,14 +582,39 @@ def test_a_long_pdf_is_read_in_parts_without_losing_a_page(tmp_path):
     assert [page["page"] for page in tool.run({**call, "pages": "120"})["pages"]] == [120]
 
 
-def test_scanned_pages_of_a_long_pdf_come_back_as_images(tmp_path):
+def test_inspect_names_the_scanned_pages_to_look_at_and_writes_nothing(tmp_path):
     _long_pdf(tmp_path / "scan.pdf", 90, scans=range(1, 90))
     tool = tools_for(tmp_path)["document_operation"]
     result = tool.run({"action": "inspect", "source": "scan.pdf", "pages": "75-90"})
-    assert [page["page"] for page in result["page_images"]] == list(range(75, 85))
-    assert all((tmp_path / page["image"]).is_file() for page in result["page_images"])
+    assert result["look_at"] == list(range(75, 90))
     assert "no_text" not in result["pages"][-1] and result["pages"][0]["no_text"] is True
-    assert not list(tmp_path.glob(".alysis-pdf-*"))
+    assert result["pages"][0]["content"] == ""
+    assert [path.name for path in tmp_path.iterdir()] == ["scan.pdf"]
+
+
+def test_a_scan_with_a_stamp_of_text_is_a_picture_and_a_text_with_a_picture_is_not(tmp_path):
+    from PIL import Image
+    from reportlab.lib.utils import ImageReader
+    from reportlab.pdfgen.canvas import Canvas
+
+    photo = ImageReader(Image.new("RGB", (60, 80), "gray"))
+    canvas = Canvas(str(tmp_path / "mixed.pdf"), pagesize=(595, 842))
+    canvas.drawImage(photo, 0, 0, 595, 842)
+    canvas.drawString(40, 20, "Scanned with an app")
+    canvas.showPage()
+    canvas.drawImage(photo, 40, 40, 100, 100)  # a logo on a short page
+    canvas.drawString(40, 700, "Thank you")
+    canvas.showPage()
+    canvas.drawImage(photo, 0, 0, 595, 842)  # a scan whose text was recognised
+    for line in range(20):
+        canvas.drawString(40, 800 - 20 * line, f"Recognised line {line} of the contract")
+    canvas.save()
+    tool = tools_for(tmp_path)["document_operation"]
+    result = tool.run({"action": "inspect", "source": "mixed.pdf"})
+    assert result["look_at"] == [1]
+    assert result["pages"][0]["mostly_picture"] is True and "no_text" not in result["pages"][0]
+    found = tool.run({"action": "inspect", "source": "mixed.pdf", "find": "thank"})
+    assert found["found_on_pages"] == [2] and found["pages_without_text"] == 1
 
 
 def test_a_crowded_pdf_page_is_read_whole(tmp_path):
@@ -559,10 +633,10 @@ def test_a_crowded_pdf_page_is_read_whole(tmp_path):
 @pytest.mark.parametrize(
     ("changes", "message"),
     [
-        ({"pages": "3-9"}, "It has 2 pages"),
+        ({"pages": "3-9"}, "has 2 pages, so it has no page 3"),
         ({"pages": "0"}, "1-based"),
         ({"pages": "last"}, "one page or a range"),
-        ({"action": "edit", "output": "b.pdf"}, "can't be edited"),
+        ({"action": "edit", "output": "b.pdf"}, "Required fields: spec"),
         ({"source": "locked.pdf"}, "protected with a password"),
         ({"source": "cut.pdf"}, "damaged or incomplete"),
     ],
@@ -600,10 +674,142 @@ def test_a_file_that_is_not_the_office_file_it_says_is_explained(tmp_path, name,
 
 
 def test_a_part_that_is_too_large_is_not_called_encrypted(tmp_path):
-    with zipfile.ZipFile(tmp_path / "πωλήσεις.xlsx", "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("xl/worksheets/sheet1.xml", bytes(21 * 2**20))
-    with pytest.raises(ValueError, match="sheet1.xml is 21 MB") as refusal:
+    with zipfile.ZipFile(tmp_path / "επιστολή.docx", "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("word/document.xml", bytes(21 * 2**20))
+    with pytest.raises(ValueError, match="document.xml is 21 MB") as refusal:
         tools_for(tmp_path)["document_operation"].run(
-            {"action": "inspect", "source": "πωλήσεις.xlsx"}
+            {"action": "inspect", "source": "επιστολή.docx"}
         )
     assert "ncrypted" not in str(refusal.value)
+
+
+@pytest.mark.parametrize("words", ["Put 66 into B2", "Βάλε 66 στο κελί B2. " * 40])
+@pytest.mark.parametrize("name", ["prices.xlsx", "letter.docx", "deck.pptx", "scan.pdf"])
+def test_a_request_in_plain_words_is_told_the_form_not_taken_for_a_file(tmp_path, name, words):
+    (tmp_path / name).write_bytes(b"x")
+    tool = tools_for(tmp_path)["document_operation"]
+    call = {"source": name, "format": Path(name).suffix[1:], "spec": words}
+    with pytest.raises(ValueError, match="neither JSON nor a file.*describe"):
+        tool.run({**call, "action": "edit", "output": "new" + Path(name).suffix})
+    assert "edit" in json.dumps(tool.run({**call, "action": "describe"}))
+    with pytest.raises(ValueError, match="stay inside the workspace"):
+        tool.run({**call, "action": "edit", "output": "new" + name, "spec": "../x.json"})
+
+
+def test_a_change_takes_its_spec_as_text_and_leaves_no_file_behind(tmp_path):
+    surface = Surface()
+    workbook = Workbook()
+    workbook.active.append(["Δωμάτιο", "Τιμή"])
+    workbook.active.append([1, 60])
+    workbook.save(tmp_path / "Τιμές.xlsx")
+    tool = tools_for(tmp_path, surface=surface, mode="review")["document_operation"]
+    digest = tool.run({"action": "inspect", "source": "Τιμές.xlsx"})["source_sha256"]
+    change = {"sheet": "Sheet", "cell": "B2", "value": 66}
+    call = {"action": "edit", "source": "Τιμές.xlsx", "output": "Νέες τιμές.xlsx"}
+    spec = json.dumps({"expected_source_sha256": digest, "changes": [change]}, ensure_ascii=False)
+    tool.run({**call, "spec": f"\n{spec}"})
+    assert load_workbook(tmp_path / "Νέες τιμές.xlsx").active["B2"].value == 66
+    assert sorted(path.name for path in tmp_path.glob("*.*")) == ["Νέες τιμές.xlsx", "Τιμές.xlsx"]
+    assert [request.files for request in surface.requests] == [["Νέες τιμές.xlsx"]]
+    with pytest.raises(ValueError, match="duplicate keys"):
+        tool.run({**call, "output": "b.xlsx", "spec": '{"changes": [], "changes": []}'})
+    with pytest.raises(ValueError, match=r"text ends\. There changes is not closed yet"):
+        tool.run({**call, "output": "b.xlsx", "spec": '{"changes": ['})
+
+
+@pytest.mark.parametrize(
+    ("text", "said"),
+    [
+        (  # One closing brace too few, noticed only at the next change.
+            '{"changes": [{"add_sheet": {"name": "Größe {1", "rows": [["a\\"]"]]}, {"sheet": "x"}]}',
+            ["""before '{"sheet": "x"}]}'""", "There changes[0] is not closed yet."],
+        ),
+        ('{"cells": {"B2": 1, "B3" 2}}', ["after '", "before '2}}'", "There cells is not"]),
+        ('{"rows": [[1, 2], [3, "έ\x00"]]}', ["Invalid control character after", "rows[1] is"]),
+        ('{"changes": []}]', ["Extra data after '{\"changes\": []}', before ']'."]),
+    ],
+)
+def test_a_broken_request_says_where_it_breaks(text, said):
+    from alysis_code.office.__main__ import _parsed_spec
+
+    with pytest.raises(ValueError) as refusal:
+        _parsed_spec(text.encode())
+    message = str(refusal.value)
+    assert all(part in message for part in said), message
+
+
+@pytest.mark.parametrize(
+    ("words", "matched", "found"),
+    [
+        ("καυτιον", "nothing", []),
+        ("ΚΑΥΣΙΜΑ", "without accents", ["paragraph:4"]),
+        ("Καύσιμα", "as written", ["paragraph:4"]),
+        ("οδηγός καύσιμα", "all words, not together", ["paragraph:4"]),
+        ("βενζίνη, καύσιμα", "one of the listed words", ["paragraph:4"]),
+        ("燃料、καύσιμα", "one of the listed words", ["paragraph:4"]),
+        ("βενζίνη,καύσιμα,€", "one of the listed words", ["paragraph:4"]),
+        ("βενζίνη;καύσιμα", "one of the listed words", ["paragraph:4"]),
+        ("βενζίνη|καύσιμα", "one of the listed words", ["paragraph:4"]),
+        ("2024,2025", "one of the listed words", ["paragraph:4"]),
+        ("185,50|1,240.00", "nothing", []),
+        ("1.240,50", "nothing", []),
+    ],
+)
+def test_words_are_found_in_a_word_file_with_the_paragraphs_beside_them(
+    tmp_path, words, matched, found
+):
+    from docx import Document
+
+    document = Document()
+    for text in (
+        "Όροι",
+        "Άρθρο 1",
+        "Γενικά.",
+        "Τα καύσιμα του 2025, 50 λίτρα, πληρώνει ο οδηγός.",
+        "Άρθρο 2",
+        "Τέλος.",
+    ):
+        document.add_paragraph(text)
+    document.save(tmp_path / "όροι.docx")
+    tool = tools_for(tmp_path)["document_operation"]
+    content = tool.run({"action": "inspect", "source": "όροι.docx", "find": words})["content"]
+    assert (content["matched"], content["found_in"]) == (matched, found)
+    # The heading before a match is its own paragraph, and an edit needs the locators.
+    assert [item["locator"] for item in content["paragraphs"]] == (
+        ["paragraph:3", "paragraph:4", "paragraph:5"] if found else []
+    )
+    assert content["paragraph_count"] == 6
+
+
+def test_a_long_word_file_says_first_how_to_look_for_one_point(tmp_path):
+    from docx import Document
+
+    tool = tools_for(tmp_path)["document_operation"]
+    for name, times in (("short.docx", 1), ("long.docx", 60)):
+        document = Document()
+        for number in range(times):
+            document.add_paragraph(f"{number}. " + "Οι δύο πλευρές τηρούν τους όρους. " * 4)
+        document.save(tmp_path / name)
+    long = tool.run({"action": "inspect", "source": "long.docx"})
+    assert next(iter(long)) == "reading"
+    assert "60 paragraphs" in long["reading"]
+    assert "reading" not in tool.run({"action": "inspect", "source": "short.docx"})
+    assert "reading" not in tool.run({"action": "inspect", "source": "long.docx", "find": "όρους"})
+
+
+def test_a_file_that_is_not_there_is_answered_with_the_names_that_are(tmp_path):
+    from docx import Document
+
+    tools = tools_for(tmp_path)
+    folder = tmp_path / ".alysis_files" / "d4f17f36"
+    folder.mkdir(parents=True)
+    Document().save(folder / "Κανονισμός πολυκατοικίας (τ.docx")
+    for number in range(12):
+        (folder / f"notes {number}.txt").write_text("α", encoding="utf-8")
+    wanted = ".alysis_files/d4f17f36/Κανονισμός πολυκατοικίας (τελική έκδοση).docx"
+    with pytest.raises(ValueError) as refused:
+        tools["document_operation"].run({"action": "inspect", "source": wanted})
+    said = str(refused.value)
+    assert "It holds: 'Κανονισμός πολυκατοικίας (τ.docx'" in said and "and 5 more" in said
+    with pytest.raises(ValueError, match="no folder it could be in"):
+        tools["document_operation"].run({"action": "inspect", "source": "Αρχείο/α.docx"})

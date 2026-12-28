@@ -166,3 +166,79 @@ def test_search_artifacts_respects_total_byte_and_result_limits(tmp_path: Path) 
     assert result["scanned_bytes"] <= 700
     assert result["truncated"] is True
     assert all(len(item["snippet"]) <= 82 for item in result["results"])
+
+
+@pytest.mark.parametrize(
+    ("said", "typed"),
+    [
+        ("Η Μαρία πίνει σκέτο καφέ κάθε πρωί", "ΚΑΦΕ ΚΑΘΕ"),
+        ("Ο Γιώργος ήρθε χθες", "γιωργοσ"),
+        ("On se retrouve au café Écluse", "cafe ecluse"),
+        ("Cuộc họp ở Đà Nẵng", "họp ở đa nang"),
+        ('She said "go live" on Monday', 'said "go live"'),
+        ("Der Weg heißt Große Straße", "GROSSE STRASSE"),
+    ],
+)
+def test_search_finds_words_however_they_are_typed(tmp_path: Path, said: str, typed: str) -> None:
+    sessions = tmp_path / "sessions"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    store = _session(sessions, workspace, "past")
+    store.append("user_message", {"content": "ßİ " * 400 + said + " ."})
+    store.append("user_message", {"content": "something else"})
+    store.close()
+
+    result = search_workspace_sessions(
+        sessions_dir=sessions,
+        workspace_root=workspace,
+        query=typed,
+        limits=SessionSearchLimits(max_snippet_chars=120),
+    )
+
+    [match] = result["results"]
+    assert json.dumps(said, ensure_ascii=False)[1:-1] in match["snippet"]
+
+
+def test_search_shows_words_as_typed_before_words_without_their_accents(tmp_path: Path) -> None:
+    sessions = tmp_path / "sessions"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    for session_id, text in (("accented", "πότε φεύγουμε"), ("plain", "ποτε δεν ήρθε")):
+        store = _session(sessions, workspace, session_id)
+        store.append("user_message", {"content": text})
+        store.close()
+
+    def found(query: str) -> list[str]:
+        result = search_workspace_sessions(
+            sessions_dir=sessions, workspace_root=workspace, query=query
+        )
+        return sorted(item["session_id"] for item in result["results"])
+
+    assert found("ποτε") == ["plain"]
+    assert found("πότε") == ["accented"]
+    assert found("ποτέ") == ["accented", "plain"]
+
+
+def test_search_never_shows_the_tail_of_a_secret_beside_an_artifact_match(tmp_path: Path) -> None:
+    sessions = tmp_path / "sessions"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    store = _session(sessions, workspace, "offload")
+    store.append("session_start", {"content": "started"})
+    store.close()
+    artifacts = workspace / ".alysis" / "sessions" / "offload" / "tool_outputs"
+    artifacts.mkdir(parents=True)
+    (artifacts / "0.json").write_text(
+        "x " * 300 + "sk-" + "a1B2c3D4" * 12 + " στόχος " + "y " * 300, encoding="utf-8"
+    )
+
+    result = search_workspace_sessions(
+        sessions_dir=sessions,
+        workspace_root=workspace,
+        query="στόχος",
+        limits=SessionSearchLimits(max_snippet_chars=120),
+    )
+
+    [match] = result["results"]
+    assert "στόχος" in match["snippet"]
+    assert "a1B2c3D4" not in match["snippet"]

@@ -161,6 +161,19 @@ def test_real_session_delivers_image_to_provider_without_persisting_base64(tmp_p
     assert image_result()["image"]["data"] not in log
 
 
+def test_a_damaged_screenshot_is_refused_by_name(tmp_path):
+    output = io.BytesIO()
+    Image.effect_noise((20, 10), 60).save(output, "PNG")
+    raw = bytearray(output.getvalue())
+    raw[raw.index(b"IDAT") + 20] ^= 0xFF
+    result = image_result()
+    result["image"]["data"] = base64.b64encode(raw).decode()
+    viewer = EmbeddedBrowserViewer(root=tmp_path, cfg=visual_cfg())
+
+    with pytest.raises(ValueError, match="Invalid browser screenshot image"):
+        viewer.capture(result)
+
+
 def test_nonvisual_model_never_calls_screenshot_host(tmp_path):
     calls = []
     session = create_session(

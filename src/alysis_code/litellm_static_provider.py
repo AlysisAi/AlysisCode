@@ -195,7 +195,7 @@ def _candidate_rank(
 
 @lru_cache(maxsize=1)
 def _catalog_name_indexes(
-    keys: tuple[str, ...],
+    keys: tuple[Any, ...],
 ) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
     # Session setup resolves several roles against the same bundled catalog.
     # Cache only its name indexes: current metadata and provider ranking must
@@ -203,6 +203,8 @@ def _catalog_name_indexes(
     lower_index: dict[str, list[str]] = {}
     alias_index: dict[str, list[str]] = {}
     for key in keys:
+        if not isinstance(key, str) or key.casefold() in _NON_MODEL_TOP_LEVEL_KEYS:
+            continue
         lower_index.setdefault(key.casefold(), []).append(key)
         for alias in model_name_variants(key):
             alias_index.setdefault(alias.casefold(), []).append(key)
@@ -216,8 +218,7 @@ def _lookup_model_info(
     base_url: str | None = None,
     provider_hint: str | None = None,
 ) -> tuple[str, dict[str, Any]] | None:
-    keys = tuple(key for key, value in model_cost.items() if _is_model_catalog_entry(key, value))
-    lower_index, alias_index = _catalog_name_indexes(keys)
+    lower_index, alias_index = _catalog_name_indexes(tuple(model_cost))
 
     preferred_provider_tokens = _preferred_provider_tokens(base_url, provider_hint)
     candidates: list[tuple[tuple[int, int, int, int, int], str, dict[str, Any]]] = []

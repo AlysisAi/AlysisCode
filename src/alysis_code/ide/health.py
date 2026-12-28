@@ -13,7 +13,7 @@ from ..host_actions import (
 )
 from ..mcp.connector_host import MAX_CONNECTOR_PLUGINS, VERIFIED_CONNECTOR_PLUGIN_IDS
 from ..mcp.plugin_hub import MAX_HUB_APPS, MAX_HUB_TOOLS
-from ..run_outcome import OUTCOME_NOTES
+from ..run_outcome import CHECK_NOTES, OUTCOME_NOTES
 from ..surface.events import EVENT_REGISTRY
 from ..user_questions import QUESTION_TIMEOUT_SECONDS
 from .activity_events import activity_capabilities
@@ -24,6 +24,7 @@ from .approval_binding import (
     APPROVAL_BINDING_VERSION,
 )
 from .context_blocks import context_capabilities
+from .host_context import MAX_HOST_CONTEXT_CHARS, MAX_HOST_CONTEXT_PARTS
 from .management_protocol import MANAGEMENT_FEATURES
 from .protocol import EXPLICIT_SKILL_INVOCATION, PROTOCOL_VERSION
 
@@ -242,6 +243,15 @@ def capabilities_payload() -> dict[str, Any]:
             "project_folders": {"version": 1, "field": "project_folders", "scope": "turn"},
             "local_memory": {"version": 1, "field": "memory_scope", "scope": "turn"},
             "explicit_skill_invocation": dict(EXPLICIT_SKILL_INVOCATION),
+            # What the host adds for the model beside a message (host_context.py). An engine without
+            # it refuses the field, so a host sends it only where this is listed.
+            "host_context": {
+                "version": 1,
+                "field": "host_context",
+                "scope": "turn",
+                "max_parts": MAX_HOST_CONTEXT_PARTS,
+                "max_chars": MAX_HOST_CONTEXT_CHARS,
+            },
             "structured_surface_events": True,
             "graceful_shutdown": {
                 "supported": True,
@@ -276,7 +286,7 @@ def capabilities_payload() -> dict[str, Any]:
             "outcome_notes": {
                 "version": 1,
                 "opt_in": "session.create.outcome_notes",
-                "notes": list(OUTCOME_NOTES),
+                "notes": [*OUTCOME_NOTES, *CHECK_NOTES],
             },
             # plan_updated events, when the engine's plan tool setting is on.
             "plan": {"version": 1, "opt_in": "session.create.plan"},
@@ -284,12 +294,15 @@ def capabilities_payload() -> dict[str, Any]:
                 "version": 1,
                 "persistent_compaction": True,
                 "checkpoint_expected_head": True,
+                # checkpoint.list takes review, checkpoint.revert and checkpoint.redo take files.
+                "checkpoint_files": True,
                 "full_history_resume": True,
             },
             "desktop_connections": {"version": 1, "read_only": True},
             "host_mcp_instructions": {"version": 1},
             # session.create accepts task_output_directory (see _task_output_directory_param).
             "session_task_output_directory": {"version": 1},
+            "session_product": {"version": 1},
             "github_host_actions": {
                 "version": 1,
                 "actions": [action for action in HOST_ACTIONS if action.startswith("github.")],

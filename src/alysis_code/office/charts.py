@@ -67,7 +67,7 @@ EXAMPLE = {
 
 _BAD_TEXT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]|[\ud800-\udfff]")
 _LITERAL = r'"[^"\x00-\x1f]{1,20}"|[ $+\-()/:]'
-_NUMBER_FORMAT = re.compile(
+NUMBER_FORMAT = re.compile(
     rf"(?P<prefix>(?:{_LITERAL}){{0,4}})(?P<digits>#,##0|0)(?:\.(?P<decimals>0{{1,6}}))?"
     rf"(?P<percent>%?)(?P<suffix>(?:{_LITERAL}){{0,4}})\Z"
 )
@@ -200,7 +200,7 @@ class Chart(BaseModel):
     def _number_format(cls, value):
         if value is None or value == "General":
             return None
-        if not isinstance(value, str) or not _NUMBER_FORMAT.fullmatch(value):
+        if not isinstance(value, str) or not NUMBER_FORMAT.fullmatch(value):
             raise ValueError(
                 'must be like 0, 0.00, #,##0, 0.0% or #,##0.00 "€": digits with optional '
                 "decimals and %, other text in double quotes"
@@ -311,7 +311,7 @@ def precision(number_format: str | None) -> tuple[int, int] | None:
     """The decimals number_format shows, and the factor it multiplies by (100 for %)."""
     if not number_format:
         return None
-    match = _NUMBER_FORMAT.fullmatch(number_format)
+    match = NUMBER_FORMAT.fullmatch(number_format)
     return len(match["decimals"] or ""), 100 if match["percent"] else 1
 
 
@@ -324,7 +324,7 @@ def format_number(value: float, number_format: str | None, decimals: int = 0) ->
 
     grouping, percent, prefix, suffix = False, False, "", ""
     if number_format:
-        match = _NUMBER_FORMAT.fullmatch(number_format)
+        match = NUMBER_FORMAT.fullmatch(number_format)
         grouping = match["digits"] == "#,##0"
         decimals = len(match["decimals"] or "")
         percent = bool(match["percent"])
@@ -476,7 +476,6 @@ def chart_part(spec: Chart, workbook_rid: str) -> tuple[bytes, bytes]:
 C = "http://schemas.openxmlformats.org/drawingml/2006/chart"
 A = "http://schemas.openxmlformats.org/drawingml/2006/main"
 R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
-PACKAGE_RELATIONSHIP = R + "/package"
 CHART_RELATIONSHIP = R + "/chart"
 _PLOTS = {
     "barChart": None,
@@ -717,39 +716,3 @@ def _column_name(column: int) -> str:
         column, remainder = divmod(column - 1, 26)
         name = chr(65 + remainder) + name
     return name
-
-
-def chart_workbook_problem(data: bytes) -> str | None:
-    """Why an embedded chart data workbook is not a plain OOXML workbook, or None."""
-    try:
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            entries = archive.infolist()
-            names = [entry.filename for entry in entries]
-            if (
-                len(entries) > 512
-                or sum(entry.file_size for entry in entries) > 32 * 1024 * 1024
-                or len(set(names)) != len(names)
-            ):
-                return "Embedded chart data exceeds the supported size."
-            for entry in entries:
-                lowered = entry.filename.lower()
-                if entry.flag_bits & 1 or "\\" in lowered or ".." in lowered.split("/"):
-                    return "Embedded chart data must be a plain workbook."
-                if any(marker in lowered for marker in ("vbaproject", "embeddings/", "activex")):
-                    return "Embedded chart data must not hold programs or other files."
-                if lowered.endswith((".xml", ".rels")):
-                    raw = archive.read(entry)
-                    if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
-                        return "Embedded chart data must not use XML entities."
-                    if lowered.endswith(".rels"):
-                        for relation in ET.fromstring(raw):
-                            if relation.get("TargetMode", "").lower() == "external":
-                                return "Embedded chart data must not link to other files."
-            if "xl/workbook.xml" not in names or "[Content_Types].xml" not in names:
-                return "Embedded chart data must be an Excel workbook."
-            types = archive.read("[Content_Types].xml").lower()
-            if b"macroenabled" in types:
-                return "Embedded chart data must not hold programs or other files."
-    except (zipfile.BadZipFile, ET.ParseError, RuntimeError, NotImplementedError):
-        return "Embedded chart data must be a valid Excel workbook."
-    return None

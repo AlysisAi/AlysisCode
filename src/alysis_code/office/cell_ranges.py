@@ -17,7 +17,8 @@ GUIDE = (
     "number format, column width for a new column) and moves along with the range too. Cells that "
     "don't exist yet, such as a new column or new rows under the data, are added. Rows written "
     "directly below a table join it, as when typing them; see extended_tables in the result. A row "
-    "of totals stays outside: give it formulas over the table's rows, not typed sums."
+    "of totals stays outside: give it formulas over the table's rows, not typed sums. A new text in "
+    "a table's header cell renames the column."
 )
 
 
@@ -35,6 +36,22 @@ def _moved(formula: str, origin: str, cell: str) -> str:
         return Translator(formula, origin=origin).translate_formula(cell)
     except TokenizerError as error:
         raise ValueError("The range's formula cannot be read") from error
+
+
+def filled(area: str, value: object, position, limit: int):
+    """The cells of a new sheet that one entry for a range stands for, each with its place."""
+    top, left, bottom, right = _bounds(area, position)
+    if (bottom - top + 1) * (right - left + 1) > limit:
+        raise ValueError(f"{area} covers more than {limit} cells")
+    origin = f"{get_column_letter(left)}{top}"
+    formula = value.get("formula") if isinstance(value, dict) else None
+    for row in range(top, bottom + 1):
+        for column in range(left, right + 1):
+            cell = f"{get_column_letter(column)}{row}"
+            entry = value
+            if isinstance(formula, str) and cell != origin:
+                entry = {**value, "formula": _moved(formula, origin, cell)}
+            yield (row, column), entry
 
 
 def expand(changes: list, position, limit: int) -> list:
@@ -66,6 +83,36 @@ def expand(changes: list, position, limit: int) -> list:
                         f"{like[0] + row - first_row}"
                     )
                 result.append(entry)
+    return _with_later_formats(result)
+
+
+def _with_later_formats(changes: list) -> list:
+    """Changes in which one that only formats a cell joins the earlier one for that cell.
+
+    As in a spreadsheet program, where a column gets a number format and its last row bold type.
+    Two contents for one cell stay apart, for the caller to refuse."""
+    result: list = []
+    places: dict[tuple, int] = {}
+    for change in changes:
+        cell = isinstance(change, dict) and (change.get("sheet"), change.get("cell"))
+        if not cell or not all(isinstance(part, str) for part in cell):
+            result.append(change)
+            continue
+        earlier = result[places[cell]] if cell in places else None
+        styles = [entry.get("format", {}) for entry in (earlier, change) if entry]
+        if (
+            earlier is None
+            or "format_like" in change
+            or ({"value", "formula"} & set(earlier) and {"value", "formula"} & set(change))
+            or not all(isinstance(style, dict) for style in styles)
+        ):
+            places.setdefault(cell, len(result))
+            result.append(change)
+            continue
+        joined = {**earlier, **change}
+        if any(styles):
+            joined["format"] = {**styles[0], **styles[1]}
+        result[places[cell]] = joined
     return result
 
 
@@ -147,6 +194,22 @@ def rows_joining_table(bounds, before, now, written, merged, *, sheet: str) -> t
             return bottom, True
         bottom += 1
     return bottom, False
+
+
+def column_title(value, others: list[str], old: str, formulas) -> str:
+    """The checked new title of a table's column. The table keeps its columns' titles a second
+    time, and formulas can use them, so all have to say the same."""
+    if not isinstance(value, str) or not value.strip() or value.startswith("="):
+        raise ValueError("The title of a table's column must be text")
+    if len(value) > 255 or value.casefold() in {other.casefold() for other in others}:
+        raise ValueError(
+            f"The table needs a title of its own for each column, at most 255 characters: {value[:80]!r}"
+        )
+    if value != old and any("[" in formula and old in formula for formula in formulas):
+        raise ValueError(
+            f"Formulas use the column {old!r} by its title, so it can't be renamed here"
+        )
+    return value
 
 
 def outside(sheet: str, table: str, row: int) -> dict:

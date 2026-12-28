@@ -12,6 +12,7 @@ from alysis_code import cli as cli_mod
 from alysis_code.hooks import (
     build_hook_audit_event,
     hook_audit_artifact_path,
+    is_project_hooks_config_trusted,
     load_resolved_hooks_config,
     project_hooks_config_path,
 )
@@ -479,6 +480,7 @@ def test_hooks_init_creates_starter_config_and_gitignore_entry(tmp_path: Path) -
     assert "SessionStart" in payload["hooks"]
     gitignore_text = (workspace / ".gitignore").read_text(encoding="utf-8")
     assert ".alysis/hooks.local.json" in gitignore_text
+    assert is_project_hooks_config_trusted(workspace_root=workspace, config_path=local_config)
 
 
 def test_hooks_init_refuses_to_overwrite_without_force(tmp_path: Path) -> None:
@@ -641,11 +643,19 @@ def test_hooks_enable_and_disable_toggle_local_layer(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
+    # Switching a hook neither trusts a file nobody reviewed nor takes back a given trust.
+    toggle = ["hooks", "enable", "toggle.me", "--path", str(workspace)]
+    assert runner.invoke(cli_mod.app, toggle).exit_code == 0
+    assert not is_project_hooks_config_trusted(workspace_root=workspace, config_path=local_config)
+    trust = ["hooks", "trust", "--layer", "local", "--path", str(workspace)]
+    assert runner.invoke(cli_mod.app, trust).exit_code == 0
+
     disable_result = runner.invoke(
         cli_mod.app,
         ["hooks", "disable", "toggle.me", "--path", str(workspace)],
     )
     assert disable_result.exit_code == 0
+    assert is_project_hooks_config_trusted(workspace_root=workspace, config_path=local_config)
     payload = json.loads(local_config.read_text(encoding="utf-8"))
     assert payload["hooks"]["SessionStart"][0]["hooks"][0]["enabled"] is False
 

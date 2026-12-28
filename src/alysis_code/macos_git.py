@@ -10,9 +10,12 @@ from __future__ import annotations
 import os
 import shlex
 import subprocess
+from collections.abc import Iterable
 from pathlib import Path
+from typing import NamedTuple
 
 from .config import ConfigError
+from .git_ignore_rules import personal_ignore_rules
 
 GIT_EXECUTABLE = "/usr/bin/git"
 
@@ -36,11 +39,20 @@ GIT_PROGRAM_ENTRIES = (
 )
 
 
-def stage_global_preferences(home: Path) -> None:
-    """Project identity/format/signing preferences into the private scratch HOME.
+class GlobalPreferences(NamedTuple):
+    config: bytes
+    ignored: bytes  # what the person ignores in every project, as in a .gitignore
 
-    Do not grant processes access to the real HOME, include files, credential
-    helpers, aliases or hook commands. Preserve signing requirements: unavailable
+
+def global_preferences(
+    project: Path, *, git: str = GIT_EXECUTABLE, writable: Iterable[Path] = ()
+) -> GlobalPreferences:
+    """The person's identity/format/signing preferences for ``project``, as a Git configuration.
+
+    A command in the sandbox gets these and never the real HOME, credential
+    helpers, aliases or hook commands. Files that the configuration includes
+    count: many people keep the identity for their work in one that applies to
+    some folders. Preserve signing requirements: unavailable
     keys must fail a commit instead of silently producing an unsigned commit.
     """
     environment = {"HOME": str(Path.home()), "GIT_CONFIG_NOSYSTEM": "1"}
@@ -48,49 +60,54 @@ def stage_global_preferences(home: Path) -> None:
         if key in os.environ:
             environment[key] = os.environ[key]
     pattern = (
-        r"^(user\.(name|email|signingkey)|core\.(autocrlf|eol|safecrlf)|"
+        r"^(user\.(name|email|signingkey)|core\.(autocrlf|eol|safecrlf|quotepath|excludesfile)|"
         r"(commit|tag)\.gpgsign|gpg\.format|i18n\.commitencoding)$"
     )
+    query = [git, "--no-pager", "config", "--global", "--includes", "--null"]
     try:
-        result = subprocess.run(
-            [
-                GIT_EXECUTABLE,
-                "--no-pager",
-                "config",
-                "--global",
-                "--no-includes",
-                "--null",
-                "--get-regexp",
-                pattern,
-            ],
-            cwd=home,
-            env=environment,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=5,
-        )
+        # Git opens the project's repository first and stops where that is damaged. The person's
+        # own settings are still good then, without those for some folders only.
+        for folder in (project, project.anchor):
+            result = subprocess.run(
+                [*query, "--get-regexp", pattern],
+                cwd=folder,
+                env=environment,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=5,
+            )
+            if result.returncode in (0, 1):
+                break
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ConfigError(
             "Could not read global Git preferences; no command was launched."
         ) from exc
     if result.returncode not in (0, 1):
         raise ConfigError("Invalid global Git preferences; no command was launched.")
-    lines = []
+    # Otherwise Git writes every name outside English as numbers, as in "\316\261.txt". What the
+    # person set comes after it and counts.
+    lines = [b"[core]\nquotepath = false\n"]
+    excludes_file = None
     for record in result.stdout.split(b"\0"):
         if not record:
             continue
         key, separator, value = record.partition(b"\n")
         if not separator or len(value) > 4096:
             raise ConfigError("Invalid global Git preference.")
+        if key == b"core.excludesfile":
+            excludes_file = os.fsdecode(value)
+            continue
         section, name = key.rsplit(b".", 1)
         value = value.replace(b"\\", b"\\\\").replace(b'"', b'\\"')
         value = value.replace(b"\n", b"\\n").replace(b"\t", b"\\t").replace(b"\b", b"\\b")
         lines.append(b"[" + section + b"]\n" + name + b' = "' + value + b'"\n')
-    (home / ".gitconfig").write_bytes(b"".join(lines))
+    return GlobalPreferences(
+        b"".join(lines), personal_ignore_rules(excludes_file, writable=(project, *writable))
+    )
 
 
 def literal_git_argv(command: str) -> list[str] | None:
-    commands = _literal_git_commands(command)
+    commands = literal_git_commands(command)
     if commands is None or len(commands) != 1:
         return None
     return commands[0][0]
@@ -153,7 +170,7 @@ def literal_git_process(command: str) -> list[str] | None:
     evaluated as shell code. A mixed command or expansion uses the ordinary
     sandbox instead; it cannot acquire Git's metadata permission.
     """
-    commands = _literal_git_commands(command)
+    commands = literal_git_commands(command)
     if commands is None:
         return None
     if len(commands) == 1:
@@ -164,7 +181,7 @@ def literal_git_process(command: str) -> list[str] | None:
     return ["/bin/sh", "-c", script]
 
 
-def _literal_git_commands(command: str) -> list[tuple[list[str], str]] | None:
+def literal_git_commands(command: str) -> list[tuple[list[str], str]] | None:
     quote = None
     argv = []
     commands = []

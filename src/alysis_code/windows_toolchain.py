@@ -11,6 +11,8 @@ import hashlib
 import json
 import os
 import shutil
+import stat
+import threading
 from collections.abc import MutableMapping
 from pathlib import Path
 
@@ -57,6 +59,131 @@ def _verify_bundled_git_files(root: Path, files: dict[str, str]) -> None:
         list(pool.map(verify, files))
 
 
+def _open_unwritable(path: Path) -> int | None:
+    """Open a file so that nobody can write to it, by any of its names, until it is closed.
+
+    Others may still read, run, rename and delete it, so an update isn't held up. None when
+    the computer can't promise this, or while somebody has the file open for writing.
+    """
+    if os.name != "nt":
+        return None
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    # GENERIC_READ; share reading and deleting, never writing; existing files, no links.
+    handle = kernel.CreateFileW(str(path), 0x80000000, 0x1 | 0x4, None, 3, 0x00200000, None)
+    if handle in (None, wintypes.HANDLE(-1).value):
+        return None
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except OSError:
+        kernel.CloseHandle(handle)
+        return None
+
+
+class _CheckedFiles:
+    """Files whose content was checked and has been held unwritable ever since."""
+
+    def __init__(self, root: Path, files: dict[str, str]) -> None:
+        self.root = root
+        self.files = dict(files)
+        self._held: dict[str, tuple[int, tuple[int, int]]] = {}
+
+    def check(self) -> bool:
+        """Check every file as ``_verify_bundled_git_files`` does; tell whether all are held."""
+        # Held first, then checked: what is read below can't change afterwards.
+        for relative in self.files:
+            descriptor = _open_unwritable(self.root / relative)
+            if descriptor is None:
+                self.close()
+                break
+            self._held[relative] = (descriptor, _identity(os.fstat(descriptor)))
+        try:
+            _verify_bundled_git_files(self.root, self.files)
+        except BaseException:
+            self.close()
+            raise
+        return bool(self._held) and self.still_there()
+
+    def still_there(self) -> bool:
+        """Whether each path still leads, without a link, to the file that is held."""
+        try:
+            for relative, (_descriptor, identity) in self._held.items():
+                found = os.lstat(self.root / relative)
+                if _is_link(found) or _identity(found) != identity:
+                    return False
+        except OSError:
+            return False
+        return True
+
+    def close(self) -> None:
+        while self._held:
+            os.close(self._held.popitem()[1][0])
+
+
+def _identity(status: os.stat_result) -> tuple[int, int]:
+    return status.st_dev, status.st_ino
+
+
+def _is_link(status: os.stat_result) -> bool:
+    attributes = getattr(status, "st_file_attributes", 0)
+    return stat.S_ISLNK(status.st_mode) or bool(attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _require_only_pinned_files(root: Path, files: dict[str, str]) -> None:
+    """Refuse a file too many, such as a library that Git would load, and any link."""
+    actual = set()
+    for path in root.rglob("*"):
+        status = path.lstat()
+        if _is_link(status):
+            raise ValueError("Bundled Git contains a link")
+        if not stat.S_ISDIR(status.st_mode):
+            actual.add(path.relative_to(root).as_posix())
+    if actual != set(files) | {"bundle-manifest.json"}:
+        raise ValueError("Bundled Git file inventory changed")
+
+
+_checked_git: _CheckedFiles | None = None
+_checked_git_lock = threading.Lock()
+
+
+def _admit_bundled_git_files(root: Path, files: dict[str, str]) -> None:
+    """Refuse the bundled Git unless every file has the pinned content now.
+
+    Reading its many files for every command takes seconds on a slow or busy computer. Files
+    that this engine has checked and kept unwritable since can't have other content, so then
+    only their places are looked at again: each path must still lead to the held file, with
+    no link on the way and nothing beside them. Anything else is read and checked as before.
+    """
+    global _checked_git
+    _require_only_pinned_files(root, files)
+    with _checked_git_lock:
+        known = _checked_git
+        if known is not None:
+            if known.root == root and known.files == files and known.still_there():
+                return
+            _checked_git = None
+            known.close()
+        checked = _CheckedFiles(root, files)
+        if checked.check():
+            _checked_git = checked
+        else:
+            checked.close()
+
+
 def tool_installation_roots() -> dict[str, Path]:
     """Known installation slots, including absent ones. These paths alone grant no access."""
     parent = program_files()
@@ -91,10 +218,7 @@ def installed_tools(*, only: set[str] | None = None) -> dict[str, tuple[Path, Pa
         ):
             raise ValueError("Bundled Git manifest integrity check failed")
         manifest = json.loads(raw)
-        actual = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
-        if actual != set(manifest["files"]) | {"bundle-manifest.json"}:
-            raise ValueError("Bundled Git file inventory changed")
-        _verify_bundled_git_files(root, manifest["files"])
+        _admit_bundled_git_files(root, manifest["files"])
         result["git"] = (root / "cmd/git.exe", root)
     signer_root = roots.get("git-sign")
     if signer_root is not None and signer_root.exists():

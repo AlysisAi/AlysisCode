@@ -10,9 +10,9 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .bounded_capture import run_capture
-from .file_classification import BROAD_SOURCE_EXTENSIONS, INFERRED_FILE_EXTENSIONS, classify_path
-from .git_safe import build_git_cmd, build_git_process_env, git_listing_may_apply
+from .bounded_capture import ask_git
+from .file_classification import classify_path
+from .git_safe import git_listing_may_apply
 from .runtime_artifacts import is_runtime_artifact_path
 from .sandbox_bookkeeping import command_file_signature, is_reservation_file
 
@@ -40,56 +40,6 @@ _BROAD_NON_PACKAGE_DIR_NAMES = {
     "tool",
     "tools",
 }
-_INFERRED_FILE_EXTENSIONS = INFERRED_FILE_EXTENSIONS
-_INFERRED_SOURCE_FILE_EXTENSIONS = frozenset(
-    suffix.lstrip(".").casefold() for suffix in BROAD_SOURCE_EXTENSIONS
-)
-_PATH_HINT_RE = re.compile(
-    r"(?<![\w/-])("
-    r"(?:\.[A-Za-z0-9_-]+(?:/[A-Za-z0-9_.-]+)*)"
-    r"|(?:[A-Za-z0-9_-]+(?:/[A-Za-z0-9_.-]+)+)"
-    r"|(?:[A-Za-z0-9_.-]+\.[A-Za-z0-9_*?\[\]-]+)"
-    r"|(?:README(?:\.md)?)"
-    r"|(?:Dockerfile|Makefile|LICENSE|NOTICE|CHANGELOG)"
-    r")(?![\w/-])"
-)
-_PATH_HINT_CONTEXT_SPLIT_RE = re.compile(r"[\n;]+|(?<=[.!?])\s+")
-_FORBIDDEN_PATH_DIRECT_PREFIX_RE = re.compile(
-    r"(?:^|[\s,(])(?:(?:do\s+not|don't|must\s+not|never)\s+"
-    r"(?:edit|modify|change|touch|write(?:\s+to)?|update|delete|remove|create)"
-    r"|without\s+(?:touching|modifying|changing|writing\s+to)"
-    r"|not\s+(?:touch|read|write|include)"
-    r"|no\s+longer\s+read"
-    r"|(?:exclude|ignore|skip)"
-    r"|(?:leave|keep)\s+(?:the\s+)?(?:file\s+)?"
-    r"|(?:preserve|retain|maintain)\s+(?:the\s+)?(?:file\s+)?)\s+"
-    r"(?:the\s+)?(?:(?:untracked|tracked|existing|current|local|generated|root|"
-    r"workspace|repo|repository)\s+){0,3}(?:file\s+)?$",
-    re.IGNORECASE,
-)
-_FORBIDDEN_PATH_DIRECT_OBJECT_RE = re.compile(
-    r"\b(?:preserve|retain|maintain|leave|keep)\s+(?:the\s+)?"
-    r"(?:(?:untracked|tracked|existing|current|local|generated|root|workspace|repo|repository)\s+){0,3}"
-    r"(?:file\s+)?$",
-    re.IGNORECASE,
-)
-_FORBIDDEN_PATH_SUFFIX_MARKER_RE = re.compile(
-    r"^\s*(?:file\s+)?(?:is|are|must\s+remain|should\s+remain|stays?|stay|left)?\s*"
-    r"(?:not\s+)?(?:untouched|unchanged|unmodified|preserved|not\s+modified|"
-    r"not\s+changed|not\s+touched)\b"
-    r"|^\s*(?:file\s+)?not\s+(?:modified|changed|touched|written)\b",
-    re.IGNORECASE,
-)
-_CONDITIONAL_FORBIDDEN_PATH_EXCEPTION_RE = re.compile(
-    r"\bunless\s+(?:a\s+|the\s+)?(?:genuine\s+|real\s+|actual\s+)?"
-    r"(?:bug|defect|implementation\s+bug|product\s+bug)\s+"
-    r"(?:is\s+)?(?:found|discovered|identified|confirmed)\b"
-    r"|\bunless\s+(?:it\s+is\s+)?(?:necessary|required|needed)\s+"
-    r"(?:to\s+fix|for\s+the\s+fix|to\s+make\s+verification\s+pass)\b"
-    r"|\bexcept\s+(?:when|if)\s+(?:it\s+is\s+)?(?:necessary|required|needed)\b",
-    re.IGNORECASE,
-)
-_FORBIDDEN_PATH_MARKER_WINDOW_CHARS = 100
 _NON_MATERIAL_ROOT_SCRATCH_FILENAMES = frozenset(
     {
         "command_output.txt",
@@ -138,7 +88,9 @@ _CARGO_WORKSPACE_RE = re.compile(r"(?m)^\s*\[workspace\]\s*$")
 _CARGO_PACKAGE_RE = re.compile(r"(?m)^\s*\[package\]\s*$")
 _RUST_SCOPE_DIR_NAMES = frozenset({"src", "tests", "test", "benches", "examples"})
 _RUST_ENTRYPOINT_FILENAMES = ("lib.rs", "main.rs")
-_READ_ONLY_GIT_TIMEOUT_S = 5.0
+# The turn's base when Git did not answer as the turn began. The current commit is no
+# stand-in for it: what the turn committed would then not be a change.
+UNREAD_GIT_BASE = "unread"
 _UNTRACKED_SOURCE_KINDS = frozenset(
     {"config", "fixture", "frontend_surface", "implementation", "source", "test"}
 )
@@ -198,15 +150,7 @@ def _run_git_capture(
     root: Path, args: list[str], *, text: bool = False
 ) -> subprocess.CompletedProcess[Any] | None:
     # Diffs and checkouts write the index, which runs the project's hooks.
-    try:
-        return run_capture(
-            build_git_cmd(root, args),
-            text=text,
-            env=build_git_process_env(),
-            timeout=_READ_ONLY_GIT_TIMEOUT_S,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+    return ask_git(root, args, text=text)
 
 
 def _has_glob(value: str) -> bool:
@@ -274,52 +218,6 @@ def _existing_directory_scope_pattern(value: str, *, root: Path | None) -> str |
     if not candidate.is_dir():
         return None
     return cleaned + "/**"
-
-
-def extract_repo_path_hints(text: str) -> list[str]:
-    seen: set[str] = set()
-    hints: list[str] = []
-    for match in _PATH_HINT_RE.findall(text or ""):
-        normalized = normalize_repo_path_entry(match)
-        if not normalized:
-            continue
-        tail = normalized.rstrip("/").split("/")[-1]
-        if tail not in _SPECIAL_FILENAMES:
-            if "." not in tail:
-                continue
-            ext = tail.rsplit(".", 1)[1].lower()
-            if ext not in _INFERRED_FILE_EXTENSIONS:
-                continue
-            if (
-                "/" not in normalized
-                and ext in _INFERRED_SOURCE_FILE_EXTENSIONS
-                and not _single_segment_source_hint_looks_pathlike(tail)
-            ):
-                continue
-        head_segment = normalized.split("/", 1)[0]
-        if head_segment.isdigit():
-            continue
-        if normalized in seen:
-            continue
-        seen.add(normalized)
-        hints.append(normalized)
-    if "README.md" in seen and "README" in seen:
-        hints = [hint for hint in hints if hint != "README"]
-    return hints
-
-
-def _single_segment_source_hint_looks_pathlike(tail: str) -> bool:
-    stem, _sep, _ext = tail.rpartition(".")
-    if not stem:
-        return False
-    if stem in {"__init__", "conftest"}:
-        return True
-    if stem.casefold() in {"setup", "manage", "index", "main", "app", "server", "client"}:
-        return True
-    # Standalone prose like "Next.js" is not a repo-relative path hint. Single-token inferred
-    # source filenames must look like conventional file names; slash-qualified paths are handled
-    # before this helper.
-    return stem == stem.casefold() and bool(re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", stem))
 
 
 def _scope_glob_variants(pattern: str) -> tuple[str, ...]:
@@ -573,9 +471,12 @@ _NODE_LOCKFILES_BY_PACKAGE_MANAGER = {
     "npm": "package-lock.json",
     "pnpm": "pnpm-lock.yaml",
     "yarn": "yarn.lock",
-    "bun": "bun.lockb",
+    "bun": "bun.lock",
 }
-_NODE_LOCKFILE_NAMES = frozenset(_NODE_LOCKFILES_BY_PACKAGE_MANAGER.values())
+_BUN_OLDER_LOCKFILE = "bun.lockb"
+_NODE_LOCKFILE_NAMES = frozenset(
+    {*_NODE_LOCKFILES_BY_PACKAGE_MANAGER.values(), _BUN_OLDER_LOCKFILE}
+)
 _PYPROJECT_LOCKFILE_RULES = (
     ("poetry.lock", "[tool.poetry]", "poetry"),
     ("uv.lock", "[tool.uv]", "uv"),
@@ -613,6 +514,8 @@ def _node_lock_support_patterns_for_path(*, root: Path, path: str) -> list[str]:
     manager = _package_manager_from_package_json(package_json)
     if manager in _NODE_LOCKFILES_BY_PACKAGE_MANAGER:
         lock_name = _NODE_LOCKFILES_BY_PACKAGE_MANAGER[manager]
+        if manager == "bun" and (package_dir / _BUN_OLDER_LOCKFILE).is_file():
+            lock_name = _BUN_OLDER_LOCKFILE
     else:
         existing = sorted(name for name in _NODE_LOCKFILE_NAMES if (package_dir / name).is_file())
         if len(existing) == 1:
@@ -824,20 +727,6 @@ def is_untracked_source_path(path: str, *, root: Path | None = None) -> bool:
     return classify_path(normalized).kind in _UNTRACKED_SOURCE_KINDS
 
 
-def is_existing_test_layout_path(path: str) -> bool:
-    normalized = _normalize_path(path).rstrip("/")
-    if not normalized or normalized.startswith(("/", "../")):
-        return False
-    parsed = PurePosixPath(normalized)
-    filename = parsed.name.casefold()
-    directory_parts = {part.casefold() for part in parsed.parts[:-1]}
-    return bool(
-        directory_parts & {"tests", "testing"}
-        or (filename.startswith("test_") and filename.endswith(".py"))
-        or filename.endswith("_test.py")
-    )
-
-
 # Git's name for a tree with nothing in it, in each object format. Git answers
 # for it in every repository, whether or not the object was ever written.
 _EMPTY_TREE = {
@@ -865,26 +754,55 @@ def resolve_workspace_git_base(root: Path) -> str | None:
         text=True,
     )
     if head is None:
-        return None
+        return UNREAD_GIT_BASE
     if head.returncode == 0:
         return head.stdout.strip() or None
     inside = _run_git_capture(root, ["rev-parse", "--is-inside-work-tree"], text=True)
     if inside is None:
-        return None
+        return UNREAD_GIT_BASE
     if inside.returncode == 0 and inside.stdout.strip().casefold() == "true":
         # A repository: only one whose branch has no commit yet has nothing
         # behind it. A HEAD that cannot be read is not that, and has no base.
         branch = _run_git_capture(root, ["symbolic-ref", "-q", "HEAD"], text=True)
-        if branch is None or branch.returncode != 0 or not branch.stdout.strip():
+        if branch is None:
+            return UNREAD_GIT_BASE
+        if branch.returncode != 0 or not branch.stdout.strip():
             return None
         born = _run_git_capture(
             root, ["rev-parse", "--verify", "-q", branch.stdout.strip() + "^{commit}"], text=True
         )
-        if born is None or born.returncode == 0:
+        if born is None:
+            return UNREAD_GIT_BASE
+        if born.returncode == 0:
             return None
     kind = _run_git_capture(root, ["rev-parse", "--show-object-format"], text=True)
     name = kind.stdout.strip() if kind is not None and kind.returncode == 0 else "sha1"
     return _EMPTY_TREE.get(name, _EMPTY_TREE["sha1"])
+
+
+def committed_to_a_local_branch_since(root: Path, when: float, *, base_ref: str | None) -> bool:
+    """Whether a local branch, or the present place, got a commit since ``when`` (epoch seconds).
+
+    Work committed on another branch leaves no difference in the folder once the first branch
+    is back. ``base_ref`` is where the turn began: what it holds is not new. False where Git
+    cannot say.
+    """
+    if not base_ref or base_ref == UNREAD_GIT_BASE:
+        return False
+    found = _run_git_capture(
+        root,
+        [
+            "rev-list",
+            "--max-count=1",
+            f"--max-age={int(when)}",
+            "--branches",
+            "HEAD",
+            f"^{base_ref}",
+            "--",
+        ],
+        text=True,
+    )
+    return found is not None and found.returncode == 0 and bool(found.stdout.strip())
 
 
 def list_untracked_entries(root: Path, *, limit: int = 5000) -> tuple[str, ...]:
@@ -948,7 +866,7 @@ def inspect_workspace_git_diff(
     is the work when that is what was asked, and no diff shows it.
     """
 
-    if shutil.which("git") is None:
+    if shutil.which("git") is None or base_ref == UNREAD_GIT_BASE:
         return WorkspaceGitDiffState(available=False)
 
     inside_worktree = _run_git_capture(

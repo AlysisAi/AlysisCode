@@ -104,7 +104,7 @@ def _show(reader, directory, revision, path, literal):
 
 
 def literal_git_argv(command: str) -> list[str] | None:
-    if len(command) > 8000 or any(c in command for c in "\n\r"):
+    if len(command) > 8000:
         return None
     # Preserve literal quoted argv before the conservative approval lexer
     # rejects opaque-looking text even inside quotes. Double-quoted expansion
@@ -122,13 +122,27 @@ def literal_git_argv(command: str) -> list[str] | None:
 
     def quoted(match):
         nonlocal unsafe
-        quote, content = match[0][0], match[0][1:-1]
+        if match["here"] is not None:
+            quote, content = match["here"], match["text"]
+        else:
+            quote, content = match[0][0], match[0][1:-1]
+            # What is left of a text block that is not one: its marks would end up in the text.
+            unsafe |= match.string[: match.start()].endswith("@") and content[:1] in "\r\n"
+            content = content.replace(quote * 2, quote)
         if quote == '"' and any(c in content for c in "$`"):
             unsafe = True
-        return quote + token(content.replace(quote * 2, quote)) + quote
+        return quote + token(content) + quote
 
-    text = re.sub(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"", quoted, command.strip())
-    if unsafe or any(c in text for c in "$`#"):
+    # PowerShell's text block (@' to '@ on lines of their own) comes before plain quotes.
+    text = re.sub(
+        r"(?<!\S)@(?P<here>['\"])[ \t]*\r?\n(?P<text>.*?)\r?\n(?P=here)@(?!\S)"
+        r"|'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"",
+        quoted,
+        command.strip(),
+        flags=re.DOTALL,
+    )
+    # A line break inside quotes belongs to a commit message; elsewhere it ends the command.
+    if unsafe or any(c in text for c in "$`#\n\r"):
         return None
     # Unquoted numeric reflog selectors are also unambiguous Git literals.
     text = re.sub(r"[A-Za-z0-9_./-]*@\{[0-9]+\}", lambda match: token(match[0]), text)

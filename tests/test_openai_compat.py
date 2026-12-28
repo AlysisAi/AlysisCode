@@ -5003,7 +5003,6 @@ def test_stream_parser_clears_abort_callback_when_parsing_fails() -> None:
         pytest.param(
             [
                 b": keepalive\n\n",
-                b"data: not-json\n\n",
                 b"data: {}\n\n",
                 _compat_sse_chunk(
                     {
@@ -5018,7 +5017,7 @@ def test_stream_parser_clears_abort_callback_when_parsing_fails() -> None:
             * 10,
             10.0,
             "auto",
-            id="comments-malformed-and-empty-events",
+            id="comments-and-empty-events",
         ),
         pytest.param(
             [

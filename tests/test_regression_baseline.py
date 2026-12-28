@@ -14,6 +14,7 @@ from alysis_code.agent.regression_baseline import (
     baseline_command_key,
     classify_regression_diff,
     command_is_test_runner,
+    failing_before,
     node_id_file_path,
     parse_pytest_report,
     parse_test_report,
@@ -25,10 +26,9 @@ from alysis_code.agent.verification import (
     _completion_gate_problems,
     _completion_gate_repair_stage,
     _record_tool_effect,
-    build_regressions_unresolved_marker,
-    build_unattributed_failures_marker,
 )
 from alysis_code.config import AppConfig, ConfigError, set_config_value
+from alysis_code.run_outcome import check_note_line, check_notes
 
 # ---------------------------------------------------------------------------
 # Test 1: parsers (fact extraction; conservative on ambiguity; deterministic)
@@ -719,19 +719,18 @@ def test_gate_disabled_state_reverts_to_legacy() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_regressions_unresolved_marker_is_visible_and_distinct() -> None:
-    marker = build_regressions_unresolved_marker(["m.py::c"], baseline_command="pytest m")
-    assert "REGRESSIONS UNRESOLVED" in marker
-    assert "m.py::c" in marker
-    assert "pytest m" in marker
-    assert "UNATTRIBUTED" not in marker
-
-
-def test_unattributed_marker_is_visible_and_distinct() -> None:
-    marker = build_unattributed_failures_marker(["m.py::c"])
-    assert "UNATTRIBUTED FAILURES" in marker
-    assert "m.py::c" in marker
-    assert "REGRESSIONS UNRESOLVED" not in marker
+def test_broken_tests_and_unknown_causes_are_told_apart() -> None:
+    broken, unknown = check_notes(
+        [
+            ("tests_cause_unknown", ["m.py::c", "δοκιμές.py::δ"]),
+            # Two checks found the same broken test: it is said once, and as what is known.
+            ("tests_broken", ["m.py::c"]),
+            ("tests_broken", ("m.py::c",)),
+        ]
+    )
+    assert check_note_line(broken) == ("A test that passed before the change now fails: `m.py::c`.")
+    assert check_note_line(unknown).startswith("A test fails after the change: `δοκιμές.py::δ`.")
+    assert "not known whether the change caused this" in check_note_line(unknown)
 
 
 def test_nudge_names_regressions_and_is_action_only() -> None:
@@ -889,6 +888,71 @@ def test_baseline_existence_does_not_merge_regression_commands() -> None:
     assert diff.unattributed == ("tests/test_other.py::test_other",)
     assert diff.regressions == ()
     assert set(state.test_baselines) == {baseline_command_key(baseline_command)}
+
+
+_PRUEBA = "pruebas/test_añadir.py::test_suma[ñandú]"
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("python -m pytest -q; python -c 'print(1)'", "pytest -q"),
+        ("python -m pytest -q 2>&1 | tail -40", "pytest pruebas"),
+        ("pytest -q && echo listo", "pytest -q pruebas; echo listo"),
+        ("PYTHONPATH=src pytest", "env PYTHONPATH=src python3 -m pytest -q"),
+        ("python -m unittest", "python -m unittest -v; git status"),
+    ],
+)
+def test_a_test_seen_failing_before_the_change_is_known_under_any_command(before, after) -> None:
+    state = TurnExecutionState(execution_requested=True)
+    state.note_test_execution(
+        command=before, report=_rep("1 failed, 4 passed in 1s", failed=(_PRUEBA,))
+    )
+    state.note_verification_relevant_edit()
+    # Another test fails now that no comparable run saw: its cause stays unknown.
+    state.note_test_execution(
+        command=after,
+        report=_rep("2 failed, 3 passed in 1s", failed=(_PRUEBA, "pruebas/test_b.py::test_b")),
+    )
+    diff = state.compute_regression_diff(enabled=True)
+    assert diff.pre_existing == (_PRUEBA,)
+    assert diff.unattributed == ("pruebas/test_b.py::test_b",)
+    assert diff.regressions == ()
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        # Another folder has other files behind the same test ids.
+        ("cd packages/a && pytest | tail -5", "pytest -q"),
+        ("cd packages/a && pytest | tail -5", "cd packages/b && pytest -q | tail -5"),
+        # Other variables, another test.
+        ("MODE=old pytest", "pytest -q"),
+        ("export MODE=old; pytest | tail -5", "pytest -q"),
+    ],
+)
+def test_a_failure_from_another_folder_or_environment_explains_nothing(before, after) -> None:
+    earlier = _rep("1 failed, 4 passed in 1s", failed=(_PRUEBA,))
+    assert failing_before(after, [(before, earlier)]) == frozenset()
+
+
+def test_an_incomplete_report_from_before_explains_nothing() -> None:
+    earlier = _rep("2 failed, 4 passed in 1s", failed=(_PRUEBA,))
+    assert failing_before("pytest -q", [("pytest pruebas", earlier)]) == frozenset()
+
+
+def test_the_same_command_still_tells_a_broken_test() -> None:
+    """A run of the same command in which the test passed outweighs another that failed."""
+    state = TurnExecutionState(execution_requested=True)
+    state.note_test_execution(command="pytest -q", report=_rep("5 passed in 1s"))
+    state.note_test_execution(
+        command="pytest pruebas", report=_rep("1 failed, 4 passed in 1s", failed=(_PRUEBA,))
+    )
+    state.note_verification_relevant_edit()
+    state.note_test_execution(
+        command="pytest -q", report=_rep("1 failed, 4 passed in 1s", failed=(_PRUEBA,))
+    )
+    assert state.compute_regression_diff(enabled=True).regressions == (_PRUEBA,)
 
 
 # ---------------------------------------------------------------------------

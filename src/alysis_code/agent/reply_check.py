@@ -780,6 +780,8 @@ def turn_reply_check(
     identity = None
     if owl_profile is not None:
         identity = {"name": owl_profile.name, "title": owl_profile.title}
+        if own_email := getattr(owl_profile, "own_email", ""):
+            identity["own email address"] = own_email
         capabilities = []
         if getattr(owl_profile, "general_assistant", False):
             identity["role"] = "General assistant"

@@ -50,19 +50,19 @@ class TestPidAlive(unittest.TestCase):
 
 class TestNonInteractiveDefaults(unittest.TestCase):
     def test_all_required_defaults_are_present(self) -> None:
-        applied = sp.apply_non_interactive_defaults({})
+        applied = sp.apply_command_defaults({})
         self.assertEqual(applied["DEBIAN_FRONTEND"], "noninteractive")
         self.assertEqual(applied["GIT_TERMINAL_PROMPT"], "0")
         self.assertEqual(applied["PIP_NO_INPUT"], "1")
 
     def test_existing_values_are_never_overridden(self) -> None:
-        applied = sp.apply_non_interactive_defaults({"DEBIAN_FRONTEND": "dialog"})
+        applied = sp.apply_command_defaults({"DEBIAN_FRONTEND": "dialog"})
         self.assertEqual(applied["DEBIAN_FRONTEND"], "dialog")
         self.assertEqual(applied["GIT_TERMINAL_PROMPT"], "0")
 
     def test_unrelated_environment_is_preserved_and_input_is_not_mutated(self) -> None:
         env = {"PATH": "/usr/bin"}
-        applied = sp.apply_non_interactive_defaults(env)
+        applied = sp.apply_command_defaults(env)
         self.assertEqual(applied["PATH"], "/usr/bin")
         self.assertEqual(env, {"PATH": "/usr/bin"})
 

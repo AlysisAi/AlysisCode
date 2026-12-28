@@ -628,7 +628,18 @@ def test_native_workbook_finding_and_exact_revision_reach_the_owl(tmp_path, no_r
         "previous": {"type": "s", "value": "ouvert"},
         "current": {"type": "s", "value": "clos"},
     }
-    assert evidence["formula_displays"] == {"state": "unavailable"}
+    # An everyday formula has its result without LibreOffice too, before and after.
+    displays = evidence["formula_displays"]
+    assert (displays["compared"], displays["changed"]) == (1, 1)
+    assert displays["examples"] == [
+        {
+            "sheet": "Équipe",
+            "cell": "B5",
+            "previous": {"type": "n", "value": 2},
+            "current": {"type": "n", "value": 1},
+            "numeric_difference": "-1",
+        }
+    ]
     unavailable = call(
         runtime,
         task,

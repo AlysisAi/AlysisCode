@@ -19,7 +19,7 @@ import binascii
 import re
 import sys
 from bisect import bisect
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 
 from .ide import protocol
@@ -605,14 +605,16 @@ def _is_user_and_password(encoded: str) -> bool:
     return ":" in said and said.isprintable()
 
 
-def private_spans(text: str, *, unfinished: bool = False) -> list[Span]:
+def private_spans(
+    text: str, *, unfinished: bool = False, secrets: Iterable[str] | None = None
+) -> list[Span]:
     """Where ``text`` holds a key or a password, in order and apart from each other.
 
     ``unfinished`` says that more is being written, so that a last word isn't taken for one that
     stands alone.
     """
     spans: list[Span] = []
-    for value in protocol._env_secret_values():
+    for value in protocol._env_secret_values() if secrets is None else secrets:
         at = text.find(value)
         while at >= 0:
             spans.append((at, at + len(value)))
@@ -679,8 +681,10 @@ def private_spans(text: str, *, unfinished: bool = False) -> list[Span]:
     return apart
 
 
-def holds_private_text(text: str) -> bool:
-    return bool(private_spans(text))
+def holds_private_text(text: str, *, secrets: Iterable[str] | None = None) -> bool:
+    """``secrets`` are the values of the environment's own keys, from a caller with many texts:
+    reading them for each takes most of the time."""
+    return bool(private_spans(text, secrets=secrets))
 
 
 def without_private_text(text: str) -> str:

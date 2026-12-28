@@ -574,8 +574,13 @@ def _page_links(
 _PDF_MAX_PAGES = 60
 
 
-def _pdf_text(body: bytes, *, truncated: bool) -> str:
+def _pdf_text(body: bytes, *, truncated: bool, timed_out: bool = False) -> str:
     """The text of a PDF's pages, in order, from its first pages; it says when there are more."""
+    if timed_out:
+        raise WebFetchError(
+            "The site sent this PDF too slowly to finish in time, so its text could not be read.",
+            recoverable=True,
+        )
     if truncated:
         raise WebFetchError(
             "This PDF is larger than the reading limit, so its text could not be read.",
@@ -1051,7 +1056,11 @@ def web_fetch(
     fragment_found = None
     section_clipped = False
     if read_pdf and is_pdf:
-        readable_content = _pdf_text(body, truncated=body_truncated)
+        readable_content = _pdf_text(
+            body,
+            truncated=body_truncated,
+            timed_out=bool(response.extensions.get("alysis_timed_out")),
+        )
         body_truncated = False  # the text is whole; clipping below marks a long one
     elif content_type in _HTML_CONTENT_TYPES or (not content_type and _looks_like_html(decoded)):
         if not content_type:

@@ -653,6 +653,21 @@ def test_other_frames_and_shadow_content_are_readable_but_have_no_refs():
     ]
 
 
+def test_a_filled_field_in_another_frame_does_not_look_empty_and_keeps_its_value_private():
+    page = Page()
+    frame = page.add(page.body, "IFRAME", "Iframe", name="Πληρωμή")
+    child = page._ax(None, frame[1], "RootWebArea", name="Embedded page")
+    child["frameId"] = "FRAME-CHILD"
+    for name, value in (("Όνομα κατόχου", "Άννα Παππά"), ("CVC", "123"), ("Κενό", "")):
+        page._ax(None, child, "textbox", name=name, value=value)
+    data, tree = page.build()
+    result = accessibility_page_view(tree, data)
+    assert '- textbox "Όνομα κατόχου" [filled]' in result["text"]
+    assert '- textbox "CVC" [filled]' in result["text"]
+    assert '- textbox "Κενό"' in result["text"] and '"Κενό" [filled]' not in result["text"]
+    assert "Παππά" not in result["full_text"] and "123" not in result["full_text"]
+
+
 def test_a_browser_that_reaches_elements_by_identity_gets_refs_in_shadow_roots_and_frames():
     page = Page()
     host = page.add(page.body, "DIV", "generic")

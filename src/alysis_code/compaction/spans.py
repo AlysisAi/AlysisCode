@@ -40,10 +40,25 @@ HOST_CONTEXT_KEYS = ("alysis_tool_context", "_memory_evidence_context")
 TURN_SETUP_KEY = "alysis_turn_setup"
 # The marks above that no provider is ever sent
 # (agent.llm_calls.HOST_MESSAGE_KEYS).
-HOST_MESSAGE_KEYS = ("alysis_tool_context", TURN_SETUP_KEY, "_owl_source")
-# Set on a message rebuilt from a saved log: the names of the images it was sent with. The log
-# keeps no image data, so a request says what is missing (agent.llm_calls).
+HOST_MESSAGE_KEYS = (
+    "alysis_tool_context",
+    TURN_SETUP_KEY,
+    "_owl_source",
+    "alysis_turn_context_parts",
+)
+# Set on a message rebuilt from a saved log: where the images it was sent with are. The log keeps
+# no image data, so a request says where to look at them again (agent.llm_calls).
 MISSING_IMAGES_KEY = "_alysis_missing_images"
+# Set on a message rebuilt from a saved log: the files the desktop app attached to it, as lines of
+# the app's own words. Their text stays out of the shown conversation (agent.llm_calls).
+ATTACHED_FILES_KEY = "_alysis_attached_files"
+# Set on a reply that ends in the middle: STOPPED when the user stopped it, CUT_OFF when it failed
+# (a lost connection, a provider error). A request says so to the model (agent.llm_calls).
+UNFINISHED_REPLY_KEY = "_alysis_unfinished_reply"
+UNFINISHED_REPLY_STOPPED = "stopped"
+UNFINISHED_REPLY_CUT_OFF = "cut_off"
+# Marks a request turns into words for the model, so no provider gets the marks themselves.
+SPOKEN_MESSAGE_KEYS = (MISSING_IMAGES_KEY, ATTACHED_FILES_KEY, UNFINISHED_REPLY_KEY)
 # How the desktop app heads a file it attaches to a message.
 _ATTACHED_ITEM_HEADING = "[Attached item]"
 

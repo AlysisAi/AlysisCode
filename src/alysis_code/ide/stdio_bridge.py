@@ -5,6 +5,7 @@ import hashlib
 import inspect
 import io
 import json
+import math
 import mimetypes
 import os
 import re
@@ -16,12 +17,14 @@ import time
 import uuid
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext, redirect_stdout, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from importlib import import_module
 from pathlib import Path
-from typing import Any, TextIO, cast
+from typing import Any, TextIO, TypeVar, cast
 from urllib.parse import urlparse, urlsplit, urlunsplit
 
 from .. import __version__, feedback_delivery, hub_apps
@@ -34,6 +37,7 @@ from ..agent.plan_wiring import (
 )
 from ..agent.prompt_context import (
     MAX_IMAGE_BYTES,
+    PRODUCT_OPENINGS,
     resolve_session_active_workdir_path,
     resolve_session_active_workdir_relpath,
     set_session_active_workdir,
@@ -72,6 +76,7 @@ from ..config import (
 from ..context.tool_schema_budgeter import DEFAULT_TOOL_SCHEMA_BUDGET_TOKENS
 from ..execution_deadline import DeadlineExhausted
 from ..feedback_report import FeedbackReportError
+from ..git_safe import build_git_cmd, build_git_process_env
 from ..host_actions import (
     HOST_ACTION_MAX_ARGUMENT_BYTES,
     HOST_ACTION_MAX_RESULT_BYTES,
@@ -86,7 +91,6 @@ from ..host_actions import (
     normalize_host_action_result,
     normalize_host_error,
 )
-from ..host_programs import host_program
 from ..llm.protocols import OPENAI_COMPAT_PROTOCOL
 from ..llm.provider_limits import owl_provider_retry_scope
 from ..mcp import github_repository_policy as github_policy
@@ -123,6 +127,7 @@ from ..mcp.google_host import (
 )
 from ..mcp.manager import McpManager
 from ..owls_failures import exception_facts
+from ..patient_wait import PatientLimit, ProgressWatch, WorkDone, reporting_progress_to
 from ..permission_policy import (
     PermissionEvaluation,
     PermissionPolicyError,
@@ -158,6 +163,7 @@ from ..provider_auth.base import ProviderAuthError
 from ..request_estimation import estimate_request_token_breakdown, estimate_request_tokens
 from ..run_outcome import task_outcome_fields
 from ..runtime_kind import RuntimeKind
+from ..sandbox_bookkeeping import signature_size_and_time
 from ..sandbox_settings import apply_sandbox_mode_to_config, resolve_shell_sandbox_settings
 from ..session_store import make_session_id, read_session_events, resolve_sessions_dir
 from ..surface.console import make_console
@@ -185,7 +191,9 @@ from .change_ledger import (
     ChangeLedger,
     ChangeLedgerError,
     Checkpoint,
+    LeftOut,
     StaleWorkspaceError,
+    TurnFiles,
     checkpoint_storage_exists,
 )
 from .context_blocks import ContextValidationError, sanitize_context_blocks
@@ -200,7 +208,15 @@ from .health import (
     capabilities_payload,
     health_payload,
 )
-from .host_context import HostContextError, host_context_message, host_context_param
+from .host_context import (
+    MAX_HOST_CONTEXT_PARTS,
+    HostContextError,
+    drop_outdated_context,
+    host_context_message,
+    host_context_param,
+    kept_context_digests,
+    kept_turn_context,
+)
 from .managed_browser import (
     BrowserArtifact,
     BrowserError,
@@ -229,6 +245,7 @@ from .prompt_queue import (
     PromptLeaseLost,
     PromptQueueError,
     PromptQueueItem,
+    PromptQueueStorageError,
     PromptState,
 )
 from .protocol import (
@@ -238,6 +255,7 @@ from .protocol import (
     ProtocolError,
     ProtocolRequest,
     RequestId,
+    disk_problem,
     dumps_message,
     error_message,
     parse_request_line,
@@ -245,6 +263,7 @@ from .protocol import (
     redact_secrets,
     response_message,
     secret_text_redactor,
+    unexpected_error,
 )
 from .protocol import (
     reject_inline_secrets as _reject_inline_secrets,
@@ -289,6 +308,7 @@ HOST_ACTION_RESOLUTION_MAX = 512
 APPROVAL_RESOLUTION_RETENTION_SECONDS = 300.0
 APPROVAL_RESOLUTION_MAX = 512
 FINAL_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
+_LEASE_RENEWAL_RETRY_SECONDS = 5.0
 _THREAD_START = threading.Thread.start  # Actual stdlib start, before any owned test port.
 ACTIVE_JOB_STATUSES = frozenset({"queued", "running", "cancellation_requested"})
 FILE_APPROVAL_KINDS = frozenset(
@@ -316,9 +336,13 @@ CHAT_SEND_ALLOWED_FIELDS = frozenset(
         "image_paths",
         "context_blocks",
         "host_context",
+        "kept_host_context",
+        "kept_host_moments",
+        "host_context_after",
         "person_request",
         "own_computer",
         "host_servers",
+        "owl_call",
         "skill",
         "explicit_plugin_skill",
         "idempotency_key",
@@ -369,7 +393,6 @@ SUPPORTED_IDE_IMAGE_MIME_TYPES = frozenset(
     }
 )
 TRACE_LEVELS = frozenset({"off", "compact", "full"})
-_SHA256_WITH_PREFIX_PATTERN = re.compile(r"^sha256:[a-f0-9]{64}$")
 
 
 class BridgeCancellationError(CooperativeCancellationError):
@@ -382,6 +405,13 @@ class BridgeSessionCleanupError(RuntimeError):
 
 class BridgeCancellationToken(EventCancellationToken):
     error_class = BridgeCancellationError
+
+    def __init__(self, job: BridgeJob) -> None:
+        super().__init__(job.cancellation_event)
+        self._job = job
+
+    def note_progress(self) -> None:
+        self._job.progressed_at = time.monotonic()
 
 
 @dataclass(frozen=True, slots=True)
@@ -483,6 +513,8 @@ class BridgeJob:
     # Started without a person at the screen, such as a scheduled task: its approvals expire.
     unattended: bool = False
     cancellation_event: threading.Event = field(default_factory=threading.Event)
+    # When the model last streamed anything, including reasoning and tool arguments.
+    progressed_at: float | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -500,6 +532,8 @@ class BridgeSession:
     )
     # Why the last restore-point setup failed (for example Git is missing); None when it did not.
     checkpoint_failure: str | None = None
+    # The files the running turn changed, told apart from what the person changes meanwhile.
+    turn_files: TurnFiles | None = field(default=None, repr=False)
     structured_state: DurableStructuredState | None = None
     managed_browser: ManagedBrowserService | None = None
     managed_browser_enabled: bool = True
@@ -556,6 +590,36 @@ _CHECKPOINT_FREE_READ_TOOLS = frozenset(built_in_subagent_tool_names(exposure="r
 )
 
 
+# These look at the whole project themselves right before they start.
+_COMMAND_TOOLS = frozenset({"shell_run", "verify_run"})
+_FILE_TOOLS = frozenset({"fs_write", "fs_edit", "fs_copy", "fs_move", "fs_delete"})
+
+
+def _named_files(
+    tool_name: str, arguments: dict[str, Any], resolve_rel_path: Callable[..., str] | None
+) -> list[str] | None:
+    """The files a step is about, or None when it doesn't name them."""
+    if tool_name not in _FILE_TOOLS or resolve_rel_path is None:
+        return None
+    named: list[str] = []
+    for field_name in ("path", "source_path", "destination_path"):
+        raw_paths = [arguments.get(field_name)]
+        if field_name == "path" and isinstance(arguments.get("paths"), list):
+            raw_paths += arguments["paths"]
+        for raw_path in filter(None, raw_paths):
+            # A path that can't be used is refused by the step itself.
+            with suppress(Exception):
+                named.append(
+                    resolve_rel_path(
+                        raw_path=raw_path,
+                        raw_base=arguments.get(f"{field_name}_base"),
+                        field_name=field_name,
+                        base_field_name=f"{field_name}_base",
+                    )
+                )
+    return named or None
+
+
 class _CheckpointToolDispatchGuard:
     """Prepare rollback storage before tools that can change the workspace."""
 
@@ -565,7 +629,49 @@ class _CheckpointToolDispatchGuard:
         self._ready = False
         # The job whose restore-point setup failed: it goes on without restore points.
         self._unprotected_job_id: str | None = None
+        self._children_running = False
         self._lock = threading.Lock()
+
+    def _save_outside_changes(
+        self,
+        session: BridgeSession,
+        *,
+        paths: list[str] | None = None,
+        project: dict[str, tuple[int, int]] | None = None,
+    ) -> None:
+        """Save what the person changed, so that an undo of Alysis's changes keeps it."""
+        turn = getattr(session, "turn_files", None)
+        # What a background child changes can't be told from what the person changes.
+        if turn is None or self._children_running:
+            return
+        ledger = session.change_ledger
+        if ledger is None:
+            return
+        try:
+            ledger.save_outside_changes(session.session_id, turn, paths=paths, project=project)
+        except Exception as exc:  # noqa: BLE001 - the step may go on without restore points
+            session.change_ledger = None
+            _warn_without_restore_points(session, exc)
+
+    def before_command(self, root: Path, snapshot: dict[str, str]) -> None:
+        """Take the look at the project that every command starts with, instead of another one."""
+        session = self._session_ref.get("session")
+        job = getattr(session, "active_job", None)
+        with self._lock:
+            if (
+                session is None
+                or job is None
+                or not self._ready
+                or self._prepared_job_id != job.job_id
+                or root.resolve() != session.root.resolve()
+            ):
+                return
+            self._save_outside_changes(
+                session,
+                project={
+                    path: signature_size_and_time(signature) for path, signature in snapshot.items()
+                },
+            )
 
     def check_tool_call(
         self,
@@ -594,6 +700,12 @@ class _CheckpointToolDispatchGuard:
             if self._prepared_job_id != job.job_id or not self._ready:
                 self._ready = _prepare_change_ledger_with_deadline(session)
                 self._prepared_job_id = job.job_id
+                self._children_running = False
+            if self._ready and tool_name not in _COMMAND_TOOLS:
+                paths = _named_files(tool_name, arguments, resolve_rel_path)
+                self._save_outside_changes(session, paths=paths)
+            if tool_name == "subagent_spawn":
+                self._children_running = True
             _check_job_cancelled(job)
             if not self._ready and getattr(session, "checkpoint_failure", None):
                 # Restore points could not be set up (Git missing or storage failing), so waiting
@@ -605,10 +717,9 @@ class _CheckpointToolDispatchGuard:
                 from ..agent.errors import AgentRuntimeError
 
                 message = (
-                    "The action did not run because a restore snapshot could not be prepared. "
-                    "Do not retry modifying actions or work around this guard in this turn. "
-                    "Read-only inspection remains available. Retry in a new turn after "
-                    "the project's snapshot setup is available."
+                    "The action did not run because the project's restore snapshot is still "
+                    "being prepared. Try the same action again: it waits for the snapshot. "
+                    "Do not work around this guard. Read-only inspection remains available."
                 )
                 raise AgentRuntimeError(
                     message,
@@ -616,8 +727,8 @@ class _CheckpointToolDispatchGuard:
                         "error": message,
                         "error_code": "checkpoint_unavailable",
                         "dispatch_state": "not_dispatched",
-                        "retryable": False,
-                        "recovery_class": "retry_in_new_turn",
+                        "retryable": True,
+                        "recovery_class": "retry_same_action",
                     },
                 )
 
@@ -629,25 +740,28 @@ class _TurnTouchedPathSet(set[str]):
         self,
         values: Iterable[str] = (),
         *,
-        on_touch: Callable[[list[str]], None] | None = None,
+        on_touched: Callable[[set[str]], None] | None = None,
     ) -> None:
         super().__init__(str(value) for value in values)
         self.recorded: set[str] = set()
-        self._on_touch = on_touch
+        self._on_touched = on_touched
 
     def add(self, element: str) -> None:
         self.update((element,))
 
     def update(self, *others: Iterable[str]) -> None:
-        paths = [str(value) for values in others for value in values]
-        self.recorded.update(paths)
-        super().update(paths)
-        if paths and self._on_touch is not None:
-            self._on_touch(paths)
+        touched = {str(value) for values in others for value in values}
+        self.recorded |= touched
+        super().update(touched)
+        if touched and self._on_touched is not None:
+            self._on_touched(touched)
 
     def __ior__(self, other: Iterable[str]) -> _TurnTouchedPathSet:
         self.update(other)
         return self
+
+
+_Answer = TypeVar("_Answer")
 
 
 def create_session(**kwargs: Any) -> Any:
@@ -656,6 +770,19 @@ def create_session(**kwargs: Any) -> Any:
     from ..agent.session import create_session as create
 
     return create(**kwargs)
+
+
+def _while_loading_the_agent(ask: Callable[[], _Answer]) -> _Answer:
+    """What ``ask`` returns or raises. It waits for a server, and the first session of a process
+    needs the agent's many modules next: they load meanwhile instead of after it."""
+    if "alysis_code.agent.session" in sys.modules:
+        return ask()
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="alysis-before-session") as pool:
+        answer = pool.submit(ask)
+        # A module that can't load is named where the session is created, as before.
+        with suppress(Exception):
+            import_module("..agent.session", __package__)
+        return answer.result()
 
 
 class _DeferredManagedBrowserService:
@@ -854,6 +981,12 @@ class StdioBridge(JsonLineBridge):
             self._cancel_pending_host_actions(session, "bridge_shutdown_interrupted")
             session.surface.emit_warning(f"shutdown_active_job_interrupted {job.job_id}")
 
+        for session in sessions:
+            ask_to_stop = getattr(session.agent_session, "ask_processes_to_stop", None)
+            if callable(ask_to_stop):
+                with suppress(Exception):
+                    ask_to_stop()
+
         deadline = time.monotonic() + self._shutdown_timeout_seconds
         current = threading.current_thread()
         for thread in workers.values():
@@ -938,19 +1071,14 @@ class StdioBridge(JsonLineBridge):
         except ProtocolError as e:
             self._p2_reject_owned_response(request)
             self._p2_reply_failed(request)
-            self._write(
-                error_message(
-                    e.request_id if e.request_id is not None else request_id,
-                    e.code,
-                    e.message,
-                )
-            )
+            answered = e.request_id if e.request_id is not None else request_id
+            self._write(error_message(answered, *(disk_problem(e) or (e.code, e.message))))
         except ConfigError as e:
             # What is wrong with the saved settings, in the words `config.get` uses for it.
             self._p2_reject_owned_response(request)
             self._p2_reply_failed(request)
             self._write(error_message(request_id, "config_error", _redact_bridge_error(e)))
-        except Exception:  # noqa: BLE001 - unexpected exceptions may contain secrets
+        except Exception as exc:  # noqa: BLE001 - unexpected exceptions may contain secrets
             self._p2_reject_owned_response(request)
             self._p2_reply_failed(request)
             # Only explicitly constructed ProtocolError messages are safe to
@@ -958,13 +1086,8 @@ class StdioBridge(JsonLineBridge):
             # double exceptions can embed credentials or caller-controlled
             # values in ``str(exc)``, so the catch-all boundary must not echo
             # their details onto the JSONL protocol.
-            self._write(
-                error_message(
-                    request_id,
-                    "internal_error",
-                    "The IDE bridge encountered an unexpected internal error.",
-                )
-            )
+            # A disk that takes no writes is named by its error number alone.
+            self._write(error_message(request_id, *unexpected_error(exc)))
 
     def _write(self, payload: dict[str, Any]) -> None:
         with self._write_lock:
@@ -1397,6 +1520,7 @@ class StdioBridge(JsonLineBridge):
             plugin_projection.fail()
         mode = _mode_param(params, request_id=request.id)
         task_output_directory = _task_output_directory_param(params, request_id=request.id)
+        product = _product_param(params, request_id=request.id)
         managed_browser_enabled = _optional_bool(
             params, "managed_browser_enabled", default=True, request_id=request.id
         )
@@ -1543,8 +1667,8 @@ class StdioBridge(JsonLineBridge):
         except ValueError as exc:
             raise ProtocolError("invalid_field", str(exc), request_id=request.id) from exc
         if _optional_bool(params, "hub_apps", default=False, request_id=request.id):
-            hub_catalogs, hub_status = hub_apps.load_hub_catalogs(
-                exclude=hub_exclude, target=hub_target
+            hub_catalogs, hub_status = _while_loading_the_agent(
+                partial(hub_apps.load_hub_catalogs, exclude=hub_exclude, target=hub_target)
             )
             connector_mcp = [*connector_mcp, *hub_catalogs]
         if mode == "readonly":
@@ -1729,6 +1853,7 @@ class StdioBridge(JsonLineBridge):
                 console=console,
                 surface=surface,
                 non_interactive=True,
+                **({"product": product} if product is not None else {}),
                 eager_tool_schema_budget_tokens=DEFAULT_TOOL_SCHEMA_BUDGET_TOKENS,
                 # An Owl host uses public web tools before waking its own computer.
                 # This only prioritizes schemas that normal tool registration admits.
@@ -2238,8 +2363,22 @@ class StdioBridge(JsonLineBridge):
             raise ProtocolError(exc.code, exc.message, request_id=request.id) from exc
         try:
             host_context = host_context_param(params.get("host_context"))
+            # Context the host allows to stay in the conversation once sent (ide.host_context).
+            kept_host_context = host_context_param(params.get("kept_host_context"))
+            # Kept too, but said of this message alone, such as its time.
+            kept_host_moments = host_context_param(params.get("kept_host_moments"))
+            if (
+                len(host_context) + len(kept_host_context) + len(kept_host_moments)
+                > MAX_HOST_CONTEXT_PARTS
+            ):
+                raise HostContextError(
+                    f"host_context takes at most {MAX_HOST_CONTEXT_PARTS} parts."
+                )
         except HostContextError as exc:
             raise ProtocolError("invalid_field", str(exc), request_id=request.id) from exc
+        host_context_after = _optional_bool(
+            params, "host_context_after", default=False, request_id=request.id
+        )
         try:
             # The host vouches that the person's own request started this turn, and names what
             # that permits inside the owl's own computer (person_request.py), and names the owl's
@@ -2251,6 +2390,15 @@ class StdioBridge(JsonLineBridge):
                 own_computer = every_turn.merged(own_computer)
         except PersonRequestError as exc:
             raise ProtocolError("invalid_field", str(exc), request_id=request.id) from exc
+        owl_call = params.get("owl_call")
+        if owl_call is not None and not (
+            isinstance(owl_call, dict)
+            and set(owl_call) <= {"room"}
+            and isinstance(owl_call.get("room", False), bool)
+        ):
+            raise ProtocolError(
+                "invalid_field", 'owl_call must be {"room": true | false}.', request_id=request.id
+            )
         raw_idempotency_key = params.get("idempotency_key")
         if raw_idempotency_key is not None and not isinstance(raw_idempotency_key, str):
             raise ProtocolError(
@@ -2272,8 +2420,16 @@ class StdioBridge(JsonLineBridge):
         }
         if host_context:
             queue_payload["host_context"] = host_context
+        if kept_host_context:
+            queue_payload["kept_host_context"] = kept_host_context
+        if kept_host_moments:
+            queue_payload["kept_host_moments"] = kept_host_moments
+        if host_context_after:
+            queue_payload["host_context_after"] = True
         if own_computer is not None:
             queue_payload["own_computer_grant"] = own_computer.to_payload()
+        if owl_call is not None:
+            queue_payload["owl_call"] = {"room": owl_call.get("room") is True}
         if selected is not None:
             queue_payload["explicit_plugin_skill"] = selected
         if task_relation is not None:
@@ -2649,11 +2805,17 @@ class StdioBridge(JsonLineBridge):
             ledger = self._change_ledger_for_session(session)
             ledger.ensure_baseline(session.session_id)
             checkpoints = ledger.list(session.session_id, limit=limit)
+            review = (
+                _checkpoint_review(ledger, checkpoints[0])
+                if request.params.get("review") is True and checkpoints
+                else None
+            )
         except ChangeLedgerError as exc:
             raise ProtocolError("checkpoint_error", str(exc), request_id=request.id) from exc
         return {
             "session_id": session.session_id,
             "checkpoints": [_checkpoint_payload(item) for item in checkpoints],
+            **({"review": review} if review is not None else {}),
         }
 
     def _checkpoint_diff(self, request: ProtocolRequest) -> dict[str, Any]:
@@ -2680,10 +2842,14 @@ class StdioBridge(JsonLineBridge):
     def _checkpoint_revert(self, request: ProtocolRequest) -> dict[str, Any]:
         session = self._checkpoint_mutation_session(request)
         checkpoint_id = _required_str(request.params, "checkpoint_id", request_id=request.id)
+        only = _chosen_files_param(request.params, request_id=request.id)
         try:
-            result = self._change_ledger_for_session(session).revert(
-                session.session_id, checkpoint_id
+            ledger = self._change_ledger_for_session(session)
+            # Who chose the files has seen in the review which ones an undo leaves.
+            left_out = (
+                ledger.files_left_out(ledger.get(checkpoint_id)) if only is None else LeftOut()
             )
+            result = ledger.revert(session.session_id, checkpoint_id, only=only)
         except StaleWorkspaceError as exc:
             raise ProtocolError("stale_workspace", str(exc), request_id=request.id) from exc
         except ChangeLedgerError as exc:
@@ -2698,6 +2864,17 @@ class StdioBridge(JsonLineBridge):
                 files=tuple(record.path for record in result.changes),
             )
         )
+        if any(left_out):
+            # The request is answered with an error, so that no app says that all changes are undone.
+            raise ProtocolError(
+                "checkpoint_files_left",
+                _undo_left_files_message(
+                    left_out,
+                    limit_mb=ledger.max_file_bytes // (1024 * 1024),
+                    others_undone=bool(result.changes),
+                ),
+                request_id=request.id,
+            )
         return {"session_id": session.session_id, "checkpoint": _checkpoint_payload(result)}
 
     def _checkpoint_redo(self, request: ProtocolRequest) -> dict[str, Any]:
@@ -2708,6 +2885,7 @@ class StdioBridge(JsonLineBridge):
                 expected_checkpoint_id=_optional_str(
                     request.params, "expected_checkpoint_id", request_id=request.id
                 ),
+                only=_chosen_files_param(request.params, request_id=request.id),
             )
         except StaleWorkspaceError as exc:
             raise ProtocolError("stale_workspace", str(exc), request_id=request.id) from exc
@@ -3355,6 +3533,9 @@ class StdioBridge(JsonLineBridge):
             basket_image_paths = payload.get("basket_image_paths", [])
             context_prompt = payload.get("context_prompt", "")
             host_context = payload.get("host_context", [])
+            kept_host_context = payload.get("kept_host_context", [])
+            kept_host_moments = payload.get("kept_host_moments", [])
+            host_context_after = payload.get("host_context_after") is True
             try:
                 task_relation = _task_relation_param(session, payload, message, request_id=None)
                 valid_task_relation = True
@@ -3373,6 +3554,8 @@ class StdioBridge(JsonLineBridge):
                 or not isinstance(message, str)
                 or not isinstance(context_prompt, str)
                 or not _is_string_list(host_context)
+                or not _is_string_list(kept_host_context)
+                or not _is_string_list(kept_host_moments)
                 or not _is_string_list(image_paths)
                 or not _is_string_list(basket_image_paths)
             ):
@@ -3481,7 +3664,15 @@ class StdioBridge(JsonLineBridge):
                     "project_folders": payload.get("project_folders"),
                     "task_relation": task_relation,
                     **({"host_context": list(host_context)} if host_context else {}),
+                    **({"kept_host_context": list(kept_host_context)} if kept_host_context else {}),
+                    **({"kept_host_moments": list(kept_host_moments)} if kept_host_moments else {}),
+                    **({"host_context_after": True} if host_context_after else {}),
                     **({"own_computer_grant": queued_grant} if queued_grant else {}),
+                    **(
+                        {"owl_call": payload["owl_call"]}
+                        if isinstance(payload.get("owl_call"), dict)
+                        else {}
+                    ),
                     **(
                         {"explicit_plugin_skill": payload["explicit_plugin_skill"]}
                         if "explicit_plugin_skill" in payload
@@ -3522,7 +3713,11 @@ class StdioBridge(JsonLineBridge):
         task_relation: str | None = None,
         peer_message_id: str | None = None,
         host_context: list[str] | None = None,
+        kept_host_context: list[str] | None = None,
+        kept_host_moments: list[str] | None = None,
+        host_context_after: bool = False,
         own_computer_grant: OwnComputerGrant | None = None,
+        owl_call: dict[str, Any] | None = None,
     ) -> None:
         session.surface.with_job(job.job_id)
         if peer_message_id is None:
@@ -3532,11 +3727,14 @@ class StdioBridge(JsonLineBridge):
         session.agent_session.own_computer_grant = (
             own_computer_grant if peer_message_id is None else None
         )
+        # The same for the live call the turn is on: a peer's turn is never read aloud.
+        session.agent_session.owl_call = owl_call if peer_message_id is None else None
         heartbeat_stop = threading.Event()
         heartbeat_lost = threading.Event()
         heartbeat: threading.Thread | None = None
         checkpoint_supported = _checkpointing_supported(session)
         turn_touched_paths: set[str] = set()
+        turn_files: TurnFiles | None = None
         previous_outcome = getattr(session.agent_session, "last_turn_outcome", None)
 
         def turn_outcome_fields(exit_code: int, reason: str = "completed") -> dict[str, Any]:
@@ -3601,18 +3799,20 @@ class StdioBridge(JsonLineBridge):
                         status="running",
                     )
                 )
+                session.turn_files = TurnFiles()
                 if checkpoint_supported and session.checkpoint_guard is None:
                     # Alternate session implementations without a dispatch hook still
                     # need an eager baseline. Production sessions prepare it lazily,
                     # before the first tool; text-only replies never need Git storage.
                     _prepare_change_ledger_with_deadline(session)
                 _check_job_cancelled(job)
+                turn_files = session.turn_files
                 cumulative_touched = getattr(
                     session.agent_session, "workspace_touched_paths", set()
                 )
                 tracker = _TurnTouchedPathSet(
                     cumulative_touched if isinstance(cumulative_touched, set) else (),
-                    on_touch=partial(_note_touched_paths, session),
+                    on_touched=lambda paths: _note_touched_files(session, turn_files, paths),
                 )
                 session.agent_session.workspace_touched_paths = tracker
                 turn_touched_paths = tracker.recorded
@@ -3623,8 +3823,25 @@ class StdioBridge(JsonLineBridge):
                 # What the host added to the person's message (the time, recalled passages,
                 # notes) is context in the same channel, never the request.
                 added = host_context_message(list(host_context or []))
-                if added:
+                if added and not host_context_after:
                     context_messages.insert(0, added)
+                # After the conversation instead, where dropping it at the next message changes
+                # nothing that came before, so the provider's cache of the conversation holds.
+                session.agent_session.turn_context_after = added if host_context_after else None
+                # What the host allows to stay joins the conversation where it is sent and stays
+                # there, so later requests start the same way; parts the conversation already
+                # holds are not repeated.
+                # A message of another chat brings nothing of the host's, so it takes nothing away.
+                conversation = getattr(session.agent_session, "messages", None) or []
+                if peer_message_id is None and drop_outdated_context(
+                    conversation, kept_host_context or []
+                ):
+                    session.agent_session.store.append("turn_context_dropped", {})
+                session.agent_session.kept_turn_context = kept_turn_context(
+                    list(kept_host_context or []),
+                    kept_context_digests(conversation),
+                    kept_host_moments or [],
+                )
                 if explicit_plugin_skill is not None:
                     if skill is not None:
                         plugin_projection.fail()
@@ -3655,7 +3872,7 @@ class StdioBridge(JsonLineBridge):
                         exit_code = int(
                             endpoint.run_peer_turn(
                                 peer_message_id,
-                                cancellation_token=BridgeCancellationToken(job.cancellation_event),
+                                cancellation_token=BridgeCancellationToken(job),
                             )
                             or 0
                         )
@@ -3667,7 +3884,7 @@ class StdioBridge(JsonLineBridge):
                                 image_paths=image_paths,
                                 ephemeral_user_messages=context_messages,
                                 task_relation=task_relation,
-                                cancellation_token=BridgeCancellationToken(job.cancellation_event),
+                                cancellation_token=BridgeCancellationToken(job),
                             )
                             or 0
                         )
@@ -3678,7 +3895,7 @@ class StdioBridge(JsonLineBridge):
                                 message,
                                 ephemeral_user_messages=context_messages,
                                 task_relation=task_relation,
-                                cancellation_token=BridgeCancellationToken(job.cancellation_event),
+                                cancellation_token=BridgeCancellationToken(job),
                             )
                             or 0
                         )
@@ -3700,17 +3917,16 @@ class StdioBridge(JsonLineBridge):
                     _mark_job_completed(
                         job, status="completed", exit_code=exit_code, result=outcome_fields
                     )
-            checkpoint = (
-                session.change_ledger.capture(
-                    session.session_id,
-                    turn_id=job.job_id,
-                    kind="turn",
-                    message="IDE chat turn",
-                    paths=turn_touched_paths,
-                )
-                if session.change_ledger is not None and turn_touched_paths
-                else None
+            checkpoint = self._capture_turn_checkpoint(
+                session, job, message="IDE chat turn", paths=turn_touched_paths
             )
+            if checkpoint is not None:
+                shared = turn_files.shared & turn_touched_paths if turn_files is not None else set()
+                changed_files = sorted({record.path for record in checkpoint.changes} | shared)
+            elif turn_files is not None and turn_files.nothing_changed:
+                changed_files = []
+            else:
+                changed_files = sorted(turn_touched_paths)
             completed_recorded = _append_prompt_store_event(
                 session,
                 "ide_prompt_completed",
@@ -3731,6 +3947,12 @@ class StdioBridge(JsonLineBridge):
                     and completed_recorded
                 ):
                     receipt = _historical_verification_receipt(outcome_fields["task_outcome"])
+                # The time may have run out while the computer slept after the last renewal.
+                self._prompt_queue.renew(
+                    session_id=session.session_id,
+                    prompt_id=prompt_lease.item.prompt_id,
+                    lease_token=prompt_lease.lease_token,
+                )
                 self._prompt_queue.complete(
                     session_id=session.session_id,
                     prompt_id=prompt_lease.item.prompt_id,
@@ -3747,11 +3969,7 @@ class StdioBridge(JsonLineBridge):
                         "checkpoint_id": (
                             checkpoint.checkpoint_id if checkpoint is not None else None
                         ),
-                        "changed_files": (
-                            [record.path for record in checkpoint.changes]
-                            if checkpoint is not None
-                            else []
-                        ),
+                        "changed_files": changed_files,
                         "omitted_paths": (
                             list(checkpoint.omitted_paths) if checkpoint is not None else []
                         ),
@@ -3790,17 +4008,15 @@ class StdioBridge(JsonLineBridge):
                         if checkpoint is not None
                         else None
                     ),
-                    files=(
-                        tuple(record.path for record in checkpoint.changes)
-                        if checkpoint is not None
-                        else ()
-                    ),
+                    files=tuple(changed_files),
                 )
             )
             session.surface.emit_info(f"job_{job.status} {job.job_id} exit_code={exit_code}")
         except BridgeCancellationError as e:
             error_message_text = _redact_bridge_error(e.reason or "cancelled_by_user")
-            self._capture_failed_turn_checkpoint(session, job, paths=turn_touched_paths)
+            self._capture_turn_checkpoint(
+                session, job, message="IDE chat turn (failed)", paths=turn_touched_paths
+            )
             heartbeat_stop.set()
             if heartbeat is not None:
                 heartbeat.join(timeout=1.0)
@@ -3822,7 +4038,9 @@ class StdioBridge(JsonLineBridge):
                 _reconcile_session_job_state(session)
             session.surface.emit_warning(f"job_cancelled {job.job_id} reason={error_message_text}")
         except Exception as e:  # noqa: BLE001
-            self._capture_failed_turn_checkpoint(session, job, paths=turn_touched_paths)
+            self._capture_turn_checkpoint(
+                session, job, message="IDE chat turn (failed)", paths=turn_touched_paths
+            )
             heartbeat_stop.set()
             if heartbeat is not None:
                 heartbeat.join(timeout=1.0)
@@ -3914,6 +4132,7 @@ class StdioBridge(JsonLineBridge):
         finally:
             heartbeat_stop.set()
             session.agent_session.own_computer_grant = None
+            session.agent_session.owl_call = None
             with self._state_lock:
                 if explicit_plugin_skill is not None and job.prompt_id is not None:
                     self._p2_retire(prompt_id=job.prompt_id)
@@ -3933,7 +4152,8 @@ class StdioBridge(JsonLineBridge):
         lost: threading.Event,
     ) -> None:
         interval = max(1.0, min(30.0, DEFAULT_LEASE_SECONDS / 3.0))
-        while not stop.wait(interval):
+        wait = interval
+        while not stop.wait(wait):
             try:
                 renewed = self._prompt_queue.renew(
                     session_id=session.session_id,
@@ -3941,31 +4161,35 @@ class StdioBridge(JsonLineBridge):
                     lease_token=lease.lease_token,
                     lease_seconds=DEFAULT_LEASE_SECONDS,
                 )
+            except PromptQueueStorageError:
+                # A busy disk or database, which says nothing about who holds the prompt.
+                wait = _LEASE_RENEWAL_RETRY_SECONDS
+                continue
             except PromptQueueError:
                 lost.set()
                 job.cancellation_event.set()
                 return
+            wait = interval
             job.prompt_lease_expires_at = renewed.expires_at
 
-    def _capture_failed_turn_checkpoint(
+    def _capture_turn_checkpoint(
         self,
         session: BridgeSession,
         job: BridgeJob,
         *,
+        message: str,
         paths: Iterable[str],
-    ) -> None:
-        if session.change_ledger is None or not paths:
-            return
+    ) -> Checkpoint | None:
+        """Save the files the turn changed. A failure is reported and never ends the turn."""
+        if session.change_ledger is None or session.turn_files is None or not paths:
+            return None
         try:
-            session.change_ledger.capture(
-                session.session_id,
-                turn_id=job.job_id,
-                kind="turn",
-                message="IDE chat turn (failed)",
-                paths=paths,
+            return session.change_ledger.capture_turn(
+                session.session_id, session.turn_files, turn_id=job.job_id, message=message
             )
-        except ChangeLedgerError as exc:
-            session.surface.emit_error("checkpoint_failed", str(exc), False)
+        except Exception as exc:  # noqa: BLE001 - how the turn ended is already decided
+            _warn_without_restore_points(session, exc)
+            return None
 
     def _mark_job_without_start_locked(
         self, session: BridgeSession, job: BridgeJob, message: str
@@ -4483,13 +4707,12 @@ class StdioBridge(JsonLineBridge):
                 }
             }
             result = subprocess.run(
-                [host_program("git"), "rev-parse", "--git-common-dir"],
-                cwd=root,
+                build_git_cmd(root, ["rev-parse", "--git-common-dir"], env=env),
                 capture_output=True,
                 **command_text(),
                 timeout=10,
                 check=True,
-                env=env,
+                env=build_git_process_env(env),
             )
             return (root / result.stdout.strip()).resolve(strict=True)
 
@@ -4706,7 +4929,9 @@ class StdioBridge(JsonLineBridge):
                 "checkpoint_recovery_failed", str(exc), request_id=request.id
             ) from exc
         memory_head: list[int] = []
-        messages = _load_chat_resume_messages(target_path, memory_head=memory_head)
+        messages = _load_chat_resume_messages(
+            target_path, memory_head=memory_head, turn_context=True
+        )
         total_history_messages = len(messages)
         full_history = _optional_bool(params, "full_history", default=False, request_id=request.id)
         replay_messages = (
@@ -5413,6 +5638,7 @@ class StdioBridge(JsonLineBridge):
         manager = _terminal_manager(session)
         if manager is None:
             return _terminals_unavailable_payload(session)
+        previews = _started_previews(session)
         try:
             summaries = manager.list()
         except Exception as exc:  # noqa: BLE001
@@ -5426,9 +5652,14 @@ class StdioBridge(JsonLineBridge):
             "supported": True,
             "available": True,
             "terminals": [
-                _terminal_summary_payload(summary, session.root) for summary in summaries
+                {
+                    **_terminal_summary_payload(summary, session.root),
+                    "address": _terminal_address(manager, summary),
+                }
+                for summary in summaries
             ],
             "count": len(summaries),
+            "previews": [_preview_payload(preview, session.root) for preview in previews],
             "redacted": True,
             "secret_values_included": False,
             "arbitrary_shell_execution": False,
@@ -5486,6 +5717,8 @@ class StdioBridge(JsonLineBridge):
             request_id=request.id,
         )
         process_id = _required_str(request.params, "process_id", request_id=request.id)
+        if any(preview["service_id"] == process_id for preview in _started_previews(session)):
+            return self._stop_preview(session, process_id, request)
         manager = _terminal_manager(session)
         if manager is None:
             payload = _terminals_unavailable_payload(session)
@@ -5511,6 +5744,30 @@ class StdioBridge(JsonLineBridge):
         )
         payload.update({"killed": True})
         return payload
+
+    def _stop_preview(
+        self, session: BridgeSession, service_id: str, request: ProtocolRequest
+    ) -> dict[str, Any]:
+        try:
+            result = session.agent_session.durable_service_manager.stop(service_id)
+        except Exception as exc:  # noqa: BLE001
+            raise ProtocolError(
+                "terminal_kill_failed",
+                str(redact_secrets(f"Preview stop failed: {exc}")),
+                request_id=request.id,
+            ) from exc
+        return {
+            "session_id": session.session_id,
+            "process_id": service_id,
+            "supported": True,
+            "available": True,
+            "killed": bool(result.get("stopped")),
+            "status": str(result.get("status") or ""),
+            "redacted": True,
+            "secret_values_included": False,
+            "arbitrary_shell_execution": False,
+            "interactive_pty_streaming": False,
+        }
 
     def _session_terminals_clear(self, request: ProtocolRequest) -> dict[str, Any]:
         self._require_workspace_trusted(request)
@@ -8518,6 +8775,21 @@ def _task_output_directory_param(params: dict[str, Any], *, request_id: RequestI
     return value
 
 
+def _product_param(params: dict[str, Any], *, request_id: RequestId) -> str | None:
+    """session.create's product: the product the host opened this session in, which the
+    session names as itself ("work" or "code"). Absent: the Engine's default, Alysis Code."""
+    if "product" not in params:
+        return None
+    value = params["product"]
+    if not isinstance(value, str) or value not in PRODUCT_OPENINGS:
+        raise ProtocolError(
+            "invalid_params",
+            f"product must be one of: {', '.join(sorted(PRODUCT_OPENINGS))}.",
+            request_id=request_id,
+        )
+    return value
+
+
 def _mode_param(params: dict[str, Any], *, request_id: RequestId) -> str:
     mode = str(params.get("mode") or "review").strip().lower()
     if mode not in SUPPORTED_MODES:
@@ -8662,10 +8934,6 @@ def _apply_config_overrides(cfg: Any, params: dict[str, Any], *, request_id: Req
         cfg.stream = _optional_bool(
             params, "stream", default=bool(getattr(cfg, "stream", False)), request_id=request_id
         )
-
-
-def _identity_text(value: Any) -> str:
-    return re.sub(r"[\x00-\x1f\x7f]", " ", str(value or "")).strip()
 
 
 def _redact_bridge_error(value: Any) -> str:
@@ -8839,12 +9107,15 @@ def _resolve_workspace(
     *,
     request_id: RequestId,
 ) -> Any:
+    """The folder a host names. It is one a person opened there or a task's own, never where a
+    command happened to start, so it may hold any number of files."""
     try:
         return resolve_startup_workspace_binding(
             requested_path=path,
             interactive=False,
             create_if_missing=False,
             allow_broad_workspace=False,
+            chosen_folder=True,
             source="ide_protocol",
             action=WorkspaceAction.CHAT,
             console=None,
@@ -9115,6 +9386,44 @@ def _terminal_manager(session: BridgeSession) -> Any | None:
     if not callable(getattr(manager, "list", None)):
         return None
     return manager
+
+
+def _started_previews(session: BridgeSession) -> list[dict[str, Any]]:
+    manager = getattr(session.agent_session, "durable_service_manager", None)
+    return [] if manager is None else manager.started_previews()
+
+
+def _terminal_address(manager: Any, summary: Any) -> str | None:
+    address_of = getattr(manager, "address", None)
+    if not callable(address_of):
+        return None
+    try:
+        address = address_of(summary.process_id)
+    except KeyError:
+        # Taken off the manager's list since the summary was made.
+        return None
+    if address is None:
+        return None
+    shown = str(redact_secrets(address))
+    # An address with its secret blacked out opens nothing: the page without it can ask.
+    return shown if shown == address else address.split("?", 1)[0].split("#", 1)[0]
+
+
+def _preview_payload(preview: dict[str, Any], root: Path) -> dict[str, Any]:
+    cwd = Path(preview["cwd"])
+    try:
+        cwd_rel = cwd.relative_to(root.resolve()).as_posix()
+    except ValueError:
+        cwd_rel = None
+    return {
+        "process_id": preview["service_id"],
+        "cwd": str(redact_secrets(os.fspath(cwd))),
+        "cwd_relpath": cwd_rel,
+        "status": "running" if preview["running"] else "exited",
+        "exit_code": preview["exit_code"],
+        "started_at": _wall_timestamp_iso(preview["started_at_wall"]),
+        "address": preview["address"],
+    }
 
 
 def _terminals_unavailable_payload(session: BridgeSession) -> dict[str, Any]:
@@ -9857,6 +10166,36 @@ def _checkpoint_payload(checkpoint: Checkpoint) -> dict[str, Any]:
     }
 
 
+def _checkpoint_review(ledger: ChangeLedger, checkpoint: Checkpoint) -> dict[str, Any]:
+    """What to know about the files of a checkpoint before its undo or redo."""
+    undo = checkpoint.kind not in {"baseline", "revert"}
+    left_out = ledger.files_left_out(checkpoint) if undo else LeftOut()
+    return {
+        "during_commands": [
+            {"path": path, "maybe_others": maybe_others}
+            for path, maybe_others in sorted(ledger.changed_during_commands(checkpoint).items())
+        ]
+        if undo
+        else [],
+        "edited_since": ledger.edited_since(checkpoint),
+        "left_out": left_out.shared,
+        "too_large": left_out.too_large,
+        "repositories": left_out.repositories,
+        "limit_mb": ledger.max_file_bytes // (1024 * 1024),
+    }
+
+
+def _chosen_files_param(params: dict[str, Any], *, request_id: RequestId) -> list[str] | None:
+    chosen = params.get("files")
+    if chosen is None:
+        return None
+    if not isinstance(chosen, list) or not all(isinstance(path, str) and path for path in chosen):
+        raise ProtocolError(
+            "invalid_params", "files must be a list of file paths", request_id=request_id
+        )
+    return chosen
+
+
 def _permission_evaluation_payload(evaluation: Any) -> dict[str, Any]:
     return {
         "decision": evaluation.decision.value,
@@ -9956,15 +10295,9 @@ def _checkpointing_supported(session: BridgeSession) -> bool:
 # costs milliseconds: a 1,100-file repository measured 20-24 s. It starts before the first
 # action that may change files (text-only replies never need it), and that action waits for
 # it, cancellably and with a visible "Preparing restore points" activity, instead of being
-# refused. The deadline only bounds a worker that never finishes; reads stay available.
-_CHANGE_LEDGER_SETUP_DEADLINE_SECONDS = 300.0
+# refused. The wait goes on for as long as the worker gets somewhere; reads stay available.
+_CHANGE_LEDGER_SETUP_QUIET_SECONDS = 300.0
 _CHANGE_LEDGER_SETUP_NOTICE_SECONDS = 1.0
-
-
-def _note_touched_paths(session: BridgeSession, paths: list[str]) -> None:
-    """Keep what changed for the next engine: this one may be ended before the turn is saved."""
-    if session.change_ledger is not None:
-        session.change_ledger.note_touched(session.session_id, paths)
 
 
 def _active_job_id(session: BridgeSession) -> str | None:
@@ -9982,14 +10315,20 @@ def _start_change_ledger_setup(
         return setup
     existing_ledger = session.change_ledger
     session.change_ledger = None
-    outcome: dict[str, Any] = {"job_id": _active_job_id(session)}
+    outcome: dict[str, Any] = {"steps": 0, "job_id": _active_job_id(session)}
     done = threading.Event()
     session.checkpoint_setup = (done, outcome)
 
+    def _count_step() -> None:
+        outcome["steps"] += 1
+
     def _build() -> None:
         try:
-            ledger = existing_ledger if existing_ledger is not None else ChangeLedger(session.root)
-            ledger.begin_turn(session.session_id)
+            with reporting_progress_to(_count_step):
+                ledger = (
+                    existing_ledger if existing_ledger is not None else ChangeLedger(session.root)
+                )
+                ledger.begin_turn(session.session_id)
             outcome["ledger"] = ledger
         except Exception as exc:  # noqa: BLE001 - reported and retried on the next request
             outcome["error"] = exc
@@ -9998,6 +10337,19 @@ def _start_change_ledger_setup(
 
     threading.Thread(target=_build, name="alysis-ledger-init", daemon=True).start()
     return done, outcome
+
+
+def _note_touched_files(session: BridgeSession, turn: TurnFiles | None, paths: set[str]) -> None:
+    ledger = session.change_ledger
+    if ledger is None or turn is None:
+        return
+    try:
+        # For the next engine: this one may be ended before the turn is saved.
+        ledger.note_touched(session.session_id, paths)
+        ledger.note_left(session.session_id, turn, paths)
+    except Exception as exc:  # noqa: BLE001 - the step itself is done
+        session.change_ledger = None
+        _warn_without_restore_points(session, exc)
 
 
 def _emit_restore_point_activity(session: BridgeSession, status: str) -> None:
@@ -10011,19 +10363,46 @@ def _emit_restore_point_activity(session: BridgeSession, status: str) -> None:
             operation="prepare_restore_points",
             display_title="Preparing restore points",
             status=status,  # type: ignore[arg-type]
-            summary="Saving the project's current state, so changes can be undone.",
+            summary=("Saving the project's current state once per chat, so changes can be undone."),
         )
     )
+
+
+def _undo_left_files_message(left_out: LeftOut, *, limit_mb: int, others_undone: bool) -> str:
+    # The app shows these sentences in the person's language and knows them word for word.
+    def not_undone(files: list[str]) -> str:
+        named = ", ".join(files[:5]) + (f" and {len(files) - 5} more" if len(files) > 5 else "")
+        return f"{named} wasn't undone" if len(files) == 1 else f"{named} weren't undone"
+
+    reasons = (
+        (left_out.shared, "changes made outside this chat may be in there too"),
+        (left_out.too_large, f"restore points leave out files over {limit_mb} MB"),
+        (left_out.repositories, "restore points leave out repositories inside the project"),
+    )
+    sentences = [f"{not_undone(files)}, because {reason}." for files, reason in reasons if files]
+    if others_undone:
+        sentences.append("Alysis's other file changes are undone.")
+    return " ".join(sentences)
+
+
+def _warn_without_restore_points(session: BridgeSession, error: Exception) -> str:
+    reason = str(error) or type(error).__name__
+    # The app shows its own notice for these opening words.
+    session.surface.emit_warning(
+        "Restore points are unavailable in this chat, so changes made in this turn can't be "
+        f"undone from Alysis. They still go ahead. Reason: {reason}"
+    )
+    return reason
 
 
 def _prepare_change_ledger_with_deadline(
     session: BridgeSession,
     *,
-    deadline_seconds: float = _CHANGE_LEDGER_SETUP_DEADLINE_SECONDS,
+    quiet_seconds: float = _CHANGE_LEDGER_SETUP_QUIET_SECONDS,
 ) -> bool:
-    """Wait a bounded, cancellable time for the one shared restore-point worker.
+    """Wait, cancellably, for the one shared restore-point worker while it makes progress.
 
-    The worker is started at most once per setup and outlives a timed-out wait, so a later
+    The worker is started at most once per setup and outlives a wait given up, so a later
     call (in the same request or the next) adopts its result. A result from an earlier request
     shows the project as it was then, so the present state is saved once more on top of it. The
     dispatch guard blocks writes until a caller has adopted a completed result. A wait longer than
@@ -10032,30 +10411,38 @@ def _prepare_change_ledger_with_deadline(
     done, outcome = _start_change_ledger_setup(session)
     session.checkpoint_failure = None
     started = time.monotonic()
-    deadline = started + max(0.0, deadline_seconds)
-    announced = False
+
+    def watched() -> ProgressWatch:
+        return ProgressWatch(
+            PatientLimit(quiet_s=quiet_seconds, longest_s=math.inf),
+            lambda: WorkDone(cpu_s=0.0, processes=outcome["steps"]),
+        )
+
+    watch = watched()
+    announced = outcome.get("shown_as_blocked", False)
     while True:
         job = getattr(session, "active_job", None)
         if job is not None:
             _check_job_cancelled(job)
-        remaining = deadline - time.monotonic()
-        if done.wait(timeout=max(0.0, min(0.1, remaining))):
+        if done.wait(timeout=0.1):
             if "error" in outcome or outcome["job_id"] == _active_job_id(session):
                 break
             session.checkpoint_setup = None
             session.change_ledger = outcome["ledger"]
             done, outcome = _start_change_ledger_setup(session)
+            watch = watched()
             continue
         if not announced and time.monotonic() - started >= _CHANGE_LEDGER_SETUP_NOTICE_SECONDS:
             _emit_restore_point_activity(session, "running")
             announced = True
-        if remaining <= 0:
+        if watch.verdict() is not None:
             if announced:
                 _emit_restore_point_activity(session, "blocked")
+                outcome["shown_as_blocked"] = True
             session.surface.emit_warning(
                 "Restore snapshots are still being prepared. Actions that may change files "
                 "are paused; file reading and Git review remain available. "
-                "Wait a moment, then send your request again."
+                "This computer may be busy. The preparation goes on."
             )
             return False
     session.checkpoint_setup = None
@@ -10063,11 +10450,7 @@ def _prepare_change_ledger_with_deadline(
     if error is not None:
         if announced:
             _emit_restore_point_activity(session, "failed")
-        session.checkpoint_failure = str(error) or type(error).__name__
-        session.surface.emit_warning(
-            "Restore points are unavailable in this chat, so changes made in this turn can't be "
-            f"undone from Alysis. They still go ahead. Reason: {session.checkpoint_failure}"
-        )
+        session.checkpoint_failure = _warn_without_restore_points(session, error)
         return False
     if announced:
         _emit_restore_point_activity(session, "succeeded")
@@ -10712,6 +11095,11 @@ def _job_summary(job: BridgeJob) -> dict[str, Any]:
         "result": redact_secrets(job.result) if job.result is not None else None,
         "event_count": job.event_count,
         "dropped_event_count": job.dropped_event_count,
+        "idle_seconds": (
+            max(0.0, time.monotonic() - job.progressed_at)
+            if job.progressed_at is not None
+            else None
+        ),
     }
 
 

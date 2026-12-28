@@ -9,11 +9,14 @@ from zipfile import ZipFile
 import pytest
 from docx import Document
 from docx.enum.table import WD_TABLE_DIRECTION
+from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
+from docx.shared import Pt
 from lxml import etree
 
 from alysis_code.office import word
+from alysis_code.office.column_widths import column_widths
 from alysis_code.office.word_links import annotated_paragraph
 
 
@@ -101,7 +104,7 @@ def test_create_inspect_greek_headings_and_table_without_network(tmp_path, monke
     "spec,message",
     [
         ({"blocks": []}, "1 and 200"),
-        ({"blocks": [{"kind": "image"}]}, "Unsupported block"),
+        ({"blocks": [{"kind": "video"}]}, "Unsupported block"),
         ({"blocks": [{"kind": "chart"}]}, "Block 1 \\(chart\\): categories: is required"),
         ({"blocks": [{"kind": "heading", "text": "X", "level": True}]}, "Heading level"),
         ({"blocks": [{"kind": "heading", "text": "X", "level": 10}]}, "Heading level"),
@@ -159,8 +162,10 @@ def test_create_sizes_table_columns_to_their_content(tmp_path):
 
 
 def test_column_widths_count_wide_characters_twice():
-    narrow = word._column_widths([["Name", "x"], ["abcdef", "y"]], 9000)
-    wide = word._column_widths([["Name", "x"], ["\u5f20\u4e09\u674e\u56db\u738b\u4e94", "y"]], 9000)
+    narrow = column_widths([["Name", "x"], ["abcdef", "y"]], 9000, 117.6)
+    wide = column_widths(
+        [["Name", "x"], ["\u5f20\u4e09\u674e\u56db\u738b\u4e94", "y"]], 9000, 117.6
+    )
     assert wide[0] > narrow[0]
     assert sum(narrow) == sum(wide) == 9000
 
@@ -247,6 +252,124 @@ def test_inline_replacement_boundaries(tmp_path, runs, find, replacement, expect
     assert Document(output).paragraphs[0].text == expected
 
 
+def test_several_edits_fill_in_one_paragraph_and_each_keeps_its_own_look(tmp_path):
+    document = Document()
+    paragraph = document.add_paragraph("Αγαπητέ ")
+    paragraph.add_run("{{ΟΝΟΜΑ}}").bold = True
+    paragraph.add_run(", οφείλετε ")
+    paragraph.add_run("{{ΠΟ").italic = True
+    paragraph.add_run("ΣΟ}} €").italic = True
+    paragraph.add_run().add_break()
+    paragraph.add_run("Λήξη: {{ΗΜΕΡΟΜΗΝΙΑ}}")
+    source = tmp_path / "letter.docx"
+    document.save(source)
+    spec = selections(
+        source,
+        (1, "{{ΠΟΣΟ}}", "4.170,50"),
+        (1, "{{ΟΝΟΜΑ}}", "Żaneta O'Connor-Παπαδοπούλου"),
+        (1, "{{ΗΜΕΡΟΜΗΝΙΑ}}", "31/1"),
+        (1, "Λήξη:", "Λήξη:"),
+    )
+    del spec["edits"][3]["replace"]
+    spec["edits"][3]["format"] = {"underline": True}
+    whole = {key: spec["edits"][0][key] for key in ("locator", "expected_text_sha256")}
+    spec["edits"].append({**whole, "format": {"font_size": 13}})
+    output = tmp_path / "out.docx"
+    result = word.edit(source, spec, output, tmp_path)
+    saved = Document(output).paragraphs[0]
+    assert saved.text == ("Αγαπητέ Żaneta O'Connor-Παπαδοπούλου, οφείλετε 4.170,50 €\nΛήξη: 31/1")
+    assert "".join(run.text for run in saved.runs if run.bold) == "Żaneta O'Connor-Παπαδοπούλου"
+    assert "".join(run.text for run in saved.runs if run.italic) == "4.170,50 €"
+    assert "".join(run.text for run in saved.runs if run.underline) == "Λήξη:"
+    assert {run.font.size.pt for run in saved.runs if run.text.strip()} == {13}
+    assert result["preservation"]["changed_paragraphs"] == ["paragraph:1"]
+
+
+def test_a_whole_document_is_put_into_other_words_in_one_edit(tmp_path):
+    """A model that translated a contract would have copied each paragraph's whole old text and
+    a 64-character digest, at most 100 at a time. It built the file anew and its look was gone."""
+    document = Document()
+    document.styles["Normal"].font.name = "Georgia"
+    document.add_heading("Mietvertrag", 1)
+    for number in range(150):
+        paragraph = document.add_paragraph(f"§ {number} ", style="List Bullet")
+        paragraph.add_run("Die Kaution beträgt 850 €.").bold = True
+    source = tmp_path / "Vertrag.docx"
+    document.save(source)
+    read = word.inspect(source)
+    assert {len(item["text_sha256"]) for item in read["paragraphs"]} == {12}
+    new = ["租赁合同"] + [f"§ {number} Η εγγύηση είναι 850 €." for number in range(150)]
+    spec = {
+        "expected_source_sha256": read["source_sha256"],
+        "edits": [
+            {
+                "locator": item["locator"],
+                "expected_text_sha256": item["text_sha256"],
+                "text": text,
+            }
+            for item, text in zip(read["paragraphs"], new, strict=True)
+        ],
+    }
+    spec["edits"][0]["format"] = {"italic": True}
+    output = tmp_path / "Σύμβαση.docx"
+    word.edit(source, spec, output, tmp_path)
+    saved = Document(output)
+    assert [paragraph.text for paragraph in saved.paragraphs] == new
+    assert [paragraph.style.name for paragraph in saved.paragraphs] == ["Heading 1"] + [
+        "List Bullet"
+    ] * 150
+    assert all(run.italic for run in saved.paragraphs[0].runs if run.text)
+    assert package(output)["word/styles.xml"] == package(source)["word/styles.xml"]
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        ({"text": "New", "replace": "New"}, "for the whole paragraph"),
+        ({"text": "New", "find": "Summe"}, "for the whole paragraph"),
+        ({"text": ""}, "text"),
+        ({"text": "one\ntwo"}, "inline text"),
+    ],
+)
+def test_a_whole_paragraph_text_that_is_unclear_changes_nothing(tmp_path, extra, message):
+    source = make_docx(tmp_path, ("Summe 100 Euro", ""))
+    spec = selections(source, (1, "", ""))
+    del spec["edits"][0]["find"], spec["edits"][0]["replace"]
+    spec["edits"][0].update(extra)
+    output = tmp_path / "out.docx"
+    with pytest.raises(ValueError, match=message):
+        word.edit(source, spec, output, tmp_path)
+    assert not output.exists()
+
+
+def test_a_full_digest_and_a_longer_start_still_name_the_paragraph(tmp_path):
+    source = make_docx(tmp_path)
+    full = digest(b"Original text")
+    for number, given in enumerate((full, full[:12], full[:20])):
+        spec = selections(source, (1, "Original", "New"))
+        spec["edits"][0]["expected_text_sha256"] = given
+        output = tmp_path / f"out{number}.docx"
+        word.edit(source, spec, output, tmp_path)
+        assert Document(output).paragraphs[0].text == "New text"
+    for given in (full[:11], "", None, digest(b"Another text")[:12]):
+        spec["edits"][0]["expected_text_sha256"] = given
+        with pytest.raises(ValueError, match="expected_text_sha256"):
+            word.edit(source, spec, tmp_path / "no.docx", tmp_path)
+
+
+def test_edits_of_one_paragraph_that_touch_the_same_words_change_nothing(tmp_path):
+    source = make_docx(tmp_path, ("Summe 100 Euro",))
+    output = tmp_path / "out.docx"
+    with pytest.raises(ValueError, match="same words of paragraph:1"):
+        word.edit(
+            source,
+            selections(source, (1, "Summe 100", "Summe 120"), (1, "100 Euro", "120 Euro")),
+            output,
+            tmp_path,
+        )
+    assert not output.exists()
+
+
 @pytest.mark.parametrize("kind", ["source", "paragraph", "missing_source"])
 def test_stale_and_missing_hashes_fail_without_touching_original(tmp_path, kind):
     source = make_docx(tmp_path)
@@ -268,7 +391,7 @@ def test_stale_and_missing_hashes_fail_without_touching_original(tmp_path, kind)
 @pytest.mark.parametrize(
     "kind,message",
     [
-        ("duplicate", "one edit per paragraph"),
+        ("duplicate", "same words of paragraph:1"),
         ("missing", "match exactly once"),
         ("ambiguous", "match exactly once"),
         ("newline", "inline text"),
@@ -326,33 +449,56 @@ def test_text_beside_a_mark_is_edited_and_the_mark_stays(tmp_path, marked_xml):
 
 
 @pytest.mark.parametrize(
-    "complex_xml",
+    "content",
     [
-        '<w:r><w:fldChar w:fldCharType="begin"/><w:t>Complex</w:t></w:r>',
-        "<w:r><w:t>Complex</w:t><w:drawing/></w:r>",
-        '<w:r><w:t>Complex</w:t></w:r><m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:r><m:t>x</m:t></m:r></m:oMath>',
+        '<w:r><w:fldChar w:fldCharType="begin"/><w:instrText>REF a</w:instrText>'
+        '<w:fldChar w:fldCharType="separate"/><w:t>x</w:t><w:fldChar w:fldCharType="end"/></w:r>',
+        '<w:fldSimple w:instr=" PAGE "><w:r><w:t>x</w:t></w:r></w:fldSimple>',
+        "<w:r><w:drawing/></w:r>",
+        '<w:r><w:footnoteReference w:id="2"/></w:r>',
+        '<w:del w:id="7" w:author="Mira"><w:r><w:delText>x</w:delText></w:r></w:del>',
+        '<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:r>'
+        "<m:t>x</m:t></m:r></m:oMath>",
+        "<w:sdt><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt>",
     ],
 )
-def test_complex_selection_rejected_but_other_paragraph_edit_preserves_it(tmp_path, complex_xml):
-    source = make_docx(tmp_path, ("Simple", "Complex"))
-    parts = package(source)
-    root = etree.fromstring(parts[word.DOC_PART])
-    paragraphs = root.xpath("//w:p", namespaces=word.NS)
-    complex_paragraph = etree.fromstring(f'<w:p xmlns:w="{word.W}">{complex_xml}</w:p>')
-    paragraphs[1].getparent().replace(paragraphs[1], complex_paragraph)
+def test_text_beside_what_cannot_be_written_into_is_edited_and_that_stays(tmp_path, content):
+    source = make_docx(tmp_path, ("Simple", "x"))
+    root = etree.fromstring(package(source)[word.DOC_PART])
+    old = root.xpath("//w:p", namespaces=word.NS)[1]
+    inside = f"<w:r><w:t>Τιμή </w:t></w:r>{content}<w:r><w:t> ευρώ</w:t></w:r>"
+    old.getparent().replace(old, etree.fromstring(f'<w:p xmlns:w="{word.W}">{inside}</w:p>'))
     mutate_package(source, {word.DOC_PART: etree.tostring(root)})
-    inspected = word.inspect(source)
-    assert inspected["paragraphs"][0]["editable"]
-    assert not inspected["paragraphs"][1]["editable"]
-    assert inspected["coverage"]["status"] == "partial"
-    with pytest.raises(ValueError, match="complex content|non-text run"):
-        word.edit(
-            source, selections(source, (2, "Complex", "New")), tmp_path / "bad.docx", tmp_path
-        )
+    shown = word.inspect(source)["paragraphs"][1]
+    assert shown["editable"]
     output = tmp_path / "good.docx"
-    word.edit(source, selections(source, (1, "Simple", "Revised")), output, tmp_path)
-    assert word.inspect(output)["paragraphs"][1] == inspected["paragraphs"][1]
+    word.edit(source, selections(source, (2, "Τιμή", "Ποσό")), output, tmp_path)
+    assert word.inspect(output)["paragraphs"][1]["text"] == shown["text"].replace("Τιμή", "Ποσό")
+
+    def kept(path):
+        paragraph = etree.fromstring(package(path)[word.DOC_PART]).xpath(
+            "//w:p", namespaces=word.NS
+        )
+        return etree.tostring(paragraph[1]).decode().replace(' xml:space="preserve"', "")
+
+    assert kept(output) == kept(source).replace(
+        "&#932;&#953;&#956;&#942;", "&#928;&#959;&#963;&#972;"
+    )
+    with pytest.raises(ValueError, match="one edit for the text on each side"):
+        word.edit(
+            source, selections(source, (2, shown["text"], "New")), tmp_path / "bad.docx", tmp_path
+        )
     assert not (tmp_path / "bad.docx").exists()
+
+
+def test_a_paragraph_that_is_all_field_is_not_editable(tmp_path):
+    source = make_docx(tmp_path, ("Simple", "x"))
+    root = etree.fromstring(package(source)[word.DOC_PART])
+    old = root.xpath("//w:p", namespaces=word.NS)[1]
+    field = '<w:fldSimple w:instr=" TOC "><w:r><w:t>1 Αρχή</w:t></w:r></w:fldSimple>'
+    old.getparent().replace(old, etree.fromstring(f'<w:p xmlns:w="{word.W}">{field}</w:p>'))
+    mutate_package(source, {word.DOC_PART: etree.tostring(root)})
+    assert "field" in word.inspect(source)["paragraphs"][1]["edit_restriction"]
 
 
 def test_content_control_ancestor_is_not_editable(tmp_path):
@@ -374,16 +520,13 @@ def test_content_control_ancestor_is_not_editable(tmp_path):
         )
 
 
-@pytest.mark.parametrize("restriction", ["tracked", "protected"])
+@pytest.mark.parametrize("restriction", ["signed", "protected"])
 def test_document_restrictions_are_visible_and_prevent_edits(tmp_path, restriction):
     source = make_docx(tmp_path)
-    parts = package(source)
-    if restriction == "tracked":
-        root = etree.fromstring(parts[word.DOC_PART])
-        root.find("w:body", word.NS).append(OxmlElement("w:ins"))
-        mutate_package(source, {word.DOC_PART: etree.tostring(root)})
+    if restriction == "signed":
+        mutate_package(source, {"_xmlsignatures/sig1.xml": b"<signature/>"})
     else:
-        root = etree.fromstring(parts["word/settings.xml"])
+        root = etree.fromstring(package(source)["word/settings.xml"])
         protection = OxmlElement("w:documentProtection")
         protection.set(qn("w:enforcement"), "true")
         root.append(protection)
@@ -391,26 +534,10 @@ def test_document_restrictions_are_visible_and_prevent_edits(tmp_path, restricti
     result = word.inspect(source)
     assert not result["paragraphs"][0]["editable"]
     assert result["coverage"]["status"] == "partial"
-    with pytest.raises(ValueError, match="Tracked changes|protection"):
+    with pytest.raises(ValueError, match="signed|protection"):
         word.edit(
             source, selections(source, (1, "Original", "New")), tmp_path / "out.docx", tmp_path
         )
-
-
-@pytest.mark.parametrize(
-    "part",
-    [
-        "word/vbaProject.bin",
-        "word/embeddings/file.bin",
-        "word/activeX/1.xml",
-        "_xmlsignatures/sig1.xml",
-    ],
-)
-def test_unsupported_active_packages_rejected(tmp_path, part):
-    source = make_docx(tmp_path)
-    mutate_package(source, {part: b"unsupported"})
-    with pytest.raises(ValueError, match="unsupported"):
-        word.inspect(source)
 
 
 def test_entity_declaration_in_utf16_xml_is_rejected(tmp_path):
@@ -442,7 +569,7 @@ def test_inspection_preserves_tabs_breaks_and_does_not_repeat_nested_paragraph_t
     mutate_package(source, {word.DOC_PART: etree.tostring(root)})
     result = word.inspect(source)
     assert [p["text"] for p in result["paragraphs"]] == ["A\tB\nC", "Nested"]
-    assert not any(p["editable"] for p in result["paragraphs"])
+    assert [p["editable"] for p in result["paragraphs"]] == [True, False]
     assert result["coverage"]["status"] == "partial"
 
 
@@ -539,15 +666,19 @@ def test_right_to_left_text_is_laid_out_from_the_right(tmp_path, sentence, word_
         {"kind": "table", "rows": [[word_, word_], [word_, "10"]]},
         {"kind": "table", "rows": [["Item", "Value"], [word_, "10"]]},
     ]
-    result = word.create({"title": word_, "blocks": blocks}, output, tmp_path)
+    spec = {"title": word_, "header": "Alysis", "footer": word_, "blocks": blocks}
+    result = word.create(spec, output, tmp_path)
     assert result["paragraphs"][2]["text"] == sentence
     document = Document(output)
 
     def is_marked(paragraph):
         return paragraph._p.pPr is not None and paragraph._p.pPr.find(qn("w:bidi")) is not None
 
+    section = document.sections[0]
+    assert is_marked(section.footer.paragraphs[0])
+    assert not is_marked(section.header.paragraphs[0])
     paragraphs = document.paragraphs
-    assert [is_marked(paragraph) for paragraph in paragraphs] == [True] * 4 + [False]
+    assert [is_marked(paragraph) for paragraph in paragraphs] == [True] * 4 + [False] * 2
     assert paragraphs[2].runs[0].font.rtl
     link = paragraphs[3].hyperlinks[0].runs[0]
     assert bool(link.font.rtl) is (label == "السجل")
@@ -558,3 +689,147 @@ def test_right_to_left_text_is_laid_out_from_the_right(tmp_path, sentence, word_
         assert is_marked(header) is is_marked(number) is right
         assert bool(header.runs[0].font.cs_bold) is right
         assert is_marked(table.cell(1, 0).paragraphs[0])
+
+
+def _created(tmp_path, spec):
+    output = tmp_path / "made.docx"
+    word.create(spec, output, tmp_path)
+    return Document(output)
+
+
+def test_text_and_tables_below_a_table_keep_off_it(tmp_path):
+    table = {"kind": "table", "rows": [["Stadt", "Größe"], ["Köln", "3"]]}
+    blocks = [
+        table,
+        {"kind": "paragraph", "text": "Στοιχεία του Μαΐου."},
+        table,
+        table,
+        {"kind": "list", "items": ["eins", "zwei"]},
+        table,
+        {"kind": "heading", "text": "Überblick"},
+        {"kind": "paragraph", "text": "Ende"},
+    ]
+    document = _created(tmp_path, {"blocks": blocks})
+    assert [
+        (paragraph.text, paragraph.paragraph_format.space_before)
+        for paragraph in document.paragraphs
+    ] == [
+        ("Στοιχεία του Μαΐου.", Pt(8)),
+        ("", None),  # Word shows two tables with nothing between them as one.
+        ("eins", Pt(8)),
+        ("zwei", None),
+        ("Überblick", None),  # a heading has its own space above
+        ("Ende", None),
+    ]
+
+
+def test_the_direction_of_a_paragraph_stands_where_words_format_has_it(tmp_path):
+    align = {"format": {"align": "center"}}
+    blocks = [
+        {"kind": "paragraph", "text": "السعر يشمل الضريبة", **align},
+        {"kind": "list", "items": ["סעיף ראשון", "סעיף שני"]},
+        {"kind": "table", "rows": [["البند", "10"], ["السجل", {"text": "נכון", **align}]]},
+        {"kind": "paragraph", "text": "النهاية"},
+    ]
+    document = _created(tmp_path, {"title": "تقرير", "blocks": blocks})
+    marks = document.element.body.findall(".//" + qn("w:bidi"))
+    assert len(marks) == 9
+    for mark in marks:
+        before = {item.tag for item in mark.itersiblings(preceding=True)}
+        assert not before & {qn("w:spacing"), qn("w:ind"), qn("w:jc"), qn("w:rPr")}
+
+
+def test_a_long_document_gets_page_numbers_and_a_letter_none(tmp_path):
+    def page_fields(document):
+        return document.sections[0].footer._element.xpath(".//w:instrText")
+
+    (tmp_path / "a").mkdir()
+    letter = _created(tmp_path / "a", {"blocks": [{"kind": "paragraph", "text": "Γεια σας"}]})
+    assert not page_fields(letter)
+    report = {
+        "header": "Έκθεση",
+        "footer": "Internal",
+        "blocks": [{"kind": "table", "rows": [["Shop", "Sales"]] + [["Athens", "12"]] * 90}],
+    }
+    long = _created(tmp_path, report)
+    assert [field.text for field in page_fields(long)] == ["PAGE"]
+    assert long.sections[0].header.paragraphs[0].text == "Έκθεση"
+    assert long.sections[0].footer.paragraphs[0].text.startswith("Internal\t")
+    (tmp_path / "b").mkdir()
+    assert not page_fields(_created(tmp_path / "b", {**report, "page_numbers": False}))
+
+
+def test_a_new_document_does_not_open_in_compatibility_mode(tmp_path):
+    settings = _created(tmp_path, {"blocks": [{"kind": "paragraph", "text": "x"}]}).settings.element
+    modes = settings.xpath('.//w:compatSetting[@w:name="compatibilityMode"]/@w:val')
+    assert modes == ["15"]
+
+
+def test_lists_are_native_and_each_ordered_one_starts_at_one(tmp_path):
+    document = _created(
+        tmp_path,
+        {
+            "blocks": [
+                {"kind": "list", "items": ["Ένα", {"text": "Μέρος", "level": 2}]},
+                {
+                    "kind": "list",
+                    "ordered": True,
+                    "items": ["a", {"text": "a1", "level": 2}, "b", {"text": "b1", "level": 2}],
+                },
+                {"kind": "list", "ordered": True, "items": ["c"]},
+            ]
+        },
+    )
+    assert [p.style.name for p in document.paragraphs] == [
+        "List Bullet",
+        "List Bullet 2",
+        "List Number",
+        "List Number 2",
+        "List Number",
+        "List Number 2",
+        "List Number",
+    ]
+    numbers = [p._p.pPr.numPr.numId.val for p in document.paragraphs[2:]]
+    assert numbers[0] == numbers[2]
+    assert len({numbers[0], numbers[1], numbers[3], numbers[4]}) == 4
+    numbering = document.part.numbering_part.element
+    for number in numbers:
+        own = numbering.num_having_numId(number)
+        assert own.xpath("./w:lvlOverride/w:startOverride/@w:val") == ["1"]
+
+
+def test_a_picture_fits_the_page_and_stays_in_the_file(tmp_path):
+    from PIL import Image
+
+    Image.new("RGB", (3000, 1500), "teal").save(tmp_path / "Φωτογραφία.jpg")
+    checked = []
+    output = tmp_path / "made.docx"
+    word.create(
+        {"blocks": [{"kind": "image", "path": "Φωτογραφία.jpg", "description": "A shop"}]},
+        output,
+        tmp_path,
+        read_guard=checked.append,
+    )
+    assert checked == ["Φωτογραφία.jpg"]
+    document = Document(output)
+    section, picture = document.sections[0], document.inline_shapes[0]
+    assert picture.width == section.page_width - section.left_margin - section.right_margin
+    assert picture.height == pytest.approx(picture.width / 2, rel=0.01)
+    assert picture._inline.docPr.get("descr") == "A shop"
+    with pytest.raises(ValueError, match="inside the workspace"):
+        word.create(
+            {"blocks": [{"kind": "image", "path": "../x.png"}]}, tmp_path / "x.docx", tmp_path
+        )
+
+
+def test_numbers_of_a_table_line_up_at_the_right(tmp_path):
+    rows = [["Shop", "Sales", "Since", "Code"], ["Αθήνα", "1.234,50 €", "2024-03-01", "A-12"]]
+    rows.append(["München", "–4,2 €", "2025-01-15", "7"])
+    table = _created(tmp_path, {"blocks": [{"kind": "table", "rows": rows}]}).tables[0]
+    for row in table.rows:
+        assert [cell.paragraphs[0].alignment for cell in row.cells] == [
+            None,
+            WD_ALIGN_PARAGRAPH.RIGHT,
+            None,
+            None,
+        ]

@@ -115,6 +115,35 @@ def test_credential_loader_uses_fixed_host_reader_without_workspace_or_token_ove
     assert credential.basic not in credential.redact(credential.basic)
 
 
+@pytest.mark.parametrize("computer", ["windows", "macos"])
+def test_a_login_that_is_read_too_slowly_is_not_called_missing(tmp_path, monkeypatch, computer):
+    from alysis_code import macos_github_auth, windows_sandbox, windows_toolchain
+
+    executable = tmp_path / "GitHub CLI/gh.exe"
+    executable.parent.mkdir()
+    executable.touch()
+    monkeypatch.setattr(windows_toolchain, "program_files", lambda: tmp_path)
+    monkeypatch.setattr(windows_toolchain, "known_folder", lambda _: tmp_path)
+    monkeypatch.setattr(windows_sandbox, "_local_path", lambda p, **_: p)
+    monkeypatch.setattr(macos_github_auth, "credential_reader", lambda: executable)
+    if computer == "macos":
+        pytest.importorskip("pwd")
+    load = load_credential if computer == "windows" else macos_github_auth.load_credential
+
+    def fails_with(error):
+        def invoke(*_args, **_kwargs):
+            raise error
+
+        monkeypatch.setattr(subprocess, "run", invoke)
+        with pytest.raises(ConfigError) as failed:
+            load()
+        return str(failed.value)
+
+    too_slow = fails_with(subprocess.TimeoutExpired("gh", 15))
+    assert "does not mean that you are signed out" in too_slow and "gh auth login" not in too_slow
+    assert "signed out" not in fails_with(OSError("broken"))
+
+
 def test_clone_requires_fresh_child_of_approved_folder(tmp_path):
     root = tmp_path / "project"
     root.mkdir()

@@ -1362,6 +1362,13 @@
       "rationale": "Explicit CLI provider-profile request probe. VS Code retains its typed provider diagnostics instead of executing this terminal command."
     },
     {
+      "id": "cli.profile.models",
+      "surface": "cli_command",
+      "name": "profile models",
+      "status": "intentionally_cli_only",
+      "rationale": "Reads the model list of a connection's own server for the terminal and the Alysis Code desktop app. VS Code keeps its existing provider and model controls."
+    },
+    {
       "id": "cli.commands.memory_management",
       "surface": "cli_command",
       "names": [

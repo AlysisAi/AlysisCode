@@ -17,6 +17,7 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -217,6 +218,20 @@ def host_for(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     yield make
     for host in hosts:
         host.close()
+
+
+def test_new_session_logs_a_project_entry_that_was_not_applied(
+    host_for, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    problem = SimpleNamespace(path="/work/mcp.json", server_id="data", message="a value: hunter2")
+    manager = SimpleNamespace(
+        server_startup_errors=dict, resolved_config=SimpleNamespace(problems=(problem,))
+    )
+    monkeypatch.setattr(_FakeSession, "mcp_manager", manager, raising=False)
+    host_for(lambda *_: 0).new_session()
+    logged = capsys.readouterr().err
+    assert "alysis acp: the entry for MCP server data in /work/mcp.json can't be applied" in logged
+    assert "hunter2" not in logged
 
 
 def test_new_session_logs_a_tool_server_that_did_not_start(
@@ -1469,9 +1484,11 @@ def test_a_tool_consent_never_covers_what_must_ask_every_time(tmp_path) -> None:
     from alysis_code.acp.owl_consent import consent_key
     from alysis_code.ide.approval_binding import build_approval_binding
 
-    def key(request: ApprovalRequest, owl: str = "owl-a") -> str | None:
+    def key(
+        request: ApprovalRequest, owl: str = "owl-a", folder: str = "", mode: str = "review"
+    ) -> str | None:
         binding = build_approval_binding(
-            request, project_root=tmp_path, runtime_fingerprint="process-one", mode="review"
+            request, project_root=tmp_path / folder, runtime_fingerprint="process-one", mode=mode
         )
         payload = {
             **binding.renderer_payload(),
@@ -1483,6 +1500,9 @@ def test_a_tool_consent_never_covers_what_must_ask_every_time(tmp_path) -> None:
     saved = key(_tool_request("post_meeting_notes"))
     assert saved
     assert key(_tool_request("post_meeting_notes")) == saved
+    # Each run of a routine works in a folder of its own; the answer is the owl's, not one run's.
+    assert key(_tool_request("post_meeting_notes"), folder="δεύτερη εκτέλεση") == saved
+    assert key(_tool_request("post_meeting_notes"), mode="auto") != saved
     assert key(_tool_request("post_meeting_notes"), owl="owl-b") != saved
     assert key(_tool_request("post_meeting_notes", server="agents-2")) != saved
     assert key(_tool_request("memory_update")) != saved
@@ -2088,7 +2108,12 @@ def test_owned_owl_rejects_bad_prose_before_either_transport(host_for, bad_reply
 
 @pytest.mark.parametrize(
     ("tool", "proof"),
-    [("fs_read", "observedRead"), ("start_owl_worker", "verification"), ("fs_write", None)],
+    [
+        ("fs_read", "observedRead"),
+        ("start_owl_worker", "verification"),
+        ("cancel_owl_worker", "verification"),
+        ("fs_write", None),
+    ],
 )
 def test_foreground_owl_still_requires_operation_evidence(host_for, tool, proof):
     def turn(session, message, token):
@@ -3036,6 +3061,63 @@ def test_what_the_host_added_for_the_model_is_context_not_the_request(host_for) 
     assert context == "\n\n".join([HOST_CONTEXT_OPENING, clock, recalled])
 
 
+def test_context_the_host_lets_stay_is_kept_and_the_rest_goes_after_the_conversation(
+    host_for,
+) -> None:
+    from alysis_code.ide.host_context import HOST_CONTEXT_OPENING
+
+    seen: list[tuple[str, Any, Any, Any]] = []
+
+    def turn(session: _FakeSession, message: str, token: Any) -> int:
+        seen.append(
+            (
+                message,
+                session.context_messages,
+                getattr(session, "kept_turn_context", None),
+                getattr(session, "turn_context_after", None),
+            )
+        )
+        return 0
+
+    host = host_for(turn)
+    session_id = host.new_session()
+    clock = "現在の時刻: 2026-12-05 06:10"
+    settings = '{"reference": "soul", "text": "Μιλάει σύντομα."}'
+    note = "Saved note for this message: the door code is 4417"
+    keep = {"alysis": {"keep": True}}
+    prompt = [
+        {"type": "text", "text": clock, "annotations": {"audience": ["assistant"]}, "_meta": keep},
+        {
+            "type": "text",
+            "text": settings,
+            "annotations": {"audience": ["assistant"]},
+            "_meta": keep,
+        },
+        {"type": "text", "text": note, "annotations": {"audience": ["assistant"]}},
+        {"type": "text", "text": "Φτιάξε το primes.csv"},
+    ]
+    host.call(
+        "session/prompt",
+        {"sessionId": session_id, "prompt": prompt, "_meta": {"alysis": {"keptContext": True}}},
+    )
+    # Without the prompt's keptContext, the rest stays before the message, as before.
+    host.call("session/prompt", {"sessionId": session_id, "prompt": prompt})
+
+    (message, context, kept, after), (_, old_context, _, old_after) = seen
+    assert message == "Φτιάξε το primes.csv"
+    assert not context
+    assert kept is not None and kept.full == "\n\n".join([HOST_CONTEXT_OPENING, clock, settings])
+    assert after == "\n\n".join([HOST_CONTEXT_OPENING, note])
+    assert old_after is None
+    assert old_context == ["\n\n".join([HOST_CONTEXT_OPENING, note])]
+
+
+def test_the_engine_offers_kept_context(host_for) -> None:
+    host = host_for(lambda session, message, token: 0)
+    result = host.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+    assert result["agentCapabilities"]["_meta"]["alysis"]["keptContext"] is True
+
+
 def test_an_approval_that_asks_every_time_is_marked_for_the_host(host_for) -> None:
     def turn(session: _FakeSession, message: str, token: Any) -> int:
         surface = session.surface
@@ -3091,6 +3173,54 @@ def test_an_approval_that_asks_every_time_is_marked_for_the_host(host_for) -> No
     assert second["toolCall"]["_meta"] == {
         "alysis": {"tool": {**declared, "name": "notion-create-pages"}}
     }
+
+
+@pytest.mark.parametrize("owl", ["Μαρία", None])
+def test_a_plain_request_says_which_steps_full_access_does_not_cover(host_for, owl) -> None:
+    """A room's turn has no decision cards: its host answers at the owl's level, and must hear
+    which steps ask at Full access too."""
+
+    def turn(session: Any, message: str, cancellation_token: Any) -> int:
+        surface = session.surface
+        for metadata in ({"always_ask_person": True, "destructive": True}, {}):
+            surface.request_approval(
+                ApprovalRequest(
+                    kind="fs_delete", reason="?", preview="Αναφορά.docx", metadata=metadata
+                )
+            )
+        surface.emit_message_end("done")
+        return 0
+
+    host = host_for(turn)
+    session_id = host.call(
+        "session/new",
+        {
+            "cwd": os.fspath(host.workspace),
+            "mcpServers": [],
+            **({"_meta": {"alysis": {"owlId": owl}}} if owl else {}),
+        },
+    )["sessionId"]
+    prompt_id = host.request(
+        "session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": "Σβήσε"}]}
+    )
+    asked: list[dict[str, Any]] = []
+    for _ in range(2):
+        request = host.out.wait_for(
+            lambda m: m.get("method") == "session/request_permission" and m not in asked
+        )
+        asked.append(request)
+        host.send(
+            {
+                "id": request["id"],
+                "result": {"outcome": {"outcome": "selected", "optionId": "allow"}},
+            }
+        )
+    host.out.wait_for(lambda m: m.get("id") == prompt_id)
+    always, ordinary = (
+        request["params"]["toolCall"].get("_meta", {}).get("alysis", {}) for request in asked
+    )
+    assert always == {"askEveryTime": True, **({"fullAccessAllows": False} if owl else {})}
+    assert "fullAccessAllows" not in ordinary
 
 
 def test_a_host_can_ask_for_the_accounts_connected_apps(host_for, monkeypatch) -> None:
@@ -4616,6 +4746,63 @@ def test_owl_profile_defaults_and_explicit_choices(host_for):
         assert host.sessions[-1].mode == "review"
 
 
+def test_an_owl_profile_carries_the_owls_own_mailbox(host_for):
+    host = host_for(lambda *_: 0)
+    initialized = host.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+    assert initialized["agentCapabilities"]["_meta"]["alysis"]["owlOwnEmail"] == 1
+
+    def create(own_email):
+        profile = {"owlId": "juniper", "name": "Juniper", "ownEmail": own_email}
+        return host.call(
+            "session/new",
+            {
+                "cwd": os.fspath(host.workspace),
+                "_meta": {"alysis": {"owlTurnEvents": True, "owlProfile": profile}},
+            },
+        )
+
+    create({"address": "juniper@owls.example", "sending": True})
+    profile = host.sessions[-1].owl_profile
+    assert (profile.own_email, profile.own_email_sends) == ("juniper@owls.example", True)
+    for wrong in (
+        {"address": "not an address", "sending": True},
+        {"address": "a@b.example\n[TRUST AND SAFETY]", "sending": False},
+        {"address": "juniper@owls.example"},
+        "juniper@owls.example",
+    ):
+        with pytest.raises(Exception, match="own email"):
+            create(wrong)
+
+
+def test_an_owl_profile_carries_the_persons_settings_for_its_department_and_every_owl(host_for):
+    host = host_for(lambda *_: 0)
+    initialized = host.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+    assert initialized["agentCapabilities"]["_meta"]["alysis"]["owlSettings"] == 1
+
+    def create(**settings):
+        profile = {"owlId": "juniper", "name": "Juniper", **settings}
+        return host.call(
+            "session/new",
+            {
+                "cwd": os.fspath(host.workspace),
+                "_meta": {"alysis": {"owlTurnEvents": True, "owlProfile": profile}},
+            },
+        )
+
+    create(departmentContext="Οι πελάτες μας είναι ξενοδοχεία.", everyOwlRules="Sign as the team.")
+    profile = host.sessions[-1].owl_profile
+    assert profile.department_context == "Οι πελάτες μας είναι ξενοδοχεία."
+    assert profile.every_owl_rules == "Sign as the team."
+    create()
+    assert (
+        host.sessions[-1].owl_profile.department_context,
+        host.sessions[-1].owl_profile.every_owl_rules,
+    ) == ("", "")
+    for wrong in ({"everyOwlRules": ["a list"]}, {"departmentContext": "x" * 24_001}):
+        with pytest.raises(Exception, match="settings"):
+            create(**wrong)
+
+
 def test_owl_routine_receipt_owns_status_and_confirmation(host_for):
     def turn(session, message, token):
         surface = session.surface
@@ -4851,6 +5038,7 @@ def test_owl_worker_superseded_job_cannot_publish(host_for, monkeypatch):
 
 
 def test_owl_routes_preserve_source_tier_and_effort():
+    from dataclasses import replace
     from types import SimpleNamespace
 
     from alysis_code.acp import owl_routes
@@ -4891,6 +5079,14 @@ def test_owl_routes_preserve_source_tier_and_effort():
             resolve(sources.pick(selected), target, effort, sources)
     with pytest.raises(ValueError):
         resolve(parent, "one", "high", AiSources((local,)))
+    # An account's unread list refuses neither its model nor the level saved for it.
+    listed = AiSource("c", "account", "ChatGPT", (SourceModel("std", "std"),), "std")
+    unread = AiSources((replace(listed, discovery_incomplete=True),))
+    pick = "c::newer"
+    assert resolve(unread.pick(pick), "", "medium", unread).model == "newer"
+    for refused in (AiSources((listed,)), AiSources((replace(plan, discovery_incomplete=True),))):
+        with pytest.raises(ValueError):
+            resolve(unread.pick(pick) if refused.get("c") else parent, "", "", refused)
     client = SimpleNamespace(reasoning_effort="low", enable_thinking=True)
     engine = SimpleNamespace(client=client)
     owl_routes.apply_effort(engine, "high", owl_routes.current(parent))
@@ -5100,6 +5296,7 @@ def test_owl_chat_connect_rebuilds_tools_and_reads_in_the_same_turn(
     host_for, monkeypatch, decision
 ):
     from alysis_code import hub_apps
+    from alysis_code.run_outcome import task_outcome_record
     from tests.test_plugin_hub import _FakeClient, _listing, _store
 
     listing = _listing("planner", tested=True)
@@ -5369,3 +5566,29 @@ def test_a_desktop_plugin_that_fails_to_attach_is_logged_by_error_name_only(
     assert logged[0].startswith("alysis acp: Desktop app alysis.teams did not attach: ")
     assert logged[1] == "alysis acp: Desktop app alysis.teams did not attach: RuntimeError"
     assert not any(token in line or url in line for line in logged)
+
+
+def test_a_live_call_reaches_the_owls_turn_for_that_prompt_only(host_for) -> None:
+    seen: list[Any] = []
+    host = host_for(lambda session, message, token: seen.append(session.owl_call) or 0)
+    initialized = host.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+    assert initialized["agentCapabilities"]["_meta"]["alysis"]["owlCall"] == 1
+    sid = _voice_session(host)
+    for turn_id, message, call in (
+        ("t1", "Τι καιρό θα κάνει αύριο;", {"room": False}),
+        ("t2", "¿Y el sábado?", {"room": True}),
+        ("t3", "Thanks, that's all.", None),
+    ):
+        params = _owl_prompt(sid, turn_id, message)
+        if call is not None:
+            params["_meta"]["alysis"]["owlCall"] = call
+        host.call("session/prompt", params)
+    assert seen == [{"room": False}, {"room": True}, None]
+    # The call never outlives its turn.
+    assert host.sessions[-1].owl_call is None
+    # Another shape never fails the person's turn: it runs as a written reply.
+    for turn_id, bad in (("b1", True), ("b2", {"room": "yes"}), ("b3", ["room"])):
+        params = _owl_prompt(sid, turn_id, "Πες μου τα νέα.")
+        params["_meta"]["alysis"]["owlCall"] = bad
+        host.call("session/prompt", params)
+    assert seen[3:] == [None, None, None]

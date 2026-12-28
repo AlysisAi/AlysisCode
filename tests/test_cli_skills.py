@@ -13,6 +13,7 @@ from typer.testing import CliRunner
 from alysis_code import cli as cli_mod
 from alysis_code.cli_impl import chat as chat_facade
 from alysis_code.cli_impl.chat import commands as chat_commands
+from alysis_code.cli_impl.chat import loop as chat_loop
 from alysis_code.config import AppConfig
 from alysis_code.skills import discover_skills
 from alysis_code.workspace_context import WorkspaceContext
@@ -387,10 +388,9 @@ def test_idle_bare_dollar_skill_shows_info(tmp_path: Path) -> None:
     session.root = tmp_path
     session.mode = "review"
     stream = io.StringIO()
-    handler = getattr(chat_commands, "_handle_idle_skill_invocation", None)
+    chat_facade._sync_cli_globals(cli_mod)
 
-    assert callable(handler)
-    result = handler(
+    result = chat_loop._handle_idle_skill_invocation(
         input_text="$code-review",
         root=tmp_path,
         session=session,

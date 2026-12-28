@@ -9,6 +9,7 @@ import posixpath
 import re
 import tempfile
 import zipfile
+from collections.abc import Collection
 from pathlib import Path
 
 from lxml import etree as ET
@@ -18,6 +19,7 @@ from openpyxl.utils.cell import column_index_from_string
 
 from . import calculation, input_checks, sheets
 from .cell_editing import Areas
+from .package_parts import rels_name
 
 PROFILE = "preserve_package_cells"
 _NS = "{" + calculation.NS + "}"
@@ -259,8 +261,7 @@ def _worksheet_parts(archive: zipfile.ZipFile):
     for part, tree in worksheets.values():
         if tree.tag != _NS + "worksheet":
             raise ValueError(f"Unexpected worksheet XML root or namespace: {part}")
-        directory, filename = posixpath.split(part)
-        relationships_file = f"{directory}/_rels/{filename}.rels"
+        relationships_file = rels_name(part)
         table_sets = tree.findall(_NS + "tableParts")
         if len(table_sets) > 1:
             raise ValueError("Worksheet table inventory is ambiguous")
@@ -278,7 +279,7 @@ def _worksheet_parts(archive: zipfile.ZipFile):
         table_rels = _relationships(
             archive,
             relationships_file,
-            directory,
+            posixpath.dirname(part),
             {rel + "table": r"(?:/xl/|\.\./)tables/table[0-9]+\.xml"},
         )
         if len(table_ids) != len(set(table_ids)) or set(table_ids) != set(table_rels):
@@ -298,9 +299,9 @@ def _worksheet_parts(archive: zipfile.ZipFile):
     return workbook, worksheets
 
 
-def _check_formula(value: str, names: set[str]) -> None:
+def _check_formula(value: str, names: Collection[str]) -> str:
     sheets._formula(value)
-    sheets._formula_sheets(value, names)
+    value = sheets._formula_sheets(value, names)
     if any(
         token.type == "FUNC"
         and token.subtype == "OPEN"
@@ -308,6 +309,7 @@ def _check_formula(value: str, names: set[str]) -> None:
         for token in Tokenizer(value).items
     ):
         raise ValueError("Formula function is outside the preserved-cells profile")
+    return value
 
 
 def _calculation_options(workbook):
@@ -344,12 +346,11 @@ def _build(data: bytes, changes: list[dict], expected: str) -> tuple[dict[str, b
     targets = set()
     examples = []
     actual = 0
-    names = {name.casefold() for name in worksheets}
     try:
         # Validate original formulas before any conversion in the native runner.
         for _, tree in worksheets.values():
             for cell in calculation._formulas(tree).values():
-                _check_formula("=" + cell.findtext(_NS + "f"), names)
+                _check_formula("=" + cell.findtext(_NS + "f"), worksheets)
 
         # Collected once: looking through a sheet for every change makes many changes very slow.
         cells, merged = {}, {}
@@ -394,7 +395,7 @@ def _build(data: bytes, changes: list[dict], expected: str) -> tuple[dict[str, b
                 {k: v for k, v in record.items() if k not in {"sheet", "cell"}}
             )
             if formula:
-                _check_formula(value, names)
+                value = _check_formula(value, worksheets)
             typed_cell = ws[ref]
             before = (typed_cell.data_type, typed_cell.value)
             previous = sheets._evidence_cell(typed_cell)

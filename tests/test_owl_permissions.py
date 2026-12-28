@@ -169,6 +169,40 @@ def test_a_picture_card_says_that_it_is_about_a_picture() -> None:
     ]
 
 
+def test_a_file_change_is_named_by_its_files_never_by_what_it_writes() -> None:
+    def label(files: list[str], words: str, **metadata) -> dict:
+        return permission_label(
+            "owl",
+            {
+                "approval_kind": "fs_edit",
+                "preview": f"--- a/{files[0]}\n+++ b/{files[0]}\n@@ -1 +1 @@\n-old\n+{words}",
+                "files": files,
+                "metadata": metadata,
+                "scope": {"type": "exact_file_set", "files": files},
+                "action": {"kind": "fs_edit", "destructive": False, "files": files},
+                "project_fingerprint": "project",
+                "policy_fingerprint": "policy",
+                "allow_for_session_supported": True,
+                "version": 1,
+            },
+            {},
+        )
+
+    first = label(["σημειώσεις/ψώνια.txt"], "ο μισθός μου")
+    assert first["name"] == "ψώνια.txt"
+    # The choice covers the next change of the same file, whatever it writes.
+    assert label(["σημειώσεις/ψώνια.txt"], "κάτι άλλο") == first
+    assert label(["C:\\Docs\\购物.md", "b.md"], "x")["name"] == "购物.md, b.md"
+    # A document with the folder for its pictures goes by its own name, and is another choice.
+    both = label(
+        ["Task reviews/3f9a", "σημειώσεις/ψώνια.txt"],
+        "x",
+        purpose="document_with_verification_files",
+        source_artifact="σημειώσεις/ψώνια.txt",
+    )
+    assert both["name"] == "ψώνια.txt" and both["tool"] != first["tool"]
+
+
 def test_an_email_card_shows_the_whole_message() -> None:
     arguments = {
         "to": ["maria@example.test", "nikos@example.test"],
@@ -320,3 +354,47 @@ def test_a_very_long_odd_address_does_not_hold_up_the_card() -> None:
         "c@d.org",
         "@a@@b.org(c@d.org)e@@f",
     ]
+
+
+@pytest.mark.parametrize(
+    ("surface", "title", "operation", "where"),
+    [
+        (
+            "local",
+            "Continue this chat on your own computer?",
+            "computerYours",
+            "one Alysis runs on",
+        ),
+        ("vm", "Continue this chat on the owl's own computer?", "computerOwls", "private computer"),
+        ("cloud", "Continue this chat on the owl's cloud computer?", "computerCloud", "cloud"),
+        ("auto", "Let the owl choose the computer for this chat?", "computerAuto", "you chose"),
+    ],
+)
+def test_a_card_says_which_computer_the_owl_goes_on_on(surface, title, operation, where) -> None:
+    payload = _payload(
+        "agents", "select_computer", {"surface": surface}, host_mcp_tool="select_computer"
+    )
+    card = approval_card(payload, {})
+    assert card["title"] == title and card["raw"]["operationId"] == operation
+    shown = {row["label"]: row["value"] for row in card["details"]}
+    assert (
+        where in shown["Where"] and "next steps in this chat happen there" in shown["What changes"]
+    )
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [{"surface": "φορητός"}, {"surface": ["vm"]}, {"surface": "vm", "computer": "工作"}],
+)
+def test_a_computer_the_card_does_not_know_is_shown_as_it_was_named(arguments) -> None:
+    payload = _payload("agents", "select_computer", arguments, host_mcp_tool="select_computer")
+    card = approval_card(payload, {})
+    assert card["title"] == "Continue this chat on another computer?"
+    assert card["raw"]["operationId"] == "computerOther"
+    last = list(arguments.values())[-1]
+    assert (last if isinstance(last, str) else last[0]) in card["details"][0]["value"]
+
+
+def test_another_servers_tool_of_that_name_keeps_its_own_words() -> None:
+    card = approval_card(_payload("my-tools", "select_computer", {"surface": "local"}), {})
+    assert card["title"] == "Select computer?" and "operationId" not in card["raw"]

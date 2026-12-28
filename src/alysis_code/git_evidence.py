@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from .command_text import command_text
 from .git_ops import GitOpsError
 from .git_safe import build_git_cmd, build_git_process_env, configured_git_filter_drivers
 
@@ -635,19 +634,6 @@ def capture_isolated_workspace_git_state(
         patch_capture_status="complete" if patch or not paths else "failed",
         material_patch_complete=bool(patch) or not paths,
         evidence_filter_policy_version="isolated-workspace-git-snapshot-v1",
-    )
-
-
-def _run_git(root: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        build_git_cmd(root, args),
-        check=False,
-        capture_output=True,
-        **command_text(),
-        env={
-            **os.environ,
-            **build_git_process_env(),
-        },
     )
 
 

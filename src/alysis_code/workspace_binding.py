@@ -91,6 +91,7 @@ def resolve_workspace_binding(
     *,
     create_if_missing: bool = False,
     allow_broad_workspace: bool = False,
+    chosen_folder: bool = False,
     source: str = "explicit_path",
     allow_subprocess: bool = True,
 ) -> WorkspaceBinding:
@@ -106,7 +107,9 @@ def resolve_workspace_binding(
     except WorkspaceContextError as e:
         raise WorkspaceBindingError(str(e)) from e
 
-    risk_level, risk_reasons = classify_workspace_risk(workspace_context)
+    risk_level, risk_reasons = classify_workspace_risk(
+        workspace_context, chosen_folder=chosen_folder
+    )
     warnings: list[str] = []
     broad_workspace_override_used = False
     if created_path:
@@ -178,7 +181,15 @@ def ensure_workspace_policy(
     raise WorkspaceBindingError(workspace_policy_violation_message(binding, action=policy.action))
 
 
-def classify_workspace_risk(workspace_context: WorkspaceContext) -> tuple[str, tuple[str, ...]]:
+def classify_workspace_risk(
+    workspace_context: WorkspaceContext, *, chosen_folder: bool = False
+) -> tuple[str, tuple[str, ...]]:
+    """How likely it is that this folder was not meant.
+
+    A crowded plain folder is a likely slip where the command happened to start. It says nothing
+    about a ``chosen_folder``, one an app opened by name: a folder of invoices, or an owl's own
+    after its twelfth file. A disk's root, the home folder and what holds it are checked either way.
+    """
     workspace_root = workspace_context.workspace_root
     if _is_filesystem_root(workspace_root):
         return (
@@ -193,7 +204,11 @@ def classify_workspace_risk(workspace_context: WorkspaceContext) -> tuple[str, t
             ("home directory is a broad workspace; pass an explicit override to continue",),
         )
 
-    if workspace_context.git_root is not None:
+    whole_disk = workspace_root == workspace_root.parent
+    holds_home = home_dir is not None and home_dir.is_relative_to(workspace_root)
+    if workspace_context.git_root is not None or (
+        chosen_folder and not whole_disk and not holds_home
+    ):
         return (WorkspaceRiskLevel.HEALTHY, ())
 
     return _classify_plain_directory(workspace_context)

@@ -11,6 +11,8 @@ from copy import deepcopy
 from docx.oxml.ns import qn
 from lxml import etree
 
+from . import word_tracking
+
 SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 # Word's own identities of a paragraph or row; a copy must not repeat them.
 _IDENTITY = {
@@ -25,6 +27,7 @@ GUIDE = {
             "expected_text_sha256": "This paragraph's text_sha256 from inspect",
             "text": "New paragraph, or a list with one text per paragraph",
             "like": "paragraph:2",
+            "format": {"align": "center"},
         },
         {
             "insert_row_after": "paragraph:12",
@@ -37,10 +40,12 @@ GUIDE = {
     "rules": "Entries of edits, beside text replacements. Locators are always those of the "
     "inspected file. insert_before works like insert_after. New text takes the formatting of the "
     "paragraph it is placed next to, or of the optional like (for example an existing heading or "
-    "list item). A new row takes the formatting of the row above it and one text per cell. "
+    "list item), with format on top. A new row takes the formatting of the row above it and one text per cell. "
     "A paragraph's in_table says which table, row and cell holds it: for a row at the end of a "
     "table, take a paragraph of its last row, not one of a table inside a cell. A paragraph with "
-    "page_break starts a new page, also when it looks empty: removing it joins two pages. The result's "
+    "page_break starts a new page, also when it looks empty: removing it joins two pages. Removing a "
+    "paragraph or row that also holds a picture, chart, drawing or note is refused; add "
+    "with_contents: true to that edit only when the person asked for that to go too. The result's "
     "added_or_removed says where each change went; check it against the request.",
 }
 
@@ -51,11 +56,12 @@ _NOT_SHOWN = {
     **dict.fromkeys(map(qn, ("w:object", "w:control")), "an embedded object"),
     qn("w:footnoteReference"): "a footnote",
     qn("w:endnoteReference"): "an endnote",
+    **dict.fromkeys(word_tracking.MARKS, "a tracked change that nobody accepted yet"),
 }
 # What marks a stretch of text by its two ends. Both ends may stand between paragraphs too.
 _RANGES = {
     qn(f"w:{name}{end}"): (name, end)
-    for name in ("bookmark", "commentRange", "perm")
+    for name in ("bookmark", "commentRange", "perm", "moveFromRange", "moveToRange")
     for end in ("Start", "End")
 }
 
@@ -134,8 +140,7 @@ def _run(pattern, text: str):
     # A paragraph without text keeps the look of its text in its own properties.
     if properties is not None:
         properties = deepcopy(properties)
-        for change in properties.findall(qn("w:rPrChange")):
-            properties.remove(change)
+        word_tracking.settle(properties)
         run.append(properties)
     node = etree.SubElement(run, qn("w:t"))
     node.text = text
@@ -156,6 +161,7 @@ def _paragraph_like(pattern, text: str):
         properties = deepcopy(properties)
         for section in properties.findall(qn("w:sectPr")):
             properties.remove(section)
+        word_tracking.settle(properties)
         paragraph.append(properties)
     source = _first_run(pattern)
     paragraph.append(_run(source if source is not None else properties, text))
@@ -192,9 +198,11 @@ def _new_row(row, texts: list[str]):
     _strip_identity(new)
     properties = new.find(qn("w:trPr"))
     if properties is not None:
-        # A copy of a heading row is an ordinary row, not a second heading.
+        # A copy of a heading row is an ordinary row, not a second heading, and has no heading's color.
         for header in properties.findall(qn("w:tblHeader")):
             properties.remove(header)
+            for shade in list(new.iterfind(f"{qn('w:tc')}/{qn('w:tcPr')}/{qn('w:shd')}")):
+                shade.getparent().remove(shade)
     for cell, text in zip(new.findall(qn("w:tc")), texts, strict=True):
         pattern = cell.find(qn("w:p"))
         for child in list(cell):
@@ -203,6 +211,7 @@ def _new_row(row, texts: list[str]):
         cell.append(
             _paragraph_like(pattern, text) if pattern is not None else etree.Element(qn("w:p"))
         )
+    word_tracking.settle(new)
     return new
 
 
@@ -228,13 +237,18 @@ def _halves_a_field(root, removed: set) -> bool:
     return any(begins for begins, _stays in fields)
 
 
-def _kept_marks(elements: list) -> dict:
+def _not_shown(element) -> list[str]:
+    return sorted({_NOT_SHOWN[node.tag] for node in element.iter(*_NOT_SHOWN)})
+
+
+def _kept_marks(elements: list, agreed: set) -> dict:
     """What must stay when paragraphs and rows are removed: the one end of a range whose other
     end is elsewhere, by the element it stands in. Refuses if the removal would take content
     along that nobody was shown, or half of something.
 
     All that one edit removes is looked at together: a table of contents or the stretch that a
-    comment is about often runs over several paragraphs, and may go as a whole."""
+    comment is about often runs over several paragraphs, and may go as a whole. `agreed` holds
+    the elements whose pictures and notes may go with them."""
     outer = [
         element
         for element in elements
@@ -244,11 +258,12 @@ def _kept_marks(elements: list) -> dict:
         return {}
     wanted = set(outer)
     in_order = [node for node in outer[0].getroottree().getroot().iter() if node in wanted]
-    kinds = sorted({_NOT_SHOWN[n.tag] for item in in_order for n in item.iter(*_NOT_SHOWN)})
+    kinds = sorted({kind for item in in_order if item not in agreed for kind in _not_shown(item)})
     if kinds:
         raise ValueError(
             f"This also holds {' and '.join(kinds)}, which removing it would delete. "
-            "Replace its text instead, or leave it and tell the person"
+            "If the person asked for that to go as well, add with_contents: true to this edit. "
+            "Otherwise replace its text instead, or leave it and tell the person"
         )
     if _halves_a_field(outer[0].getroottree().getroot(), wanted):
         raise ValueError(
@@ -286,7 +301,11 @@ def _take_out(element, kept: dict) -> None:
     element.getparent().remove(element)
 
 
-def _remove_paragraph(paragraph, kept: dict) -> None:
+def recorded_as_deleted(paragraph) -> bool:
+    return paragraph.find(f"{qn('w:pPr')}/{qn('w:rPr')}/{qn('w:del')}") is not None
+
+
+def _remove_paragraph(paragraph, kept: dict, tracker) -> None:
     holder = paragraph.getparent()
     if paragraph.find(f"{qn('w:pPr')}/{qn('w:sectPr')}") is not None:
         raise ValueError("This paragraph ends a section with its own page layout")
@@ -294,22 +313,31 @@ def _remove_paragraph(paragraph, kept: dict) -> None:
         len(holder.findall(qn("w:p"))) == 1 or holder[-1] is paragraph
     ):
         raise ValueError("A table cell must end with a paragraph; replace its text instead")
-    _take_out(paragraph, kept)
+    if tracker is not None:
+        tracker.paragraph_deleted(paragraph)
+    else:
+        _take_out(paragraph, kept)
 
 
-def _remove_row(row, kept: dict) -> None:
+def _remove_row(row, kept: dict, tracker) -> None:
     table = row.getparent()
     if next(row.iter(qn("w:vMerge")), None) is not None:
         raise ValueError("The selected row has cells merged with other rows")
     if table.tag != qn("w:tbl") or len(table.findall(qn("w:tr"))) == 1:
         raise ValueError("A table needs at least one row")
-    _take_out(row, kept)
+    if tracker is not None:
+        tracker.row(row, "w:del")
+    else:
+        _take_out(row, kept)
 
 
-def apply(changes: list[tuple[str, dict]], paragraph_at, read_text, listed) -> list[str]:
+def apply(
+    changes: list[tuple[str, dict]], paragraph_at, read_text, listed, format_text, tracker=None
+) -> list[str]:
     """Apply the changes, each to the paragraph `paragraph_at` finds and checks. Insertions come
     first, so a paragraph can be the pattern for its replacement and then be removed. Returns
-    where each change went; `listed` lists the document's paragraphs."""
+    where each change went; `listed` lists the document's paragraphs and `format_text` gives a new
+    one its own look. With a `tracker`, each change is recorded as Word records it."""
     before = TablePlaces(listed())
     added: list[tuple[str, list]] = []
     last: dict = {}
@@ -317,7 +345,10 @@ def apply(changes: list[tuple[str, dict]], paragraph_at, read_text, listed) -> l
     for action, change in changes:
         target = paragraph_at(change[action], change.get("expected_text_sha256"))
         if action in ("remove", "remove_row"):
-            removals.append((action, target, change[action]))
+            with_contents = change.get("with_contents", False)
+            if type(with_contents) is not bool:
+                raise ValueError("with_contents must be true or false")
+            removals.append((action, target, change[action], with_contents))
             continue
         if action == "insert_row_after":
             cells = change.get("cells")
@@ -328,6 +359,8 @@ def apply(changes: list[tuple[str, dict]], paragraph_at, read_text, listed) -> l
             last.get(row, row).addnext(new)
             last[row] = new
             created = [new]
+            if tracker is not None:
+                tracker.row(new, "w:ins")
         else:
             texts = change.get("text")
             texts = texts if isinstance(texts, list) else [texts]
@@ -342,29 +375,41 @@ def apply(changes: list[tuple[str, dict]], paragraph_at, read_text, listed) -> l
                 else:
                     last.get(target, target).addnext(new)
                     last[target] = new
+                if "format" in change:
+                    format_text(new, change["format"])
+                if tracker is not None:
+                    tracker.paragraph_added(new)
                 created.append(new)
         added.append((f"{action} {change[action]}", created))
     rows = set()
     removed = []
-    kept = _kept_marks([t if action == "remove" else _row_of(t) for action, t, _ in removals])
-    for action, target, locator in removals:
+    going = [t if action == "remove" else _row_of(t) for action, t, _, _ in removals]
+    agreed = {element for element, removal in zip(going, removals, strict=True) if removal[3]}
+    kept = _kept_marks(going, agreed)
+    for action, target, locator, _ in removals:
         place = before.cell(target)
+        contents = _not_shown(target)
         comments = len(list(target.iter(qn("w:commentReference"))))
         new_page = action == "remove" and breaks_page(target)
         if action == "remove":
-            _remove_paragraph(target, kept)
+            _remove_paragraph(target, kept, tracker)
         elif (row := _row_of(target)) not in rows:
             place = f"{before.row(row)}: {_row_text(row)}"
             rows.add(row)
             comments = len(list(row.iter(qn("w:commentReference"))))
-            _remove_row(row, kept)
+            contents = _not_shown(row)
+            _remove_row(row, kept, tracker)
         else:
-            comments = 0
+            comments, contents = 0, []
+        if tracker is not None:
+            removed.append(f"{action} {locator}: recorded as deleted")
+            continue
         removed.append(
             f"{action} {locator}"
             + (f": was in {place}" if place else "")
             + (f"; {comments} comment(s) on it went with it, tell the person" if comments else "")
             + ("; its page break went with it, so what follows moves up" if new_page else "")
+            + (f"; {' and '.join(contents)} in it went with it" if contents else "")
         )
     paragraphs = listed()
     after = TablePlaces(paragraphs)

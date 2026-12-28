@@ -11,6 +11,7 @@ from alysis_code.bots.workspace_archive import (
     WorkspaceArchiveError,
     pack_workspace,
     restore_workspace,
+    save_workspace,
 )
 
 
@@ -414,3 +415,69 @@ def test_maximum_tar_size_roundtrip_includes_overhead(tmp_path):
             expected.update(bytes(len(chunk)))
     assert digest.digest() == expected.digest()
     assert_clean(tmp_path)
+
+
+def test_a_link_or_a_pipe_in_the_workspace_does_not_cost_the_owl_its_files(tmp_path):
+    source, target = directory(tmp_path / "source"), directory(tmp_path / "target")
+    (source / "αναφορά 報告.txt").write_text("Καλημέρα", encoding="utf-8")
+    (source / "latest").symlink_to("αναφορά 報告.txt")
+    package = directory(source / "node_modules")
+    directory(package / ".bin")
+    (package / ".bin" / "tool").symlink_to("../tool.js")
+    (package / "tool.js").write_text("1")
+    os.mkfifo(source / "pipe")
+    os.link(package / "tool.js", source / "copy.js")
+    (source / "back\\slash").write_text("no archive path can have this name")
+    outside = tmp_path / "outside"
+    outside.write_text("private")
+    (source / "elsewhere").symlink_to(tmp_path)
+    receipt = save_workspace(source, tmp_path / "saved.tar")
+    assert receipt["left_out"] == {
+        "count": 5,
+        "names": ["back\\slash", "elsewhere", "latest", "node_modules/.bin/tool", "pipe"],
+    }
+    assert restore_workspace(tmp_path / "saved.tar", target)["files"] == 3
+    assert (target / "αναφορά 報告.txt").read_text(encoding="utf-8") == "Καλημέρα"
+    assert (target / "node_modules" / "tool.js").read_text() == "1"
+    assert (target / "copy.js").read_text() == "1"
+    assert_clean(tmp_path)
+
+
+def test_a_workspace_over_the_allowance_keeps_what_is_nearest_the_top(tmp_path, monkeypatch):
+    monkeypatch.setattr(snapshots, "MAX_ENTRIES", 6)
+    source, target = directory(tmp_path / "source"), directory(tmp_path / "target")
+    deep = directory(directory(source / "packages") / "deep")
+    for number in range(20):
+        (deep / f"{number}.js").write_text(str(number))
+    for name in ("α", "β", "γ"):
+        (source / name).write_text(name, encoding="utf-8")
+    receipt = save_workspace(source, tmp_path / "saved.tar")
+    assert receipt["left_out"]["count"] == 19 and len(receipt["left_out"]["names"]) == 5
+    restore_workspace(tmp_path / "saved.tar", target)
+    for name in ("α", "β", "γ"):
+        assert (target / name).read_text(encoding="utf-8") == name
+
+
+@pytest.mark.parametrize("name", ["movie", "ταινία" * 20])
+def test_one_large_file_does_not_cost_the_owl_its_other_files(tmp_path, monkeypatch, name):
+    monkeypatch.setattr(snapshots, "MAX_ARCHIVE_BYTES", 100_000)
+    source, target = directory(tmp_path / "source"), directory(tmp_path / "target")
+    (source / name).write_bytes(bytes(90_000))
+    for number in range(8):
+        (source / f"{name} {number}").write_bytes(bytes([number]) * 7_000)
+    receipt = save_workspace(source, tmp_path / "saved.tar")
+    assert name in receipt["left_out"]["names"]
+    assert receipt["bytes"] <= 100_000
+    kept = restore_workspace(tmp_path / "saved.tar", target)["files"]
+    assert kept == 9 - receipt["left_out"]["count"] >= 6
+
+
+def test_a_workspace_that_fits_is_saved_as_it_was(tmp_path):
+    source = directory(tmp_path / "source")
+    (source / "a").write_text("1")
+    plain = pack_workspace(source, tmp_path / "plain.tar")
+    assert save_workspace(source, tmp_path / "saved.tar") == plain
+    link = tmp_path / "link"
+    link.symlink_to(source)
+    with pytest.raises(WorkspaceArchiveError):
+        save_workspace(link, tmp_path / "new.tar")

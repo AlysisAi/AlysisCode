@@ -10,7 +10,10 @@ from alysis_code import token_budget
 from alysis_code.config import AppConfig
 from alysis_code.llm.factory import make_llm_client
 from alysis_code.llm.gemini_interactions import GEMINI_INTERACTIONS_EXPERIMENT_ENV
-from alysis_code.llm.metadata import attach_provider_metadata_to_assistant_message
+from alysis_code.llm.metadata import (
+    PROVIDER_METADATA_KEY,
+    attach_provider_metadata_to_assistant_message,
+)
 from alysis_code.llm.output_limit import bind_request_context
 from alysis_code.llm.types import LLMError
 from alysis_code.profiles import ProfileSpec, add_profile, set_active_profile
@@ -263,3 +266,113 @@ def test_cli_reused_client_tracks_overrides_and_rolls_back_on_failure(monkeypatc
     _send(client, "Hi")
     assert 4300 < _output(sent[0]) == _output(sent[1]) < 4400
     assert _output(sent[2]) == 6200
+
+
+_SEAL = "gAAAA" + "Zm9vYmFy" * 5000
+
+
+@pytest.mark.parametrize(
+    ("protocol", "body"),
+    [
+        (
+            "openai_responses",
+            {
+                "id": "resp_1",
+                "output": [
+                    {
+                        "type": "reasoning",
+                        "id": "rs_1",
+                        "summary": [],
+                        "encrypted_content": _SEAL,
+                    },
+                    {
+                        "type": "function_call",
+                        "id": "fc_1",
+                        "call_id": "call_1",
+                        "name": "λίστα",
+                        "arguments": "{}",
+                    },
+                ],
+            },
+        ),
+        (
+            "anthropic_messages",
+            {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "", "signature": _SEAL},
+                    {"type": "tool_use", "id": "call_1", "name": "λίστα", "input": {}},
+                ],
+                "stop_reason": "tool_use",
+                "usage": {"input_tokens": 9, "output_tokens": 9},
+            },
+        ),
+    ],
+)
+def test_sealed_thinking_does_not_fill_the_window(monkeypatch, protocol, body):
+    client, sent = _client(monkeypatch, protocol, context=12_000)
+
+    def reply(request):
+        sent.append(json.loads(request.content))
+        if len(sent) == 2:
+            raise Sent
+        return httpx.Response(200, json=body)
+
+    client._transport = httpx.MockTransport(reply)
+    first = {"role": "user", "content": "Φτιάξε τη λίστα"}
+    result = client.chat(messages=[first])
+    assistant = attach_provider_metadata_to_assistant_message(
+        {
+            "role": "assistant",
+            "content": result.content,
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "λίστα", "arguments": "{}"},
+                }
+            ],
+        },
+        result,
+    )
+    # The history as after a restart: nothing of it is left on the server.
+    for metadata in assistant[PROVIDER_METADATA_KEY].values():
+        if isinstance(metadata, dict):
+            metadata.pop("response_id", None)
+    with pytest.raises(Sent):
+        client.chat(
+            messages=[
+                first,
+                assistant,
+                {"role": "tool", "tool_call_id": "call_1", "content": "ναι"},
+            ]
+        )
+    assert _SEAL in json.dumps(sent[1])
+    # It takes some room, but not the 10,000 tokens and more that its letters would.
+    assert _output(sent[1]) == 6200
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        {"type": "reasoning", "encrypted_content": _SEAL},
+        {"type": "reasoning.encrypted", "data": _SEAL},
+        {"type": "thinking", "thinking": "σκέψη", "signature": _SEAL},
+        {"type": "redacted_thinking", "data": _SEAL},
+        {"functionCall": {"name": "f", "args": {}}, "thoughtSignature": _SEAL},
+        {"extra_content": {"google": {"thought_signature": _SEAL}}},
+    ],
+)
+def test_sealed_thinking_weighs_less_than_its_letters(block):
+    short = json.loads(json.dumps(block).replace(_SEAL, ""))
+    added = estimate_provider_payload_tokens({"input": [block]}) - estimate_provider_payload_tokens(
+        {"input": [short]}
+    )
+    assert 0 < added < len(_SEAL) / 10
+
+
+def test_the_same_letters_elsewhere_are_text():
+    call = {"type": "tool_use", "name": "f", "input": {"signature": _SEAL, "data": _SEAL}}
+    assert estimate_provider_payload_tokens({"messages": [call]}) > len(_SEAL) / 4

@@ -897,6 +897,10 @@ def accessibility_page_view(
             states.append(f"level={props['level']}")
         if editing_root and not native and kind not in _FIELD_ROLES:
             states.append("editable")
+        if index is None and kind in _FIELD_ROLES and raw:
+            # A field of another frame: whether it is a credential is not known here, so its
+            # value is not shown, and it must not look empty either.
+            states.append("filled")
         url = None
         if kind == "link" and isinstance(props.get("url"), str) and props["url"].strip():
             address = props["url"].strip()

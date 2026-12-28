@@ -266,6 +266,19 @@ class OwlActivity:
             presence=session.presence.coded(state, code, **details),
         )
 
+    def model_heard(self, session):
+        """The model has begun to answer. Its words may be held back until they are checked, and its
+        thoughts and tool arguments are never shown, so to the host a long answer is silence."""
+        self.agent._notify(
+            session,
+            {
+                "sessionUpdate": UPDATE,
+                "kind": "presence",
+                "turnId": session.owl_turn_id,
+                "presence": session.presence.coded("thinking", "thinking", answering=True),
+            },
+        )
+
     def worker_event(self, worker, kind, **data):
         if worker.detached:
             return
@@ -482,7 +495,11 @@ class OwlActivity:
         )
         engine_session.tools["cancel_owl_worker"] = ToolDef(
             name="cancel_owl_worker",
-            description="Stop a single active background assignment by its task ID.",
+            description=(
+                "Stop a single active background assignment by its task ID. Nothing it was making "
+                "is kept. When the person adds to that request, do the whole updated request here "
+                "or start it again with replace_task: never stop it and ask them for its result."
+            ),
             parameters={
                 "type": "object",
                 "properties": {"task": {"type": "string"}},
@@ -548,7 +565,9 @@ class OwlActivity:
         if file is not None:
             from .owl_worker_files import Assignment
 
-            if not file_source or resume_task or replace_task or session.mode_id == "read_only":
+            if resume_task:
+                return {"error": "A resumed task can't take a file. Start it without resume_task."}
+            if not file_source or session.mode_id == "read_only":
                 return {"error": "This turn cannot assign that file."}
             try:
                 assignment = Assignment.capture(file_source, session.owl_id, file)
@@ -567,7 +586,11 @@ class OwlActivity:
             ):
                 return {"error": "This turn is no longer accepting background work."}
             if assignment and assignment.source in session.worker_outputs:
-                return {"error": "A file was already assigned for this request. Do not retry."}
+                return {
+                    "error": f"{session.worker_outputs[assignment.source]} is already being made for "
+                    "this message, and only one file per message can be. Don't assign another. Make "
+                    "any other requested file here, with make_owl_file."
+                }
             replaced = self.find(session, replace_task) if replace_task else None
             if replace_task and replaced is None:
                 return {"error": "No matching active assignment."}

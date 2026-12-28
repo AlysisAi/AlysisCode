@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 import alysis_code.contained_read_tools as contained
+from alysis_code import engine_program
 from alysis_code.config import ConfigError
 from alysis_code.host_read_worker import execute
 from alysis_code.sandbox_settings import ShellSandboxSettings
@@ -141,6 +142,27 @@ def test_posix_worker_quotes_payload_and_off_mode_keeps_explicit_host_semantics(
     worker.run("fs_read", {"path": "notes.txt"})
     worker.run("fs_list", {})
     assert [call.get("system_path_only", False) for call in calls] == [False, True, False]
+
+
+@pytest.mark.parametrize(
+    ("inside", "outside"), [("/workspace", "."), ("/workspace/φάκελος", "φάκελος")]
+)
+def test_a_listing_names_the_folder_as_the_person_does(tmp_path, monkeypatch, inside, outside):
+    from alysis_code.sandbox_runner import SandboxBackendChoice
+
+    monkeypatch.setattr(
+        contained, "select_shell_sandbox_backend", lambda _: SandboxBackendChoice("bwrap")
+    )
+    worker = contained.ContainedReadTools(ShellSandboxSettings(backend="bwrap"), tmp_path)
+
+    class Runner:
+        def run(self, **_kwargs):
+            answer = {"ok": True, "result": {"root": inside, "entries": []}}
+            return subprocess.CompletedProcess([], 0, json.dumps(answer), "")
+
+    worker.runner = Runner()
+
+    assert worker.run("fs_list", {})["root"] == str(tmp_path / outside)
 
 
 def test_recursive_worker_supports_normal_repo_and_test_discovery(tmp_path):
@@ -415,7 +437,7 @@ def test_worker_ignores_another_package_of_the_same_name_on_sys_path(tmp_path):
 
 def test_worker_command_survives_quotes_and_spaces_in_the_package_folder(monkeypatch):
     folder = '/tmp/it\'s a "folder" with spaces/alysis_code'
-    monkeypatch.setattr(contained, "__file__", folder + "/contained_read_tools.py")
+    monkeypatch.setattr(engine_program, "__file__", folder + "/engine_program.py")
     code = contained._worker_argv()[-1]
     assert folder not in code and '"' not in code
     namespace: dict = {}

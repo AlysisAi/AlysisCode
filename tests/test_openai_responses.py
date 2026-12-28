@@ -490,7 +490,7 @@ def test_stream_meaningful_progress_watchdog_resets_for_valid_events() -> None:
         api_key="test-key",
         model="search-model",
         transport=httpx.MockTransport(handler),
-        stream_no_progress_timeout_s=4.5,
+        stream_no_progress_timeout_s=3.5,
         stream_progress_clock=clock,
     )
 
@@ -1064,6 +1064,73 @@ def test_chat_normalizes_provider_declared_final_answer_phase() -> None:
     )
 
     assert response.assistant_phase == "final_answer"
+
+
+_REMARK = "Ελέγχω πρώτα το αρχείο. Τι ισχύει;"
+_ANSWER = "Η αλλαγή έγινε."
+
+
+def _two_messages() -> list[dict[str, object]]:
+    return [
+        {"type": "reasoning", "id": "rs_1", "summary": []},
+        *(
+            {
+                "type": "message",
+                "id": f"msg_{phase}",
+                "role": "assistant",
+                "phase": phase,
+                # Parts of one message belong together as they are.
+                "content": [
+                    {"type": "output_text", "text": text[:5]},
+                    {"type": "output_text", "text": text[5:]},
+                ],
+            }
+            for phase, text in (("commentary", _REMARK), ("final_answer", _ANSWER))
+        ),
+    ]
+
+
+@pytest.mark.parametrize("joined_by_the_provider", [False, True])
+def test_two_messages_in_one_response_are_kept_apart(joined_by_the_provider: bool) -> None:
+    data: dict[str, object] = {"id": "resp_1", "model": "m", "output": _two_messages()}
+    if joined_by_the_provider:
+        data["output_text"] = _REMARK + _ANSWER
+
+    response = _client(httpx.MockTransport(lambda _request: httpx.Response(200, json=data))).chat(
+        messages=[{"role": "user", "content": "Έλεγξέ το."}]
+    )
+
+    assert response.content == f"{_REMARK}\n\n{_ANSWER}"
+
+
+def test_two_messages_in_one_response_are_streamed_apart() -> None:
+    output = _two_messages()
+    events: list[tuple[str, dict[str, object]]] = [
+        (
+            "response.output_text.delta",
+            {
+                "type": "response.output_text.delta",
+                "output_index": index,
+                "content_index": part,
+                "item_id": str(output[index]["id"]),
+                "delta": delta,
+            },
+        )
+        for index, text in ((1, _REMARK), (2, _ANSWER))
+        for part, whole in enumerate((text[:5], text[5:]))
+        for delta in (whole[:2], whole[2:])
+    ]
+    completed = {"id": "resp_1", "model": "m", "status": "completed", "output": output}
+    events.append(("response.completed", {"type": "response.completed", "response": completed}))
+    shown: list[str] = []
+
+    response = _client(httpx.MockTransport(lambda _request: _sse_response(events))).chat(
+        messages=[{"role": "user", "content": "Έλεγξέ το."}],
+        stream=True,
+        on_text_delta=shown.append,
+    )
+
+    assert "".join(shown) == response.content == f"{_REMARK}\n\n{_ANSWER}"
 
 
 def test_chat_requests_reasoning_summary_without_overriding_explicit_effort() -> None:

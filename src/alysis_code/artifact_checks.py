@@ -10,13 +10,17 @@ import tempfile
 import threading
 import uuid
 import zipfile
+import zlib
 from collections.abc import Callable
 from contextlib import closing
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .documents.__main__ import (
+    REVIEWS,
+    PreviewLimitError,
     _check_execution,
     _path,
     _publish_preview,
@@ -25,10 +29,27 @@ from .documents.__main__ import (
     _source_path,
 )
 from .execution_deadline import DeadlineExhausted, ExecutionDeadline, deadline_timeout_or_raise
-from .office import office_capability_status
+from .office import office_capability_status, office_format
 from .office.__main__ import MAX_FILE, _adapter, _package, _read
+from .office.macros import without_macros
+from .patient_wait import OFFICE_CONVERSION
+
+if TYPE_CHECKING:
+    from .assets.local_tools import LocalAssetViewer
 
 SUPPORTED_FORMATS = frozenset({"docx", "xlsx", "pptx", "pdf"})
+# Enough characters of a SHA-256 to tell the versions of one file apart.
+_VERSION_CHARS = 12
+
+
+def _same_version(expected: str, sha256: str) -> bool:
+    """Whether the digest a model wrote names the file's current content.
+
+    Models write the digest out from what they read and slip in its later part: a few wrong
+    characters, a missing end, or one part over and over. Two versions of a file never share
+    their first characters by chance, so those decide.
+    """
+    return expected[:_VERSION_CHARS] == sha256[:_VERSION_CHARS]
 
 
 def matches_current_bytes(root: Path, path: str, digest: str) -> bool:
@@ -95,6 +116,70 @@ def _pages_with_hidden_numbers(workbook: Path, pdf_path: Path) -> list[int]:
     return found
 
 
+def _sheet_pages(pdf_path: Path) -> list[dict]:
+    """The page each sheet of a workbook begins on, as the rendered PDF's outline names them."""
+    import pypdfium2
+
+    from .documents import PDFIUM_LOCK
+
+    found = []
+    with PDFIUM_LOCK, pypdfium2.PdfDocument(pdf_path) as pdf:
+        for entry in pdf.get_toc(max_depth=1):
+            target = entry.get_dest()
+            page = target.get_index() if target else None
+            if page is not None:
+                found.append({"sheet": entry.get_title(), "page": page + 1})
+    return found
+
+
+#: How many page pictures a check brings along; a longer file's others are opened when needed.
+_PAGES_SHOWN = 3
+
+
+def show_first_pages(report: dict, viewer: LocalAssetViewer) -> dict:
+    """The report with its first page pictures for the model, so that looking at them takes no
+    further request. Of a workbook, each sheet's first page comes before a sheet's further pages."""
+    preview = report["preview"]
+    if not preview:
+        return report
+    pages = [page["image"] for page in preview["pages"]]
+    first = pages[:_PAGES_SHOWN]
+    if len(pages) > _PAGES_SHOWN and len(sheets := report.get("sheetPages", ())) > 1:
+        # A long list fills the first pages alone; the sheet with the results is often the last.
+        starts = list(dict.fromkeys(sheet["page"] for sheet in sheets))
+        if len(starts) > _PAGES_SHOWN:
+            starts = [*starts[: _PAGES_SHOWN - 1], starts[-1]]
+        others = (page for page in range(1, len(pages) + 1) if page not in starts)
+        chosen = [*starts, *others][:_PAGES_SHOWN]
+        first = [pages[page - 1] for page in sorted(chosen) if page <= len(pages)]
+    suggested = preview.get("suggestedPage", 1)
+    if _PAGES_SHOWN < suggested <= len(pages):
+        first[-1] = pages[suggested - 1]
+    delivery_id, shown = viewer.view_together(first)
+    if delivery_id is None:
+        return report
+    left = [page for page in pages if page not in shown]
+    return {
+        **report,
+        "visual_delivery_id": delivery_id,
+        "pagesShown": shown,
+        "next": "The pictures of the pages in pagesShown follow this result. Look at them"
+        + (" and open the other page images with asset_view" if left else "")
+        + " before claiming layout review. Fix failed checks and check the new file again.",
+    }
+
+
+def with_its_check(written: dict, report: dict) -> dict:
+    """The result of a saved document together with the check of it (see ``show_first_pages``)."""
+    apart = ("preview", "visual_delivery_id", "pagesShown", "next")
+    return {
+        **{key: value for key, value in written.items() if key != "next"},
+        "check": {key: value for key, value in report.items() if key not in apart},
+        "check_pages": report["preview"],
+        **{key: report[key] for key in apart[1:] if key in report},
+    }
+
+
 class ArtifactChecks:
     def __init__(
         self,
@@ -116,7 +201,10 @@ class ArtifactChecks:
     def _conversion_options(self) -> dict:
         return {
             "timeout_seconds": deadline_timeout_or_raise(
-                self.execution_deadline, 90.0, reserve_seconds=1.0, operation="artifact_check"
+                self.execution_deadline,
+                OFFICE_CONVERSION.longest_s,
+                reserve_seconds=1.0,
+                operation="artifact_check",
             ),
             "cancel_check": self.cancel_check,
         }
@@ -128,16 +216,18 @@ class ArtifactChecks:
         expected_sha256: str | None = None,
         write_guard: Callable[[str], None] | None = None,
         retain_report: Callable[[], bool] | None = None,
+        preview: str | None = None,
     ) -> dict:
+        """``preview`` is a new folder for the page pictures that was already allowed."""
         _check_execution(self.execution_deadline, self.cancel_check)
         source = _source_path(self.root, path)
         data = _read(source, MAX_FILE)
         sha = hashlib.sha256(data).hexdigest()
-        if expected_sha256 is not None and expected_sha256 != sha:
+        if expected_sha256 is not None and not _same_version(expected_sha256, sha):
             raise ValueError(
                 "The artifact changed; inspect the current version before checking it."
             )
-        format_name = source.suffix.lower().removeprefix(".")
+        format_name = office_format(source) or source.suffix.lower().removeprefix(".")
         if format_name not in SUPPORTED_FORMATS:
             raise ValueError("Artifact checks support DOCX, XLSX, PPTX and PDF files.")
         report = {
@@ -168,20 +258,46 @@ class ArtifactChecks:
             snapshot = stage / ("source." + format_name)
             snapshot.write_bytes(data)
             try:
+                if format_name != "pdf":
+                    # What is checked is what the pages show. No macro reaches the converter.
+                    _package(data)
+                    snapshot.write_bytes(without_macros(data))
                 if format_name == "pdf":
                     import pypdfium2
+                    from pypdfium2.raw import FPDF_ERR_PASSWORD
 
                     from .documents import PDFIUM_LOCK
 
-                    with PDFIUM_LOCK, pypdfium2.PdfDocument(snapshot) as pdf:
-                        if not 1 <= len(pdf) <= 50:
-                            raise ValueError("PDF must contain between 1 and 50 pages.")
+                    try:
+                        with PDFIUM_LOCK, pypdfium2.PdfDocument(snapshot) as pdf:
+                            if not len(pdf):
+                                raise ValueError("PDF has no pages.")
+                    except pypdfium2.PdfiumError as exc:
+                        if exc.err_code != FPDF_ERR_PASSWORD:
+                            raise
+                        # What it holds stays unknown without the password; nothing is wrong with it.
+                        record(
+                            "structure",
+                            "File structure",
+                            "not_checked",
+                            "The PDF opens only with its password.",
+                        )
+                        return self._publish(source, sha, report, retain_report=retain_report)
                     inspected = {}
                 else:
-                    _package(data)
                     inspected = _adapter(format_name).inspect(snapshot)
                 record("structure", "File structure", "passed")
-            except (ValueError, OSError, ImportError, RuntimeError, zipfile.BadZipFile) as exc:
+            except (
+                # A damaged package fails in the unzipping, or in the XML of a part.
+                ValueError,
+                OSError,
+                ImportError,
+                RuntimeError,
+                LookupError,
+                zipfile.BadZipFile,
+                zlib.error,
+                SyntaxError,
+            ) as exc:
                 record("structure", "File structure", "failed", str(exc))
                 return self._publish(source, sha, report, retain_report=retain_report)
 
@@ -247,11 +363,22 @@ class ArtifactChecks:
             capabilities = office_capability_status()
             if format_name == "xlsx" and inspected.get("formula_count"):
                 if capabilities["calculation"]["state"] != "configured":
+                    from .office.calculation import work_out
+
+                    worked_out = stage / "calculated.xlsx"
+                    result = work_out(snapshot, worked_out)
+                    saved = _cached_formula_values(snapshot)
+                    matching = result["state"] == "passed" and all(
+                        _same_result(saved.get(cell), fresh)
+                        for cell, fresh in _cached_formula_values(worked_out).items()
+                    )
                     record(
                         "calculation",
                         "Formula results",
-                        "not_checked",
-                        "No compatible calculation route is available for this workbook.",
+                        "passed" if matching else "not_checked",
+                        "Recalculated results match this file."
+                        if matching
+                        else "No compatible calculation route is available for this workbook.",
                     )
                 else:
                     from .office.calculation import UnknownToCalculator, recalculate
@@ -298,6 +425,8 @@ class ArtifactChecks:
                         }
                     except DeadlineExhausted:
                         raise
+                    except PreviewLimitError as exc:
+                        record("calculation", "Formula results", "not_checked", str(exc))
                     except (UnsupportedFormula, UnknownToCalculator) as exc:
                         # Errors saved in the file are there for whoever opens it.
                         saved = [
@@ -337,9 +466,9 @@ class ArtifactChecks:
                     "render", "Rendered pages", "not_checked", "An Office renderer is unavailable."
                 )
             else:
-                preview = _path(self.root, f"Task reviews/{uuid.uuid4().hex}")
+                pictures = _path(self.root, preview or f"{REVIEWS}/{uuid.uuid4().hex}")
                 if write_guard is not None:
-                    write_guard(str(preview.relative_to(self.root)))
+                    write_guard(str(pictures.relative_to(self.root)))
                 try:
                     if format_name == "pdf":
                         pages = stage / "preview"
@@ -349,15 +478,15 @@ class ArtifactChecks:
                             "cancel_check": self.cancel_check,
                         }
                         result = _render(snapshot, pages, **execution_options)
-                        _publish_preview(pages, preview, **execution_options)
+                        _publish_preview(pages, pictures, **execution_options)
                         for page in result["pages"]:
-                            page["image"] = str((preview / page["image"]).relative_to(self.root))
+                            page["image"] = str((pictures / page["image"]).relative_to(self.root))
                     else:
                         from .office.rendering import render
 
                         result = render(
                             snapshot,
-                            preview,
+                            pictures,
                             self.root,
                             sha,
                             execution_deadline=self.execution_deadline,
@@ -379,6 +508,10 @@ class ArtifactChecks:
                             "Every page rendered; inspect the images for layout quality.",
                         )
                     record("render", "Rendered pages", *rendered)
+                    if format_name == "xlsx" and (
+                        starts := _sheet_pages(_path(self.root, result["pdf"]))
+                    ):
+                        report["sheetPages"] = starts
                     if format_name == "xlsx" and (
                         hidden := _pages_with_hidden_numbers(
                             snapshot, _path(self.root, result["pdf"])
@@ -418,6 +551,8 @@ class ArtifactChecks:
                     )
                 except DeadlineExhausted:
                     raise
+                except PreviewLimitError as exc:
+                    record("render", "Rendered pages", "not_checked", str(exc))
                 except (ValueError, OSError, ImportError, RuntimeError) as exc:
                     record("render", "Rendered pages", "failed", str(exc))
         return self._publish(source, sha, report, retain_report=retain_report)

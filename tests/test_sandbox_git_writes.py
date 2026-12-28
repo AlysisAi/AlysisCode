@@ -1,13 +1,7 @@
-"""`git commit` blocked by protect_repo_meta's blanket read-only `.git`.
+"""Which Git commands can write the repository in the Bubblewrap sandbox.
 
-The protection was right, the blanket was not: it stopped the safest,
-most reversible git operation with the same mechanism as history rewrites,
-and users discovered it only after the work was done. The fix: a vetted
-allowlist of plain `git add` / `git commit` invocations runs with repo
-metadata writable for that single command; everything else keeps the
-read-only mount. Bonus fixes: the bwrap backend now actually honors
-`protect_repo_meta` (it was welded to the hardened profile), and the
-model is told the git policy up front in the environment context.
+Everything else sees ``.git`` read-only. The backend honors ``protect_repo_meta``, and the model
+is told the rule up front in the environment context.
 """
 
 from __future__ import annotations
@@ -38,26 +32,53 @@ SAFE_COMMANDS = [
     "git commit --all --message=done --no-verify",
     'git -c user.name=Apollo -c user.email=a@b.c commit -m "msg"',
     'git commit -m "multi word message" --allow-empty',
+    'git commit -m x --author="Ζωή <a@b.c>"',
+    "git commit --amend -m 'Größe geändert'",
+    "git switch -c neuer-zweig",
+    "git checkout λίστα",
+    "git merge other && git branch -d other",
+    "git stash; git pull --rebase || git stash pop",
+    "git reset --soft HEAD~1",
+    "git status && git commit -m x",
+    "git switch --create fix main",
+    "git checkout -b fix origin/main",
+    "git branch fix",
+    "git -c user.name=A push",
+    "git rebase -Xours --autostash main",
+    "git submodule update --init",
+    "git clean -fdx",
 ]
 
 UNSAFE_COMMANDS = [
     "",
     "ls -la",
-    "git push",
-    "git push --force origin main",
-    "git rebase -i HEAD~3",
-    "git commit --amend -m oops",
-    "git commit -m ok --amend",
     "git config user.name evil",
+    "git remote add x https://example.org",
+    "git commit -m x && git config core.hooksPath x",
+    "git -c alias.x=!sh x",
+    "git --git-dir=../other/.git commit -m x",
+    "git init",
+    "git status",
+    "git branch --list",
+    "git stash list && git log --oneline",
+    "sh -c 'git commit -m x'",
     "git -c core.hooksPath=/tmp/evil commit -m x",
-    "git -c user.name=A push",
     'git commit -m "x" && rm -rf /',
-    "git commit -m x; git push",
     "git commit -m `whoami`",
     'git commit -m "$(cat /etc/passwd)"',
     "git add -A | tee log",
-    "git commit -F msg.txt",
-    'git commit -m x --author="A <a@b.c>"',  # angle brackets trip the metachar guard
+    # These start a program they name, and take the start of an option's name too.
+    "git rebase -x 'echo x' main",
+    "git rebase -ix 'echo x' main",
+    "git add -A && git rebase --exe='echo x' main",
+    "git submodule --quiet foreach 'echo x'",
+    "git fetch --upload-p='echo x' .",
+    "git pull --upload-pack 'echo x' .",
+    "git push --receive-pack='echo x' .",
+    "git push --exec 'echo x' .",
+    # These put a branch's files where Git looks for hooks.
+    "git worktree add .git/hooks λίστα",
+    "git submodule add ./x .GIT/hooks",
 ]
 
 
@@ -149,7 +170,7 @@ def test_git_policy_line_states_the_allowance(monkeypatch) -> None:
     cfg = AppConfig(model="test-model")
     line = _sandbox_git_policy_line(cfg)
     assert line is not None and line.startswith("git_policy:")
-    assert "git add" in line and "git commit" in line
+    assert "git commands (commit, switch, stash, ...)" in line
     assert "protect_repo_meta" in line
 
     cfg.extra_fields["shell_sandbox"] = {"safe_git_writes": False}
@@ -202,7 +223,15 @@ def test_git_policy_line_describes_the_windows_git_job(monkeypatch) -> None:
 
 
 @pytest.mark.skipif(shutil.which("bwrap") is None, reason="bubblewrap unavailable")
-def test_real_bwrap_commit_succeeds_and_amend_stays_blocked(tmp_path: Path) -> None:
+@pytest.mark.parametrize("further_folder", [False, True])
+def test_real_bwrap_git_changes_the_repository(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, further_folder: bool
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    more = tmp_path / "more"
+    more.mkdir()
+    tmp_path = tmp_path / "project"
+    tmp_path.mkdir()
     subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
     (tmp_path / "a.txt").write_text("one\n")
     subprocess.run(["git", "add", "a.txt"], cwd=tmp_path, check=True)
@@ -213,7 +242,7 @@ def test_real_bwrap_commit_succeeds_and_amend_stays_blocked(tmp_path: Path) -> N
     )
     (tmp_path / "a.txt").write_text("two\n")
 
-    runner = BwrapShellRunner(network="off", clear_env=True, profile="hardened")
+    runner = BwrapShellRunner(additional_workspace_roots=(str(more),) if further_folder else ())
     add = runner.run(root=tmp_path, cwd=tmp_path, cmd="git add a.txt", timeout_s=30)
     assert add.returncode == 0, add.stderr
     commit = runner.run(
@@ -228,14 +257,154 @@ def test_real_bwrap_commit_succeeds_and_amend_stays_blocked(tmp_path: Path) -> N
     )
     assert "sandboxed commit" in log.stdout
 
-    amend = runner.run(
-        root=tmp_path,
-        cwd=tmp_path,
-        cmd='git -c user.name=t -c user.email=t@t commit --amend -m "rewrite"',
-        timeout_s=30,
+    ident = "git -c user.name=t -c user.email=t@t"
+    (tmp_path / "AGENTS.md").write_text("eins\n")
+    for command in (
+        "git add -A",
+        f"{ident} commit --amend -m neu",
+        "git switch -c δοκιμή",
+        "git rm -q AGENTS.md",
+        f"{ident} commit -m weg && git switch main",
+        f"{ident} merge --no-ff -m zusammen δοκιμή",
+        "git reset --hard HEAD~1",
+    ):
+        done = runner.run(root=tmp_path, cwd=tmp_path, cmd=command, timeout_s=30)
+        assert done.returncode == 0, (command, done.stderr)
+    # The person's instructions changed with the branch, and are back with it.
+    assert (tmp_path / "AGENTS.md").read_text() == "eins\n"
+    before = (tmp_path / ".git" / "config").read_text()
+    for command in ("git config a.b c", "echo '[a]' >> .git/config", "mkdir .alysis/x"):
+        done = runner.run(root=tmp_path, cwd=tmp_path, cmd=command, timeout_s=30)
+        assert done.returncode != 0, command
+    assert (tmp_path / ".git" / "config").read_text() == before
+
+
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="bubblewrap unavailable")
+def test_real_bwrap_switching_keeps_unsaved_changes(tmp_path: Path) -> None:
+    def git(*words: str) -> None:
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t", *words], cwd=tmp_path, check=True
+        )
+
+    git("init", "-q", "-b", "main")
+    (tmp_path / "a.txt").write_text("one\n")
+    git("add", "a.txt")
+    git("commit", "-qm", "init")
+    (tmp_path / "a.txt").write_text("not committed\n")
+
+    def run(cmd: str) -> subprocess.CompletedProcess[str]:
+        return BwrapShellRunner().run(root=tmp_path, cwd=tmp_path, cmd=cmd, timeout_s=30)
+
+    assert run("git switch -c δοκιμή").returncode == 0
+    assert (tmp_path / "a.txt").read_text() == "not committed\n"
+    git("commit", "-qam", "changed")
+    (tmp_path / "a.txt").write_text("not committed either\n")
+    assert run("git switch main").returncode != 0
+    assert (tmp_path / "a.txt").read_text() == "not committed either\n"
+
+
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="bubblewrap unavailable")
+def test_real_bwrap_commit_has_the_name_the_person_uses_in_this_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work, own = tmp_path / "Arbeit", tmp_path / "δικά μου"
+    (tmp_path / "work.inc").write_text("[user]\n\temail = work@example.org\n")
+    settings = tmp_path / "gitconfig"
+    settings.write_text(
+        '[user]\n\tname = Ζωή \\"Z\\" Müller\n\temail = own@example.org\n[alias]\n\tx = !echo no\n'
+        f'[includeIf "gitdir:{work}/"]\n\tpath = {tmp_path / "work.inc"}\n',
+        encoding="utf-8",
     )
-    assert amend.returncode != 0
-    assert "Read-only file system" in (amend.stderr or "") + (amend.stdout or "")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(settings))
+    runner = BwrapShellRunner()
+
+    def run(root: Path, command: str) -> str:
+        done = runner.run(root=root, cwd=root, cmd=command, timeout_s=30)
+        assert done.returncode == 0, done.stderr
+        return done.stdout.strip()
+
+    commit = "git commit -q --allow-empty -m x"
+    for root, address in ((work, "work@example.org"), (own, "own@example.org")):
+        root.mkdir()
+        run(root, "git init -q")
+        run(root, commit)
+        assert run(root, "git log -1 '--format=%an|%ae'") == f'Ζωή "Z" Müller|{address}'
+        assert "alias" not in run(root, "git config --list")
+        # The project's own name counts before it, and a command can choose one in its HOME.
+        (root / ".git" / "config").open("a").write("[user]\n\tname = Projekt\n")
+        run(root, commit)
+        assert run(root, "git log -1 --format=%an") == "Projekt"
+        assert run(root, "git config --global user.name y; git config --global user.name") == "y"
+
+    settings.write_text("[user\n")  # broken: commands still run
+    assert run(work, "echo ok") == "ok"
+
+
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="bubblewrap unavailable")
+def test_real_bwrap_puts_new_files_aside_and_cleans_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    root = tmp_path / "Έργο"
+    root.mkdir()
+
+    def git(*words: str) -> None:
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t", *words], cwd=root, check=True
+        )
+
+    git("init", "-q")
+    (root / "a.txt").write_text("one\n")
+    git("add", ".")
+    git("commit", "-qm", "init")
+    (root / "a.txt").write_text("two\n")
+    (root / "νέο").mkdir()
+    (root / "νέο" / "b.txt").write_text("b\n")
+
+    def run(cmd: str) -> subprocess.CompletedProcess[str]:
+        return BwrapShellRunner().run(root=root, cwd=root, cmd=cmd, timeout_s=30)
+
+    ident = "git -c user.name=t -c user.email=t@t"
+    aside = run(f"{ident} stash push -u -m weg")
+    assert (aside.returncode, aside.stderr) == (0, "")
+    assert (root / "a.txt").read_text() == "one\n" and not (root / "νέο").exists()
+    assert run("git stash pop").returncode == 0
+    assert (root / "a.txt").read_text() == "two\n"
+    cleaned = run("git clean -fd")
+    assert (cleaned.returncode, cleaned.stderr) == (0, "")
+    assert not (root / "νέο").exists()
+
+    # With something in it, it can be committed and is left alone when Git clears the project.
+    (root / ".alysis").mkdir(exist_ok=True)
+    (root / ".alysis" / "x.toml").write_text("")
+    assert ".alysis/" in run("git status --short").stdout
+    (root / "a.txt").write_text("three\n")
+    aside = run(f"{ident} stash -u")
+    assert (aside.returncode, aside.stderr) == (0, "")
+    assert (root / "a.txt").read_text() == "one\n" and (root / ".alysis" / "x.toml").exists()
+    assert run("git stash pop").returncode == 0
+    assert (root / "a.txt").read_text() == "three\n"
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs Git")
+@pytest.mark.parametrize("damage", ["settings", "moved"])
+def test_a_damaged_repository_does_not_hide_the_persons_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    from alysis_code.macos_git import global_preferences
+
+    settings = tmp_path / "gitconfig"
+    settings.write_text("[user]\n\tname = Άννα\n[commit]\n\tgpgsign = true\n", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.fspath(settings))
+    project = tmp_path / "project"
+    project.mkdir()
+    if damage == "settings":
+        subprocess.run(["git", "init", "-q"], cwd=project, check=True)
+        (project / ".git" / "config").write_text("[broken\n")
+    else:
+        (project / ".git").write_text("gitdir: /nowhere/worktrees/x\n")
+    found = global_preferences(project, git=shutil.which("git") or "git").config.decode()
+    assert "Άννα" in found and "gpgsign" in found
 
 
 @pytest.mark.skipif(shutil.which("bwrap") is None, reason="bubblewrap unavailable")

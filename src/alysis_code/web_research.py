@@ -61,6 +61,9 @@ _MAX_RESULT_TEXT_NODES = 256
 _MAX_RESULT_TEXT_DEPTH = 12
 # Links read on a web page: the ones that give way when the provenance graph is full.
 _YIELDING_LINK_CLASSES = frozenset({_FETCHED_PAGE_LINK})
+# What the model provider's own web search found while it wrote a reply.
+PROVIDER_WEB_SEARCH_EVENT = "provider_web_search"
+
 _FETCHABLE_PROVENANCE_CLASSES = {
     _USER_PROVIDED,
     _RETURNED_BY_WEB_SEARCH,
@@ -936,9 +939,6 @@ class SessionWebResearchTracker:
         self._trusted_domains = tuple(normalized)
         return self._trusted_domains
 
-    def trusted_domains(self) -> tuple[str, ...]:
-        return self._trusted_domains
-
     def _trusted_domain_for_url(self, normalized_url: str) -> str | None:
         if not self._trusted_domains:
             return None
@@ -1008,6 +1008,10 @@ class SessionWebResearchTracker:
             if name == "web_fetch":
                 return self._record_web_fetch_call(payload=payload, ts=ts, event_id=event_id)
             return False
+        if event_name == PROVIDER_WEB_SEARCH_EVENT:
+            return self._record_web_search_result(
+                payload=payload, ts=ts, event_id=event_id, answers_a_call=False
+            )
         if event_name == "tool_result":
             name = str(payload.get("name") or "").strip()
             if name == "web_search":
@@ -1527,10 +1531,11 @@ class SessionWebResearchTracker:
         payload: dict[str, Any],
         ts: str | None,
         event_id: str | None,
+        answers_a_call: bool = True,
     ) -> bool:
         result = payload.get("result") if isinstance(payload.get("result"), dict) else {}
         step = payload.get("step") if isinstance(payload.get("step"), int) else None
-        if self._pending_search_indices:
+        if answers_a_call and self._pending_search_indices:
             entry = self._searches[self._pending_search_indices.pop(0)]
         else:
             entry = {

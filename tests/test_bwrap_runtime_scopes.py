@@ -267,6 +267,62 @@ def test_runtime_hardlink_cannot_expose_private_file(scopes, monkeypatch):
     assert secret.read_text() == "synthetic-private"
 
 
+@pytest.mark.parametrize("linked", ["program", "library"])
+def test_a_program_linked_to_an_installers_cache_is_left_out(shared_prefix, monkeypatch, linked):
+    """Installers link files to their cache; one such program on PATH ended every command."""
+    workspace, tool, library, shared, _ = shared_prefix
+    other = workspace.parent / "other-prefix" / "bin" / "εργαλείο"
+    other.parent.mkdir(parents=True)
+    other.write_text("#!/bin/sh\nexit 0\n")
+    other.chmod(0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join((str(tool.parent), str(other.parent), os.defpath)))
+    cached = tool if linked == "program" else library / "payload"
+    os.link(cached, workspace.parent / "installer-cache-entry")
+
+    shown = mounts(argv(workspace))
+
+    assert str(tool if linked == "program" else library) not in shown
+    assert str(other) in shown
+    # The same folder asked for by name still says what is wrong with it.
+    authorize(monkeypatch, tool.parent if linked == "program" else library)
+    with pytest.raises(ConfigError, match="hardlinked"):
+        argv(workspace)
+
+
+@pytest.mark.parametrize("extra_folder", [False, True])
+def test_workspace_hardlinks_need_every_name_in_the_same_scope(scopes, extra_folder):
+    workspace, _, private = scopes
+    extra = workspace.parent / "extra"
+    extra.mkdir()
+    options = {"additional_workspace_roots": (str(extra),)} if extra_folder else {}
+    (workspace / "packages" / "käse").mkdir(parents=True)
+    (workspace / ".git").mkdir()
+    source = workspace / "packages" / "index.js"
+    source.write_text("one file")
+    os.link(source, workspace / "packages" / "käse" / "index.js")
+    argv(workspace, **options)
+
+    if extra_folder:
+        os.link(source, extra / "index.js")
+        argv(workspace, **options)
+        # Granted for one command only, the other folder is out of the next one's scope.
+        with pytest.raises(ConfigError, match="hardlinked files.*index.js"):
+            argv(workspace)
+        (extra / "index.js").unlink()
+
+    # A second name in protected metadata would make that writable, or be left behind.
+    os.link(source, workspace / ".git" / "config")
+    with pytest.raises(ConfigError, match="hardlinked files"):
+        argv(workspace, **options)
+    argv(workspace, filesystem_access="read-only", **options)
+    (workspace / ".git" / "config").unlink()
+
+    os.link(source, private / "index.js")
+    for access in ("read-only", "workspace-write"):
+        with pytest.raises(ConfigError, match="hardlinked files"):
+            argv(workspace, filesystem_access=access, **options)
+
+
 def test_additional_workspace_cannot_mount_separate_memory_home(scopes, monkeypatch):
     workspace, _, _ = scopes
     memory = workspace.parent / "separate-memory"

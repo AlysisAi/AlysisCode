@@ -14,6 +14,7 @@ import pytest
 from test_verify_tool import _create_interactive_session, _write_repo_files
 
 import alysis_code.agent_loop as agent_loop_mod
+from alysis_code import repo_scan, verify_gate
 from alysis_code.config import AppConfig
 
 # The same kinds of request in English, Greek, Chinese and informal English.
@@ -159,8 +160,10 @@ def test_a_node_projects_script_is_its_check_for_every_request(tmp_path) -> None
         )
 
 
-def test_a_selection_the_session_already_degraded_is_kept(tmp_path) -> None:
+def test_a_selection_the_session_already_degraded_is_kept(tmp_path, monkeypatch) -> None:
     """A runner the engine cannot use was set aside at session start; it stays set aside."""
+    for module in (repo_scan, verify_gate):
+        monkeypatch.setattr(module, "bun_script_command", lambda *_: "own-runner --all")
     files = {
         "package.json": '{"name":"demo","scripts":{"test":"bun test"}}\n',
         "bun.lockb": "",

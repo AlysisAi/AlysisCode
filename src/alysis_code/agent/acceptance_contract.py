@@ -424,9 +424,15 @@ _QUOTED_PATH = "|".join(
 )
 # Resource-locator syntax is not a local path, regardless of host, scheme,
 # language, or filename suffix. Include scp-style user@host:path Git remotes.
+# Names have a limit, or a long text without spaces, as in Thai, is looked through again from
+# every letter.
 _RESOURCE_LOCATOR_RE = re.compile(
-    r"(?<![\w./\\])(?:[A-Za-z][A-Za-z0-9+.-]*://|[^\s/@:`\"'<>]+@[^\s/:`\"'<>]+:)"
+    r"(?<![\w./\\])(?:[A-Za-z][A-Za-z0-9+.-]{0,30}://|[^\s/@:`\"'<>]{1,255}@[^\s/:`\"'<>]{1,255}:)"
     r"[^\s`\"'<>]+"
+)
+# A moment in ISO 8601 ("2026-12-28T10:02:00.210Z"), whose seconds look like a file's name.
+_TIMESTAMP_RE = re.compile(
+    r"(?<!\w)\d{4}-\d\d-\d\d[Tt ]\d\d:\d\d(?::\d\d(?:[.,]\d+)?)?(?:[Zz]|[+-]\d\d:?\d\d)?(?!\w)"
 )
 _PATH_RE = re.compile(
     r"(?<![\w.-])("
@@ -1450,14 +1456,18 @@ def _extract_path_refs(*, root: Path, texts: list[str]) -> list[AcceptancePathRe
     refs: list[AcceptancePathRef] = []
     seen: set[tuple[str, str, str]] = set()
     for clause in _iter_clauses(texts):
-        resource_spans = [match.span() for match in _RESOURCE_LOCATOR_RE.finditer(clause)]
+        not_paths = [
+            match.span()
+            for pattern in (_RESOURCE_LOCATOR_RE, _TIMESTAMP_RE)
+            for match in pattern.finditer(clause)
+        ]
         command_spans = [
             token.span()
             for token in _BACKTICK_COMMAND_RE.finditer(clause)
             if _is_backticked_command_line(token.group(1), root=root)
         ]
         for match in _PATH_RE.finditer(clause):
-            if any(start <= match.start(1) < end for start, end in resource_spans):
+            if any(start <= match.start(1) < end for start, end in not_paths):
                 continue
             # A program's installation path or an argument inside a command
             # line is part of the command, not a file the request is about.
@@ -2359,13 +2369,13 @@ def record_consumer_profile_observation(
 
 
 def durable_service_problem(payload: dict[str, Any]) -> str | None:
-    """Why a durable service is not ready now, or None when it is."""
+    """Why a durable service is not ready now, or None when it is or nobody could tell."""
     if (
         str(payload.get("ownership") or "") == "DURABLE_SERVICE"
         and str(payload.get("status") or "").casefold() == "running"
         and payload.get("alive") is True
         and isinstance(payload.get("readiness"), dict)
-        and str(payload["readiness"].get("status") or "").casefold() == "ready"
+        and str(payload["readiness"].get("status") or "").casefold() in {"ready", "unknown"}
     ):
         return None
     return _durable_service_failure_summary(payload)

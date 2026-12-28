@@ -35,10 +35,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .atomic_io import set_aside
+from .atomic_io import system_reason
 from .config_errors import ConfigError
 
-STORE_NAME = "saved_keys.json"
 STORE_VERSION = 1
 PLAIN_FIELD = "profile_keys"
 PROTECTED_FIELD = "protected_keys"
@@ -300,10 +299,13 @@ def _kept(store: Path, credentials: Mapping[str, Any]) -> dict[str, str]:
 
 
 def _set_aside(store: Path) -> None:
+    from .mcp.token_store import set_aside_damaged_store
+
     try:
-        set_aside(store)
+        # With its key file, if that is what is damaged: left there, no key could be saved again.
+        set_aside_damaged_store(store)
     except OSError as error:
-        raise ConfigError("The saved keys could not be written.") from error
+        raise ConfigError(_with_reason("The saved keys could not be written", error)) from error
 
 
 def _open(store: Path) -> dict[str, str]:
@@ -352,10 +354,16 @@ def _write(store: Path, keys: Mapping[str, str]) -> None:
         raise
     except Exception as error:  # noqa: BLE001 - as above
         raise ConfigError(
-            "The key could not be saved in this computer's protected store."
+            _with_reason("The key could not be saved in this computer's protected store", error)
         ) from error
     if written != dict(keys):
         raise ConfigError("The key could not be saved in this computer's protected store.")
+
+
+def _with_reason(what: str, error: BaseException) -> str:
+    """``what``, with the system's reason when a file could not be written, never the key's value."""
+    reason = system_reason(error)
+    return f"{what}: {reason}." if reason else f"{what}."
 
 
 def _warn_once(error: SavedKeysLocked) -> None:

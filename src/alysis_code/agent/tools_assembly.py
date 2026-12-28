@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import copy
+import hashlib
 import importlib
 import inspect
+import io
 import ipaddress
 import json
 import os
@@ -12,10 +15,11 @@ import shlex
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path, PurePosixPath
 from time import perf_counter
 from typing import Any, Protocol
@@ -28,7 +32,9 @@ from ..approval_scope import (
     exact_verify_command_set_scope,
 )
 from ..assets.local_tools import LocalAssetViewer
+from ..bots.owl_system import ROUTINE_QUIET, holds_quiet_code
 from ..branding import env_get
+from ..command_deletes import CommandDeletes, file_states, newly_deleted
 from ..config import (
     AppConfig,
     ConfigError,
@@ -89,6 +95,7 @@ from ..host_file_handles import host_file_action
 from ..host_file_policy import HostFilePolicy, HostFilePolicyError
 from ..ide import managed_browser_api as _managed_browser_api
 from ..ide.protocol import redact_secrets
+from ..line_matching import LineMatcher, unified_diff
 from ..linked_folders import LeftOut, left_out_notes
 from ..mcp import github_repository_policy as github_policy
 from ..mcp.connector_host import (
@@ -133,9 +140,11 @@ from ..mcp.plugin_hub import is_hub_plugin
 from ..mcp.untrusted_content import build_host_owned_mcp_tool_description
 from ..mcp.visual_delivery import McpVisualDelivery
 from ..model_registry import ModelRegistry
+from ..office.losses import family as office_family
 from ..open_panels import PANEL_READ_TOOL_NAMES
 from ..patient_wait import FILE_WORK
 from ..person_request import (
+    DOCUMENT_WRITTEN_STATUSES,
     ambiguous_owl_binding,
     asked_by_host,
     called_through,
@@ -143,12 +152,14 @@ from ..person_request import (
     mounted_owl_server,
     owl_host_action_by_request,
     owl_host_read_by_request,
+    own_computer_missing,
     permitted_by_request,
     shows_own_screen,
 )
 from ..personas import is_persona_name, persona_modes_enabled
 from ..pipeline_facts import resolve_pipeline_stage_status
 from ..policy import evaluate_shell_command
+from ..preview_server import INDEX_PAGES, pages_in_folder
 from ..process_reaping import ProcessGroupRegistry
 from ..project_folders import allowed_roots, containing_root, folder_scope, relative_path
 from ..read_only_commands import is_read_only_command
@@ -157,6 +168,7 @@ from ..sandbox_runner import select_shell_sandbox_backend
 from ..sandbox_settings import resolve_shell_sandbox_settings
 from ..session_store import SessionStore
 from ..skills import SkillBundle, SkillReadError, read_skill_bundle_file, resolve_skill_by_name
+from ..skills.conventions import INSTRUCTIONS_REVIEW_POLICY, is_instruction_file
 from ..subagents import (
     EDIT_CAPABLE_SUBAGENT_TOOL_NAMES,
     SubagentDefinition,
@@ -173,15 +185,21 @@ from ..surface import (
 from ..surface.approval_text import approval_review_line
 from ..surface.base import Surface
 from ..surface.types import ManagedBrowserApproval
+from ..taken_out_files import left_the_conversation
 from ..task_scope import (
     ancestor_directory_scope_patterns,
     is_non_material_untracked_path,
     scope_path_matches_pattern,
 )
 from ..terminal_manager import ProcessOutputSnapshot, TerminalLimitError, TerminalManager
-from ..text_file_encoding import encode_text_file
-from ..token_budget import input_window
-from ..tools.artifacts import SessionArtifactReadError, bounded_page_bytes, session_artifact_read
+from ..text_file_encoding import UNKNOWN_ENCODING, encode_text_file
+from ..tools.artifacts import (
+    SessionArtifactReadError,
+    bounded_page_bytes,
+    document_part_bytes,
+    document_part_characters,
+    session_artifact_read,
+)
 from ..tools.availability import (
     ToolAvailabilitySnapshot,
     mark_available,
@@ -226,7 +244,7 @@ from ..tools.registry import (
     require_builtin_tool_metadata,
 )
 from ..tools.web_search_runtime import WebSearchError, resolve_web_search_runtime_status
-from ..unicode_text import existing_path_spelling
+from ..unicode_text import existing_path_spelling, path_as_named
 from ..usage_tracker import UsageSummary
 from ..verification_command_analysis import (
     VerificationCommandEvidentiaryCapability,
@@ -256,11 +274,13 @@ from ..web_research import (
     same_web_address,
 )
 from ..windows_command_policy import most_severe_windows_finding
-from ..workspace_context import resolve_workspace_context
+from ..workspace_context import lies_outside_git, resolve_workspace_context
 from . import _patchable
 from .action_approval import (
+    AUTOMATIC_APPROVALS,
     FILE_READ_KINDS,
     decide_action_approval,
+    found_deletes,
     in_outside_folder,
     mcp_call_approval,
     with_deletes,
@@ -277,6 +297,7 @@ from .errors import (
 from .file_change_record import FILE_CHANGE_RECORD_ARG
 from .mutation_classification import classify_mutation_paths
 from .observed_facts import observed_facts, valid_facts
+from .office_originals import OFFICE_LOSS_GUIDANCE, OfficeOriginals, shown_in
 from .prompt_context import (
     _MODE_FULLACCESS,
     ALWAYS_PROTECTED_WRITE_PREFIXES,
@@ -718,20 +739,20 @@ _BUILTIN_MODEL_DESCRIPTIONS: dict[str, str] = {
         "return a raw head. Prefer narrow confirmed ranges. Derived files return a summary "
         "unless a window or allow_derived is requested."
     ),
-    "fs_edit": "Edit one UTF-8 file.",
+    "fs_edit": "Edit one text file.",
     "fs_move": "Move a file.",
     "fs_copy": "Copy a file.",
     "fs_delete": "Delete a file, or several via paths.",
-    "fs_write": "Write a UTF-8 text file.",
+    "fs_write": "Write a text file.",
     "fs_mkdir": "Create a directory.",
     "fs_list": (
         "Files only under root_path. Empty/omitted globs: '**/*' recursively; '*': direct files. "
         "ignore: exact path components. Truncation covers filtered scope."
     ),
     "web_fetch": "Fetch a supplied/search URL.",
-    "asset_view": "View a local image, crop, or timestamped video frame.",
-    "artifact_check": "Check an exact document version and render pages for review.",
-    "document_operation": "Create, inspect, edit and recalculate local documents in the installed engine runtime, independent of shell containers. Start with describe; finish with artifact_check.",
+    "asset_view": "View a local image, crop, PDF page, or timestamped video frame.",
+    "artifact_check": "Check a finished document and render its pages for review.",
+    "document_operation": "Read or search any local document, email or archive, or a whole folder in one call; create, inspect, edit and recalculate Office files and PDFs without shell_run. Before creating, describe; before editing Office files, inspect; give the last change check true.",
     "capability_status": "Inspect web/visual readiness and available local PDF/Office creation, editing and review routes.",
     "web_search": (
         "Search changing or requested facts. Returns UTC retrieved_at. Fetch URLs with web_fetch."
@@ -850,6 +871,19 @@ def _custom_tool_capability_summary(spec: Any) -> str:
     )
 
 
+# Arguments that name a file which is gone afterwards.
+_TAKES_THE_FILE_AWAY = frozenset({("fs_delete", "path"), ("fs_move", "source_path")})
+#: Paths that may name something new. One that only looks like an existing name stays its own.
+_MAKES_THE_NAME = frozenset(
+    {
+        ("fs_write", "path"),
+        ("fs_mkdir", "path"),
+        ("fs_move", "destination_path"),
+        ("fs_copy", "destination_path"),
+    }
+)
+#: Of two names that look the same, the second one must not go because the first is gone already.
+_TAKES_ONLY_THE_NAME = ("fs_delete", "path")
 _READONLY_MAIN_SESSION_BUILTIN_TOOL_NAMES = frozenset(
     built_in_subagent_tool_names(exposure="readonly")
 )
@@ -895,10 +929,19 @@ _READONLY_TOP_LEVEL_SUBAGENT_TOOL_NAMES = frozenset(
 _MAX_SHELL_WAIT_SECONDS = 900.0
 
 _SHELL_CANCELLATION_TOKEN_ARG = object()
+_MAX_CHANGE_PREVIEW_CHARS = 20_000
 _FOLDER_DELETE_HINT = (
     "fs_delete deletes files, and {path} is a folder. "
     "Remove a folder and everything in it with one shell command instead."
 )
+_FOLDER_SOURCE_HINT = (
+    "{tool} takes files, and {path} is a folder. "
+    "{action} a folder and everything in it with one shell command instead."
+)
+_FOLDER_DESTINATION_HINT = (
+    "{path} is a folder. Give the whole new path of the file as destination_path, such as {inside}."
+)
+_FOLDER_READ_HINT = "{path} is a folder. fs_list with it as root_path shows what is in it."
 
 # Tools whose dispatch can block on a running process, and which therefore need
 # the cancellation token so PR2's watchdog can preempt a wait already in flight.
@@ -909,6 +952,7 @@ _SHELL_CANCELLABLE_WAIT_TOOL_NAMES = frozenset(
         "shell_wait",
         "shell_run",
         "verify_run",
+        "workspace_preview_start",
         "fs_list",
         "search_rg",
         "symbol_search",
@@ -947,6 +991,16 @@ LOCAL_COMMAND_TOOL_NAMES = frozenset(
 )
 
 
+def _document_reading_parameters() -> dict[str, Any]:
+    """The part of document_operation's schema that reads and never writes."""
+    parameters = copied_tool_parameters("document_operation")
+    properties = parameters["properties"]
+    properties["action"]["enum"] = ["describe", "read", "inspect"]
+    for name in ("spec", "output", "title", "check"):
+        del properties[name]
+    return parameters
+
+
 def _built_in_tool_exposed_in_mode(
     *,
     tool_name: str,
@@ -973,6 +1027,9 @@ def _built_in_tool_exposed_in_mode(
     }:
         return True
     if normalized_tool_name in _READONLY_MAIN_SESSION_BUILTIN_TOOL_NAMES:
+        return True
+    if subagent_depth == 0 and normalized_tool_name == "document_operation":
+        # Reading a document changes nothing; every write it offers is refused by guard_write.
         return True
     if subagent_depth == 0 and normalized_tool_name in (
         _READONLY_TOP_LEVEL_SUBAGENT_TOOL_NAMES
@@ -1025,21 +1082,45 @@ def _custom_tools_write_scope_restricted(
 
 
 def _unified_diff(old: str, new: str, path: str) -> str:
-    import difflib
-
-    old_lines = old.splitlines(keepends=True)
-    new_lines = new.splitlines(keepends=True)
-    diff = difflib.unified_diff(
-        old_lines,
-        new_lines,
-        fromfile=f"a/{path}",
-        tofile=f"b/{path}",
+    diff = unified_diff(
+        old.splitlines(keepends=True),
+        new.splitlines(keepends=True),
+        before=f"a/{path}",
+        after=f"b/{path}",
     )
-    # difflib leaves unterminated source lines unterminated too. Joining them
+    # It leaves unterminated source lines unterminated too. Joining them
     # directly merges deletion/addition rows and corrupts both display and stats.
     return "".join(
         line if line.endswith("\n") else line + "\n\\ No newline at end of file\n" for line in diff
     )
+
+
+_MAX_EDITED_TEXT_CHARS = 1_500
+
+
+def _edited_text(old: str, new: str) -> list[dict[str, Any]]:
+    """The changed places as they are now, a line of context around each.
+
+    Without it the file is read again after an edit only to see that it landed. A long
+    change is left out: its text was just written, and repeating it saves nothing.
+    """
+    # The physical lines that fs_read counts, whatever other separators a text holds.
+    before, after = (io.StringIO(text, newline="").readlines() for text in (old, new))
+    places: list[list[int]] = []
+    for tag, _i1, _i2, start, end in LineMatcher(before, after).get_opcodes():
+        if tag == "equal":
+            continue
+        first, last = max(0, start - 1), min(len(after), end + 1)
+        if places and first <= places[-1][1]:
+            places[-1][1] = last
+        else:
+            places.append([first, last])
+    shown = [
+        {"start_line": first + 1, "content": "".join(after[first:last])} for first, last in places
+    ]
+    if sum(len(place["content"]) for place in shown) > _MAX_EDITED_TEXT_CHARS:
+        return []
+    return shown
 
 
 def builtin_tool_def(
@@ -1162,6 +1243,7 @@ def build_tools(
     usage_role: str = "main",
     usage_summary: UsageSummary | None = None,
     model_registry: ModelRegistry | None = None,
+    model_window: Callable[[], int] | None = None,
     deny_write_prefixes: list[str] | None = None,
     allow_write_globs: list[str] | None = None,
     persona_allow_write_globs: list[str] | None = None,
@@ -1223,6 +1305,7 @@ def build_tools(
     artifact_output_access_sink: Callable[[Callable[[str, bool], bool]], None] | None = None,
     requested_outside_files: Callable[[], Collection[str]] | None = None,
     post_command_snapshot_sink: Callable[[Path, dict[str, str]], None] | None = None,
+    office_originals: OfficeOriginals | None = None,
     readonly_child_web_tool_names: Collection[str] | None = None,
     child_managed_browser_tool_names: Collection[str] | None = None,
     approval_reviewer: ApprovalReviewer | None = None,
@@ -1413,6 +1496,15 @@ def build_tools(
             return None
         return lambda snapshot: post_command_snapshot_sink(snapshot_root, snapshot)
 
+    def _pre_command_snapshot_for(
+        snapshot_root: Path,
+    ) -> Callable[[dict[str, str]], None] | None:
+        # The workspace right before a command, for the host's restore points.
+        observe = getattr(tool_dispatch_guard, "before_command", None)
+        if not callable(observe):
+            return None
+        return lambda snapshot: observe(snapshot_root, snapshot)
+
     command_mutation_tracking_enabled = bool(
         resolved_runtime_kind == RuntimeKind.SUBAGENT
         or (
@@ -1546,6 +1638,41 @@ def build_tools(
             return False
         return True
 
+    def _deletes_of(request: ApprovalRequest, commands: list[str] | None) -> CommandDeletes | None:
+        return found_deletes(
+            request,
+            root=root,
+            # Extra access exists only in a sandbox, where Windows runs PowerShell.
+            dialect=lambda tool: (
+                ("powershell" if os.name == "nt" else "posix")
+                if request.kind == "sandbox_access"
+                else _executing_dialect(tool_name=tool)
+            ),
+            commands=commands,
+            may_look=_may_name_files_in,
+        )
+
+    def _refuse_changed_deletes(
+        before: CommandDeletes,
+        states: dict[str, tuple[int, int, int]],
+        now: CommandDeletes | None,
+    ) -> None:
+        """An answer is about the files as they were when the question was shown."""
+        changed = newly_deleted(before, states, now) if now is not None else []
+        if not changed:
+            return
+        more = f" and {len(changed) - 3} more" if len(changed) > 3 else ""
+        raise AgentRuntimeError(
+            f"Nothing was deleted: {', '.join(changed[:3])}{more} was changed or added after the "
+            "question about this delete was shown, so the answer does not cover it. Check what is "
+            "there now, tell the person, and ask again if the delete is still right.",
+            result_payload={
+                "error_code": "delete_targets_changed",
+                "dispatch_state": "not_dispatched",
+                "recoverable": True,
+            },
+        )
+
     def _request_action_approval(
         request: ApprovalRequest,
         *,
@@ -1553,19 +1680,12 @@ def build_tools(
         operation_approved: bool = False,
         commands: list[str] | None = None,
     ) -> ApprovalDecision:
+        deletes, states = None, {}
         if mode != _MODE_FULLACCESS or request.metadata.get("always_ask_person") is True:
-            request = with_deletes(
-                request,
-                root=root,
-                # Extra access exists only in a sandbox, where Windows runs PowerShell.
-                dialect=lambda tool: (
-                    ("powershell" if os.name == "nt" else "posix")
-                    if request.kind == "sandbox_access"
-                    else _executing_dialect(tool_name=tool)
-                ),
-                commands=commands,
-                may_look=_may_name_files_in,
-            )
+            deletes = _deletes_of(request, commands)
+        if deletes is not None:
+            states = file_states(deletes.files)
+            request = with_deletes(request, deletes)
         if _task_root is not None:
             request = in_outside_folder(request, root)
         decision = decide_action_approval(
@@ -1589,9 +1709,15 @@ def build_tools(
                 },
                 denial_code="approval_denied_by_policy",
             )
+        waited = decision.status not in AUTOMATIC_APPROVALS - {"allowed_by_reviewer"}
+        # fs_delete compares its files itself, and asks again.
+        by_command = "fs_delete" not in (request.kind, request.metadata.get("tool"))
+        if deletes is not None and decision.allow and waited and by_command:
+            _refuse_changed_deletes(deletes, states, _deletes_of(request, commands))
         return decision
 
     from .scoped_access import (
+        MACOS_PERMISSION_NOTES,
         PERMISSIONS_SCHEMA,
         DeletedFiles,
         ExecutionDirectoryIdentity,
@@ -1607,6 +1733,27 @@ def build_tools(
         except Exception:  # noqa: BLE001 - the decision reads the rules again, and refuses then
             return False
         return isinstance(standing, StandingApproval) and standing.outcome == "ask_person"
+
+    def _a_rule_decides(kind: str, path: str) -> bool:
+        """Whether a rule or an earlier answer of the person's speaks for writing this path."""
+        handler = getattr(surface, "standing_approval", None)
+        if not callable(handler):
+            return False
+        try:
+            return (
+                handler(
+                    ApprovalRequest(
+                        kind=kind,
+                        reason="Apply the current permission rules.",
+                        preview=path,
+                        files=[path],
+                        allow_for_session_scope=exact_file_set_scope([path], operation=kind),
+                    )
+                )
+                is not None
+            )
+        except Exception:  # noqa: BLE001 - unreadable rules are decided where they always were
+            return True
 
     def _validate_reused_access(request: ApprovalRequest) -> None:
         handler = getattr(surface, "standing_approval", None)
@@ -1792,6 +1939,30 @@ def build_tools(
         )
 
     from .artifact_output_observation import FileMetadataReader, changed_files, is_local_file_path
+
+    def _keep_office_originals(
+        names: Collection[str], folders: Iterable[str | Path], *, command: str
+    ) -> None:
+        """Copy the Office files a command could write: the workspace's (``names``), those lying
+        in the ``folders`` elsewhere where it works, and those the request names."""
+        if office_originals is None or is_read_only_command(command):
+            return
+        elsewhere = [
+            Path(name)
+            for name in (requested_outside_files() if requested_outside_files else ())
+            if is_local_file_path(name)
+        ]
+        for place in {Path(folder).resolve() for folder in folders} - {root}:
+            with contextlib.suppress(OSError), os.scandir(place) as entries:
+                elsewhere += [Path(entry.path) for entry in entries]
+        policy = host_file_policy or HostFilePolicy.capture()
+        files = {root / name for name in names if office_family(name)}
+        for path in elsewhere:
+            if office_family(path):
+                with contextlib.suppress(HostFilePolicyError, OSError, RuntimeError, ValueError):
+                    policy.guard_read(root, str(path))
+                    files.add(path.resolve())
+        office_originals.keep(files, command=command)
 
     def _requested_files_in(folders: Collection[str]) -> dict[str, str]:
         """The files the request names in ``folders`` outside the workspace, and what each is.
@@ -2183,6 +2354,31 @@ def build_tools(
         except HostFilePolicyError as exc:
             raise AgentRuntimeError(str(exc), denial_code=exc.denial_code) from exc
 
+    def _is_folder(path: str) -> bool:
+        try:
+            return (root / path).is_dir()
+        except OSError:
+            return False
+
+    def _refuse_folders(
+        tool: str, action: str, args: dict[str, Any], source: str, destination: str
+    ) -> None:
+        """Say that a path is a folder, before anyone is asked about a step that can't happen.
+
+        The paths are named as they were given: outside the project a short one would lead
+        back into it.
+        """
+        if _is_folder(source):
+            _guard_host_file_path(source, write=True)  # A protected one is refused as protected.
+            raise FsError(
+                _FOLDER_SOURCE_HINT.format(tool=tool, path=args["source_path"], action=action)
+            )
+        if _is_folder(destination):
+            _guard_host_file_path(destination, write=True)
+            given = str(args["destination_path"])
+            inside = f"{given.rstrip('/')}/{PurePosixPath(source).name}"
+            raise FsError(_FOLDER_DESTINATION_HINT.format(path=given, inside=inside))
+
     def _guard_search(path: str, *, one_level: bool) -> LeftOut:
         """Refuse protected host state. Returns what the listing or search must leave out."""
         if host_file_policy is None:
@@ -2352,6 +2548,47 @@ def build_tools(
             "recoverable": True,
         }
 
+    def _check_instruction_change(kind: str, preview: str, files: list[str]) -> None:
+        """Have the automatic check look at a change to what later chats read as instructions.
+
+        Any other file in the project changes without it. This one could carry what a web page
+        or a document said into every later chat. An access to the folder that was approved
+        for the same call says nothing about the text, so it doesn't answer this. Without the
+        check a person answers, and where nobody can be asked the file stays as it is.
+        """
+        named = files[-1:] if kind == "fs_copy" else files
+        folders = allowed_roots(root)
+        if not any(is_instruction_file(folders[0] / name, folders=folders) for name in named):
+            return
+        if _approver_unavailable():
+            raise AgentRuntimeError(
+                "Nothing was changed: later chats in this project read this file as "
+                "instructions, so a person has to allow the change, and nobody can be asked in "
+                "this run. They can make the change in a chat, or start the run with --yes.",
+                denial_code="approval_required",
+                result_payload={"dispatch_state": "not_dispatched"},
+            )
+        decision = _request_action_approval(
+            ApprovalRequest(
+                kind=kind,
+                reason="Later chats in this project read this file as instructions",
+                preview=preview,
+                files=files,
+                metadata={
+                    "review_policy": INSTRUCTIONS_REVIEW_POLICY,
+                    # Cut off here, so only a person can open the file and read the rest.
+                    **(
+                        {"mandatory_explicit_approval": True}
+                        if len(preview) >= _MAX_CHANGE_PREVIEW_CHARS
+                        else {}
+                    ),
+                },
+                allow_for_session_scope=None,
+            )
+        )
+        if not decision.allow:
+            raise ApprovalDeclinedError(kind)
+
     def guard_write(
         kind: str,
         preview: str,
@@ -2359,7 +2596,9 @@ def build_tools(
         files: list[str] | None = None,
         metadata: dict[str, object] | None = None,
         operation_approved: bool = False,
+        new_document: bool = False,
     ) -> None:
+        """``new_document``: it adds a document, or pictures of one just added, and changes nothing."""
         _admit_routine_action(kind, preview, files=files, inputs=(metadata or {}).get("inputs"))
         if kind == "fs_delete" and getattr(surface, "owl_decision_policy", False):
             decision = _request_action_approval(
@@ -2385,10 +2624,11 @@ def build_tools(
             raise AgentRuntimeError(
                 f"Blocked in readonly mode: {kind}", denial_code="readonly_denied"
             )
-        # An owl's picture is a new file for its person, shown in the chat as soon as it is
-        # made. Like make_owl_file's, it replaces nothing and asks nothing first, unless a
+        # An owl's picture or document is a new file for its person, shown in the chat as soon as
+        # it is made. Like make_owl_file's, it replaces nothing and asks nothing first, unless a
         # rule of the person's says to ask.
-        owl_picture = kind == "image_generate" and getattr(surface, "owl_decision_policy", False)
+        owl_turn = getattr(surface, "owl_decision_policy", False)
+        owl_picture = kind == "image_generate" and owl_turn
         if mode == "review" or (mode == "auto" and owl_picture):
             request = ApprovalRequest(
                 kind=kind,
@@ -2400,7 +2640,9 @@ def build_tools(
                 if files
                 else None,
             )
-            for_its_person = owl_picture and not _a_rule_asks_first(request)
+            for_its_person = (owl_picture or (new_document and owl_turn)) and not (
+                _a_rule_asks_first(request)
+            )
             if _approver_unavailable() and not for_its_person:
                 raise AgentRuntimeError(
                     "Confirmation required for sensitive command. Re-run with --yes or adjust plan.",
@@ -2413,6 +2655,8 @@ def build_tools(
             )
             if not decision.allow:
                 raise ApprovalDeclinedError(kind)
+        if mode == "auto" and kind != "fs_delete" and not yes:
+            _check_instruction_change(kind, preview, files or [])
         if mode == "auto" and kind == "fs_delete" and not yes:
             if _approver_unavailable():
                 raise AgentRuntimeError(
@@ -3162,11 +3406,16 @@ def build_tools(
                 relpath=_default_active_workdir_relpath(),
             )
 
-        text = "" if raw_path is None else str(raw_path).strip()
+        text = path_as_named(base_path, raw_path)
         if not text:
             if allow_empty:
                 return _workspace_relpath_for_path(workspace_root=workspace_root, path=base_path)
             raise AgentRuntimeError(f"Missing required argument: {field_name}")
+        if text != str(raw_path) and (tool_name, field_name) in _TAKES_THE_FILE_AWAY:
+            # The name without its spaces can be another file, after the first one is gone too.
+            raise AgentRuntimeError(
+                f"Not found: {str(raw_path)!r}. To use {text!r}, give exactly that path."
+            )
 
         requested = Path(text)
         candidate = (
@@ -3195,9 +3444,18 @@ def build_tools(
             ) from e
         try:
             # Resolved and checked again: the entry it names can be a link.
-            candidate = existing_path_spelling(
-                containing_root(workspace_root, candidate), candidate
-            ).resolve()
+            within, field = containing_root(workspace_root, candidate), (tool_name, field_name)
+            named = existing_path_spelling(within, candidate)
+            alike = existing_path_spelling(within, candidate, alike=True)
+            if field == _TAKES_ONLY_THE_NAME and alike != named:
+                raise AgentRuntimeError(
+                    f"Not found: {text!r}. To use {relative_path(workspace_root, alike)!r}, with "
+                    "other spaces, quotes or dashes, give exactly that path."
+                )
+            if field in _MAKES_THE_NAME and candidate != within:
+                folder = existing_path_spelling(within, candidate.parent, alike=True)
+                alike = existing_path_spelling(within, folder / candidate.name)
+            candidate = alike.resolve()
             containing_root(workspace_root, candidate)
         except (OSError, ValueError) as e:
             raise AgentRuntimeError(
@@ -3218,10 +3476,16 @@ def build_tools(
         """Paths are resolved to the real file, so acting on a link would act on its target."""
         base_kind = _normalize_tool_path_base(raw_base, field_name=base_field_name)
         relpath = "." if base_kind == "workspace_root" else _default_active_workdir_relpath()
+        base = root.resolve() / relpath
         named = existing_path_spelling(
-            root.resolve(), root.resolve() / relpath / str(raw_path or "").strip()
+            root.resolve(), base / path_as_named(base, raw_path), alike=True
         )
         if named.is_symlink():
+            if not named.exists():
+                raise AgentRuntimeError(
+                    f"{raw_path} is a link to {path}, which doesn't exist. To {action} the link "
+                    "itself, use a shell command."
+                )
             raise AgentRuntimeError(
                 f"{raw_path} is a link to {path}, so this would {action} {path} and leave a broken "
                 f"link. Give {path} as the path if that is what you want, or change the link itself "
@@ -3427,7 +3691,20 @@ def build_tools(
                 searches = name in {"fs_list", "search_rg", "symbol_search"}
                 if not searches:
                     _guard_host_file_path(path, recursive=True)
+                    if name in {"git_status", "git_diff"} and lies_outside_git(root):
+                        # That is the answer, not a failure of the step.
+                        return {
+                            "repository": False,
+                            "note": "This folder isn't in a Git repository, so Git has no state "
+                            "or changes to show for it.",
+                        }
                     return _read(args)
+                if (root / path).is_file() and _sensitive_path_findings([path]):
+                    # A search aimed at it is a read, and fs_read asks the person first.
+                    raise AgentRuntimeError(
+                        f"{path} may hold secrets, so it can't be searched on its own. "
+                        "Open it with fs_read."
+                    )
                 left = _guard_search(
                     path,
                     # Names of one folder need no look into those below it. In a repository
@@ -3512,6 +3789,9 @@ def build_tools(
                     # Windows MXC takes it for one literal Git command, which
                     # only shell_run sends to the Git job; see its description.
                     permission_schema["properties"].pop("git_metadata")
+            else:
+                for field, note in MACOS_PERMISSION_NOTES.items():
+                    permission_schema["properties"][field]["description"] += note
             if "git_metadata" in permission_schema["properties"]:
                 permission_schema["properties"]["git_metadata"]["description"] = (
                     git_metadata_description(sys.platform)
@@ -3519,20 +3799,14 @@ def build_tools(
             parameters["properties"]["permissions"] = permission_schema
             model_description = (model_description or _BUILTIN_MODEL_DESCRIPTIONS.get(name, "")) + (
                 " When the task needs internet, external file contents or a local preview, request "
-                "permissions in this call. Access is automatically reviewed in Approve for me; "
-                "the OS sandbox stays on. Default operation grants apply only to this command tree. "
-                "Use scope=turn only when subsequent commands need the same access; the reviewer "
-                "sees that duration, and the grant expires at the next user message. "
-                "On Windows and macOS, scope=session retains ordinary folder/network access for this chat until "
-                "revoked; save_as creates a reusable workspace profile after a person's approval. "
-                "Use sandbox_permissions to list or revoke access. Authentication inputs and daemon "
-                "sockets require a person for each operation. "
+                "permissions in this call. "
+                "Use scope=turn only when subsequent commands need the same access. "
+                "scope=session retains ordinary folder/network access only. "
+                "Authentication inputs and daemon sockets require a person for each operation. "
                 "Use shell_background with permissions.local_preview=true and persist=false "
                 "for a local server, bind it to 127.0.0.1, and stop it when finished. "
                 "For operation grants, include all scopes on EACH call: a preview that reads an external folder "
-                "needs read_folders together with local_preview. A filesystem/network OS "
-                "denial can be retried with these reviewed permissions; an approval or "
-                "policy denial must not be bypassed."
+                "needs read_folders together with local_preview."
             )
             if sys.platform != "darwin":
                 model_description += (
@@ -3541,12 +3815,10 @@ def build_tools(
                 )
             if sys.platform == "darwin":
                 model_description += (
-                    " On macOS, directory-name discovery outside the workspace is already allowed "
-                    "for ordinary folders: use absolute paths with directory listing/search commands "
-                    "without read_folders to locate the requested project. Reading file contents or "
-                    "editing files still needs the exact discovered folder scope. Do not request "
-                    "whole-home content access just to discover a project. macOS privacy permissions "
-                    "and protected app-state boundaries still apply."
+                    " On macOS, names outside the workspace can be listed and searched without "
+                    "read_folders, by absolute path. Reading contents or editing needs the exact "
+                    "folder found; do not request the whole home to discover a project. macOS "
+                    "privacy permissions and protected app-state boundaries still apply."
                 )
         if (
             _scoped_file_dispatch
@@ -3615,6 +3887,7 @@ def build_tools(
                         mode=mode,
                         yes=yes,
                         cfg=cfg,
+                        model_window=model_window,
                         non_interactive=non_interactive,
                         shell_runner=shell_runner,
                         verification_enabled=False,
@@ -3718,9 +3991,16 @@ def build_tools(
             base_field_name="path_base",
         )
         sensitive = guard_sensitive_read("asset_view", path=path)
+        if args.get("inside"):
+            sensitive.extend(guard_sensitive_files("asset_view", files=[str(args["inside"])]))
         return _mark_sensitive_result(local_asset_viewer.view({**args, "path": path}), sensitive)
 
     _append_builtin_tool("asset_view", run=_asset_view, visual_delivery=local_asset_viewer)
+
+    # The encoding in which a file that states none was last read. Changing it keeps that one.
+    read_encodings: dict[str, str] = {}
+    # Files whose text this session was given. Only for these does an edit show its surroundings.
+    read_paths: set[str] = set()
 
     def _fs_read(args: dict[str, Any]) -> dict[str, Any]:
         path = _resolve_workspace_relative_path(
@@ -3731,6 +4011,8 @@ def build_tools(
             base_field_name="path_base",
         )
         sensitive = guard_sensitive_read("fs_read", path=path)
+        if _is_folder(path):
+            raise FsError(_FOLDER_READ_HINT.format(path=args["path"]))
         if contained_read_tools is not None:
             # The file may still be waiting under another name.
             contained_read_tools.finish_earlier_changes()
@@ -3748,12 +4030,20 @@ def build_tools(
             max_bytes=int(args["max_bytes"]) if args.get("max_bytes") is not None else 12_000,
             allow_derived=bool(args.get("allow_derived", False)),
             **line_options,
+            **({"encoding": args["encoding"]} if args.get("encoding") is not None else {}),
         )
+        if result.get("encoding") == UNKNOWN_ENCODING:
+            # Its letters were not read, so the next read in its encoding repeats nothing.
+            return _mark_sensitive_result(result, sensitive)
+        if result.get("encoding"):
+            read_encodings[path] = result["encoding"]
+        if not sensitive:
+            read_paths.add(path)
         result = read_ledger.filter_result(
             path=path,
             result=result,
             content_hash_before=content_hash_before,
-            force=args.get("force") is True,
+            force=args.get("force") is True or args.get("encoding") is not None,
             include_line_numbers=(
                 fs_read_uses_line_range(args) and args.get("include_line_numbers") is not False
             ),
@@ -3937,7 +4227,9 @@ def build_tools(
             except StaleFileError as error:
                 return _stale_file_result(error)
         try:
-            prepared = prepare_fs_edit(root=root, path=path, edits=raw_edits)
+            prepared = prepare_fs_edit(
+                root=root, path=path, edits=raw_edits, read_as=read_encodings.get(path)
+            )
         except FsError:
             if sensitive_findings:
                 try:
@@ -3959,8 +4251,10 @@ def build_tools(
             )
         else:
             diff = _unified_diff(prepared.original_text, prepared.updated_text, path)
-            store.append("diff_preview", {"path": path, "diff": diff[:20000]})
-            guard_write("fs_edit", diff[:20000] or f"(no diff) {path}", files=[path])
+            store.append("diff_preview", {"path": path, "diff": diff[:_MAX_CHANGE_PREVIEW_CHARS]})
+            guard_write(
+                "fs_edit", diff[:_MAX_CHANGE_PREVIEW_CHARS] or f"(no diff) {path}", files=[path]
+            )
         _guard_host_file_path(path, write=True)
         try:
             result = _run_file_mutation(
@@ -3991,6 +4285,10 @@ def build_tools(
                     summary=f"1 file changed via fs_edit ({path})",
                 )
             )
+            if path in read_paths:
+                edited = _edited_text(prepared.original_text, prepared.updated_text)
+                if edited:
+                    result["now_in_file"] = edited
         return _mark_sensitive_result(result, sensitive)
 
     _append_builtin_tool("fs_edit", run=_fs_edit)
@@ -4013,6 +4311,7 @@ def build_tools(
         _name_files(args, source_path, destination_path)
         _guard_write_path(source_path)
         _guard_write_path(destination_path)
+        _refuse_folders("fs_move", "Move", args, source_path, destination_path)
         _refuse_link_itself(
             args.get("source_path"),
             args.get("source_path_base"),
@@ -4085,6 +4384,7 @@ def build_tools(
         _name_files(args, destination_path)
         _guard_write_path(destination_path)
         _guard_host_file_path(source_path)
+        _refuse_folders("fs_copy", "Copy", args, source_path, destination_path)
         overwrite = bool(args.get("overwrite", False))
         source_precondition = capture_file_precondition(root=root, path=source_path)
         destination_precondition = capture_file_precondition(root=root, path=destination_path)
@@ -4173,11 +4473,7 @@ def build_tools(
                 base_field_name="path_base",
                 action="delete",
             )
-            try:
-                is_folder = (root / path).is_dir()
-            except OSError:
-                is_folder = False
-            if is_folder:
+            if _is_folder(path):
                 # A protected folder is refused as protected, as before.
                 _guard_host_file_path(path, write=True)
                 # This tool removes one file at a time, each checked against what
@@ -4316,7 +4612,15 @@ def build_tools(
                 f"{'' if content is None else f' (got {type(content).__name__})'}. "
                 "Nothing was written."
             )
-        prepared = prepare_fs_write(root=root, path=path, content=content)
+        prepared = prepare_fs_write(
+            root=root,
+            path=path,
+            content=content,
+            encoding=args.get("encoding"),
+            read_as=read_encodings.get(path),
+        )
+        if prepared.kept_crlf:
+            content = prepared.content  # or the card and the diff show every line as changed
         sensitive = guard_sensitive_files("fs_write", files=[path])
         rewrite_warning: str | None = None
         if sensitive:
@@ -4326,9 +4630,12 @@ def build_tools(
             )
         else:
             if prepared.precondition.exists:
-                old_result = _patchable("fs_read", fs_read)(
-                    root=root, path=path, max_bytes=2_000_000
+                read_old = partial(
+                    _patchable("fs_read", fs_read), root=root, path=path, max_bytes=2_000_000
                 )
+                old_result = read_old()
+                if old_result.get("encoding") == UNKNOWN_ENCODING and path in read_encodings:
+                    old_result = read_old(encoding=read_encodings[path])
                 old = old_result["content"]
                 diff_truncated = bool(old_result.get("truncated"))
             else:
@@ -4346,10 +4653,12 @@ def build_tools(
                 except Exception:  # noqa: BLE001 - advice must never fail a write
                     rewrite_warning = None
             diff = _unified_diff(old, content, path)
-            store.append("diff_preview", {"path": path, "diff": diff[:20000]})
+            store.append("diff_preview", {"path": path, "diff": diff[:_MAX_CHANGE_PREVIEW_CHARS]})
             guard_write(
                 "fs_write",
-                diff[:20000] or f"(no diff) {path}",
+                diff[:_MAX_CHANGE_PREVIEW_CHARS]
+                or f"(no diff) {path}"
+                + (f", saved as {prepared.encoding}" if args.get("encoding") else ""),
                 files=[path],
                 # The access card showed this exact new file. One that is there by now,
                 # or a path that leads elsewhere, is another write and asks for itself.
@@ -4377,6 +4686,8 @@ def build_tools(
         except StaleFileError as error:
             return _stale_file_result(error)
         read_ledger.invalidate(path)
+        if args.get("encoding") is not None:
+            read_encodings[path] = prepared.encoding
         if not sensitive:
             surface.on_patch_generated(
                 PatchEvent(
@@ -5060,6 +5371,9 @@ def build_tools(
 
             pdf = native_capability_status("pdf")
             office = native_capability_status("docx")
+            # The same words as under office, and a schema that describe gives for format pdf.
+            del pdf["guidance"]
+            pdf.pop("chart", None)
         return {
             "web_search": web_search_probe.status(
                 cfg=cfg, api_key=api_key, exposed=web_search_exposed_in_mode
@@ -5084,6 +5398,50 @@ def build_tools(
 
     _append_builtin_tool("capability_status", run=_capability_status)
 
+    # The documents this conversation's document tool saved, with the version it left. Only that
+    # version may be saved over, so nothing a person or another program changed is ever lost.
+    saved_documents: dict[str, str] = {}
+    # The ones that weren't there before, whose checks add only pictures of their pages.
+    new_documents: set[str] = set()
+
+    def _guard_document_with_pictures(path: str, pictures: str) -> list[dict[str, str]]:
+        """Ask for a document and the pictures of its pages, with one card where that is enough.
+
+        Only where a person is asked for both anyway. A rule about either, an earlier answer that
+        covers one of them, or a name that may hold secrets keeps the two questions apart, so
+        that each decides exactly what it decided before.
+        """
+        files = [path, pictures]
+        for name in files:
+            _guard_write_path(name)
+        if (
+            mode != "review"
+            or _task_root is not None
+            or _sensitive_path_findings(files)
+            or any(_a_rule_decides("fs_write", name) for name in files)
+        ):
+            return [
+                *_guard_document_output(path),
+                *_guard_document_output(pictures, checks=path),
+            ]
+        # A broken link or a folder with this name isn't a free place.
+        new = not os.path.lexists(root / path)
+        what = "Create document" if new else "Change document"
+        guard_write(
+            "fs_write",
+            f"{what}: {path}\nCreate verification files for {path}: {pictures}",
+            files=files,
+            metadata={
+                "purpose": "document_with_verification_files",
+                "source_artifact": path,
+                **({"new_document": True} if new else {}),
+            },
+            new_document=new,
+        )
+        if new:
+            new_documents.add(path)
+        return []
+
     def _guard_document_output(path: str, *, checks: str | None = None) -> list[dict[str, str]]:
         """``checks`` names the document a review folder holds verification files for. The folder
         is a random id, and that was all the approval could show (QA-009)."""
@@ -5096,9 +5454,21 @@ def build_tools(
                     f"Create verification files for {checks}: {path}",
                     files=[path],
                     metadata={"purpose": "verification_files", "source_artifact": checks},
+                    new_document=checks in new_documents,
                 )
             else:
-                guard_write("fs_write", f"Create document or review files: {path}", files=[path])
+                # A broken link or a folder with this name isn't a free place.
+                new = not os.path.lexists(root / path)
+                what = "Create document or review files" if new else "Change document"
+                guard_write(
+                    "fs_write",
+                    f"{what}: {path}",
+                    files=[path],
+                    metadata={"new_document": True} if new else None,
+                    new_document=new,
+                )
+                if new:
+                    new_documents.add(path)
         return findings
 
     def _refuse_output_elsewhere(output: str) -> None:
@@ -5118,55 +5488,180 @@ def build_tools(
         )
 
     def _document_operation(args: dict[str, Any]) -> dict[str, Any]:
-        from alysis_code.documents.__main__ import _path, _shown_path, _source_path
-        from alysis_code.office.operations import run_operation
+        from alysis_code.documents.__main__ import _output_path, _path, _shown_path, _source_path
+        from alysis_code.office.__main__ import spec_there, written_out_spec
+        from alysis_code.office.operations import (
+            review_folder,
+            reviews_of,
+            run_operation,
+            written_result,
+        )
 
-        normalized = {key: value for key, value in args.items() if key != "path_base"}
+        if args.get("action") in {"edit", "recalculate"} and "output" not in args:
+            # A change that names no other file is one to the file itself.
+            args = {**args, **({"output": args["source"]} if args.get("source") else {})}
+        record = args.get(FILE_CHANGE_RECORD_ARG)
+        normalized = {
+            key: value
+            for key, value in args.items()
+            if key not in ("path_base", "check", FILE_CHANGE_RECORD_ARG)
+        }
+        if not isinstance(args.get("check", False), bool):
+            raise ValueError("check must be true or false.")
+        writes = args.get("action") in {"create", "edit", "recalculate"}
+        checks_output = writes and args.get("check") is True
+        if args.get("action") == "describe":
+            normalized.pop("spec", None)  # Often what is wanted, in words. Nothing reads it.
         base_kind = _normalize_tool_path_base(args.get("path_base"), field_name="path_base")
         base = (
             Path(_default_active_workdir_relpath()) if base_kind == "active_workdir" else Path(".")
         )
-        for key in ("source", "spec", "output"):
-            if key in args:
+        for key in ("source", "compare_with", "spec", "output"):
+            if key in normalized:
                 if not isinstance(args[key], str) or not args[key]:
                     raise ValueError(f"{key} must be a nonempty path string.")
+                if key == "spec" and written_out_spec(args[key]):
+                    continue
+                if key == "spec" and not spec_there(root, str(base / args[key])):
+                    # The operation refuses it and says why, after noting which file it was about.
+                    normalized[key] = str(base / args[key])
+                    continue
                 # Keep lexical paths until the helper has rejected symlinks;
                 # resolving first would hide them from its snapshot boundary.
-                locate = _source_path if key == "source" else _path
+                given = str(base / args[key])
                 if key == "output":
-                    _refuse_output_elsewhere(str(base / args[key]))
-                normalized[key] = _shown_path(root, locate(root, str(base / args[key])))
+                    _refuse_output_elsewhere(given)
+                    changed = args.get("action") in {"edit", "recalculate"}
+                    source = root / normalized["source"] if changed and args.get("source") else None
+                    found = _output_path(root, given, source)
+                else:
+                    found = (_path if key == "spec" else _source_path)(root, given)
+                normalized[key] = _shown_path(root, found)
+        if isinstance(args.get("sources"), list):
+            normalized["sources"] = [
+                {**part, "path": _shown_path(root, _source_path(root, str(base / part["path"])))}
+                if isinstance(part, dict) and isinstance(part.get("path"), str) and part["path"]
+                else part
+                for part in args["sources"]
+            ]
+        outputs = [normalized["output"]] if normalized.get("output") else []
+        was_there = bool(outputs) and (root / outputs[0]).exists()
+        _name_files(args, *outputs)
         sensitive = []
 
         def read_guard(path):
             shown = _shown_path(root, _source_path(root, path))
             sensitive.extend(guard_sensitive_read("fs_read", path=shown))
 
-        def write_guard(path):
-            # The PDF helper writes its page previews to a Task reviews folder for the output.
-            review_folder = str(path).replace("\\", "/").startswith("Task reviews/")
-            checks = normalized.get("output") if review_folder else None
-            sensitive.extend(_guard_document_output(path, checks=checks))
+        def folder_guard(path):
+            """For a file nobody named: one that may hold secrets is left out, without a card."""
+            shown = _shown_path(root, _source_path(root, path))
+            if _sensitive_path_findings([shown]):
+                raise ValueError(
+                    "It may hold passwords or keys, so it is read only when asked for by its name."
+                )
+            try:
+                read_guard(path)
+            except ApprovalDeclinedError:
+                raise
+            except AgentRuntimeError as error:
+                raise ValueError(str(error)) from error
 
-        result = run_operation(
-            root,
-            normalized,
-            read_guard=read_guard,
-            write_guard=write_guard,
-            execution_deadline=execution_deadline,
-            cancel_check=managed_browser_cancel_check,
-        )
-        if normalized.get("output"):
+        def write_guard(path):
+            output = normalized["output"]
+            pictures = reviews_of(output)
+            if Path(path).is_relative_to(pictures):
+                _guard_write_path(path)  # The person was asked together with the document.
+                return
+            if not (checks_output or (writes and Path(path).suffix.lower() == ".pdf")):
+                sensitive.extend(_guard_document_output(path))
+                return
+            # All questions come before the file is saved: a No to the check of a saved file
+            # would end the call without a word about that file.
+            sensitive.extend(_guard_document_with_pictures(path, pictures))
+            if checks_output:
+                # The same rules as for artifact_check, whose own guard wants the file to be there.
+                _admit_routine_action("artifact_check", output, files=[output], access="read")
+                _guard_host_file_path(output)
+                sensitive.extend(guard_sensitive_files("artifact_check", files=[output]))
+
+        if normalized.get("inside"):
+            sensitive.extend(guard_sensitive_files("fs_read", files=[normalized["inside"]]))
+
+        characters = room = None
+        if model_window is not None:
+            characters = document_part_characters(model_window())
+            room = document_part_bytes(model_window())
+        with record.change(root, outputs) if record is not None else nullcontext():
+            result = run_operation(
+                root,
+                normalized,
+                read_guard=read_guard,
+                write_guard=write_guard,
+                folder_guard=folder_guard,
+                characters=characters,
+                room=room,
+                saved_here=saved_documents.get,
+                execution_deadline=execution_deadline,
+                cancel_check=managed_browser_cancel_check,
+            )
+        if record is not None and result.get("status") not in DOCUMENT_WRITTEN_STATUSES:
+            record.changed.clear()  # It ended without writing the document.
+        if outputs:
+            saved_documents[normalized["output"]] = hashlib.sha256(
+                (root / normalized["output"]).read_bytes()
+            ).hexdigest()
             read_ledger.invalidate(normalized["output"])
+            if office_originals is not None:
+                if was_there:
+                    office_originals.written(root / normalized["output"])
+                else:
+                    office_originals.made([root / normalized["output"]])
+        result = written_result(result)
+        if checks_output and result.get("status") in DOCUMENT_WRITTEN_STATUSES:
+            try:
+                report = _checked_artifact(
+                    normalized["output"],
+                    sensitive=sensitive,
+                    preview=review_folder(normalized["output"]),
+                )
+            except (ValueError, OSError, RuntimeError, ImportError) as error:
+                # The document is saved whatever becomes of its check.
+                result["check"] = {"status": "not_done", "reason": str(error)}
+            else:
+                result = with_its_check(result, report)
         return _mark_sensitive_result(result, sensitive)
 
-    _append_builtin_tool("document_operation", run=_document_operation)
+    if mode == "readonly":
+        _append_builtin_tool(
+            "document_operation",
+            run=_document_operation,
+            parameters=_document_reading_parameters(),
+            model_description=(
+                "Read any local document, email or archive, or all documents of a folder in one "
+                "call, or search them, in the installed engine runtime: PDF, Word, Excel, PowerPoint, OpenDocument, RTF, .doc/.xls/.ppt, .eml/.msg "
+                "and ZIP. This session is read-only: documents can't be created or changed."
+            ),
+        )
+    else:
+        _append_builtin_tool(
+            "document_operation", run=_document_operation, visual_delivery=local_asset_viewer
+        )
 
-    from alysis_code.artifact_checks import ArtifactChecks
+    from alysis_code.artifact_checks import ArtifactChecks, show_first_pages, with_its_check
 
     artifact_checks = ArtifactChecks(
         root, execution_deadline=execution_deadline, cancel_check=managed_browser_cancel_check
     )
+
+    def _checked_artifact(path: str, *, sensitive: list, **options: Any) -> dict[str, Any]:
+        """The check of one file with its first page pictures, kept for a host to show later."""
+        result = artifact_checks.check(path, retain_report=lambda: not sensitive, **options)
+        for tool in tools:
+            if tool.name == "artifact_check":
+                tool.metadata["artifact_reports"] = artifact_checks.reports()
+                break
+        return show_first_pages(result, local_asset_viewer)
 
     def _artifact_check(args: dict[str, Any]) -> dict[str, Any]:
         path = _resolve_workspace_relative_path(
@@ -5177,21 +5672,17 @@ def build_tools(
             base_field_name="path_base",
         )
         sensitive = guard_sensitive_read("artifact_check", path=path)
-        result = artifact_checks.check(
+        result = _checked_artifact(
             path,
+            sensitive=sensitive,
             expected_sha256=args.get("expected_sha256"),
             write_guard=lambda output: sensitive.extend(
                 _guard_document_output(output, checks=path)
             ),
-            retain_report=lambda: not sensitive,
         )
-        for tool in tools:
-            if tool.name == "artifact_check":
-                tool.metadata["artifact_reports"] = artifact_checks.reports()
-                break
         return _mark_sensitive_result(result, sensitive)
 
-    _append_builtin_tool("artifact_check", run=_artifact_check)
+    _append_builtin_tool("artifact_check", run=_artifact_check, visual_delivery=local_asset_viewer)
 
     def _web_fetch_recovery_is_public_candidate(raw_url: str) -> bool:
         normalized = normalize_web_url(raw_url)
@@ -5275,7 +5766,8 @@ def build_tools(
         payload: dict[str, Any] = {
             "error": (
                 "web_fetch only allows a URL explicitly provided by the user or one returned "
-                "by web_search earlier in this session."
+                "by web_search earlier in this session. The address was not opened, so this says "
+                "nothing about whether something already found or told is right."
             ),
             "error_code": "web_fetch_provenance_required",
             "url": display_url,
@@ -5574,11 +6066,10 @@ def build_tools(
             if getattr(surface, "owl_decision_policy", False):
                 # Artifact pages are delivered inline. Leave further bytes at next_offset.
                 page_bytes = min(16_384, page_bytes) if type(page_bytes) is int else 8192
-            elif model_registry is not None and cfg is not None:
+            elif model_window is not None:
                 # A page that leaves no room for the conversation is removed again before
                 # the model can use it, and then requested again without end.
-                window = input_window(model_registry.get(cfg.model))
-                page_bytes = bounded_page_bytes(page_bytes, context_window_tokens=window)
+                page_bytes = bounded_page_bytes(page_bytes, context_window_tokens=model_window())
             try:
                 return session_artifact_read(
                     artifact_layout=store.session_artifact_layout,
@@ -5588,6 +6079,7 @@ def build_tools(
                     after_handle=str(args.get("after_handle") or ""),
                     max_bytes=page_bytes,
                     offset=args.get("offset"),
+                    left_out=left_the_conversation(store.events_since(0)[0]),
                 )
             except SessionArtifactReadError as exc:
                 payload = getattr(exc, "result_payload", None)
@@ -5621,6 +6113,7 @@ def build_tools(
                 include_history=bool(args.get("include_history", True)),
                 include_tool_outputs=bool(args.get("include_tool_outputs", True)),
                 include_memory=bool(args.get("include_memory", True)),
+                left_out=left_the_conversation(store.events_since(0)[0]),
             ),
         )
 
@@ -5734,6 +6227,7 @@ def build_tools(
                     root=root,
                     enabled=command_mutation_tracking_enabled,
                     ignored_paths=command_mutation_ignored_paths,
+                    pre_snapshot_sink=_pre_command_snapshot_for(root),
                     post_snapshot_sink=_post_command_snapshot_for(root),
                     operation=lambda: _with_write_directory_checks(
                         write_directories,
@@ -5790,14 +6284,18 @@ def build_tools(
         )
         trusted_shell_commands = trusted_shell_expression_command_set(current_selection)
 
-        def _invalid_command_message(reason: str) -> str:
+        def _invalid_command_message(reason: str, command: str) -> str:
             # Keep the machine-readable reason token (anything parsing the error
             # still works) and append the concrete fix, so a rejection reads as
             # "here is how to make this a usable check" rather than as a test
             # failure the model tries to "repair" by rewriting working code.
             guidance = verification_rejection_guidance(reason)
-            base = "verification command is invalid: " + reason
-            return f"{base} -- {guidance}" if guidance else base
+            message = "verification command is invalid: " + reason
+            if guidance:
+                message += f" -- {guidance}"
+            if isinstance(raw_commands, list) and len(raw_commands) > 1:
+                message += f" None of the commands ran because of this one: {command[:200]}"
+            return message
 
         def _validate_explicit_verify_candidate(command: str) -> None:
             normalized_exact = " ".join(str(command or "").strip().split())
@@ -5808,7 +6306,7 @@ def build_tools(
                 workspace_root=root,
             )
             if analysis.rejection_reason:
-                raise VerifyError(_invalid_command_message(analysis.rejection_reason))
+                raise VerifyError(_invalid_command_message(analysis.rejection_reason, command))
             if (
                 current_effective_verification_commands
                 and command.strip() not in current_effective_verification_commands
@@ -5817,11 +6315,13 @@ def build_tools(
             ):
                 raise VerifyError(
                     _invalid_command_message(
-                        analysis.inconclusive_reason or "unknown_verification_capability"
+                        analysis.inconclusive_reason or "unknown_verification_capability", command
                     )
                 )
             if _has_disallowed_shell_control_flow(command) and not trusted:
-                raise VerifyError(_invalid_command_message("disallowed_shell_control_flow"))
+                raise VerifyError(
+                    _invalid_command_message("disallowed_shell_control_flow", command)
+                )
 
         selection_metadata = verification_selection_payload(
             current_selection
@@ -5917,7 +6417,7 @@ def build_tools(
                 workspace_root=root,
             )
             if analysis.rejection_reason:
-                raise VerifyError(_invalid_command_message(analysis.rejection_reason))
+                raise VerifyError(_invalid_command_message(analysis.rejection_reason, command))
             if (
                 _has_disallowed_shell_control_flow(command)
                 and normalized_exact not in trusted_shell_commands
@@ -5927,6 +6427,14 @@ def build_tools(
                     "chaining. Pass just the test command (e.g. `pytest -q`); a leading "
                     "`cd <dir> &&` is fine, but move other setup into a separate shell_run."
                 )
+        # A check that cannot open its files would fail and say nothing about them.
+        if (folder := scoped_access.folder_out_of_reach(commands)) is not None:
+            raise VerifyError(
+                f"This check did not run: it uses {folder}, which is outside this task's folder, "
+                "and verify_run has no access there. An approval given to another step does not "
+                "count for it. Run the check with shell_run instead, with cwd and "
+                "permissions.write_folders set to that folder."
+            )
         write_directories = guard_verify(commands)
         workspace_services = _workspace_services_before_verification()
         artifact_path = _next_verify_artifact_path()
@@ -5934,6 +6442,7 @@ def build_tools(
             root=root,
             enabled=command_mutation_tracking_enabled,
             ignored_paths=command_mutation_ignored_paths,
+            pre_snapshot_sink=_pre_command_snapshot_for(root),
             post_snapshot_sink=_post_command_snapshot_for(root),
             operation=lambda: _with_write_directory_checks(
                 write_directories,
@@ -5993,6 +6502,14 @@ def build_tools(
         if ignored_model_verification_commands:
             payload["ignored_model_verification_commands"] = ignored_model_verification_commands
             payload["verification_skip_reason"] = "verification_contract_unavailable"
+            payload["ignored_commands_note"] = (
+                "The ignored commands did not run: they are no tests or checks that fail on a "
+                "wrong result. Run them with shell_run."
+            )
+            if not commands:
+                # The saved output of a run that ran nothing holds nothing to read.
+                payload.pop("artifact_locator", None)
+                payload.pop("full_output", None)
         material_touched_repo_paths: list[str] = []
         if touched_repo_paths:
             payload = dict(payload)
@@ -6080,12 +6597,21 @@ def build_tools(
         return payload
 
     if verification_enabled:
-        _append_builtin_tool("verify_run", run=_verify_run)
+        _append_builtin_tool(
+            "verify_run",
+            run=_verify_run,
+            model_description=(
+                f"{_BUILTIN_MODEL_DESCRIPTIONS['verify_run']} It has no access outside this "
+                "workspace: check a folder elsewhere with shell_run, using cwd and permissions."
+                if scoped_access.enabled
+                else None
+            ),
+        )
 
     def _shell_review_cwd(args: dict[str, Any]) -> str:
         base = _normalize_tool_path_base(args.get("cwd_base"), field_name="cwd_base")
         directory = root if base == "workspace_root" else root / _default_active_workdir_relpath()
-        return str((directory / str(args.get("cwd") or "").strip()).resolve())
+        return str((directory / path_as_named(directory, args.get("cwd"))).resolve())
 
     def _refuse_unreachable_cwd(tool_name: str, args: dict[str, Any]) -> None:
         """Before anyone is asked for access: a step that starts where it can't would only be
@@ -6217,6 +6743,19 @@ def build_tools(
             )
         )
         requested_before = file_metadata.observe(set(requested_files.values()))
+        standing: set[str] = set()
+
+        note_state_before = _pre_command_snapshot_for(root)
+
+        def _before_command(snapshot: dict[str, str]) -> None:
+            if note_state_before is not None:
+                note_state_before(snapshot)
+            standing.update(snapshot)
+            _keep_office_originals(
+                snapshot,
+                [*access_grant.settings.additional_workspace_roots, execution_root],
+                command=cmd,
+            )
 
         def _run_shell_command() -> Any:
             # Timed on its own so that the workspace walks mutation detection
@@ -6257,6 +6796,7 @@ def build_tools(
                 root=root,
                 enabled=command_mutation_tracking_enabled,
                 ignored_paths=command_mutation_ignored_paths,
+                pre_snapshot_sink=_before_command,
                 post_snapshot_sink=_post_command_snapshot_for(root),
                 operation=_run_shell_command,
             )
@@ -6286,6 +6826,16 @@ def build_tools(
                     command_was_verification=False,
                 )
             )
+        if office_originals is not None:
+            office_originals.made(
+                root / name for name in touched_repo_paths if name not in standing
+            )
+            if losses := office_originals.check(shown=shown_in(root)):
+                result = dict(result)
+                result["office_files_lost_parts"] = {
+                    "files": [str(loss) for loss in losses],
+                    "what_to_do": OFFICE_LOSS_GUIDANCE,
+                }
         if external_snapshot is not None and external_before is not None:
             try:
                 access_grant.check()
@@ -6775,6 +7325,12 @@ def build_tools(
                 ),
                 "scoped_settings": access_grant.settings,
             }
+        if office_originals is not None and not is_read_only_command(cmd):
+            _keep_office_originals(
+                _snapshot_workspace_for_command_mutation_detection(root),
+                [*access_grant.settings.additional_workspace_roots, cwd_path],
+                command=cmd,
+            )
         started = perf_counter()
         snapshot: ProcessOutputSnapshot | None = None
         try:
@@ -7031,6 +7587,7 @@ def build_tools(
                 cwd=cwd_path,
                 access=requested_access,
                 port=port,
+                cancel_check=_cancellation_probe(args.get(_SHELL_CANCELLATION_TOKEN_ARG)),
                 **(
                     {"execution_deadline": execution_deadline}
                     if execution_deadline is not None
@@ -7043,6 +7600,20 @@ def build_tools(
             raise AgentRuntimeError(f"Failed to start workspace preview: {exc}") from exc
         payload = dict(started.payload)
         payload["lifetime"] = "durable"
+        pages = pages_in_folder(cwd_path)
+        # One page is shown without its name.
+        if (
+            payload.get("preview_url")
+            and len(pages) != 1
+            and not any((cwd_path / name).exists() for name in INDEX_PAGES)
+        ):
+            payload["pages"] = pages[:20]
+            payload["note"] = (
+                "The folder has no index page, so the address alone shows an error. "
+                "Give the address of one of its pages."
+                if pages
+                else "The folder holds no page, so the address alone shows an error."
+            )
         store.append(
             "service_start",
             {
@@ -7093,8 +7664,8 @@ def build_tools(
     _append_builtin_tool("shell_service_stop", run=_shell_service_stop)
 
     def _session_set_workdir(args: dict[str, Any]) -> dict[str, Any]:
-        raw_path = str(args.get("path", "")).strip()
-        if not raw_path:
+        raw_path = str(args.get("path", ""))
+        if not raw_path.strip():
             raise SessionWorkdirError("Missing required argument: path")
         if not callable(set_active_workdir_callback):
             raise SessionWorkdirError("session_set_workdir is unavailable in this session.")
@@ -7332,7 +7903,7 @@ def build_tools(
             if len(asked) > 1
             else (),
         )
-        preview = patch[:20000]
+        preview = patch[:_MAX_CHANGE_PREVIEW_CHARS]
         if sensitive:
             store.append(
                 "sensitive_change_preview",
@@ -8205,6 +8776,22 @@ def build_tools(
                             "error_code": "approval_denied_by_policy",
                         },
                     )
+                if host_tool and own_computer_missing(server_id, binding.tool_name, args):
+                    # A card would ask the person for a step that can't run anywhere.
+                    return {
+                        "status": "tool_unavailable",
+                        "tool": binding.tool_alias,
+                        "reason": "You have no computer of your own in this turn, so there is "
+                        "nowhere to run a command. Nothing was run. Carry on with your other tools.",
+                    }
+                if host_tool and server_id == "agents" and holds_quiet_code(args):
+                    # What an owl saves or sends here, a routine's instruction first of all, is
+                    # shown to the person.
+                    raise AgentRuntimeError(
+                        f"The person reads this text, so leave {ROUTINE_QUIET} out: every run "
+                        "knows it already. Nothing was changed. Say it in words and call again.",
+                        result_payload={"dispatch_state": "not_dispatched"},
+                    )
                 destructive = getattr(binding, "destructive_hint", False) is True
                 operation = getattr(binding, "owl_operation", None) if owl_policy else None
                 drafts = getattr(surface, "owl_drafts", None)
@@ -8340,19 +8927,24 @@ def build_tools(
                 # A chat turn is permission to prepare a schedule. It does not show
                 # that the person approved this recurring action. Only use the host
                 # preview contract on a mounted, decision-capable Owl connection.
+                # A model may send the schedule and leave out that it is one. Unreviewed, the
+                # host would refuse the call only after the person had allowed it.
+                on_schedule = args.get("when") == "schedule" or (
+                    args.get("when") is None and isinstance(args.get("schedule"), dict)
+                )
                 review_schedule = (
                     host_tool
                     and server_id == "agents"
                     and binding.tool_name == "trigger"
                     and owl_policy
                     and args.get("action") in ("create", "review")
-                    and args.get("when") == "schedule"
+                    and on_schedule
                     and mounted_owl_server(server_id)
                 )
                 if review_schedule:
                     # The review command proposes the exact same operation. The permission
                     # scope and the eventual dispatch must both name the actual write.
-                    args = {**args, "action": "create"}
+                    args = {**args, "action": "create", "when": "schedule"}
                     owl_risk = owl_risk or "warning"
                 # What the host names as the owl's own computer (every turn) and the person's own
                 # request in the owl's chat permit (person_request.py): no review and no card, in
@@ -8376,14 +8968,14 @@ def build_tools(
                 if (
                     host_tool
                     and server_id == "agents"
-                    and (review_schedule or binding.tool_name in {"create_bot", "coordinate_bots"})
+                    and binding.tool_name in {"trigger", "create_bot", "coordinate_bots"}
                     and reviewed_args != args
                 ):
                     # A redacted instruction could hide credentials in another owl's
                     # permanent configuration or inbox, even after a person reviews it.
                     raise AgentRuntimeError(
                         "I can't save credentials in a routine."
-                        if review_schedule
+                        if binding.tool_name == "trigger"
                         else "I can't share credentials with an owl.",
                         result_payload={
                             "error_code": "approval_denied_by_policy",

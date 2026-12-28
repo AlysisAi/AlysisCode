@@ -19,13 +19,20 @@ import threading
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from ..compaction.spans import MISSING_IMAGES_KEY
+from ..compaction.spans import (
+    ATTACHED_FILES_KEY,
+    MISSING_IMAGES_KEY,
+    UNFINISHED_REPLY_KEY,
+    UNFINISHED_REPLY_STOPPED,
+)
 from ..failure_category import extract_status_code, is_context_window_exceeded_error
 from ..internal_artifacts import provider_history_messages
 from ..language_policy import DEFAULT_REPLY_LANGUAGE, DEFAULT_REPLY_SCRIPT
 from ..llm.base import effective_tools_for_client
 from ..llm.image_input import fitted_image_url, reads_text_only, request_image_limits
+from ..llm.metadata import REQUEST_CONTEXT_MESSAGE_KEY
 from ..llm.types import LLMError
+from .model_images import without_shown_picture_notes
 from .prompt_context import _INLINE_CODE_SPAN_RE
 from .turn_path import (
     _build_turn_language_system_message,
@@ -44,7 +51,14 @@ TOOL_CONTEXT_MESSAGE_KEY = "alysis_tool_context"
 # for one). It belongs to that turn's request for as long as the request is
 # being worked on. Removed before a request.
 TURN_SETUP_MESSAGE_KEY = "alysis_turn_setup"
-HOST_MESSAGE_KEYS = (TOOL_CONTEXT_MESSAGE_KEY, TURN_SETUP_MESSAGE_KEY, "_owl_source")
+# Set on a turn's added context kept in the conversation (ide.host_context).
+TURN_CONTEXT_PARTS_KEY = "alysis_turn_context_parts"
+HOST_MESSAGE_KEYS = (
+    TOOL_CONTEXT_MESSAGE_KEY,
+    TURN_SETUP_MESSAGE_KEY,
+    "_owl_source",
+    TURN_CONTEXT_PARTS_KEY,
+)
 
 
 _LOG = logging.getLogger(__name__)
@@ -79,25 +93,67 @@ def without_host_message_keys(messages: list[dict[str, Any]]) -> list[dict[str, 
     """Copies of the messages without the marks the host keeps for itself.
 
     A provider is never sent them: some reject a field they do not know. A message that lost its
-    images when its conversation was reopened says so instead.
+    images when its conversation was reopened says so instead, and the user's message after a
+    reply that ends in the middle says that it does.
     """
-    return [
-        _with_missing_images_note(
-            {key: value for key, value in message.items() if key not in HOST_MESSAGE_KEYS}
+    out: list[dict[str, Any]] = []
+    unfinished: str | None = None
+    for original in messages:
+        if not isinstance(original, dict):
+            out.append(original)
+            continue
+        message = _with_attachments_note(
+            {key: value for key, value in original.items() if key not in HOST_MESSAGE_KEYS}
         )
-        if isinstance(message, dict)
-        else message
-        for message in messages
-    ]
+        ending = message.pop(UNFINISHED_REPLY_KEY, None)
+        if message.get("role") == "assistant":
+            unfinished = ending
+        elif message.get("role") == "user" and unfinished:
+            message = _with_unfinished_reply_note(message, unfinished)
+            unfinished = None
+        out.append(message)
+    return out
 
 
-def _with_missing_images_note(message: dict[str, Any]) -> dict[str, Any]:
-    names = message.pop(MISSING_IMAGES_KEY, None)
-    if names and isinstance(message.get("content"), str):
+def _with_unfinished_reply_note(message: dict[str, Any], ending: str) -> dict[str, Any]:
+    """The user's message, after a note on how the reply before it ended.
+
+    The note stands here and not in the reply, where a model would take it for its own words.
+    """
+    why = (
+        "the user stopped it"
+        if ending == UNFINISHED_REPLY_STOPPED
+        else "it was cut off by an error, not by the user"
+    )
+    note = (
+        f"[Your previous reply is unfinished: {why}. It goes only as far as it stands above: "
+        "what would have followed was never written, and the user has not seen it.]"
+    )
+    content = message.get("content")
+    if isinstance(content, str):
+        message["content"] = f"{note}\n\n{content}"
+    elif isinstance(content, list):
+        message["content"] = [{"type": "text", "text": note}, *content]
+    return message
+
+
+def _with_attachments_note(message: dict[str, Any]) -> dict[str, Any]:
+    """What was attached to a message from before the conversation was reopened."""
+    images = message.pop(MISSING_IMAGES_KEY, None)
+    files = message.pop(ATTACHED_FILES_KEY, None)
+    if not isinstance(message.get("content"), str):
+        return message
+    if files:
+        message["content"] += (
+            "\n\n[Files attached to this message. Their text was sent then and is not repeated "
+            "since the conversation was reopened, so read them again before you say anything "
+            "about them:\n" + "\n".join(f"- {file}" for file in files) + "]"
+        )
+    if images:
         message["content"] += (
             f"\n\n[Images attached to this message, not kept when the conversation was reopened: "
-            f"{', '.join(names)}. You can't see them now. If they matter, ask the user to attach "
-            "them again.]"
+            f"{', '.join(images)}. You can't see them now. If they matter, look at them again with "
+            "asset_view. If that doesn't work, ask the user to attach them again.]"
         )
     return message
 
@@ -208,10 +264,12 @@ IMAGE_REFUSED_CONTENT = (
 )
 # Sent in place of an earlier image once a request holds more than its provider takes.
 IMAGE_LEFT_OUT_CONTENT = (
-    "[Earlier image not sent again: one request can carry only a limited number and size of "
-    "images, so the most recent ones are kept. Write down what you need from each image before "
-    "viewing more, and view this one again if you still need it.]"
+    "[Earlier image not sent: one request can carry only a limited number and size of images, so "
+    "the most recent ones are kept. Write down what you need from each image before viewing more, "
+    "and view this one again if you still need it.]"
 )
+# How many images share the room for them when the model declares no count of its own.
+_IMAGES_WITHOUT_A_LIMIT = 20
 _IMAGE_PART_TYPES = frozenset({"image_url", "input_image", "image"})
 # With more new images than this, finding the one a provider refuses takes too many requests.
 _MOST_IMAGES_TRIED_ONE_BY_ONE = 5
@@ -219,17 +277,16 @@ _MOST_IMAGES_TRIED_ONE_BY_ONE = 5
 _STATUSES_UNRELATED_TO_CONTENT = frozenset({401, 402, 403, 407, 408, 429, 502, 503, 504, 529})
 
 
-def _image_part_keys(messages: list[dict[str, Any]]) -> list[str]:
-    """The key of each different image, in the order they were first sent."""
-    return list(
-        dict.fromkeys(
-            _image_part_key(part)
-            for message in messages
-            if isinstance(message, dict) and isinstance(message.get("content"), list)
-            for part in message["content"]
-            if isinstance(part, dict) and part.get("type") in _IMAGE_PART_TYPES
-        )
-    )
+def _image_part_keys(messages: list[dict[str, Any]], *, each: bool = False) -> list[str]:
+    """The key of each different image, or of ``each`` image, in the order they were first sent."""
+    keys = [
+        _image_part_key(part)
+        for message in messages
+        if isinstance(message, dict) and isinstance(message.get("content"), list)
+        for part in message["content"]
+        if isinstance(part, dict) and part.get("type") in _IMAGE_PART_TYPES
+    ]
+    return keys if each else list(dict.fromkeys(keys))
 
 
 def _image_part_key(part: dict[str, Any]) -> str:
@@ -252,6 +309,8 @@ class _ImageAcceptance:
         self.failed: set[str] = set()
         # Learned when a request is taken only once its earlier images are left out.
         self.most_images: int | None = None
+        # The earliest images that had to make room in the last request that was too full.
+        self.made_room: list[str] = []
 
     @classmethod
     def of(cls, client: Any) -> _ImageAcceptance:
@@ -273,7 +332,9 @@ def _chat_without_refused_images(client: Any, kwargs: dict[str, Any]) -> Any:
     if not _image_part_keys(messages):
         return client.chat(**kwargs)
     acceptance = _ImageAcceptance.of(client)
-    messages = _within_image_limits(client, messages, most=acceptance.most_images)
+    messages = _within_image_limits(
+        client, messages, most=acceptance.most_images, acceptance=acceptance
+    )
     in_order = _image_part_keys(messages)
     images = set(in_order)
 
@@ -294,7 +355,8 @@ def _chat_without_refused_images(client: Any, kwargs: dict[str, Any]) -> Any:
             not sent
             or status is None
             or status in _STATUSES_UNRELATED_TO_CONTENT
-            or is_context_window_exceeded_error(error)
+            # With a new picture in it, "too large" without a reason is about the picture first.
+            or is_context_window_exceeded_error(error, by_status=sent <= acceptance.accepted)
         ):
             raise
         # Images the model already took are kept, unless there is nothing else to leave out.
@@ -335,35 +397,48 @@ def _chat_without_refused_images(client: Any, kwargs: dict[str, Any]) -> Any:
 
 
 def _within_image_limits(
-    client: Any, messages: list[dict[str, Any]], *, most: int | None = None
+    client: Any,
+    messages: list[dict[str, Any]],
+    *,
+    most: int | None = None,
+    acceptance: _ImageAcceptance | None = None,
 ) -> list[dict[str, Any]]:
     """Leave out the earliest images when a request would hold more than its provider takes.
 
     They go several at a time, so that the requests in between still begin the same way and the
-    provider's prompt cache keeps working.
+    provider's prompt cache keeps working. With ``acceptance``, one the model hasn't seen yet goes
+    only when there is no room for it, and no more go before the next one needs the room.
     """
+    if not _image_sizes(messages):
+        return messages
     count_limit, bytes_limit = request_image_limits(client)
     count_limit = min((limit for limit in (count_limit, most) if limit), default=None)
-    if count_limit is None and bytes_limit is None:
-        return messages
-    if bytes_limit is not None:
-        messages = _with_fitted_images(
-            messages, _bytes_per_image(_image_sizes(messages), count_limit, bytes_limit)
-        )
+    messages = _with_fitted_images(
+        messages, _bytes_per_image(_image_sizes(messages), count_limit, bytes_limit)
+    )
     sizes = _image_sizes(messages)
 
     def fits(first: int) -> bool:
         kept = sizes[first:]
-        return (count_limit is None or len(kept) <= count_limit) and (
-            bytes_limit is None or sum(kept) <= bytes_limit
-        )
+        return (count_limit is None or len(kept) <= count_limit) and (sum(kept) <= bytes_limit)
 
-    step = max(1, (count_limit or len(sizes)) // 2)
-    first = next((n for n in range(0, len(sizes), step) if fits(n)), None)
-    if first is None:
-        first = next((n for n in range(len(sizes)) if fits(n)), len(sizes))
-    if not first:
+    if fits(0):
+        if acceptance is not None:
+            acceptance.made_room = []
         return messages
+    step = max(1, (count_limit or _IMAGES_WITHOUT_A_LIMIT) // 2)
+    first = next((n for n in range(step, len(sizes), step) if fits(n)), None)
+    fewest = next((n for n in range(1, len(sizes)) if fits(n)), len(sizes))
+    if first is None:
+        first = fewest
+    elif acceptance is not None:
+        keys = _image_part_keys(messages, each=True)
+        gone = len(acceptance.made_room)
+        if fits(gone) and keys[:gone] == acceptance.made_room:
+            first = gone
+        elif not acceptance.accepted >= set(keys[fewest:first]):
+            first = fewest
+        acceptance.made_room = keys[:first]
     return _without_image_parts(messages, first=first, note=IMAGE_LEFT_OUT_CONTENT)
 
 
@@ -382,7 +457,7 @@ def _bytes_per_image(sizes: list[int], count_limit: int | None, bytes_limit: int
 
     One photo alone keeps the detail its small print needs. The size is only ever halved, so that
     images sent before stay the same from one request to the next, as the prompt cache needs."""
-    least = bytes_limit // (count_limit or 1)
+    least = bytes_limit // (count_limit or _IMAGES_WITHOUT_A_LIMIT)
     kept = sizes[-count_limit:] if count_limit else sizes
     most = bytes_limit
     while most > least and sum(min(size, most) for size in kept) > bytes_limit:
@@ -464,6 +539,14 @@ def _without_image_parts(
                     noted = True
                 continue
             parts.append(part)
+        if note != IMAGE_LEFT_OUT_CONTENT and not _image_sizes([{"content": parts}]):
+            parts = [
+                {**part, "text": without_shown_picture_notes(part["text"])}
+                if isinstance(part, dict) and isinstance(part.get("text"), str)
+                else part
+                for part in parts
+            ]
+            parts = [part for part in parts if part.get("type") != "text" or part["text"]]
         projected.append({**message, "content": parts})
     return projected
 
@@ -688,6 +771,7 @@ def _request_messages_with_volatile_suffix(
     prefix_system_prompts: tuple[str, ...] = (),
     turn_system_prompts: list[str] | tuple[str, ...] | None = None,
     turn_user_contexts: list[str] | tuple[str, ...] | None = None,
+    trailing_user_contexts: list[str] | tuple[str, ...] | None = None,
     step_system_prompts: list[str] | tuple[str, ...] | None = None,
     turn_request: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
@@ -697,12 +781,22 @@ def _request_messages_with_volatile_suffix(
     ``turn_request``, the person's own message for this turn, so that message stays the latest
     thing the person said: a model reads the last user message as the one to answer, in its
     language. Without a request to anchor to they follow the history, as before.
+
+    ``trailing_user_contexts`` (what a host asked to have after the conversation) go after the
+    history, as user messages marked as context for this request only: a provider caches a
+    request from its start, so text that is dropped at the next message must come after
+    everything that stays. Never as system messages, which some providers move to the start of
+    the request. A wire protocol whose cache points fall on user messages sends them in another
+    role (see the Responses client), so that the conversation, not this context, ends its cache.
     """
 
     cleaned_turn_system = [str(prompt or "").strip() for prompt in (turn_system_prompts or [])]
     cleaned_turn_user = [str(content or "").strip() for content in (turn_user_contexts or [])]
     cleaned_turn_user = [content for content in cleaned_turn_user if content]
     cleaned_step_system = [str(prompt or "").strip() for prompt in (step_system_prompts or [])]
+    cleaned_trailing_user = [
+        str(content or "").strip() for content in (trailing_user_contexts or [])
+    ]
     anchor = _turn_request_index(messages, turn_request) if cleaned_turn_user else None
     if anchor is not None:
         messages = [
@@ -729,6 +823,11 @@ def _request_messages_with_volatile_suffix(
         )
     return [
         *history,
+        *(
+            {"role": "user", "content": content, REQUEST_CONTEXT_MESSAGE_KEY: True}
+            for content in cleaned_trailing_user
+            if content
+        ),
         *({"role": "system", "content": prompt} for prompt in cleaned_turn_system if prompt),
         *({"role": "user", "content": content} for content in cleaned_turn_user if content),
         *({"role": "system", "content": prompt} for prompt in cleaned_step_system if prompt),

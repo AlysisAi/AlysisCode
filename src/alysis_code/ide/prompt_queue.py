@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, TypeAlias
 
 from ..branding import canonical_user_data_dir, env_get
+from ..damaged_database import recover_damaged_database, says_damaged
 
 JsonScalar: TypeAlias = None | bool | int | float | str
 JsonValue: TypeAlias = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
@@ -584,12 +585,14 @@ class DurablePromptQueue:
         now = self._now()
         expires_at = now + lease_seconds
         with self._lock, self._transaction() as connection:
+            # A computer that slept wakes up past the time. The lease is gone only once someone
+            # else claimed the prompt, which changes its token in a transaction like this one.
             row = self._require_live_lease(
                 connection,
                 session_id=session_id,
                 prompt_id=prompt_id,
                 lease_token=lease_token,
-                now=now,
+                now=None,
             )
             connection.execute(
                 """
@@ -958,7 +961,7 @@ class DurablePromptQueue:
         session_id: str,
         prompt_id: str,
         lease_token: str,
-        now: float,
+        now: float | None,
     ) -> sqlite3.Row:
         row = connection.execute(
             """
@@ -974,7 +977,7 @@ class DurablePromptQueue:
             or row["state"] != PromptState.RUNNING.value
             or row["lease_token"] != lease_token
             or row["lease_expires_at"] is None
-            or row["lease_expires_at"] <= now
+            or (now is not None and row["lease_expires_at"] <= now)
         ):
             raise PromptLeaseLost("Prompt lease is no longer valid.")
         return row
@@ -989,6 +992,14 @@ class DurablePromptQueue:
         return now
 
     def _prepare_storage(self) -> None:
+        try:
+            self._prepare_storage_once()
+        except PromptQueueStorageError:
+            if not recover_damaged_database(self.path):
+                raise
+            self._prepare_storage_once()
+
+    def _prepare_storage_once(self) -> None:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             _restrict_permissions(self.path.parent, 0o700)
@@ -1103,20 +1114,27 @@ class DurablePromptQueue:
 
     @contextmanager
     def _transaction(self) -> Any:
-        with self._connection() as connection:
-            try:
-                connection.execute("BEGIN IMMEDIATE")
-                yield connection
-                connection.execute("COMMIT")
-            except PromptQueueError:
-                _rollback_quietly(connection)
-                raise
-            except sqlite3.Error:
-                _rollback_quietly(connection)
-                raise PromptQueueStorageError("Prompt queue operation failed.") from None
-            except BaseException:
-                _rollback_quietly(connection)
-                raise
+        damaged = False
+        try:
+            with self._connection() as connection:
+                try:
+                    connection.execute("BEGIN IMMEDIATE")
+                    yield connection
+                    connection.execute("COMMIT")
+                except PromptQueueError:
+                    _rollback_quietly(connection)
+                    raise
+                except sqlite3.Error as error:
+                    damaged = says_damaged(error)
+                    _rollback_quietly(connection)
+                    raise PromptQueueStorageError("Prompt queue operation failed.") from None
+                except BaseException:
+                    _rollback_quietly(connection)
+                    raise
+        finally:
+            # This step fails, but the next one finds a queue that works.
+            if damaged and recover_damaged_database(self.path):
+                self._prepare_storage_once()
 
 
 def _serialize_payload(

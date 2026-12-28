@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from alysis_code.agent_loop import AgentSession, create_session
+from alysis_code.compaction.conversation_compactor import CompactionProfileName
 from alysis_code.config import AppConfig
 from alysis_code.llm.openai_compat import LLMError, LLMResponse, ToolCall
 from alysis_code.request_estimation import estimate_request_tokens
@@ -58,7 +59,9 @@ class _Model:
         return LLMResponse(content=self.reply, tool_calls=[], raw={})
 
 
-def _session(tmp_path: Path, *, window: int | None) -> AgentSession:
+def _session(
+    tmp_path: Path, *, window: int | None, profile: CompactionProfileName | None = None
+) -> AgentSession:
     cfg = AppConfig(model="local-model", routing_mode="code_only", stream=False)
     if window is not None:
         cfg.extra_fields = {
@@ -78,6 +81,7 @@ def _session(tmp_path: Path, *, window: int | None) -> AgentSession:
         no_log=False,
         api_key_override="x",
         session_log_dir_override=tmp_path / "sessions",
+        **({"compaction_profile": profile} if profile else {}),
     )
     assert session.conversation_compactor is not None
     session.conversation_compactor._input_token_counter = None
@@ -227,6 +231,66 @@ def test_a_request_that_can_never_fit_ends_with_the_refusal(tmp_path: Path) -> N
         with pytest.raises(LLMError, match="available context size"):
             session.run_turn("Συνέχισε")
         assert len(main.refused) <= 10
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("reply", ["Μιλήσαμε για τον κήπο.", "", '{"error": "无法总结"}'])
+@pytest.mark.parametrize("profile", ["chat", "execution"])
+def test_a_model_that_cannot_write_the_summary_does_not_end_the_chat(
+    tmp_path: Path, reply: str, profile: str
+) -> None:
+    session = _session(tmp_path, window=None, profile=profile)
+    try:
+        window = _fixed_tokens(session) + 14_000
+        main = _Model("Εντάξει.", window)
+        _connect(session, main, _Model(reply, window))
+        _chat(session, 12, "κήπος και λουλούδια " * 300)
+        for request in ("Τι έχουμε πει;", "Και μετά;"):
+            assert session.run_turn(request) == 0
+            sent = json.dumps(main.requests[-1], ensure_ascii=False)
+            assert request in sent
+        # What had to go can still be found, and what the model did write is kept.
+        assert "history/chunk_0001.jsonl" in sent
+        assert reply.startswith("{") or reply in sent
+        archived = next((tmp_path / "sessions").rglob("chunk_0001.jsonl"))
+        assert "Απάντηση 0" in archived.read_text(encoding="utf-8")
+    finally:
+        session.close()
+
+
+class _Unavailable(_Model):
+    """A summary model that cannot answer until it is back."""
+
+    def __init__(self, error: str) -> None:
+        super().__init__(_SUMMARY, 200_000)
+        self.error: str | None = error
+        self.calls = 0
+
+    def chat(self, **kwargs: Any) -> LLMResponse:
+        self.calls += 1
+        if self.error is not None:
+            raise LLMError(self.error)
+        return super().chat(**kwargs)
+
+
+def test_a_service_that_is_down_during_the_shortening_is_named_and_nothing_is_lost(
+    tmp_path: Path,
+) -> None:
+    session = _session(tmp_path, window=None)
+    try:
+        window = _fixed_tokens(session) + 14_000
+        main, down = _Model("Εντάξει.", window), _Unavailable("LLM error 503: service unavailable")
+        _connect(session, main, down)
+        _chat(session, 5, "κήπος και λουλούδια " * 300)
+        said = session.messages[-10:]
+        with pytest.raises(LLMError, match="503"):
+            session.run_turn("Τι έχουμε πει;")
+        # Asked once, not again with less and less text as if it had been too long.
+        assert down.calls == 1 and len(main.refused) == 1
+        assert all(message in session.messages for message in said)
+        _connect(session, main, _Model(_SUMMARY, window))
+        assert session.run_turn("Και τώρα;") == 0
     finally:
         session.close()
 
@@ -383,21 +447,6 @@ def test_a_saved_result_can_be_read_to_its_end_on_a_small_window(
     finally:
         session.close()
     assert session.messages[-1]["content"] == "Found the last line."
-
-
-class _Unavailable(_Model):
-    """A summary model that cannot answer until it is back."""
-
-    def __init__(self, error: str) -> None:
-        super().__init__(_SUMMARY, 200_000)
-        self.error: str | None = error
-        self.calls = 0
-
-    def chat(self, **kwargs: Any) -> LLMResponse:
-        self.calls += 1
-        if self.error is not None:
-            raise LLMError(self.error)
-        return super().chat(**kwargs)
 
 
 @pytest.mark.parametrize(

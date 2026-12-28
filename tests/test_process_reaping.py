@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 
+import psutil
 import pytest
 
 from alysis_code.config import AppConfig, ConfigError, set_config_value
@@ -21,6 +23,7 @@ from alysis_code.process_reaping import (
     TrackedProcessGroup,
     _pgid_is_signalable,
     _process_reaping_enabled,
+    ask_tracked_groups_to_stop,
     process_group_exists,
     process_groups_supported,
     reap_process_group,
@@ -186,31 +189,64 @@ def test_completed_command_leaves_nothing_tracked(tmp_path: Path) -> None:
 
 
 @posix_only
-def test_timed_out_command_stays_tracked_then_is_reaped(tmp_path: Path) -> None:
-    # The sklearn-14710 shape: the shell is killed by the timeout, its child
-    # survives. The group must remain tracked so finalization can reap it.
+@pytest.mark.parametrize("wait", [" & wait", " & echo started"])
+def test_timed_out_command_ends_with_everything_it_started(tmp_path: Path, wait: str) -> None:
+    # The caller is told that the command was stopped. A server that a build tool or an
+    # ampersand started must not go on and keep its port: the shell alone is not the command.
     registry = ProcessGroupRegistry()
-    script = f"{sys.executable} -c 'import time; time.sleep(60)' & wait"
+    child = tmp_path / "child"
+    program = (
+        "import os, pathlib, time; "
+        f"pathlib.Path({str(child)!r}).write_text(str(os.getpid())); time.sleep(60)"
+    )
     with pytest.raises(subprocess.TimeoutExpired):
         run_in_tracked_process_group(
-            script,
+            f"{shlex.quote(sys.executable)} -c {shlex.quote(program)}{wait}",
             shell=True,
             cwd=str(tmp_path),
-            timeout=1,
+            timeout=3,
             registry=registry,
             origin="test",
         )
+    pid = int(child.read_text())
+    assert not psutil.pid_exists(pid) or psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
+    reap_tracked_groups(registry, grace_seconds=3.0)
 
-    live = registry.live()
-    assert len(live) == 1, "the orphaned worker's group was not tracked"
-    pgid = live[0].pgid
 
-    outcomes = reap_tracked_groups(registry, grace_seconds=3.0)
-    assert len(outcomes) == 1
-    assert outcomes[0].signal_used in {SIGNAL_TERM, SIGNAL_KILL}
-    assert outcomes[0].pgid == pgid
-    assert not process_group_exists(pgid)
-    assert registry.live() == ()
+@posix_only
+def test_every_group_hears_the_stop_before_any_is_waited_for(tmp_path: Path) -> None:
+    registry = ProcessGroupRegistry()
+    told = [tmp_path / name for name in ("first", "second")]
+    program = tmp_path / "slow.py"
+    program.write_text(
+        "import pathlib, signal, sys, time\n"
+        "note = pathlib.Path(sys.argv[1])\n"
+        "signal.signal(signal.SIGTERM, lambda *_: note.write_text('told'))\n"
+        "note.write_text('ready')\n"
+        "while True: time.sleep(0.05)\n",
+        encoding="utf-8",
+    )
+    for note in told:
+        run_in_tracked_process_group(
+            f"{shlex.quote(sys.executable)} {program} {note} >/dev/null 2>&1 &",
+            shell=True,
+            cwd=str(tmp_path),
+            timeout=30,
+            registry=registry,
+            origin="test",
+        )
+    try:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and not all(note.exists() for note in told):
+            time.sleep(0.02)
+        started = time.monotonic()
+        ask_tracked_groups_to_stop(registry)
+        assert time.monotonic() - started < 1
+        while time.monotonic() < deadline and not all(n.read_text() == "told" for n in told):
+            time.sleep(0.02)
+        assert [note.read_text() for note in told] == ["told", "told"]
+    finally:
+        reap_tracked_groups(registry, grace_seconds=0.1)
 
 
 @posix_only

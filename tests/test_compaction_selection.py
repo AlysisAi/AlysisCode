@@ -21,10 +21,12 @@ from test_conversation_compaction import (
 )
 
 from alysis_code.agent.llm_calls import TOOL_CONTEXT_MESSAGE_KEY
+from alysis_code.agent.prompt_context import DESKTOP_CONTEXT_PREFIXES
 from alysis_code.agent.steering import build_steer_messages
 from alysis_code.agent_loop import AgentSession, create_session
 from alysis_code.compaction.conversation_compactor import PINS_MARKER, USER_MESSAGE_PIN_KIND
 from alysis_code.compaction.spans import HOST_CONTEXT_KEYS
+from alysis_code.request_estimation import estimate_request_tokens
 
 # The same four kinds of message. The first three state a rule the work must
 # keep; only the English one contains the words the old scoring looked for.
@@ -348,12 +350,14 @@ def test_an_overflow_removes_the_turns_activity_before_its_request(tmp_path: Pat
     assert _pins(compacted) == []
 
 
-def test_the_request_itself_goes_only_when_an_overflow_leaves_nothing_else(tmp_path: Path) -> None:
+def test_the_request_itself_is_cut_only_when_an_overflow_leaves_nothing_else(
+    tmp_path: Path,
+) -> None:
     session = _session(tmp_path, "overflow-last-resort", recent_user_turns_to_keep=8)
     try:
         compactor = session.conversation_compactor
         assert compactor is not None
-        request = RULE_GR + PADDING
+        request = f"{RULE_GR} " + " ".join(f"γραμμή{number}" for number in range(700))
         session.messages.append({"role": "user", "content": request})
         _, changed_normally = compactor.compact_now(
             messages=session.messages,
@@ -366,12 +370,51 @@ def test_the_request_itself_goes_only_when_an_overflow_leaves_nothing_else(tmp_p
             tool_list=session.tool_list,
             main_model=session.client.model,
         )
+        archived = _first_chunk(session)
     finally:
         session.close()
     assert changed_normally is False
     assert changed_on_overflow is True
-    assert not any(m.get("content") == request for m in compacted)
-    assert [pin["text"][: len(RULE_GR)] for pin in _pins(compacted)] == [RULE_GR]
+    kept = compacted[-1]["content"]
+    assert kept.startswith(RULE_GR) and len(kept) < len(request)
+    assert json.dumps(request, ensure_ascii=False) in archived
+    assert _pins(compacted) == []
+
+
+@pytest.mark.parametrize("profile", ["chat", "execution"])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_a_request_too_long_for_the_model_keeps_its_start_and_its_end(
+    tmp_path: Path, profile: str, wrapped: bool
+) -> None:
+    """People write what they want before or after what they paste."""
+    session = _session(tmp_path, "long-request", profile=profile, recent_user_turns_to_keep=8)
+    paste = " ".join(f"γραμμή{number}" for number in range(20_000))
+    typed = f"{RULE_GR}\n{paste}\nΠοια γραμμή είναι λάθος;"
+    head = (
+        f"{DESKTOP_CONTEXT_PREFIXES[0]}\nGuidance of the app.\n\nUser message:\n" if wrapped else ""
+    )
+    try:
+        compactor = session.conversation_compactor
+        assert compactor is not None
+        session.messages.append({"role": "user", "content": head + typed})
+        sizes = [estimate_request_tokens(session.messages, session.tool_list)]
+        for _ in range(3):  # the service goes on refusing: its limit is not known
+            session.messages, changed = compactor.compact_for_overflow(
+                messages=session.messages,
+                tool_list=session.tool_list,
+                main_model=session.client.model,
+            )
+            assert changed
+            sizes.append(estimate_request_tokens(session.messages, session.tool_list))
+        request = session.messages[-1]["content"]
+        archived = _first_chunk(session)
+    finally:
+        session.close()
+    assert sizes == sorted(sizes, reverse=True) and sizes[-1] < sizes[0] / 3
+    assert request.startswith(head + RULE_GR)
+    assert request.endswith("Ποια γραμμή είναι λάθος;")
+    assert "history/chunk_0003.jsonl" in request
+    assert "γραμμή10000 " in archived
 
 
 def test_an_earlier_request_goes_before_the_running_turns_context(tmp_path: Path) -> None:

@@ -13,13 +13,13 @@ from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
-from io import BufferedRandom
 from pathlib import Path
 from typing import Any, Literal
 
-from .approval_scope import SUPPORTED_APPROVAL_SCOPES, ApprovalSessionScope
+from .approval_scope import SUPPORTED_APPROVAL_SCOPES
 from .atomic_io import atomic_write_json
 from .branding import canonical_user_config_dir, env_get
+from .file_lock import acquire_file_lock, release_file_lock
 
 PERMISSION_POLICY_SCHEMA_VERSION = 1
 _MAX_RULES = 1_000
@@ -39,12 +39,6 @@ def default_permission_policy_path() -> Path:
     override = env_get("ALYSIS_CONFIG_DIR")
     root = Path(override).expanduser() if override else canonical_user_config_dir()
     return root / "permission_policy.json"
-
-
-if os.name == "nt":  # pragma: no cover - exercised on Windows
-    import msvcrt
-else:  # pragma: no cover - exercised on POSIX
-    import fcntl
 
 
 class PolicyEffect(str, Enum):
@@ -469,20 +463,6 @@ class InMemorySessionGrantAdapter:
             self._grants.append(grant)
             return grant
 
-    def grant_approval_scope(
-        self,
-        approval_scope: ApprovalSessionScope,
-        *,
-        kind: str | None = None,
-        source: str = "session",
-    ) -> SessionPermissionGrant:
-        if not approval_scope.supported or approval_scope.scope is None:
-            raise PermissionPolicyValidationError("Approval session scope is not safe to grant.")
-        resolved_kind = kind or str(
-            approval_scope.scope.get("kind") or approval_scope.scope.get("safe_kind") or ""
-        )
-        return self.grant(kind=resolved_kind, scope=approval_scope.scope, source=source)
-
     def list_grants(self) -> tuple[SessionPermissionGrant, ...]:
         with self._lock:
             return tuple(self._grants)
@@ -559,7 +539,7 @@ def _load_policy_from_path(path: Path) -> PermissionPolicy:
     if not path.exists():
         return PermissionPolicy()
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
         return _policy_from_payload(raw)
     except PermissionPolicyCorruptError:
         raise
@@ -579,31 +559,11 @@ def _locked_policy_state(path: Path):
     lock_path = path.with_name(f"{path.name}.lock")
     with _POLICY_STORE_LOCK:
         with lock_path.open("a+b") as handle:
-            _acquire_file_lock(handle)
+            acquire_file_lock(handle)
             try:
                 yield
             finally:
-                _release_file_lock(handle)
-
-
-def _acquire_file_lock(handle: BufferedRandom) -> None:
-    if os.name == "nt":  # pragma: no cover - exercised on Windows
-        handle.seek(0, os.SEEK_END)
-        if handle.tell() == 0:
-            handle.write(b"\0")
-            handle.flush()
-        handle.seek(0)
-        msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-        return
-    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-
-
-def _release_file_lock(handle: BufferedRandom) -> None:
-    if os.name == "nt":  # pragma: no cover - exercised on Windows
-        handle.seek(0)
-        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        return
-    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                release_file_lock(handle)
 
 
 def _policy_from_payload(raw: Any) -> PermissionPolicy:

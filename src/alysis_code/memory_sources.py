@@ -12,6 +12,8 @@ import hashlib
 import json
 import time
 
+from .taken_out_files import without_files_taken_out
+
 ANNOTATION_KEY = "_memory_source_observation"
 HISTORICAL_ANNOTATION_KEY = "_memory_source_reads"
 EVENT_PREFIX = "memory_source:"
@@ -219,7 +221,7 @@ def _local_index(session):
         state = {"cursor": 0, "sources": {}, "receipts": {}}
         session._memory_source_state = state
     events, state["cursor"] = session.store.events_since(state["cursor"])
-    for event in events:
+    for event in without_files_taken_out(events):
         kind = event.get("type", "")
         if kind in {"conversation_cleared", "subagent_history_rollover_armed"}:
             state["sources"].clear()

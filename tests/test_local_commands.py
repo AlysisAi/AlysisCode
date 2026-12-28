@@ -82,11 +82,11 @@ def test_an_empty_folder_of_an_owls_session_says_nothing_of_its_own_files(tmp_pa
     # An owl read "no top-level files found" and told its person that it had no files, though
     # they were on its own computer.
     summary = _repo_summary_of(tmp_path, local_commands=False)
-    assert "no top-level files" not in summary
+    assert "nothing found" not in summary
     assert "this session's own folder is empty" in summary
     assert "files on a computer of your own" in summary
     assert _repo_summary_of(tmp_path, local_commands=True) == (
-        "Repo summary: (no top-level files found)\n"
+        "Repo summary: (nothing found at the top level)\n"
     )
     # What is in the folder is still listed.
     (tmp_path / "ημερολόγιο.csv").write_text("a,b\n", encoding="utf-8")

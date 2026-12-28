@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from PIL import Image
 
+from alysis_code.bots.cloud_desktop import RESCUE_WORKSPACE
 from alysis_code.bots.compute import CommandReceipt, ComputerRef, ComputerStatus
 from alysis_code.bots.private_input import PrivateInput
 
@@ -35,6 +36,7 @@ class Guest:
     scope = "test-scope"
 
     def __init__(self):
+        self.rescued: list[str] = []  # owls whose files the host packed itself
         self.allocations = {}
         self.workspaces = {}
         self.created = []
@@ -96,6 +98,12 @@ class Guest:
         return {"path": path, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
 
     def run(self, ref, argv, *, timeout):
+        if argv[3] == RESCUE_WORKSPACE:
+            # The host's own packing of the disk, which needs no dispatcher.
+            self.rescued.append(ref.identity.bot_id)
+            files = {k: v.decode() for k, v in sorted(self.workspaces[ref.resource_id].items())}
+            staged = self._stage(ref, json.dumps(files).encode(), "export")
+            return CommandReceipt(0, json.dumps(staged), "")
         mode, session = argv[4], argv[5]
         if mode == "start":
             return CommandReceipt(
@@ -119,8 +127,11 @@ class Guest:
             if words[0] in {"cp", "rm"}:
                 # The host's own copies for handing a file over: cp -- SOURCE TARGET, rm -f -- NAME.
                 names = shlex.split(command)[2 if words[0] == "cp" else 3 :]
-                if words[0] == "cp" and names[0] not in workspace:
-                    result = {"exit_code": 1, "stdout": "", "stderr": "No such file"}
+                # A disk takes names of up to 255 bytes, however many letters that is.
+                too_long = any(len(part.encode()) > 255 for part in names[-1].split("/"))
+                if words[0] == "cp" and (names[0] not in workspace or too_long):
+                    error = "File name too long" if too_long else "No such file"
+                    result = {"exit_code": 1, "stdout": "", "stderr": error}
                     reply = {"id": request["id"], "session": session, "result": result}
                     return CommandReceipt(0, json.dumps(reply), "")
                 if words[0] == "cp":

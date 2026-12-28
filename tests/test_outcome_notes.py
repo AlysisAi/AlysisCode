@@ -10,6 +10,7 @@ import pytest
 from alysis_code.ide.health import capabilities_payload
 from alysis_code.llm.types import LLMResponse, ToolCall
 from alysis_code.run_outcome import (
+    CHECK_NOTES,
     OUTCOME_NOTES,
     TaskOutcome,
     outcome_note_payload,
@@ -70,6 +71,48 @@ def test_a_note_that_names_what_is_open_replaces_the_general_one() -> None:
     assert [n["note"] for n in outcome_note_payload({**record, "not_shown": [" "]})] == [
         "unconfirmed"
     ]
+
+
+def test_a_note_that_names_the_unrun_tests_replaces_the_general_one() -> None:
+    record = {
+        "outcome": TaskOutcome.COMPLETED_UNVERIFIED,
+        "problems": ["blast_radius_unverified"],
+    }
+    beside = [{"note": "nearby_tests_not_run", "count": 2}]
+    assert [n["note"] for n in outcome_note_payload(record)] == ["unconfirmed"]
+    assert outcome_note_payload(record, beside=beside) == []
+    assert task_outcome_notice(record, beside=beside) == ""
+    untested = {
+        **record,
+        "problems": ["verification_not_attempted", "blast_radius_unverified"],
+        "change_untested": True,
+    }
+    assert [n["note"] for n in outcome_note_payload(untested)] == ["change_untested"]
+    assert [n["note"] for n in outcome_note_payload(untested, beside=beside)] == ["change_untested"]
+    del untested["change_untested"]
+    assert outcome_note_payload(untested, beside=beside) == []
+    # Another note doesn't say it, and another open problem isn't said by it.
+    passed = [{"note": "nearby_tests_passed", "count": 2}]
+    assert outcome_note_payload(record, beside=passed) == [{"note": "unconfirmed"}]
+    more = {**record, "problems": ["blast_radius_unverified", "acceptance_criteria_unverified"]}
+    assert outcome_note_payload(more, beside=beside) == [{"note": "unconfirmed"}]
+    failed = {**record, "problems": ["blast_radius_unverified", "verification_failed"]}
+    assert [n["note"] for n in outcome_note_payload(failed, beside=beside)] == ["checks_failed"]
+
+
+def test_an_owls_reply_carries_no_english_line_about_what_only_its_request_implies() -> None:
+    record = {
+        "outcome": TaskOutcome.COMPLETED_UNVERIFIED,
+        "problems": ["acceptance_criteria_unverified"],
+    }
+    for passing in (0, 2):
+        for extra in ({}, {"not_shown": ["=SUM(B2:B5)", "報告.pdf"]}):
+            shown = {**record, **extra, "observed_passing_checks": passing}
+            assert task_outcome_notice(shown)
+            assert task_outcome_notice(shown, owl=True) == ""
+    failed = {**record, "problems": ["verification_failed"], "not_shown": ["報告.pdf"]}
+    assert "failed" in task_outcome_notice(failed, owl=True)
+    assert "報告" not in task_outcome_notice(failed, owl=True)
 
 
 def test_a_host_gets_every_note_the_reply_would_have_carried() -> None:
@@ -159,5 +202,38 @@ def test_names_that_are_not_names_are_refused(engines, value) -> None:  # noqa: 
 
 def test_the_engine_says_which_notes_it_knows() -> None:
     feature = capabilities_payload()["features"]["outcome_notes"]
-    assert feature["notes"] == list(OUTCOME_NOTES)
+    assert feature["notes"] == [*OUTCOME_NOTES, *CHECK_NOTES]
     assert feature["opt_in"] == "session.create.outcome_notes"
+
+
+@pytest.mark.parametrize("named", [["no_files_changed"], list(OUTCOME_NOTES), None])
+@pytest.mark.parametrize("tried", [True, False], ids=["a-step-failed", "no-file-step"])
+def test_a_reply_after_file_steps_that_changed_nothing_says_so(
+    engines,  # noqa: F811
+    named,
+    tried,
+) -> None:
+    model = _Model(REPLY)
+
+    def edit_first(**_kwargs):
+        if len(model.requests) > 1 or not tried:
+            return None
+        edit = {"path": "λίστα.txt", "old_string": "ψωμί", "new_string": "γάλα"}
+        return LLMResponse(content="", tool_calls=[ToolCall("e", "fs_edit", edit)], raw={})
+
+    model.during = edit_first
+    engine = engines(model)
+    engine.create(yes=True, **({} if named is None else {"outcome_notes": named}))
+    engine.settled(engine.send("Γράψε γάλα αντί για ψωμί στο λίστα.txt"))
+    log = next(engine.logs.rglob("*.jsonl")).read_text(encoding="utf-8")
+    saved = [json.loads(line) for line in log.splitlines()]
+    final = [line["payload"] for line in saved if line["type"] == "final"][-1]
+    by_host = [
+        note for note in final.get("outcome_notes", []) if note["note"] == "no_files_changed"
+    ]
+    assert by_host == (
+        [{"note": "no_files_changed", "count": 0}]
+        if tried and named == ["no_files_changed"]
+        else []
+    )
+    assert final["content"].count("No files were changed.") == (1 if tried and not by_host else 0)

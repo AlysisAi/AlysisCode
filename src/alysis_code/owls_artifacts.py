@@ -13,22 +13,29 @@ import re
 import stat
 import tempfile
 import unicodedata
+import zipfile
+from collections import Counter
 from collections.abc import Callable, Iterable
 from contextlib import closing
+from copy import copy
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from datetime import time as dt_time
-from itertools import islice
+from itertools import groupby, islice
 from pathlib import Path, PureWindowsPath
-from unicodedata import category
+from typing import NamedTuple, TextIO
 from uuid import uuid4
 
+from .atomic_io import replace_file
 from .bots.owl_data import payment_numbers
+from .calendar_files import ready_to_open, unfolded
 from .cancellation import CooperativeCancellationError
-from .ide.protocol import redact_secrets
+from .ide.protocol import _env_secret_values, secret_text_redactor
+from .markdown_text import LINE_BREAK, with_bare_links, with_cjk_emphasis, with_line_breaks
 from .private_text import holds_private_text
 
 MAX_BYTES = 25 * 1024 * 1024
+_WIDEST_COLUMN = 60
 MAX_SHEETS = 12
 MAX_ROWS = 20
 MAX_COLS = 8
@@ -37,6 +44,9 @@ MAX_PREVIEW_JSON = 60_000
 MAX_CHARTS = 20
 MAX_CHART_POINTS = 1000
 _NAME = re.compile(r'[^<>:"/\\|?*\x00-\x1f\x7f]{1,140}')
+# "+49 30 1234", "-12,50 €" or a lone dash: nothing a spreadsheet could run, and an address book or
+# a shop takes an apostrophe before it as part of the number.
+_HARMLESS_SIGN = re.compile(r"-+|[+-][\d\s().,%€$£¥₺₽₹]*")
 _CREDENTIAL_HEADER = re.compile(
     r"(?i)\b(?:passwords?|passcodes?|api[ _-]?keys?|access[ _-]?tokens?|"
     r"credit[ _-]?card|card[ _-]?(?:number|no\.?))\b"
@@ -47,6 +57,10 @@ _CREDENTIAL_VALUE = re.compile(
 _TEXT_FORMATS = {
     ".txt": ("file", "text/plain"),
     ".md": ("doc", "text/markdown"),
+    # An event, a contact or subtitles, which calendar, address-book and video apps open.
+    ".ics": ("file", "text/calendar"),
+    ".vcf": ("file", "text/vcard"),
+    ".srt": ("file", "application/x-subrip"),
     ".py": ("code", "text/x-python"),
     ".js": ("code", "text/javascript"),
     ".ts": ("code", "text/plain"),
@@ -55,6 +69,7 @@ _TEXT_FORMATS = {
     ".css": ("code", "text/css"),
     ".html": ("code", "text/html"),
     ".xml": ("code", "application/xml"),
+    ".svg": ("code", "image/svg+xml"),
     **dict.fromkeys(
         (
             ".c",
@@ -84,17 +99,33 @@ class OutputVerificationError(OutputError):
     """The staged file couldn't be reopened and checked, including the rewrite."""
 
 
-def safe_content(value: str, *, program: bool = False) -> str:
-    """What a person reads can speak of a password or share a link. A program sets values in ways
+def content_check(*, program: bool = False) -> Callable[[str], str]:
+    """Refuse private details in the many texts of one file. The secrets to look for are read
+    once: reading them for each cell takes most of the time a long table needs.
+
+    What a person reads can speak of a password or share a link. A program sets values in ways
     that don't read as a sentence, so nothing in one may look like a password."""
-    private = (
-        redact_secrets(value) != value or _CREDENTIAL_VALUE.search(value)
-        if program
-        else holds_private_text(value)
-    )
-    if private or any(payment_numbers(value, include_repeated=True)):
-        raise OutputError("The file contains private credentials or payment details.")
-    return value
+    if program:
+        redact = secret_text_redactor()
+
+        def private(value: str) -> bool:
+            return redact(value) != value or bool(_CREDENTIAL_VALUE.search(value))
+    else:
+        secrets = _env_secret_values()
+
+        def private(value: str) -> bool:
+            return holds_private_text(value, secrets=secrets)
+
+    def check(value: str) -> str:
+        if private(value) or any(payment_numbers(value, include_repeated=True)):
+            raise OutputError("The file contains private credentials or payment details.")
+        return value
+
+    return check
+
+
+def safe_content(value: str, *, program: bool = False) -> str:
+    return content_check(program=program)(value)
 
 
 def safe_columns(headings: list[str]) -> None:
@@ -103,10 +134,11 @@ def safe_columns(headings: list[str]) -> None:
 
 
 def safe_name(name: object) -> str:
+    if isinstance(name, str) and (len(name) > 140 or len(name.encode("utf-8", "replace")) > 180):
+        raise OutputError("That file name is too long. Choose a shorter one.")
     if (
         not isinstance(name, str)
         or not _NAME.fullmatch(name)
-        or len(name.encode("utf-8", errors="replace")) > 180
         or name.endswith((".", " "))
         or name.startswith(".")
         or PureWindowsPath(name).is_reserved()
@@ -124,11 +156,134 @@ def numbered_name(name: str, index: int) -> str:
     return stem + tail
 
 
-def _currency_symbol(number_format: str) -> str | None:
-    match = re.fullmatch(r'#,##0\.00 "([^"]{1,8})"', number_format)
-    if match and all(char.isalpha() or category(char) == "Sc" for char in match[1]):
-        return match[1]
-    return None
+def _date_parts(number_format: str) -> tuple[str, list[str]] | None:
+    """The separator and the parts of a format such as dd.mm.yyyy or m/d/yy."""
+    match = re.fullmatch(r"([dmy]+)([-./])([dmy]+)\2([dmy]+)", number_format)
+    parts = [match[1], match[3], match[4]] if match else []
+    if not match or sorted(part[0] for part in parts) != ["d", "m", "y"]:
+        return None
+    known = {"d", "dd", "m", "mm", "yy", "yyyy"}
+    return (match[2], parts) if known.issuperset(parts) else None
+
+
+def _written_date(value: object, number_format: str) -> date:
+    """A date written as ISO or the way its own format shows it."""
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        separator, parts = _date_parts(number_format)
+        codes = {"d": "%d", "m": "%m", "yy": "%y", "yyyy": "%Y"}
+        pattern = separator.join(codes.get(part) or codes[part[0]] for part in parts)
+        return datetime.strptime(value, pattern).date()
+
+
+def _shown_date(day: date, number_format: str) -> str:
+    if number_format == "mm-dd-yy":  # Excel's own code for the short date of each PC's language.
+        number_format = ""
+    separator, parts = _date_parts(number_format) or ("-", ["yyyy", "mm", "dd"])
+    number = {"d": day.day, "m": day.month, "y": day.year}
+    return separator.join(
+        f"{day.year % 100:02}" if part == "yy" else f"{number[part[0]]:0{len(part)}}"
+        for part in parts
+    )
+
+
+def _sheet_format(number_format: object) -> str | None:
+    """The format as the file saves it, or None for one it can't hold. A unit or a currency may
+    stand without its quotes, or the way Excel and LibreOffice write it (\\ and [$€-407])."""
+    from .office.charts import NUMBER_FORMAT
+
+    if not isinstance(number_format, str):
+        return None
+    if number_format in ("General", "@"):
+        return "General"
+    if _date_parts(number_format.lower()):
+        return number_format.lower()
+    plain = re.sub(r"\[\$([^\]\-]+)(?:-[0-9A-Fa-f]+)?\]", r'"\1"', number_format)
+    plain = re.sub(r"\\(.)", r'"\1"', plain)
+    if not re.search(r"[\[\]\\;@*_?]", re.sub(r'"[^"]*"', "", plain)):
+        plain = re.sub(
+            r'("[^"]*")|([^\s\d#.,%$+\-()/:"]+)',
+            lambda part: part[1] or f'"{part[2]}"',
+            plain,
+        )
+    return plain if NUMBER_FORMAT.fullmatch(plain) or _PADDED.fullmatch(plain) else None
+
+
+def _cell_formats(formats: object, rows: list) -> list[list[str]]:
+    """Each column's formats from the second row down. A format is for a heading's whole column, or
+    for the cells a range such as C8 or B2:B9 names, which win."""
+    from openpyxl.utils import range_boundaries
+
+    columns = [["General"] * (len(rows) - 1) for _ in rows[0]]
+    if not isinstance(formats, dict):
+        raise OutputError("Give formats as an object of headings and their formats.")
+    for key, asked in sorted(formats.items(), key=lambda item: item[0] not in rows[0]):
+        number_format = _sheet_format(asked)
+        if number_format is None:
+            raise OutputError(
+                f"{key!r} can't have the format {asked!r}. Use General, 0 or #,##0 with optional "
+                'decimals, % and a unit or currency in quotes (0.0%, #,##0.00 "€", 0 "km"), 0000 '
+                "for codes with leading zeros, or a date such as yyyy-mm-dd or dd.mm.yyyy."
+            )
+        if key in rows[0]:
+            chosen = [
+                column for heading, column in zip(rows[0], columns, strict=True) if heading == key
+            ]
+            top, bottom = 2, len(rows)
+        else:
+            try:
+                left, top, right, bottom = range_boundaries(key if ":" in key else f"{key}:{key}")
+            except (TypeError, ValueError):
+                left = 0
+            if not left or right > len(rows[0]) or (bottom or 1) > len(rows):
+                raise OutputError(
+                    f"{key!r} is neither a heading nor cells of this sheet. Give each format by "
+                    "its column's exact heading, or by cells that differ from it, such as "
+                    + json.dumps({str(rows[0][-1]): "#,##0.00", "B9": "0"}, ensure_ascii=False)
+                    + "."
+                )
+            chosen = columns[left - 1 : right]
+            top, bottom = max(top or 2, 2), bottom or len(rows)
+        for column in chosen:
+            column[top - 2 : bottom - 1] = [number_format] * max(0, bottom - top + 1)
+    return columns
+
+
+def _formats_read(headings: list, seen: list[tuple[int, int, str, object]]) -> dict[str, str]:
+    """What _cell_formats takes to give a saved sheet's cells the formats they have."""
+    from openpyxl.utils import get_column_letter
+
+    formats: dict[str, str] = {}
+    differing: dict[str, str] = {}
+    for column, heading in enumerate(headings):
+        runs: list[list] = []
+        counts: Counter[str] = Counter()
+        for at, row, number_format, value in seen:
+            if at != column or value is None or _is_label(value):
+                continue
+            # Text with digits in it is no number or date, whatever its cell's format.
+            is_text = isinstance(value, str) and not value.startswith("=")
+            number_format = "General" if is_text else _sheet_format(number_format) or "General"
+            counts[number_format] += 1
+            if runs and runs[-1][0] == number_format:
+                runs[-1][2] = row
+            else:
+                runs.append([number_format, row, row])
+        usual = counts.most_common(1)[0][0] if counts else "General"
+        if usual != "General":
+            formats[str(heading)] = usual
+        letter = get_column_letter(column + 1)
+        for number_format, first, last in runs:
+            if number_format != usual:
+                cells = f"{letter}{first}" + (f":{letter}{last}" if last != first else "")
+                differing[cells] = number_format
+    return formats | differing if len(differing) <= 40 else formats
+
+
+def _is_label(value: object) -> bool:
+    """Words in a column of dates or numbers, such as the name of a total's row."""
+    return isinstance(value, str) and not any(char.isdigit() for char in value)
 
 
 def _display_cell(value: object, number_format: str = "") -> str:
@@ -136,18 +291,20 @@ def _display_cell(value: object, number_format: str = "") -> str:
         return ""
     if isinstance(value, datetime):
         return (
-            value.date().isoformat()
+            _shown_date(value, number_format)
             if value == datetime.combine(value.date(), datetime.min.time())
             else value.isoformat()
         )
+    if isinstance(value, date):
+        return _shown_date(value, number_format)
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        from .office.charts import format_number
+        from .office.charts import NUMBER_FORMAT, format_number
 
-        if number_format in {"0", "0.00", "0%", "#,##0", "#,##0.00"}:
+        if NUMBER_FORMAT.fullmatch(number_format):
             return format_number(value, number_format)
-        currency = _currency_symbol(number_format)
-        if currency:
-            return f"{value:,.2f} {currency}"
+        if _PADDED.fullmatch(number_format):
+            digits = format_number(abs(value), "0")
+            return f"{'-' if value < 0 else ''}{digits.zfill(len(number_format))}"
     return str(value)[:MAX_PREVIEW_CELL]
 
 
@@ -173,6 +330,68 @@ def _table_preview(sheets: list[dict]) -> dict:
         limit //= 2
 
 
+@dataclass(frozen=True)
+class _Formula:
+    """A cell Excel calculates, as the file stores it, with its result where it can be told."""
+
+    text: str
+    result: object = None
+
+    def shown(self) -> object:
+        return self.text if self.result is None else self.result
+
+
+def _formula(value: dict, check: Callable[[str], str]) -> _Formula:
+    from .office import request_spelling, sheets
+
+    text = value.get("formula")
+    if set(value) != {"formula"} or not isinstance(text, str):
+        raise OutputError('Give a calculated cell as {"formula": "=SUM(B2:B9)"}.')
+    text = request_spelling.formula(text)
+    check(text)
+    try:
+        return _Formula(sheets._stored_formula(sheets._formula(text.strip())))
+    except ValueError as exc:
+        raise OutputError(f"{text[:80]} can't be saved as a formula: {exc}") from None
+
+
+def _only_calculates(formula: str) -> bool:
+    """Whether a formula works something out from cells, with functions that reach nothing else."""
+    from openpyxl.formula import Tokenizer
+
+    from .office.preserved_cells import _SAFE_FUNCTIONS
+
+    tokens = Tokenizer(formula).items
+    functions = [t.value[:-1].upper() for t in tokens if t.type == "FUNC" and t.subtype == "OPEN"]
+    return (
+        any(t.subtype == "RANGE" for t in tokens)
+        and bool(functions or any(t.type == "OPERATOR-INFIX" for t in tokens))
+        and _SAFE_FUNCTIONS.issuperset(functions)
+    )
+
+
+def _sheet_text(value: str) -> str | _Formula:
+    """Text as the cell keeps it. A sum written as text is a formula. For any other formula it has
+    to be said which of the two is meant, as the text may come from someone else's file."""
+    from .office import sheets
+
+    if value.startswith("'="):
+        return value[1:]
+    if value.startswith("="):
+        try:
+            sheets._formula(value)
+        except ValueError:
+            return value
+        if _only_calculates(value):
+            return _Formula(sheets._stored_formula(value))
+        shown = json.dumps({"formula": value[:80]}, ensure_ascii=False)
+        raise OutputError(
+            f"For a cell that Excel calculates, pass {shown} in place of the text. To show the "
+            "formula itself as text, start the text with an apostrophe: '="
+        )
+    return value
+
+
 def _rows(raw: object, *, spreadsheet: bool, checkpoint: Callable[[], None]) -> list[list]:
     if not isinstance(raw, list) or not raw or len(raw) > 100_001:
         raise OutputError("Provide a header and up to 100,000 data rows.")
@@ -180,6 +399,7 @@ def _rows(raw: object, *, spreadsheet: bool, checkpoint: Callable[[], None]) -> 
     if not 0 < width <= 256:
         raise OutputError("Provide between 1 and 256 columns.")
     prepared = []
+    check = content_check()
     for index, row in enumerate(raw):
         if index % 512 == 0:
             checkpoint()
@@ -188,15 +408,21 @@ def _rows(raw: object, *, spreadsheet: bool, checkpoint: Callable[[], None]) -> 
         cells = []
         for value in row:
             if isinstance(value, str):
-                safe_content(value)
+                check(value)
                 if len(value) > 32_767 or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", value):
                     raise OutputError("A cell contains unsupported text.")
-                if not spreadsheet and value.lstrip().startswith(("=", "+", "-", "@")):
+                if spreadsheet:
+                    value = _sheet_text(value) if index else value
+                elif value.lstrip().startswith(
+                    ("=", "+", "-", "@")
+                ) and not _HARMLESS_SIGN.fullmatch(value.strip()):
                     value = "'" + value
+            elif spreadsheet and index and isinstance(value, dict):
+                value = _formula(value, check)
             elif type(value) is int or type(value) is float:
                 if not math.isfinite(value) or abs(value) >= 1e15:
                     raise OutputError("A number exceeds the spreadsheet's supported precision.")
-                safe_content(str(value))
+                check(str(value))
             elif value is not None and type(value) is not bool:
                 raise OutputError("Use text, numbers, booleans or blanks in cells.")
             cells.append(value)
@@ -207,9 +433,12 @@ def _rows(raw: object, *, spreadsheet: bool, checkpoint: Callable[[], None]) -> 
     return prepared
 
 
-_SHEET_FIELDS = ("name", "rows", "formats", "charts")
-_SHEET_FORMATS = frozenset({"General", "0", "0.00", "0%", "#,##0", "#,##0.00", "yyyy-mm-dd"})
+_SHEET_FIELDS = ("name", "rows", "formats", "charts", "results")
+#: Codes such as 0042, kept as numbers with their leading zeros.
+_PADDED = re.compile(r"0{2,15}")
 _CHART_ROWS = 18
+_CHART_CM = (16, 8.5)
+_EMPTY_COLUMN = 64  # pixels, Excel's own width
 
 
 def _given(value: object) -> bool:
@@ -217,12 +446,74 @@ def _given(value: object) -> bool:
     return value is not None and value is not False and value not in ("", [], {})
 
 
-def _only_fields(item: dict, allowed: Iterable[str], where: str, takes: str) -> None:
-    """Refuse fields this file can't hold, so nothing asked for is dropped quietly."""
+def _only_fields(
+    item: dict,
+    allowed: Iterable[str],
+    where: str,
+    takes: str,
+    misplaced: Iterable[str] = (),
+    place: str = "",
+) -> None:
+    """Refuse fields this file can't hold, so nothing asked for is dropped quietly. One that only
+    stands in the wrong place is told its place: "can't use" would say that such a file has no
+    number formats at all."""
     extra = sorted(key for key, value in item.items() if key not in allowed and _given(value))
+    if wrong := [key for key in extra if key in misplaced]:
+        raise OutputError(f"Give {' and '.join(wrong)} {place}")
     if extra:
         names = ", ".join(str(key)[:40] for key in extra[:5])
         raise OutputError(f"{where} can't use {names}. {takes}")
+
+
+#: What a sheet takes, and models also give beside the sheets.
+_IN_A_SHEET = ("rows", "rows_from", "formats", "column_formulas", "charts")
+
+
+def in_their_sheets(spec: dict) -> dict:
+    """The request with fields given beside the sheets put where they belong, as far as that is
+    beyond doubt: with one sheet, or a format whose heading a sheet has."""
+    sheets = spec.get("sheets")
+    beside = {field: spec[field] for field in _IN_A_SHEET if _given(spec.get(field))}
+    if (
+        not beside
+        or not isinstance(sheets, list)
+        or not sheets
+        or not all(isinstance(sheet, dict) for sheet in sheets)
+    ):
+        return spec
+    sheets = [dict(sheet) for sheet in sheets]
+    formats = beside.pop("formats", None)
+    left = {}
+    if len(sheets) == 1:
+        for field, value in beside.items():
+            if _given(sheets[0].get(field)):
+                left[field] = value
+            else:
+                sheets[0][field] = value
+    else:
+        left = beside
+    # The headings of a sheet that takes its rows from a file are not known yet.
+    if isinstance(formats, dict) and (
+        len(sheets) == 1 or not any(_given(sheet.get("rows_from")) for sheet in sheets)
+    ):
+        placed = set()
+        for sheet in sheets:
+            headings = _headings(sheet)
+            own = sheet.get("formats") or {}
+            mine = {k: v for k, v in formats.items() if len(sheets) == 1 or k in headings}
+            if mine and isinstance(own, dict):
+                sheet["formats"] = {**mine, **own}
+                placed.update(mine)
+        formats = {key: value for key, value in formats.items() if key not in placed}
+    if formats:
+        left["formats"] = formats
+    kept = {key: value for key, value in spec.items() if key not in _IN_A_SHEET}
+    return {**kept, **left, "sheets": sheets}
+
+
+def _headings(sheet: dict) -> list:
+    rows = sheet.get("rows")
+    return rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], list) else []
 
 
 @dataclass(frozen=True)
@@ -300,8 +591,8 @@ def _chart_cells(cell_range, home: str, sheets: dict, where: str, what: str) -> 
             if row == 1:
                 cells.append((row, column, headers[column - 1], "General"))
             else:
-                fmt, values = columns[column - 1]
-                cells.append((row, column, values[row - 2], fmt))
+                formats, values = columns[column - 1]
+                cells.append((row, column, values[row - 2], formats[row - 2]))
     if len(cells) > MAX_CHART_POINTS:
         raise OutputError(
             f"{where}: {what} {cell_range.text} has more than {MAX_CHART_POINTS} cells; group "
@@ -501,7 +792,7 @@ def _add_chart(book, plan: _ChartPlan) -> None:
             chart.y_axis.numFmt = NumFmt(formatCode=spec.number_format, sourceLinked=False)
     if not spec.legend:
         chart.legend = None
-    chart.width, chart.height = 16, 8.5
+    chart.width, chart.height = _CHART_CM
     book[plan.sheet].add_chart(chart, plan.anchor)
 
 
@@ -540,11 +831,137 @@ def _check_charts(data: bytes, plans: list[_ChartPlan]) -> None:
                 raise OutputError("A saved chart didn't match what was asked for.")
 
 
+def _calculate(prepared: list) -> bool:
+    """Give each formula its result, and refuse one that needs a sheet the workbook doesn't have."""
+    from .office import sheets
+    from .office.formula_results import FormulaResults, misplaced_reference
+
+    formulas = [
+        (name, row, column, values)
+        for name, _, columns, _ in prepared
+        for column, (_, values) in enumerate(columns, 1)
+        for row, value in enumerate(values, 2)
+        if isinstance(value, _Formula)
+    ]
+    if not formulas:
+        return False
+    names = [name for name, *_ in prepared]
+    last_cells = {name.casefold(): (count, len(headers)) for name, headers, _, count in prepared}
+    for name, row, column, values in formulas:
+        text = values[row - 2].text
+        try:
+            text = sheets._formula_sheets(text, names)
+        except ValueError as exc:
+            raise OutputError(str(exc)) from None
+        values[row - 2] = _Formula(text)
+        if wrong := misplaced_reference(text, (name, row, column), last_cells):
+            raise OutputError(
+                f"{text[:80]} in row {row} of {name!r} points at the wrong cell: {wrong}. "
+                "The headers are row 1 and the first line after them is row 2."
+            )
+    tables = {name.casefold(): (headers, columns) for name, headers, columns, _ in prepared}
+
+    def read(sheet: str, row: int, column: int) -> object:
+        headers, columns = tables[sheet]
+        if column > len(headers):
+            return None
+        if row == 1:
+            return headers[column - 1]
+        values = columns[column - 1][1] if columns else ()
+        value = values[row - 2] if row - 2 < len(values) else None
+        return (value.text,) if isinstance(value, _Formula) else value
+
+    results = FormulaResults(read)
+    found = [results.of(name, row, column) for name, row, column, _ in formulas]
+    for (name, row, column, values), result in zip(formulas, found, strict=True):
+        if result is None and results.divides_by_zero(name, row, column):
+            text = values[row - 2].text
+            inside = text[1:] if len(text) <= 80 else "the formula"
+            raise OutputError(
+                f"{text[:80]} in row {row} of {name!r} would show #DIV/0!, because it divides by "
+                "zero or by an empty cell. If the cells are the right ones, give it what to show "
+                f'instead: =IFERROR({inside}, ""), and the same for the others in its column.'
+            )
+        values[row - 2] = _Formula(values[row - 2].text, result)
+    return True
+
+
+def _shown_values(prepared: list) -> list:
+    """The sheets with each formula as its result, for a chart that plots it."""
+    return [
+        (
+            name,
+            headers,
+            [
+                (formats, [v.result if isinstance(v, _Formula) else v for v in values])
+                for formats, values in columns
+            ],
+            count,
+        )
+        for name, headers, columns, count in prepared
+    ]
+
+
+def _save_results(path: Path, prepared: list) -> None:
+    """Save each formula's result beside it, as Excel does, for whatever shows the file without
+    calculating it."""
+    from lxml import etree
+    from openpyxl.utils import get_column_letter
+
+    from .office import calculation
+
+    original = path.read_bytes()
+    with zipfile.ZipFile(io.BytesIO(original)) as archive:
+        parts = calculation._worksheets(archive)
+    changed = {}
+    for name, _, columns, _ in prepared:
+        results = {
+            f"{get_column_letter(column)}{row}": value.result
+            for column, (_, values) in enumerate(columns, 1)
+            for row, value in enumerate(values, 2)
+            if isinstance(value, _Formula) and value.result is not None
+        }
+        if not results:
+            continue
+        part, tree = parts[name]
+        for cell in tree.iter(f"{{{calculation.NS}}}c"):
+            if cell.get("r") not in results:
+                continue
+            calculation.save_result(cell, results[cell.get("r")])
+        changed[part] = etree.tostring(tree, xml_declaration=True, encoding="UTF-8")
+    if changed:
+        calculation._write_parts(original, changed, path)
+
+
+def _print_on_one_width(sheet, anchors: list[str]) -> None:
+    """Print the header on every page and the columns side by side, with the charts that start at
+    ``anchors``, unless they would shrink to under half their size."""
+    from openpyxl.utils.cell import column_index_from_string, coordinate_from_string
+
+    from .office.sheets import EXCEL_DIGIT, PAPERS, PRINTABLE
+
+    sheet.page_setup.paperSize = PAPERS["A4"]
+    sheet.print_title_rows = "1:1"
+    columns = [column.width * EXCEL_DIGIT + 5 for column in sheet.column_dimensions.values()]
+    width = sum(columns)
+    for anchor in anchors:
+        before = column_index_from_string(coordinate_from_string(anchor)[0]) - 1
+        empty = max(0, before - len(columns)) * _EMPTY_COLUMN
+        width = max(width, sum(columns[:before]) + empty + _CHART_CM[0] / 2.54 * 96)
+    if PRINTABLE["portrait"][0] < width <= 2 * PRINTABLE["landscape"][0]:
+        # A little smaller, a list stays upright, with more rows to a page.
+        upright = width * 0.75 <= PRINTABLE["portrait"][0]
+        sheet.page_setup.orientation = "portrait" if upright else "landscape"
+        sheet.sheet_properties.pageSetUpPr.fitToPage = True
+        sheet.page_setup.fitToWidth, sheet.page_setup.fitToHeight = 1, 0
+
+
 def _workbook(
     spec: dict, checkpoint: Callable[[], None]
 ) -> tuple[Callable[[Path], None], Callable[[Path], dict]]:
     from openpyxl import Workbook, load_workbook
-    from openpyxl.styles import Font
+    from openpyxl.styles import Alignment
+    from openpyxl.styles.fonts import DEFAULT_FONT
     from openpyxl.utils import get_column_letter
 
     sheets = spec.get("sheets")
@@ -558,7 +975,12 @@ def _workbook(
         if not isinstance(sheet, dict):
             raise OutputError("Provide a name and rows for each sheet.")
         _only_fields(
-            sheet, _SHEET_FIELDS, "A sheet", "Each sheet takes name, rows, formats and charts."
+            sheet,
+            _SHEET_FIELDS,
+            "A sheet",
+            "Each sheet takes name, rows, formats and charts.",
+            ("column_formulas",),
+            "only with rows_from. Beside typed rows, write each formula as a cell of its row.",
         )
         name = sheet.get("name")
         if (
@@ -572,69 +994,111 @@ def _workbook(
         safe_content(name)
         names.add(name.casefold())
         rows = _rows(sheet.get("rows"), spreadsheet=True, checkpoint=checkpoint)
-        formats = sheet.get("formats", {})
-        if not isinstance(formats, dict) or set(formats) - set(rows[0]):
-            raise OutputError("Match each column format to a column heading.")
+        formats = _cell_formats(sheet.get("formats") or {}, rows)
         converted = []
-        for header, column in (
-            zip(rows[0], zip(*rows[1:], strict=True), strict=True) if len(rows) > 1 else []
+        for header, column_formats, column in (
+            zip(rows[0], formats, zip(*rows[1:], strict=True), strict=True) if len(rows) > 1 else []
         ):
-            fmt = formats.get(header, "General")
-            if not isinstance(fmt, str) or not (fmt in _SHEET_FORMATS or _currency_symbol(fmt)):
-                raise OutputError("Choose a number, currency or ISO date format.")
             values = list(column)
-            if fmt == "yyyy-mm-dd":
-                try:
-                    values = [
-                        None if value is None else date.fromisoformat(value) for value in values
-                    ]
-                except (ValueError, TypeError) as exc:
-                    raise OutputError("Date cells must contain ISO dates.") from exc
-            elif fmt != "General" and any(
-                value is not None and type(value) not in (int, float) for value in values
-            ):
-                raise OutputError("Use numbers for formatted numeric columns.")
-            converted.append((fmt, values))
+            for index, (fmt, value) in enumerate(zip(column_formats, values, strict=True)):
+                if (
+                    fmt == "General"
+                    or value is None
+                    or isinstance(value, _Formula)
+                    or _is_label(value)
+                ):
+                    continue
+                if _date_parts(fmt):
+                    try:
+                        values[index] = _written_date(value, fmt)
+                    except (ValueError, TypeError) as exc:
+                        raise OutputError(
+                            f"Column {header!r} has the format {fmt}, and {value!r} is not such "
+                            "a date. Write its dates like 2026-12-31."
+                        ) from exc
+                elif type(value) not in (int, float):
+                    raise OutputError(
+                        f"Column {header!r} has the format {fmt}, and {value!r} is not a "
+                        "number. Write numbers as numbers, without a sign or unit."
+                    )
+            converted.append((column_formats, values))
         prepared.append((name, rows[0], converted, len(rows)))
         pending.extend(_sheet_charts(sheet.get("charts"), name, len(pending)))
-    plans = _plan_charts(pending, prepared)
+    calculated = _calculate(prepared)
+    plans = _plan_charts(pending, _shown_values(prepared) if calculated else prepared)
 
     def write(path: Path) -> None:
         book = Workbook()
         book.remove(book.active)
+        book.security = None  # An empty protection would keep Work from changing the layout.
+        heading = copy(DEFAULT_FONT)
+        heading.bold = True
+        # Beside a text of several lines, a row's other cells start where the text does.
+        on_top = Alignment(vertical="top")
+        in_lines = Alignment(vertical="top", wrap_text=True)
         try:
             for name, headers, columns, count in prepared:
                 sheet = book.create_sheet(name)
                 sheet.freeze_panes = "A2"
+                wrapped = set()
                 for col, header in enumerate(headers, 1):
                     cell = sheet.cell(1, col, header)
                     cell.data_type = "s"
-                    cell.font = Font(bold=True)
+                    cell.font = heading
                     width = len(header)
                     if count > 1:
-                        fmt, values = columns[col - 1]
-                        for index, value in enumerate(values, 2):
+                        _, values = columns[col - 1]
+                        shown = [v.result if isinstance(v, _Formula) else v for v in values]
+                        if {type(value) for value in shown if value not in (None, "")} in (
+                            {int},
+                            {float},
+                            {int, float},
+                        ):
+                            cell.alignment = Alignment(horizontal="right")
+                        for index, (fmt, value) in enumerate(
+                            zip(*columns[col - 1], strict=True), 2
+                        ):
                             if index % 512 == 0:
                                 checkpoint()
                             cell = sheet.cell(index, col)
+                            if isinstance(value, _Formula):
+                                cell.value = value.text
+                                cell.number_format = fmt
+                                width = max(width, len(_display_cell(value.shown(), fmt)))
+                                continue
                             cell.value = "" if value is None else value
                             if value is None or isinstance(value, str):
                                 cell.data_type = "s"
                             cell.number_format = fmt
-                            width = max(width, len(_display_cell(value, fmt)))
+                            lines = _display_cell(value, fmt).splitlines() or [""]
+                            length = max(map(len, lines))
+                            if isinstance(value, str) and (
+                                length > _WIDEST_COLUMN or len(lines) > 1
+                            ):
+                                cell.alignment = in_lines
+                                wrapped.add(index)
+                            width = max(width, length)
                     sheet.column_dimensions[get_column_letter(col)].width = min(
-                        60, max(10, width + 2)
+                        _WIDEST_COLUMN, max(10, width + 2)
                     )
+                for row in wrapped:
+                    for cell in sheet[row]:
+                        cell.alignment = in_lines if cell.alignment.wrap_text else on_top
+                _print_on_one_width(sheet, [p.anchor for p in plans if p.sheet == name])
             for plan in plans:
                 checkpoint()
                 _add_chart(book, plan)
+            if calculated:
+                # The saved results are for previews: the person's program works them out itself.
+                book.calculation.fullCalcOnLoad = True
             book.save(path)
         finally:
             book.close()
+        if calculated:
+            _save_results(path, prepared)
 
     def verify(path: Path) -> dict:
-        # This writer stores values only. A formula, even with a matching
-        # cached result, would change the file when it opens.
+        # A formula stands only where one was asked for.
         book = load_workbook(path, read_only=False, data_only=False, keep_links=False)
         try:
             if book.sheetnames != [sheet[0] for sheet in prepared]:
@@ -650,12 +1114,20 @@ def _workbook(
                     or not all(cell.font.bold for cell in sheet[1])
                 ):
                     raise OutputError("The workbook's rows, columns or headers didn't match.")
-                for column, (fmt, values) in enumerate(columns, 1):
-                    for row, expected in enumerate(values, 2):
+                for column, saved in enumerate(columns, 1):
+                    for row, (fmt, expected) in enumerate(zip(*saved, strict=True), 2):
                         if row % 512 == 0:
                             checkpoint()
                         cell = sheet.cell(row, column)
                         actual = cell.value
+                        if isinstance(expected, _Formula):
+                            if (
+                                cell.data_type != "f"
+                                or actual != expected.text
+                                or cell.number_format != fmt
+                            ):
+                                raise OutputError("A saved formula didn't match.")
+                            continue
                         if isinstance(expected, date) and isinstance(actual, datetime):
                             expected = datetime.combine(expected, datetime.min.time())
                         if actual is None and expected == "":
@@ -669,7 +1141,15 @@ def _workbook(
                         if not matches or cell.data_type in {"f", "e"} or cell.number_format != fmt:
                             raise OutputError("A saved workbook cell didn't match.")
                 preview_rows = [
-                    [_display_cell(cell.value, cell.number_format) for cell in row]
+                    [
+                        _display_cell(
+                            columns[cell.column - 1][1][cell.row - 2].shown()
+                            if cell.data_type == "f"
+                            else cell.value,
+                            cell.number_format,
+                        )
+                        for cell in row
+                    ]
                     for row in sheet.iter_rows(
                         min_row=1,
                         max_row=min(count, MAX_ROWS + 1),
@@ -685,22 +1165,54 @@ def _workbook(
     return write, verify
 
 
+def _read_csv(source: TextIO) -> dict:
+    """The rows of a CSV saved here, with decimalComma when it was saved with that."""
+
+    def rows(delimiter: str) -> list[list[str]]:
+        source.seek(0)
+        return list(islice(csv.reader(source, delimiter=delimiter), 100_001))
+
+    # Every row saved here is as wide as the headings, so a wrong separator shows.
+    def width(table: list[list[str]]) -> int:
+        widths = {len(row) for row in table}
+        return widths.pop() if len(widths) == 1 else 0
+
+    plain = rows(",")
+    if width(plain) < 2:
+        split = rows(";")
+        if width(split) > 1:
+            return {"rows": split, "decimalComma": True}
+    return {"rows": plain}
+
+
 def _csv_file(
     spec: dict, stem: str, checkpoint: Callable[[], None]
 ) -> tuple[Callable[[Path], None], Callable[[Path], dict]]:
     cells = _rows(spec.get("rows"), spreadsheet=False, checkpoint=checkpoint)
-    rows = [["" if cell is None else str(cell) for cell in row] for row in cells]
+    comma = spec.get("decimalComma", False)
+    if type(comma) is not bool:
+        raise OutputError("decimalComma is true or false.")
+    # A spreadsheet program set to write 1,5 splits a CSV at semicolons, and takes 1.5 for text
+    # or a date.
+    delimiter = ";" if comma else ","
+
+    def shown(cell: object) -> str:
+        if cell is None:
+            return ""
+        return str(cell).replace(".", ",") if comma and type(cell) is float else str(cell)
+
+    rows = [[shown(cell) for cell in row] for row in cells]
 
     def write(path: Path) -> None:
         with path.open("w", newline="", encoding="utf-8-sig") as file:
-            writer = csv.writer(file)
+            writer = csv.writer(file, delimiter=delimiter)
             for start in range(0, len(rows), 512):
                 checkpoint()
                 writer.writerows(rows[start : start + 512])
 
     def verify(path: Path) -> dict:
         with path.open(newline="", encoding="utf-8-sig") as file:
-            if list(csv.reader(file, strict=True)) != rows:
+            if list(csv.reader(file, delimiter=delimiter, strict=True)) != rows:
                 raise OutputError("The saved CSV rows didn't match.")
         preview = [
             [cell[:MAX_PREVIEW_CELL] for cell in row[:MAX_COLS]] for row in rows[: MAX_ROWS + 1]
@@ -723,6 +1235,10 @@ def _text_content(spec: dict, *, program: bool = False) -> str:
     return safe_content(text, program=program)
 
 
+_SVG_ROOT = "{http://www.w3.org/2000/svg}svg"
+_BLOCK_FILES = {".ics": "VCALENDAR", ".vcf": "VCARD"}
+
+
 def _text_file(spec: dict, suffix: str) -> tuple[Callable[[Path], None], Callable[[Path], dict]]:
     text = _text_content(spec, program=output_format(suffix)[0] == "code")
     if suffix == ".json":
@@ -734,6 +1250,26 @@ def _text_file(spec: dict, suffix: str) -> tuple[Callable[[Path], None], Callabl
             json.loads(text, parse_constant=reject_nonfinite)
         except json.JSONDecodeError as exc:
             raise OutputError("Provide valid JSON without surrounding formatting.") from exc
+    if suffix in (".svg", ".xml"):
+        from lxml import etree
+
+        try:
+            root = etree.fromstring(
+                text.strip().encode("utf-8"),
+                etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False),
+            )
+        except etree.XMLSyntaxError as exc:
+            raise OutputError(f"Programs couldn't open this file: {exc}") from None
+        if suffix == ".svg" and root.tag != _SVG_ROOT:
+            raise OutputError(
+                'A drawing starts with <svg xmlns="http://www.w3.org/2000/svg">. Without that '
+                "address programs show nothing."
+            )
+    if outermost := _BLOCK_FILES.get(suffix):
+        try:
+            text = ready_to_open(text, outermost)
+        except ValueError as exc:
+            raise OutputError(f"{exc} Other programs couldn't open the file as it is.") from None
 
     def write(path: Path) -> None:
         path.write_bytes(text.encode("utf-8"))
@@ -741,7 +1277,7 @@ def _text_file(spec: dict, suffix: str) -> tuple[Callable[[Path], None], Callabl
     def verify(path: Path) -> dict:
         if path.read_bytes().decode("utf-8") != text:
             raise OutputError("The saved text didn't match.")
-        return _plain_preview(text.splitlines())
+        return _plain_preview(unfolded(text) if outermost else text.splitlines())
 
     return write, verify
 
@@ -797,54 +1333,187 @@ def _image(source: bytes, suffix: str) -> tuple[Callable[[Path], None], Callable
     return write, verify
 
 
+class _WordRun(NamedTuple):
+    """Words of a paragraph that look the same, and the address they open, if any."""
+
+    text: str
+    bold: bool = False
+    italic: bool = False
+    url: str = ""
+
+
 @dataclass(frozen=True)
 class _WordLine:
-    runs: list[tuple[str, bool]]
+    """One paragraph: its runs and its style, or a rule across the page."""
+
+    runs: list[_WordRun]
     style: str = "Normal"
+    rule: bool = False
 
     @property
     def text(self) -> str:
-        return "".join(value for value, _ in self.runs)
+        return "".join(run.text for run in self.runs)
+
+
+def _inside_a_word(text: str, start: int, end: int) -> bool:
+    """Whether text[start:end] touches a letter or digit, as the sign in 5*3*2 does.
+
+    Scripts written without spaces have no such boundary, so their characters don't count.
+    """
+    around = text[start - 1 : start] if start else ""
+    around += text[end : end + 1]
+    return any(c.isalnum() and unicodedata.east_asian_width(c) not in "WF" for c in around)
+
+
+def _keep_link_source(parser) -> None:
+    """Have each link's tokens keep, in ``meta["source"]``, the signs written before and after it."""
+    from markdown_it.rules_inline import autolink, link
+
+    def keeping(rule):
+        def wrapped(state, silent: bool) -> bool:
+            start, known = state.pos, len(state.tokens)
+            if not rule(state, silent):
+                return False
+            if not silent:
+                begin = next(t for t in state.tokens[known:] if t.type == "link_open")
+                begin.meta["source"] = state.src[start]
+                end = state.pos - 1
+                if rule is link:
+                    end = state.md.helpers.parseLinkLabel(state, start, True)
+                state.tokens[-1].meta["source"] = state.src[end : state.pos]
+            return True
+
+        return wrapped
+
+    parser.inline.ruler.at("link", keeping(link))
+    parser.inline.ruler.at("autolink", keeping(autolink))
 
 
 def _word_line(parser, text: str, *, header: bool = False, style: str = "Normal") -> _WordLine:
-    literal = _WordLine([(text, header)] if text else [], style)
-    if "**" not in text and "__" not in text:
+    from .office.source_links import source_url
+
+    # A line that is only a break is an empty line.
+    plain = (
+        "" if LINE_BREAK.fullmatch(text) else text if "`" in text else LINE_BREAK.sub("\n", text)
+    )
+    literal = _WordLine([_WordRun(plain, header)] if plain else [], style)
+    if not plain:
         return literal
-    # Only interpret strong spans when the parser can account for the entire source
-    # verbatim. Keep escapes, links, code and other unsupported markup literal.
-    runs = []
-    source = []
-    depth = 0
+    if not any(sign in text for sign in ("*", "_", "](", "<", "://", "www.")):
+        return literal
+    # Only interpret links and strong and emphasized spans when the parser can account for the
+    # entire source verbatim. Keep escapes, code and other unsupported markup literal.
+    pieces: list[tuple[str, str]] = []
+    opened: list[tuple[int, int]] = []
+    urls: dict[int, str] = {}
+    position = 0
     for token in parser.parseInline(text)[0].children:
-        if token.type in ("strong_open", "strong_close"):
-            depth += token.nesting
-            source.append(token.markup)
-        elif token.type in ("text", "code_inline"):
+        value = token.markup
+        if token.type == "text":
             value = token.content
-            if token.type == "code_inline":
-                value = token.markup + value + token.markup
-            source.append(value)
-            if value:
-                runs.append((value, header or depth > 0))
-        else:
+        elif token.type == "code_inline":
+            value = token.markup + token.content + token.markup
+        elif token.type == "hardbreak" and LINE_BREAK.fullmatch(token.markup):
+            value = token.markup
+        elif token.type in ("link_open", "link_close"):
+            value = token.meta.get("source", "")
+            if token.type == "link_open":
+                url = source_url(token.attrGet("href"))
+                if url is None:  # Nothing a reader could open.
+                    return literal
+                urls[len(pieces)] = url
+            elif pieces[-1][0] == "link_open":  # No words to click: it would vanish.
+                return literal
+        elif token.type not in ("strong_open", "strong_close", "em_open", "em_close"):
             return literal
-    if "".join(source) != text:
+        end = position + len(value)
+        pieces.append((token.type, value))
+        if token.type == "em_open":
+            opened.append((len(pieces) - 1, position))
+        elif token.type == "em_close":
+            first, start = opened.pop()
+            if _inside_a_word(text, start, end):
+                pieces[first] = pieces[-1] = ("text", value)
+        position = end
+    if "".join(value for _, value in pieces) != text:
         return literal
+    runs = []
+    strong = emphasis = 0
+    url = ""
+    for index, (kind, value) in enumerate(pieces):
+        if kind in ("link_open", "link_close"):
+            url = urls.get(index, "")
+        elif kind in ("strong_open", "strong_close"):
+            strong += 1 if kind == "strong_open" else -1
+        elif kind in ("em_open", "em_close"):
+            emphasis += 1 if kind == "em_open" else -1
+        elif value:
+            value = "\n" if kind == "hardbreak" else value
+            runs.append(_WordRun(value, header or strong > 0, emphasis > 0, url))
     line = _WordLine(runs, style)
     safe_content(line.text)
     return line
 
 
-def _word_blocks(text: str) -> list[_WordLine | list[list[_WordLine]]]:
-    """Style top-level headings, simple strong spans and rectangular pipe tables."""
+_HTML_TAG = re.compile(r"<(/?)([a-z][a-z0-9]*)(?:\s[^<>]*)?/?>", re.IGNORECASE)
+_HTML_LAYOUT = frozenset(
+    "a b big blockquote center div em font h1 h2 h3 h4 h5 h6 i li mark ol p pre s small span "
+    "strong sub sup table td th tr u ul".split()
+)
+_HTML_ALONE = frozenset(("hr", "img"))
+
+
+def _refuse_html(text: str) -> None:
+    """HTML in a Word or PDF text would be printed as it is written, so say what to use.
+
+    A placeholder such as <name> is not HTML, and a tag inside code is there to be read.
+    """
     from markdown_it import MarkdownIt
+
+    tags = []
+    for token in MarkdownIt("commonmark", {"html": True}).enable("table").parse(text):
+        for item in (token, *(token.children or ())):
+            if item.type in ("html_block", "html_inline"):
+                tags += _HTML_TAG.findall(item.content)
+    names = [(closing, name.lower()) for closing, name in tags]
+    closed = {name for closing, name in names if closing}
+    found = [
+        name
+        for closing, name in names
+        if not closing and (name in _HTML_ALONE or (name in _HTML_LAYOUT and name in closed))
+    ]
+    if found:
+        listed = ", ".join(f"<{name}>" for name in list(dict.fromkeys(found))[:5])
+        raise OutputError(
+            f"The text has HTML tags ({listed}), which this file would show as they are written. "
+            "Use Markdown: # to ###### for headings (# is the largest), **bold**, *italic*, - for "
+            "a list. Font size, color and alignment go "
+            "in style. To show a tag to the reader, put it in backticks."
+        )
+
+
+_BULLET = re.compile(r"[ \t]*[-+*][ \t]+(\S.*)")
+_NUMBER = re.compile(r"(?:\s*\d{1,9}[.)][ \t]+)?")
+
+
+def _word_parser():
+    from markdown_it import MarkdownIt
+
+    parser = MarkdownIt("commonmark", {"html": False}).enable("table")
+    with_line_breaks(with_bare_links(with_cjk_emphasis(parser)))
+    _keep_link_source(parser)
+    return parser
+
+
+def _word_blocks(text: str) -> list[_WordLine | list[list[_WordLine]]]:
+    """Style top-level headings, bullets, rules, strong and emphasized spans and pipe tables."""
     from markdown_it.rules_block.table import escapedSplit
 
+    from .documents.__main__ import TASK_BOX, task_sign
     from .office.word import MAX_PARAGRAPHS, table_width
 
     lines = text.splitlines()
-    parser = MarkdownIt("commonmark", {"html": False}).enable("table")
+    parser = _word_parser()
 
     def cells(line: str) -> list[str]:
         values = escapedSplit(line.strip())
@@ -857,19 +1526,48 @@ def _word_blocks(text: str) -> list[_WordLine | list[list[_WordLine]]]:
     blocks = []
     cursor = cell_count = 0
     tokens = parser.parse("\n".join(lines))
+    bullets: dict[int, str] = {}
+    depth = 0
+    for token in tokens:
+        if token.type in ("bullet_list_open", "ordered_list_open"):
+            depth += 1
+        elif token.type in ("bullet_list_close", "ordered_list_close"):
+            depth -= 1
+        elif token.type == "list_item_open" and token.markup in ("-", "+", "*"):
+            # Word's own bullet styles go three levels deep.
+            style = "List Bullet" if depth == 1 else f"List Bullet {min(depth, 3)}"
+            bullets.setdefault(token.map[0], style)
+
+    def written(start: int, end: int):
+        for number in range(start, end):
+            item = _BULLET.fullmatch(lines[number]) if number in bullets else None
+            if item:
+                line = (
+                    TASK_BOX.sub(task_sign, item[1], count=1)
+                    if TASK_BOX.match(item[1])
+                    else item[1]
+                )
+                yield _word_line(parser, line, style=bullets[number])
+            else:
+                yield _word_line(parser, lines[number])
+
     for index, token in enumerate(tokens):
         if not token.map:
             continue
         heading = token.type == "heading_open" and token.markup.startswith("#")
         code = token.type in ("code_block", "fence")
         table_start = token.type == "table_open"
-        if not code and (token.level or not (heading or table_start)):
+        rule = token.type == "hr"
+        if not code and (token.level or not (heading or table_start or rule)):
             continue
         start, end = token.map
-        blocks.extend(_word_line(parser, line) for line in lines[cursor:start])
+        blocks.extend(written(cursor, start))
         cursor = end
+        if rule:
+            blocks.append(_WordLine([], rule=True))
+            continue
         if code:
-            blocks.extend(_WordLine([(line, False)] if line else []) for line in lines[start:end])
+            blocks.extend(_WordLine([_WordRun(line)] if line else []) for line in lines[start:end])
             continue
         if heading:
             style = f"Heading {len(token.markup)}"
@@ -898,58 +1596,204 @@ def _word_blocks(text: str) -> list[_WordLine | list[list[_WordLine]]]:
         safe_columns([cell.text for cell in table[0]])
         blocks.append(table)
         cursor = stop
-    blocks.extend(_word_line(parser, line) for line in lines[cursor:])
+    blocks.extend(written(cursor, len(lines)))
     return blocks
+
+
+# What a document's style can set, for which of its headings: title is every # heading.
+_STYLE_LEVELS = {"title": (1,), "headings": (2, 3, 4, 5, 6), "body": ()}
+_STYLE_SETTINGS = ("size", "color", "align")
+_COLOR = re.compile(r"#[0-9a-fA-F]{6}")
+
+
+def _in_the_style(spec: dict) -> dict:
+    """The request with the looks of its parts, given beside the style, put into it."""
+    style = spec.get("style") or {}
+    beside = {
+        part: spec[part]
+        for part in _STYLE_LEVELS
+        if isinstance(spec.get(part), dict) and spec[part]
+    }
+    if not beside or not isinstance(style, dict) or any(style.get(part) for part in beside):
+        return spec
+    kept = {key: value for key, value in spec.items() if key not in beside}
+    return {**kept, "style": {**style, **beside}}
+
+
+def _document_style(style: object) -> dict[str, dict]:
+    """The checked font size (points), color (#RRGGBB) and alignment of a document's parts."""
+    if not _given(style):
+        return {}
+    if not isinstance(style, dict):
+        raise OutputError("style takes title, headings and body, each with size, color and align.")
+    _only_fields(style, _STYLE_LEVELS, "style", "It takes title, headings and body.")
+    checked = {}
+    for part, look in style.items():
+        if not _given(look):
+            continue
+        where = f"style.{part}"
+        if not isinstance(look, dict):
+            raise OutputError(f"{where} takes size, color and align.")
+        _only_fields(look, _STYLE_SETTINGS, where, "It takes size, color and align.")
+        look = {key: value for key, value in look.items() if _given(value)}
+        size = look.get("size", 11)
+        if isinstance(size, bool) or not isinstance(size, int | float) or not 6 <= size <= 72:
+            raise OutputError(f"{where}: size is a number of points from 6 to 72.")
+        color = look.get("color", "#000000")
+        if not isinstance(color, str) or not _COLOR.fullmatch(color):
+            raise OutputError(f"{where}: color is written as #RRGGBB, such as #C00000.")
+        if look.get("align", "center") not in ("center", "justify"):
+            raise OutputError(f"{where}: align is center or justify. Leave it out for the usual.")
+        if look:
+            checked[part] = look
+    return checked
+
+
+def _word_styles(doc, part: str) -> list:
+    return [doc.styles[f"Heading {n}"] for n in _STYLE_LEVELS[part]] or [doc.styles["Normal"]]
+
+
+def _set_word_style(doc, style: dict[str, dict]) -> None:
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.shared import Pt, RGBColor
+
+    if "align" in style.get("body", {}):
+        # Word's headings follow the text's alignment unless they have their own.
+        for part in ("title", "headings"):
+            for target in _word_styles(doc, part):
+                target.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    for part, look in style.items():
+        for target in _word_styles(doc, part):
+            if "size" in look:
+                target.font.size = Pt(look["size"])
+                # Right-to-left text takes its size from a setting of its own.
+                properties = target.element.get_or_add_rPr()
+                for old in properties.findall(qn("w:szCs")):
+                    properties.remove(old)
+                complex_size = OxmlElement("w:szCs")
+                complex_size.set(qn("w:val"), str(round(look["size"] * 2)))
+                properties.find(qn("w:sz")).addnext(complex_size)
+            if "color" in look:
+                target.font.color.rgb = RGBColor.from_string(look["color"][1:].upper())
+            if "align" in look:
+                target.paragraph_format.alignment = WD_ALIGN_PARAGRAPH[look["align"].upper()]
+
+
+def _word_runs(paragraph) -> list[_WordRun]:
+    """The words of a saved paragraph, with those that are links."""
+    runs = []
+    for item in paragraph.iter_inner_content():
+        url = getattr(item, "url", "")
+        for run in getattr(item, "runs", (item,)):
+            if run.text:
+                runs.append(_WordRun(run.text, bool(run.bold), bool(run.italic), url))
+    return runs
+
+
+def _read_word_style(doc) -> dict[str, dict]:
+    """The style make_owl_file set, as it takes it: what differs from a new document."""
+    from docx import Document
+
+    def looks(target) -> dict:
+        size, color = target.font.size, target.font.color.rgb
+        align = target.paragraph_format.alignment
+        return {
+            "size": float(size.pt) if size else None,
+            "color": f"#{color}" if color else None,
+            "align": align.name.lower() if align is not None else None,
+        }
+
+    plain = Document()
+    found = {}
+    for part in _STYLE_LEVELS:
+        try:
+            now, usual = looks(_word_styles(doc, part)[0]), looks(_word_styles(plain, part)[0])
+        except KeyError:  # Another program's document can lack a style.
+            continue
+        look = {key: value for key, value in now.items() if value and value != usual[key]}
+        if look.get("align") not in (None, "center", "justify"):
+            del look["align"]
+        if look:
+            found[part] = look
+    return found
 
 
 def _document(spec: dict, suffix: str) -> tuple[Callable[[Path], None], Callable[[Path], dict]]:
     text = _text_content(spec)
+    _refuse_html(text)
+    style = _document_style(spec.get("style"))
     if suffix == ".docx":
         from docx import Document
+        from docx.shared import Pt
         from docx.table import Table
 
-        from .office.word import add_table, set_text_direction
+        from .office.word import (
+            add_rule,
+            add_table,
+            has_heading_row,
+            hide_bullet,
+            is_rule,
+            link_run,
+            set_text_direction,
+            use_a4,
+        )
 
         blocks = _word_blocks(text)
 
         def fill(paragraph, line: _WordLine) -> None:
-            for value, bold in line.runs:
-                run = paragraph.add_run(value)
-                if bold:
+            for words in line.runs:
+                run = paragraph.add_run(words.text)
+                if words.bold:
                     run.bold = True
+                if words.italic:
+                    run.italic = True
+                if words.url:
+                    link_run(paragraph, run, words.url)
 
         def write(path: Path) -> None:
             doc = Document()
+            use_a4(doc)
+            # Each written line is a paragraph, and the blank ones between them are the space: with
+            # the template's own on top, a letter is spread over twice the pages.
+            doc.styles["Normal"].paragraph_format.space_after = Pt(0)
+            _set_word_style(doc, style)
             for block in blocks:
-                if isinstance(block, _WordLine):
-                    fill(
-                        doc.add_paragraph(style=None if block.style == "Normal" else block.style),
-                        block,
+                if isinstance(block, _WordLine) and block.rule:
+                    add_rule(doc)
+                elif isinstance(block, _WordLine):
+                    paragraph = doc.add_paragraph(
+                        style=None if block.style == "Normal" else block.style
                     )
+                    fill(paragraph, block)
+                    if block.style.startswith("List Bullet") and block.text.startswith(("☐", "☑")):
+                        hide_bullet(paragraph)
                 else:
-                    table = add_table(doc, [[cell.text for cell in row] for row in block])
-                    for row, values in zip(table.rows, block, strict=True):
+                    # Markdown has no table without headings; empty ones mean that.
+                    heading = len(block) == 1 or any(cell.text for cell in block[0])
+                    rows = block if heading else block[1:]
+                    table = add_table(doc, [[cell.text for cell in row] for row in rows], heading)
+                    for row, values in zip(table.rows, rows, strict=True):
                         for cell, value in zip(row.cells, values, strict=True):
                             fill(cell.paragraphs[0], value)
             set_text_direction(doc)
             doc.save(path)
 
         def read(paragraph) -> _WordLine:
-            return _WordLine(
-                [(run.text, bool(run.bold)) for run in paragraph.runs if run.text],
-                paragraph.style.name,
-            )
+            return _WordLine(_word_runs(paragraph), paragraph.style.name, is_rule(paragraph))
 
         def verify(path: Path) -> dict:
             reopened = []
             for block in Document(path).iter_inner_content():
                 if isinstance(block, Table):
-                    reopened.append(
-                        [
-                            [read(c.paragraphs[0]) for c in row.cells if len(c.paragraphs) == 1]
-                            for row in block.rows
-                        ]
-                    )
+                    rows = [
+                        [read(c.paragraphs[0]) for c in row.cells if len(c.paragraphs) == 1]
+                        for row in block.rows
+                    ]
+                    if not has_heading_row(block):
+                        rows.insert(0, [_WordLine([]) for _ in rows[0]])
+                    reopened.append(rows)
                 else:
                     reopened.append(read(block))
             if reopened != blocks:
@@ -967,10 +1811,28 @@ def _document(spec: dict, suffix: str) -> tuple[Callable[[Path], None], Callable
 
         return write, verify
 
-    from .documents.__main__ import _make_pdf
+    from .documents.__main__ import (
+        PdfContentError,
+        ShapingError,
+        UnsupportedGlyphsError,
+        _make_pdf,
+    )
 
     def write(path: Path) -> None:
-        _make_pdf(text, path, path.stem)
+        try:
+            _make_pdf(text, path, path.stem, style=style)
+        except UnsupportedGlyphsError as exc:
+            raise OutputError(
+                f"The PDF fonts can't draw these characters: {' '.join(exc.characters)} "
+                "Write the PDF without them, or make a Word file, which keeps them."
+            ) from exc
+        except ShapingError as exc:
+            raise OutputError(
+                "A PDF can't show this text's script (Arabic, Hebrew, Hindi, Thai and similar) "
+                "correctly. Make a Word file, which does."
+            ) from exc
+        except PdfContentError as exc:
+            raise OutputError(f"{exc} Or make a Word file instead.") from exc
 
     def verify(path: Path) -> dict:
         import pypdfium2
@@ -1071,13 +1933,16 @@ def _earlier_output(root: Path, owl_id: str, *, name: object, path: object) -> t
     if match is None:
         recent = list(dict.fromkeys(item[1].name for item in outputs))[:15]
         listing = ", ".join(recent) if recent else "none yet"
-        raise OutputError(f"This owl has no saved file named {name}. Its recent files: {listing}.")
+        raise OutputError(
+            f"This owl has no saved file named {name}. Its recent files: {listing}. A file it "
+            "made another way, or got from the person, is in its working folder: open it there."
+        )
     return match
 
 
 def _cell_value(value: object, number_format: str) -> object:
     if isinstance(value, datetime):
-        if number_format == "yyyy-mm-dd" or value == datetime.combine(
+        if _date_parts(number_format) or value == datetime.combine(
             value.date(), datetime.min.time()
         ):
             return value.date().isoformat()
@@ -1091,8 +1956,21 @@ def _cell_value(value: object, number_format: str) -> object:
     return str(value)
 
 
+def _written_formula(value: object) -> str:
+    """A formula of a saved workbook that make_owl_file can write again, or nothing."""
+    from .office import sheets
+
+    if not isinstance(value, str):
+        return ""
+    try:
+        return sheets._formula(value)
+    except ValueError:
+        return ""
+
+
 def _read_workbook(data: bytes) -> tuple[dict, list[str]]:
     from openpyxl import load_workbook
+    from openpyxl.utils import get_column_letter
 
     from .office.charts import xlsx_charts
 
@@ -1117,12 +1995,10 @@ def _read_workbook(data: bytes) -> tuple[dict, list[str]]:
             while rows and all(cell.value in (None, "") for cell in rows[-1][:width]):
                 rows.pop()
             formulas = any(getattr(cell, "data_type", "") == "f" for row in rows for cell in row)
+            unread = False
             if formulas and values is None:
                 values = load_workbook(
                     io.BytesIO(data), read_only=True, data_only=True, keep_links=False
-                )
-                notes.append(
-                    "Formulas are read as their last calculated values; make_owl_file saves values."
                 )
             cached = (
                 [list(row) for row in values[sheet.title].iter_rows(max_col=256, max_row=len(rows))]
@@ -1130,6 +2006,7 @@ def _read_workbook(data: bytes) -> tuple[dict, list[str]]:
                 else None
             )
             table = []
+            results = {}
             for index, row in enumerate(rows):
                 cells = list(row[:width]) + [None] * (width - len(row[:width]))
                 line = []
@@ -1138,21 +2015,32 @@ def _read_workbook(data: bytes) -> tuple[dict, list[str]]:
                     value = getattr(cell, "value", None)
                     if cached is not None and getattr(cell, "data_type", "") == "f":
                         value = cached[index][column].value if column < len(cached[index]) else None
+                        if index and (written := _written_formula(cell.value)):
+                            # A formula that came to empty text was calculated all the same.
+                            empty = value is None and cached[index][column].data_type == "str"
+                            results[f"{get_column_letter(column + 1)}{index + 1}"] = (
+                                "" if empty else _cell_value(value, fmt)
+                            )
+                            formats_seen.append((column, index + 1, fmt, written))
+                            line.append({"formula": written})
+                            continue
+                        unread = True
+                    elif index and isinstance(value, str) and value.startswith("="):
+                        value = f"'{value}"
                     if index:
-                        formats_seen.append((column, fmt, value))
+                        formats_seen.append((column, index + 1, fmt, value))
                     line.append(_cell_value(value, fmt))
                 table.append(line)
-            formats = {}
-            headers = table[0] if table else []
-            for column, heading in enumerate(headers):
-                used = {
-                    fmt for col, fmt, value in formats_seen if col == column and value is not None
-                }
-                if len(used) == 1:
-                    (fmt,) = used
-                    if fmt != "General" and (fmt in _SHEET_FORMATS or _currency_symbol(fmt)):
-                        formats[str(heading)] = fmt
+            formats = _formats_read(table[0] if table else [], formats_seen)
             entry = {"name": sheet.title, "rows": table}
+            if results:
+                # What the formulas came to when the file was last calculated; not saved back.
+                entry["results"] = results
+            if unread:
+                notes.append(
+                    f"Some formulas of sheet {sheet.title!r} can't be kept by make_owl_file: they "
+                    "are read as their last calculated values and would be saved as values."
+                )
             if formats:
                 entry["formats"] = formats
             sheets.append(entry)
@@ -1199,26 +2087,61 @@ def _read_document(path: Path) -> str:
     from docx import Document
     from docx.table import Table
 
-    def runs(paragraph, *, header: bool = False) -> str:
+    from .office.word import has_heading_row, is_rule
+
+    parser = _word_parser()
+
+    def linked(runs) -> str:
         parts = []
-        for run in paragraph.runs:
-            if run.text:
-                parts.append(f"**{run.text}**" if run.bold and not header else run.text)
+        for url, words in groupby(runs, key=lambda run: run.url):
+            shown = "".join(run.text for run in words)
+            # An address with brackets or spaces would end the link early without the angle ones.
+            target = f"<{url}>" if re.search(r"[()\s]", url) else url
+            # An address written on its own is a link without any signs.
+            bare = not url or url in (shown, f"http://{shown}")
+            parts.append(shown if bare else f"[{shown}]({target})")
         return "".join(parts)
 
+    def marked(shown: str, sign: str) -> str:
+        """Signs only count right beside a word, so the space around it stays outside them."""
+        words = shown.strip()
+        return shown.replace(words, f"{sign}{words}{sign}", 1) if words and sign else shown
+
+    def runs(paragraph, *, header: bool = False) -> str:
+        found = _word_runs(paragraph)
+        shown = ""
+        for bold, part in groupby(found, key=lambda run: run.bold and not header):
+            inside = "".join(
+                marked(linked(words), "*" * italic)
+                for italic, words in groupby(part, key=lambda run: run.italic)
+            )
+            shown += marked(inside, "**" * bold)
+        plain = linked(found)
+        # Beside some signs a star is only a star: better without bold than with stars in the text.
+        read = _word_line(parser, shown.replace("\n", "<br>")).text if shown != plain else ""
+        return shown if read == "".join(run.text for run in found) else plain
+
     lines = []
+    # Bullets below a numbered line belong to it only from the end of its number on.
+    number = 0
+    first = None
     for block in Document(path).iter_inner_content():
         if isinstance(block, Table):
+            number = 0
+            heading = has_heading_row(block)
             rows = [
                 [
-                    "\n".join(runs(p, header=index == 0) for p in cell.paragraphs).replace(
-                        "|", "\\|"
-                    )
+                    # A line of its own would end the table where it is saved again.
+                    "\n".join(runs(p, header=heading and index == 0) for p in cell.paragraphs)
+                    .replace("|", "\\|")
+                    .replace("\n", "<br>")
                     for cell in row.cells
                 ]
                 for index, row in enumerate(block.rows)
             ]
             if rows:
+                if not heading:
+                    rows.insert(0, [""] * len(rows[0]))
                 lines.append("| " + " | ".join(rows[0]) + " |")
                 lines.append("|" + " --- |" * len(rows[0]))
                 lines.extend("| " + " | ".join(row) + " |" for row in rows[1:])
@@ -1227,8 +2150,22 @@ def _read_document(path: Path) -> str:
         level = re.fullmatch(r"Heading ([1-6])", style)
         if level:
             lines.append("#" * int(level[1]) + " " + runs(block, header=True))
+            number = 0
+        elif bullet := re.fullmatch(r"List Bullet(?: ([23]))?", style):
+            depth = int(bullet[1] or 1)
+            first = first or depth
+            indent = 2 * (depth - 1)
+            if number and depth >= first > 1:
+                indent = number + 2 * (depth - first)
+            lines.append(" " * indent + "- " + runs(block))
+        elif is_rule(block):
+            # Right below a line of text, dashes would make it a heading.
+            lines.append("***" if lines and lines[-1].strip() else "---")
         else:
             lines.append(runs(block))
+            if block.text.strip():
+                number = len(_NUMBER.match(block.text)[0])
+                first = None
     return "\n".join(lines)
 
 
@@ -1239,7 +2176,10 @@ def _read_pdf(path: Path) -> str:
     with closing(pypdfium2.PdfDocument(path)) as pdf:
         for index in range(len(pdf)):
             with closing(pdf[index]) as page, closing(page.get_textpage()) as text:
-                pages.append(text.get_text_range().replace("\r\n", "\n").strip())
+                # The page number at the foot is no part of the text.
+                number = text.get_text_bounded(top=45).strip() == str(index + 1)
+                words = text.get_text_bounded(bottom=45) if number else text.get_text_range()
+                pages.append(words.replace("\r\n", "\n").strip())
     return "\n\n".join(pages)
 
 
@@ -1267,8 +2207,11 @@ def _bounded(result: dict, key: str) -> bool:
     return complete
 
 
-def read_output(root: Path, owl_id: str, *, name: object = None, path: object = None) -> dict:
-    """Open one of this owl's saved files, in the shape make_owl_file takes to save it again."""
+def read_output(
+    root: Path, owl_id: str, *, name: object = None, path: object = None, whole: bool = False
+) -> dict:
+    """Open one of this owl's saved files, in the shape make_owl_file takes to save it again: as
+    much of it as fits one tool result, or the whole of it."""
     if not _given(name) and not _given(path):
         files = [
             {
@@ -1305,17 +2248,25 @@ def read_output(root: Path, owl_id: str, *, name: object = None, path: object = 
             key = "sheets"
         elif suffix == ".csv":
             with file.open(newline="", encoding="utf-8-sig") as source:
-                result["rows"] = list(islice(csv.reader(source), 100_001))
+                result.update(_read_csv(source))
             key = "rows"
         elif suffix == ".docx":
+            from docx import Document
+
             result["text"] = _read_document(file)
+            if style := _read_word_style(Document(file)):
+                result["style"] = style
             key = "text"
         elif suffix == ".pdf":
             result["text"] = _read_pdf(file)
-            notes.append("This is the PDF's text; saving it again lays the pages out anew.")
+            notes.append(
+                "This is the PDF's bare text. Saving it again lays the pages out anew, so write "
+                "its headings, lists, tables and bold words as Markdown, or they are lost."
+            )
             key = "text"
         elif suffix in _TEXT_FORMATS:
-            result["text"] = file.read_bytes().decode("utf-8")
+            text = file.read_bytes().decode("utf-8")
+            result["text"] = "\n".join(unfolded(text)) if suffix in _BLOCK_FILES else text
             key = "text"
         else:
             raise OutputError(
@@ -1327,11 +2278,14 @@ def read_output(root: Path, owl_id: str, *, name: object = None, path: object = 
         raise
     except Exception as exc:
         raise OutputError("The saved file couldn't be opened.") from exc
-    if not _bounded(result, key):
+    if not whole and not _bounded(result, key):
         result["complete"] = False
         notes.append(
             "Only the first part is shown. The file is too large to change in one step with "
             "make_owl_file."
+            if key == "text"
+            else "Only the first rows are shown. make_owl_file can add columns or rows to such a "
+            "long list, but not change values in it."
         )
     if copies:
         result["otherCopies"] = copies[:10]
@@ -1355,6 +2309,28 @@ def output_format(suffix: str, *, image: bool = False) -> tuple[str, str]:
     if suffix in _TEXT_FORMATS:
         return _TEXT_FORMATS[suffix]
     raise OutputError("Choose a spreadsheet, document or supported text file.")
+
+
+def _named_with_type(name: str, spec: dict) -> str:
+    """The name with the type its content or path gives, where the name has none."""
+    try:
+        output_format(Path(name).suffix.lower(), image=True)
+        return name
+    except OutputError:
+        pass
+    if _given(spec.get("sheets")):
+        return safe_name(f"{name}.xlsx")
+    if _given(spec.get("rows")):
+        return safe_name(f"{name}.csv")
+    path = spec.get("path")
+    suffix = Path(path).suffix if isinstance(path, str) else ""
+    try:
+        output_format(suffix.lower(), image=True)
+    except OutputError:
+        raise OutputError(
+            "End the name with the file's type, such as .xlsx, .docx, .pdf or .txt."
+        ) from None
+    return safe_name(name + suffix)
 
 
 def _replace_target(
@@ -1386,7 +2362,7 @@ def create_output(
 ) -> dict:
     """Publish a verified file atomically without replacing an existing name."""
     checkpoint()
-    name = safe_name(spec.get("name"))
+    name = _named_with_type(safe_name(spec.get("name")), spec)
     requested = Path(name)
     suffix = requested.suffix.lower()
     summary = spec.get("summary")
@@ -1408,15 +2384,36 @@ def create_output(
         if image and kind == "image"
         else "text"
     )
+    styled = (
+        ("style",) if suffix in {".docx", ".pdf"} else ("decimalComma",) if suffix == ".csv" else ()
+    )
+    misplaced, place = (), ""
+    if suffix == ".xlsx":
+        spec = in_their_sheets(spec)
+        misplaced = _IN_A_SHEET
+        place = (
+            'inside the sheet it is for: {"sheets": [{"name": "…", "rows": […], "formats": '
+            '{"a heading of this sheet": "0.00"}, "charts": […]}]}.'
+        )
+    elif suffix in {".docx", ".pdf"}:
+        spec = _in_the_style(spec)
+        misplaced = _STYLE_SETTINGS
+        place = (
+            'inside style, for the title, the headings or the body: {"style": {"body": '
+            '{"size": 12, "align": "justify"}}}.'
+        )
     _only_fields(
         spec,
-        ("name", "summary", "replace", "path", content),
+        ("name", "summary", "replace", "path", content, *styled),
         f"A {suffix} file",
-        f"It takes name, summary and {content}, and replace (with path) to overwrite an "
+        f"It takes name, summary{f', {styled[0]}' if styled else ''} and {content}, and replace (with path) to overwrite an "
         "earlier copy.",
+        misplaced,
+        place,
     )
     replacing = spec.get("replace") is True
-    if _given(spec.get("path")) and not replacing:
+    # Saved copies are in a folder each; a path without one only says the name again.
+    if _given(spec.get("path")) and not replacing and "/" in str(spec["path"]):
         raise OutputError("path picks an earlier copy to replace; use it with replace.")
     if suffix == ".xlsx":
         write, verify = _workbook(spec, checkpoint)
@@ -1477,7 +2474,7 @@ def create_output(
                     after.st_size,
                 ):
                     raise OutputError("The original changed during review. Choose a new name.")
-                os.replace(path, actual)
+                replace_file(path, actual)
                 final_name = name
             else:
                 checkpoint()

@@ -16,6 +16,9 @@ PROVIDER_METADATA_KEY = "_alysis_provider_metadata"
 # Host-authored recovery context stays in model history but is not a visible user turn.
 # Like artifact metadata, preserve it in durable history and strip it from provider wire input.
 RESUME_CONTEXT_MESSAGE_KEY = "_alysis_resume_context"
+# Host-authored context sent after the conversation for one request only; it never enters history.
+# Each wire protocol decides its role there, so a provider's cache points stay on the conversation.
+REQUEST_CONTEXT_MESSAGE_KEY = "_alysis_request_context"
 ROUTE_IDENTITY_PROVIDER_METADATA_KEY = "_route_identity"
 OPENAI_RESPONSES_PROVIDER_METADATA_KEY = "openai_responses"
 ANTHROPIC_MESSAGES_PROVIDER_METADATA_KEY = "anthropic_messages"
@@ -418,6 +421,7 @@ def strip_provider_metadata_from_message(
     if not preserve_internal_artifact:
         copied.pop(INTERNAL_ARTIFACT_MESSAGE_KEY, None)
         copied.pop(RESUME_CONTEXT_MESSAGE_KEY, None)
+    copied.pop(REQUEST_CONTEXT_MESSAGE_KEY, None)
     copied.pop(DEEPSEEK_REASONING_CONTENT_KEY, None)
     copied.pop(OPENROUTER_REASONING_KEY, None)
     copied.pop(OPENROUTER_REASONING_DETAILS_KEY, None)
@@ -471,3 +475,29 @@ def assistant_message_from_response(
             for tool_call in tool_calls
         ]
     return attach_provider_metadata_to_assistant_message(message, response)
+
+
+def provider_search_results(provider_metadata: Any) -> dict[str, Any] | None:
+    """What the provider's own web search found for one reply; None when it did not search.
+
+    Every protocol with such a search keeps ``sources`` and ``queries`` in its metadata. The
+    addresses come from the provider's search, never from what the model wrote.
+    """
+    sources: dict[str, dict[str, str]] = {}
+    queries: list[str] = []
+    for metadata in (provider_metadata or {}).values():
+        if not isinstance(metadata, Mapping):
+            continue
+        for source in metadata.get("sources") or ():
+            url = str(source.get("url") or "").strip() if isinstance(source, Mapping) else ""
+            if url:
+                sources.setdefault(url, {"url": url, "title": str(source.get("title") or "")})
+        queries.extend(str(query) for query in metadata.get("queries") or () if query)
+    if not sources:
+        return None
+    return {
+        "query": queries[0] if queries else "",
+        "queries": list(dict.fromkeys(queries)),
+        "sources": list(sources.values()),
+        "provider_hosted_search": True,
+    }

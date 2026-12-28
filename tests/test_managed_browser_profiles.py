@@ -48,7 +48,7 @@ def test_clean_close_retains_owned_storage_and_requires_fresh_session(
 ):
     service, session, lease, launcher, factory = rig(tmp_path, monkeypatch)
     path = lease.path
-    (path / "synthetic-state").write_text("Aster Ω 日本語")
+    (path / "synthetic-state").write_text("Aster Ω 日本語", encoding="utf-8")
     assert launcher.specs[-1].profile_dir == path
     assert not (path / ".alysis-owned").exists()
     if close_all:
@@ -56,7 +56,7 @@ def test_clean_close_retains_owned_storage_and_requires_fresh_session(
     else:
         service.close("bot", session.session_id)
     assert factory.transport.calls[-1][0] == "Browser.close"
-    assert (path / "synthetic-state").read_text() == "Aster Ω 日本語"
+    assert (path / "synthetic-state").read_text(encoding="utf-8") == "Aster Ω 日本語"
     lease.release()
     restored = BrowserProfileStore(tmp_path / "durable").acquire("account", "bot")
     assert restored.begin("bot") == path

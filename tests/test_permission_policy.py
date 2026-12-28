@@ -8,9 +8,7 @@ from pathlib import Path
 import pytest
 
 from alysis_code.approval_scope import (
-    approval_session_scope_for_request,
     exact_command_scope,
-    exact_file_set_scope,
 )
 from alysis_code.permission_policy import (
     InMemorySessionGrantAdapter,
@@ -344,6 +342,16 @@ def test_corrupt_or_unknown_policy_fails_closed(tmp_path: Path, payload: str) ->
         store.list_rules()
 
 
+def test_policy_saved_with_a_utf8_mark_still_applies(tmp_path: Path) -> None:
+    path = tmp_path / "permissions.json"
+    PermissionPolicyStore(path).save(PermissionPolicy())
+    expected = PermissionPolicyStore(path).evaluate(_request(path="src/a.py"))
+    path.write_text(path.read_text(encoding="utf-8"), encoding="utf-8-sig")
+
+    assert PermissionPolicyStore(path).evaluate(_request(path="src/a.py")) == expected
+    assert expected.reason != "permission_policy_corrupt"
+
+
 def test_corrupt_policy_error_does_not_echo_secret_command(tmp_path: Path) -> None:
     secret = "token-that-must-never-be-logged"
     path = tmp_path / "permissions.json"
@@ -393,22 +401,6 @@ def test_session_grant_adapter_lists_revokes_and_matches_exact_scope() -> None:
     assert result.matched_rule_id == grant.id
     assert adapter.revoke(grant.id) is True
     assert adapter.evaluate(kind="shell_run", scope=scope).decision is PolicyEffect.ASK
-
-
-def test_session_grant_adapter_accepts_validated_approval_scope() -> None:
-    class Request:
-        kind = "fs_edit"
-        files = ["src/a.py"]
-        allow_for_session_scope = exact_file_set_scope(files, operation="fs_edit")
-        metadata = None
-
-    session_scope = approval_session_scope_for_request(Request())
-    adapter = InMemorySessionGrantAdapter()
-
-    grant = adapter.grant_approval_scope(session_scope)
-
-    assert grant.kind == "fs_edit"
-    assert adapter.evaluate(kind="fs_edit", scope=session_scope.scope or {}).allowed is True
 
 
 def test_session_grant_rejects_mismatched_declared_kind() -> None:

@@ -106,19 +106,6 @@ ROLE_ORDER: tuple[str, ...] = (
     "approval_review",
 )
 ROLE_MODEL_ORDER: tuple[str, ...] = ROLE_ORDER
-SECTION_VALUES: tuple[tuple[str, str], ...] = (
-    ("profile", "Provider Profile"),
-    ("api_key", "API Key"),
-    ("default", "Default Model"),
-    ("web_search", "Web Search"),
-    ("cache", "Context & Cache"),
-    ("request_timeout", "Request timeout (advanced)"),
-    ("subagents", "Subagent model overrides"),
-    ("sandbox", "Sandbox"),
-    ("personas", "Personas"),
-    ("execution", "Model Access"),
-)
-SANDBOX_MODES: tuple[str, ...] = ("strict", "warn", "off")
 THINKING_LABELS: tuple[str, ...] = (
     "off",
     "minimal",
@@ -513,15 +500,6 @@ class ConfigMenuState:
             return
         self.thinking_label = "auto"
         self.thinking_label_explicitly_set = True
-
-    def set_step_budget_policy(self, value: str) -> None:
-        self.fields["step_budget_policy"] = _normalize_step_budget_policy(value)
-
-    def set_max_steps(self, value: str) -> None:
-        self.fields["max_steps"] = str(value)
-
-    def set_subagent_max_steps(self, value: str) -> None:
-        self.fields["subagent_max_steps"] = str(value)
 
     def set_subagent_timeout_s(self, value: str) -> None:
         self.fields["subagent_timeout_s"] = str(value)
@@ -3004,8 +2982,8 @@ def _run_cache_section(state: ConfigMenuState, console: Console) -> None:
     console.print()
     console.rule("[bold]Context & Cache[/bold]")
     console.print(
-        "[dim]Controls provider prompt caching for repeated system/context payloads. "
-        "Auto mode derives safe provider-aware cache settings when the active API supports them.[/dim]"
+        "[dim]Prompt caching lets the provider reuse the repeated parts of a request. "
+        "Auto uses it where the active API supports it.[/dim]"
     )
     policy, policy_error = _resolved_cache_policy_with_error_for_state(state)
     console.print(
@@ -3082,12 +3060,12 @@ def _prompt_prompt_cache_mode(console: Console, current: str) -> str:
         (
             "auto",
             "Auto",
-            "Derive provider-aware cache settings when the active API supports caching.",
+            "Use prompt caching where the active API supports it.",
         ),
         (
             "manual",
             "Manual",
-            "Use the manual cache key/retention below for compatible providers.",
+            "Use the cache key and retention below.",
         ),
         ("off", "Off", "Disable prompt caching for all providers."),
     ]
@@ -3285,8 +3263,8 @@ def _provider_model_option_rows(
         if option.chat_compatibility == "unknown":
             label = f"{label} (chat compatibility unverified)"
             description = (
-                f"{description} · provider catalog does not declare endpoint compatibility; "
-                "verify this model before relying on it"
+                f"{description} · the provider doesn't say whether this model works in chat; "
+                "try it first"
             )
         rows.append((option.id, label, description))
     return rows
@@ -3744,16 +3722,6 @@ def _prompt_positive_float_text(console: Console, prompt: str, current: str) -> 
         if number is not None and number > 0:
             return _format_number(number)
         console.print(f"[red]{prompt} must be a positive number.[/red]")
-    return current
-
-
-def _prompt_positive_int_text(console: Console, prompt: str, current: str) -> str:
-    for _attempt in range(3):
-        value = _prompt_text(prompt, current)
-        number = _finite_int(value, fallback=None)
-        if number is not None and number > 0:
-            return str(number)
-        console.print(f"[red]{prompt} must be a positive integer.[/red]")
     return current
 
 

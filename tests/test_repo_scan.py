@@ -5,12 +5,14 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
+
 import alysis_code.repo_scan as repo_scan_mod
 from alysis_code.repo_scan import (
-    render_repo_scan_markdown,
     render_repo_scan_summary_lines,
     scan_workspace,
 )
+from alysis_code.verification_command_analysis import analyze_verification_command
 from alysis_code.workspace_context import resolve_workspace_context
 
 
@@ -161,7 +163,6 @@ def test_repo_scan_git_repo_without_head_reports_no_head(tmp_path: Path) -> None
     assert scan.current_branch
     assert scan.likely_test_commands == ["cargo test"]
     assert "src/lib.rs" in scan.observed_paths
-    assert "- `src/lib.rs`" in render_repo_scan_markdown(scan)
 
 
 def test_repo_scan_prefers_focus_conventions_and_collects_readmes(tmp_path: Path) -> None:
@@ -431,3 +432,27 @@ def test_repo_scan_manifest_walk_is_deterministic_under_directory_cap(
     assert any(item["path"] == "services/a-first/package.json" for item in scan.manifests)
     assert not any(item["path"] == "services/b-second/package.json" for item in scan.manifests)
     assert not any(item["path"] == "services/z-last/package.json" for item in scan.manifests)
+
+
+@pytest.mark.parametrize("lockfile", ["bun.lock", "bun.lockb"])
+@pytest.mark.parametrize(
+    ("folder", "command"),
+    [(".", "bun run test"), ("pakete/größe 1", "bun run --cwd='pakete/größe 1' test")],
+)
+def test_a_bun_project_runs_its_own_test_script(
+    tmp_path: Path, lockfile: str, folder: str, command: str
+) -> None:
+    """``bun test`` starts Bun's runner instead of the script, which can be another one."""
+    package = tmp_path / folder
+    package.mkdir(parents=True, exist_ok=True)
+    (tmp_path / lockfile).write_text("", encoding="utf-8")
+    (package / "package.json").write_text(
+        '{"scripts":{"test":"vitest run","lint":"eslint .","test:e2e":"playwright test"}}\n',
+        encoding="utf-8",
+    )
+
+    commands = scan_workspace(context=resolve_workspace_context(tmp_path)).likely_test_commands
+
+    # Linters and browser tests of the project aren't asked for after every change.
+    assert commands == [command]
+    assert analyze_verification_command(command).is_valid_verifier

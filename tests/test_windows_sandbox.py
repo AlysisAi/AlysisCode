@@ -154,6 +154,69 @@ def test_python_only_worker_retains_denials_and_verifies_explicit_tools(
         build("fs_read", replace(settings, windows_read_roots=(str(slots["git"]),)))
 
 
+_INSTRUCTIONS = {
+    "AGENTS.md": "AGENTS.md",
+    "CLAUDE.md": "CLAUDE.md",
+    ".claude/skills/épreuve/SKILL.md": ".claude",
+    ".github/skills/δοκιμή/SKILL.md": ".github/skills",
+    ".github": ".github/skills",
+}
+
+
+@pytest.mark.parametrize("there", [True, False])
+@pytest.mark.parametrize("changed", [*_INSTRUCTIONS, "unterordner/../AGENTS.md"])
+def test_an_allowed_change_frees_only_what_it_names(workspace, changed, there):
+    if there:
+        for name in _INSTRUCTIONS:
+            (workspace / name).parent.mkdir(parents=True, exist_ok=True)
+        (workspace / "AGENTS.md").write_text("用中文回答", encoding="utf-8")
+    freed = workspace / _INSTRUCTIONS.get(changed, "AGENTS.md")
+
+    def closed(cmd):
+        return {Path(path) for path in request(workspace, cmd=cmd)["deny_write"]}
+
+    def worker(*changes):
+        return native.FileWorkerCommand(("packet",), tool="fs_write_prepared", changes=changes)
+
+    command = closed("Write-Output hello")
+    assert freed in command
+    for name in (changed, str(workspace / changed)):
+        assert command - closed(worker(name)) == {freed}
+    # Another file, a name that only looks alike, the project itself, and a command after it.
+    for name in ("src/größe.py", "sub/AGENTS.md", "AGENTS.md.bak", ".", ".."):
+        assert closed(worker(name)) == command
+    assert closed("Write-Output hello") == command
+
+
+def test_no_change_frees_the_repository_or_alysis_own_folder(workspace):
+    (workspace / "module").mkdir()
+    (workspace / ".git").write_text("gitdir: module/.agents/git\n", encoding="utf-8")
+    (workspace / "module" / ".agents" / "git").mkdir(parents=True)
+    changes = (".git", ".git/config", ".alysis/config.json", "module/.agents/git/config")
+    policies = [
+        request(workspace, cmd=cmd)["deny_write"]
+        for cmd in ("Write-Output hello", native.FileWorkerCommand(("packet",), changes=changes))
+    ]
+    assert policies[0] == policies[1]
+    assert str(workspace / "module" / ".agents" / "git") in policies[0]
+
+
+@pytest.mark.parametrize(
+    "folder", [".claude/git", ".agents/δοκιμή/repo", ".codex/git", ".github/skills/g"]
+)
+def test_a_repository_in_a_folder_that_is_freed_stays_closed(workspace, folder):
+    repository = workspace / folder
+    repository.mkdir(parents=True)
+    (workspace / ".git").write_text(f"gitdir: {folder}\n", encoding="utf-8")
+    inside = str(Path(folder).parts[0])
+    for change in (None, f"{folder}/config", folder, inside, f"{inside}/skills/a/SKILL.md"):
+        cmd = "Write-Output hello"
+        if change is not None:
+            cmd = native.FileWorkerCommand(("packet",), tool="fs_write_prepared", changes=(change,))
+        closed = request(workspace, cmd=cmd)["deny_write"]
+        assert any(repository.is_relative_to(Path(path)) for path in closed), change
+
+
 def test_workspace_write_keeps_metadata_protected(workspace):
     result = request(workspace)
     assert result["write"] == [str(workspace)]

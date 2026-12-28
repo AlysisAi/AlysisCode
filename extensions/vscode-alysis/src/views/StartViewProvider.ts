@@ -46,15 +46,6 @@ import {
 type StartViewTone = "ready" | "attention" | "neutral";
 export type StartViewSurface = "task" | "browser" | "history" | "settings" | "activity" | "models";
 
-export const START_VIEW_SURFACES: readonly StartViewSurface[] = [
-  "task",
-  "browser",
-  "history",
-  "settings",
-  "activity",
-  "models"
-];
-
 /** Host-side operations the Models surface and composer pickers dispatch to. */
 export interface StartViewProviderActions {
   getWorktreeState?(): GitWorkspaceState;

@@ -411,7 +411,7 @@ def test_owl_window_fold_preserves_whole_exchanges_and_open_tasks(wire):
         # The older group is larger than one summarizer request after the switch;
         # each exchange still fits intact. Put the correction in the middle.
         for i in range(14):
-            padding = " item" * (1620 if i < 7 else 160)
+            padding = " item" * (1380 if i < 7 else 160)
             ask(
                 host,
                 sid,

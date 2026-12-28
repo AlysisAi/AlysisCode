@@ -412,7 +412,7 @@ class ReportFlow:
         self._outcome = ("error", sanitize_feedback_text(message, workspace_root=self.root))
 
     def apply_busy_outcome(self) -> None:
-        kind, value = self._outcome or ("error", "The operation did not complete. Please retry.")
+        kind, value = self._outcome or ("error", "That did not work. Try again.")
         if kind == "cancelled":
             self.status = "Export cancelled. No archive was published."
             self._goto("review")

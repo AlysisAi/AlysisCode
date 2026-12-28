@@ -83,9 +83,9 @@ class _SandboxFolders:
         return False
 
 
-def _write_if_changed(path: Path, content: str) -> None:
+def write_if_changed(path: Path, content: str | bytes) -> None:
     """Write *content* to *path* by replacing the file, never by following a link."""
-    data = content.encode("utf-8")
+    data = content if isinstance(content, bytes) else content.encode("utf-8")
     try:
         info = os.lstat(path)
     except FileNotFoundError:
@@ -311,31 +311,31 @@ def ensure_minimal_etc_dir(
     passwd_lines = ["root:x:0:0:root:/tmp/home:/bin/sh"]
     if uid != 0:
         passwd_lines.append(f"user:x:{uid}:{gid}:user:/tmp/home:/bin/sh")
-    _write_if_changed(root / "passwd", "\n".join(passwd_lines) + "\n")
+    write_if_changed(root / "passwd", "\n".join(passwd_lines) + "\n")
 
     group_lines = ["root:x:0:"]
     if gid != 0:
         group_lines.append(f"user:x:{gid}:")
-    _write_if_changed(root / "group", "\n".join(group_lines) + "\n")
+    write_if_changed(root / "group", "\n".join(group_lines) + "\n")
 
-    _write_if_changed(
+    write_if_changed(
         root / "nsswitch.conf",
         "passwd: files\ngroup: files\nhosts: files dns\n",
     )
-    _write_if_changed(root / "hosts", "127.0.0.1 localhost\n::1 localhost\n")
+    write_if_changed(root / "hosts", "127.0.0.1 localhost\n::1 localhost\n")
 
     resolv_path = root / "resolv.conf"
     if mode == "on":
         host_resolv = Path("/etc/resolv.conf")
         try:
             if host_resolv.exists():
-                _write_if_changed(resolv_path, host_resolv.read_text(encoding="utf-8"))
+                write_if_changed(resolv_path, host_resolv.read_text(encoding="utf-8"))
             else:
-                _write_if_changed(resolv_path, "")
+                write_if_changed(resolv_path, "")
         except OSError:
-            _write_if_changed(resolv_path, "")
+            write_if_changed(resolv_path, "")
     else:
-        _write_if_changed(resolv_path, "")
+        write_if_changed(resolv_path, "")
 
     (root / "ssl" / "certs").mkdir(parents=True, exist_ok=True)
     return root

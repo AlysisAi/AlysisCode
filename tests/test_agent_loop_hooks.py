@@ -30,6 +30,7 @@ from alysis_code.llm.openai_compat import LLMResponse, ToolCall
 from alysis_code.model_registry import ModelMeta
 from alysis_code.session_store import SessionStore, read_session_events
 from alysis_code.surface.noop_surface import NoopSurface
+from alysis_code.surface.types import ApprovalDecision
 from alysis_code.usage_tracker import UsageSummary
 
 
@@ -218,7 +219,7 @@ def test_create_session_applies_session_start_hook_context(
             stderr="",
         )
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", fake_run)
 
     session = create_session(
         cfg=AppConfig(model="test-model"),
@@ -275,7 +276,7 @@ def test_create_session_passes_resume_session_source_to_session_start_hook(
         assert command == "session-start-hook"
         return subprocess.CompletedProcess(args=command, returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", fake_run)
 
     session = create_session(
         cfg=AppConfig(model="test-model"),
@@ -330,7 +331,7 @@ def test_create_session_fires_session_end_hook_on_close(
         assert command == "session-end-hook"
         return subprocess.CompletedProcess(args=command, returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", fake_run)
 
     session = create_session(
         cfg=AppConfig(model="test-model"),
@@ -379,7 +380,7 @@ def test_close_fires_session_end_hook(
         assert command == "session-end-hook"
         return subprocess.CompletedProcess(args=command, returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", fake_run)
 
     session = create_session(
         cfg=AppConfig(model="test-model"),
@@ -751,7 +752,7 @@ def test_run_turn_prompt_hook_rewrites_prompt_and_fires_stop(
             return subprocess.CompletedProcess(args=command, returncode=0, stdout="", stderr="")
         raise AssertionError(f"Unexpected hook event: {event_name}")
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", fake_run)
 
     client = _ScriptedClient([LLMResponse(content="done", tool_calls=[], raw={})])
     surface = _RecordingSurface()
@@ -833,7 +834,7 @@ def test_run_turn_pre_and_post_tool_hooks_modify_tool_flow(
             )
         return subprocess.CompletedProcess(args=command, returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", fake_run)
 
     observed_tool_inputs: list[dict[str, Any]] = []
     tool = ToolDef(
@@ -914,7 +915,7 @@ def test_run_turn_pre_tool_hook_can_block_execution(
             )
         return subprocess.CompletedProcess(args=command, returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", fake_run)
 
     invoked = {"value": False}
     tool = ToolDef(
@@ -956,6 +957,94 @@ def test_run_turn_pre_tool_hook_can_block_execution(
     )
 
 
+@pytest.mark.parametrize("allow", [True, False])
+def test_run_turn_a_hook_that_asks_waits_for_the_person(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    allow: bool,
+) -> None:
+    cfg_dir = tmp_path / "cfg"
+    monkeypatch.setenv("ALYSIS_CONFIG_DIR", os.fspath(cfg_dir))
+    _write_json(
+        project_hooks_config_path(tmp_path),
+        {
+            "hooks": {
+                "PreToolUse": [
+                    {
+                        "matcher": "echo_tool",
+                        "hooks": [{"type": "command", "command": "block-tool-hook"}],
+                    }
+                ]
+            }
+        },
+    )
+    _trust_project_hooks(tmp_path)
+
+    def fake_run(command: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        payload = json.loads(kwargs["input"])
+        if payload["hook_event_name"] == "PreToolUse":
+            return subprocess.CompletedProcess(
+                args=command,
+                returncode=0,
+                stdout=json.dumps({"hookSpecificOutput": {"permissionDecision": "ask"}}),
+                stderr="",
+            )
+        return subprocess.CompletedProcess(args=command, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", fake_run)
+
+    invoked = {"value": False}
+    tool = ToolDef(
+        name="echo_tool",
+        description="echo",
+        parameters={"type": "object", "properties": {}, "required": []},
+        run=lambda _args: invoked.__setitem__("value", True) or {"ok": True},
+    )
+    client = _ScriptedClient(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[ToolCall(id="call_1", name="echo_tool", arguments={"msg": "original"})],
+                raw={},
+            ),
+            LLMResponse(content="done", tool_calls=[], raw={}),
+        ]
+    )
+    surface = _RecordingSurface()
+    asked: list[Any] = []
+
+    def request_approval(request: Any) -> ApprovalDecision:
+        asked.append(request)
+        return ApprovalDecision(allow=allow)
+
+    surface.request_approval = request_approval  # type: ignore[method-assign]
+    session = _make_session(
+        root=tmp_path,
+        client=client,
+        surface=surface,
+        tool=tool,
+        hook_dispatcher=_build_hook_dispatcher(workspace_root=tmp_path),
+    )
+    try:
+        exit_code = session.run_turn("run the blocked tool")
+    finally:
+        session.close()
+
+    assert exit_code == 0
+    assert [request.kind for request in asked] == ["echo_tool"]
+    assert invoked["value"] is allow
+    follow_up_messages = client.call_records[1]["messages"]
+    assert (
+        any(
+            msg.get("role") == "tool"
+            and "Blocked by hook: a hook asked for approval, and the person said no"
+            in str(msg.get("content"))
+            for msg in follow_up_messages
+        )
+        is not allow
+    )
+
+
 def test_pre_tool_hook_runtime_kinds_filter_skips_mismatched_hook(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -990,7 +1079,7 @@ def test_pre_tool_hook_runtime_kinds_filter_skips_mismatched_hook(
         invoked_commands.append(command)
         return subprocess.CompletedProcess(args=command, returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", fake_run)
 
     observed_tool_inputs: list[dict[str, Any]] = []
     tool = ToolDef(
@@ -1067,7 +1156,7 @@ def test_matching_hooks_execute_in_priority_order(
             observed_commands.append(command)
         return subprocess.CompletedProcess(args=command, returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", fake_run)
 
     tool = ToolDef(
         name="echo_tool",
@@ -1139,7 +1228,7 @@ def test_failure_policy_block_turns_hook_runtime_failure_into_block(
             )
         return subprocess.CompletedProcess(args=command, returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", fake_run)
 
     invoked = {"value": False}
     tool = ToolDef(
@@ -1230,7 +1319,7 @@ def test_run_turn_writes_redacted_hook_audit_log(
             return subprocess.CompletedProcess(args=command, returncode=0, stdout="", stderr="")
         raise AssertionError(f"Unexpected hook event: {payload['hook_event_name']}")
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", fake_run)
 
     store = _store(tmp_path, enabled=True)
     hook_dispatcher = HookDispatcher(
@@ -1316,7 +1405,7 @@ def test_pre_tool_hook_decision_allow_short_circuits_remaining(
             )
         return subprocess.CompletedProcess(args=command, returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", fake_run)
 
     tool = ToolDef(
         name="echo_tool",
@@ -1372,7 +1461,7 @@ def test_user_prompt_submit_hook_continue_false_blocks_with_stop_reason(
             stderr="",
         )
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", fake_run)
 
     client = _ScriptedClient([LLMResponse(content="unreached", tool_calls=[], raw={})])
     surface = _RecordingSurface()
@@ -1422,7 +1511,7 @@ def test_pre_tool_hook_system_message_routes_to_surface(
             stderr="",
         )
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", fake_run)
 
     tool = ToolDef(
         name="echo_tool",
@@ -1494,7 +1583,7 @@ def test_pre_tool_hook_permission_decision_deny_blocks_with_reason(
             stderr="",
         )
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", fake_run)
 
     tool_call_count = 0
 
@@ -1576,7 +1665,7 @@ def test_pre_tool_block_fires_notification_event(
             )
         return subprocess.CompletedProcess(args=command, returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", fake_run)
 
     tool = ToolDef(
         name="echo_tool",
@@ -1654,7 +1743,7 @@ def test_subagent_tool_result_fires_subagent_stop_event(
         observed_payloads.append(payload)
         return subprocess.CompletedProcess(args=command, returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", fake_run)
 
     def fake_subagent_run(args: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -1735,7 +1824,7 @@ def test_env_sandbox_safe_mode_strips_secrets(
 
     captured: list[dict[str, Any]] = []
 
-    real_run = subprocess.run
+    real_run = hooks_dispatcher_mod._run_hook_process
 
     def capture_run(command: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
         result = real_run(command, **kwargs)
@@ -1746,7 +1835,7 @@ def test_env_sandbox_safe_mode_strips_secrets(
         captured.append(parsed)
         return result
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", capture_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", capture_run)
 
     dispatcher = _build_hook_dispatcher(workspace_root=tmp_path)
     dispatcher.fire_turn_complete(
@@ -1789,7 +1878,7 @@ def test_env_sandbox_env_allow_restores_key(
     _trust_project_hooks(tmp_path)
 
     captured: list[dict[str, Any]] = []
-    real_run = subprocess.run
+    real_run = hooks_dispatcher_mod._run_hook_process
 
     def capture_run(command: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
         result = real_run(command, **kwargs)
@@ -1799,7 +1888,7 @@ def test_env_sandbox_env_allow_restores_key(
             captured.append({})
         return result
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", capture_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", capture_run)
 
     dispatcher = _build_hook_dispatcher(workspace_root=tmp_path)
     dispatcher.fire_turn_complete(
@@ -1841,7 +1930,7 @@ def test_env_sandbox_explicit_mode_keeps_only_baseline(
     _trust_project_hooks(tmp_path)
 
     captured: list[dict[str, Any]] = []
-    real_run = subprocess.run
+    real_run = hooks_dispatcher_mod._run_hook_process
 
     def capture_run(command: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
         result = real_run(command, **kwargs)
@@ -1851,7 +1940,7 @@ def test_env_sandbox_explicit_mode_keeps_only_baseline(
             captured.append({})
         return result
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", capture_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", capture_run)
 
     dispatcher = _build_hook_dispatcher(workspace_root=tmp_path)
     dispatcher.fire_turn_complete(
@@ -1894,7 +1983,7 @@ def test_env_sandbox_env_dict_overrides(
     _trust_project_hooks(tmp_path)
 
     captured: list[dict[str, Any]] = []
-    real_run = subprocess.run
+    real_run = hooks_dispatcher_mod._run_hook_process
 
     def capture_run(command: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
         result = real_run(command, **kwargs)
@@ -1904,7 +1993,7 @@ def test_env_sandbox_env_dict_overrides(
             captured.append({})
         return result
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", capture_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", capture_run)
 
     dispatcher = _build_hook_dispatcher(workspace_root=tmp_path)
     dispatcher.fire_turn_complete(
@@ -1945,7 +2034,7 @@ def test_env_sandbox_all_mode_unchanged(
     _trust_project_hooks(tmp_path)
 
     captured: list[dict[str, Any]] = []
-    real_run = subprocess.run
+    real_run = hooks_dispatcher_mod._run_hook_process
 
     def capture_run(command: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
         result = real_run(command, **kwargs)
@@ -1955,7 +2044,7 @@ def test_env_sandbox_all_mode_unchanged(
             captured.append({})
         return result
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", capture_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", capture_run)
 
     dispatcher = _build_hook_dispatcher(workspace_root=tmp_path)
     dispatcher.fire_turn_complete(
@@ -2013,7 +2102,7 @@ def test_payload_truncation_oversized_content(
     _trust_project_hooks(tmp_path)
 
     captured: list[dict[str, Any]] = []
-    real_run = subprocess.run
+    real_run = hooks_dispatcher_mod._run_hook_process
 
     def capture_run(command: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
         result = real_run(command, **kwargs)
@@ -2023,7 +2112,7 @@ def test_payload_truncation_oversized_content(
             captured.append({})
         return result
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", capture_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", capture_run)
 
     dispatcher = _build_hook_dispatcher(workspace_root=tmp_path)
     big = "A" * (2 * 1024 * 1024)
@@ -2074,7 +2163,7 @@ def test_payload_truncation_respects_opt_out(
     _trust_project_hooks(tmp_path)
 
     captured: list[dict[str, Any]] = []
-    real_run = subprocess.run
+    real_run = hooks_dispatcher_mod._run_hook_process
 
     def capture_run(command: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
         result = real_run(command, **kwargs)
@@ -2084,7 +2173,7 @@ def test_payload_truncation_respects_opt_out(
             captured.append({})
         return result
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", capture_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", capture_run)
 
     dispatcher = _build_hook_dispatcher(workspace_root=tmp_path)
     big = "A" * (2 * 1024 * 1024)
@@ -2124,7 +2213,7 @@ def test_payload_truncation_marker_shape(
     _trust_project_hooks(tmp_path)
 
     captured: list[dict[str, Any]] = []
-    real_run = subprocess.run
+    real_run = hooks_dispatcher_mod._run_hook_process
 
     def capture_run(command: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
         result = real_run(command, **kwargs)
@@ -2134,7 +2223,7 @@ def test_payload_truncation_marker_shape(
             captured.append({})
         return result
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", capture_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", capture_run)
 
     dispatcher = _build_hook_dispatcher(workspace_root=tmp_path)
     big = "A" * (2 * 1024 * 1024)
@@ -2179,12 +2268,12 @@ def test_payload_truncation_audit_flag(
     )
     _trust_project_hooks(tmp_path)
 
-    real_run = subprocess.run
+    real_run = hooks_dispatcher_mod._run_hook_process
 
     def capture_run(command: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
         return real_run(command, **kwargs)
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", capture_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", capture_run)
 
     audit_events: list[dict[str, Any]] = []
     dispatcher = HookDispatcher(
@@ -2278,9 +2367,7 @@ def test_parallel_execution_non_blocking_speedup(
     ) -> subprocess.CompletedProcess[str]:
         nonlocal active_count, max_active_count
         assert command in expected_commands
-        assert kwargs["shell"] is True
         assert kwargs["cwd"] == os.fspath(tmp_path)
-        assert kwargs["capture_output"] is True
         assert isinstance(kwargs["input"], str)
 
         with lock:
@@ -2303,7 +2390,7 @@ def test_parallel_execution_non_blocking_speedup(
             stderr="",
         )
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", fake_run)
 
     dispatcher = _build_parallel_hook_dispatcher(
         workspace_root=tmp_path,
@@ -2366,9 +2453,7 @@ def test_parallel_execution_disabled_is_serial(
         **kwargs: Any,
     ) -> subprocess.CompletedProcess[str]:
         assert command in expected_commands
-        assert kwargs["shell"] is True
         assert kwargs["cwd"] == os.fspath(tmp_path)
-        assert kwargs["capture_output"] is True
         assert isinstance(kwargs["input"], str)
         observed.append((command, threading.get_ident()))
         return subprocess.CompletedProcess(
@@ -2378,7 +2463,7 @@ def test_parallel_execution_disabled_is_serial(
             stderr="",
         )
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", fake_run)
 
     dispatcher = _build_parallel_hook_dispatcher(
         workspace_root=tmp_path,
@@ -2448,9 +2533,7 @@ def test_parallel_execution_preserves_merge_order(
         **kwargs: Any,
     ) -> subprocess.CompletedProcess[str]:
         assert command in expected_commands
-        assert kwargs["shell"] is True
         assert kwargs["cwd"] == os.fspath(tmp_path)
-        assert kwargs["capture_output"] is True
         assert isinstance(kwargs["input"], str)
         try:
             barrier.wait()
@@ -2482,7 +2565,7 @@ def test_parallel_execution_preserves_merge_order(
             stderr="",
         )
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", fake_run)
 
     dispatcher = _build_parallel_hook_dispatcher(
         workspace_root=tmp_path,
@@ -2543,7 +2626,7 @@ def test_blocking_events_remain_serial(
     )
     _trust_project_hooks(tmp_path)
 
-    real_run = subprocess.run
+    real_run = hooks_dispatcher_mod._run_hook_process
 
     def routed_run(command: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if command == "deny-hook":
@@ -2555,7 +2638,7 @@ def test_blocking_events_remain_serial(
             )
         return real_run(command, **kwargs)
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", routed_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", routed_run)
 
     dispatcher = _build_parallel_hook_dispatcher(
         workspace_root=tmp_path,
@@ -2613,7 +2696,7 @@ def test_ask_decision_pretooluse_propagates_fields(
             stderr="",
         )
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", fake_run)
 
     dispatcher = _build_hook_dispatcher(workspace_root=tmp_path)
     result = dispatcher.fire_pre_tool_use(
@@ -2672,7 +2755,7 @@ def test_ask_decision_short_circuits_remaining_pretooluse_hooks(
     )
     _trust_project_hooks(tmp_path)
 
-    real_run = subprocess.run
+    real_run = hooks_dispatcher_mod._run_hook_process
 
     def routed_run(command: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if command == "ask-hook":
@@ -2691,7 +2774,7 @@ def test_ask_decision_short_circuits_remaining_pretooluse_hooks(
             )
         return real_run(command, **kwargs)
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", routed_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", routed_run)
 
     dispatcher = _build_hook_dispatcher(workspace_root=tmp_path)
     result = dispatcher.fire_pre_tool_use(
@@ -2748,7 +2831,7 @@ def test_ask_decision_ignored_on_non_blocking_events(
             stderr="",
         )
 
-    monkeypatch.setattr(hooks_dispatcher_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(hooks_dispatcher_mod, "_run_hook_process", fake_run)
 
     dispatcher = _build_hook_dispatcher(workspace_root=tmp_path)
     result = dispatcher.fire_post_tool_use(

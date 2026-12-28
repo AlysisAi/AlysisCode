@@ -167,7 +167,8 @@ _NO_CONVERSION = frozenset(
         "write-tree",
     }
 )
-_SHOWS_DIFFS = frozenset({"diff", "diff-files", "diff-index", "diff-tree", "log", "show"})
+# Commands that can start an external diff or a text conversion. ``blame`` converts too.
+_SHOWS_DIFFS = frozenset({"blame", "diff", "diff-files", "diff-index", "diff-tree", "log", "show"})
 _GLOBAL_OPTIONS_WITH_VALUE = frozenset(
     {"-C", "-c", "--config-env", "--exec-path", "--git-dir", "--namespace", "--work-tree"}
 )
@@ -178,6 +179,11 @@ _GLOBAL_OPTIONS_WITH_VALUE = frozenset(
 # process is killed and its lock stays, and Git then silently skips every later upkeep of the
 # repository. The person's own Git still does it.
 NO_GIT_UPKEEP = (("gc.auto", "0"), ("maintenance.auto", "false"))
+
+
+def names_the_author(setting: str) -> bool:
+    """Whether a ``-c`` setting only says whose name and address a commit carries."""
+    return setting.partition("=")[0].lower() in {"user.name", "user.email"}
 
 
 def _git_config_count(env: Mapping[str, str]) -> int:
@@ -250,6 +256,9 @@ def build_git_cmd(
     if subcommand in _SHOWS_DIFFS:
         plain = [flag for flag in ("--no-ext-diff", "--no-textconv") if flag not in args]
         args = [*args[: position + 1], *plain, *args[position + 1 :]]
+        # With "diff" here Git runs a second ``git diff`` inside a changed nested repository,
+        # without these two options, and that one starts the programs named there.
+        config["diff.submodule"] = "short"
 
     cmd: list[str] = [host_program("git"), "-C", os.fspath(root)]
     for key, value in config.items():
@@ -340,12 +349,14 @@ def _ask_configuration(
     root: Path, args: list[str], *, env: Mapping[str, str] | None
 ) -> subprocess.CompletedProcess[bytes]:
     """Run one of the questions that decide how another command is built."""
-    from .bounded_capture import run_capture
+    from .bounded_capture import run_git_question
 
     command = [host_program("git"), "-C", os.fspath(root), *args]
     try:
         try:
-            return run_capture(command, env=build_git_process_env(env), timeout=10)
+            return run_git_question(command, env=build_git_process_env(env))
+        except TimeoutError:
+            raise
         except OSError:
             if os.name != "nt" or not _temporary_folder_unusable():
                 raise
@@ -361,6 +372,8 @@ def _ask_configuration(
                 timeout=10,
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
+    except TimeoutError as exc:
+        raise GitSettingsError(str(exc)) from exc
     except subprocess.TimeoutExpired as exc:
         raise GitSettingsError("Git did not answer in time") from exc
 

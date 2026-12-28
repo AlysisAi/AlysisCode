@@ -113,6 +113,7 @@ class FakePage(FakeTransport):
         self.takes_files = True
         self.upload_allowances: list[tuple[str, int]] = []
         self.dom: dict[str, dict[str, Any]] = {}  # DOM snapshot per CDP session
+        self.silent: set[str] = set()  # sessions whose script never ends (nothing answered)
         self.gone: set[str] = set()  # sessions whose target went away (commands refused)
         self.dialog_answers: list[tuple[dict[str, Any], str | None]] = []
         # Each child frame's element: the session of the document that holds it, and its id.
@@ -150,6 +151,8 @@ class FakePage(FakeTransport):
             raise BrowserCancelledError("Browser operation was cancelled.")
         values = dict(params or {})
         self.calls.append((method, values, session_id))
+        if session_id in self.silent:
+            raise BrowserTimeoutError("The browser page did not answer in time.")
         return getattr(self, "_" + method.replace(".", "_"))(values, session_id)
 
     def node(self, session: str, values: dict[str, Any]) -> Node:
@@ -625,6 +628,79 @@ def test_fill_refuses_to_type_into_a_field_that_keeps_its_text(tmp_path):
     with pytest.raises(BrowserInputUnconfirmedError, match="nothing was typed"):
         service.fill("owner", sid, None, "new", expected_backend_node_id=31)
     assert page.sent("Input.insertText") == []
+
+
+class PickedPage(FakePage):
+    """A field picked rather than typed, as Chromium shows one: its focus is reported on the
+    part of it (the day, the hour) that holds it, and keys and text never enter a value."""
+
+    def __init__(self, field_type: str, takes: set[str], value: str = "") -> None:
+        super().__init__()
+        self.field_type, self.takes = field_type, takes
+        self.add(PAGE, 31, Node("main-frame", "INPUT", kind="field", value=value))
+
+    def _Accessibility_getPartialAXTree(self, values, session):
+        return {"nodes": [{"backendDOMNodeId": 9000 + values["backendNodeId"], "properties": []}]}
+
+    def _Input_insertText(self, values, session):
+        return {}
+
+    def _Runtime_callFunctionOn(self, values, session):
+        function = values["functionDeclaration"]
+        field = self.nodes[(PAGE, 31)]
+        if function == mb._FOCUS_WITHIN_FUNCTION:
+            return {"result": {"value": self.focused == (PAGE, 31)}}
+        if function == mb._SET_PICKED_FUNCTION:
+            [text] = [argument["value"] for argument in values["arguments"]]
+            held = text in self.takes
+            changed = held and text != field.value
+            if changed:
+                field.value = text
+            return {"result": {"value": {"changed": changed, "held": held, "open": True}}}
+        answer = super()._Runtime_callFunctionOn(values, session)
+        if function == mb._READ_FUNCTION:
+            answer["result"]["value"]["type"] = self.field_type
+        return answer
+
+
+@pytest.mark.parametrize(
+    ("field_type", "text"),
+    [
+        ("date", "2026-03-15"),
+        ("time", "14:30"),
+        ("datetime-local", "2026-03-15T14:30"),
+        ("month", "2026-03"),
+        ("week", "2026-W11"),
+        ("color", "#1a2b3c"),
+        ("range", "8"),
+        ("date", ""),
+    ],
+)
+@pytest.mark.parametrize("tool", ["type_text", "fill"])
+def test_a_field_that_is_picked_rather_than_typed_takes_its_value(tmp_path, tool, field_type, text):
+    page = PickedPage(field_type, {text}, value="before")
+    service, sid = start(tmp_path, page)
+    result = getattr(service, tool)("owner", sid, None, text, expected_backend_node_id=31)
+    assert page.nodes[(PAGE, 31)].value == text
+    assert result["value_matches"] is True
+    # Its keys still reach it, though the browser reports the focus on a part of it.
+    service.press_key("owner", sid, None, "Enter", expected_backend_node_id=31)
+    assert page.sent("Input.dispatchKeyEvent")
+
+
+def test_a_field_that_is_picked_keeps_its_value_when_the_text_is_not_in_its_form(tmp_path):
+    page = PickedPage("date", {"2026-03-15"}, value="2026-01-01")
+    service, sid = start(tmp_path, page)
+    with pytest.raises(mb.BrowserFieldValueError, match="written like 2026-03-15") as refused:
+        service.fill("owner", sid, None, "15 Μαρτίου 2026", expected_backend_node_id=31)
+    assert not getattr(refused.value, "input_sent", False)
+    assert page.nodes[(PAGE, 31)].value == "2026-01-01"
+    # The person's own computer or the Cloud hands the owl the same words.
+    from alysis_code.bots.cloud_browser import remote_error
+    from alysis_code.bots.cloud_desktop_worker import browser_error_reply
+
+    crossed = remote_error(browser_error_reply(refused.value, fatal=False))
+    assert type(crossed) is mb.BrowserFieldValueError and str(crossed) == str(refused.value)
 
 
 def test_set_checked_reads_the_state_and_confirms_the_click(tmp_path):
@@ -1638,6 +1714,23 @@ def test_a_dom_snapshot_with_frames_reads_each_out_of_process_frame(tmp_path, la
     assert labels[0] in strings and "cc-number" in strings
     with pytest.raises(BrowserValidationError):
         service.snapshot("owner", sid, kind="accessibility", frames=True)
+
+
+def test_a_frozen_frame_leaves_the_page_around_it_readable(tmp_path):
+    page = FakePage()
+    page.dom[OOP] = payment_document("Αριθμός κάρτας", "Λήξη")
+    page.silent.add(OOP)
+    service, sid = start(tmp_path, page)
+    framed = service.snapshot("owner", sid, kind="dom", frames=True)
+    assert framed["frames"] == [] and framed["omitted_frames"] == 1
+    assert framed["data"] == {"documents": [{"nodes": [1, 2, 3]}]}
+    greek_frames(page)
+    seen = len(page.calls)
+    tree = service.snapshot("owner", sid, kind="accessibility")["data"]
+    assert tree["nodes"]
+    assert [frame["id"] for frame in tree["frames"] if frame.get("unavailable")] == ["oop-frame"]
+    # Asked once: the rest of the read does not wait for it again.
+    assert len([call for call in page.calls[seen:] if call[2] == OOP]) == 1
 
 
 def test_frame_snapshots_leave_out_a_frame_over_a_limit_or_gone(tmp_path, monkeypatch):

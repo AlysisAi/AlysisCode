@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
@@ -416,7 +417,7 @@ def test_checkpoint_refusal_is_structured_before_dispatch_and_does_not_block_rea
     with pytest.raises(AgentRuntimeError) as caught:
         guard.check_tool_call("fs_write", {"path": "notes.txt", "content": "new"})
     assert caught.value.result_payload["error_code"] == "checkpoint_unavailable"
-    assert caught.value.result_payload["retryable"] is False
+    assert caught.value.result_payload["retryable"] is True
     assert caught.value.result_payload["dispatch_state"] == "not_dispatched"
     guard.check_tool_call("fs_read", {"path": "notes.txt"})
     ready[0] = True
@@ -1101,6 +1102,43 @@ def test_stdio_bridge_failed_session_create_releases_transient_state(
     assert "failed-create" not in bridge._sessions  # noqa: SLF001
     assert "failed-create" not in bridge._event_buffers  # noqa: SLF001
     assert "failed-create" not in bridge._event_dropped_counts  # noqa: SLF001
+
+
+@pytest.mark.parametrize(
+    ("number", "code"), [(errno.ENOSPC, "disk_full"), (errno.EROFS, "disk_read_only")]
+)
+def test_session_create_on_a_disk_that_takes_no_files_says_so_and_nothing_else(
+    number: int,
+    code: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out = io.StringIO()
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+    monkeypatch.setattr(stdio_bridge, "load_config", lambda: AppConfig(model="test-model"))
+
+    out = io.StringIO()
+
+    def fail_create(**_kwargs: Any) -> Any:
+        try:
+            raise OSError(number, "Не хватает места", "/home/someone/private-name.json")
+        except OSError as exc:
+            raise RuntimeError("could not write sk-should-never-cross") from exc
+
+    bridge = StdioBridge(stdout=out, create_session_fn=fail_create)
+    bridge.process_line(
+        _request(
+            "session.create",
+            {"workspace": os.fspath(tmp_path), "mode": "readonly", "session_id": "full"},
+            request_id="full-disk",
+        )
+        + "\n"
+    )
+    error = _response_by_id(out, "full-disk")["error"]
+    assert error["code"] == code
+    assert error["message"] == f"{os.strerror(number)}."
+    assert "private-name" not in out.getvalue()
+    assert "sk-should" not in out.getvalue()
 
 
 def test_stdio_bridge_rejects_inline_secret_without_echoing_it(

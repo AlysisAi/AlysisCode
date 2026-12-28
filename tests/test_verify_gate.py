@@ -19,6 +19,7 @@ from alysis_code.verification_contract import (
     build_verification_command_specs,
 )
 from alysis_code.verify_gate import (
+    VERIFY_FAILED_OUTPUT_CHARS,
     ResolvedVerifyCommands,
     VerifyCommandResult,
     VerifyError,
@@ -95,7 +96,7 @@ def test_a_check_that_runs_out_of_time_reports_what_it_had_printed(
 
     assert (result.command_results[0].exit_code, payload["all_passed"]) == (124, False)
     assert preview.startswith("Command timed out after 5s\n")
-    assert len(preview) <= 400
+    assert len(preview) <= VERIFY_FAILED_OUTPUT_CHARS + 100
     for text in ("second part starts", "waiting for the database"):
         assert text in preview
         assert text in (tmp_path / "verify.txt").read_text(encoding="utf-8")

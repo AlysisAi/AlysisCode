@@ -10,7 +10,9 @@ and decides, from its own reading of the request, whether any of them matters.
 from __future__ import annotations
 
 import json
+import re
 import shlex
+import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -18,6 +20,35 @@ from typing import Any
 
 _MAX_ITEMS = 5
 _MAX_PARSED_BYTES = 1_000_000
+#: What the model answers when the facts change nothing about the reply it already gave.
+REPLY_STANDS = "UNCHANGED"
+
+
+def _bare(text: str) -> str:
+    return text.strip(" \t\r\n*_`'\".").upper()
+
+
+def says_reply_stands(text: str) -> bool:
+    return _bare(text) == REPLY_STANDS
+
+
+class ReplyStandsFilter:
+    """Keeps that one word off the screen: holds a streamed reply back while it may be it."""
+
+    def __init__(self) -> None:
+        self._held: str | None = ""
+
+    def reset(self) -> None:
+        self._held = ""
+
+    def feed(self, text: str) -> str:
+        if self._held is None:
+            return text
+        self._held += text
+        if REPLY_STANDS.startswith(_bare(self._held)):
+            return ""
+        text, self._held = self._held, None
+        return text
 
 
 @dataclass(frozen=True)
@@ -27,6 +58,8 @@ class FinishFacts:
     unparseable_files: tuple[tuple[str, str], ...] = ()
     missing_paths: tuple[str, ...] = ()
     services_not_ready: tuple[str, ...] = ()
+    #: What commands left out of Office files that was there before; told whatever the turn did.
+    office_losses: tuple[str, ...] = ()
 
     def __bool__(self) -> bool:
         return bool(
@@ -35,6 +68,7 @@ class FinishFacts:
             or self.unparseable_files
             or self.missing_paths
             or self.services_not_ready
+            or self.office_losses
         )
 
     def as_payload(self) -> dict[str, Any]:
@@ -44,6 +78,7 @@ class FinishFacts:
             "unparseable_files": [list(item) for item in self.unparseable_files],
             "missing_paths": list(self.missing_paths),
             "services_not_ready": list(self.services_not_ready),
+            "office_losses": list(self.office_losses),
         }
 
     def message(self) -> str:
@@ -81,14 +116,23 @@ class FinishFacts:
                 "- Started in this turn as a workspace preview, not stopped by you, and not "
                 "ready now: " + "; ".join(self.services_not_ready) + "."
             )
+        if self.office_losses:
+            lines.append(
+                "- A command left less in these Office files than they held. Unless the request "
+                "asked for exactly that, put it right or tell the person in the reply what is "
+                "gone and where the original is: " + "; ".join(self.office_losses) + "."
+            )
         if not lines:
             return ""
         return (
-            "Facts the host observed in this turn, stated without judging the request. "
-            "Re-read the request: act on a fact only if the request asks for it "
-            "(for example run the command, repair the file, create the path, restart the "
-            "service), and "
-            "otherwise finish. This is stated once.\n" + "\n".join(lines)
+            "Facts the host observed in this turn, stated once and without judging the request:\n"
+            + "\n".join(lines)
+            + "\nRe-read the request: act on a fact only if the request asks for it (for example "
+            "run the command, repair the file, create the path, restart the service).\n"
+            "If nothing is left to do and your last reply is right as it is, do not write it "
+            f"again: answer with only the word {REPLY_STANDS}, and the person gets that reply. "
+            "Otherwise take the missing step, or write the whole corrected answer to their latest "
+            "message, which then takes its place."
         )
 
 
@@ -235,6 +279,57 @@ def _parse_problem(path: Path) -> str | None:
     return None
 
 
+# What people write for the part of a name that differs from file to file: words of repeated
+# letters ("NNN", "YYYY-MM-DD", "YYYYMMDD"), "###", or a word in brackets ("<name>", "{date}").
+_VARYING_PART = re.compile(r"(?<![^\W\d_])(?:([^\W\d_])\1+)+(?![^\W\d_])|#{2,}|<[^<>]+>|\{[^{}]+\}")
+
+
+def names_many_files(path: str) -> bool:
+    """Whether a written path is a pattern for the names of files, not the name of one."""
+    return _VARYING_PART.search(path) is not None
+
+
+def _name_parts(path: str) -> tuple[str, ...]:
+    return PurePosixPath(unicodedata.normalize("NFC", path).casefold()).parts
+
+
+def _stands_for(written: str, made: str) -> bool:
+    """Whether one part of a written path is that part of a real one, or its pattern."""
+    pattern, end = "", 0
+    for match in _VARYING_PART.finditer(written):
+        pattern += re.escape(written[end : match.start()]) + ".+"
+        end = match.end()
+    return re.fullmatch(pattern + re.escape(written[end:]), made) is not None
+
+
+def missing_written_paths(
+    root: Path, written_paths: Iterable[str], touched_paths: Iterable[str]
+) -> list[str]:
+    """The written paths that are not there, in order.
+
+    A path is not missing when the turn made or changed it inside another folder (the
+    request may name the folder in words), nor when it is the pattern of files it made.
+    """
+    made: list[tuple[str, ...]] | None = None
+    missing: list[str] = []
+    for relative in written_paths:
+        try:
+            present = (root / relative).exists()
+        except OSError:
+            continue
+        if present or relative in missing:
+            continue
+        if made is None:
+            made = [_name_parts(path) for path in touched_paths if (root / path).is_file()]
+        parts = _name_parts(relative)
+        if not any(
+            len(parts) <= len(path) and all(map(_stands_for, parts, path[-len(parts) :]))
+            for path in made
+        ):
+            missing.append(relative)
+    return missing
+
+
 def collect_finish_facts(
     *,
     root: Path,
@@ -242,6 +337,7 @@ def collect_finish_facts(
     required_commands: Iterable[str] = (),
     observed_commands: Iterable[tuple[str, bool | None, int | None]] = (),
     created_paths: Iterable[str] = (),
+    touched_paths: Iterable[str] = (),
     written_paths: Iterable[str] = (),
     services_not_ready: Iterable[str] = (),
 ) -> FinishFacts:
@@ -250,10 +346,11 @@ def collect_finish_facts(
     `request_commands` are command lines the user wrote; `required_commands`
     are those the model declared as requirements, which the completion gate
     already enforces. `observed_commands` are (command, passed, exit code) in
-    the order they ran this turn. `created_paths` are files the turn created and
-    `written_paths` are workspace paths the user wrote as paths and the model
-    did not declare. `services_not_ready` describes workspace previews the turn
-    started, did not stop itself, and that are not ready now.
+    the order they ran this turn. `created_paths` are files the turn created,
+    `touched_paths` all it made, moved or changed, and `written_paths` are workspace
+    paths the user wrote as paths and the model did not declare. `services_not_ready`
+    describes workspace previews the turn started, did not stop itself, and that are not
+    ready now.
     """
     observed = [item for item in observed_commands if item[0]]
     enforced = set(required_commands)
@@ -272,14 +369,7 @@ def collect_finish_facts(
         problem = _parse_problem(root / relative)
         if problem:
             unparseable.append((relative, problem))
-    missing: list[str] = []
-    for relative in written_paths:
-        try:
-            present = (root / relative).exists()
-        except OSError:
-            continue
-        if not present and relative not in missing:
-            missing.append(relative)
+    missing = missing_written_paths(root, written_paths, touched_paths)
     return FinishFacts(
         commands_not_run=tuple(not_run[:_MAX_ITEMS]),
         commands_failed=tuple(failed[:_MAX_ITEMS]),

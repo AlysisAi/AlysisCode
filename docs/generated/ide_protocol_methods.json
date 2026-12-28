@@ -137,7 +137,8 @@
         "host_capabilities",
         "reasoning_trace",
         "provider_request_phase_version",
-        "task_output_directory"
+        "task_output_directory",
+        "product"
       ]
     },
     "chat.send": {
@@ -237,7 +238,8 @@
         "session_id"
       ],
       "optional_params": [
-        "limit"
+        "limit",
+        "review"
       ]
     },
     "checkpoint.diff": {
@@ -257,7 +259,8 @@
       ],
       "optional_params": [
         "yes",
-        "confirm"
+        "confirm",
+        "files"
       ],
       "mutates": true,
       "workspace_trust_required": true,
@@ -270,7 +273,8 @@
       ],
       "optional_params": [
         "yes",
-        "confirm"
+        "confirm",
+        "files"
       ],
       "mutates": true,
       "workspace_trust_required": true,

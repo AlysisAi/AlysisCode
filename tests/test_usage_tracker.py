@@ -1122,12 +1122,6 @@ def test_usage_summary_groups_calibration_by_provider_request_shape() -> None:
     assert snapshot["records"] == 1
     assert snapshot["calibration_calls"] == 1
     assert snapshot["group_filter"]["provider_key"] == "openai"
-    assert summary.calibration_group_rows()
-    openai_rows = [
-        row for row in summary.calibration_group_rows() if row["provider_key"] == "openai"
-    ]
-    assert len(openai_rows) == 1
-    assert openai_rows[0]["request_mode"] == "previous_response_id"
     assert openai_record.request_plan == {
         "input_mode": "previous_response_id",
         "cache_strategy": "openai_prompt_cache",

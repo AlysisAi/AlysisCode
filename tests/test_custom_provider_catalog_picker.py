@@ -90,7 +90,7 @@ def test_custom_picker_merges_real_catalog_once_and_keeps_unknown_compatibility(
     unknown = next(row for row in first if row[0] == "new-model")
     known = next(row for row in first if row[0] == "known-chat")
     assert "chat compatibility unverified" in unknown[1]
-    assert "does not declare endpoint compatibility" in unknown[2]
+    assert "doesn't say whether this model works in chat" in unknown[2]
     assert "live provider catalog" in unknown[2] and "NVIDIA" not in unknown[2]
     namespaced = next(row for row in first if row[0] == "namespace/another-model")
     assert "hosted model from" not in namespaced[2]

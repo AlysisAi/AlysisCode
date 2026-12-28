@@ -60,7 +60,7 @@ from typing import Any
 from ..branding import env_get
 from ..config import normalize_verify_module_invocation
 from ..verification_command_analysis import analyze_verification_command
-from .regression_baseline import TestReport, node_id_file_path
+from .regression_baseline import TestReport, failing_before, node_id_file_path
 
 # ---------------------------------------------------------------------------
 # Kill-switch + policy (mirrors the evidence-v2 / regression / repro idiom)
@@ -1519,8 +1519,9 @@ def assess_blast_radius(
     An older run cannot validate a later edit or cleanup. The baseline does not: every
     clean-tree run observed the same unpatched tree, so their coverage and their
     failures compose into one baseline, and attribution is then decided per failing
-    test against what that composite actually ran. A failure the baseline never
-    covered is ``unattributed`` -- never guessed into either column.
+    test against what that composite actually ran. A run whose selection isn't known adds
+    only the failures it showed. A failure the baseline never covered is ``unattributed``
+    -- never guessed into either column.
     """
     resolved_policy = policy or BlastRadiusPolicy()
     common: dict[str, Any] = {
@@ -1566,6 +1567,9 @@ def assess_blast_radius(
     )
     baseline_failing = frozenset(
         test_id for run in baseline_runs for test_id in run.report.failing_ids
+    ) | failing_before(
+        gate.command,
+        ((run.command, run.report) for run in usable if run.phase == ScopePhase.BASELINE),
     )
     created = _created_components(agent_created_paths)
 
@@ -1576,10 +1580,10 @@ def assess_blast_radius(
     for test_id in gate.report.failing_ids:
         if _id_file_is_agent_created(test_id, created):
             agent_authored.append(test_id)
-        elif not baseline_runs:
-            unattributed.append(test_id)
         elif test_id in baseline_failing:
             pre_existing.append(test_id)
+        elif not baseline_runs:
+            unattributed.append(test_id)
         elif selection_covers(baseline_selectors, node_id_file_path(test_id) or ""):
             new_failures.append(test_id)
         else:
@@ -1649,7 +1653,9 @@ BLAST_RADIUS_TURN_DIRECTIVE = (
     "and I will not attribute it to your change. Without it I cannot tell your breakage "
     "apart from breakage that was already in the repo.\n"
     "- AFTER your fix verifies, run that same set again. Anything failing now that passed "
-    "in the baseline is a regression you introduced, and it is part of your task.\n"
+    "in the baseline is a regression you introduced, and it is part of your task. The one "
+    "exception is a test that fails because the user asked for exactly this change, such as "
+    "undoing a fix: then the change stays, and your answer names the tests that fail now.\n"
     "- Repair regressions by narrowing your change, not by widening it. If one change "
     "breaks a large number of previously passing tests, the approach itself is wrong: "
     "revert it and write a narrower patch rather than patching up each failing test.\n"
@@ -1734,6 +1740,16 @@ def _format_ids(ids: Sequence[str]) -> str:
     return rendered
 
 
+# The person's request outranks the tests: undoing or removing something can be meant to break
+# what a test expects, and a repair would bring back what the person wanted gone.
+REQUESTED_BREAKAGE_GUIDANCE = (
+    "First compare with the request: when a test fails only because the user asked for exactly "
+    "this change (for example to undo, remove or change that behaviour), keep the change as it "
+    "is, do not bring the old behaviour back in any form, and name in your answer the tests that "
+    "fail now and why. Otherwise: "
+)
+
+
 def build_blast_radius_nudge_line(assessment: BlastRadiusAssessment) -> str:
     """The bounded repair nudge for the current blast-radius status."""
     if not assessment.applicable:
@@ -1754,7 +1770,8 @@ def build_blast_radius_nudge_line(assessment: BlastRadiusAssessment) -> str:
         return (
             f"- Your change broke {len(assessment.new_failures)} tests that passed before it: "
             + _format_ids(assessment.new_failures)
-            + f". That many failures from one change means the change itself is too broad, "
+            + f". {REQUESTED_BREAKAGE_GUIDANCE}that many failures from one change means the "
+            f"change itself is too broad, "
             f"not that each test needs fixing. Revert it and write a narrower patch that "
             f"touches only what the task requires, then re-run both your reproduction and "
             f"`{baseline}`. Do not edit, skip, or delete those tests."
@@ -1763,104 +1780,51 @@ def build_blast_radius_nudge_line(assessment: BlastRadiusAssessment) -> str:
         "- Tests your change broke (they passed in the clean-tree baseline of "
         f"`{baseline}`): "
         + _format_ids(assessment.new_failures)
-        + ". Fix them while keeping your fix intact - prefer narrowing your change over "
+        + f". {REQUESTED_BREAKAGE_GUIDANCE}fix them while keeping your fix intact - prefer "
+        "narrowing your change over "
         "adding more of it - then re-run both your reproduction and this scope. Do not "
         "edit, skip, or delete those tests to make them pass."
     )
 
 
-_STATUS_SUMMARY_LINES = {
-    BlastRadiusStatus.CLEAN: (
-        "Blast radius: re-ran {count} nearby test file(s) after the fix{detail}; nothing "
-        "that passed before it fails now."
-    ),
-    BlastRadiusStatus.REGRESSED: (
-        "⛔ REGRESSIONS INTRODUCED — {n} test(s) that passed before my change now fail: "
-        "{ids}. Baseline: `{baseline}`. I could not clear these within this run, so this "
-        "result ships with KNOWN BREAKAGE outside the fix itself."
-    ),
-    BlastRadiusStatus.UNATTRIBUTED: (
-        "⚠️ Blast radius: ran {count} nearby test file(s) after the fix{detail}, but with no "
-        "clean-tree run covering them {attribution_detail}"
-    ),
-    BlastRadiusStatus.GATE_MISSING: (
-        "⚠️ Blast radius: the tests around what I changed ({count} file(s)) were never run "
-        "after the fix, so nothing confirms the change did not break them."
-    ),
-    BlastRadiusStatus.UNREADABLE: (
-        "⚠️ Blast radius: the tests around what I changed ({count} file(s)) ran after the "
-        "fix{detail}, but I could not read per-test results out of the runner's output, so "
-        "I cannot say whether the change broke any of them."
-    ),
-}
+def blast_radius_findings(
+    assessment: BlastRadiusAssessment, *, code_changed_earlier: bool = False
+) -> list[tuple[str, int | tuple[str, ...]]]:
+    """What the person is told about the tests around the change (``run_outcome.check_notes``).
 
-
-def build_blast_radius_status_summary(assessment: BlastRadiusAssessment) -> str:
-    """The visible blast-radius line appended to the summary.
-
-    Emitted for every applicable turn, satisfied or not: a clean result says so
-    plainly, and an unresolved regression leads with the failures. Reporting success
-    without naming what else the change touched is the failure mode this whole step
-    exists to remove, so silence is never an option here.
+    There is something for every applicable turn, satisfied or not: a clean result says so
+    plainly, and an unresolved regression names the failures. Reporting success without
+    naming what else the change touched is the failure mode this whole step exists to
+    remove, so silence is never an option here. ``code_changed_earlier`` is whether an earlier
+    request of the chat changed code: a failure from before this one can come from there.
     """
     if not assessment.applicable:
-        return ""
-    template = _STATUS_SUMMARY_LINES.get(assessment.status, "")
-    if not template:
-        return ""
-    command = (assessment.gate_command or "").strip()
-    unattributed_ids = assessment.new_failures or assessment.unattributed
-    reported_failures = (
-        assessment.new_failures
-        + assessment.unattributed
-        + assessment.pre_existing
-        + assessment.agent_authored
+        return []
+    files = len(assessment.scope.paths)
+    findings: list[tuple[str, int | tuple[str, ...]]] = []
+    if assessment.status == BlastRadiusStatus.CLEAN:
+        findings.append(("nearby_tests_ok", files))
+    elif assessment.status == BlastRadiusStatus.GATE_MISSING:
+        findings.append(("nearby_tests_not_run", files))
+    elif assessment.status == BlastRadiusStatus.UNREADABLE:
+        findings.append(("nearby_tests_unreadable", files))
+    failures = (
+        # Proven breakage, failures that could not be attributed, and the ones that aren't
+        # the change's doing.
+        ("tests_broken", assessment.new_failures),
+        ("tests_cause_unknown", assessment.unattributed),
+        (
+            "tests_failed_at_start" if code_changed_earlier else "tests_failed_before",
+            assessment.pre_existing,
+        ),
+        ("own_tests_failing", assessment.agent_authored),
     )
-    if assessment.status == BlastRadiusStatus.UNATTRIBUTED and not reported_failures:
-        # A missing baseline limits comparison, not the observed passing result.
-        # Keep the assessment unchanged: it must not become proof of no regression.
-        template = (
-            "Checks passed: ran {count} nearby test file(s) after the change{detail}; "
-            "no failures were reported. No pre-change baseline covers this scope, "
-            "so a before/after comparison is unavailable."
-        )
-    attribution_detail = (
-        "I cannot tell whether these failures are mine: "
-        f"{_format_ids(unattributed_ids)}. Their cause is UNATTRIBUTED — neither confirmed "
-        "pre-existing nor confirmed a regression."
-        if unattributed_ids
-        else ("a before/after comparison is unavailable for this scope.")
-    )
-    line = template.format(
-        count=len(assessment.scope.paths),
-        detail=f" (`{command}`)" if command else "",
-        n=len(assessment.new_failures),
-        # Whichever column this status is about: proven breakage, else the failures
-        # that could not be attributed.
-        ids=_format_ids(unattributed_ids),
-        attribution_detail=attribution_detail,
-        baseline=assessment.baseline_command or "the clean-tree baseline",
-    )
-    if assessment.agent_authored:
-        line += f" Failing agent-authored tests: {_format_ids(assessment.agent_authored)}."
-    if assessment.pre_existing:
-        line += (
-            f" Failures also observed before the change: {_format_ids(assessment.pre_existing)}."
-        )
-    if assessment.status == BlastRadiusStatus.REGRESSED and assessment.over_broad:
-        line += (
-            f" Breaking {len(assessment.new_failures)} previously passing tests means the "
-            "change is over-broad and should be rewritten narrowly, not patched up test by "
-            "test."
-        )
-    if assessment.scope.dropped_for_runtime:
-        line += (
-            f" Scope was shrunk to stay inside the runtime cap; "
-            f"{len(assessment.scope.dropped_for_runtime)} further test file(s) were not run."
-        )
-    elif assessment.scope.dropped_for_cap:
-        line += (
-            f" Scope was capped; {len(assessment.scope.dropped_for_cap)} further test file(s) "
-            "were not run."
-        )
-    return f"\n\n---\n{line}"
+    findings.extend((note, ids) for note, ids in failures if ids)
+    if assessment.status == BlastRadiusStatus.UNATTRIBUTED and not findings:
+        # A missing baseline limits comparison, not the observed passing result. It says only
+        # that they passed: it must not become proof of no regression.
+        findings.append(("nearby_tests_passed", files))
+    left_out = assessment.scope.dropped_for_runtime or assessment.scope.dropped_for_cap
+    if findings and left_out:
+        findings.append(("nearby_tests_left_out", len(left_out)))
+    return findings

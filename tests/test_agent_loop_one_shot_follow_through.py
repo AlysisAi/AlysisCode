@@ -6028,11 +6028,10 @@ def test_one_shot_runtime_messages_remain_english_without_explicit_override(
     assert "Understanding your request." in "\n".join(progress_events)
     assert all("Κατανοώ το αίτημά σου." not in message for message in progress_events)
     assert not any(event.get("type") == "final_summary_rewrite" for event in events)
-    assert surface.final_messages[-1].startswith(
-        final_summary + "\n\nPreserved verified checkpoint:"
-    )
+    # The checkpoint is kept for the host. The reply stays what the model said.
     checkpoint = session.last_turn_outcome["best_verified_checkpoint"]
-    assert Path(checkpoint["archive_path"]).as_posix() in surface.final_messages[-1]
+    assert Path(checkpoint["archive_path"]).is_file()
+    assert surface.final_messages[-1] == final_summary
 
 
 def test_runtime_message_falls_back_to_english_for_unsupported_language() -> None:

@@ -83,7 +83,7 @@ class PlanningController:
                     or state.persona_write_globs != applied.persona_write_globs
                 )
             ):
-                return "A newer persona write scope is active. Return cannot replace it; review an explicit persona selection instead."
+                return "The persona or its write scope changed since, so Return cannot restore the old one. Choose a persona instead."
             if not state.personas_enabled and prior.persona != state.persona:
                 return "Persona modes are disabled; cannot restore the previous persona."
         else:

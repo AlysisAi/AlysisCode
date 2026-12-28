@@ -32,6 +32,7 @@ import json
 import math
 import os
 import platform
+import random
 import re
 import secrets
 import sys
@@ -40,7 +41,7 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from http.client import HTTPException
@@ -62,6 +63,7 @@ from .config import (
 from .device_identity import get_installation_id
 from .host_browser import is_wsl, open_url
 from .llm.managed_gateway_tls import account_opener
+from .llm.rate_limit_metadata import retry_timing
 from .profile_presets import canonical_model_alias_for_preset, get_preset, make_profile_from_preset
 from .profiles import (
     DEFAULT_OPENAI_BASE_URL,
@@ -81,6 +83,7 @@ _DEFAULT_POLL_INTERVAL_S = 5.0
 # Kept short: model discovery runs inline while rendering the interactive `/config`
 # model picker, so an offline/slow gateway must not stall the menu for long.
 _MODELS_TIMEOUT_S = 6.0
+_MODELS_BUSY_S = 9.0
 
 _FRESH_LOGIN_DEFAULT_MODEL = "gpt-6-luna"
 
@@ -610,12 +613,13 @@ def _account_billing(value: object) -> dict[str, Any] | None:
 _refused_keys: set[str] = set()
 
 
-def sign_in_refused() -> bool:
-    """Whether the account service refused the saved sign-in when ``fetch_trial_status`` last asked.
+def sign_in_refused(key: str | None = None) -> bool:
+    """Whether the account service refused the sign-in when ``fetch_trial_status`` last asked.
+    ``key``: the saved account key by default.
 
     Offline or a server error is never a refusal. The saved key stays: only the person signs out.
     """
-    key = load_persisted_profile_keys().get(cloud.PROFILE_KEY)
+    key = key or load_persisted_profile_keys().get(cloud.PROFILE_KEY)
     return bool(key) and hashlib.sha256(key.encode("utf-8")).hexdigest() in _refused_keys
 
 
@@ -633,6 +637,7 @@ def fetch_trial_status(cfg: AppConfig, *, key: str | None = None) -> TrialStatus
     if not key:
         return None
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    _refused_keys.discard(digest)
     try:
         request = urllib.request.Request(
             cloud.account_status_url(),
@@ -642,7 +647,6 @@ def fetch_trial_status(cfg: AppConfig, *, key: str | None = None) -> TrialStatus
         with account_opener(request.full_url, _AccountNoRedirect()).open(
             request, timeout=8
         ) as response:
-            _refused_keys.discard(digest)
             raw = response.read(65_537)
         if len(raw) > 65_536:
             return None
@@ -1138,6 +1142,7 @@ def billing_with_model_availability(
         pictures = images.result() if images is not None else frozenset()
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
+    served = _served_for_plan(key, served, paid["models"], pictures)
     ids = set(served) if served is not None else None
     models = []
     for model in paid["models"]:
@@ -1159,12 +1164,38 @@ def billing_with_model_availability(
     return {**billing, "paid": {**paid, "models": models}}
 
 
-class ModelListRateLimited(Exception):
-    """The listing was throttled. Only an explicit gateway code identifies a plan limit."""
+def _served_for_plan(
+    key: str | None,
+    served: list[str] | None,
+    plan_models: list[dict[str, Any]],
+    pictures: Collection[str],
+) -> list[str] | None:
+    """``served``, asked for again when it is older than a change of the plan."""
+    if not served:
+        return served
+    expected = {
+        row["model"]
+        for row in plan_models
+        if row.get("available") is not False and row["model"] not in pictures
+    }
+    if expected <= set(served):
+        return served
+    newer = gateway_models(key, expected=expected)
+    return served if newer is None else newer
 
-    def __init__(self, *, plan_limit: bool) -> None:
+
+class ModelListRateLimited(Exception):
+    """The listing was throttled. Only an explicit gateway code identifies a plan limit.
+    ``retry_after``: the seconds the gateway asked to wait, 0 when it didn't say."""
+
+    def __init__(self, *, plan_limit: bool, retry_after: int = 0) -> None:
         super().__init__("Model listing rate limited")
         self.plan_limit = plan_limit
+        self.retry_after = retry_after
+
+
+class ModelListSignInRefused(Exception):
+    """The account no longer accepts the sign-in the models were asked for with."""
 
 
 def _plan_limit(error: urllib.error.HTTPError) -> bool:
@@ -1179,13 +1210,26 @@ def _plan_limit(error: urllib.error.HTTPError) -> bool:
     return isinstance(detail, dict) and detail.get("code") == "plan_limit_reached"
 
 
-def gateway_models(key: str | None = None, *, report_limits: bool = False) -> list[str] | None:
+def gateway_models(
+    key: str | None = None, *, report_refusals: bool = False, expected: Collection[str] = ()
+) -> list[str] | None:
     """The model ids the account gateway serves ``key``, in its order, from its authenticated
-    listing; None when they couldn't be read. Owl discovery opts into a typed refusal on 429.
-    ``key``: the saved account key by default."""
+    listing; None when they couldn't be read. Owl discovery opts into typed refusals on 401 and 429.
+    ``key``: the saved account key by default. One answer serves everyone who asks within a few
+    minutes; ``expected`` are models that must have been asked about (account_model_list.py)."""
+    from .account_model_list import shared_model_list
+
     key = key or load_persisted_profile_keys().get(cloud.PROFILE_KEY)
     if not key:
         return None
+    return shared_model_list(
+        (cloud.gateway_base_url(), key),
+        lambda: _read_gateway_models(key, report_refusals),
+        expected=expected,
+    )
+
+
+def _read_gateway_models(key: str, report_refusals: bool) -> list[str] | None:
     try:
         request = urllib.request.Request(
             cloud.models_url(),
@@ -1202,8 +1246,14 @@ def gateway_models(key: str | None = None, *, report_limits: bool = False) -> li
     except urllib.error.HTTPError as error:
         # A rejected credential grants no routes. A service failure is inconclusive.
         with error:
-            if report_limits and error.code == 429:
-                raise ModelListRateLimited(plan_limit=_plan_limit(error)) from None
+            if report_refusals and error.code == 401:
+                raise ModelListSignInRefused from None
+            if report_refusals and error.code == 429:
+                asked = error.headers.get("Retry-After") or ""
+                wait, _ = retry_timing(429, {}, headers={"retry-after": asked})
+                raise ModelListRateLimited(
+                    plan_limit=_plan_limit(error), retry_after=wait
+                ) from None
             return [] if error.code in {401, 403} else None
     except (
         cloud.AlysisCloudConfigError,
@@ -1223,6 +1273,23 @@ def gateway_models(key: str | None = None, *, report_limits: bool = False) -> li
     ):
         return None
     return list(dict.fromkeys(str(row["id"]).strip() for row in rows))
+
+
+def _owl_gateway_models(key: str) -> list[str] | None:
+    """The gateway's listing for ``key``, asked again while it says to come back in a moment.
+
+    Every chat's engine lists the models before its first answer. When a group or a few owls
+    start together the gateway turns some away for a second, which says nothing about the
+    models. The extra wait differs, so that they don't all come back at the same moment."""
+    until = time.monotonic() + _MODELS_BUSY_S
+    while True:
+        try:
+            return gateway_models(key, report_refusals=True)
+        except ModelListRateLimited as limit:
+            wait = limit.retry_after * random.uniform(1.0, 2.0)
+            if limit.plan_limit or not wait or time.monotonic() + wait > until:
+                raise
+        time.sleep(wait)
 
 
 def account_model_catalog(key: str) -> list[dict[str, Any]] | None:
@@ -1256,20 +1323,22 @@ def account_model_rows(
     try:
         billing = pool.submit(fetch_trial_status, AppConfig(), key=key)
         images = pool.submit(picture_models, key)
-        served = (
-            gateway_models(key) if allow_gateway_only else gateway_models(key, report_limits=True)
-        )
+        served = gateway_models(key) if allow_gateway_only else _owl_gateway_models(key)
         if not allow_gateway_only and served == []:
             return []
         status, pictures = billing.result(), images.result()
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
     if not allow_gateway_only and status is None:
+        if sign_in_refused(key):
+            raise ModelListSignInRefused
         return None
     paid = (status.billing or {}).get("paid") if status is not None else None
     if isinstance(paid, dict) and isinstance(paid.get("models"), list):
         # Older plan catalogs predate the gateway check: their models are open unless they say.
         checked = paid.get("credit_unit_version") == "paid-base-display-v1"
+        if checked:
+            served = _served_for_plan(key, served, paid["models"], pictures)
         # The plan also lists the models its pictures are made with; nobody thinks with those.
         rows = []
         for row in paid["models"]:
@@ -1979,9 +2048,6 @@ def _poll_for_key(grant: _DeviceGrant, *, timeout_s: float) -> str:
 # ---------------------------------------------------------------------------
 # Profile + formatting internals
 # ---------------------------------------------------------------------------
-def _str_or_none(value: object) -> str | None:
-    text = str(value).strip() if value is not None else ""
-    return text or None
 
 
 def _int_or_none(value: object) -> int | None:

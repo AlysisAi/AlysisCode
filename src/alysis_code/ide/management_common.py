@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
@@ -12,16 +11,10 @@ from ..config import ConfigError
 from ..workspace_binding import WorkspaceAction, WorkspaceBindingError
 from ..workspace_binding_ui import resolve_startup_workspace_binding
 from .protocol import (
-    _SECRET_ASSIGNMENT_PATTERN,
     ProtocolError,
     RequestId,
     secret_text_redactor,
 )
-
-_URL_USERINFO_PATTERN = re.compile(
-    r"(?i)\b((?:git\+)?https?://)([^/@\s]+)@([A-Za-z0-9.-]+(?::\d+)?)"
-)
-
 
 MUTATING_MANAGEMENT_METHODS = frozenset(
     {
@@ -129,6 +122,7 @@ def _workspace_root_from_params(
     required: bool,
 ) -> Path:
     raw = params.get("workspace", params.get("path"))
+    named = raw is not None
     if raw is None:
         if required:
             raise ProtocolError(
@@ -144,6 +138,8 @@ def _workspace_root_from_params(
             interactive=False,
             create_if_missing=False,
             allow_broad_workspace=_optional_bool(params, "allow_broad_workspace", default=False),
+            # A folder the host names is one a person opened there; only the default is a guess.
+            chosen_folder=named,
             source="ide_management_param",
             action=WorkspaceAction.CHAT,
         )
@@ -225,21 +221,14 @@ def _redact_payload(value: Any) -> Any:
         if isinstance(item, (list, tuple)):
             return [_walk(child) for child in item]
         if isinstance(item, str):
-            return _redact_secret_string(item, redact_text)
+            return redact_text(item)
         return item
 
     return _walk(value)
 
 
 def _redact_management_error_message(message: str) -> str:
-    return _redact_secret_string(str(message), secret_text_redactor())
-
-
-def _redact_secret_string(value: str, redact_text: Callable[[str], str]) -> str:
-    redacted = redact_text(value)
-    redacted = _SECRET_ASSIGNMENT_PATTERN.sub(r"\1<redacted>", redacted)
-    redacted = _URL_USERINFO_PATTERN.sub(r"\1<redacted>@\3", redacted)
-    return redacted
+    return secret_text_redactor()(str(message))
 
 
 def _unsafe_payload_response_key(key: str) -> bool:

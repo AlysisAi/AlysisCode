@@ -193,14 +193,6 @@ def exact_verify_command_set_scope(commands: Iterable[str]) -> dict[str, Any]:
     }
 
 
-def explicit_backend_safe_kind_scope(kind: str) -> dict[str, Any]:
-    return {
-        "type": SCOPE_EXPLICIT_BACKEND_SAFE_KIND,
-        "safe_kind": str(kind),
-        "backend_owned": True,
-    }
-
-
 def approval_session_scope_for_request(request: Any) -> ApprovalSessionScope:
     kind = str(getattr(request, "kind", "") or "approval")
     raw_scope = getattr(request, "allow_for_session_scope", None)
@@ -354,8 +346,8 @@ def _normalize_files(files: Iterable[Any]) -> tuple[str, ...]:
     normalized: list[str] = []
     seen: set[str] = set()
     for file in files:
-        text = str(file).strip().replace("\\", "/")
-        if not text or text in seen:
+        text = str(file).replace("\\", "/")
+        if not text.strip() or text in seen:
             continue
         seen.add(text)
         normalized.append(text)

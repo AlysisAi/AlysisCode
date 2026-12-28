@@ -834,6 +834,9 @@ class DesktopComputers:
                     workspace_persistent=True,
                     workspace_reopened=computer.executor.workspace_reopened,
                 )
+                missing = getattr(computer.executor, "workspace_left_out", None)
+                if missing:
+                    session.update(workspace_not_saved={**missing, "note": left_out_note(missing)})
             if isinstance(computer.directory, WorkspaceLease):
                 session.update(
                     workspace_id=computer.directory.workspace_id,
@@ -1130,6 +1133,18 @@ class DesktopComputers:
                 + "; use the screen image, keys or commands."
             )
         return result
+
+
+def left_out_note(missing: dict) -> str:
+    """Plain words for what the last save of the workspace could not keep."""
+    names = ", ".join(missing["names"])
+    more = missing["count"] - len(missing["names"])
+    return (
+        "When this computer was last stopped, some of /workspace could not be saved and is gone: "
+        f"{names}{f' and {more} more' if more > 0 else ''}. A save keeps plain files and folders, "
+        "up to 50 MiB in all and 4096 entries, those nearest the top of /workspace first; links "
+        "are not kept. Make again what the work still needs."
+    )
 
 
 def _command_note(result: dict, timeout: int) -> dict:

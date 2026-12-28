@@ -152,7 +152,8 @@ def test_a_digest_copied_with_a_slip_is_not_called_a_changed_file(tmp_path, part
     read = word.inspect(source)
     digests = {"source": read["source_sha256"], "text": read["paragraphs"][0]["text_sha256"]}
     right = digests[part]
-    at = next(n for n in range(30, 60) if right[n] != right[n + 1])
+    middle = len(right) // 2
+    at = next(n for n in range(middle, len(right) - 1) if right[n] != right[n + 1])
     digests[part] = {
         "swapped": right[:at] + right[at + 1] + right[at] + right[at + 2 :],
         "dropped": right[:at] + right[at + 1 :],
@@ -207,7 +208,7 @@ def test_stale_edit_fails_before_adapter_and_leaves_original(tmp_path):
     assert not (tmp_path / "edited.docx").exists()
 
 
-@pytest.mark.parametrize("name", ["../evil.xml", "word/vbaProject.bin", "/evil.xml"])
+@pytest.mark.parametrize("name", ["../evil.xml", "/evil.xml"])
 def test_invalid_office_package_rejected(name):
     data = io.BytesIO()
     with zipfile.ZipFile(data, "w") as archive:
@@ -328,7 +329,8 @@ def test_windows_converter_receives_short_names_and_returns_the_expected_output(
     output.mkdir()
     seen = []
 
-    def convert(executable, short_input, short_output, short_profile, **options):
+    def convert(executable, short_inputs, short_output, short_profile, **options):
+        [short_input] = short_inputs
         assert short_input.read_bytes() == b"source"
         assert all(
             len(str(path)) < 248 and not str(path).startswith("\\\\?\\")
@@ -342,6 +344,41 @@ def test_windows_converter_receives_short_names_and_returns_the_expected_output(
     rendering._convert(Path("soffice"), source, output, folder / "profile", target_format=target)
     assert (output / (source.stem + suffix)).read_bytes() == b"result"
     assert source.read_bytes() == b"source" and not seen[0].exists()
+
+
+@pytest.mark.parametrize("busy", (True, False), ids=("slow but working", "stuck"))
+def test_a_conversion_ends_when_it_stops_working_not_when_the_computer_is_slow(
+    tmp_path, monkeypatch, busy
+):
+    from alysis_code.office import rendering
+    from alysis_code.patient_wait import PatientLimit
+
+    # Writes a little now and then, far longer than the quiet limit, as on a crowded computer.
+    program = tmp_path / "converter.py"
+    program.write_text(
+        "import sys, time, pathlib\n"
+        "for _ in range(30):\n"
+        "    time.sleep(0.1)\n"
+        + ("    sys.stdout.write('page '); sys.stdout.flush()\n" if busy else "")
+        + "pathlib.Path(sys.argv[1]).write_text('done')\n",
+        encoding="utf-8",
+    )
+    result = tmp_path / "result"
+    start = rendering._converter_process
+    monkeypatch.setattr(
+        rendering,
+        "_converter_process",
+        lambda command, log: start([sys.executable, "-I", str(program), str(result)], log),
+    )
+    monkeypatch.setattr(rendering, "OFFICE_CONVERSION", PatientLimit(quiet_s=1, longest_s=60))
+    arguments = (Path("soffice"), [tmp_path / "a.docx"], tmp_path, tmp_path / "profile")
+    if busy:
+        rendering._convert_with_profile(*arguments)
+        assert result.read_text() == "done"
+    else:
+        with pytest.raises(ValueError, match="timed out"):
+            rendering._convert_with_profile(*arguments)
+        assert not result.exists()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows converter Job Object")

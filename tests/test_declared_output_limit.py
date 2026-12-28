@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 import pytest
 
+from alysis_code.config import AppConfig
 from alysis_code.llm import factory
 from alysis_code.llm.gemini_generate_content import GeminiGenerateContentClient
 from alysis_code.llm.openai_compat import OpenAICompatClient
@@ -206,5 +207,5 @@ def test_gemini_names_the_declared_limit() -> None:
 )
 def test_new_clients_carry_the_routes_declared_limit(source: str, expected: int | None) -> None:
     client, _ = _compat([_chat_completion()])
-    finished = factory._finish_client(_meta(source), client, None)
+    finished = factory._finish_client(AppConfig(), _meta(source), client, None)
     assert finished.declared_output_limit_for_model() == expected

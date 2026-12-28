@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import subprocess
 import sys
@@ -13,9 +14,11 @@ from rich.console import Console
 
 import alysis_code.agent_loop as agent_loop_mod
 from alysis_code.agent.errors import UNANSWERED_STEP, ApprovalDeclinedError
+from alysis_code.agent.owl_outcome_check import OUTCOME_CHECK_INSTRUCTIONS
 from alysis_code.agent.subagent_execution import _child_approval_stop
 from alysis_code.agent.tool_definition import ToolDef
 from alysis_code.agent.turn.core import (
+    OWL_STEP_DECLINED,
     _approval_declined_final_text,
     _kept_file_names,
     _raise_if_helper_stopped_on_approval,
@@ -56,7 +59,11 @@ class _FakeClient:
         on_text_delta=None,  # type: ignore[no-untyped-def]
         temperature: float | None = None,
     ) -> LLMResponse:
-        _ = messages, tools, stream, on_text_delta, temperature
+        _ = tools, stream, on_text_delta, temperature
+        if messages[0]["content"] == OUTCOME_CHECK_INSTRUCTIONS:
+            steps = json.loads(messages[1]["content"])["steps"]
+            verdict = [{"id": s["id"], "claims_done": False, "sentence": None} for s in steps]
+            return LLMResponse(content=json.dumps({"steps": verdict}), tool_calls=[], raw={})
         response = self._responses[self.calls]
         self.calls += 1
         return response
@@ -286,8 +293,7 @@ def test_an_owl_says_what_it_did_after_a_declined_action_without_running_it_agai
     )
     session.client = client  # type: ignore[assignment]
     try:
-        assert session.run_turn("Άλλαξε το alpha σε beta και γράψε το later.txt.") == 1
-        assert session.last_turn_outcome["reason"] == "approval_declined"
+        assert session.run_turn("Άλλαξε το alpha σε beta και γράψε το later.txt.") == 0
     finally:
         session.close()
 
@@ -295,14 +301,10 @@ def test_an_owl_says_what_it_did_after_a_declined_action_without_running_it_agai
     assert target.read_text(encoding="utf-8") == "alpha\n"
     assert not later.exists()
     assert client.calls == 2
-    messages, tools = client.requests[1]
-    assert tools is None
+    messages, _tools = client.requests[1]
     answered = {m.get("tool_call_id") for m in messages if m.get("role") == "tool"}
     assert {"tc1", "tc2"} <= answered
-    assert any(
-        m.get("role") == "system" and "was not approved, so that action did not run" in m["content"]
-        for m in messages
-    )
+    assert any(m.get("role") == "system" and OWL_STEP_DECLINED in m["content"] for m in messages)
     assert surface.assistant_done[-1] == account
 
 
@@ -702,14 +704,14 @@ def test_an_owl_leaves_a_step_nobody_answered_ready_for_when_the_person_is_back(
         ]
     )
     try:
-        assert session.run_turn("Απάντησε στο νέο email.") == 1
+        assert session.run_turn("Απάντησε στο νέο email.") == (1 if status == "expired" else 0)
     finally:
         session.close()
     messages, tools = seen[1]
-    assert tools is None
-    told = messages[-1]["content"]
+    assert status == "denied" or tools is None
+    told = str(messages)
     assert ("nobody answered the request to" in told) is (status == "expired")
-    assert ("was not approved" in told) is (status == "denied")
+    assert (OWL_STEP_DECLINED in told) is (status == "denied")
     assert (UNANSWERED_STEP in told) is (status == "expired")
 
 
@@ -754,14 +756,15 @@ def test_a_mail_card_nobody_answered_is_not_told_to_the_owl_as_a_no(
         ]
     )
     try:
-        assert session.run_turn("Απάντησε στο νέο email.") == 1
+        exit_code = session.run_turn("Απάντησε στο νέο email.")
+        assert exit_code == (1 if code == "approval_expired" else 0)
     finally:
         session.close()
     messages, tools = seen[1]
-    assert tools is None
-    told = messages[-1]["content"]
+    assert code == "approval_denied" or tools is None
+    told = str(messages)
     assert ("nobody answered the request to" in told) is (code == "approval_expired")
-    assert ("was not approved" in told) is (code == "approval_denied")
+    assert (OWL_STEP_DECLINED in told) is (code == "approval_denied")
 
 
 def test_run_turn_stops_when_nobody_answers_the_approval(tmp_path: Path) -> None:

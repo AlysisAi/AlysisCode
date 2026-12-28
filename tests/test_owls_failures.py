@@ -14,9 +14,16 @@ import pytest
 from alysis_code.acp.owl_turn import OwlTurnStream
 from alysis_code.agent.connector_result_evidence import ConnectorLinkEvidence
 from alysis_code.agent.reply_check import ReplyCheck
+from alysis_code.agent.turn.events import _emit_tool_call_started_event
+from alysis_code.ide.event_stream import EventContext, ProtocolEventSurface
 from alysis_code.llm.error_metadata import apply_provider_error_metadata
 from alysis_code.llm.provider_limits import owl_provider_retry_scope, run_provider_limited_call
-from alysis_code.llm.types import LLMError
+from alysis_code.llm.types import (
+    LLMError,
+    LLMMalformedReplyError,
+    LLMStreamInterruptedError,
+    LLMStreamTruncatedError,
+)
 from alysis_code.owls_failures import (
     COPY,
     ErrorCause,
@@ -178,9 +185,7 @@ def test_fetch_presence_can_use_the_domain_but_never_private_url_components():
     [
         TimeoutError(),
         type("APITimeoutError", (Exception,), {})(),
-        ConnectionResetError(),
-        ConnectionAbortedError(),
-        BrokenPipeError(),
+        LLMMalformedReplyError("The answer can't be read"),
         *[
             kind("Server disconnected")
             for http in (httpcore, httpx)
@@ -189,9 +194,6 @@ def test_fetch_presence_can_use_the_domain_but_never_private_url_components():
                 http.WriteTimeout,
                 http.PoolTimeout,
                 http.ConnectTimeout,
-                http.RemoteProtocolError,
-                http.ReadError,
-                http.WriteError,
             )
         ],
     ],
@@ -202,6 +204,40 @@ def test_owl_timeout_survives_provider_wrapping(error):
     facts = exception_facts(wrapped)
     assert not facts["offline"]
     assert model_cause(facts, "plan") == ErrorCause.TIMEOUT
+
+
+BROKEN = [
+    LLMStreamInterruptedError("The answer stopped"),
+    LLMStreamTruncatedError("The stream ended"),
+    ConnectionResetError(),
+    ConnectionAbortedError(),
+    BrokenPipeError(),
+    *[
+        kind("Server disconnected")
+        for http in (httpcore, httpx)
+        for kind in (http.RemoteProtocolError, http.ReadError, http.WriteError)
+    ],
+]
+
+
+@pytest.mark.parametrize("structured", [True, False])
+@pytest.mark.parametrize("error", BROKEN, ids=lambda error: type(error).__name__)
+def test_a_broken_connection_is_not_called_a_slow_model(error, structured):
+    wrapped = LLMError("Request failed")
+    wrapped.__cause__ = error
+    facts = exception_facts(wrapped, structured=structured)
+    assert not facts["offline"] and not facts["timeout"]
+    cause = model_cause(facts, "plan")
+    assert failure_fields(cause)["copy"]["title"]["key"] == "title.networkInterrupted"
+    # A wait that ran out says more than the connection that was closed after it.
+    error.__cause__ = httpx.ReadTimeout("No answer")
+    assert model_cause(exception_facts(wrapped), "plan") == ErrorCause.TIMEOUT
+    # An answer from the service says more than the connection.
+    error.__cause__ = None
+    wrapped.provider_status_code = 503
+    assert model_cause(exception_facts(wrapped, structured=True), "plan") == (
+        ErrorCause.PROVIDER_OUTAGE
+    )
 
 
 @pytest.mark.parametrize(
@@ -1717,3 +1753,35 @@ def test_a_long_answer_in_one_line_is_read_at_once(text):
 )
 def test_only_an_answer_that_is_nothing_but_a_record_is_one(text, record):
     assert diagnostic_record(text, authored=True) is record
+
+
+@pytest.mark.parametrize(
+    "name", ["rent agreement " * 30, "Κανονισμός πολυκατοικίας " * 3, "住宅小区管理规约" * 6]
+)
+@pytest.mark.parametrize(("action", "shown"), [("inspect", True), ("edit", False)])
+def test_a_long_file_name_does_not_turn_a_read_into_a_change(name, action, shown):
+    arguments = {
+        "action": action,
+        "source": f"/home/person/owl/files/{name}.pdf",
+        "find": "fine, parking, πρόστιμο, στάθμευση",
+        "path_base": "workspace_root",
+    }
+    events = []
+    surface = ProtocolEventSurface(context=EventContext(session_id="owl"), emit=events.append)
+    _emit_tool_call_started_event(
+        surface, call_id="look", name="document_operation", arguments=arguments
+    )
+    started = next(e["payload"] for e in events if e["type"] == "tool_call_started")
+    assert len(started["arguments_preview"]) == 500
+    updates = []
+    stream = OwlTurnStream(("request", "owl"), updates.append, guarded=True)
+    stream.state("thinking")
+    stream.start_step(started)
+    stream.finish_step({"call_id": "look", "success": True})
+    stream.answer_chunk("Το πρόστιμο είναι 60 €.")
+    stream.end_answer()
+    stream.reply_checked = True
+    stream.finish("completed", {})
+    kinds = [update["event"]["type"] for update in updates]
+    assert ("turn.done" in kinds) is shown
+    assert ("turn.blocked" in kinds) is not shown

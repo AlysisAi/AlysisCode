@@ -13,8 +13,9 @@ from types import SimpleNamespace
 import openpyxl
 import pytest
 import xlsxwriter
+from lxml import etree
 
-from alysis_code.artifact_checks import ArtifactChecks
+from alysis_code.artifact_checks import ArtifactChecks, show_first_pages
 from alysis_code.office import sheets
 from alysis_code.office.__main__ import run
 from alysis_code.office.calculation import NS
@@ -25,6 +26,239 @@ def calculate(root, source="source.xlsx", output="calculated.xlsx"):
     return run(
         SimpleNamespace(workspace=str(root), command="recalculate", source=source, output=output)
     )
+
+
+def _operation(root, monkeypatch, action, spec, output, **more):
+    monkeypatch.setenv("ALYSIS_OFFICE_SOFFICE", str(root / "missing"))
+    (root / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
+    return run_operation(
+        root,
+        {"action": action, "format": "xlsx", "spec": "spec.json", "output": output, **more},
+        read_guard=lambda _path: None,
+        write_guard=lambda _path: None,
+    )
+
+
+def _change(root, monkeypatch, source, changes, output="b.xlsx"):
+    digest = hashlib.sha256((root / source).read_bytes()).hexdigest()
+    spec = {"expected_source_sha256": digest, "changes": changes}
+    return _operation(root, monkeypatch, "edit", spec, output, source=source)
+
+
+def _saved_results(path, sheet, *cells):
+    with zipfile.ZipFile(path) as archive:  # Excel still calculates it anew.
+        assert sheets.wants_calculation(etree.fromstring(archive.read("xl/workbook.xml")))
+    with closing(openpyxl.load_workbook(path, data_only=True)) as book:
+        return [book[sheet][cell].value for cell in cells]
+
+
+def test_without_a_calculator_new_and_changed_workbooks_keep_the_results_that_are_sure(
+    tmp_path, monkeypatch
+):
+    rows = [
+        ["Είδος", "Ποσό", "ΦΠΑ"],
+        ["Ενοίκιο", 500, {"formula": "=ROUND(B2*0.24,2)"}],
+        ["Ρεύμα", 80.5, {"formula": "=ROUND(B3*0.24,2)"}],
+        ["Σύνολο", {"formula": "=SUM(B2:B3)"}, {"formula": "=SUM(C2:C3)"}],
+        [{"formula": '=IF(B4>500,"πάνω","")'}, {"formula": "=B4+C4"}],
+    ]
+    spec = {"sheets": [{"name": "Κόστος", "rows": rows}]}
+    made = _operation(tmp_path, monkeypatch, "create", spec, "a.xlsx")
+    assert made["calculation"]["state"] == "passed" and "tell_the_person" not in made
+    assert made["calculation"]["results"][-1]["value"] == "719.82"
+    cells = ("B4", "C2", "C4", "A5", "B5")
+    assert _saved_results(tmp_path / "a.xlsx", "Κόστος", *cells) == [
+        *(580.5, 120, pytest.approx(139.32), "πάνω", pytest.approx(719.82)),
+    ]
+
+    changes = [
+        {"sheet": "Κόστος", "cell": "B2", "value": 100},
+        {"sheet": "Κόστος", "cell": "D2", "formula": "=TODAY()"},
+        {"sheet": "Κόστος", "cell": "D3", "formula": "=D2+B2"},
+        {"sheet": "Κόστος", "cell": "D4", "formula": "=B2-100"},
+    ]
+    changed = _change(tmp_path, monkeypatch, "a.xlsx", changes)
+    assert changed["calculation"]["state"] == "unavailable"
+    said = changed["tell_the_person"]
+    assert "2 of the 9 formulas" in said and "Κόστος!D2, Κόστος!D3." in said
+    assert _saved_results(tmp_path / "b.xlsx", "Κόστος", *cells, "D2", "D3", "D4") == [
+        *(180.5, 24, pytest.approx(43.32), None, pytest.approx(223.82), None, None, 0),
+    ]
+
+
+def test_without_a_calculator_a_division_by_zero_is_reported(tmp_path, monkeypatch):
+    rows = [["Anteil", 0], ["Summe", {"formula": "=10/B1"}]]
+    made = _operation(
+        tmp_path, monkeypatch, "create", {"sheets": [{"name": "Übersicht", "rows": rows}]}, "a.xlsx"
+    )
+    assert made["calculation"]["state"] == "failed"
+    [error] = made["calculation"]["errors"]
+    assert (error["cell"], error["value"]) == ("B2", "#DIV/0!")
+    assert _saved_results(tmp_path / "a.xlsx", "Übersicht", "B2") == ["#DIV/0!"]
+
+
+def test_a_change_of_look_alone_keeps_the_saved_results(tmp_path, monkeypatch):
+    with xlsxwriter.Workbook(tmp_path / "a.xlsx") as book:
+        sheet = book.add_worksheet("Κόστος")
+        sheet.write_row("A1", [1, 2])
+        sheet.write_formula("C1", "=SUM(A1:B1)", None, 41)  # As the person's own program saved it.
+        sheet.autofilter("A1:C1")
+    calculated_by_its_program(tmp_path / "a.xlsx")
+    look = [{"sheet": "Κόστος", "cell": "A1", "format": {"bold": True}}]
+    changed = _change(tmp_path, monkeypatch, "a.xlsx", look)
+    assert changed["calculation"]["state"] == "unchanged"
+    with closing(openpyxl.load_workbook(tmp_path / "b.xlsx", data_only=True)) as book:
+        assert book.active["C1"].value == 41
+
+
+@pytest.fixture
+def price_list(tmp_path):
+    """A person's workbook, with functions that nothing here can calculate."""
+    with xlsxwriter.Workbook(tmp_path / "a.xlsx") as book:
+        prices, order = book.add_worksheet("Τιμές"), book.add_worksheet("Παραγγελία")
+        prices.write_column("A1", ["ελιές", "μέλι", "τυρί"])
+        prices.write_column("B1", [4, 9, 12.5])
+        order.write_column("A1", ["μέλι", "τυρί"])
+        for row, price in enumerate([9, 12.5], 1):
+            order.write_formula(f"B{row}", f"=VLOOKUP(A{row},Τιμές!A$1:B$3,2,FALSE)", None, price)
+        order.write_formula("B3", "=SUM(B1:B2)", None, 21.5)
+        order.write_formula("C1", '=TEXT(B3,"0.00")', None, "21.50")
+        order.write_formula("C2", '=IF(B3>LARGE(Τιμές!B:B,1),TODAY(),"")', None, 46000)
+        order.write_formula("C3", "=LARGE(Τιμές!B:B,1)+LEN(A9)", None, 12.5)
+        order.write_array_formula("D1:D2", "{=LARGE(Τιμές!B1:B3,1)*{1;2}}", None, 12.5)
+        order.write_number("D2", 25)
+        order.write_formula("E1", "=LEN(D2)", None, 2)
+        book.define_name("Σύνολο", "=Παραγγελία!$B$3")
+        order.write_formula("E2", "=LEN(Σύνολο)", None, 4)
+    calculated_by_its_program(tmp_path / "a.xlsx")
+    return ("B1", "B2", "B3", "C1", "C2", "C3", "D1", "E1", "E2")
+
+
+@pytest.mark.parametrize(
+    ("change", "results"),
+    [
+        # A cell nothing uses: only today's date and what goes by a name are open.
+        (("Παραγγελία", "G1", "σημείωση"), (9, 12.5, 21.5, "21.50", None, 12.5, 12.5, 2, None)),
+        (("Παραγγελία", "A9", "μέλι"), (9, 12.5, 21.5, "21.50", None, None, 12.5, 2, None)),
+        (("Παραγγελία", "A2", "ελιές"), (9, None, None, None, None, 12.5, 12.5, 2, None)),
+        (("Τιμές", "B3", 13), (None,) * 9),
+        (("Τιμές", "B4", 13), (9, 12.5, 21.5, "21.50", None, None, 12.5, 2, None)),
+        # A result typed over: what counts it is worked out from it and from one that was kept.
+        (("Παραγγελία", "B1", 1), (1, 12.5, 13.5, None, None, 12.5, 12.5, 2, None)),
+    ],
+)
+def test_an_edit_keeps_the_results_that_rest_on_no_changed_cell(
+    tmp_path, monkeypatch, price_list, change, results
+):
+    sheet, cell, value = change
+    edit = [{"sheet": sheet, "cell": cell, "value": value}]
+    changed = _change(tmp_path, monkeypatch, "a.xlsx", edit)
+    assert _saved_results(tmp_path / "b.xlsx", "Παραγγελία", *price_list) == list(results)
+    empty = [cell for cell, result in zip(price_list, results, strict=True) if result is None]
+    assert f"{len(empty)} of the " in changed["tell_the_person"]
+
+
+@pytest.mark.parametrize(
+    "formula",
+    [
+        # Excel sums as many cells as the first range has, and B1:B2 is not all of them.
+        '=SUMIF(A1:A5,">1",B1)',
+        "=AVERAGEIF(A1:A5,A2,B1:B2)",
+        # The range between two cells, of which a function or a bracket gives one.
+        "=SUM(B2:INDEX(C2:C5,3))",
+        "=SUM(INDEX(A1:A5,1):INDEX(C1:C5,5))",
+        "=SUM(B1:_xlfn.XLOOKUP(1,A1:A5,C1:C5))",
+        "=SUM((B1):(B5))",
+        "=SUM(B1 : (B5))",
+        # A macro can read what it likes.
+        "=ΔΙΚΗ_ΜΟΥ(A1)",
+    ],
+)
+def test_a_formula_that_uses_cells_it_does_not_name_keeps_no_old_result(
+    tmp_path, monkeypatch, formula
+):
+    with xlsxwriter.Workbook(tmp_path / "a.xlsx") as book:
+        sheet = book.add_worksheet("Κόστος")
+        for row in range(5):
+            sheet.write_row(row, 0, [row + 1, 10, 20])
+        sheet.write_formula("E1", formula, None, 41)
+        sheet.write_formula("E2", '=SUMIF(A1:A2,">1",C1)', None, 42)
+    calculated_by_its_program(tmp_path / "a.xlsx")
+    change = [{"sheet": "Κόστος", "cell": "B4", "value": 1000}]
+    _change(tmp_path, monkeypatch, "a.xlsx", change)
+    assert _saved_results(tmp_path / "b.xlsx", "Κόστος", "E1", "E2") == [None, 42]
+
+
+def test_saved_results_nobody_can_vouch_for_are_not_kept(tmp_path, monkeypatch, price_list):
+    with zipfile.ZipFile(tmp_path / "a.xlsx") as archive:
+        parts = {name: archive.read(name) for name in archive.namelist()}
+    parts["xl/workbook.xml"] = parts["xl/workbook.xml"].replace(
+        b"<calcPr ", b'<calcPr calcMode="manual" '
+    )
+    assert b"manual" in parts["xl/workbook.xml"]
+    with zipfile.ZipFile(tmp_path / "a.xlsx", "w") as archive:
+        for name, data in parts.items():
+            archive.writestr(name, data)
+    edit = [{"sheet": "Παραγγελία", "cell": "G1", "value": 1}]
+    _change(tmp_path, monkeypatch, "a.xlsx", edit)
+    assert _saved_results(tmp_path / "b.xlsx", "Παραγγελία", "B1", "C1") == [None, None]
+
+
+def _work_out(tmp_path, fill, options=None):
+    from alysis_code.office.calculation import work_out
+
+    with xlsxwriter.Workbook(tmp_path / "source.xlsx", options or {}) as book:
+        fill(book)
+    result = work_out(tmp_path / "source.xlsx", tmp_path / "out.xlsx")
+    missing = {place.rpartition("!")[2] for place in result["missing"]}
+    return missing, {item["cell"]: item["value"] for item in result["results"]}
+
+
+def test_old_results_of_an_array_formula_are_not_counted_as_typed_values(tmp_path):
+    def fill(book):
+        sheet = book.add_worksheet("数据")
+        sheet.write_column("A1", [3, 1, 2])
+        sheet.write_dynamic_array_formula("B1:B3", "=SORT(A1:A3)", None, 9)
+        sheet.write_column("B2", [9, 9])
+        sheet.write_formula("C5", "=SUM(B2:B3)")
+        sheet.write_formula("C6", "=SUM(B4:B9)")  # It may fill more cells than it did.
+        sheet.write_formula("C7", "=SUM(A1:A3)")
+        sheet.write_formula("C8", "=SUM(A:A)")
+        sheet.write_formula("C9", "=SUM(B:B)")
+
+    missing, results = _work_out(tmp_path, fill)
+    assert missing == {"B1", "C5", "C6", "C9"} and results == {"C7": "6", "C8": "6"}
+
+
+def test_dates_other_sheets_errors_and_whole_columns(tmp_path):
+    def fill(book):
+        day = book.add_format({"num_format": "d. mmm yyyy"})
+        sheet, other = book.add_worksheet("Übersicht"), book.add_worksheet("Tom's Liste")
+        other.write_column("A1", ["Miete", "Strom", "Miete"])
+        other.write_column("B1", [500, 80.5, 20])
+        other.write_datetime("C1", datetime(2026, 12, 25), day)
+        other.write_datetime("C2", datetime(2026, 12, 25, 18, 30), day)
+        other.write_formula("D1", "=NA()", None, "#N/A")
+        sheet.write_formula("A1", "=SUMIF('Tom''s Liste'!A:A,\"miete\",'Tom''s Liste'!B:B)")
+        sheet.write_formula("A2", "='Tom''s Liste'!C1+7", day)
+        sheet.write_formula("A3", "='Tom''s Liste'!C2+7", day)
+        sheet.write_formula("A4", "='Tom''s Liste'!D1+7")
+        sheet.write_formula("A5", "=[1]Miete!A1+7")
+        sheet.write_formula("A6", "=COUNTIF('Tom''s Liste'!A:A,\"<>Miete\")")
+        sheet.write_formula("A7", "=MAX('Tom''s Liste'!2:3)")
+
+    missing, results = _work_out(tmp_path, fill)
+    assert missing == {"D1", "A3", "A4", "A5", "A6", "A7"}
+    assert results == {"A1": "520", "A2": "46388"}
+
+
+@pytest.mark.parametrize("options", [{"date_1904": True}, {}])
+def test_a_workbook_that_counts_in_its_own_way_gets_no_results(tmp_path, options):
+    def fill(book):
+        book.add_worksheet().write_formula("A1", "=DATE(2026,12,25)")
+
+    missing, results = _work_out(tmp_path, fill, options)
+    assert (missing, results) == (({"A1"}, {}) if options else (set(), {"A1": "46381"}))
 
 
 def test_unavailable_calculator_preserves_original(tmp_path, monkeypatch):
@@ -40,7 +274,8 @@ def test_unavailable_calculator_preserves_original(tmp_path, monkeypatch):
 
 def test_authoring_preserves_functions_and_reports_an_unavailable_calculator(tmp_path, monkeypatch):
     monkeypatch.setenv("ALYSIS_OFFICE_SOFFICE", str(tmp_path / "missing"))
-    spec = {"sheets": [{"name": "Data", "rows": [[1], [4], [7], [{"formula": "=MEDIAN(A1:A3)"}]]}]}
+    formula = "=LARGE(A1:A3,2)"
+    spec = {"sheets": [{"name": "Data", "rows": [[1], [4], [7], [{"formula": formula}]]}]}
     (tmp_path / "spec.json").write_text(json.dumps(spec))
     result = run(
         SimpleNamespace(
@@ -54,8 +289,9 @@ def test_authoring_preserves_functions_and_reports_an_unavailable_calculator(tmp
     assert result["content"]["formula_count"] == 1
     assert result["content"]["formula_results"] == "not_calculated"
     assert result["calculation"]["state"] == "unavailable"
+    assert "1 of the 1 formulas" in result["tell_the_person"] and "Data!A4" in str(result)
     with closing(openpyxl.load_workbook(tmp_path / "source.xlsx")) as book:
-        assert book.active["A4"].value == "=MEDIAN(A1:A3)"
+        assert book.active["A4"].value == formula
     with closing(openpyxl.load_workbook(tmp_path / "source.xlsx", data_only=True)) as book:
         assert book.active["A4"].value is None
 
@@ -860,7 +1096,7 @@ def test_a_function_the_calculator_does_not_know_is_not_hidden_and_not_forgotten
         sheet.write_formula("D1", "=C1*2", None, 82)
     calculated_by_its_program(tmp_path / "source.xlsx")
 
-    def edit(source, output, change):
+    def edit(source, output, change, saved_here=False):
         digest = hashlib.sha256((tmp_path / source).read_bytes()).hexdigest()
         spec = {"expected_source_sha256": digest, "changes": [{"sheet": "Έξοδα", **change}]}
         (tmp_path / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
@@ -869,6 +1105,7 @@ def test_a_function_the_calculator_does_not_know_is_not_hidden_and_not_forgotten
             {"action": "edit", "source": source, "spec": "spec.json", "output": output},
             read_guard=lambda _path: None,
             write_guard=lambda _path: None,
+            saved_here={source: digest}.get if saved_here else None,
         )
         with closing(openpyxl.load_workbook(tmp_path / output, data_only=True)) as saved:
             return (
@@ -877,14 +1114,13 @@ def test_a_function_the_calculator_does_not_know_is_not_hidden_and_not_forgotten
                 saved.active["D1"].value,
             )
 
-    # Also the second edit, when the file no longer holds the results its program had saved.
-    assert edit("source.xlsx", "b.xlsx", {"cell": "A3", "value": "σημείωση"}) == (
-        "unavailable",
-        None,
-        None,
-    )
-    assert edit("b.xlsx", "c.xlsx", {"cell": "A4", "value": 1}) == ("unavailable", None, None)
-    assert edit("b.xlsx", "d.xlsx", {"cell": "A1", "format": {"bold": True}})[1:] == (None, None)
+    # A change elsewhere keeps the results its program had saved.
+    note = {"cell": "A3", "value": "σημείωση"}
+    assert edit("source.xlsx", "b.xlsx", note) == ("passed", 41, 82)
+    # They count again in the file saved here, and in no other one that wants to be calculated.
+    assert edit("b.xlsx", "c.xlsx", {"cell": "A4", "value": 1}, True) == ("passed", 41, 82)
+    assert edit("b.xlsx", "d.xlsx", {"cell": "A4", "value": 1}) == ("unavailable", None, None)
+    assert edit("b.xlsx", "e.xlsx", {"cell": "B1", "value": 1}, True) == ("unavailable", None, None)
 
 
 def test_a_column_name_with_brackets_is_no_unknown_function():
@@ -896,3 +1132,34 @@ def test_a_column_name_with_brackets_is_no_unknown_function():
         "sort": True,
         "summ": False,
     }
+
+
+@pytest.mark.parametrize(
+    ("sheets", "shown"),
+    [
+        # Rows on each sheet, about 50 to a page; the pages whose pictures come along.
+        ({"Πωλήσεις": 260, "Σύνολα": 5}, [1, 2, -1]),
+        ({"Data": 260}, [1, 2, 3]),
+        ({"一月": 120, "二月": 120, "三月": 120, "合计": 3}, ["一月", "二月", "合计"]),
+        ({"A": 3, "B": 3}, [1, 2]),
+    ],
+)
+def test_the_pictures_of_a_checked_workbook_show_each_sheet(
+    tmp_path, real_calculator, sheets, shown
+):
+    with xlsxwriter.Workbook(tmp_path / "book.xlsx") as book:
+        for name, rows in sheets.items():
+            sheet = book.add_worksheet(name)
+            for row in range(rows):
+                sheet.write_row(row, 0, [f"{name} {row}", row])
+
+    def view_together(paths):
+        return "delivery", paths
+
+    report = ArtifactChecks(tmp_path).check("book.xlsx")
+    starts = {entry["sheet"]: entry["page"] for entry in report["sheetPages"]}
+    assert list(starts) == list(sheets)
+    pages = [page["image"] for page in report["preview"]["pages"]]
+    result = show_first_pages(report, SimpleNamespace(view_together=view_together))
+    wanted = [starts.get(page, page) for page in shown]
+    assert result["pagesShown"] == [pages[page - 1 if page > 0 else page] for page in wanted]

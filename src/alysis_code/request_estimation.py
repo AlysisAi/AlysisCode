@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -222,30 +223,48 @@ def tool_schema_signature(tool_list: list[dict[str, Any]] | None) -> str:
 def estimate_provider_payload_tokens(payload: Any) -> int:
     if payload is None:
         return 0
+    sealed: list[int] = []
     serialized = json.dumps(
-        _normalize_provider_payload_for_estimation(payload),
+        _normalize_provider_payload_for_estimation(payload, sealed),
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
     )
-    return estimate_tokens(serialized)
+    return estimate_tokens(serialized) + sum(sealed)
 
 
-def _normalize_provider_payload_for_estimation(value: Any) -> Any:
+# A model's thinking goes back to it sealed: base64 that the service opens again. Counted as text,
+# it weighs about twenty times what the service counts for it, and a chat seems several times as
+# long as it is. In real chats of two services the seal held 20 to 28 characters for each token
+# that the next request really had more; 16 stays on the safe side.
+_SEALED_CHARS_PER_TOKEN = 16
+_SEALED_THINKING_FIELDS = {
+    "reasoning": "encrypted_content",
+    "reasoning.encrypted": "data",
+    "reasoning.text": "signature",
+    "redacted_thinking": "data",
+    "thinking": "signature",
+}
+_THOUGHT_SIGNATURE_FIELDS = frozenset({"thoughtSignature", "thought_signature"})
+
+
+def _normalize_provider_payload_for_estimation(value: Any, sealed: list[int]) -> Any:
+    """What the request says as text. The tokens of what is sealed in it are added to ``sealed``."""
     if isinstance(value, dict):
-        return {
-            str(key): _normalize_provider_payload_for_estimation(item)
-            for key, item in value.items()
-        }
-    if isinstance(value, list):
-        return [_normalize_provider_payload_for_estimation(item) for item in value]
-    if isinstance(value, tuple):
-        return [_normalize_provider_payload_for_estimation(item) for item in value]
-    if isinstance(value, str):
-        if value.startswith("data:"):
-            prefix = value.split(",", 1)[0]
-            return f"{prefix},<omitted>"
-        return value
+        kind = value.get("type")
+        sealed_field = _SEALED_THINKING_FIELDS.get(kind) if isinstance(kind, str) else None
+        normalized: dict[str, Any] = {}
+        for key, item in value.items():
+            if isinstance(item, str) and (key == sealed_field or key in _THOUGHT_SIGNATURE_FIELDS):
+                sealed.append(math.ceil(len(item) / _SEALED_CHARS_PER_TOKEN))
+                item = ""
+            normalized[str(key)] = _normalize_provider_payload_for_estimation(item, sealed)
+        return normalized
+    if isinstance(value, (list, tuple)):
+        return [_normalize_provider_payload_for_estimation(item, sealed) for item in value]
+    if isinstance(value, str) and value.startswith("data:"):
+        prefix = value.split(",", 1)[0]
+        return f"{prefix},<omitted>"
     return value
 
 

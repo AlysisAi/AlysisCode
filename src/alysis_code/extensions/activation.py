@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from .models import ProjectExtensionOverrides, normalize_extension_id
 from .paths import project_extensions_path
@@ -20,6 +20,8 @@ class ActivationDecision:
     workspace_trust_was_prompted: bool
     workspace_trust_granted: bool
     untrusted_project_plugin_ids: frozenset[str]
+    # Why the project's overrides file could not be read; the person's own plugin state counts then.
+    project_overrides_problem: str | None = None
 
 
 class WorkspaceTrustPromptRequest(BaseModel):
@@ -53,9 +55,25 @@ def resolve_active_plugins(
             untrusted_project_plugin_ids=frozenset(),
         )
 
-    raw_bytes = _read_overrides_bytes(overrides_path)
-    raw = _decode_json_object(raw_bytes, overrides_path)
-    project_overrides = ProjectExtensionOverrides.model_validate(raw)
+    try:
+        raw_bytes = _read_overrides_bytes(overrides_path)
+        project_overrides = ProjectExtensionOverrides.model_validate(
+            _decode_json_object(raw_bytes, overrides_path)
+        )
+    except (RuntimeError, ValidationError) as exc:
+        # The file comes with the repository and counts only once the person trusts it. One that
+        # can't be read (merge markers, another version's format) must not stop every session.
+        return ActivationDecision(
+            enabled_plugin_ids=baseline_enabled,
+            workspace_trust_was_prompted=False,
+            workspace_trust_granted=False,
+            untrusted_project_plugin_ids=frozenset(),
+            project_overrides_problem=(
+                str(exc)
+                if isinstance(exc, RuntimeError)
+                else f"Invalid settings in {overrides_path}"
+            ),
+        )
     if not project_overrides.enabled and not project_overrides.disabled:
         return ActivationDecision(
             enabled_plugin_ids=baseline_enabled,
@@ -130,8 +148,8 @@ def _read_overrides_bytes(path: Path) -> bytes:
 
 def _decode_json_object(raw_bytes: bytes, path: Path) -> dict[str, object]:
     try:
-        raw = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raw = json.loads(raw_bytes.decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise RuntimeError(f"Invalid JSON in {path}") from exc
     if not isinstance(raw, dict):
         raise RuntimeError(f"Invalid JSON format in {path}: expected object.")

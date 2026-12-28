@@ -878,6 +878,9 @@ def test_verify_run_ignores_model_commands_when_verification_contract_is_unavail
     assert result["ignored_model_verification_commands"] == [
         'python -c "from calc import divide; divide(1, 0)"'
     ]
+    assert "shell_run" in result["ignored_commands_note"]
+    assert "full_output" not in result
+    assert "artifact_locator" not in result
     assert result["verification_skip_reason"] == "verification_contract_unavailable"
 
 
@@ -2033,6 +2036,11 @@ def test_verify_run_unknown_custom_check_cannot_change_configured_suite(
 
     with pytest.raises(verify_gate_mod.VerifyError, match="unknown_verification_capability"):
         tools["verify_run"].run({"commands": ["custom-ci-driver --suite integration"]})
+    refused = "node -e \"console.log('zażółć')\""
+    with pytest.raises(verify_gate_mod.VerifyError) as error:
+        tools["verify_run"].run({"commands": [command, refused]})
+    assert "shell_run" in str(error.value)
+    assert str(error.value).endswith(f"None of the commands ran because of this one: {refused}")
 
 
 def test_verify_run_rejects_compound_shell_command(
@@ -2160,6 +2168,41 @@ def test_verify_run_truncates_output_preview_but_keeps_full_artifact(
     assert result["artifact_readable_via_fs"] is True
     assert result["artifact_location"] == "workspace_root"
     assert artifact.read_text(encoding="utf-8").count("x") >= 900
+
+
+@pytest.mark.parametrize("commands", [1, 2])
+@pytest.mark.parametrize("word", ["ValueError", "Σφάλμα", "エラー"])
+def test_a_failed_check_shows_how_its_output_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, word: str, commands: int
+) -> None:
+    trace = "".join(f'  File "module_{number}.py", line {number}\n' for number in range(400))
+    output = f"ERROR: test_round\n{trace}{word}: No closing quotation\nFAILED (errors=1)\n"
+    _patch_host_execution(monkeypatch, lambda _cmd, **_kwargs: _cp(returncode=1, stdout=output))
+
+    result = _build_tools(tmp_path)["verify_run"].run(
+        {"commands": ["pytest -q", "pytest -q tests"][:commands]}
+    )
+
+    shown = [row["output_preview"] for row in result["command_results"]]
+    assert len(shown) == commands
+    for preview in shown:
+        assert preview.startswith("ERROR: test_round\n")
+        assert f"{word}: No closing quotation" in preview
+        assert "characters left out" in preview
+    assert sum(map(len, shown)) < verify_gate_mod.VERIFY_FAILED_OUTPUT_CHARS + 200
+
+
+def test_a_failure_of_a_few_lines_is_shown_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output = "Traceback\n" + "  γραμμή\n" * 80 + "ValueError: λείπει το εισαγωγικό\n"
+    _patch_host_execution(monkeypatch, lambda _cmd, **_kwargs: _cp(returncode=1, stdout=output))
+
+    result = _build_tools(tmp_path)["verify_run"].run({"commands": ["pytest -q"]})
+
+    row = result["command_results"][0]
+    assert row["output_preview"] == output and row["output_truncated"] is False
+    assert result["primary_failure"]["output_truncated"] is False
 
 
 def test_verify_run_blocks_in_readonly_mode(
