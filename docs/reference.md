@@ -473,6 +473,7 @@ alysis profile presets
 alysis profile preset <provider-preset>
 alysis profile set-key <profile> --stdin
 alysis profile check <profile> --json
+alysis profile models <profile> --json
 alysis profile use <profile>
 alysis profile list
 ```

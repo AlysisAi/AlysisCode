@@ -323,7 +323,7 @@ def test_setup_wizard_subscription_uses_native_profile_and_preserves_api_credent
     assert "AI subscription" in rendered
     assert "Subscription:" in rendered
     assert "ChatGPT subscription" in rendered
-    assert "immediate external side effect" in rendered
+    assert "takes effect at once" in rendered
     assert "alysis auth login openai-codex" in rendered
     assert "not connected" in rendered
     assert "Execution Backend" not in rendered
@@ -443,7 +443,7 @@ def test_setup_wizard_subscription_can_connect_with_browser_login(
     assert adapter.login_calls == ["browser"]
     rendered = output.getvalue()
     assert any(text == "Connect now? [Y/n]" for text, _kwargs in prompt.calls)
-    assert "immediate external side effect" in rendered
+    assert "takes effect at once" in rendered
     assert "connected as developer@example.test" in rendered
 
 
@@ -906,7 +906,7 @@ def test_nvidia_setup_merges_live_third_party_models_and_persists_reasoning(
         row for row in picker.calls[1]["rows"] if row[0] == "meta/llama-3.3-70b-instruct"
     )
     assert live_meta_row[1].endswith("(chat compatibility unverified)")
-    assert "validated before setup completes" in live_meta_row[2]
+    assert "setup checks it before it finishes" in live_meta_row[2]
     assert picker.calls[2]["title"] == "Reasoning Effort"
     assert [value for value, _label, _description in picker.calls[2]["rows"]] == [
         "off",

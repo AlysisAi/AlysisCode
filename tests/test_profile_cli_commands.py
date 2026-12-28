@@ -714,6 +714,7 @@ def test_profile_check_rejects_a_key_the_provider_refuses_and_saves_nothing(
         "message": "Provider rejected the API key (HTTP 401).",
         "ok": False,
         "profile": "openai-responses",
+        "reason": "",
         "status": "failed",
     }
     assert calls[0]["api_key"] == "sk-wrong-key"
@@ -772,6 +773,40 @@ def test_profile_check_uses_the_saved_key_of_a_saved_profile(
     assert calls[0]["api_key"] == "sk-from-environment"
 
 
+def test_profile_check_asks_an_endpoint_that_is_not_saved_yet(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _seed_profiles(tmp_path, monkeypatch)
+    before = (tmp_path / "config.json").read_bytes()
+    calls = _record_key_checks(monkeypatch, "validated", "")
+    command = ["profile", "check", "work-proxy", "--api-key-stdin", "--json"]
+    endpoint = ["--base-url", "https://models.example.com/v1", "--model", "own-model"]
+
+    result = CliRunner().invoke(
+        alysis_app,
+        [*command, *endpoint, "--protocol", "anthropic_messages"],
+        input="sk-good\n",
+        env=_env(tmp_path),
+    )
+
+    assert result.exit_code == 0 and json.loads(result.output)["profile"] == "work-proxy"
+    asked = calls[0]
+    assert (asked["profile"].protocol, asked["profile"].base_url, asked["model"]) == (
+        "anthropic_messages",
+        "https://models.example.com/v1",
+        "own-model",
+    )
+    assert (tmp_path / "config.json").read_bytes() == before
+    assert "work-proxy" not in load_persisted_profile_keys()
+
+    result = CliRunner().invoke(
+        alysis_app, [*command, *endpoint, "--protocol", "telepathy"], input="k", env=_env(tmp_path)
+    )
+    assert result.exit_code == 2 and "error" in json.loads(result.output)
+    assert len(calls) == 1
+
+
 def test_profile_check_refuses_an_unknown_name(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -786,6 +821,7 @@ def test_profile_check_refuses_an_unknown_name(
     assert json.loads(result.output) == {"error": "Unknown profile or preset: nope", "ok": False}
     assert calls == []
     assert build_capabilities_payload()["features"]["profile.check-json"] is True
+    assert build_capabilities_payload()["features"]["profile.check-endpoint-json"] is True
 
 
 @pytest.mark.parametrize("has_key", [False, True])

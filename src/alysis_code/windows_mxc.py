@@ -15,10 +15,13 @@ from pathlib import Path
 
 from .branding import env_get
 from .config import ConfigError
+from .interrupted_writes import SETTLE_TOOL
 from .patient_wait import FILE_WORK
+from .sandbox_bookkeeping import kept_from_a_running_command
 from .windows_mxc_contract import UPSTREAM_COMMIT as UPSTREAM_COMMIT
 from .windows_mxc_contract import WINDOWS_RUNTIME_DIRECTORIES, helper_contract
 from .windows_sandbox import (
+    _SANDBOX_SETUP_S,
     FileWorkerCommand,
     WindowsNativeRunner,
     _helper_json,
@@ -26,6 +29,7 @@ from .windows_sandbox import (
     _parent_identity,
     build_request,
     powershell_literal,
+    protected_project_names,
 )
 
 # The reservations of the command being prepared: a foreground command's for
@@ -278,6 +282,27 @@ def _take_back_reservations(workspaces) -> None:
             pass
 
 
+def _refuse_what_a_running_command_must_not_get(
+    cmd: FileWorkerCommand, root: Path, workspaces: list[Path]
+) -> None:
+    """Say so when a background command's sandbox still holds a file or folder of this change.
+
+    The sandbox keeps such a file open, so Windows would only answer that access is denied. The
+    caller holds the leases and has just taken the records of ended commands away.
+    """
+    from .windows_mxc_reservations import background_command_runs
+
+    held = [
+        "/".join(parts)
+        for workspace in workspaces
+        for parts in protected_project_names()
+        if cmd.frees(workspace.joinpath(*parts), root=root, workspaces=workspaces)
+        and background_command_runs(workspace)
+    ]
+    if held and cmd.tool != SETTLE_TOOL:
+        raise ConfigError(kept_from_a_running_command(held))
+
+
 def _release_background_records(records) -> None:
     """A background command has stopped: let its records go and take back what no one holds."""
     from ._windows_git_reservations import GitLease
@@ -305,11 +330,12 @@ class WindowsMxcRunner(WindowsNativeRunner):
         timeout_s: int,
         cancel_check=None,
         tool: str | None = None,
+        changes: tuple[str, ...] = (),
     ):
         return self.run(
             root=root,
             cwd=root,
-            cmd=FileWorkerCommand(tuple(arguments), tool=tool),
+            cmd=FileWorkerCommand(tuple(arguments), tool=tool, changes=changes),
             timeout_s=timeout_s,
             cancel_check=cancel_check,
         )
@@ -317,6 +343,16 @@ class WindowsMxcRunner(WindowsNativeRunner):
     def _uses_native_lifecycle(self) -> bool:
         # MXC uses the engine's non-breakaway observer job and its own protocol.
         return False
+
+    def _begun_file(self) -> Path | None:
+        # Only the shell knows when it reaches the command. Processes say nothing: Windows
+        # starts a console host beside the helper at once, and PowerShell itself needs
+        # longer than the sandbox before it runs the first line.
+        # A command that may not write has no place to leave this file in.
+        scratch = _command_scratch.get()
+        if scratch is None or self.settings.filesystem_access != "workspace-write":
+            return None
+        return scratch / "begun"
 
     def _execution_context(self, argv: list[str], request: bytes) -> str:
         """Bind reruns to the actual admitted policy, never child-reported data."""
@@ -362,8 +398,11 @@ class WindowsMxcRunner(WindowsNativeRunner):
         roots = self._projects(root)
         started = time.monotonic()
         with ExitStack() as resources:
+            # Another command's work here is no more the command's own time than the
+            # start of the sandbox is. A Stop ends the wait.
+            wait_s = max(_SANDBOX_SETUP_S, timeout_s) if isinstance(cmd, str) else timeout_s
             for workspace in roots:
-                lease = GitLease(workspace, timeout_s, cancel_check)
+                lease = GitLease(workspace, wait_s, cancel_check)
                 resources.callback(lease.close)
             # Names a command reserved and could not take back
             # itself: its engine process ended, or a command was running here
@@ -372,8 +411,10 @@ class WindowsMxcRunner(WindowsNativeRunner):
             # leases (registered first, it runs after the reservations close).
             _take_back_reservations(roots)
             resources.callback(_take_back_reservations, roots)
+            if isinstance(cmd, FileWorkerCommand):
+                _refuse_what_a_running_command_must_not_get(cmd, root.resolve(), roots)
             records = ForegroundRecords(roots)
-            reservations = GitReservations(on_made=records.remember)
+            reservations = GitReservations(on_made=records.remember, on_planned=records.plan)
             resources.callback(lambda: records.close(reservations.close()))
             token = _foreground_reservations.set(reservations)
             resources.callback(_foreground_reservations.reset, token)
@@ -419,7 +460,7 @@ class WindowsMxcRunner(WindowsNativeRunner):
         if self.settings.filesystem_access != "workspace-write":
             return super().start(root=root, cwd=cwd, cmd=cmd, env_overrides=env_overrides)
         from ._windows_git_reservations import GitLease, GitReservations, HeldDirectories
-        from .windows_mxc_reservations import BackgroundRecord, by_project
+        from .windows_mxc_reservations import BackgroundRecord, ForegroundRecords, by_project
         from .windows_mxc_scratch import create_scratch, remove_scratch
         from .windows_sandbox import repository_directories
 
@@ -433,6 +474,8 @@ class WindowsMxcRunner(WindowsNativeRunner):
         # (windows_mxc_reservations). Making and recording them needs the
         # project's lease, as every command's reservations do.
         leases = ExitStack()
+        # Until those records are written, the engine can be ended like any other.
+        starting = ForegroundRecords(roots)
         reservations = None
         try:
             scratch = create_scratch()
@@ -440,7 +483,7 @@ class WindowsMxcRunner(WindowsNativeRunner):
                 for workspace in roots:
                     lease = GitLease(workspace, _BACKGROUND_LEASE_WAIT_S, None)
                     leases.callback(lease.close)
-                reservations = GitReservations()
+                reservations = GitReservations(on_made=starting.remember, on_planned=starting.plan)
             except (TimeoutError, OSError):
                 # A command is running in the project and keeps its lease.
                 # Start without a record, as before there was one: the names
@@ -462,7 +505,7 @@ class WindowsMxcRunner(WindowsNativeRunner):
                 spawn = super().start(root=root, cwd=cwd, cmd=cmd, env_overrides=env_overrides)
             except BaseException:
                 if reservations is not None:
-                    reservations.close()
+                    starting.close(reservations.close())
                 repositories.close()
                 remove_scratch(scratch)
                 raise
@@ -478,6 +521,7 @@ class WindowsMxcRunner(WindowsNativeRunner):
                     for record in records:
                         record.discard()
                     records.clear()
+                starting.close([])
         finally:
             _held_repositories.reset(held_token)
             _foreground_reservations.reset(reservation_token)
@@ -740,6 +784,19 @@ class WindowsMxcRunner(WindowsNativeRunner):
             # for the folder still works.
             in_the_folder, on_the_drive = location
             request["argv"][-1] = request["argv"][-1].replace(in_the_folder, on_the_drive, 1)
+        begun = self._begun_file()
+        if begun is not None and isinstance(cmd, str):
+            # The last thing before the command, which starts on the next line. Where a
+            # company's rules forbid PowerShell to call .NET, the cmdlet makes the file.
+            preparation, command = request["argv"][-1].split("\n", 1)
+            path = powershell_literal(str(begun))
+            report = (
+                f" & {{ try {{ [IO.File]::Create('{path}').Dispose() }} catch {{ "
+                "$null = Microsoft.PowerShell.Management\\New-Item -ItemType File -Path "
+                f"'Microsoft.PowerShell.Core\\FileSystem::{path}' -ErrorAction Ignore; "
+                "try { $global:Error.Clear() } catch { } } };"
+            )
+            request["argv"][-1] = f"{preparation}{report}\n{command}"
         if home is not None:
             # After everything that names a folder to deny: no grant made here
             # contains one of those, or a project, or the scratch folder.

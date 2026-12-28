@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from alysis_code import account_login, model_registry
+from alysis_code.account_model_list import forget_model_lists
 from alysis_code.config import load_config
 from alysis_code.model_reasoning import hosted_model_capabilities
 
@@ -257,6 +258,7 @@ def test_app_catalog_intersects_authenticated_routes_and_fails_closed_without_lo
             raise urllib.error.URLError("offline")
 
     monkeypatch.setattr(account_login.urllib.request, "build_opener", lambda *args: Offline())
+    forget_model_lists()
     offline = account_login.billing_with_model_availability(load_config(), billing)
     assert offline["balance_microusd"] == 5000000
     assert all(m["available"] is False for m in offline["paid"]["models"])

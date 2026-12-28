@@ -13,6 +13,7 @@ import io
 import itertools
 import json
 import socket
+import sys
 import threading
 import urllib.error
 from pathlib import Path
@@ -894,3 +895,36 @@ def test_a_broken_answer_from_the_app_service_leaves_a_chat_without_apps(answer,
 
     assert catalogs == []
     assert status["error"] in {"offline", "unavailable"}
+
+
+@pytest.mark.parametrize("loaded", [True, False])
+def test_the_app_list_is_asked_for_while_the_agent_loads(monkeypatch, loaded):
+    """Neither waits for the other, and the answer or the failure is the same as without it."""
+    from alysis_code.ide import stdio_bridge
+
+    listing, importing = threading.Event(), threading.Event()
+    if loaded:
+        monkeypatch.setitem(sys.modules, "alysis_code.agent.session", object())
+    else:
+        monkeypatch.delitem(sys.modules, "alysis_code.agent.session", raising=False)
+
+    def load_agent(name, package):
+        assert (name, package) == ("..agent.session", "alysis_code.ide")
+        assert not loaded
+        importing.set()
+        assert listing.wait(20)
+        raise ImportError("told where the session is created")
+
+    def ask():
+        listing.set()
+        assert loaded or importing.wait(20)
+        return "apps"
+
+    def refused():
+        listing.set()
+        raise hub_apps.HubAppsError("offline")
+
+    monkeypatch.setattr(stdio_bridge, "import_module", load_agent)
+    assert stdio_bridge._while_loading_the_agent(ask) == "apps"
+    with pytest.raises(hub_apps.HubAppsError):
+        stdio_bridge._while_loading_the_agent(refused)

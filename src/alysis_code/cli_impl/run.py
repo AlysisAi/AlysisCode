@@ -177,6 +177,7 @@ def _load_run_seed_messages(
         loaded = _load_chat_resume_messages(
             None,
             event_records=persistence.events_snapshot(),
+            turn_context=True,
         )
         if owned_persistence is not None:
             owned_persistence.close()

@@ -59,29 +59,6 @@ SYMBOL_SEARCH_BACKEND_BY_EXTENSION = {
     ".java": "java_heuristic",
 }
 
-INFERRED_FILE_EXTENSIONS = frozenset(
-    {
-        *(suffix.lstrip(".") for suffix in BROAD_SOURCE_EXTENSIONS),
-        "cfg",
-        "conf",
-        "css",
-        "csv",
-        "env",
-        "html",
-        "ini",
-        "json",
-        "md",
-        "scss",
-        "sql",
-        "svg",
-        "toml",
-        "txt",
-        "xml",
-        "yaml",
-        "yml",
-    }
-)
-
 REPOSITORY_METADATA_DIR_NAMES = frozenset({".git", ".hg", ".svn"})
 CODE_SCAN_SKIP_DIR_NAMES = (
     frozenset(
@@ -252,6 +229,7 @@ def is_repository_metadata_path(path: str) -> bool:
 
 DERIVED_ARTIFACT_FILENAMES = frozenset(
     {
+        "bun.lock",
         "bun.lockb",
         "cargo.lock",
         "composer.lock",

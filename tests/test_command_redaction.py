@@ -138,6 +138,42 @@ def test_a_long_word_of_secret_names_is_not_matched_to_its_end_each_time() -> No
     assert shown.text == "X_TOKEN=<redacted>|" * 10_000
 
 
+DASHED_WORD = "part1-" * (200_000 // 6)  # Like base64url text, or a long name with dashes.
+
+
+@pytest.mark.parametrize(
+    ("command", "shell"),
+    [
+        (f"echo {DASHED_WORD}", "posix"),
+        (f"X_TOKEN=a {DASHED_WORD}=b", "posix"),
+        ("X_TOKEN=a " + "eyJ-" * 50_000, "posix"),
+        ("https://u:p@h X_TOKEN=abc " * 15_000, "posix"),
+        ("$env:X_TOKEN='a'; " + "{}" * 100_000, "windows"),
+    ],
+    ids=["dashed word", "dashed name", "token starts", "addresses", "braces"],
+)
+def test_long_words_with_dashes_many_addresses_and_braces_are_read_once(
+    command: str, shell: str
+) -> None:
+    """Each place in a word where an address or a dotted token could begin was read to the end of
+    the word, each value looked through every address, and each "}" looked back over the whole
+    command: these took from 10 seconds to more than a minute."""
+    began = time.perf_counter()
+    command_redactor(shell=shell)(command)
+    redact_secrets(command)
+    assert time.perf_counter() - began < 5
+
+
+def test_a_dashed_word_and_addresses_hide_as_before() -> None:
+    hide = command_redactor(shell="posix")
+    assert hide(f"X_TOKEN=a {DASHED_WORD}=b").text == f"X_TOKEN=<redacted> {DASHED_WORD}=b"
+    shown = hide("x-https://u:p@h.example/a X_TOKEN=https://v:w@g.example/b")
+    assert shown.text == "x-https://<redacted>@h.example/a X_TOKEN=<redacted>"
+    token = "eyJ" + "a" * 20 + "." + "b" * 20 + "." + "c" * 20
+    # Dashes that lead into the token go with it; a letter of another script before it stays.
+    assert redact_secrets(f"--{token} é-{token} a_{token}") == "<redacted> é<redacted> <redacted>"
+
+
 def test_a_secret_in_a_substitution_is_hidden_also_before_one_already_hidden() -> None:
     """What was hidden before, deeper in the value, was taken for the value, and the names of
     secrets up to it were skipped."""

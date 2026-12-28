@@ -356,7 +356,7 @@ def test_tools_the_permission_mode_holds_back_are_reported(tmp_path: Path, mode:
     (held_back,) = reported
     assert not held_back & set(tools)
     if mode == "readonly":
-        assert {"document_operation", "artifact_check", "fs_copy", "shell_run"} <= held_back
+        assert {"artifact_check", "fs_copy", "shell_run"} <= held_back
         assert "mcp__crm__customer_lookup" in held_back
     else:
         assert held_back == frozenset()
@@ -428,3 +428,45 @@ def test_work_session_offers_every_bundled_skill_unchanged(tmp_path: Path, mode:
     assert catalog == build_skill_advertise_block(
         skills=discovered.ordered, skills_auto_invoke=True
     )
+
+
+def test_bundled_skills_that_run_commands_need_a_session_that_can_run_them(tmp_path: Path) -> None:
+    """A session without a command tool (an owl's chat, a sandbox-less run) is not offered
+    workflows whose steps are commands it cannot run, and keeps the file and document ones."""
+    root = tmp_path / "φάκελος"
+    root.mkdir()
+    discovered = discover_skills(focus_path=root, workspace_root=root, cfg=AppConfig(model="m"))
+    names = {skill.name for skill in discovered.ordered}
+    runs_commands = {
+        "commit",
+        "fix-ci",
+        "debug",
+        "address-pr-comments",
+        "release-notes",
+        "code-review",
+        "security-review",
+        "skill-creator",
+    }
+    assert runs_commands <= names
+    file_tools = {
+        "fs_copy",
+        "fs_read",
+        "fs_list",
+        "fs_write",
+        "search_rg",
+        "document_operation",
+        "artifact_check",
+        "asset_view",
+        "capability_status",
+        "web_fetch",
+        "skill_read",
+        "git_status",
+        "git_diff",
+    }
+    without_commands = {s.name for s in offer_skills_for_tools(discovered, file_tools).ordered}
+    assert not runs_commands & without_commands
+    assert {"documents", "spreadsheets", "presentations", "pdf"} <= without_commands
+    with_commands = {
+        s.name for s in offer_skills_for_tools(discovered, file_tools | {"shell_run"}).ordered
+    }
+    assert runs_commands <= with_commands

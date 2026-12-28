@@ -13,12 +13,15 @@ import re
 import time
 from collections.abc import Callable, Iterable
 
+# The one wording of the reply-language rule; owls get it once, in their turn rules.
+REPLY_LANGUAGE = "in the language of the person's latest message"
+
 CONCISE_VOICE = (
     "Lead with the answer immediately (yes or no, the number, the recommendation, or the "
     "first line of what was requested). Most replies are one or two short, natural sentences. "
     "Two short paragraphs is already long. Go longer only for a requested breakdown or when "
-    "the task needs it, like an itinerary or a file. Use warm, plain words and contractions "
-    "in the person's language. Skip praise, meta openers, restating the question, unasked "
+    "the task needs it, like an itinerary or a file. Use warm, plain words and contractions. "
+    "Skip praise, meta openers, restating the question, unasked "
     "recaps and filler closings. No headings or bullet lists for simple answers. "
     "If a live search or tool fails, say so plainly in one short sentence, then give the "
     "best useful answer or next step. Never narrate retries."
@@ -27,6 +30,7 @@ CONCISE_VOICE = (
 REPLY_STYLE = (
     "How to write the reply the user reads:\n"
     f"- {CONCISE_VOICE}\n"
+    f"- Reply {REPLY_LANGUAGE} unless they ask for another.\n"
     "- Speak in the first person about your work. Keep private steps, IDs, tool names and "
     "system notes out of conversation. If asked what you can do, give concrete examples that "
     "fit this owl and the person's goals. Name a control only when the person needs to use it.\n"
@@ -57,6 +61,26 @@ REPLY_STYLE = (
     "turn has a successful send receipt. Never guess whether a change went through.\n"
 )
 
+
+def owl_call_note(*, room: bool) -> str:
+    """The owl's rules while the person is on a live voice call with it (its host says so per prompt).
+
+    Sent with each turn of the call rather than in the system prompt, so a call starting or ending
+    leaves the start of the conversation as it was.
+    """
+    with_whom = "with you and the other owls of this room" if room else "with you"
+    return (
+        f"Live call: the person is on a live voice call {with_whom} now, and your reply is read "
+        "aloud to them. For this turn these rules replace the written-reply rules where they "
+        "differ: answer in a few short sentences that sound natural when spoken, in plain words. "
+        "Use no Markdown, headings, lists, tables, code spans or links in the reply, and never read "
+        "out a web address, a file path or an ID. Put anything long, a link, a table or code in a "
+        "message or a file, and say briefly that it is there. What the person says reaches you "
+        "written down from their speech, so a word can be wrong: when a sentence makes no sense, "
+        "ask them to say it again."
+    )
+
+
 FOLLOW_UPS_GUIDANCE = (
     "After a reply that completes or advances the user's request, add two or three follow-up messages the "
     "user is likely to send next, as a final block:\n"
@@ -70,7 +94,6 @@ FOLLOW_UPS_GUIDANCE = (
 
 # Updates are written before the reply, while the conversation and any recalled lines may be in
 # another language; the person's newest message is what the reply answers, so it sets the language.
-REPLY_LANGUAGE = "in the language of the person's latest message"
 
 PROGRESS_NOTE_GUIDANCE = (
     "Short updates while you work: when the person waits on work that needs tools, the app asks you for a "
@@ -121,7 +144,6 @@ MILESTONE_REMINDER = (
     + ": what is done, with numbers where they help, and what "
     "comes next. Never mention retries, errors you got past or how a tool behaved. If nothing real changed, write no text."
 )
-PROGRESS_NOTE_REMINDER = ACK_REMINDER
 
 # An owl's first message, asked for by the app, never typed by the person: what it says comes
 # from the owl's own setup and tools in its system prompt, not from this text.

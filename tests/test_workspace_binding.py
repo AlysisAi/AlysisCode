@@ -91,6 +91,8 @@ def test_resolve_workspace_binding_marks_home_directory_guarded(
 
     assert binding.risk_level == WorkspaceRiskLevel.GUARDED
     assert "home directory" in binding.risk_reasons[0]
+    chosen = resolve_workspace_binding(home, chosen_folder=True)
+    assert chosen.risk_level == WorkspaceRiskLevel.GUARDED
 
 
 def test_resolve_workspace_binding_marks_filesystem_root_blocked() -> None:
@@ -141,6 +143,8 @@ def test_resolve_workspace_binding_marks_broad_plain_dir_guarded(
 
     assert binding.risk_level == WorkspaceRiskLevel.GUARDED
     assert "many top-level entries" in binding.risk_reasons[0]
+    chosen = resolve_workspace_binding(workspace, chosen_folder=True)
+    assert chosen.risk_level == WorkspaceRiskLevel.HEALTHY
 
 
 def test_discover_workspace_candidates_is_shallow_and_deterministic(tmp_path: Path) -> None:

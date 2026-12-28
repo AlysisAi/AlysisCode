@@ -25,7 +25,7 @@ from alysis_code.llm.provider_limits import (
     resolve_provider_concurrency_cap,
     run_provider_limited_call,
 )
-from alysis_code.llm.types import LLMStreamNoProgressError
+from alysis_code.llm.types import LLMMalformedReplyError, LLMStreamNoProgressError
 from alysis_code.model_registry import resolve_model_provider_key
 from alysis_code.tools.web_search_dashscope import dashscope_chat_search
 
@@ -1104,3 +1104,22 @@ def test_refused_request_is_not_sent_again_for_words_the_refusal_quotes(message:
         )
     assert attempts == 1
     assert classify_failure_category(caught.value) is FailureCategory.PROVIDER_ERROR
+
+
+def test_an_unreadable_answer_is_asked_for_twice_more_and_no_longer() -> None:
+    calls = 0
+
+    def call() -> str:
+        nonlocal calls
+        calls += 1
+        raise LLMMalformedReplyError("damaged")
+
+    with pytest.raises(LLMMalformedReplyError):
+        run_provider_limited_call(
+            call=call,
+            provider_key="openai",
+            operation="damaged",
+            retry_settings=ProviderRetrySettings(max_retries=6),
+            sleep_fn=lambda _seconds: None,
+        )
+    assert calls == 3

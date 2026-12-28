@@ -36,3 +36,34 @@ def transitional(data: bytes) -> bytes:
                 part = _NAMESPACE.sub(rb"http://schemas.openxmlformats.org/\1/2006/", part)
             ordinary.writestr(entry.filename, part)
     return out.getvalue()
+
+
+# A formula in a worksheet, with or without a namespace prefix.
+_FORMULA = re.compile(rb"<(?:[\w.-]{1,40}:)?f[\s/>]")
+_ENTITIES = re.compile(rb"<!(?:DOCTYPE|ENTITY)", re.IGNORECASE)
+
+
+def _holds(package: zipfile.ZipFile, entry: zipfile.ZipInfo, wanted: re.Pattern[bytes]) -> bool:
+    """Whether a part holds the pattern, looked at a piece at a time, however long it is."""
+    with package.open(entry) as stream:
+        before = b""
+        while piece := stream.read(1024 * 1024):
+            if wanted.search(before + piece):
+                return True
+            before = (before + piece)[-64:]
+    return False
+
+
+def declares_entities(package: zipfile.ZipFile, entry: zipfile.ZipInfo) -> bool:
+    """Whether an XML part declares entities, which the ordinary Office files never do."""
+    return _holds(package, entry, _ENTITIES)
+
+
+def has_formulas(data: bytes) -> bool:
+    """Whether any worksheet of a workbook has a formula."""
+    with zipfile.ZipFile(io.BytesIO(data)) as package:
+        return any(
+            _holds(package, entry, _FORMULA)
+            for entry in package.infolist()
+            if entry.filename.endswith(".xml") and "worksheets/" in entry.filename
+        )

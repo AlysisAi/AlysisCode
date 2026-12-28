@@ -491,6 +491,7 @@ def _resume_chat_session(
     history_messages = _load_chat_resume_messages(
         target_path,
         synthesized_tool_results=synthesized_tool_results,
+        turn_context=True,
     )
     resume_context_message = _build_chat_resume_context_message(target_path)
     start_payload = _load_chat_resume_session_start(target_path)

@@ -9,6 +9,7 @@ fix-loop can reconstruct *why* a build failed from artifacts alone.
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -19,9 +20,11 @@ import pytest
 from alysis_code.agent.session import AgentSession
 from alysis_code.agent_loop import create_session
 from alysis_code.config import AppConfig
-from alysis_code.crash_diagnostics import build_crash_diagnostic_logger
+from alysis_code.crash_diagnostics import build_crash_diagnostic_logger, build_error_event_fields
 from alysis_code.failure_category import FailureCategory
 from alysis_code.llm.openai_compat import LLMError
+from alysis_code.llm.types import LLMMalformedReplyError, LLMStreamNoProgressError
+from alysis_code.provider_failure_diagnostics import set_safe_provider_error_fields
 from alysis_code.session_store import read_session_events
 
 
@@ -74,6 +77,43 @@ def test_emit_terminal_error_without_crash_log_still_records_to_store(tmp_path: 
     # No provider signal -> a genuine agent-side failure, not a provider outage.
     assert payload["failure_category"] == "implementation_failed"
     assert "provider_status_code" not in payload
+
+
+def _caused(error: LLMError, cause: Exception) -> LLMError:
+    error.__cause__ = cause
+    return error
+
+
+def _limited(**timing: int) -> LLMError:
+    return set_safe_provider_error_fields(LLMError("LLM error 429: {}"), status=429, **timing)
+
+
+@pytest.mark.parametrize(
+    ("error", "failure"),
+    [
+        (_caused(LLMError("LLM request failed"), httpx.ReadTimeout("silent")), "no_answer_in_time"),
+        (LLMStreamNoProgressError("only keep-alives"), "no_answer_in_time"),
+        (LLMMalformedReplyError("damaged event"), "unreadable_answer"),
+        (_caused(LLMError("LLM request failed"), httpx.ConnectTimeout("no route")), None),
+        (_caused(LLMError("LLM request failed"), httpx.ReadError("cut")), None),
+        (LLMError("LLM error 500: {}"), None),
+    ],
+)
+def test_the_record_names_a_silent_model_and_a_damaged_answer(
+    error: LLMError, failure: str | None
+) -> None:
+    assert build_error_event_fields(error).get("model_failure") == failure
+
+
+def test_the_record_says_when_a_used_up_limit_is_free_again() -> None:
+    now = int(time.time())
+    assert build_error_event_fields(_limited(reset_at=now + 7200))["provider_free_at"] == now + 7200
+    assert build_error_event_fields(_limited(retry_after=7200))["provider_free_at"] in range(
+        now + 7200, now + 7210
+    )
+    # "Wait a moment" says enough about these.
+    for soon in (_limited(retry_after=20), _limited(reset_at=now - 5), _limited()):
+        assert "provider_free_at" not in build_error_event_fields(soon)
 
 
 class _FailingClient:

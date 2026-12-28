@@ -56,9 +56,23 @@ def test_cli_import_does_not_cycle_through_mcp_visual_assets():
     assert result.returncode == 0, result.stderr
 
 
+def damaged_image_data():
+    buffer = io.BytesIO()
+    Image.effect_noise((40, 30), 60).save(buffer, format="PNG")
+    raw = bytearray(buffer.getvalue())
+    raw[raw.index(b"IDAT") + 20] ^= 0xFF
+    return base64.b64encode(raw).decode()
+
+
 @pytest.mark.parametrize(
     "vision, data, mime",
-    [(False, None, "image/png"), (True, "invalid", "image/png"), (True, None, "image/jpeg")],
+    [
+        (False, None, "image/png"),
+        (True, "invalid", "image/png"),
+        (True, damaged_image_data(), "image/png"),
+        (True, None, "image/jpeg"),
+    ],
+    ids=["model without vision", "no picture", "damaged picture", "another format"],
 )
 def test_images_fail_explicitly_without_visual_delivery(vision, data, mime):
     channel = McpVisualDelivery(config(vision))

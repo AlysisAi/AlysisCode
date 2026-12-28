@@ -12,11 +12,20 @@ import pytest
 from PIL import Image
 
 from alysis_code.bots import browser_linux
-from alysis_code.bots.browser import BrowserComputers, BrowserStartupCleanupError
+from alysis_code.bots.browser import (
+    BrowserComputers,
+    BrowserNotSent,
+    BrowserStartupCleanupError,
+)
 from alysis_code.bots.browser_linux import LinuxBrowserComputer
 from alysis_code.bots.computer import ComputerViews
 from alysis_code.cancellation import CooperativeCancellationError, EventCancellationToken
-from alysis_code.ide.managed_browser import BrowserCancelledError, BrowserError, BrowserLimitError
+from alysis_code.ide.managed_browser import (
+    BrowserCancelledError,
+    BrowserDestinationUnresolvedError,
+    BrowserError,
+    BrowserLimitError,
+)
 
 PREVIEW = "http://127.0.0.1:8123/"
 PUBLIC = "https://example.org/"
@@ -966,6 +975,22 @@ def test_factory_startup_cleanup_failure_retains_slot_until_immediate_reap_succe
         lab.adapter.close()
 
 
+@pytest.mark.parametrize("tool", ["browser_navigate", "browser_observe"])
+def test_a_browser_that_cannot_start_says_so_and_can_be_tried_again(lab, tool):
+    def refused(executor, cancel):
+        raise BrowserError("Το πρόγραμμα περιήγησης δεν ξεκίνησε")
+
+    lab.factory_hook = refused
+    try:
+        with pytest.raises(BrowserNotSent, match="could not start"):
+            lab.call(tool, {"url": PREVIEW} if tool == "browser_navigate" else {})
+        lab.factory_hook = lambda executor, cancel: None
+        # The failed start holds neither the owl's slot nor its claim.
+        assert lab.call()["source_id"]
+    finally:
+        lab.adapter.close()
+
+
 @pytest.mark.parametrize("cleanup_fails", [False, True])
 def test_linux_constructor_failure_preserves_executor_if_cleanup_also_fails(
     tmp_path, monkeypatch, cleanup_fails
@@ -1629,6 +1654,25 @@ def test_failed_step_keeps_a_responsive_browser_and_its_pages(lab, monkeypatch):
     assert len(lab.executors) == 1
 
 
+def test_a_crashed_page_is_reported_and_keeps_the_browser(lab, monkeypatch):
+    from alysis_code.bots.browser import BrowserObservationExpired
+    from alysis_code.bots.cloud_browser import remote_error
+
+    observation = lab.call()
+    executor = lab.executors[0]
+
+    def crash(*args, **kwargs):
+        raise remote_error({"error_type": "BrowserPageCrashedError"})
+
+    monkeypatch.setattr(executor.browser, "snapshot", crash)
+    with pytest.raises(BrowserObservationExpired, match="This page crashed") as failure:
+        lab.call()
+    assert "browser_navigate" in str(failure.value)
+    assert not executor.closed
+    monkeypatch.undo()
+    assert lab.call()["source_id"] != observation["source_id"]
+
+
 def test_an_unresponsive_browser_is_closed_and_says_so(lab, monkeypatch):
     from alysis_code.bots.browser import BrowserObservationExpired
     from alysis_code.ide.managed_browser import BrowserError
@@ -1703,6 +1747,33 @@ def test_download_navigation_preserves_browser_and_returns_actionable_receipt(la
     assert not executor.closed
     assert lab.adapter._computers["bot-a"].action_source_id is None
     assert initial["source_id"] != lab.call()["source_id"]
+
+
+@pytest.mark.parametrize(
+    "error,said",
+    [
+        ("BrowserDownloadTooLargeError", "larger than 50 MiB"),
+        ("BrowserNoDownloadError", "no download came of it"),
+    ],
+)
+def test_a_download_that_brought_no_file_says_why_and_keeps_the_browser(
+    lab, monkeypatch, error, said
+):
+    from alysis_code.bots.browser import BrowserObservationExpired
+    from alysis_code.bots.cloud_browser import remote_error
+
+    lab.call()
+    executor = lab.executors[0]
+
+    def fail(*args, **kwargs):
+        raise remote_error({"error_type": error, "input_sent": True})
+
+    monkeypatch.setattr(executor.browser, "navigate", fail)
+    with pytest.raises(BrowserObservationExpired, match=said) as failure:
+        lab.call("browser_navigate", {"url": PUBLIC + "Τιμολόγιο.pdf"})
+    assert "othing was saved" in str(failure.value)
+    assert "Close a page" not in str(failure.value)
+    assert not executor.closed
 
 
 def test_download_is_discoverable_without_grant_but_cannot_execute(lab):
@@ -2133,3 +2204,17 @@ def test_the_browser_inside_an_owls_computer_sends_its_requests_unpaused(
     assert [kwargs["pause_requests"] for kwargs in made] == [False]
     # Its own trust store is unchanged by that choice.
     assert made[0]["system_trust"] is True
+
+
+def test_a_site_that_does_not_exist_is_a_plain_answer_not_an_uncertain_step(lab):
+    message = "The website's address could not be found."
+    lab.call("browser_navigate", {"url": PREVIEW})
+
+    def missing(*args, **kwargs):
+        raise BrowserDestinationUnresolvedError(message)
+
+    lab.executors[0].browser.navigate = missing
+    with pytest.raises(ValueError, match="could not be found") as refused:
+        lab.call("browser_navigate", {"url": "https://ανύπαρκτο.example/"})
+    assert "may have been sent" not in str(refused.value)
+    assert "other pages are fine" in str(refused.value)

@@ -6,7 +6,7 @@ import ntpath
 import os
 import time
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -40,6 +40,10 @@ KNOWN = [
     ),
     ("powershell", "Remove-Item 'a,b.txt'", ["a,b.txt"]),
     ("powershell", "@('α.txt', '日志.log') | Remove-Item -Force", ["α.txt", "日志.log"]),
+    ("powershell", "Remove-Item -LiteralPath @('α.txt','β.txt') -Force", ["α.txt", "β.txt"]),
+    ("powershell", "ri -Path:@(\n  'α.txt',\n  \"日志.log\"\n)", ["α.txt", "日志.log"]),
+    ("powershell", "if (Test-Path α.txt) { del @('α.txt') }", ["α.txt"]),
+    ("powershell", "foreach ($f in @('α.txt','β.txt')) { ri $f }", ["α.txt", "β.txt"]),
     ("powershell", "$n = 'α'; Remove-Item \"$n.txt\"", ["α.txt"]),
     (
         "powershell",
@@ -175,7 +179,12 @@ def test_a_delete_in_all_folders_below_never_looks_like_one_folder(
     if dialect == "powershell":
         command = f"cmd /c '{command}'"
     result = found(command, folder, dialect)
-    assert result.count is None and not result.files
+    if result.files:
+        below = ["sub/x.txt", "sub/y.txt", "Ω/κάτω/δ.txt"]
+        assert names(result.files, folder) == sorted(["a,b.txt", "α.txt", "β.txt", *below])
+        assert result.count == 6 and not result.others
+        return
+    assert result.count is None
     assert result.patterns == (str(folder / "*.txt"),) and result.others
     assert result.sentence().endswith("*.txt, and others that can't be told beforehand.")
 
@@ -917,6 +926,8 @@ def test_a_powershell_list_is_read_whole(folder, command, expected) -> None:
         "'α.txt'; $f = $f.Replace('α', 'β')",
         "'α.txt', (Join-Path sub x)",
         "Join-Path sub 'α.txt'",
+        "@('α.txt', 'β.txt') -replace 'txt', 'md'",
+        "@('α', 'β') -join '.'",
         "[System.Collections.ArrayList]@('α.txt'); $f.Add('β.txt')",
     ],
 )
@@ -980,11 +991,89 @@ def test_the_folder_above_a_link_is_the_one_the_shell_uses(folder) -> None:
     assert kept is not None and names(kept.files, folder) == ["α.txt"]
 
 
-def test_a_very_long_command_is_answered_soon_and_never_as_complete(folder) -> None:
-    rows = (f"$x{n} = gci | ? {{$_.Length -gt {n}}}\n$x{n} | ri\n" for n in range(20_000))
+def _rows(count: int) -> str:
+    return "".join(f"$x{n} = gci | ? {{$_.Length -gt {n}}}\n$x{n} | ri\n" for n in range(count))
+
+
+def test_a_command_as_long_as_a_system_can_start_is_answered_soon(folder) -> None:
+    # Linux starts no command over 128 KiB, Windows none over 32,767 characters.
+    command = _rows(3_000)
+    assert len(command) > 128 * 1024
     started = time.monotonic()
-    deletes = found("".join(rows), folder, "powershell")
+    deletes = found(command, folder, "powershell")
     assert time.monotonic() - started < 20
+    assert deletes is not None and deletes.count is None
+
+
+def test_a_command_that_takes_too_long_to_read_is_never_answered_as_complete(
+    folder, monkeypatch
+) -> None:
+    command = "ri α.txt\n" * 3
+    whole = found(command, folder, "powershell")
+    assert whole is not None and whole.count == 1
+
+    # Time runs out after the first of the three.
+    clock = iter([0.0, 0.0])
+    time_there = SimpleNamespace(monotonic=lambda: next(clock, 60.0))
+    monkeypatch.setattr("alysis_code.command_deletes.time", time_there)
+    cut_off = found(command, folder, "powershell")
+    assert cut_off is not None and cut_off.count is None and cut_off.others
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "Remove-Item @($chosen)",
+        "Remove-Item @(gci *.txt)",
+        "Remove-Item @('α.txt' | Sort-Object)",
+        "Remove-Item @('α.txt', 'β.txt')[0]",
+        "Remove-Item @('α.txt ').Trim()",
+        "Remove-Item @('it''s α.txt')",
+        "Remove-Item @('β.txt', 'old,α.txt')",
+        'Remove-Item @("`α.txt")',
+        "Remove-Item @('α.txt'",
+        "Remove-Item @chosen",
+        # Text and comments name nothing.
+        "Remove-Item $chosen # @('α.txt')",
+        "Remove-Item $chosen; Write-Output \"use @('α.txt') here\"",
+    ],
+)
+def test_a_list_that_is_not_only_quoted_names_names_no_file(command: str, folder: Path) -> None:
+    result = found(command, folder, "powershell")
+
+    assert result is not None and result.count is None
+    assert not result.files and not result.folders
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("del /s *.txt", ["a,b.txt", "sub/deep/β.txt", "sub/x.txt", "sub/y.txt", "α.txt", "β.txt"]),
+        ("erase /S/Q β.txt", ["sub/deep/β.txt", "β.txt"]),
+        ("cd sub && del *.txt /s", ["sub/deep/β.txt", "sub/x.txt", "sub/y.txt"]),
+        ("del /s sub", ["sub/deep/β.txt", "sub/x.txt", "sub/y.txt"]),
+        ("del /s sub β.txt", ["sub/deep/β.txt", "sub/x.txt", "sub/y.txt", "β.txt"]),
+    ],
+)
+def test_a_delete_in_all_folders_names_every_file(folder, command, expected) -> None:
+    (folder / "sub" / "deep").mkdir()
+    (folder / "sub" / "deep" / "β.txt").write_text("x", encoding="utf-8")
+    deletes = found(command, folder, "cmd")
+    assert deletes is not None and names(deletes.files, folder) == sorted(expected)
+    assert deletes.count == len(expected) and not deletes.others
+
+
+def test_a_delete_in_all_folders_is_not_certain_where_a_link_is(folder) -> None:
+    try:
+        (folder / "sub" / "旧").symlink_to(folder, target_is_directory=True)
+    except OSError:
+        pytest.skip("links can't be made here")
+    deletes = found("del /s *.txt", folder, "cmd")
+    assert deletes is not None and deletes.count is None and deletes.others
+
+
+def test_a_delete_in_all_folders_says_so_when_the_folder_is_not_known(folder) -> None:
+    deletes = found("cd %X% & del /s *.txt", folder, "cmd")
     assert deletes is not None and deletes.count is None and deletes.others
 
 
@@ -993,3 +1082,51 @@ def test_very_many_open_braces_are_read_soon(folder) -> None:
     deletes = found("rm " + "{α," * 60_000, folder, "posix")
     assert time.monotonic() - started < 20
     assert deletes is not None and deletes.count is None and deletes.others
+
+
+@pytest.mark.parametrize(
+    ("dialect", "command"),
+    [
+        ("powershell", "[IO.File]::Delete((Resolve-Path 'sub/x.txt').Path); ls α.txt"),
+        ("powershell", "[System.IO.File]::Delete((Get-Item sub/x.txt).FullName)"),
+        ("powershell", "Start-Process cmd -ArgumentList '/c del sub/x.txt' -Wait"),
+        ("powershell", "Start-Process -FilePath pwsh -Args '-Command Remove-Item sub/x.txt'"),
+        ("powershell", "$α = '/c del sub/x.txt'; saps cmd $α -WindowStyle Hidden"),
+        ("cmd", "start cmd /c del sub/x.txt"),
+        ("cmd", 'start "旧" cmd /c "del sub/x.txt"'),
+    ],
+)
+def test_a_delete_through_another_program_names_its_file(folder, dialect, command) -> None:
+    deletes = found(command, folder, dialect)
+    assert deletes is not None and names(deletes.files, folder) == ["sub/x.txt"]
+    assert deletes.count == 1
+
+
+@pytest.mark.parametrize(
+    ("dialect", "command"),
+    [
+        ("powershell", "Start-Process cmd -ArgumentList '/c','del','α.txt'"),
+        ("powershell", "Start-Process cmd -ArgumentList @('/c', 'del', 'α.txt') -Wait"),
+        ("powershell", "Start-Process cmd '/c del α.txt' -WorkingDirectory sub"),
+        ("powershell", "Start-Process cmd '/c del α.txt' -Verb RunAs"),
+        ("powershell", "Start-Process cmd '/c del \"α  β.txt\"'"),
+        ("powershell", "[IO.File]::Delete((Join-Path $PWD 'α.txt'))"),
+        ("cmd", "start /d sub cmd /c del α.txt"),
+    ],
+)
+def test_a_delete_through_another_program_is_not_certain(folder, dialect, command) -> None:
+    deletes = found(command, folder, dialect)
+    assert deletes is not None and deletes.count is None and not deletes.files
+
+
+def test_a_started_program_that_deletes_nothing_is_no_delete(folder) -> None:
+    for command in ("Start-Process α.txt", "Start-Process cmd -ArgumentList '/c dir α.txt'"):
+        assert found(command, folder, "powershell") is None
+    for command in ("start α.txt", "start chrome del α.txt"):
+        assert found(command, folder, "cmd") is None
+
+
+def test_a_pick_from_a_folder_names_that_folder(folder) -> None:
+    deletes = found("Remove-Item sub -Recurse -Include *.txt", folder, "powershell")
+    assert deletes is not None and deletes.count is None
+    assert [Path(each.folder) for each in deletes.within] == [folder / "sub"]

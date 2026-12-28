@@ -6,10 +6,14 @@ fonts the letters inside a word are too. Here such a line is put in the order it
 the letters' own positions, and then turned into reading order the way the Unicode bidirectional
 algorithm lays it out, backwards: words run from the right, while numbers and left-to-right
 phrases inside them keep their own order.
+
+A left-to-right line needs less: PDFium gives it in the order its parts were drawn, which is not
+the order they stand in when a program draws the words one font lacks after all the others.
 """
 
 from __future__ import annotations
 
+import itertools
 import re
 import unicodedata
 
@@ -17,6 +21,8 @@ import unicodedata
 # digits (E) also keep a sign beside them (T) and between them (S). Arabic-Indic digits (A) don't,
 # and neither do European ones after an Arabic letter: 2020-2024 is drawn there as 2024-2020.
 _PIECE = re.compile(r"T*E+(?:[CST]E+)*T*|A+(?:CA+)*|.")
+# PDFium's stand-in for a hyphen that ends a line, where it also leaves out the line break.
+LINE_END_HYPHEN = "\ufffe"
 _PAIRS = ("()", "[]", "{}", "«»")
 
 
@@ -123,8 +129,7 @@ def _brackets(text: str) -> str:
 
 
 def page_lines(textpage, text: str, area, rotation: int) -> str:
-    """PDFium's text for a page (its visible ``area``) with every right-to-left line in
-    reading order."""
+    """PDFium's text for a page (its visible ``area``) with every line in reading order."""
     if len(text) != textpage.count_chars():
         return text  # positions can't be matched to characters
     kinds = [_direction(char) for char in text]
@@ -147,9 +152,66 @@ def page_lines(textpage, text: str, area, rotation: int) -> str:
                 after = page_end - max(_span(box, rotation)[1] for box in solid)
                 aside = abs(before - after) > (page_end - page_start) / 10
                 ordered = _line(line, spans, after < before if aside else page_from_right)
+        elif len(line) > 1:
+            ordered, at = "", start
+            for row in re.split(f"(?<={LINE_END_HYPHEN})", line):
+                boxes = [textpage.get_charbox(at + index) for index in range(len(row))]
+                placed = _in_place(row, boxes, rotation) or row
+                # Only at its end does the hyphen stand for the line break.
+                ordered += (
+                    row if row.endswith(LINE_END_HYPHEN) and placed[-1] != row[-1] else placed
+                )
+                at += len(row)
         lines.append(line if ordered is None else ordered)
         start += len(line) + 2
     return "\r\n".join(lines)
+
+
+def _in_place(line: str, boxes: list, rotation: int) -> str | None:
+    """A left-to-right line with its words where they stand on the page, from left to right.
+
+    ``None`` when that is how it is, or when its words don't stand side by side in one row.
+    """
+    spans = [_span(box, rotation) for box in boxes]
+    solid = [index for index, char in enumerate(line) if not char.isspace()]
+    back = sum(spans[other][1] <= spans[one][0] for one, other in itertools.pairwise(solid))
+    if not back or back > len(solid) / 2:
+        return None  # nothing stands to the left of what came before, or it is drawn upside down
+    rows = {index: _span(boxes[index], (rotation + 90) % 360) for index in solid}
+    height = max(top - bottom for bottom, top in rows.values())
+    # PDFium puts a space where a word ends, so letters without one between them belong together.
+    # A mark such as an accent can stand on the letter before.
+    words = [[solid[0]]]
+    for one, other in itertools.pairwise(solid):
+        step = spans[other][0] - spans[one][1]
+        if other == one + 1 and spans[one][0] < spans[other][1] and step < height:
+            words[-1].append(other)
+        else:
+            words.append([other])
+    words.sort(key=lambda word: spans[word[0]][0])
+    drawn_spaces = [
+        sum(span) / 2
+        for char, span in zip(line, spans, strict=True)
+        if char.isspace() and span[1] > span[0]
+    ]
+    out = ""
+    for one, other in itertools.pairwise([None, *words]):
+        if one:
+            end = max(spans[index][1] for index in one)
+            begin = spans[other[0]][0]
+            level = min(max(rows[index][1] for index in word) for word in (one, other)) - max(
+                min(rows[index][0] for index in word) for word in (one, other)
+            )
+            if begin < end - height / 4 or level < -height / 2:
+                return None
+            if (
+                begin - end > height / 6
+                or (other[0] - one[-1] > 1 and line[one[-1] + 1 : other[0]].isspace())
+                or any(end <= middle <= begin for middle in drawn_spaces)
+            ):
+                out += " "
+        out += "".join(line[index] for index in other)
+    return out
 
 
 def _span(box, rotation: int) -> tuple[float, float]:

@@ -30,6 +30,7 @@ from ..command_redaction import COMMAND_APPROVAL_KINDS, CommandShell, HiddenComm
 from ..ide.protocol import hide_in_command_preview
 from ..llm.types import LLMOutputLimitError
 from ..macos_access import FileIdentity
+from ..provider_failure_diagnostics import provider_failure_diagnostic
 from ..surface import ApprovalRequest
 from .approval_context import ApprovalContext, ReviewContextError, safe_action, safe_text
 from .approval_inspection import (
@@ -140,6 +141,8 @@ class ApprovalReviewer:
         self._local_inspection = local_inspection
         self._role_clients: dict[tuple[str, str | None], Any] = {}
         self._review_efforts: dict[str, str | None] = {}
+        # Reviewer models that the conversation's own connection doesn't offer.
+        self._not_offered: set[str] = set()
         self._context = ApprovalContext()
         self._consecutive_denials = 0
         self._turn_denials = 0
@@ -233,11 +236,12 @@ class ApprovalReviewer:
                     "ask_person", "", error="reviewer model unavailable", failure="unavailable"
                 )
         started = time.monotonic()
-        try:
-            response = self._review_response(
+
+        def assess(with_client: Any) -> Any:
+            return self._review_response(
                 session,
-                client,
-                messages,
+                with_client,
+                list(messages),
                 inspection_root or workspace_root,
                 revision,
                 deadline=started + self._timeout_seconds,
@@ -245,6 +249,20 @@ class ApprovalReviewer:
                 authentication_files=authentication_files,
                 may_inspect=may_inspect,
             )
+
+        try:
+            try:
+                response = assess(client)
+            except Exception as exc:
+                if not self._refuses_model(model, exc):
+                    raise
+                chat_client, chat_model = self._client(session, chosen=False)
+                if chat_model == model:
+                    raise
+                # The reviewer model was chosen for every conversation; this one's provider
+                # won't serve it, and the conversation's own model reviews by default.
+                model = chat_model
+                response = assess(chat_client)
         except CooperativeCancellationError:
             raise
         except ReviewContextError as exc:
@@ -525,7 +543,17 @@ class ApprovalReviewer:
             },
         ]
 
-    def _client(self, session: Any) -> tuple[Any, str]:
+    def _refuses_model(self, model: str, error: BaseException) -> bool:
+        """Whether the provider turned the request down as it is, rather than failing at it."""
+        failure = provider_failure_diagnostic(error)
+        if failure.status == 404 or failure.code == "model_not_found":
+            with self._lock:
+                self._not_offered.add(model)
+            return True
+        return failure.status in (400, 403, 422)
+
+    def _client(self, session: Any, *, chosen: bool = True) -> tuple[Any, str]:
+        """The reviewer's client and model; with ``chosen`` false the conversation's own model."""
         from ..config import ConfigError, resolve_llm_timeout_s, resolve_model_access_api_key
         from ..llm.factory import make_llm_client
         from ..model_router import ROLE_APPROVAL_REVIEW, resolve_model_for_role
@@ -534,14 +562,14 @@ class ApprovalReviewer:
         main_client = getattr(session, "client", None)
         main_model = str(getattr(main_client, "model", "") or getattr(cfg, "model", "") or "")
         role_model = ""
-        if cfg is not None:
+        if cfg is not None and chosen:
             try:
                 role_model = resolve_model_for_role(
                     cfg=cfg, role=ROLE_APPROVAL_REVIEW, fallback_to_default=False
                 )
             except ConfigError:
                 role_model = ""
-        own_model = bool(role_model) and role_model != main_model
+        own_model = role_model not in ("", main_model, *self._not_offered)
         model = role_model if own_model else main_model
         effort = self._review_effort(cfg, model)
         if not own_model and effort is None:
@@ -799,6 +827,10 @@ def parse_verdict(
             risk=risk,
             user_authorization=authorization,
         )
+    if decision == "deny" and risk == "low" and authorization == "high":
+        # The policy has no such refusal: the person asked for exactly this, and it is harmless.
+        # Refused, they would have to say the same thing again.
+        decision = "ask_person"
     if decision == "allow" and effect not in ("", "none"):
         # The person decides an effect that reaches others or can't be undone.
         decision = "ask_person"

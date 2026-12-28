@@ -259,29 +259,6 @@ class TestCancellationInterruptsMidWait(unittest.TestCase):
         self.assertLess(result.elapsed_seconds, 5.0)
 
 
-class TestBackgroundPromotionThreshold(unittest.TestCase):
-    def test_threshold_env_override_and_fallbacks(self) -> None:
-        env = {dt.BACKGROUND_PROMOTION_SECONDS_ENV: "3.5"}
-        self.assertEqual(dt.resolve_background_promotion_seconds(env), 3.5)
-        # Every bad value falls back rather than disabling the mechanism.
-        for raw in ("0", "-5", "nan", "inf", "abc", "", "   "):
-            with self.subTest(raw=raw):
-                self.assertEqual(
-                    dt.resolve_background_promotion_seconds(
-                        {dt.BACKGROUND_PROMOTION_SECONDS_ENV: raw}
-                    ),
-                    dt.DEFAULT_BACKGROUND_PROMOTION_SECONDS,
-                )
-        self.assertEqual(
-            dt.resolve_background_promotion_seconds({}),
-            dt.DEFAULT_BACKGROUND_PROMOTION_SECONDS,
-        )
-
-    def test_legacy_threshold_env_override_is_used(self) -> None:
-        env = {"ALYSIS_SHELL_BACKGROUND_PROMOTION_SECONDS": "3.5"}
-        self.assertEqual(dt.resolve_background_promotion_seconds(env), 3.5)
-
-
 class TestWaitSliceComputation(unittest.TestCase):
     def test_slice_is_capped_by_remaining(self) -> None:
         self.assertEqual(dt.next_wait_slice(0.2, 0.5), 0.2)

@@ -17,6 +17,7 @@ from alysis_code.patient_wait import (
     WorkDone,
     patiently,
     process_tree_work,
+    reporting_progress_to,
     stopping_with,
 )
 from alysis_code.process_reaping import (
@@ -68,10 +69,28 @@ def test_a_stuck_step_is_stopped_after_the_quiet_time(polling):
     assert "no progress for 30 seconds" in why
 
 
+def test_a_step_that_gets_somewhere_tells_who_waits_for_the_whole_job():
+    told = []
+    with reporting_progress_to(lambda: told.append(True)):
+        _watch(lambda t: WorkDone(cpu_s=min(t, 20)), until=60, limit=PatientLimit(30, 300))
+        while_working = len(told)
+        _watch(lambda t: WorkDone(cpu_s=0.0), until=25)
+    assert while_working >= 8
+    assert len(told) == while_working + 1  # The first look has nothing to compare with.
+
+
 def test_an_endless_loop_ends_when_it_always_did():
     stopped, why = _watch(lambda t: WorkDone(cpu_s=t), until=200)
     assert 30 <= stopped <= 33
     assert "processor time" in why
+
+
+def test_work_that_may_need_more_processor_time_gets_it():
+    stopped, why = _watch(
+        lambda t: WorkDone(cpu_s=t), until=200, limit=PatientLimit(10, 120, busy_s=60)
+    )
+    assert 60 <= stopped <= 62
+    assert "60 seconds of processor time" in why
 
 
 def test_more_threads_than_cores_do_not_shorten_the_limit():
@@ -152,12 +171,12 @@ def test_without_a_patient_limit_a_command_keeps_its_own_timeout():
     assert not isinstance(caught.value, PatientTimeout) and caught.value.timeout == 0.5
 
 
-def test_the_longest_time_ends_even_steady_work(monkeypatch):
-    monkeypatch.setattr("alysis_code.patient_wait._WORKED_CPU_S", 0.005)
+def test_the_longest_time_ends_even_steady_work():
+    # The quiet time is out of reach: how much of the processor the program gets doesn't matter.
     with pytest.raises(PatientTimeout, match="the longest it may take"):
         run_patiently(
             [sys.executable, "-c", _SLOW.replace("range(8)", "range(500)")],
-            limit=PatientLimit(quiet_s=1.5, longest_s=3),
+            limit=PatientLimit(quiet_s=60, longest_s=3),
         )
 
 

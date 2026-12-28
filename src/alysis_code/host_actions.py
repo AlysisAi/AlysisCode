@@ -764,6 +764,11 @@ def _normalize_github_arguments(action: str, args: dict[str, Any]) -> dict[str, 
     }
 
 
+# An account or organization name on GitHub. Accounts a company manages end in an underscore
+# and the company's short code (`mona-cat_octo`), and a few old accounts end in a dash.
+GITHUB_OWNER = r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}"
+
+
 def _github_number(value: Any) -> int:
     number = _nonnegative_int(value, "number")
     if number == 0:
@@ -786,9 +791,9 @@ def _github_url(value: Any, repository: str, *, number: int | None = None) -> st
 def _normalize_github_result(action: str, result: dict[str, Any]) -> dict[str, Any]:
     repository = _github_text(result.get("repository"), "repository", 256)
     login = _github_text(result.get("account_login"), "account_login", 39)
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}", repository):
+    if not re.fullmatch(rf"{GITHUB_OWNER}/[A-Za-z0-9_.-]{{1,100}}", repository):
         raise HostActionError("invalid_host_action_payload", "repository must be owner/name.")
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", login):
+    if not re.fullmatch(GITHUB_OWNER, login):
         raise HostActionError(
             "invalid_host_action_payload", "account_login must be a GitHub login."
         )

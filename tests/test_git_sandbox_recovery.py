@@ -29,7 +29,9 @@ SETTINGS = ShellSandboxSettings(backend="windows-mxc", safe_git_writes=False)
 
 
 @pytest.fixture
-def native_scope(monkeypatch):
+def native_scope(tmp_path, monkeypatch):
+    # What was denied is a repository; without one there is nothing to recover.
+    (tmp_path / ".git").mkdir()
     monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_MODE", "strict")
     monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_BACKEND", "windows-mxc")
     monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_FILESYSTEM_ACCESS", "workspace-write")

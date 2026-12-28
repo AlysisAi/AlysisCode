@@ -136,11 +136,12 @@ def execute_write(name: str, arguments: dict[str, Any], root: Path) -> dict[str,
         path = str(args["path"])
         target = (root / path).resolve()
         containing_root(root, target)
+        in_place = args.pop("in_place", False) is True
         if name == "fs_write_prepared":
             prepared = PreparedFsWrite(root_obj=root, path_obj=target, **args)
-            return write_prepared_fs_write(prepared, root=root)
+            return write_prepared_fs_write(prepared, root=root, in_place=in_place)
         prepared = PreparedFsEdit(root_obj=root, path_obj=target, **args)
-        return write_prepared_fs_edit(prepared, root=root)
+        return write_prepared_fs_edit(prepared, root=root, in_place=in_place)
     if name == "git_apply_patch":
         from .tools.git import git_apply_patch
 
@@ -168,9 +169,10 @@ def execute(name: str, arguments: dict[str, Any], root: Path) -> dict[str, Any]:
     accepted = set(inspect.signature(function).parameters) - {"root"}
     supplied = {key: value for key, value in arguments.items() if key != "path_base"}
     if unknown := sorted(map(str, set(supplied) - accepted)):
+        # The last two are the engine's own.
+        offered = sorted(accepted - {"without_links", "without_keys"})
         raise ValueError(
-            f"Unsupported argument: {', '.join(unknown)}. "
-            f"{name} accepts: {', '.join(sorted(accepted))}"
+            f"Unsupported argument: {', '.join(unknown)}. {name} accepts: {', '.join(offered)}"
         )
     return function(root=root, **supplied)
 

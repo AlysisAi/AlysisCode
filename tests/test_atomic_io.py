@@ -1,13 +1,24 @@
 from __future__ import annotations
 
+import errno
 import os
+import sqlite3
 import stat
+import threading
 from pathlib import Path
 
 import pytest
 
 import alysis_code.atomic_io as atomic_io_mod
-from alysis_code.atomic_io import atomic_write_json, atomic_write_text
+from alysis_code.atomic_io import (
+    atomic_write_json,
+    atomic_write_text,
+    is_disk_full,
+    is_disk_read_only,
+    replace_file,
+    set_aside,
+    system_reason,
+)
 
 
 def test_atomic_write_text_replaces_existing_file_without_temp_leaks(tmp_path: Path) -> None:
@@ -118,3 +129,117 @@ def test_atomic_write_text_raises_on_real_directory_fsync_error(
 
     assert target.read_text(encoding="utf-8") == "after\n"
     assert list(tmp_path.glob(f".{target.name}.*.tmp")) == []
+
+
+def test_system_reason_goes_by_the_error_number_also_behind_other_errors() -> None:
+    refused = OSError(errno.ENOSPC, "Не хватает места на диске")
+    assert system_reason(refused) == os.strerror(errno.ENOSPC)
+    try:
+        try:
+            raise refused
+        except OSError as exc:
+            raise RuntimeError("could not save") from exc
+    except RuntimeError as outer:
+        assert system_reason(outer) == os.strerror(errno.ENOSPC)
+    assert system_reason(OSError("no number")) == ""
+    assert system_reason(ValueError("something else")) == ""
+    assert is_disk_full(refused) and not is_disk_read_only(refused)
+    assert is_disk_read_only(OSError(errno.EROFS, "x")) and not is_disk_full(
+        OSError(errno.EROFS, "x")
+    )
+    assert not is_disk_full(ConnectionRefusedError(errno.ECONNREFUSED, "x"))
+
+
+def test_system_reason_knows_a_full_disk_from_a_database(tmp_path: Path) -> None:
+    connection = sqlite3.connect(tmp_path / "small.db", isolation_level=None)
+    try:
+        connection.execute("create table kept (text)")
+        connection.execute("pragma max_page_count = 2")
+        with pytest.raises(sqlite3.Error) as refused:
+            connection.execute("insert into kept values (?)", ("x" * 50_000,))
+    finally:
+        connection.close()
+    assert system_reason(refused.value) == os.strerror(errno.ENOSPC)
+
+
+def _held(times: int, winerror: int, monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Windows refuses the next ``times`` moves; returns the waits between them."""
+    real, left, waits = os.replace, [times], []
+
+    def replace(source: object, target: object) -> None:
+        if left[0]:
+            left[0] -= 1
+            error = PermissionError(errno.EACCES, "Η πρόσβαση δεν επιτρέπεται", str(source))
+            error.winerror = winerror
+            raise error
+        real(source, target)
+
+    monkeypatch.setattr("alysis_code.atomic_io.os.replace", replace)
+    monkeypatch.setattr("alysis_code.atomic_io.time.sleep", waits.append)
+    return waits
+
+
+@pytest.mark.parametrize("winerror", [5, 32, 33])
+def test_a_file_another_program_holds_for_a_moment_is_still_saved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, winerror: int
+) -> None:
+    path = tmp_path / "ρυθμίσεις.json"
+    path.write_text("παλιό", encoding="utf-8")
+    waits = _held(3, winerror, monkeypatch)
+    atomic_write_text(path, "νέο")
+    assert path.read_text(encoding="utf-8") == "νέο"
+    assert len(waits) == 3
+    assert [entry.name for entry in tmp_path.iterdir()] == [path.name]
+
+
+def test_a_damaged_file_another_program_holds_is_still_set_aside(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "réglages.json"
+    path.write_text("{", encoding="utf-8")
+    _held(2, 32, monkeypatch)
+    set_aside(path)
+    assert [entry.name for entry in tmp_path.iterdir()] == ["réglages.unreadable-1.json"]
+
+
+def test_a_file_that_stays_held_is_refused_and_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "settings.json"
+    path.write_text("old", encoding="utf-8")
+    waits = _held(1000, 5, monkeypatch)
+    with pytest.raises(PermissionError):
+        atomic_write_text(path, "new")
+    assert path.read_text(encoding="utf-8") == "old"
+    assert sum(waits) <= 0.6
+    assert [entry.name for entry in tmp_path.iterdir()] == [path.name]
+
+
+def test_other_errors_are_not_tried_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source, target = tmp_path / "a", tmp_path / "b"
+    source.write_text("x", encoding="utf-8")
+    waits = _held(1, 112, monkeypatch)  # A full disk.
+    with pytest.raises(OSError):
+        replace_file(source, target)
+    assert waits == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Only Windows refuses to move an open file.")
+def test_windows_saves_and_deletes_once_the_other_program_lets_go(tmp_path: Path) -> None:
+    from alysis_code.tools.fs import _publish_regular_file_no_replace
+
+    path = tmp_path / "ανοιχτό.json"
+    path.write_text("old", encoding="utf-8")
+    for change in (
+        lambda: atomic_write_text(path, "new"),
+        lambda: _publish_regular_file_no_replace(path, tmp_path / "moved.json"),
+    ):
+        reader = path.open("rb")
+        timer = threading.Timer(0.1, reader.close)
+        timer.start()
+        try:
+            change()
+        finally:
+            timer.join()
+    assert [entry.name for entry in tmp_path.iterdir()] == ["moved.json"]
+    assert (tmp_path / "moved.json").read_text(encoding="utf-8") == "new"

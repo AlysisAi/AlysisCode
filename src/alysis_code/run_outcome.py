@@ -80,6 +80,10 @@ def task_outcome_record(
             "required_count": len(failed),
             "observed_count": unresolved_failures if observed_failure else 0,
         }
+        if from_before := state.get("observed_failures_from_before"):
+            verification_failures["from_before_count"] = from_before
+        if missing_programs := state.get("observed_programs_missing"):
+            verification_failures["program_missing_count"] = missing_programs
         call_id = state.get("last_observed_verification_failure_tool_call_id")
         if observed_failure and isinstance(call_id, str) and call_id:
             verification_failures["last_observed_tool_call_id"] = call_id
@@ -196,27 +200,132 @@ OUTCOME_NOTES = {
     ),
 }
 _SOMETHING_IS_OPEN = frozenset({"other_checks_open", "requirements_open", "unconfirmed"})
+# These notes about the tests around a change say all there is to say where no other problem is
+# open than that tests didn't run.
+_NAMES_UNRUN_TESTS = frozenset({"nearby_tests_not_run", "nearby_tests_unreadable"})
+_ONLY_TESTS_UNRUN = frozenset(
+    {"blast_radius_unverified", "verification_not_attempted", "no_material_edits"}
+)
 _MAX_NOTE_ITEMS = 10
 _MAX_NOTE_ITEM_CHARS = 80
 _ONE_CHECK_FAILED = "The result is unverified. One observed check failed and remains unresolved."
 
 
-def open_requests(texts: Iterable[str]) -> list[str]:
+# What a turn's files and the tests around a change showed, said below the reply: the line for one
+# and the line for any other number. ``items`` are names of tests. A host that names such a note gets
+# it as data.
+CHECK_NOTES = {
+    # A file step was tried and no file is different. The count is always 0.
+    "no_files_changed": ("No files were changed.",) * 2,
+    "nearby_tests_ok": (
+        "The tests closest to the change were run again ({count} test file): none that passed "
+        "before fails now.",
+        "The tests closest to the change were run again ({count} test files): none that passed "
+        "before fails now.",
+    ),
+    "nearby_tests_passed": (
+        "The tests closest to the change passed ({count} test file).",
+        "The tests closest to the change passed ({count} test files).",
+    ),
+    "nearby_tests_not_run": (
+        "The tests closest to the change were not run after it ({count} test file), so it is not "
+        "known whether something else broke.",
+        "The tests closest to the change were not run after it ({count} test files), so it is not "
+        "known whether something else broke.",
+    ),
+    "nearby_tests_unreadable": (
+        "The tests closest to the change were run ({count} test file), but their output does not "
+        "show which of them passed.",
+        "The tests closest to the change were run ({count} test files), but their output does not "
+        "show which of them passed.",
+    ),
+    "nearby_tests_left_out": (
+        "{count} more test file near the change was not run, to keep the check short.",
+        "{count} more test files near the change were not run, to keep the check short.",
+    ),
+    "tests_broken": (
+        "A test that passed before the change now fails: {items}.",
+        "{count} tests that passed before the change now fail: {items}.",
+    ),
+    "tests_cause_unknown": (
+        "A test fails after the change: {items}. There is no run from before the change to compare "
+        "with, so it is not known whether the change caused this.",
+        "{count} tests fail after the change: {items}. There is no run from before the change to "
+        "compare with, so it is not known whether the change caused this.",
+    ),
+    "tests_failed_before": (
+        "A test failed before the change too: {items}.",
+        "{count} tests failed before the change too: {items}.",
+    ),
+    "tests_failed_at_start": (
+        "A test already failed when this request began: {items}. An earlier change in this chat "
+        "may be the cause.",
+        "{count} tests already failed when this request began: {items}. An earlier change in this "
+        "chat may be the cause.",
+    ),
+    "own_tests_failing": (
+        "A test written for this task fails: {items}.",
+        "{count} tests written for this task fail: {items}.",
+    ),
+}
+_MAX_TEST_NAME_CHARS = 160
+
+
+def check_notes(found: Iterable[tuple[str, int | Iterable[str]]]) -> list[dict[str, Any]]:
+    """Notes from what each check found, a number or the names of tests. Two checks that found the
+    same thing make one note, and a test the change is known to have broken is not also one whose
+    cause is unknown."""
+    counts: dict[str, int] = {}
+    named: dict[str, list[str]] = {}
+    for note, value in found:
+        if isinstance(value, int):
+            counts[note] = max(value, counts.get(note, 0))
+        else:
+            ids = [str(item).strip() for item in value]
+            named[note] = list(dict.fromkeys([*named.get(note, []), *filter(None, ids)]))
+    broken = named.get("tests_broken", [])
+    if "tests_cause_unknown" in named:
+        named["tests_cause_unknown"] = [
+            item for item in named["tests_cause_unknown"] if item not in broken
+        ]
+    notes: list[dict[str, Any]] = []
+    for note in CHECK_NOTES:
+        if ids := named.get(note):
+            items = open_requests(ids, max_chars=_MAX_TEST_NAME_CHARS)
+            notes.append({"note": note, "count": len(ids), "items": items})
+        elif note in counts:
+            notes.append({"note": note, "count": counts[note]})
+    return notes
+
+
+def check_note_line(note: dict[str, Any]) -> str:
+    """What a check note says, in English."""
+    count, items = note["count"], note.get("items", ())
+    names = ", ".join("`" + item.replace("`", "'") + "`" for item in items)
+    if items and count > len(items):
+        names += ", …"
+    one, several = CHECK_NOTES[note["note"]]
+    return (one if count == 1 else several).format(count=count, items=names)
+
+
+def open_requests(texts: Iterable[str], *, max_chars: int = _MAX_NOTE_ITEM_CHARS) -> list[str]:
     """The words of a request that a note quotes, short enough for one line."""
     quoted = []
     for text in texts:
         clean = " ".join(str(text).split())
-        if len(clean) > _MAX_NOTE_ITEM_CHARS:
+        if len(clean) > max_chars:
             # The middle goes: a sentence is known by its start and a path by its file name.
-            start = _MAX_NOTE_ITEM_CHARS // 3
-            end = _MAX_NOTE_ITEM_CHARS - start - 1
+            start = max_chars // 3
+            end = max_chars - start - 1
             clean = f"{clean[:start].rstrip()}…{clean[-end:].lstrip()}"
         if clean:
             quoted.append(clean)
     return list(dict.fromkeys(quoted))[:_MAX_NOTE_ITEMS]
 
 
-def _outcome_notes(record: dict[str, Any], *, owl: bool) -> list[dict[str, Any]]:
+def _outcome_notes(
+    record: dict[str, Any], *, owl: bool, beside: Iterable[dict[str, Any]] = ()
+) -> list[dict[str, Any]]:
     notes = [
         {"note": name, **({"count": count} if count is not None else {})}
         for name, count in _general_notes(record, owl=owl)
@@ -225,11 +334,18 @@ def _outcome_notes(record: dict[str, Any], *, owl: bool) -> list[dict[str, Any]]
     if not record.get("verified_success"):
         if items := open_requests(record.get("not_shown") or []):
             known.append({"note": "not_shown", "items": items})
-        if record.get("change_untested"):
+        if record.get("change_untested") and {"note": "change_untested"} not in notes:
             known.append({"note": "change_untested"})
-    if known:
+    unrun = _NAMES_UNRUN_TESTS.intersection(note["note"] for note in beside)
+    only_unrun = bool(unrun) and set(record.get("problems") or ()) <= _ONLY_TESTS_UNRUN
+    if known or only_unrun:
         notes = [note for note in notes if note["note"] not in _SOMETHING_IS_OPEN]
-    return [*notes, *known]
+    notes = [*notes, *known]
+    if owl:
+        # Read from the request's wording, these say what no step proved, not what went wrong. An
+        # owl's reply has its own checks for that (owl_outcome_check.py). A failed check stays.
+        notes = [note for note in notes if note["note"] not in {*_SOMETHING_IS_OPEN, "not_shown"}]
+    return notes
 
 
 def _note_line(note: dict[str, Any]) -> str:
@@ -280,7 +396,18 @@ def _general_notes(record: dict[str, Any], *, owl: bool) -> list[tuple[str, int 
         if failure_problems == {"verification_failed"} and isinstance(failures, dict):
             observed = failures.get("observed_count")
             if type(observed) is int and observed > 0 and failures.get("required_count") == 0:
-                return [("observed_checks_failed", observed), *links]
+                # A check in which only tests fail that failed before the change has its own line,
+                # with their names. The record stays unverified.
+                observed -= failures.get("from_before_count", 0)
+                # A check whose program isn't there didn't fail. It leaves the change untested,
+                # unless another check passed.
+                missing_programs = failures.get("program_missing_count", 0)
+                if observed > missing_programs:
+                    return [("observed_checks_failed", observed - missing_programs), *links]
+                if missing_programs and record.get("material_paths"):
+                    if not record.get("observed_passing_checks"):
+                        return [("change_untested", None), *links]
+                return links
         return [("checks_failed", None), *links]
     if links:
         others = [problem for problem in problems if problem != "connector_links_unverified"]
@@ -292,21 +419,26 @@ def _general_notes(record: dict[str, Any], *, owl: bool) -> list[tuple[str, int 
     return [("unconfirmed", None)]
 
 
-def task_outcome_notice(record: dict[str, Any], *, owl: bool = False) -> str:
+def task_outcome_notice(
+    record: dict[str, Any], *, owl: bool = False, beside: Iterable[dict[str, Any]] = ()
+) -> str:
     """Surface a concrete host concern, not the absence of formal certification.
 
     COMPLETED_UNVERIFIED is conservative accounting, not evidence that no check
     ran or that a requested Git/file operation failed. Keep that classification
     in the structured outcome without attaching a blanket negative to the reply.
     Never promote an uncertified result to VERIFIED_SUCCESS to remove a notice.
+    ``beside`` are the check notes shown with it: what they name isn't said twice.
     """
-    lines = [_note_line(note) for note in _outcome_notes(record, owl=owl)]
+    lines = [_note_line(note) for note in _outcome_notes(record, owl=owl, beside=beside)]
     return "\n\n" + " ".join(lines) if lines else ""
 
 
-def outcome_note_payload(record: dict[str, Any]) -> list[dict[str, Any]]:
+def outcome_note_payload(
+    record: dict[str, Any], *, beside: Iterable[dict[str, Any]] = ()
+) -> list[dict[str, Any]]:
     """What ``task_outcome_notice`` says, for a host that says it itself."""
-    return _outcome_notes(record, owl=False)
+    return _outcome_notes(record, owl=False, beside=beside)
 
 
 def task_outcome_fields(

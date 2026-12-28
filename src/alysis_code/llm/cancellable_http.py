@@ -25,6 +25,7 @@ import httpx
 
 from ..cancellation import CooperativeCancellationError
 from ..http_env import EnvProxyAsyncClient, EnvProxyClient
+from .answer_wait import request_timeout
 from .managed_gateway_tls import managed_gateway_trust
 
 _CANCELLATION_POLL_SECONDS = 0.025
@@ -250,7 +251,7 @@ class CancellationAwareHTTPXClient:
         transport: httpx.AsyncBaseTransport | None,
         cancellation_token: Any,
     ) -> None:
-        self._timeout_s = timeout_s
+        self._timeout_s = request_timeout(timeout_s)
         self._transport = transport
         self._cancellation_token = cancellation_token
 
@@ -333,7 +334,7 @@ def provider_httpx_client(*, timeout: Any, transport: Any = None, url: str = "")
     """All builtin provider HTTP paths, including count/cache/inner fallbacks."""
     trust = managed_gateway_trust(url) if transport is None else None
     return EnvProxyClient(
-        timeout=timeout,
+        timeout=request_timeout(timeout),
         transport=transport,
         **({"verify": trust.context} if trust is not None else {}),
     )

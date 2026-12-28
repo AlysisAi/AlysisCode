@@ -16,9 +16,13 @@ LIMIT_ANSWER_SECONDS = 3
 
 @dataclass
 class ModelWait:
+    # The request until its first visible words, and the one whose answer is not complete yet.
     request: str | None = None
+    open_request: str | None = None
     started: float = 0
     visible: bool = False
+    # The last request ended after a long wait without one visible word.
+    unanswered: bool = False
     # When the wait for the account's own limit of requests is over, while that is on show.
     limit_until: float | None = None
 
@@ -43,9 +47,14 @@ class ModelWait:
 
     def phase(self, request: str, phase: str, now: float) -> None:
         if phase == "started":
-            self.request, self.started = request, now
-        elif request == self.request and phase in {"output_started", "settled"}:
+            self.request, self.open_request, self.started = request, request, now
+            self.unanswered = False
+            return
+        if request == self.request and phase in {"output_started", "settled"}:
+            self.unanswered = phase == "settled" and now - self.started >= QUIET_SECONDS
             self.request = None
+        if request == self.open_request and phase == "settled":
+            self.open_request = None
 
     def elapsed_update(self, now: float, *, ended: bool = False) -> int | None:
         """Seconds on entry, zero to clear the wait, None for no change."""

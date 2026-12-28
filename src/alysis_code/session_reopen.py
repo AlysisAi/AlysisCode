@@ -13,8 +13,12 @@ brings back what the model saw before:
 
 What a host sets up for the process that reopens it (instructions, servers, the model) belongs to
 the new session: only the conversation and what the engine kept of it come back. Provider-specific
-state attached to old messages (reasoning items, response ids) is dropped, because it is only
-valid on the exact route that produced it and the model may be chosen again afterwards.
+state attached to old messages (reasoning items, signatures) comes back as the live session held
+it, bound to the route that produced it: every client sends only the state its own exact route
+stamped (``gate_messages_for_provider_route``), so state from another model, account or session
+never reaches a provider, while a session reopened on its own route sends the same earlier
+messages as before and the provider's prompt cache still holds them. State without a route stamp
+(older logs) is dropped.
 """
 
 from __future__ import annotations
@@ -90,7 +94,6 @@ def reopen_session(session: Any, *, transcript: bool = True) -> ReopenedSession:
     from .agent.task_evidence import restore_conversation_evidence
     from .agent.tool_discovery import restore_found_tools
     from .ide.stdio_bridge import _redact_resume_message
-    from .llm.metadata import strip_provider_metadata_from_messages
     from .provider_usage import restore_provider_usage
 
     store = session.store
@@ -116,6 +119,7 @@ def reopen_session(session: Any, *, transcript: bool = True) -> ReopenedSession:
         event_records=live,
         memory_head=head,
         owl_retention=retention,
+        turn_context=True,
     )
     shown = (
         _load_chat_resume_messages(None, event_records=list(_shown(display))) if transcript else []
@@ -125,7 +129,7 @@ def reopen_session(session: Any, *, transcript: bool = True) -> ReopenedSession:
         from .agent.prompt_context import archived_owl_messages
 
         history = archived_owl_messages(history)
-    history = strip_provider_metadata_from_messages(history, preserve_internal_artifacts=True)
+    history = _route_bound_provider_state(history)
     # Apply the same load-time redaction as the desktop bridge. The policy may have
     # changed since the conversation was recorded.
     history = _redact_resume_message(history)
@@ -172,6 +176,36 @@ def reopen_session(session: Any, *, transcript: bool = True) -> ReopenedSession:
         plan=plan,
         worker_report_ids=frozenset(worker_report_ids),
     )
+
+
+def _route_bound_provider_state(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The messages with only provider state that names the route it belongs to.
+
+    The client of each request keeps what matches its own route and drops the rest; state with no
+    route stamp cannot be matched to any route, so it does not come back at all.
+    """
+    import copy
+
+    from .llm.metadata import (
+        PROVIDER_METADATA_KEY,
+        ROUTE_IDENTITY_PROVIDER_METADATA_KEY,
+        strip_provider_metadata_from_message,
+    )
+
+    kept: list[dict[str, Any]] = []
+    for message in history:
+        if not isinstance(message, dict):
+            continue
+        metadata = message.get(PROVIDER_METADATA_KEY)
+        copied = strip_provider_metadata_from_message(
+            copy.deepcopy(message), preserve_internal_artifact=True
+        )
+        if isinstance(metadata, dict) and isinstance(
+            metadata.get(ROUTE_IDENTITY_PROVIDER_METADATA_KEY), dict
+        ):
+            copied[PROVIDER_METADATA_KEY] = copy.deepcopy(metadata)
+        kept.append(copied)
+    return kept
 
 
 def _owl_history(events, *, session_id=None, owl_id=None, worker_report_ids=None):

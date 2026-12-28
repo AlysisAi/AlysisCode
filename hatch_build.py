@@ -174,6 +174,21 @@ class CustomBuildHook(BuildHookInterface):
     def initialize(self, version, build_data):
         platforms, platform = wheel_platform(self.root)
         standard_wheel = self.target_name == "wheel" and version == "standard"
+        self.initialize_platform(version, build_data, platforms, platform, standard_wheel)
+        if standard_wheel:
+            self.include_one_file_modules(build_data)
+
+    def include_one_file_modules(self, build_data):
+        """The modules of the file worker and of the engine's start, each in one file, for the
+        Python that builds this wheel."""
+        package = Path(self.root) / "src/alysis_code"
+        modules = load_source_module("_alysis_one_file_modules", package / "one_file_modules.py")
+        self._one_file_temp = tempfile.TemporaryDirectory(prefix="alysis-one-file-modules-")
+        forced = build_data.setdefault("force_include", {})
+        for path in modules.write_with_own_python(package, Path(self._one_file_temp.name)):
+            forced[str(path)] = f"alysis_code/{path.name}"
+
+    def initialize_platform(self, version, build_data, platforms, platform, standard_wheel):
         if os.environ.get("ALYSIS_LOCAL_CANDIDATE") == "1":
             if platform != "all":
                 raise ValueError(
@@ -321,6 +336,8 @@ class CustomBuildHook(BuildHookInterface):
         forced[str(marker_path)] = "alysis_code/_windows_mxc_local.json"
 
     def finalize(self, version, build_data, artifact_path):
+        if hasattr(self, "_one_file_temp"):
+            self._one_file_temp.cleanup()
         if not hasattr(self, "_candidate_temp"):
             return
         try:

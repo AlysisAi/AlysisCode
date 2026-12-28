@@ -282,6 +282,44 @@ def test_image_view_rejects_invalid_or_unauthorized_inputs(tmp_path, args):
     assert viewer._pending == {}
 
 
+@pytest.mark.parametrize("damage", ["cut", "no picture"])
+@pytest.mark.parametrize("kind", ["PNG", "JPEG", "WEBP", "GIF", "TIFF", "BMP"])
+def test_a_damaged_picture_is_called_damaged(tmp_path, kind, damage):
+    written = io.BytesIO()
+    Image.effect_noise((40, 30), 60).convert("RGB").save(written, kind)
+    data = bytearray(written.getvalue())
+    if damage == "cut":
+        del data[len(data) // 2 :]
+    else:
+        data[:] = "φωτογραφία".encode()
+    (tmp_path / "φωτογραφία.jpg").write_bytes(data)
+    viewer = LocalAssetViewer(root=tmp_path, cfg=_visual_cfg())
+
+    result = viewer.view({"path": "φωτογραφία.jpg"})
+
+    assert "it is damaged" in result["error"]
+    assert result["visual_delivered"] is False
+
+
+def test_a_png_with_a_wrong_checksum_is_called_damaged(tmp_path):
+    written = io.BytesIO()
+    Image.effect_noise((40, 30), 60).save(written, "PNG")
+    data = bytearray(written.getvalue())
+    data[data.index(b"IDAT") + 20] ^= 0xFF
+    (tmp_path / "写真.png").write_bytes(data)
+    viewer = LocalAssetViewer(root=tmp_path, cfg=_visual_cfg())
+
+    assert "it is damaged" in viewer.view({"path": "写真.png"})["error"]
+
+
+def test_a_page_the_picture_does_not_have_is_no_damage(tmp_path):
+    Image.new("RGB", (4, 4)).save(tmp_path / "写真.png")
+    viewer = LocalAssetViewer(root=tmp_path, cfg=_visual_cfg())
+
+    assert viewer.view({"path": "写真.png", "page": 1})["visual_delivery_id"]
+    assert "1 frames or pages" in viewer.view({"path": "写真.png", "page": 3})["error"]
+
+
 def test_unknown_or_nonvisual_model_is_not_sent_visual_payload(tmp_path):
     Image.new("RGB", (4, 4)).save(tmp_path / "diagram.png")
     viewer = LocalAssetViewer(root=tmp_path, cfg=_visual_cfg(supports_vision=False))

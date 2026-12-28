@@ -376,13 +376,14 @@ def test_owl_offers_only_permitted_tools_after_mode_switch(workspace, monkeypatc
             owlProfile={"owlId": "juniper", "name": "Juniper"},
         )
         sid = host.call("session/new", setup)["sessionId"]
+        # A list stays within reach after the message that brought it.
         cases = [
-            ("read_only", False),
-            ("read_only", True),
-            ("default", False),
-            ("read_only", False),
+            ("read_only", False, False),
+            ("read_only", True, True),
+            ("default", False, True),
+            ("read_only", False, True),
         ]
-        for turn, (mode, attached) in enumerate(cases):
+        for turn, (mode, attached, lists) in enumerate(cases):
             host.call("session/set_mode", {"sessionId": sid, "modeId": mode})
             prompt = _owl_prompt(sid, str(turn), "¿Qué opciones hay?")
             if attached:
@@ -392,7 +393,7 @@ def test_owl_offers_only_permitted_tools_after_mode_switch(workspace, monkeypatc
             assert len(offered) == turn + 1
             assert "start_owl_worker" in offered[-1]
             for name in ("read_owl_csv", "group_owl_csv"):
-                assert (name in offered[-1]) == attached
+                assert (name in offered[-1]) == lists
             assert ("make_owl_file" in offered[-1]) == (mode == "default")
 
 

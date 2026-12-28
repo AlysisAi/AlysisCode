@@ -207,6 +207,7 @@ def test_same_batch_read_lines_reuses_earlier_full_fs_read_when_untruncated(
         "total_lines": None,
         "content": "2: two\n3: three\n",
         "truncated": False,
+        "rest_of_file": "The file goes on after line 3; what follows is not in this result.",
     }
 
 

@@ -21,6 +21,7 @@ from .background_runner import (
 )
 from .command_text import decode_command_output
 from .host_programs import host_program
+from .local_addresses import first_answering, local_addresses
 from .process_reaping import ProcessGroupRegistry, process_group_runs
 from .sandbox_settings import ShellSandboxSettings
 from .terminal_ownership import TerminalOwnershipHandle, TerminalOwnershipLedger
@@ -32,6 +33,7 @@ _GROUP_END_POLL_S = 0.05
 _PARTIAL_LINE_IDLE_S = 0.2
 _PARTIAL_LINE_MAX_S = 1.0
 _MAX_OUTPUT_PIECE_BYTES = 8192
+_MAX_ADDRESSES = 4
 
 ProcessStatus = Literal["running", "exited", "killed", "failed"]
 OutputStream = Literal["stdout", "stderr"]
@@ -170,6 +172,8 @@ class BackgroundProcess:
         self._process_tree = spawn.process_tree
         self._termination_mode: BackgroundTerminationMode = spawn.termination_mode
         self._output = _OutputBuffer(max_lines=output_max_lines, max_bytes=output_max_bytes)
+        # Kept apart from the output, whose oldest lines are dropped.
+        self._addresses: tuple[str, ...] = ()
         self._condition = threading.Condition()
         self._partials: dict[OutputStream, _PartialLine] = {
             "stdout": _PartialLine(),
@@ -179,6 +183,7 @@ class BackgroundProcess:
         self._kill_lock = threading.Lock()
         self._cleanup_called = False
         self._kill_requested = False
+        self._asked_to_stop = False
         self._failure_requested = False
         self._ended_at: float | None = None
         self._posix_pgid = (
@@ -290,11 +295,24 @@ class BackgroundProcess:
                 return self.read()
 
             deadline = time.perf_counter() + timeout_s
-            self._send_terminate()
+            # A second signal would make some programs give up their orderly end.
+            if not self._asked_to_stop:
+                self._send_terminate()
             if not (self.wait_for_exit(timeout_s) and self._wait_for_programs_left(deadline)):
                 self._send_kill()
                 self.wait_for_exit(_POST_SIGKILL_WAIT_TIMEOUT_S)
             return self.read()
+
+    def ask_to_stop(self) -> None:
+        """What ``kill`` sends first, without waiting for the end."""
+        if self._termination_mode != "process_group":
+            return
+        with self._condition:
+            if self._is_terminal_locked() or self._kill_requested:
+                return
+            self._kill_requested = True
+            self._asked_to_stop = True
+        self._send_terminate()
 
     def programs_left_running(self) -> bool:
         """Whether something this command started still runs, although it may have ended itself."""
@@ -342,6 +360,10 @@ class BackgroundProcess:
                 started_at_wall=self.created_at_wall,
             )
 
+    def address(self) -> str | None:
+        """Where a browser reaches this program now, by what it printed itself."""
+        return None if self.is_terminal() else first_answering(self._addresses)
+
     def _read_stream(
         self,
         stream_name: OutputStream,
@@ -353,7 +375,11 @@ class BackgroundProcess:
             return
         try:
             while chunk := os.read(stream.fileno(), _STREAM_READ_CHUNK_SIZE):
+                started = time.thread_time()
                 self._append_output(stream_name, chunk)
+                # A command that never stops printing would keep the interpreter busy with this
+                # thread. Pausing as long as the work took leaves the rest of the engine its time.
+                time.sleep(time.thread_time() - started)
             with self._condition:
                 self._publish_partial_locked(stream_name, final=True)
                 self._condition.notify_all()
@@ -401,7 +427,12 @@ class BackgroundProcess:
             self._condition.notify_all()
 
     def _publish_text(self, stream: OutputStream, data: bytes | bytearray) -> None:
-        self._output.append_line(stream=stream, text=decode_command_output(data))
+        text = decode_command_output(data)
+        self._output.append_line(stream=stream, text=text)
+        if len(self._addresses) < _MAX_ADDRESSES:
+            self._addresses = tuple(dict.fromkeys((*self._addresses, *local_addresses(text))))[
+                :_MAX_ADDRESSES
+            ]
 
     def _publish_piece_locked(self, stream: OutputStream, size: int) -> None:
         partial = self._partials[stream]
@@ -694,10 +725,24 @@ class TerminalManager:
             summaries = [process.summary() for process in self._processes.values()]
         return tuple(sorted(summaries, key=lambda summary: summary.started_at_wall))
 
+    def address(self, process_id: str) -> str | None:
+        return self._get_process(process_id).address()
+
+    def ask_all_to_stop(self) -> None:
+        """Tell every running process to stop, so that no one waits for another's end."""
+        with self._lock:
+            processes = tuple(self._processes.values())
+        for process in processes:
+            try:
+                process.ask_to_stop()
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("Failed to ask background process %s to stop", process.process_id)
+
     def shutdown_all(self, *, kill_timeout_s: float | None = None) -> None:
         timeout_s = (
             self._settings.background_kill_timeout_s if kill_timeout_s is None else kill_timeout_s
         )
+        self.ask_all_to_stop()
         with self._lock:
             processes = tuple(self._processes.values())
         for process in processes:

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import codecs
-from typing import Any
+from collections.abc import Callable
+from functools import partial
+from pathlib import Path
+from typing import Any, BinaryIO
 
 from ..ide.protocol import redact_secrets
 from ..session_artifacts import SessionArtifactLayout
@@ -65,6 +68,25 @@ def bounded_page_bytes(value: Any, *, context_window_tokens: int) -> int:
     return min(_bounded_max_bytes(value), share)
 
 
+def document_room_bytes(context_window_tokens: int) -> int:
+    """How much of the documents read together reaches the model whole, and stays with it."""
+    return bounded_page_bytes(
+        MAX_SESSION_ARTIFACT_READ_BYTES, context_window_tokens=context_window_tokens
+    )
+
+
+def document_part_characters(context_window_tokens: int) -> int:
+    """The text of a folder's documents read together: with its framing it fits in any script."""
+    from ..documents.reading import READ_CHARACTERS
+
+    return min(READ_CHARACTERS, document_room_bytes(context_window_tokens) // 4)
+
+
+def document_part_bytes(context_window_tokens: int) -> int:
+    """One read of one document. It leaves some of the room to another read beside it."""
+    return document_room_bytes(context_window_tokens) * 3 // 4
+
+
 def _bounded_offset(value: Any) -> int:
     if value is None or value == "":
         return 0
@@ -77,6 +99,18 @@ def _bounded_offset(value: Any) -> int:
     return parsed
 
 
+def _character_start(file: BinaryIO, offset: int) -> int:
+    """Where the UTF-8 character that holds this byte begins; the byte itself outside UTF-8."""
+    start = max(0, offset - 3)
+    file.seek(start)
+    before = file.read(offset - start + 1)
+    for back, byte in enumerate(reversed(before)):
+        if not 0x80 <= byte <= 0xBF:
+            length = 4 if byte >= 0xF0 else 3 if byte >= 0xE0 else 2 if byte >= 0xC0 else 1
+            return offset - back if back < length else offset
+    return offset
+
+
 def session_artifact_read(
     *,
     artifact_layout: SessionArtifactLayout,
@@ -86,11 +120,13 @@ def session_artifact_read(
     after_handle: str = "",
     max_bytes: Any = DEFAULT_SESSION_ARTIFACT_READ_BYTES,
     offset: Any = 0,
+    left_out: Callable[[Path], bool] | None = None,
 ) -> dict[str, Any]:
     """Read one bounded artifact addressed only by its current-session locator."""
 
+    available_handles = partial(artifact_layout.available_handles, left_out=left_out)
     if list_handles:
-        references = artifact_layout.available_handles(limit=100, after_handle=after_handle)
+        references = available_handles(limit=100, after_handle=after_handle)
         return {
             "available_handles": references,
             "next_handle": references[-1]["handle"] if len(references) == 100 else None,
@@ -103,7 +139,7 @@ def session_artifact_read(
                 "Artifact handle is not available in the current session.",
                 error_code="session_artifact_handle_not_found",
                 guidance="Select an exact available handle, or use list_handles=true to discover references.",
-                available_handles=artifact_layout.available_handles(),
+                available_handles=available_handles(),
             ) from exc
         if locator and locator != handle_locator:
             raise SessionArtifactReadError(
@@ -116,12 +152,12 @@ def session_artifact_read(
         artifact_path = artifact_layout.resolve_locator(locator)
     except (OSError, RuntimeError, ValueError) as exc:
         error = _invalid_locator_error(exc)
-        error.result_payload["available_handles"] = artifact_layout.available_handles()
+        error.result_payload["available_handles"] = available_handles()
         raise error from exc
 
     read_limit = _bounded_max_bytes(max_bytes)
     read_offset = _bounded_offset(offset)
-    if not artifact_path.exists() or not artifact_path.is_file():
+    if not artifact_path.is_file() or (left_out and left_out(artifact_path)):
         guidance = (
             "Select an exact available handle, or use list_handles=true. "
             "References from other sessions are not authorized here."
@@ -130,7 +166,7 @@ def session_artifact_read(
             f"Session artifact was not found in this session. {guidance}",
             error_code="session_artifact_not_found",
             guidance=guidance,
-            available_handles=artifact_layout.available_handles(),
+            available_handles=available_handles(),
         )
     try:
         size = artifact_path.stat().st_size
@@ -138,16 +174,12 @@ def session_artifact_read(
             payload = b""
         else:
             with artifact_path.open("rb") as artifact_file:
+                read_offset = _character_start(artifact_file, read_offset)
                 artifact_file.seek(read_offset)
                 payload = artifact_file.read(read_limit)
     except OSError as exc:
         raise SessionArtifactReadError("Session artifact was not readable.") from exc
 
-    if read_offset and payload and 0x80 <= payload[0] <= 0xBF:
-        raise SessionArtifactReadError(
-            "Offset splits a UTF-8 character; use the previous page's next_offset.",
-            error_code="session_artifact_invalid_utf8_offset",
-        )
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     content = decoder.decode(payload, final=read_offset + len(payload) >= size)
     pending, _ = decoder.getstate()
@@ -175,5 +207,8 @@ __all__ = [
     "MAX_SESSION_ARTIFACT_READ_BYTES",
     "SessionArtifactReadError",
     "bounded_page_bytes",
+    "document_part_bytes",
+    "document_part_characters",
+    "document_room_bytes",
     "session_artifact_read",
 ]

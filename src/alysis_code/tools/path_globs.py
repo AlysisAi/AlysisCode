@@ -10,7 +10,48 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from functools import lru_cache
+
+_MAX_ALTERNATIVES = 64
+_ALTERNATIVES = re.compile(r"\{([^{}]*,[^{}]*)\}")
+
+
+def glob_spellings(pattern: str) -> list[str]:
+    """What a pattern can mean, so that a file it names is found.
+
+    ``app/[id]/page.tsx`` is the path of a file in many web projects, but as a pattern its
+    brackets stand for one letter; braces around a name are the same. And an accented letter can
+    be saved as one character or as a letter and an accent (names from a Mac), which look alike.
+    """
+    if "\\" in pattern or _ALTERNATIVES.search(pattern) or re.search(r"\[[^\]]*[{}]", pattern):
+        meanings = [pattern]  # Whoever wrote this spelled out which of them are signs.
+    else:
+        meanings = [re.sub(r"[\[{}]", lambda found: f"[{found.group()}]", pattern)]
+        if "[" not in pattern or "]" in pattern[pattern.rindex("[") + 2 :]:
+            meanings.insert(0, pattern.replace("{", "").replace("}", ""))
+    return list(
+        dict.fromkeys(
+            unicodedata.normalize(form, meaning) if form else meaning
+            for meaning in meanings
+            for form in (None, "NFC", "NFD")
+        )
+    )
+
+
+def without_alternatives(pattern: str) -> list[str]:
+    """``*.{ts,tsx}`` as ``*.ts`` and ``*.tsx``, for what doesn't know braces."""
+    patterns = [pattern]
+    while found := next((m for p in patterns if (m := _ALTERNATIVES.search(p))), None):
+        whole = found.string
+        at = patterns.index(whole)
+        patterns[at : at + 1] = [
+            whole[: found.start()] + choice + whole[found.end() :]
+            for choice in found.group(1).split(",")
+        ]
+        if len(patterns) > _MAX_ALTERNATIVES:
+            return [pattern]
+    return list(dict.fromkeys(filter(None, patterns))) or [pattern]
 
 
 def clean_globs(globs: list[str] | None, *, base: str = "") -> list[str]:
@@ -30,9 +71,15 @@ def clean_globs(globs: list[str] | None, *, base: str = "") -> list[str]:
             body = body[2:]
         if not body:
             continue
-        cleaned.append(negation + body)
+        bodies = [body]
         if prefix and body.startswith(prefix) and body != prefix:
-            cleaned.append(negation + body[len(prefix) :])
+            bodies.append(body[len(prefix) :])
+        cleaned += [
+            negation + spelling
+            for body in bodies
+            for one in without_alternatives(body)
+            for spelling in glob_spellings(one)
+        ]
     return cleaned
 
 

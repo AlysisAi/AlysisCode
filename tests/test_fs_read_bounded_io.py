@@ -151,13 +151,12 @@ def test_observed_eof_and_out_of_range_are_exact(tmp_path: Path, text: str) -> N
     path = tmp_path / "eof.txt"
     path.write_bytes(text.encode())
     line_count = len(list(io.StringIO(text, newline="")))
-    if line_count:
-        result = fs_read(root=tmp_path, path=path.name, start_line=1, include_line_numbers=False)
-        assert result["content"] == text
-        assert result["total_lines"] == line_count
-        assert result["truncated"] is False
+    result = fs_read(root=tmp_path, path=path.name, start_line=1, include_line_numbers=False)
+    assert result["content"] == text
+    assert result["total_lines"] == line_count
+    assert result["truncated"] is False
     with pytest.raises(FsError, match=f"end of file \\({line_count} lines\\)"):
-        fs_read(root=tmp_path, path=path.name, start_line=line_count + 1)
+        fs_read(root=tmp_path, path=path.name, start_line=max(line_count, 1) + 1)
 
 
 def test_continuation_is_a_bounded_suggestion_until_eof(tmp_path: Path) -> None:

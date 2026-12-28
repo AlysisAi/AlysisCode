@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from ..atomic_io import _fsync_dir, set_aside
+from ..atomic_io import _fsync_dir, replace_file, set_aside
 from ..branding import env_get
 from .errors import (
     McpTokenStoreCorruptError,
@@ -263,10 +263,6 @@ def stored_key_source(store_path: Path) -> str | None:
         return None
     source = raw_payload.get("key_source")
     return source if isinstance(source, str) and source else None
-
-
-def load_token_payload(path: Path) -> dict[str, Any]:
-    return load_token_payload_result(path).payload
 
 
 def load_token_payload_result(path: Path) -> TokenPayloadLoadResult:
@@ -873,7 +869,7 @@ def _secure_atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o600) ->
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp_path, path)
+        replace_file(temp_path, path)
         _set_restrictive_permissions(path, mode=mode)
         _fsync_dir(path.parent)
     finally:

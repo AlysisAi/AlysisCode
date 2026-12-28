@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -278,7 +279,8 @@ def test_a_folder_too_large_to_check_says_so_and_what_works(place, tmp_path, mon
     (outside / "Λίστα.txt").write_text("x", encoding="utf-8")
     monkeypatch.setattr(host_file_policy, "SEARCH_CHECK_LONGEST_S", -1)
     tools, _surface = _tools(root, tmp_path)
-    with pytest.raises(AgentRuntimeError, match="too many files.*Nothing was searched.*fs_list"):
+    says = "too many files.*Nothing was searched.*fs_list"
+    with pytest.raises(AgentRuntimeError, match=f"{re.escape(outside.name)} holds {says}"):
         tools["search_rg"].run({"root_path": str(outside), "pattern": "x"})
     listed = tools["fs_list"].run({"root_path": str(outside), "globs": ["*"]})
     assert [entry["path"] for entry in listed["entries"]] == ["Λίστα.txt"]

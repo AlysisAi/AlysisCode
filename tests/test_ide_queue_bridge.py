@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -13,9 +14,9 @@ import pytest
 
 from alysis_code.config import AppConfig
 from alysis_code.ide import stdio_bridge
-from alysis_code.ide.change_ledger import ChangeLedger, ChangeLedgerError
+from alysis_code.ide.change_ledger import ChangeLedger, ChangeLedgerError, LeftOut
 from alysis_code.ide.prompt_queue import DurablePromptQueue
-from alysis_code.ide.stdio_bridge import StdioBridge
+from alysis_code.ide.stdio_bridge import StdioBridge, _undo_left_files_message
 
 # Real Git snapshots can outlast the short waits used by in-memory queue tests.
 GIT_CHECKPOINT_TIMEOUT_SECONDS = 30.0
@@ -193,6 +194,92 @@ def test_checkpoint_failure_lets_edits_go_ahead_with_a_warning_and_next_turn_rec
         bridge.close()
 
 
+@pytest.mark.parametrize(
+    "trouble",
+    [ChangeLedgerError("too slow"), sqlite3.OperationalError("too slow"), OSError("too slow")],
+    ids=["ledger", "database", "system"],
+)
+@pytest.mark.parametrize("outcome", ["completed", "failed", "cancelled"])
+def test_a_turn_ends_as_it_did_when_its_restore_point_cannot_be_saved(
+    configured_workspace: Path, tmp_path: Path, outcome: str, trouble: Exception
+) -> None:
+    output = io.StringIO()
+    events: list[dict[str, Any]] = []
+
+    class FakeSession:
+        store = SimpleNamespace(
+            session_artifact_root=tmp_path / "artifacts",
+            append=lambda kind, payload: events.append({"type": kind, "payload": payload}),
+            events_snapshot=lambda: list(events),
+        )
+
+        def __init__(self, guard: Any) -> None:
+            self.guard = guard
+
+        def run_turn(self, message: str) -> int:
+            self.guard.check_tool_call("file_edit", {})
+            self.workspace_touched_paths.update({"b.txt", "a.txt"})
+            if outcome == "failed":
+                raise RuntimeError("the turn itself failed")
+            if outcome == "cancelled":
+                raise stdio_bridge.BridgeCancellationError("cancelled_by_user")
+            return 0
+
+        def close(self) -> None:
+            pass
+
+    def capture(*args: Any, **kwargs: Any) -> None:
+        raise trouble
+
+    bridge = StdioBridge(
+        stdout=output,
+        create_session_fn=lambda **kwargs: FakeSession(kwargs["tool_dispatch_guard"]),
+        prompt_queue=DurablePromptQueue(tmp_path / "queue.sqlite3"),
+    )
+    try:
+        bridge.process_line(
+            _request(
+                "session.create",
+                {
+                    "workspace": os.fspath(configured_workspace),
+                    "mode": "readonly",
+                    "session_id": "chat",
+                },
+                "create",
+            )
+        )
+        session = bridge._sessions["chat"]
+        session.change_ledger = SimpleNamespace(
+            begin_turn=lambda session_id: None,
+            save_outside_changes=lambda *args, **kwargs: None,
+            note_touched=lambda *args: None,
+            note_left=lambda *args: None,
+            capture_turn=capture,
+        )
+        bridge.process_line(
+            _request(
+                "chat.send",
+                {"session_id": "chat", "message": "edit", "idempotency_key": "turn"},
+                "send",
+            )
+        )
+        job = bridge._jobs[_response(output, "send")["result"]["job_id"]]
+        job.thread.join(timeout=5)
+        assert not job.thread.is_alive()
+        assert job.status == outcome
+        assert "Restore points are unavailable in this chat" in output.getvalue()
+        if outcome == "completed":
+            assert job.error is None
+            assert job.result["changed_files"] == ["a.txt", "b.txt"]
+            assert job.result["checkpoint_id"] is None
+            assert job.result["fully_revertible"] is False
+            assert any(event["type"] == "ide_prompt_completed" for event in events)
+        elif outcome == "failed":
+            assert job.error == "the turn itself failed"
+    finally:
+        bridge.close()
+
+
 @pytest.mark.parametrize("existing", [False, True])
 @pytest.mark.parametrize("outcome", ["completed", "failed", "cancelled"])
 def test_text_only_turn_never_waits_for_or_warns_about_checkpoint_storage(
@@ -208,7 +295,7 @@ def test_text_only_turn_never_waits_for_or_warns_about_checkpoint_storage(
     def unexpected(*args: Any, **kwargs: Any) -> None:
         pytest.fail("Text-only turns must not initialize or capture checkpoints")
 
-    ledger = SimpleNamespace(begin_turn=unexpected, capture=unexpected)
+    ledger = SimpleNamespace(begin_turn=unexpected, capture_turn=unexpected)
     monkeypatch.setattr(stdio_bridge, "ChangeLedger", unexpected)
 
     class FakeSession:
@@ -567,6 +654,143 @@ def test_chat_turn_checkpoint_revert_and_redo(configured_workspace: Path, tmp_pa
     )
     assert _response(output, "redo")["ok"] is True
     assert target.read_text(encoding="utf-8") == "after\n"
+    bridge.close()
+
+
+def test_an_undo_says_which_file_it_left_because_the_person_changed_it_too(
+    configured_workspace: Path, tmp_path: Path
+) -> None:
+    output = io.StringIO()
+    target = configured_workspace / "value.txt"
+    target.write_text("before\n", encoding="utf-8")
+    own = configured_workspace / "δική μου.txt"
+    own.write_text("start\n", encoding="utf-8")
+
+    class MemoryStore:
+        session_artifact_root = tmp_path / "artifacts"
+
+        def __init__(self) -> None:
+            self.events: list[dict[str, Any]] = []
+
+        def append(self, event_type: str, payload: dict[str, Any]) -> None:
+            self.events.append({"type": event_type, "payload": payload})
+
+        def events_snapshot(self) -> list[dict[str, Any]]:
+            return list(self.events)
+
+    class FakeSession:
+        def __init__(self, guard: Any) -> None:
+            self.store = MemoryStore()
+            self.guard = guard
+
+        def run_turn(self, _message: str) -> int:
+            self.guard.check_tool_call("file_edit", {"path": "value.txt"})
+            target.write_text("after\n", encoding="utf-8")
+            self.workspace_touched_paths.add("value.txt")
+            own.write_text("start\nanalysis\n", encoding="utf-8")
+            self.workspace_touched_paths.add(own.name)
+            own.write_text("start\nmine\n", encoding="utf-8")
+            self.guard.check_tool_call("some_plugin_tool", {})
+            own.write_text("start\nmine\nalysis\n", encoding="utf-8")
+            self.workspace_touched_paths.add(own.name)
+            return 0
+
+        def close(self) -> None:
+            return
+
+    bridge = StdioBridge(
+        stdout=output,
+        create_session_fn=lambda **kwargs: FakeSession(kwargs["tool_dispatch_guard"]),
+        prompt_queue=DurablePromptQueue(tmp_path / "queue.sqlite3"),
+    )
+    bridge.process_line(
+        _request(
+            "session.create",
+            {
+                "workspace": os.fspath(configured_workspace),
+                "mode": "review",
+                "model": "test-model",
+            },
+            "create",
+        )
+    )
+    session_id = _response(output, "create")["result"]["session_id"]
+    bridge.process_line(
+        _request(
+            "chat.send",
+            {
+                "session_id": session_id,
+                "message": "change value",
+                "idempotency_key": "checkpoint-turn",
+            },
+            "chat",
+        )
+    )
+    job_id = _response(output, "chat")["result"]["job_id"]
+    _wait(
+        output,
+        lambda item: (
+            item.get("type") == "info_emitted"
+            and f"job_completed {job_id}" in str(item.get("payload", {}).get("message"))
+        ),
+        timeout=GIT_CHECKPOINT_TIMEOUT_SECONDS,
+    )
+    bridge.process_line(_request("job.status", {"job_id": job_id}, "job"))
+    result = _response(output, "job")["result"]["result"]
+    assert result["changed_files"] == ["value.txt", own.name]
+
+    def review(name: str) -> dict[str, Any]:
+        bridge.process_line(
+            _request("checkpoint.list", {"session_id": session_id, "review": True}, name)
+        )
+        return _response(output, name)["result"]["review"]
+
+    assert review("first") == {
+        "during_commands": [],
+        "edited_since": [],
+        "left_out": [own.name],
+        "too_large": [],
+        "repositories": [],
+        "limit_mb": 25,
+    }
+    target.write_text("after\nmine\n", encoding="utf-8")
+    assert review("second")["edited_since"] == ["value.txt"]
+    target.write_text("after\n", encoding="utf-8")
+    for files, code in (("value.txt", "invalid_params"), ([own.name], "checkpoint_error")):
+        bridge.process_line(
+            _request(
+                "checkpoint.revert",
+                {
+                    "session_id": session_id,
+                    "checkpoint_id": result["checkpoint_id"],
+                    "workspace_trusted": True,
+                    "confirm": True,
+                    "files": files,
+                },
+                f"revert-{code}",
+            )
+        )
+        assert _response(output, f"revert-{code}")["error"]["code"] == code
+
+    bridge.process_line(
+        _request(
+            "checkpoint.revert",
+            {
+                "session_id": session_id,
+                "checkpoint_id": result["checkpoint_id"],
+                "workspace_trusted": True,
+                "confirm": True,
+            },
+            "revert",
+        )
+    )
+    reverted = _response(output, "revert")
+    assert reverted["ok"] is False
+    assert reverted["error"]["code"] == "checkpoint_files_left"
+    assert own.name in reverted["error"]["message"]
+    assert "value.txt" not in reverted["error"]["message"]
+    assert target.read_text(encoding="utf-8") == "before\n"
+    assert own.read_text(encoding="utf-8") == "start\nmine\nalysis\n"
     bridge.close()
 
 
@@ -1247,3 +1471,18 @@ def test_commands_catalog_matches_cli_and_advertises_skills():
     ]
     assert "commands.list" in capabilities_payload()["methods"]
     assert capabilities_payload()["features"]["explicit_skill_invocation"]["scope"] == "turn"
+
+
+def test_an_undo_says_why_it_left_each_file() -> None:
+    assert _undo_left_files_message(LeftOut(["a.txt"]), limit_mb=25, others_undone=False) == (
+        "a.txt wasn't undone, because changes made outside this chat may be in there too."
+    )
+    names = [f"{number}.bin" for number in range(7)]
+    assert _undo_left_files_message(
+        LeftOut(["a", "b"], names, ["υλικό"]), limit_mb=25, others_undone=True
+    ) == (
+        "a, b weren't undone, because changes made outside this chat may be in there too. "
+        "0.bin, 1.bin, 2.bin, 3.bin, 4.bin and 2 more weren't undone, because restore points "
+        "leave out files over 25 MB. υλικό wasn't undone, because restore points leave out "
+        "repositories inside the project. Alysis's other file changes are undone."
+    )

@@ -6,7 +6,7 @@ import json
 import re
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -29,21 +29,32 @@ from ..owls_failures import (
     model_cause,
 )
 from ..person_request import (
+    AGENTS_STEP_RECEIPTS,
     FILE_CHANGE_RECEIPT,
-    FILE_CHANGE_TOOLS,
+    FILE_STEP_TOOLS,
     FILE_UNCHANGED_RECEIPT,
     HOST_STEP_RECEIPTS,
     OWN_COMPUTER_COMMAND,
 )
 from ..private_text import without_private_text
 from ..run_outcome import TaskOutcome
+from ..surface.events import started_arguments
 from .owl_activity import activity_code
 from .owl_files import CREATE_TOOL, GROUP_TOOL, OPEN_TOOL, READ_TOOL
-from .owl_text import chat_answer, chat_note, fetch_host, screened_body, screened_prose
+from .owl_text import (
+    chat_answer,
+    chat_note,
+    fetch_host,
+    held_back,
+    screened_body,
+    screened_prose,
+)
 from .updates import internal_owl_tool
 
 OWL_TURN_UPDATE = "alysis_owl_turn_event"
 STALL_SECONDS = 120
+# What a model request that ran out of time gets to end and be sent again.
+REQUEST_END_SECONDS = 30
 _IDENTITY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,199}")
 # Reserved references in tool-supplied labels. Authored answers use their actual private IDs.
 _INTERNAL = re.compile(r"(?<!\w)(?:mcp__[\w-]+|tool_call_[\w-]+)(?!\w)", re.I)
@@ -63,9 +74,9 @@ _OPERATIONS = {
     "verify_changes": ("Running checks", "Ran checks"),
     "check_artifact": ("Checking a file", "Checked a file"),
     CREATE_TOOL: ("Writing the file", "Wrote the file"),
-    READ_TOOL: ("Reading the CSV", "Read the CSV"),
+    READ_TOOL: ("Reading the list", "Read the list"),
     OPEN_TOOL: ("Reading a file", "Read a file"),
-    GROUP_TOOL: ("Grouping the CSV rows", "Grouped the CSV rows"),
+    GROUP_TOOL: ("Adding up the list", "Added up the list"),
     "generate_image": ("Making an image", "Made an image"),
 }
 _KINDS = {
@@ -217,6 +228,8 @@ class OwlTurnStream:
     decisions: bool = False
     # The host shows Full access on approval cards and may answer one with it (owlTurn.fullAccess 1).
     full_access_choice: bool = False
+    # What the person asked, when the prompt holds more than their words (owlTurn.asked).
+    asked: str | None = None
     # This turn runs at Full access (_meta.alysis.approvalLevel), or the person chose it on a card.
     full_access: bool = False
     # The host keeps the person's standing choices and answers their cards (owlTurn.permissions 1).
@@ -234,6 +247,8 @@ class OwlTurnStream:
     routine_quiet: bool = field(default=False, init=False)
     # The host says that the run's own request holds the event that started it.
     routine_event: bool = False
+    # The owl ended this run as quiet before any step and was asked whether that is right.
+    quiet_asked: bool = field(default=False, init=False)
     legacy_answer: Callable[[str], None] | None = None
     scheduling: bool = False
     scheduled: bool = False
@@ -259,6 +274,8 @@ class OwlTurnStream:
     pending_receipts: dict[str, tuple[str, ErrorCause | None, bool]] = field(default_factory=dict)
     host_receipts: dict[str, dict[str, Any]] = field(default_factory=dict)
     host_proof: list[dict[str, str]] = field(default_factory=list)
+    # The confirmed steps that only keep the owl's own notes (its memory, its log, when it looks
+    # again): a routine that found nothing new may do them and still stay quiet.
     handoff_receipt: str = ""
     named_handoffs: set[str] = field(default_factory=set)
     owl_names: dict[str, str] = field(default_factory=dict)
@@ -266,6 +283,9 @@ class OwlTurnStream:
     artifacts: list[str] = field(default_factory=list)
     sent_drafts: list[str] = field(default_factory=list)
     file_failures: dict[str, str] = field(default_factory=dict)
+    #: The Engine read the answer against the files that weren't made: it claims none of them.
+    file_failures_told: bool = False
+    lists_settled: bool = False
     making_file: bool = False
     file_answer: str = ""
     started_work: bool = False
@@ -291,6 +311,7 @@ class OwlTurnStream:
     acked: bool = False
     live_status: Callable[..., None] | None = None
     step_count: int = 0
+    model_heard: bool = False
     last_status: tuple[str, str | None, str | None, int | None, dict[str, Any] | None] | None = None
 
     def __post_init__(self) -> None:
@@ -430,12 +451,7 @@ class OwlTurnStream:
             if isinstance(external, str) and external.startswith("mcp__")
             else ""
         )
-        try:
-            arguments = json.loads(payload.get("arguments_preview") or "{}")
-        except (TypeError, ValueError):
-            arguments = {}
-        if not isinstance(arguments, dict):
-            arguments = {}
+        arguments = started_arguments(payload)
         activity = tool_activity(call_id=step_id, name=name, arguments=arguments)
         if activity.kind == "plan":
             return
@@ -516,9 +532,9 @@ class OwlTurnStream:
         if step is None:
             return
         step_id = step.activity.activity_id
-        ok = payload.get("success") is True
         tool_receipt = self.pending_receipts.pop(raw_id, None)
         operation, cause, uncertain = tool_receipt or (step.name, None, False)
+        ok = payload.get("success") is True and cause is None
         receipt = self.host_receipts.pop(raw_id, None)
         finished = _CONFIRMED_STEPS.get((receipt or {}).get("kind"), step.finished)
         decision = self.approved_calls.pop(raw_id, None)
@@ -572,8 +588,10 @@ class OwlTurnStream:
             )
         if ok:
             self.completed.append(finished)
-            if step.name == "start_owl_worker":
-                self.handoff_receipt = step.finished
+            if step.name in ("start_owl_worker", "cancel_owl_worker"):
+                # The Engine started or stopped the background work itself.
+                if step.name == "start_owl_worker":
+                    self.handoff_receipt = step.finished
                 self.unverified_other_tools.pop(step_id, None)
                 self.work_needs_verification = bool(self.unverified_other_tools) or self.making_file
                 self.host_proof.append({"kind": "verification", "ref": step_id})
@@ -622,16 +640,19 @@ class OwlTurnStream:
             # Its result says why the files it names stayed as they were (no such file, no such
             # text): something the owl saw, whether or not the step counts as failed.
             self.observed_reads.append(step_id)
-        elif kind in ("memoryRemoval", "callScreen", FILE_CHANGE_RECEIPT, *HOST_STEP_RECEIPTS):
+        elif kind in (
+            "memoryRemoval",
+            "callScreen",
+            FILE_CHANGE_RECEIPT,
+            *HOST_STEP_RECEIPTS,
+            *AGENTS_STEP_RECEIPTS,
+        ):
             self.host_proof.append({"kind": "verification", "ref": step_id})
         elif kind == "memory":
             # A durable receipt must survive removal without retaining the saved preference.
             self.host_proof.append({"kind": "preferenceSaved", "ref": step_id})
         elif kind == "owlList":
-            self.owl_names.clear()
-            for entry in receipt.get("owls", ()):
-                if isinstance(entry, dict):
-                    self._remember_owl(entry)
+            self.know_owls(receipt.get("owls", ()))
             self.observed_reads.append(step_id)
         elif kind in ("owlCreated", "owlCreationPending", "owlAssigned"):
             if kind == "owlCreated":
@@ -704,6 +725,12 @@ class OwlTurnStream:
             if failure.uncertain and failure.step.activity.activity_id in settled:
                 del self.failed_steps[operation]
 
+    def know_owls(self, rows: Iterable[Any]) -> None:
+        self.owl_names.clear()
+        for row in rows:
+            if isinstance(row, dict):
+                self._remember_owl(row)
+
     def _remember_owl(self, row: dict[str, Any]) -> None:
         reference, name = row.get("id"), row.get("name")
         if not isinstance(reference, str) or not _IDENTITY.fullmatch(reference):
@@ -718,15 +745,31 @@ class OwlTurnStream:
         ):
             self.owl_names[reference] = name.strip()
 
+    def file_card(self, artifact: Mapping[str, Any]) -> None:
+        # A tool receipt supplies a display label, never an authored answer.
+        summary = _public_text(str(artifact["summary"])).strip()
+        if self.guarded:
+            summary = self.checked_text(summary)
+        # Stack traces are never allowed in an event, even as literal
+        # examples. Keep the verified file and omit the preview text.
+        preview = artifact.get("preview")
+        if isinstance(preview, dict) and diagnostic_record(str(preview.get("text", ""))):
+            artifact = {
+                **artifact,
+                "preview": {k: v for k, v in preview.items() if k != "text"},
+            }
+        self.emit(
+            "artifact.created",
+            **{
+                **artifact,
+                "name": _file_label(artifact["name"]) or "File",
+                "summary": summary or "Verified file",
+            },
+        )
+
     def file_receipt(self, payload: Mapping[str, Any]) -> None:
         artifact = payload.get("artifact")
         if isinstance(artifact, dict) and artifact.get("verified") is True:
-            name = _file_label(artifact["name"])
-            summary = str(artifact["summary"])
-            # A tool receipt supplies a display label, never an authored answer.
-            summary = _public_text(summary).strip()
-            if self.guarded:
-                summary = self.checked_text(summary)
             self.artifacts.append(str(artifact["artifactId"]))
             self.making_file = True
             if artifact.get("kind") == "image":
@@ -737,22 +780,7 @@ class OwlTurnStream:
                     if name != "image_generate"
                 }
             self.file_failures.pop(str(payload.get("name") or ""), None)
-            # Stack traces are never allowed in an event, even as literal
-            # examples. Keep the verified file and omit the preview text.
-            preview = artifact.get("preview")
-            if isinstance(preview, dict) and diagnostic_record(str(preview.get("text", ""))):
-                artifact = {
-                    **artifact,
-                    "preview": {k: v for k, v in preview.items() if k != "text"},
-                }
-            self.emit(
-                "artifact.created",
-                **{
-                    **artifact,
-                    "name": name or "File",
-                    "summary": summary or "Verified file",
-                },
-            )
+            self.file_card(artifact)
         elif isinstance(failure := payload.get("failure"), dict):
             # Match a correction by its requested filename. Display labels
             # can differ from it or coincide for two different files.
@@ -934,6 +962,26 @@ class OwlTurnStream:
             text, private_values=self.private_values.copy(), questions=self.questions
         )
 
+    def answer_held_back(self, text: str) -> str | None:
+        """Why ``checked_text`` would leave nothing of this answer, for the owl to write it anew."""
+        if quiet_reply(text):
+            return None
+        return held_back(grounded_reply(text), self.private_values.copy(), chat=self.chat_messages)
+
+    def quiet_unlooked(self, text: str) -> bool:
+        """Whether this answer ends a routine's run as quiet with nothing looked at in it, so that
+        the owl is asked once. What it says after that stands."""
+        if (
+            not self.routine
+            or self.routine_event
+            or self.quiet_asked
+            or self.started_work
+            or not quiet_reply(text)
+        ):
+            return False
+        self.quiet_asked = True
+        return True
+
     @property
     def has_confirmed_actions(self) -> bool:
         # Observations are tracked separately and are safe to repeat.
@@ -1049,11 +1097,16 @@ class OwlTurnStream:
                         and (
                             failure.cause == ErrorCause.TOOL_FAILED
                             or failure.cause == ErrorCause.FILE_FAILED
-                            and failure.step.name in {*FILE_CHANGE_TOOLS, CREATE_TOOL}
+                            and (
+                                failure.step.name in FILE_STEP_TOOLS
+                                or failure.step.name == CREATE_TOOL
+                                and self.file_failures_told
+                            )
                         )
-                        # Seeing the headings is not evidence that grouping
-                        # succeeded. Wait for a corrected read or calculation.
-                        and failure.step.name not in {READ_TOOL, GROUP_TOOL}
+                        # Seeing the headings is not evidence that grouping succeeded. The
+                        # Engine says when a later step worked the list out, or when it read the
+                        # answer as claiming no such result.
+                        and (failure.step.name not in {READ_TOOL, GROUP_TOOL} or self.lists_settled)
                         # A prior connection check cannot stand in for a refused
                         # broker operation. A successful retry clears its failure.
                         and not failure.step.app_icon.startswith("hub_")
@@ -1113,6 +1166,7 @@ class OwlTurnStream:
             self.resolve(self.draft_id, "canceled", "Canceled")
         if self.connection_id:
             self.resolve(self.connection_id, "canceled", "Canceled")
+        self.lists_settled = outcome.get("lists_settled") is True
         if self.withheld:
             self.end_answer()
             answer = self.checked_text(self.last_answer)
@@ -1250,23 +1304,23 @@ class OwlTurnStream:
             return
         if self.making_file and not denied:
             self.end_answer()
-            if (
-                self.file_failures
-                and self.guarded
-                and status == "completed"
-                and result in (None, TaskOutcome.VERIFIED_SUCCESS, TaskOutcome.COMPLETED_UNVERIFIED)
-                and self.answer_follows()
-                and not self.unverified_other_tools
-                and all(
-                    failure.nothing_done or failure.own_command
-                    for failure in self.failed_steps.values()
-                )
-            ):
-                # Nothing was saved for these, and the owl's answer was read against that
-                # (agent/owl_outcome_check.py): it says what went wrong better than a card can.
-                self.file_failures.clear()
-                self.making_file = bool(self.artifacts)
-                self.work_needs_verification = self.making_file
+        if (
+            self.making_file
+            and self.file_failures
+            and not denied
+            and status == "completed"
+            and outcome.get("undone_steps_told") is True
+            and self.answer_follows()
+        ):
+            # A file that couldn't be made was not saved at all, and the owl's answer after it
+            # doesn't say that it was. The answer stands, with the files that were made, as it
+            # does after any other step that changed nothing: it says what is missing and why.
+            self.file_failures_told = True
+            self.file_failures.clear()
+            if not self.artifacts:
+                self.making_file = False
+                self.work_needs_verification = bool(self.unverified_other_tools)
+        if self.making_file and not denied:
             if self.file_failures:
                 if not self.artifacts and self.has_confirmed_actions:
                     self.fail(ErrorCause.FILE_FAILED, uncertain=bool(self.unverified_other_tools))
@@ -1349,6 +1403,17 @@ class OwlTurnStream:
         self.end_answer()
         if denied:
             policy_blocked = outcome.get("reason") == "prompt_blocked"
+            if (
+                self.approval_denied
+                and self.guarded
+                and status == "completed"
+                and outcome.get("reason") == "completed"
+                and not outcome.get("answer_claims_result")
+                and not self.uncertain_actions
+            ):
+                # What the owl had before the declined step. The Engine read the answer against
+                # that step, so it doesn't say the step happened.
+                self.show_answer(self.checked_text(self.last_answer))
             withheld = "The action wasn't approved, so it wasn't taken."
             words = card_copy(copy_ref("title.actionNotApproved"))
             if policy_blocked:
@@ -1433,6 +1498,10 @@ class OwlTurnStream:
                 # What started this run came with it, such as the new mail itself: the owl had
                 # read it before any step, so a run without steps still knows there's nothing to say.
                 proof = [{"kind": "observedRead", "ref": "routine-event"}]
+            elif not proof and self.quiet_asked and not self.started_work:
+                # Asked whether this run needed a look, the owl says that what came with it, such
+                # as its date, settles that there's nothing to say.
+                proof = [{"kind": "observedRead", "ref": "routine-run"}]
         # A step its app confirmed (a note of the last price seen, a mail put in Junk) is known to
         # have worked, so it leaves a quiet run quiet.
         if quiet and proof and settled and not blocked:
@@ -1462,11 +1531,13 @@ class OwlTurnStream:
             self.state("blocked")
             self.emit(
                 "turn.blocked",
-                reason="I couldn’t establish a result. Your message is saved.",
+                # Nobody wrote a message that started a routine's run.
+                reason="I couldn’t establish a result."
+                + ("" if self.routine else " Your message is saved."),
                 unblock={"label": "Edit message", "action": "editMessage"},
                 copy=card_copy(
                     copy_ref("title.noResult"),
-                    copy_ref("body.messageSaved"),
+                    None if self.routine else copy_ref("body.messageSaved"),
                     copy_ref("action.editMessage"),
                 ),
             )

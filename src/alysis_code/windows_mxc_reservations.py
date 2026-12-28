@@ -22,6 +22,12 @@ end the engine before it gets there. It therefore leaves the same kind of
 record while it runs, and the next engine takes the entries back
 (``take_back_after_ended_engines``).
 
+The engine can also be ended while it makes the entries, before it can record
+what they became. So it first writes down which names are missing and about to be
+made. Such a plan is only used when its engine never got to the record of the
+entries themselves, and only for entries that are still empty and were made right
+after it was written.
+
 Everything here runs while the caller holds the project's lease
 (``GitLease``), the mutex every command takes before it makes or removes
 entries, so no command is starting or ending in the project meanwhile.
@@ -36,11 +42,15 @@ import secrets
 import stat
 import time
 from pathlib import Path
+from typing import TypeVar
 
 from .config import ConfigError
 
 _FOLDER = ("alysis-code", "reservations")
 _Entry = tuple[Path, tuple[int, bytes], bool]
+_Named = TypeVar("_Named", _Entry, tuple[Path, bool])
+# Empty entries made in one go are at most this far apart.
+_MADE_TOGETHER_S = 5.0
 
 
 def records_folder(workspace: Path) -> Path:
@@ -52,10 +62,10 @@ def records_folder(workspace: Path) -> Path:
     return base.joinpath(*_FOLDER, name)
 
 
-class BackgroundRecord:
-    """The entries one running command made in one project."""
+class _HeldRecord:
+    """One file of ``records_folder``, held open for as long as its command needs the entries."""
 
-    def __init__(self, workspace: Path, entries: list[_Entry], *, durable: bool = True) -> None:
+    def __init__(self, workspace: Path, content: bytes, *, durable: bool) -> None:
         self.workspace = workspace
         folder = records_folder(workspace)
         folder.mkdir(parents=True, exist_ok=True)
@@ -63,7 +73,7 @@ class BackgroundRecord:
         # Held open until the command has stopped: that is what marks it as running.
         self._handle: int | None = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         try:
-            os.write(self._handle, _encode(workspace, entries))
+            os.write(self._handle, content)
             if durable:
                 os.fsync(self._handle)
         except BaseException:
@@ -89,8 +99,15 @@ class BackgroundRecord:
             pass
 
 
+class BackgroundRecord(_HeldRecord):
+    """The entries one running command made in one project."""
+
+    def __init__(self, workspace: Path, entries: list[_Entry], *, durable: bool = True) -> None:
+        super().__init__(workspace, _encode(workspace, entries), durable=durable)
+
+
 class ForegroundRecords:
-    """The records of one command that the engine waits for.
+    """The records of one command that the engine waits for, or that it is starting.
 
     Not flushed to the disk: they are for an engine that is ended, not for a
     computer that loses power, and every command writes them.
@@ -99,6 +116,17 @@ class ForegroundRecords:
     def __init__(self, workspaces: list[Path]) -> None:
         self.workspaces = workspaces
         self._records: list[BackgroundRecord] = []
+        self._plans: list[_HeldRecord] = []
+
+    def plan(self, names: list[tuple[Path, bool]]) -> None:
+        """Called with the missing names before any is made. Never fails the command."""
+        for workspace, planned in by_project(self.workspaces, names).items():
+            if planned:
+                try:
+                    content = _encode_plan(workspace, planned, time.time())
+                    self._plans.append(_HeldRecord(workspace, content, durable=False))
+                except (OSError, ConfigError):
+                    pass
 
     def remember(self, entries: list[_Entry]) -> None:
         """Called with the entries as soon as they are made. Never fails the command."""
@@ -108,6 +136,7 @@ class ForegroundRecords:
                     self._records.append(BackgroundRecord(workspace, made, durable=False))
                 except (OSError, ConfigError):
                     pass
+        self._discard_plans()
 
     def close(self, busy: list[_Entry]) -> None:
         """The command has removed its entries, except ``busy``: those are tried again later."""
@@ -117,6 +146,12 @@ class ForegroundRecords:
             else:
                 record.discard()
         self._records.clear()
+        self._discard_plans()
+
+    def _discard_plans(self) -> None:
+        for plan in self._plans:
+            plan.discard()
+        self._plans.clear()
 
 
 def _encode(workspace: Path, entries: list[_Entry]) -> bytes:
@@ -129,6 +164,15 @@ def _encode(workspace: Path, entries: list[_Entry]) -> bytes:
             ],
         }
     ).encode("utf-8")
+
+
+def _inside(entry: Path, workspace: Path) -> bool:
+    return (
+        entry.is_absolute()
+        and entry != workspace
+        and entry.is_relative_to(workspace)
+        and ".." not in entry.parts
+    )
 
 
 def _decode(path: Path, workspace: Path) -> list[_Entry]:
@@ -144,10 +188,7 @@ def _decode(path: Path, workspace: Path) -> list[_Entry]:
             if (
                 type(volume) is not int
                 or type(directory) is not bool
-                or not entry.is_absolute()
-                or entry == workspace
-                or not entry.is_relative_to(workspace)
-                or ".." in entry.parts
+                or not _inside(entry, workspace)
             ):
                 return []
             entries.append((entry, (volume, bytes.fromhex(index)), directory))
@@ -156,14 +197,61 @@ def _decode(path: Path, workspace: Path) -> list[_Entry]:
         return []
 
 
-def by_project(workspaces: list[Path], entries: list[_Entry]) -> dict[Path, list[_Entry]]:
+def _encode_plan(workspace: Path, names: list[tuple[Path, bool]], at: float) -> bytes:
+    return json.dumps(
+        {
+            "workspace": str(workspace),
+            "at": at,
+            "planned": [[str(path), directory] for path, directory in names],
+        }
+    ).encode("utf-8")
+
+
+def _made_from_plan(file: Path, workspace: Path) -> list[_Entry]:
+    """What an engine that was ended while it made the entries of a plan had made by then.
+
+    The names were missing when the plan was written, and the engine makes them in one
+    go. An entry with content, or one made later than that, is the person's.
+    """
+    try:
+        plan = json.loads(file.read_text(encoding="utf-8"))
+        if os.path.normcase(plan["workspace"]) != os.path.normcase(str(workspace)):
+            return []
+        planned = {Path(raw): directory for raw, directory in plan["planned"]}
+        last = float(plan["at"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+    if any(not _inside(path, workspace) for path in planned):
+        return []
+    empty: dict[Path, float] = {}
+    # Children first, so that a folder is judged by what else is in it.
+    for path in sorted(planned, key=lambda path: len(path.parts), reverse=True):
+        info = _empty_entry(path, tuple(child for child in empty if child.parent == path))
+        if info is not None and stat.S_ISDIR(info.st_mode) == planned[path]:
+            # Not when it was created: Windows gives a name that was used moments ago
+            # the time of the earlier entry.
+            empty[path] = info.st_mtime
+    from ._windows_git_reservations import identify
+
+    entries: list[_Entry] = []
+    for path, made in sorted(empty.items(), key=lambda item: item[1]):
+        if abs(made - last) > _MADE_TOGETHER_S:
+            continue
+        last = max(last, made)
+        entry = identify(path)
+        if entry is not None:
+            entries.append(entry)
+    return entries
+
+
+def by_project(workspaces: list[Path], entries: list[_Named]) -> dict[Path, list[_Named]]:
     """Each entry under the project it was made in: the innermost one that contains it.
 
     One command can have a project and a folder inside it as two projects.
     An entry of the inner one belongs in the inner one's record only, where
     every command that relies on it looks.
     """
-    result: dict[Path, list[_Entry]] = {workspace: [] for workspace in workspaces}
+    result: dict[Path, list[_Named]] = {workspace: [] for workspace in workspaces}
     for entry in entries:
         inside = [workspace for workspace in workspaces if entry[0].is_relative_to(workspace)]
         if inside:
@@ -258,7 +346,7 @@ def remove_unheld_reservations(workspace: Path) -> list[Path]:
         return []
     entries: list[_Entry] = []
     for file in ended:
-        for entry in _decode(file, workspace):
+        for entry in (*_decode(file, workspace), *_made_from_plan(file, workspace)):
             if entry not in entries:
                 entries.append(entry)
     removed: list[Path] = []
@@ -291,6 +379,15 @@ def remove_unheld_reservations(workspace: Path) -> list[Path]:
     except OSError:
         pass
     return removed
+
+
+def background_command_runs(workspace: Path) -> bool:
+    """Whether a command still holds its record. Asked right after ``remove_unheld_reservations``,
+    which renames the records nobody holds."""
+    try:
+        return any(file.suffix == ".json" for file in records_folder(workspace).iterdir())
+    except (OSError, ConfigError):
+        return False
 
 
 def take_back_after_ended_engines(pauses_s: tuple[float, ...] = (5.0, 30.0)) -> None:
@@ -341,10 +438,21 @@ def _take_back_in_every_project() -> bool:
     return left
 
 
-# Empty entries made in one go are at most this far apart.
-_MADE_TOGETHER_S = 5.0
 # Folders only Alysis uses. Nobody makes all of them by hand and leaves them empty.
 _ONLY_ALYSIS = (".alysis", ".sylliptor", ".alysis_skills")
+
+
+def _empty_entry(path: Path, inside: tuple[Path, ...] = ()) -> os.stat_result | None:
+    """What ``path`` is, or ``None`` when it has content other than ``inside`` or is a link."""
+    try:
+        info = path.lstat()
+        if stat.S_ISDIR(info.st_mode) and not path.is_junction():
+            empty = set(path.iterdir()) <= set(inside)
+        else:
+            empty = stat.S_ISREG(info.st_mode) and info.st_size == 0 and info.st_nlink == 1
+    except OSError:
+        return None
+    return info if empty else None
 
 
 def unrecorded_leftovers(workspace: Path, names: list[tuple[str, ...]]) -> list[Path]:
@@ -357,18 +465,12 @@ def unrecorded_leftovers(workspace: Path, names: list[tuple[str, ...]]) -> list[
 
     def untouched_since(path: Path, inside: tuple[Path, ...] = ()) -> float | None:
         """When an entry without content was made, or ``None`` when it is anything else."""
-        try:
-            info = path.lstat()
-            if stat.S_ISDIR(info.st_mode) and not path.is_junction():
-                empty = set(path.iterdir()) <= set(inside)
-            else:
-                empty = stat.S_ISREG(info.st_mode) and info.st_size == 0 and info.st_nlink == 1
-        except OSError:
+        info = _empty_entry(path, inside)
+        if info is None:
             return None
         # Making our own entry in the person's folder changes when that folder was last
         # changed, not when it was made.
-        made = getattr(info, "st_birthtime", info.st_mtime) if inside else info.st_mtime
-        return made if empty else None
+        return getattr(info, "st_birthtime", info.st_mtime) if inside else info.st_mtime
 
     marks = [untouched_since(workspace / name) for name in _ONLY_ALYSIS]
     if None in marks or max(marks) - min(marks) > _MADE_TOGETHER_S:

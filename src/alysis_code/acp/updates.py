@@ -35,6 +35,7 @@ from typing import Any
 
 from ..agent.plan_state import PLAN_UPDATED_EVENT
 from ..ide.activity_events import tool_activity
+from ..surface.events import started_arguments
 from .plan_update import acp_plan_update
 
 # Engine activity kinds as ACP tool kinds (read, edit, delete, move, search, execute, think,
@@ -199,7 +200,7 @@ class SessionUpdates:
             text = text if isinstance(text, str) and text else self._draft
             self._draft = ""
             if self._passed:
-                self._passed = False
+                self._closed, self._passed = None, False
                 return self._close_message(text)
             self._closed = text or None
             return []
@@ -340,7 +341,7 @@ class SessionUpdates:
         if isinstance(mcp_tool, str) and mcp_tool.startswith("mcp__"):
             name = mcp_tool
         arguments = _arguments(payload.get("arguments_preview"))
-        activity = tool_activity(call_id=call_id, name=name, arguments=arguments or {})
+        activity = tool_activity(call_id=call_id, name=name, arguments=started_arguments(payload))
         kind = _OPERATION_KINDS.get(activity.operation) or _TOOL_KINDS.get(activity.kind, "other")
         update: dict[str, Any] = {
             "sessionUpdate": "tool_call",

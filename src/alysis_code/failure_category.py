@@ -131,6 +131,11 @@ _SENT_CONTENT_OVER_LIMIT_RE = re.compile(
 _SENT_CONTENT_LIMIT_RE = re.compile(
     r"maximum (?:prompt|input|context|model) length|range of input length"
 )
+# Or as advice alone ("Please reduce the length of the messages or completion").
+_SEND_LESS_RE = re.compile(
+    r"\b(?:reduce|shorten|decrease) (?:the |your )?(?:(?:length|size|number of tokens) (?:of|in) )?"
+    r"(?:the |your )?(?:prompt|inputs?|messages?|conversation)\b"
+)
 _LENGTH_MEASURE_RE = re.compile(r"\b(?:tokens?|length)\b")
 _REPLY_LIMIT_RE = re.compile(
     r"\b(?:max_tokens|max_(?:output|completion|new)_tokens|(?:output|completion) tokens?)\b"
@@ -247,13 +252,14 @@ def is_infra_unavailable_error(error: Any) -> bool:
     return any(marker in message for marker in _INFRA_UNAVAILABLE_MARKERS)
 
 
-def is_context_window_exceeded_error(error: Any) -> bool:
+def is_context_window_exceeded_error(error: Any, *, by_status: bool = True) -> bool:
     """Recognize provider context-capacity failures across protocol adapters.
 
     Adapters currently normalize provider error objects into ``LLMError`` text,
     so this checks the full exception chain and deliberately requires
     context/input/prompt-specific phrases rather than treating every HTTP 400
-    as compactable.
+    as compactable. Without ``by_status`` the error has to say so in words: "Content
+    Too Large" alone can be about a picture.
     """
 
     message = " ".join(
@@ -263,13 +269,21 @@ def is_context_window_exceeded_error(error: Any) -> bool:
         return False
     if any(marker in message for marker in _CONTEXT_WINDOW_ERROR_MARKERS):
         return True
-    if is_provider_billing_error(error) or is_provider_throttling_error(message):
+    if is_provider_billing_error(error):
+        return False
+    # Content Too Large, whether the model's service says it or a server in front of it.
+    if by_status and _extract_status_code_from_chain(error) == 413:
+        return True
+    if is_provider_throttling_error(message):
         return False
     return any(_states_input_over_limit(part) for part in _SENTENCE_END_RE.split(message))
 
 
 def _states_input_over_limit(sentence: str) -> bool:
-    if _CONTEXT_OVER_LIMIT_RE.search(sentence) or _SENT_CONTENT_LIMIT_RE.search(sentence):
+    if any(
+        stated.search(sentence)
+        for stated in (_CONTEXT_OVER_LIMIT_RE, _SENT_CONTENT_LIMIT_RE, _SEND_LESS_RE)
+    ):
         return True
     return (
         _LENGTH_MEASURE_RE.search(sentence) is not None

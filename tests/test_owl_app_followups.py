@@ -17,6 +17,7 @@ from alysis_code.acp.agent import AcpAgent
 from alysis_code.acp.owl_connections import CONNECT_TOOL, OwlConnections
 from alysis_code.acp.owl_turn import OwlTurnStream
 from alysis_code.agent.owl_messages import SEND
+from alysis_code.agent.owl_outcome_check import OUTCOME_CHECK_INSTRUCTIONS
 from alysis_code.llm.types import LLMResponse, ToolCall
 from alysis_code.mcp.plugin_hub import hub_tool_name
 from tests.test_acp_agent import _owl_events, _owl_prompt, _wait_owl_event
@@ -183,7 +184,7 @@ def test_direct_app_followup(workspace, monkeypatch, app, state, check, status, 
         ),
         ToolCall("answer", SEND, {"kind": "final", "text": answer}),
     ]
-    offered = []
+    offered, checked = [], []
     run_app = state in _OPERATIONS
     if run_app:
         directory.operation = state
@@ -192,6 +193,13 @@ def test_direct_app_followup(workspace, monkeypatch, app, state, check, status, 
 
     class Model(_Model):
         def chat(self, *, messages, **kwargs):
+            if messages[0]["content"] == OUTCOME_CHECK_INSTRUCTIONS:
+                steps = json.loads(messages[1]["content"])["steps"]
+                verdict = [
+                    {"id": step["id"], "claims_done": True, "sentence": answer} for step in steps
+                ]
+                checked.extend(step["id"] for step in steps)
+                return LLMResponse(json.dumps({"steps": verdict}), [], {})
             self.requests.append(json.loads(json.dumps(messages)))
             offered.append({t["function"]["name"] for t in kwargs["tools"] if "function" in t})
             if len(self.requests) == 1:
@@ -245,6 +253,8 @@ def test_direct_app_followup(workspace, monkeypatch, app, state, check, status, 
     if state == "declined":
         assert not directory.dispatched
         assert events[-1]["type"] == "turn.blocked" and not events[-1].get("proof")
+        # The answer says the refused action happened, so it is never shown.
+        assert checked and set(checked) == {"read"}
         assert answer not in repr(events)
         return
     assert len(model.requests) == 4 + int(run_app)

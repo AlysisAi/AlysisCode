@@ -111,10 +111,19 @@ FILE_CHANGE_TOOLS = frozenset(
         "image_generate",
     }
 )
+#: Those and the Engine's document tool, which writes one new file: they note what each step did.
+FILE_STEP_TOOLS = FILE_CHANGE_TOOLS | {"document_operation"}
 #: The receipt of such a step that ended: the Engine made the changes itself, so it attests to them.
 FILE_CHANGE_RECEIPT = "fileChange"
 #: The receipt of such a step that failed and left every file as it was: the Engine looked.
 FILE_UNCHANGED_RECEIPT = "fileUnchanged"
+#: How the Engine's own document tool says that it wrote the document asked for. It then wrote the
+#: file itself, as the tools above do. Any other status wrote none.
+DOCUMENT_WRITTEN_STATUSES = frozenset({"created", "edited", "recalculated"})
+#: Receipt kinds the host's own agents server gives any other step it carried out itself: a step of
+#: the owl's own (when it looks again, a line in its log, a card in the chat), another change it
+#: made, or a look it did.
+AGENTS_STEP_RECEIPTS = frozenset({"ownStep", "hostStep", "hostRead"})
 # A command or program on the owl's own computer, or a file there: its own answer, which the owl
 # read, says what came of it, whether it went well or not.
 OWN_COMPUTER_COMMAND = "ownComputerCommand"
@@ -125,6 +134,26 @@ _AGENTS_CALL_THROUGH = "use_tool"
 #: The agents server's tools that act on the owl's computer. Its other tools are steps of the host's
 #: own.
 _AGENTS_COMPUTER_TOOLS = frozenset({"vm_exec"})
+
+
+def engine_step_receipt(
+    tool_name: str, metadata: Mapping[str, Any], result: Mapping[str, Any]
+) -> dict[str, str] | None:
+    """The receipt of a step one of the Engine's own tools carried out, or None if it attests to
+    nothing.
+
+    A tool declared to only read changed nothing, whatever it looked at (a page, a file, which
+    tools are ready). A file check opened the file and reports what it saw. The document tool
+    wrote the document it names. Without a receipt the turn would count such a step as work whose
+    outcome nobody knows, and hold back a right answer.
+    """
+    if metadata.get("tool_type") != "builtin":
+        return None
+    if metadata.get("read_only_context") is True or tool_name == "artifact_check":
+        return {"kind": "read"}
+    if tool_name == "document_operation" and result.get("status") in DOCUMENT_WRITTEN_STATUSES:
+        return {"kind": FILE_CHANGE_RECEIPT}
+    return None
 
 
 def is_call_through(server_id: str | None, tool_name: str) -> bool:
@@ -204,6 +233,21 @@ class OwnComputerGrant:
         chat's own folder is on that computer, not on the host the Engine runs on."""
         return bool(self.declared_servers) or any(
             server != "agents" or name in _AGENTS_COMPUTER_TOOLS for server, name in self.tools
+        )
+
+    def lacks_computer(
+        self, server_id: str | None, tool_name: str, arguments: Mapping[str, Any] | None = None
+    ) -> bool:
+        """Whether a call needs the owl's own computer on a turn that has none. The host lists that
+        computer's command tool on every turn, so that the tools of a chat stay the same, and names
+        it beside its own steps only on a turn that has the computer."""
+        name = called_through(server_id, tool_name, arguments) or tool_name
+        return (
+            server_id == "agents"
+            and name in _AGENTS_COMPUTER_TOOLS
+            and server_id in self.host_servers
+            and any(server == server_id for server, _tool in self.tools)
+            and (server_id, name) not in self.tools
         )
 
     def runs(self, server_id: Any) -> bool:
@@ -425,6 +469,14 @@ def permitted_by_request(
     return grant is not None and grant.permits(server_id, tool_name, stays_inside, arguments)
 
 
+def own_computer_missing(
+    server_id: str | None, tool_name: str, arguments: Mapping[str, Any] | None = None
+) -> bool:
+    """Whether this call needs the owl's own computer and the current turn has none."""
+    grant = _current.get()
+    return grant is not None and grant.lacks_computer(server_id, tool_name, arguments)
+
+
 def shows_own_screen(server_id: str | None, tool_name: str, *, host: bool) -> bool:
     """The host's own call tool that shows the owl's screen to the person on their call, or stops it.
 
@@ -472,6 +524,17 @@ def host_schedule_tool(name: str, metadata: Any) -> bool:
         and metadata.get("tool_type") == "mcp"
         and metadata.get("mcp_server_id") == "agents"
         and metadata.get("host_mcp_tool") == "trigger"
+    )
+
+
+def host_attach_tool(name: str, metadata: Any) -> bool:
+    """The host's own step that puts a finished file in the chat, for the person to open."""
+    return (
+        name == "mcp__agents__attach_file"
+        and isinstance(metadata, dict)
+        and metadata.get("tool_type") == "mcp"
+        and metadata.get("mcp_server_id") == "agents"
+        and metadata.get("host_mcp_tool") == "attach_file"
     )
 
 
@@ -556,6 +619,9 @@ def owl_host_action(
     if (
         tool_name == "session_search"
         or (tool_name == "trigger_info" and arguments.get("include_address", False) is False)
+        # Given nothing at all it lists the places the owl could work on. With any argument it may
+        # choose one, so it follows the approval level, whatever the argument says.
+        or (tool_name == "select_computer" and not arguments)
         or (
             tool_name == "app_settings"
             and isinstance(action, str)
@@ -601,6 +667,38 @@ def owl_host_action(
     return None
 
 
+def owl_host_receipt_kind(
+    grant: Any,
+    server_id: str | None,
+    tool_name: str,
+    arguments: Mapping[str, Any],
+) -> str | None:
+    """The receipt that would confirm this step, on any built-in server the host runs itself.
+
+    A receipt says what the host did, whoever started the turn, so a routine's own run reads it
+    as the person's request does (``hostServers``). It never decides whether a step may run:
+    that is ``owl_host_action_by_request``, on the person's request alone.
+    """
+    if not isinstance(grant, OwnComputerGrant):
+        return None
+    own = replace(grant, owl_host_actions=grant.owl_host_actions | grant.host_servers)
+    return owl_host_action(own, server_id, tool_name, arguments)
+
+
+def agents_step_receipt(grant: Any, server_id: str | None, receipt: Any) -> str | None:
+    """The kind of step the host's own agents or data server says it carried out, or None. The
+    caller checks that the call went to the host's own binding of that server."""
+    if (
+        not isinstance(grant, OwnComputerGrant)
+        or server_id not in {"agents", "data"}
+        or server_id not in grant.owl_host_actions | grant.host_servers
+        or not isinstance(receipt, Mapping)
+    ):
+        return None
+    kind = receipt.get("kind")
+    return kind if isinstance(kind, str) and kind in AGENTS_STEP_RECEIPTS else None
+
+
 def turn_tools(session: Any, tools: dict[str, Any]) -> dict[str, Any]:
     """The turn's tools, each call bound to the session's grant for this turn (if any)."""
     grant = getattr(session, "own_computer_grant", None)
@@ -618,16 +716,22 @@ def turn_tools(session: Any, tools: dict[str, Any]) -> dict[str, Any]:
 
 
 __all__ = [
+    "AGENTS_STEP_RECEIPTS",
     "HOST_STEP_RECEIPTS",
     "FILE_CHANGE_RECEIPT",
+    "DOCUMENT_WRITTEN_STATUSES",
     "FILE_CHANGE_TOOLS",
+    "FILE_STEP_TOOLS",
     "FILE_UNCHANGED_RECEIPT",
     "OWL_HOST_ACTION_SERVERS",
     "OWN_COMPUTER_COMMAND",
     "OwnComputerGrant",
     "PersonRequestError",
+    "agents_step_receipt",
     "called_through",
+    "engine_step_receipt",
     "grant_scope",
+    "host_attach_tool",
     "host_call_reads",
     "host_schedule_tool",
     "every_turn_grant",
@@ -637,6 +741,7 @@ __all__ = [
     "mounted_owl_server",
     "owl_host_action_by_request",
     "owl_host_read_by_request",
+    "owl_host_receipt_kind",
     "permitted_by_request",
     "schedule_target_matches",
     "tool_stays_in_own_computer",

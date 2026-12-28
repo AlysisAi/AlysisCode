@@ -76,6 +76,30 @@ def _wait_loaded_popen(session: Any, service_id: str) -> None:
         popen.wait(timeout=3)
 
 
+def test_a_preview_says_which_pages_a_folder_without_an_index_page_holds(tmp_path: Path) -> None:
+    root = tmp_path / "workspace"
+    root.mkdir()
+    session = _create_service_session(root, tmp_path / "sessions")
+
+    def said() -> dict[str, Any]:
+        started = session.tools["workspace_preview_start"].run({"access": "local"})
+        session.tools["shell_service_stop"].run({"service_id": started["service_id"]})
+        return {key: started[key] for key in ("pages", "note") if key in started}
+
+    try:
+        assert said()["pages"] == []
+        (root / "πρώτη.html").write_bytes(b"1")
+        assert said() == {}
+        (root / "second.html").write_bytes(b"2")
+        answer = said()
+        assert answer["pages"] == ["second.html", "πρώτη.html"]
+        assert "one of its pages" in answer["note"]
+        (root / "index.htm").write_bytes(b"0")
+        assert said() == {}
+    finally:
+        session.close()
+
+
 def test_preview_survives_close_and_can_stop_from_fresh_session(
     tmp_path: Path,
 ) -> None:
@@ -98,6 +122,8 @@ def test_preview_survives_close_and_can_stop_from_fresh_session(
         assert started["readiness"]["endpoint_owned"] is True
         assert Path(str(started["log_paths"]["stdout"])).exists()
         assert Path(str(started["log_paths"]["stderr"])).exists()
+        # What a later engine of the same chat finds it by.
+        assert session.durable_service_manager.session_id == session.store.session_id
 
         session.close()
         session_closed = True

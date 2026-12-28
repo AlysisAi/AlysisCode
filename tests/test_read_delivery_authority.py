@@ -279,8 +279,20 @@ def test_utf8_pages_round_trip_without_replacement_or_split_characters(tmp_path:
         assert page["next_offset"] > offset
         offset = page["next_offset"]
     assert "".join(chunks) == original
-    with pytest.raises(SessionArtifactReadError, match="splits a UTF-8"):
-        session_artifact_read(artifact_layout=layout, handle=handle, offset=1)
+    # A chosen offset inside a character starts at that character.
+    encoded = original.encode("utf-8")
+    for chosen in range(len(encoded)):
+        page = session_artifact_read(
+            artifact_layout=layout, handle=handle, offset=chosen, max_bytes=100_000
+        )
+        assert chosen - 3 <= page["offset"] <= chosen
+        assert page["content"].encode("utf-8") == encoded[page["offset"] :]
+    binary = layout.artifact_fs_path("binary.bin")
+    binary.write_bytes(b"\x80" * 20)
+    page = session_artifact_read(
+        artifact_layout=layout, handle=layout.register_artifact(binary), offset=10
+    )
+    assert (page["offset"], page["next_offset"]) == (10, None)
     small = session_artifact_read(artifact_layout=layout, handle=handle, max_bytes=1)
     assert small["bytes_returned"] == 0
     assert small["minimum_bytes_to_progress"] == 4
@@ -374,6 +386,8 @@ def test_real_turn_records_delivery_after_offload_and_allows_tail_then_force(tmp
         enable_tool_output_offload=True,
         enable_conversation_summarization=False,
     )
+    # A model with little room gets the beginning of what it read and a stored copy.
+    session.tool_output_offloader._document_room = lambda: 6000
     client = _ReadClient()
     session.client = client
     try:
@@ -388,7 +402,8 @@ def test_real_turn_records_delivery_after_offload_and_allows_tail_then_force(tmp
         assert "SyntaxError" in messages[1]["content"]
         assert "read_ledger_skipped" not in messages[1]
         assert messages[2]["read_ledger_skipped"] is True
-        assert messages[3]["read_ledger_forced"] is True
+        assert "read_ledger_skipped" not in messages[3]
+        assert "SyntaxError" in messages[3]["content"]
         assert "SyntaxError" in messages[3]["content"]
         snapshot = session.read_ledger.snapshot()["source.txt"]
         assert snapshot["numbered_ranges"] == [(299, 300)]

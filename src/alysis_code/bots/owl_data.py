@@ -7,7 +7,7 @@ from collections.abc import Iterator
 
 # Look ahead from every digit group: a preceding number can pass the checksum
 # with only part of the next one. Never take a slice of a longer digit run.
-_NUMBER = re.compile(r"(?<!\d)(?=(\d(?:(?:[^\S\r\n]+|-)?\d){12,18})(?!\d))")
+_NUMBER = re.compile(r"(?<!\d)(?=(\d(?:(?:[^\S\r\n\t]+|-)?\d){12,18})(?!\d))")
 _SECURITY = re.compile(r"\b(?:cv[cv]2?|cid|security code)\b[\s:#=-]*(?:is\s+)?\d{3,4}(?!\d)", re.I)
 _EXPIRY = re.compile(
     r"\b(?:exp(?:ir(?:y|es|ation))?(?: date)?\.?|valid thru)[\s:#=-]*(?:is\s+)?"

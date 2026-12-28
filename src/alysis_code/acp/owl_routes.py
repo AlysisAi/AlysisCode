@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 # Keep provider configuration and credentials out of the ACP handshake.
 if TYPE_CHECKING:
-    from ..ai_sources import AiSources, Choice, SourceModel
+    from ..ai_sources import AiSource, AiSources, Choice, SourceModel
 
 
 def capabilities(model: SourceModel) -> dict[str, Any]:
@@ -131,6 +131,14 @@ def worker_models(choice: Choice | None) -> list[SourceModel]:
     return result[:4]
 
 
+def offers_effort(model: SourceModel | None, effort: str, source: AiSource | None) -> bool:
+    """Whether the effort can be sent. A list that wasn't read is no refusal: the effort was
+    offered when it was saved, and the provider judges the request as usual."""
+    if not effort or (source is not None and source.discovery_incomplete):
+        return True
+    return model is not None and effort in model.efforts
+
+
 def resolve(
     choice: Choice | None, model: str, effort: str, sources: AiSources | None
 ) -> Choice | None:
@@ -144,19 +152,22 @@ def resolve(
     if (
         active is None
         or active.kind != choice.source.kind
-        or active.discovery_incomplete
+        or (active.kind == "plan" and active.discovery_incomplete)
         or active.account_scope != choice.source.account_scope
     ):
         raise ValueError("The chosen source is no longer available.")
-    # A refreshed plan with no models grants no access. Personal keys allow custom IDs.
-    requires_listing = active.kind == "plan" or (active.kind == "account" and bool(active.models))
+    # A refreshed plan with no models grants no access. Personal keys allow custom IDs, and an
+    # account whose list couldn't be read answers for the model itself.
+    requires_listing = active.kind == "plan" or (
+        active.kind == "account" and bool(active.models) and not active.discovery_incomplete
+    )
     if requires_listing and not active.has(choice.model):
         raise ValueError("The selected model is no longer available.")
     refreshed = Choice(choice.value, active, choice.model)
     selected = next((m for m in worker_models(refreshed) if m.id == (model or choice.model)), None)
     if model and selected is None and model != choice.model:
         raise ValueError("Choose one of the listed worker models.")
-    if effort and (selected is None or effort not in selected.efforts):
+    if not offers_effort(selected, effort, active):
         raise ValueError("The selected model does not offer this effort.")
     target = model or choice.model
     return Choice(value_of(active, target), active, target)
@@ -182,12 +193,19 @@ def apply_input_limits(engine, choice: Choice | None) -> None:
     bind_plan_limits(engine, inputs, output, outputs)
 
 
-def apply_effort(engine, effort: str, model: SourceModel | None, *, worker: bool = False) -> None:
+def apply_effort(
+    engine,
+    effort: str,
+    model: SourceModel | None,
+    *,
+    worker: bool = False,
+    source: AiSource | None = None,
+) -> None:
     """Never modify a shared client or a saved profile. Restore defaults after an override."""
     from ..ai_sources import PlanModel
     from ..model_reasoning import reasoning_client_options
 
-    if effort and (model is None or effort not in model.efforts):
+    if not offers_effort(model, effort, source):
         raise ValueError("The selected model does not offer this effort.")
     if engine is None:
         if effort:

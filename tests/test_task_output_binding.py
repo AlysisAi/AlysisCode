@@ -47,6 +47,13 @@ def interpret(root, names, entries, output="delivered/current-task"):
     )
 
 
+@pytest.mark.parametrize("name", ["uitleg.md", "τιμές.csv", "説明.txt"])
+def test_without_a_default_folder_a_new_file_goes_where_the_task_works(tmp_path, name):
+    contract = interpret(tmp_path, [name], [{"location": "task_output"}], output=None)
+    [ref] = contract.path_refs
+    assert (ref.role.value, ref.workspace_relative_path) == ("required_output", name)
+
+
 @pytest.mark.parametrize("name", ["meeting.md", "τιμές.csv", "O’Brien.txt"])
 def test_legacy_quote_typography_cannot_change_original_file_identity(tmp_path, name):
     instruction = f"Create {name} in the task’s output folder."
@@ -200,9 +207,9 @@ def test_default_cannot_replace_an_explicit_path_or_directory(tmp_path, name, ex
 
 
 @pytest.mark.parametrize(
-    "output", [None, "../outside", "/outside", r"C:\outside", "a/../../outside", "a\x00b", "."]
+    "output", ["../outside", "/outside", r"C:\outside", "a/../../outside", "a\x00b", "."]
 )
-def test_absent_or_invalid_host_defaults_do_not_enroll_paths(tmp_path, output):
+def test_invalid_host_defaults_do_not_enroll_paths(tmp_path, output):
     with pytest.raises(ValueError):
         interpret(tmp_path, ["output.txt"], [{"location": "task_output"}], output)
 

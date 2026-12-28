@@ -104,6 +104,7 @@ def verify(
             "detail": "The installed runtime could not calculate the input change.",
         }
     from alysis_code.execution_deadline import deadline_timeout_or_raise
+    from alysis_code.patient_wait import OFFICE_CONVERSION
 
     def calculate(source, output, directory):
         return calculation.recalculate(
@@ -111,7 +112,10 @@ def verify(
             output,
             directory,
             timeout_seconds=deadline_timeout_or_raise(
-                execution_deadline, 90.0, reserve_seconds=1.0, operation="document_operation"
+                execution_deadline,
+                OFFICE_CONVERSION.longest_s,
+                reserve_seconds=1.0,
+                operation="document_operation",
             ),
             cancel_check=cancel_check,
         )

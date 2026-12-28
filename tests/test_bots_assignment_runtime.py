@@ -862,31 +862,6 @@ def test_interrupted_workbook_repair_resumes_same_revision_without_duplicate_del
     assert fresh.claim(owner) is None
 
 
-def test_workbook_text_shows_rows_until_its_limit():
-    from alysis_code.bots.assignment_work import CreateWorkbook, workbook_text
-
-    data = CreateWorkbook(
-        name="Τιμές",
-        sheets=[
-            {"name": "Καύσιμα", "rows": [["Καύσιμο", "Τιμή"], ["Αμόλυβδη 95", 1.95], [None, True]]},
-            {"name": "Πηγές", "rows": [["energeiakos.gr"]]},
-        ],
-    )
-    assert workbook_text(data).splitlines() == [
-        'Sheet "Καύσιμα":',
-        '["Καύσιμο", "Τιμή"]',
-        '["Αμόλυβδη 95", 1.95]',
-        "[null, true]",
-        'Sheet "Πηγές":',
-        '["energeiakos.gr"]',
-    ]
-    assert workbook_text(data, max_chars=40).splitlines() == [
-        'Sheet "Καύσιμα":',
-        '["Καύσιμο", "Τιμή"]',
-        "(3 more rows not shown)",
-    ]
-
-
 def test_a_computer_task_runs_as_the_owls_turn_with_only_what_its_card_lists(tmp_path):
     from alysis_code.bots.models import AssignmentAccess
 

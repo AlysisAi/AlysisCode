@@ -649,10 +649,7 @@ def auth_login(
                 )
             raise typer.Exit(code=1) from exc
         console.print(f"[green]Connected:[/green] {status.account_label or resolved}")
-        console.print(
-            "[dim]Alysis Code stores refreshable credentials in its encrypted provider vault "
-            "and keeps the native agent/TUI active.[/dim]"
-        )
+        console.print("[dim]Alysis Code keeps this sign-in in its encrypted store.[/dim]")
         if models_error:
             console.print(f"[yellow]Its models couldn't be loaded yet:[/yellow] {models_error}")
         if not used:
@@ -681,8 +678,8 @@ def auth_login(
     label = status.account_label or resolved
     console.print(f"[green]Connected:[/green] {label}")
     console.print(
-        "[dim]The provider runtime owns and refreshes its credentials; "
-        "Alysis Code stores only the selected runtime settings.[/dim]"
+        "[dim]The provider's own program keeps the sign-in; "
+        "Alysis Code saves only which one you chose.[/dim]"
     )
 
 

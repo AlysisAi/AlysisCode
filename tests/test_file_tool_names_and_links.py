@@ -82,3 +82,7 @@ def test_a_link_is_not_mistaken_for_the_file_it_points_to(
         tools[tool].run(arguments)
     assert (tmp_path / "real.txt").read_text(encoding="utf-8") == "keep"
     assert (tmp_path / "τρέχον.txt").is_symlink()
+    # A link whose file is gone: the missing file is not offered as the path to use instead.
+    (tmp_path / "real.txt").unlink()
+    with pytest.raises(AgentRuntimeError, match="real.txt, which doesn't exist"):
+        tools[tool].run(arguments)

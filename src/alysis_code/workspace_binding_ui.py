@@ -111,6 +111,7 @@ def resolve_startup_workspace_binding(
     interactive: bool,
     create_if_missing: bool = False,
     allow_broad_workspace: bool = False,
+    chosen_folder: bool = False,
     source: str = "explicit_path",
     action: str = WorkspaceAction.CHAT,
     console: Any | None = None,
@@ -125,6 +126,7 @@ def resolve_startup_workspace_binding(
         requested_path,
         create_if_missing=create_if_missing,
         allow_broad_workspace=allow_broad_workspace,
+        chosen_folder=chosen_folder,
         source=source,
         allow_subprocess=allow_subprocess,
     )

@@ -160,6 +160,10 @@ class HostFilePolicy:
         Without ``left`` the first link or hard-linked file refuses the read.
         """
         top = root / path
+        if os.path.isfile(top):
+            return  # Only this one is read, and _guard_read has checked it.
+        if not os.path.lexists(top):
+            raise HostFilePolicyError(f"Not found: {path}")
 
         def unreadable(error: OSError) -> None:
             raise HostFilePolicyError("The recursive read scope could not be inspected.") from error
@@ -181,7 +185,7 @@ class HostFilePolicy:
             for name in files:
                 if left is not None and not one_level and time.monotonic() > ends:
                     raise HostFilePolicyError(
-                        f"{path} holds too many files to look through in "
+                        f"{top} holds too many files to look through in "
                         f"{SEARCH_CHECK_LONGEST_S} seconds. Nothing was searched. Name a folder "
                         'inside it as root_path; fs_list with globs ["*"] shows the files directly '
                         "in a folder at once."

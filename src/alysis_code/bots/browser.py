@@ -24,13 +24,17 @@ from ..cancellation import CooperativeCancellationError
 from ..ide.browser_observation import compact_dom_snapshot, frame_element
 from ..ide.managed_browser import (
     BrowserCancelledError,
+    BrowserDestinationUnresolvedError,
     BrowserDialogOpenError,
     BrowserDownloadRequiredError,
+    BrowserDownloadTooLargeError,
     BrowserError,
     BrowserInputUnconfirmedError,
     BrowserLimitError,
     BrowserNoDialogError,
+    BrowserNoDownloadError,
     BrowserNotFoundError,
+    BrowserPageCrashedError,
     BrowserPageUnavailableError,
     BrowserPageUnreachableError,
     BrowserPointInFrameError,
@@ -1590,6 +1594,17 @@ class BrowserComputers:
                         raise BrowserNotSent(
                             "Computer startup failed; cleanup is pending."
                         ) from None
+                    except BrowserCancelledError:
+                        raise
+                    except BrowserError as exc:
+                        # The browser never opened, so no page was read and nothing was sent.
+                        diagnostics.record("browser_start_failed", exc, tool=name)
+                        self.views.release_claim(self.owner, bot_id, task["id"], "browser")
+                        raise BrowserNotSent(
+                            "The browser could not start, so no page was opened and nothing was "
+                            "sent. Try once more; if it fails again, tell the person that the "
+                            "browser on this computer does not start."
+                        ) from None
                     # Track ownership before publication, including failed bind
                     # cleanup. A failed close must still consume its slot.
                     computer = _Computer(executor, None, task["id"], self.clock())
@@ -2651,7 +2666,7 @@ class BrowserComputers:
                             "inspect the page, then give control back to continue."
                         ) from exc
                 raise
-            except BrowserPageUnavailableError:
+            except BrowserPageUnavailableError as exc:
                 computer.action_source_id = None
                 computer.visual_frame = None
                 computer.page_inventory = None
@@ -2664,6 +2679,12 @@ class BrowserComputers:
                     available = []
                 if not available:
                     self._discard(bot_id)
+                if available and isinstance(exc, BrowserPageCrashedError):
+                    raise BrowserObservationExpired(
+                        "This page crashed (often it needs more memory than the computer has); the "
+                        "last action may have been sent. The browser and its other pages are fine. "
+                        "Open an address in this tab with browser_navigate, or close it."
+                    ) from None
                 raise BrowserObservationExpired(
                     "The page became unavailable; the last action may have been sent. "
                     + (
@@ -2742,7 +2763,19 @@ class BrowserComputers:
                     "Do not repeat or vary this URL. Observe the originating page (reopen it if necessary), "
                     "request website approval if missing, and use browser_download on its actual link/control.",
                 }
-            except BrowserPageUnreachableError as exc:
+            except (BrowserNoDownloadError, BrowserDownloadTooLargeError) as exc:
+                computer.action_source_id = None
+                computer.page_inventory = None
+                computer.visual_frame = None
+                raise BrowserObservationExpired(
+                    f"This file is larger than {MAX_FILE_BYTES // (1024 * 1024)} MiB, the most that "
+                    "can be saved. Nothing was saved, and the browser is fine."
+                    if isinstance(exc, BrowserDownloadTooLargeError)
+                    else "The click was sent, but no download came of it: nothing was saved. Observe "
+                    "the page (and browser_pages, for a new tab) to see what it did instead; the "
+                    "website may have refused the file or ask for another step first."
+                ) from None
+            except (BrowserPageUnreachableError, BrowserDestinationUnresolvedError) as exc:
                 computer.action_source_id = None
                 computer.page_inventory = None
                 computer.visual_frame = None
@@ -2852,7 +2885,8 @@ class BrowserComputers:
                 if isinstance(exc, BrowserTimeoutError):
                     raise BrowserObservationExpired(
                         "The page did not finish in time; it may still be loading or may have failed, and the "
-                        "step may have been sent."
+                        "step may have been sent. A page that keeps not answering can be opened again with "
+                        "browser_navigate, or closed; the browser's other pages still work."
                     ) from None
                 raise BrowserObservationExpired(
                     "That browser step did not complete; the page may have changed and the step may have been "

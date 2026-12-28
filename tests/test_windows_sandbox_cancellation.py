@@ -10,13 +10,19 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
 from alysis_code import command_text
+from alysis_code import windows_mxc as mxc
 from alysis_code import windows_sandbox as native
-from alysis_code.process_reaping import CommandCancelledError, CommandCleanupError
+from alysis_code.process_reaping import (
+    CommandCancelledError,
+    CommandCleanupError,
+    PreparationTimeout,
+)
 from alysis_code.sandbox_runner import LazyShellRunner
 from alysis_code.sandbox_settings import ShellSandboxSettings
 from alysis_code.tools.shell import ShellError, shell_run
@@ -130,9 +136,15 @@ def test_lazy_runner_cancellation_reports_decoded_partial_output(runner, process
     assert len(processes) == 1 and processes[0].poll() is not None
 
 
+def _limit_counts_from_ready(monkeypatch, runner, folder):
+    """A short limit must not depend on how fast this computer starts the helper."""
+    monkeypatch.setattr(type(runner), "_begun_file", lambda self: folder / "ready")
+
+
 def test_timeout_with_cancellation_enabled_reaps_helper_and_keeps_output(
-    runner, processes, tmp_path
+    runner, processes, tmp_path, monkeypatch
 ):
+    _limit_counts_from_ready(monkeypatch, runner, tmp_path)
     with pytest.raises(subprocess.TimeoutExpired) as caught:
         runner.run(root=tmp_path, cwd=tmp_path, cmd="wait", timeout_s=1, cancel_check=lambda: False)
     assert caught.value.timeout == 1
@@ -153,6 +165,94 @@ def test_callback_exception_reaps_the_original_helper(runner, processes, tmp_pat
     with pytest.raises(ProbeFailed, match="cancel probe failed"):
         runner.run(root=tmp_path, cwd=tmp_path, cmd="wait", timeout_s=5, cancel_check=check)
     assert len(processes) == 1 and processes[0].poll() is not None
+
+
+class _SlowHelper(WindowsMxcRunner):
+    """MXC with a stand-in helper that needs a while before the shell reaches the command.
+
+    Like the real one it has other processes beside it before that: Windows starts a
+    console host for it at once. They are no sign that the command runs.
+    """
+
+    def __init__(self, setup_s, command, scratch):
+        super().__init__(ShellSandboxSettings(filesystem_access="workspace-write"))
+        self.scratch = scratch
+        python = getattr(sys, "_base_executable", None) or sys.executable
+        script = (
+            "import pathlib, subprocess, sys, time\nsys.stdin.buffer.read()\n"
+            # Ends with this helper, whose end closes its input.
+            "beside = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'],"
+            " stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            f"time.sleep({setup_s})\npathlib.Path({str(scratch / 'begun')!r}).touch()\n{command}\n"
+        )
+        self.argv = [python, "-u", "-c", script]
+
+    def _prepare(self, **_):
+        return self.argv, b"{}"
+
+    def _execution_context(self, argv, request):
+        return "stand-in"
+
+    def run(self, **kwargs):
+        # The scratch folder is made here; the leases on the project are not the subject.
+        token = mxc._command_scratch.set(self.scratch)
+        try:
+            return native.WindowsNativeRunner.run(self, **kwargs)
+        finally:
+            mxc._command_scratch.reset(token)
+
+
+@pytest.fixture
+def slow_helper(tmp_path):
+    scratch = tmp_path / "πρόχειρα"
+    scratch.mkdir()
+    return lambda setup_s, command: _SlowHelper(setup_s, command, scratch)
+
+
+@pytest.mark.parametrize("cancel_check", [None, lambda: False], ids=["plain", "stoppable"])
+def test_setting_up_the_sandbox_does_not_use_up_the_commands_time(
+    slow_helper, tmp_path, cancel_check
+):
+    runner = slow_helper(5, "time.sleep(0.5); print(ascii('έτοιμο'))")
+    result = runner.run(
+        root=tmp_path, cwd=tmp_path, cmd="slow start", timeout_s=4, cancel_check=cancel_check
+    )
+    assert result.returncode == 0 and result.stdout.strip() == ascii("έτοιμο")
+
+
+def test_a_silent_command_still_ends_at_its_own_limit(slow_helper, processes, tmp_path):
+    runner = slow_helper(2, "time.sleep(60)")
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired) as caught:
+        runner.run(root=tmp_path, cwd=tmp_path, cmd="silent", timeout_s=2)
+    assert not isinstance(caught.value, PreparationTimeout) and caught.value.timeout == 2
+    assert time.monotonic() - started < 25
+    assert processes[0].poll() is not None
+
+
+def test_a_sandbox_that_never_gets_ready_ends_and_says_so(
+    slow_helper, processes, monkeypatch, tmp_path
+):
+    runner = slow_helper(60, "pass")
+    monkeypatch.setattr(native, "_SANDBOX_SETUP_S", 3)
+    with pytest.raises(ShellError, match="may not have run"):
+        shell_run(root=tmp_path, cmd="never", runner=LazyShellRunner(lambda: runner), timeout_s=1)
+    assert processes[0].poll() is not None
+
+
+def test_stop_works_while_the_sandbox_is_set_up(slow_helper, processes, tmp_path):
+    runner = slow_helper(60, "open('ran', 'w')")
+    stop_at = time.monotonic() + 2
+    with pytest.raises(CommandCancelledError):
+        runner.run(
+            root=tmp_path,
+            cwd=tmp_path,
+            cmd="stopped",
+            timeout_s=30,
+            cancel_check=lambda: time.monotonic() >= stop_at,
+        )
+    assert time.monotonic() - stop_at < 15
+    assert processes[0].poll() is not None and not (tmp_path / "ran").exists()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="requires Windows job accounting")
@@ -347,6 +447,7 @@ def test_failed_drain_surfaces_output_without_acknowledging_cleanup(
         monkeypatch.setattr(WindowsNativeLifecycle, "verify", fail_verify)
     else:
         monkeypatch.setattr(jobs, "WindowsSandboxJob", FailedDrainJob)
+    _limit_counts_from_ready(monkeypatch, runner, tmp_path)
     with pytest.raises(ShellError) as caught:
         shell_run(
             root=tmp_path,

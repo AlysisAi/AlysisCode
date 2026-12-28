@@ -9,9 +9,11 @@ from __future__ import annotations
 import hashlib
 import importlib
 import io
+import json
 import math
 import re
 import sys
+import unicodedata
 import warnings
 import zipfile
 from collections.abc import Collection
@@ -23,7 +25,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from xml.etree import ElementTree as ET
 
-from . import SpreadsheetAuthoringError, cell_editing, cell_ranges, charts
+from ..unicode_text import name_meant
+from . import SpreadsheetAuthoringError, cell_editing, cell_ranges, charts, workbook_additions
+from .text_direction import right_to_left
 
 MAX_SHEETS = 16
 # Workbooks people have, such as one with a sheet for each day, hold more than those made here.
@@ -114,11 +118,12 @@ _ROOT_CHILDREN = {
 GUIDE = {
     "create": "sheets: list of {name, rows OR rows_from, cells?, header_row?, column_widths?, row_heights?, merge_ranges?, freeze_panes?, tables?, charts?, page_setup?}",
     "rows_from": "{source: 'data.xlsx', cells: 'Sheet1!A1:F900'} in place of rows copies those cells of an existing workbook into the new sheet, from A1 on, with their dates and number formats (formulas as their saved results). Use it to total or analyse existing data: one sheet with rows_from, another with formulas such as SUMIFS over it. Do not copy rows into the spec by hand.",
+    "cells": "Beside rows, a sheet takes cells: {'B2:D13': {formula: '=SUMIFS(Data!$C:$C,Data!$A:$A,$A2,Data!$B:$B,B$1)', format?}} fills that range from the formula for its first cell; relative references move along with each cell, $ keeps one fixed. A single cell works too. {'D1:D13': {format: {...}}} without a value or formula formats cells that rows or a formula fill. Give rows only the headers and labels then, and never write out the same formula for every row.",
     "cell": "JSON scalar is literal; {value: scalar, format?: {...}} or {formula: '=SUM(B2:B3)', format?: {...}}. For a real date or time that formulas can use, give ISO text (2026-03-31, 2026-03-31T14:30 or 14:30) in a cell with a date or time number_format, such as dd/mm/yyyy. Editing a cell that already holds a date takes ISO text too. Without such a format it stays text.",
     "format": "bold/italic/wrap booleans; font_size 6..72 points; font_color/fill #RRGGBB; number_format text; align left/center/right. On creation, a header with a custom fill gets contrasting text unless font_color is set. Long bold headings and table headers wrap within their available columns unless wrap is explicitly false.",
     "layout": "Optional merge_ranges: ['A1:D1'] spans a heading, note or formula across adjacent empty cells on one row, outside tables. Put its content and format in the leftmost cell. row_heights: {'1': 36} sets row height in points (1..409). For a meeting or decision, lead the first visible sheet with the most important supported finding in the reader's language, then its evidence and relevant exception or next action. Give that finding visual prominence; keep working data in a sortable grid.",
     "table": "{range: 'A1:B3', name: 'Revenue', style?: 'Table Style Medium 2'}; first row must be distinct literal text headers",
-    "page_setup": "{orientation?: 'portrait'|'landscape', fit_to_pages?: [width, height], print_area?: 'A1:J20'}; 0 means unlimited pages on that axis, 1..10 limits pages. Wrap long notes and inspect rendered pages; scaling alone does not prove legibility.",
+    "page_setup": "{orientation?: 'portrait'|'landscape', paper?: 'A4'|'Letter', fit_to_pages?: [width, height], print_area?: 'A1:J20'}; 0 means unlimited pages on that axis, 1..10 limits pages. Leave out paper for A4, as in new Word files and PDFs, or, in a workbook that prints on US sizes, for Letter. Give Letter only when the person asks for it or their own files use it; the language of a request says nothing about their paper. Wrap long notes and inspect rendered pages; scaling alone does not prove legibility.",
     "chart": {
         "shape": "A sheet's charts: [chart, ...]; each chart may add anchor: 'H2' (its top-left "
         "cell; by default charts sit beside the sheet's data). "
@@ -147,6 +152,7 @@ GUIDE = {
     },
     "edit": "{expected_source_sha256: inspect.source_sha256, changes: [{sheet, cell: 'B2', value OR formula, format?}]}. To change only formatting, supply format without value or formula. To lay out a note, include a separate change such as {sheet, merge_ranges: ['A5:D5'], row_heights: {'5': 34}} after setting the note's anchor. Its optional extend_print_area: 'A1:D5' expands an existing print area to encompass the note. Set the height needed for a wrapped merged note. For print settings on an existing sheet, add {sheet, page_setup: {orientation: 'landscape', fit_to_pages: [1, 1]}} with either or both fields. The print area is unchanged unless you also include extend_print_area in the same change to expand it. Inspect the render for legibility. When print_coverage identifies omitted rows that belong in the report, use {sheet, extend_printed_table: 'TableName'} as a change to include them in the table, filter and print area.",
     "fill": cell_ranges.GUIDE,
+    "add": workbook_additions.GUIDE,
     "preserve_package_cells": "Only for a workbook whose ordinary edit was refused; leave profile out otherwise. Explicit edit spec: {profile: 'preserve_package_cells', expected_source_sha256: inspect.source_sha256, changes: [{sheet, cell, value OR formula}]}. Existing cells only. Preflight admits bounded local expression conditional formatting and empty workbookProtection, not active locks, macros, unsupported features or layout edits. Ordinary editable=false does not promise this narrower profile will pass. Unavailable calculation means cached results are cleared, not verified.",
     "revision": "When the reader asks what changed, put the source identifier and previous and new values beside the affected result on the first relevant sheet. Include the previous and new result and the difference in its own unit where meaningful. Use the edit receipt's revision_evidence to check saved values and recalculated effects. Never infer a previous value from a missing cache. Keep identifiers, units, formulas and unrelated rows intact.",
     "limits": {
@@ -170,12 +176,12 @@ GUIDE = {
         },
     },
     "input_check": "Verify a representative authoritative input in a private copy when the report is meant to update. Include top-level input_check in the create/edit spec (or pass it to check_document or an inspect spec). Shape: {input:{sheet:'Inputs',cell:'B3',value:8},expect:[{sheet:'Summary',cell:'C2',before:15,after:20}]}. Supply a different literal input and the expected baseline and new values for 1..8 dependent formula cells. For a decision, choose a change that alters the recommendation and include its visible text cell alongside the supporting number. Derive expectations independently from the source. Numeric values are stored units (e.g. 0.5 for 50%). The calculator tests this case and preserves the delivered inputs; failed create/edit checks withhold the candidate. If unavailable, report the untested dependency.",
-    "delivery_workflow": "Create, recalculate, check and visually review working copies outside final deliverables. Repair layout and formulas there, then use fs_copy to copy the reviewed workbook to the requested new final filename and check that exact delivered file. Every operation requires a new output path. Reserve the final name until review is complete; do not delete a draft to replace it. Keep specifications and drafts separate from delivered workbooks.",
+    "delivery_workflow": "Save a new workbook under its final name at once. To repair it after checking it, edit it in place with the same path as source and output, or create it again under the same name. No working copies, copying back or deleting of drafts is needed.",
     "limitations": [
-        "Create and edit recalculate formulas in the delivered workbook when LibreOffice is configured. See calculation.state. Inspecting formulas alone does not verify cached results. No macros or external workbook references.",
+        "Create and edit save the formulas' results in the workbook: with LibreOffice of all it knows, without it of everyday arithmetic, totals, averages, conditions, rounding and dates. The result names formulas left without one. Inspecting formulas alone does not verify cached results. No formulas with external workbook references.",
         "Formula references use local A1 ranges, including whole columns (B:B) and rows (1:1), and English functions; named/structured/array formulas are unsupported.",
-        "In a workbook with charts, filters, conditional formats, validations, pivot tables or other features of its own program, cell values, formulas and formats can be changed and everything else is kept; in a protected sheet, only the contents of the cells left open for input can be changed. Layout changes, macros and signed workbooks are refused.",
-        "Edits change cells of existing sheets and add cells beside or below the data. They do not insert rows or columns between existing ones, rename sheets or rewrite existing formula references.",
+        "In a workbook with charts, filters, conditional formats, validations, pivot tables or other features of its own program, cell values, formulas and formats can be changed and everything else is kept; in a protected sheet, only the contents of the cells left open for input can be changed. Layout changes and signed workbooks are refused. The macros of an .xlsm stay as they are and never run; one can't be created.",
+        "Edits change cells, add cells beside or below the data, and add sheets and charts. They do not insert rows or columns between existing ones, rename sheets or rewrite existing formula references.",
         "Inspection returns bounded cell text previews, complete counts and an editability report; caches are not returned.",
     ],
 }
@@ -238,6 +244,12 @@ def _position(value: str) -> tuple[int, int]:
     return row, column
 
 
+def _cell_name(row: int, column: int) -> str:
+    from openpyxl.utils import get_column_letter
+
+    return f"{get_column_letter(column)}{row}"
+
+
 def _range(value: str) -> tuple[int, int, int, int]:
     if not isinstance(value, str) or len(value.split(":")) != 2:
         raise ValueError("Table range must use A1:B3 notation")
@@ -249,8 +261,13 @@ def _range(value: str) -> tuple[int, int, int, int]:
     return r1, c1, r2, c2
 
 
+# The numbers workbooks keep for paper sizes. A sheet with an orientation but no size prints on
+# Letter, so a new one names its size: A4, as new Word files and PDFs do.
+PAPERS = {"A4": 9, "Letter": 1}
+
+
 def _page_setup(value, *, allow_print_area: bool) -> dict:
-    keys = {"orientation", "fit_to_pages"}
+    keys = {"orientation", "paper", "fit_to_pages"}
     if allow_print_area:
         keys.add("print_area")
     page_setup = _object(value, keys, "page_setup")
@@ -259,6 +276,8 @@ def _page_setup(value, *, allow_print_area: bool) -> dict:
         or page_setup["orientation"] not in {"portrait", "landscape"}
     ):
         raise ValueError("page_setup.orientation must be portrait or landscape")
+    if "paper" in page_setup and page_setup["paper"] not in list(PAPERS):
+        raise ValueError(f"page_setup.paper must be {' or '.join(PAPERS)}")
     fit = page_setup.get("fit_to_pages")
     if "fit_to_pages" in page_setup and (
         not isinstance(fit, list)
@@ -281,9 +300,12 @@ def _print_range(value: str) -> tuple[int, int, int, int]:
 
 
 def _is_local_print_area(element, workbook) -> bool:
-    # Print areas are workbook-defined names, but are layout metadata, not
-    # named formula operands. Admit only a bounded range on its owning sheet.
-    if element.get("name") != "_xlnm.Print_Area" or set(element.attrib) != {"name", "localSheetId"}:
+    # Print areas and the rows repeated on every page are workbook-defined names, but are layout
+    # metadata, not named formula operands. Admit only a bounded range on its owning sheet.
+    titles = element.get("name") == "_xlnm.Print_Titles"
+    if not titles and element.get("name") != "_xlnm.Print_Area":
+        return False
+    if set(element.attrib) != {"name", "localSheetId"}:
         return False
     try:
         index = int(element.get("localSheetId", ""))
@@ -293,6 +315,8 @@ def _is_local_print_area(element, workbook) -> bool:
             sheet = sheet[1:-1].replace("''", "'")
         if not 0 <= index < len(names) or sheet != names[index]:
             return False
+        if titles:
+            return bool(re.fullmatch(r"\$?[1-9][0-9]*:\$?[1-9][0-9]*", reference))
         if not re.fullmatch(r"\$?[A-Z]+\$?[1-9][0-9]*:\$?[A-Z]+\$?[1-9][0-9]*", reference):
             return False
         _print_range(reference.replace("$", ""))
@@ -350,6 +374,9 @@ def _formula(value: str, names: Collection[str] = ()) -> str:
         tokens = Tokenizer(value).items
     except Exception as exc:
         raise ValueError("Invalid formula syntax") from exc
+    first = next((token for token in tokens if token.type != "WHITE-SPACE"), None)
+    if first is None or first.type == "OPERATOR-INFIX":  # An arrow such as => is text.
+        raise ValueError("Formula must begin with a value, a cell or a function")
     for token in tokens:
         if token.type == "ARRAY" or token.subtype == "ROW":
             raise UnsupportedFormula("Array formulas are unsupported")
@@ -439,11 +466,16 @@ def _format(value) -> dict:
     return value
 
 
+def _only_format(entry) -> bool:
+    return isinstance(entry, dict) and "format" in entry and not {"value", "formula"} & set(entry)
+
+
 def _cell(value, names: Collection[str] = ()) -> tuple[object, bool, dict]:
     style = {}
     if isinstance(value, dict):
         _object(value, {"value", "formula", "format"}, "cell")
-        style = _format(value.get("format", {}))
+        # A copy: cells filled from one entry are fitted to their columns one by one.
+        style = dict(_format(value.get("format", {})))
         if ("value" in value) == ("formula" in value):
             raise ValueError("Cell object requires exactly one of value or formula")
         if "formula" in value:
@@ -556,6 +588,31 @@ def _heading_ranges(ranges) -> dict:
     return merges
 
 
+def _column_widths(given) -> dict[int, float]:
+    """Widths in characters by column: a list from column A on, or {'B': 24, 'D:F': 12}."""
+    if isinstance(given, list):
+        if len(given) > MAX_COLUMNS:
+            raise ValueError(f"column_widths can name at most {MAX_COLUMNS} columns")
+        spans = [(column, column, width) for column, width in enumerate(given, 1)]
+    elif isinstance(given, dict):
+        spans = []
+        for columns, width in given.items():
+            ends = columns.split(":") if isinstance(columns, str) else []
+            try:
+                first, last = _position(ends[0] + "1")[1], _position(ends[-1] + "1")[1]
+            except (IndexError, ValueError):
+                first, last = 1, 0
+            if len(ends) > 2 or first > last:
+                raise ValueError("column_widths names columns by letter, such as 'B' or 'D:F'")
+            spans.append((first, last, width))
+    else:
+        raise ValueError("column_widths is a list from column A on, or {'B': 24, 'D:F': 12}")
+    for _, _, width in spans:
+        if isinstance(width, bool) or not isinstance(width, (int, float)) or not 1 <= width <= 100:
+            raise ValueError("A column width is a number of characters from 1 to 100")
+    return {column: width for first, last, width in spans for column in range(first, last + 1)}
+
+
 def _row_heights(heights, max_row) -> dict:
     if not isinstance(heights, dict) or any(
         not isinstance(row, str)
@@ -581,12 +638,52 @@ def workbook_create_spec_contract() -> dict:
     }
 
 
-def _create_spec(spec: dict) -> list[dict]:
+def _sheet_chart(item, where: str) -> tuple[charts.Chart, tuple[int, int] | None]:
+    """One checked chart of a sheet, and the cell it is to begin at."""
+    if not isinstance(item, dict):
+        raise ValueError(f"{where} must be an object")
+    chart = charts.parse(
+        {key: value for key, value in item.items() if key != "anchor"}, where, ranges=True
+    )
+    return chart, _position(item["anchor"]) if "anchor" in item else None
+
+
+def _without_marks(text: str) -> str:
+    """Without accents and vowel signs, which stand on a letter and are part of it."""
+    return "".join(char for char in text if not unicodedata.category(char).startswith("M"))
+
+
+def _same_content(one: tuple, other: tuple) -> bool:
+    """Whether two cells hold the same value or formula. True and 1 are equal only in Python."""
+    return one[:2] == other[:2] and isinstance(one[0], bool) == isinstance(other[0], bool)
+
+
+def _two_contents(clashes: list) -> str:
+    """All cells with two different contents at once, so that one more attempt is enough."""
+
+    def short(value) -> str:
+        text = json.dumps(value, ensure_ascii=False)
+        return text if len(text) <= 40 else text[:39] + "…"
+
+    named = [
+        f"{_cell_name(row, column)} ({short(first)} and {short(second)})"
+        for (row, column), first, second in clashes[:10]
+    ]
+    more = f" and {len(clashes) - len(named)} more" if len(clashes) > len(named) else ""
+    return (
+        f"These cells are given twice with different contents: {', '.join(named)}{more}. Give "
+        "each its value once, in rows or in cells. An entry in cells with only a format is laid "
+        "over the value in rows."
+    )
+
+
+def _create_spec(spec: dict, beside: Collection[str] = ()) -> list[dict]:
+    """The checked sheets; `beside` names those that a workbook they go into already has."""
     _object(spec, _WORKBOOK_CREATE_KEYS, "workbook")
     sheets = spec.get("sheets")
     if not isinstance(sheets, list) or not 1 <= len(sheets) <= MAX_SHEETS:
         raise ValueError(f"sheets must contain between 1 and {MAX_SHEETS} worksheets")
-    result, names, table_names = [], set(), set()
+    result, names, table_names = [], {name.casefold() for name in beside}, set()
     total_area = total_text = chart_count = 0
     for sheet in sheets:
         _object(
@@ -622,32 +719,46 @@ def _create_spec(spec: dict) -> list[dict]:
         extra = sheet.get("cells", {})
         if not isinstance(extra, dict) or len(extra) > MAX_CELLS:
             raise ValueError("cells must be a bounded A1-keyed object")
-        for ref, value in extra.items():
-            pos = _position(ref)
-            if pos in cells:
-                raise ValueError("cells must not overlap rows; specify each cell once")
-            cells[pos] = _cell(value)
-        widths = sheet.get("column_widths", [])
-        if (
-            not isinstance(widths, list)
-            or len(widths) > MAX_COLUMNS
-            or any(
-                isinstance(w, bool) or not isinstance(w, (int, float)) or not 1 <= w <= 100
-                for w in widths
-            )
-        ):
-            raise ValueError("column_widths must be a list of widths from 1 to 100")
+        clashes = []
+        # A format alone is laid over what the cell holds, whichever of the two comes first.
+        for ref, value in sorted(extra.items(), key=lambda item: _only_format(item[1])):
+            for pos, entry in cell_ranges.filled(ref, value, _position, MAX_CELLS - len(cells)):
+                if _only_format(entry):
+                    held, formula, style = cells.get(pos, (None, False, {}))
+                    cells[pos] = held, formula, {**style, **_format(entry["format"])}
+                    continue
+                held, given = cells.get(pos, (None, False, {})), _cell(entry)
+                # An empty place in a row is where a filled column goes. The same content said twice
+                # is one cell, the second time mostly for its format.
+                if held[0] in (None, "") or _same_content(held, given):
+                    cells[pos] = (*given[:2], {**held[2], **given[2]})
+                else:
+                    clashes.append((pos, held[0], given[0]))
+        if clashes:
+            raise ValueError(_two_contents(clashes))
+        widths = _column_widths(sheet.get("column_widths", []))
         area = _bounded(cells)
         merges = _heading_ranges(sheet.get("merge_ranges", []))
         for (r1, c1), c2 in merges.items():
-            if cells.get((r1, c1), (None,))[0] is None:
-                raise ValueError("Each merge requires content in its leftmost cell")
+            value, formula, style = cells.get((r1, c1), (None, False, {}))
+            if value is None:
+                first = _cell_name(r1, c1)
+                raise ValueError(
+                    f"The merge {first}:{_cell_name(r1, c2)} has no content in {first}. "
+                    "Put its text there, or leave the merge out"
+                )
             for column in range(c1 + 1, c2 + 1):
-                pos = (r1, column)
-                if cells.pop(pos, (None, False, {})) != (None, False, {}):
+                covered, _, look = cells.pop((r1, column), (None, False, {}))
+                # The merged cell has one look, the leftmost cell's. A format given to the whole
+                # range is given to it too, so nothing but content could be hidden.
+                style = {**look, **style}
+                if covered not in (None, ""):
                     raise SpreadsheetAuthoringError(
-                        "spreadsheet_merge_occupied", "A merge cannot cover a value or styled cell"
+                        "spreadsheet_merge_occupied",
+                        f"A merge cannot cover a cell with content: {_cell_name(r1, column)}. "
+                        "Put the content in the leftmost cell and leave the others empty",
                     )
+            cells[r1, c1] = value, formula, style
             area = (area[0], max(area[1], c2))
         heights = _row_heights(sheet.get("row_heights", {}), area[0])
         raw_charts = sheet.get("charts", [])
@@ -661,12 +772,7 @@ def _create_spec(spec: dict) -> list[dict]:
             if chart_count > charts.MAX_CHARTS:
                 raise ValueError(f"A workbook can hold at most {charts.MAX_CHARTS} charts")
             where = f"Sheet {name!r} chart {number}"
-            if not isinstance(item, dict):
-                raise ValueError(f"{where} must be an object")
-            chart = charts.parse(
-                {key: value for key, value in item.items() if key != "anchor"}, where, ranges=True
-            )
-            anchor = _position(item["anchor"]) if "anchor" in item else None
+            chart, anchor = _sheet_chart(item, where)
             data = None
             if chart.inline:
                 last_row = 1 + len(chart.categories)
@@ -677,7 +783,7 @@ def _create_spec(spec: dict) -> list[dict]:
                         "the sheet and give cell ranges"
                     )
                 data = (1, next_column)
-                if next_column > len(widths):
+                if next_column not in widths:
                     longest = max(
                         len(str(item)) for item in (chart.x_title or "", *chart.categories)
                     )
@@ -709,8 +815,15 @@ def _create_spec(spec: dict) -> list[dict]:
         print_bounds = (
             _print_range(page_setup["print_area"]) if "print_area" in page_setup else None
         )
-        if print_bounds and (print_bounds[2] > area[0] or print_bounds[3] > area[1]):
-            raise ValueError("page_setup.print_area must fit existing cells")
+        if (
+            print_bounds
+            and not sheet_charts  # _print_charts_whole looks where they end.
+            and (print_bounds[2] > area[0] or print_bounds[3] > area[1])
+        ):
+            raise ValueError(
+                "page_setup.print_area must fit existing cells, which end at "
+                + _cell_name(max(1, area[0]), max(1, area[1]))
+            )
         tables = sheet.get("tables", [])
         if not isinstance(tables, list) or len(tables) > 32:
             raise ValueError("tables must be a list of at most 32 tables")
@@ -729,10 +842,14 @@ def _create_spec(spec: dict) -> list[dict]:
             tname = table.get("name")
             if (
                 not isinstance(tname, str)
-                or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]{0,63}", tname)
-                or re.fullmatch(r"[A-Za-z]+[0-9]+|[RrCc]", tname)
+                or not re.fullmatch(r"[^\W\d][\w.]{0,254}", _without_marks(tname))
+                # A1 to XFD1048576, and the same places as Excel's rows and columns (R1C1).
+                or re.fullmatch(r"(?i:[a-z]{1,3}[0-9]+|r[0-9]*(?:c[0-9]*)?|c[0-9]*)", tname)
             ):
-                raise ValueError("Table name must be a non-cell ASCII identifier")
+                raise ValueError(
+                    "A table name takes letters, digits, _ and . without spaces, starts with a "
+                    'letter or _, and can\'t look like a cell ("B12", "R1C1")'
+                )
             if tname.casefold() in table_names:
                 raise ValueError("Table names must be unique ignoring case")
             table_names.add(tname.casefold())
@@ -786,17 +903,26 @@ def _create_spec(spec: dict) -> list[dict]:
                 "page_setup": page_setup,
                 "charts": sheet_charts,
                 "chart_column": next_column,
+                "area": area,
                 "chart_widths": chart_widths,
                 "number_widths": {},
             }
         )
     _fit_number_columns(result)
+    all_names = [*beside, *(sheet["name"] for sheet in result)]
     for sheet in result:
-        for value, formula, _ in sheet["cells"].values():
+        _part_text_from_numbers(sheet)
+        _fit_text_columns(sheet)
+        _place_number_headings(sheet)
+        _default_page(sheet)
+        for place, (value, formula, style) in sheet["cells"].items():
             if formula:
-                _formula_sheets(value, names)
+                sheet["cells"][place] = (_formula_sheets(value, all_names), formula, style)
         _size_merged_rows(sheet)
     _chart_ranges(result)
+    for sheet in result:
+        if sheet["charts"]:
+            _print_layout(sheet)
     return result
 
 
@@ -855,7 +981,7 @@ def _number_characters(value: float, number_format: str) -> int:
 def _fit_number_columns(sheets: list[dict]) -> None:
     """Widen columns without a given width so that their numbers and dates can be read.
 
-    Text can run into the next cell or wrap, but Excel shows ### for a number that does not fit.
+    Excel shows ### for a number that does not fit.
     """
     numbers = [
         abs(value)
@@ -867,7 +993,7 @@ def _fit_number_columns(sheets: list[dict]) -> None:
     largest = min(sum(numbers), 1000 * max(numbers, default=0), 1e15)
     for sheet in sheets:
         for (row, column), (value, formula, style) in sheet["cells"].items():
-            if column <= len(sheet["widths"]) or (row, column) in sheet["merges"]:
+            if column in sheet["widths"] or (row, column) in sheet["merges"]:
                 continue
             number_format = style.get("number_format", "")
             if formula:
@@ -881,6 +1007,137 @@ def _fit_number_columns(sheets: list[dict]) -> None:
             width = min(60, math.ceil(_number_characters(value, number_format) * size) + 2)
             if width > max(DEFAULT_COLUMN_CHARACTERS, sheet["number_widths"].get(column, 0)):
                 sheet["number_widths"][column] = width
+
+
+WIDEST_TEXT_COLUMN = 45
+
+
+def _fit_text_columns(sheet: dict) -> None:
+    """Widen columns without a given width so that the next cell doesn't cut their text off.
+
+    Text with nothing on either side, such as a title above a table, runs over the empty cells
+    and needs no width. The last cell of a row does: past the last column its text would leave
+    the printed page. Text longer than a readable line wraps in its column instead.
+    """
+    from xlsxwriter.utility import cell_autofit_width
+
+    cells, widths = sheet["cells"], sheet["number_widths"]
+    headers = {
+        (table["bounds"][0], column)
+        for table in sheet["tables"]
+        for column in range(table["bounds"][1], table["bounds"][3] + 1)
+    }
+    for (row, column), (value, formula, style) in cells.items():
+        if formula or not isinstance(value, str) or column in sheet["widths"]:
+            continue
+        if (row, column) in sheet["merges"]:
+            continue
+        beside = (cells.get((row, column + step), (None,))[0] for step in (-1, 1))
+        if all(neighbour is None for neighbour in beside) and (row, column) not in headers:
+            continue
+        bold = style.get("bold", sheet["header"] and row == 1) or (row, column) in headers
+        scale = style.get("font_size", 11) / 11 * (1.1 if bold else 1)
+        pixels = max(
+            (
+                # The measured alphabet is Latin; East Asian characters are twice as wide.
+                cell_autofit_width(line)
+                + 7 * sum(unicodedata.east_asian_width(char) in ("W", "F") for char in line)
+                for line in value.splitlines()
+            ),
+            default=0,
+        )
+        pixels *= scale
+        if (row, column) in headers:
+            pixels += FILTER_BUTTON_PIXELS
+        pixels += 9 * style.get("indent", 0)
+        width = math.ceil((pixels - 5) / EXCEL_DIGIT) + 1
+        if width > WIDEST_TEXT_COLUMN:
+            width = WIDEST_TEXT_COLUMN
+            style.setdefault("wrap", True)
+        if width > max(DEFAULT_COLUMN_CHARACTERS, widths.get(column, 0)):
+            widths[column] = width
+
+
+def _part_text_from_numbers(sheet: dict) -> None:
+    """Indent a column of text that follows a column of numbers. Numbers end where such text
+    begins, so without the space "150.5" and "Good" read as one."""
+    if _reads_from_right(sheet):
+        return  # There, numbers end on the far side of the text after them.
+    cells = sheet["cells"]
+
+    def number(row, column):
+        value, formula, style = cells.get((row, column), (None, False, {}))
+        return (formula or type(value) in (int, float)) and "align" not in style
+
+    texts = [
+        (row, column, style)
+        for (row, column), (value, formula, style) in cells.items()
+        if isinstance(value, str)
+        and value
+        and not formula
+        and "align" not in style
+        and (row, column) not in sheet["merges"]
+        and cells.get((row, column - 1), (None,))[0] is not None
+    ]
+    beside = {column for row, column, _ in texts if number(row, column - 1)}
+    for _, column, style in texts:
+        if column in beside:
+            style["indent"] = 1
+
+
+def _reads_from_right(sheet: dict) -> bool:
+    """Whether the sheet's title or headings are in a right-to-left script: its first column then
+    belongs at the right. Names and codes further down may well be in another script."""
+    first, directions = None, []
+    for (row, _), (value, formula, _) in sorted(sheet["cells"].items(), key=lambda cell: cell[0]):
+        if formula or not isinstance(value, str) or (found := right_to_left(value)) is None:
+            continue
+        if row != (first := first or row):
+            break
+        directions.append(found)
+    return directions.count(True) > directions.count(False)
+
+
+def _heading_rows(sheet: dict) -> tuple[int, int] | None:
+    """The rows (from 1) that say what the columns hold, to repeat on every printed page."""
+    if sheet["header"]:
+        return 1, 1
+    if len(sheet["tables"]) == 1:
+        first = sheet["tables"][0]["bounds"][0]
+        return first, first
+    return None
+
+
+def _place_number_headings(sheet: dict) -> None:
+    """Put the heading of a column of numbers above them, at the right. A table's own heading
+    stays at the left, where its filter button does not cover it."""
+    if not sheet["header"] or any(table["bounds"][0] == 1 for table in sheet["tables"]):
+        return
+    numbers, other = set(), set()
+    for (row, column), (value, formula, style) in sheet["cells"].items():
+        if row > 1 and value is not None:
+            number = (formula or type(value) in (int, float)) and "align" not in style
+            (numbers if number else other).add(column)
+    for column in numbers - other:
+        value, formula, style = sheet["cells"].get((1, column), (None, False, {}))
+        if isinstance(value, str) and not formula:
+            style.setdefault("align", "right")
+
+
+def _default_page(sheet: dict) -> None:
+    """Keep all columns of a sheet on one page's width when nobody chose how it prints."""
+    if sheet["page_setup"].keys() - {"paper"} or sheet["charts"] or not sheet["cells"]:
+        return
+    last = max(column for _, column in sheet["cells"])
+    width = sum(_column_pixels(sheet, column) for column in range(1, last + 1))
+    if width <= PRINTABLE["portrait"][0]:
+        return
+    # A little smaller, a list stays upright, with more rows to a page.
+    if width <= PRINTABLE["portrait"][0] / 0.75:
+        sheet["page_setup"] |= {"orientation": "portrait", "fit_to_pages": [1, 0]}
+    # Smaller than half its size, a page can't be read: such a sheet prints on several.
+    elif width <= 2 * PRINTABLE["landscape"][0]:
+        sheet["page_setup"] |= {"orientation": "landscape", "fit_to_pages": [1, 0]}
 
 
 def _size_merged_rows(sheet: dict) -> None:
@@ -957,7 +1214,7 @@ def _chart_numbers(target: dict, cells: list, where: str, what: str, *, pie: boo
 
 
 def _chart_ranges(sheets: list[dict]) -> None:
-    """Resolve each ranged chart's cells, and place every chart and size it."""
+    """Resolve each ranged chart's cells, and size every chart."""
     lookup = {sheet["name"].casefold(): sheet for sheet in sheets}
     for sheet in sheets:
         for entry in sheet["charts"]:
@@ -1000,8 +1257,6 @@ def _chart_ranges(sheets: list[dict]) -> None:
             if chart.chart == "bar":
                 height = max(height, 100 + 24 * points)
             entry["size"] = (CHART_WIDTH, height)
-        if sheet["charts"]:
-            _print_layout(sheet)
 
 
 # Default column width and row height in pixels, and the printable area of a page at 96
@@ -1025,8 +1280,8 @@ def _column_pixels(sheet: dict, column: int, digit: float = EXCEL_DIGIT) -> int:
     """A column's width in pixels, as a renderer whose font has digits `digit` pixels wide
     sizes a width given in characters (Excel's own: 7)."""
     width = sheet["chart_widths"].get(column)
-    if width is None and column <= len(sheet["widths"]):
-        width = sheet["widths"][column - 1]
+    if width is None:
+        width = sheet["widths"].get(column)
     if width is None:
         width = sheet["number_widths"].get(column, DEFAULT_COLUMN_CHARACTERS)
     return int(width * (digit + 5) + 0.5) if width < 1 else int(width * digit + 0.5) + 5
@@ -1044,6 +1299,29 @@ def _chart_edge(sheet: dict, column: int, width: int, digit: float = EXCEL_DIGIT
         drawn += _column_pixels(sheet, column, digit)
         column += 1
     return drawn
+
+
+def _print_charts_whole(sheet: dict, tops: list[int]) -> None:
+    """Let the sheet's own print area take in the whole of each chart that starts in it, and end
+    where the cells and charts end: nobody can tell beforehand which cells a chart will cover."""
+    first_row, first_column, last_row, last_column = _print_range(sheet["page_setup"]["print_area"])
+    end_row, end_column = sheet["area"]
+    for entry in sheet["charts"]:
+        row, column = entry["anchor"]
+        width, height = entry["size"]
+        right, below = column, row
+        while (width := width - _column_pixels(sheet, right)) > 0:
+            right += 1
+        while tops[below] < tops[row - 1] + height:
+            below += 1
+        end_row, end_column = max(end_row, below), max(end_column, right)
+        if first_row <= row <= last_row and first_column <= column <= last_column:
+            last_row, last_column = max(last_row, below), max(last_column, right)
+    last_row = max(first_row, min(last_row, end_row))
+    last_column = max(first_column, min(last_column, end_column))
+    sheet["page_setup"]["print_area"] = (
+        f"{_cell_name(first_row, first_column)}:{_cell_name(last_row, last_column)}"
+    )
 
 
 def _print_layout(sheet: dict) -> None:
@@ -1118,18 +1396,37 @@ def _print_layout(sheet: dict) -> None:
             sheet["print"]["breaks"].append(end)
             page_first = end + 1
             end = page_end()
+    if "print_area" in setup:
+        for entry in sheet["charts"]:
+            while len(tops) < entry["anchor"][0]:
+                extend_to(tops[-1] + 1)
+            extend_to(tops[entry["anchor"][0] - 1] + entry["size"][1])
+        _print_charts_whole(sheet, tops)
 
 
-def _formula_sheets(value: str, names: set[str]) -> None:
+def _formula_sheets(value: str, names: Collection[str]) -> str:
+    """The formula with every sheet it takes cells from as one of ``names``, those of the workbook.
+
+    A name that only looks like one of them, as with an invisible character, becomes that one."""
     from openpyxl.formula import Tokenizer
+    from xlsxwriter.utility import quote_sheetname
 
-    for token in Tokenizer(value).items:
+    tokens = Tokenizer(value)
+    changed = False
+    for token in tokens.items:
         if token.type == "OPERAND" and token.subtype == "RANGE" and "!" in token.value:
-            sheet = token.value.rsplit("!", 1)[0]
+            sheet, reference = token.value.rsplit("!", 1)
             if sheet.startswith("'") and sheet.endswith("'"):
                 sheet = sheet[1:-1].replace("''", "'")
-            if sheet.casefold() not in names:
-                raise ValueError(f"Formula refers to missing sheet: {sheet}")
+            found = name_meant(sheet, names)
+            if found is None:
+                raise ValueError(
+                    f"Formula refers to missing sheet: {sheet!r}. "
+                    f"The workbook has: {', '.join(map(repr, names))}"
+                )
+            if found.casefold() != sheet.casefold():
+                token.value, changed = f"{quote_sheetname(found)}!{reference}", True
+    return tokens.render() if changed else value
 
 
 def _luminance(rgb: str) -> float:
@@ -1141,128 +1438,147 @@ def _luminance(rgb: str) -> float:
 
 
 def create(spec: dict, output: Path, workspace: Path) -> dict:
+    sheets = _create_spec(spec)
+    with output.open("xb") as stream:
+        _write_workbook(sheets, stream)
+    return {**inspect(output), "status": "created"}
+
+
+_WRITER = {
+    "strings_to_formulas": False,
+    "strings_to_urls": False,
+    "strings_to_numbers": False,
+    "in_memory": True,
+}
+
+
+def _write_workbook(sheets: list[dict], stream) -> None:
     import xlsxwriter
     from xlsxwriter.utility import cell_autofit_width
 
-    sheets = _create_spec(spec)
-    with output.open("xb") as stream:
-        with xlsxwriter.Workbook(
-            stream,
-            {
-                "strings_to_formulas": False,
-                "strings_to_urls": False,
-                "strings_to_numbers": False,
-                "in_memory": True,
-            },
-        ) as book:
-            book.set_calc_mode("auto")
-            for sheet in sheets:
-                ws = book.add_worksheet(sheet["name"])
-                page_setup = sheet["page_setup"]
-                if page_setup.get("orientation") == "landscape":
+    with xlsxwriter.Workbook(stream, _WRITER) as book:
+        book.set_calc_mode("auto")
+        for sheet in sheets:
+            ws = book.add_worksheet(sheet["name"])
+            if _reads_from_right(sheet):
+                ws.right_to_left()
+            page_setup = sheet["page_setup"]
+            ws.set_paper(PAPERS[page_setup.get("paper", "A4")])
+            if page_setup.get("orientation") == "landscape":
+                ws.set_landscape()
+            elif page_setup.get("orientation") == "portrait":
+                ws.set_portrait()
+            if "fit_to_pages" in page_setup:
+                ws.fit_to_pages(*page_setup["fit_to_pages"])
+            if "print_area" in page_setup:
+                ws.print_area(page_setup["print_area"])
+            for column, width in (*sheet["widths"].items(), *sheet["number_widths"].items()):
+                ws.set_column(column - 1, column - 1, width)
+            for row, height in sheet["heights"].items():
+                ws.set_row(row - 1, height)
+            if sheet["freeze"]:
+                row, col = sheet["freeze"]
+                ws.freeze_panes(row - 1, col - 1)
+            table_headers = {}
+            for table in sheet["tables"]:
+                row, first, _, last = table["bounds"]
+                for column in range(first, last + 1):
+                    table_headers[row, column] = None
+            for (r, c), (value, formula, style) in sheet["cells"].items():
+                style = dict(style)
+                in_table_header = (r, c) in table_headers
+                if (in_table_header or (sheet["header"] and r == 1)) and (
+                    "fill" in style and "font_color" not in style
+                ):
+                    # A native table may supply white text even on an explicit pale fill.
+                    light = _luminance(style["fill"][1:]) + 0.05
+                    style["font_color"] = "#000000" if light / 0.05 >= 1.05 / light else "#FFFFFF"
+                if sheet["header"] and r == 1 and not in_table_header:
+                    style = {"bold": True, "fill": "#183153", "font_color": "#FFFFFF", **style}
+                # A title or header next to another cell or at a print boundary cannot
+                # rely on overflowing into the next column. Let the reader fit its row.
+                last = sheet["merges"].get((r, c), c)
+                width = sum(_column_pixels(sheet, col) for col in range(c, last + 1))
+                font_size = style.get("font_size", 11)
+                if (
+                    isinstance(value, str)
+                    and not formula
+                    and (style.get("bold") or in_table_header or last > c)
+                    and "wrap" not in style
+                    and max((cell_autofit_width(line) for line in value.splitlines()), default=0)
+                    * font_size
+                    / 11
+                    + (FILTER_BUTTON_PIXELS if in_table_header else 0)
+                    > width
+                ):
+                    style["wrap"] = True
+                mapped = {
+                    {
+                        "fill": "bg_color",
+                        "number_format": "num_format",
+                        "wrap": "text_wrap",
+                    }.get(k, k): v
+                    for k, v in style.items()
+                }
+                fmt = book.add_format(mapped) if mapped else None
+                if last > c:
+                    # Write the actual anchor below with its original literal/formula type.
+                    ws.merge_range(r - 1, c - 1, r - 1, last - 1, "", fmt)
+                if in_table_header:
+                    # add_table rewrites these cells. Give it the intended alignment
+                    # and explicit format while letting Excel supply the table theme.
+                    table_headers[r, c] = fmt
+                if formula:
+                    # Empty cache avoids presenting XlsxWriter's default zero as a result.
+                    ws.write_formula(r - 1, c - 1, value, fmt, "")
+                elif isinstance(value, str):
+                    ws.write_string(r - 1, c - 1, value, fmt)
+                elif value is None:
+                    ws.write_blank(r - 1, c - 1, None, fmt)
+                else:
+                    ws.write(r - 1, c - 1, value, fmt)
+            for entry in sheet["charts"]:
+                _write_chart(book, ws, sheet, entry)
+            if "print" in sheet:
+                if sheet["print"]["orientation"] == "landscape":
                     ws.set_landscape()
-                elif page_setup.get("orientation") == "portrait":
-                    ws.set_portrait()
-                if "fit_to_pages" in page_setup:
-                    ws.fit_to_pages(*page_setup["fit_to_pages"])
-                if "print_area" in page_setup:
-                    ws.print_area(page_setup["print_area"])
-                for index, width in enumerate(sheet["widths"]):
-                    ws.set_column(index, index, width)
-                for column, width in sheet["number_widths"].items():
-                    ws.set_column(column - 1, column - 1, width)
-                for row, height in sheet["heights"].items():
-                    ws.set_row(row - 1, height)
-                if sheet["freeze"]:
-                    row, col = sheet["freeze"]
-                    ws.freeze_panes(row - 1, col - 1)
-                table_headers = {}
-                for table in sheet["tables"]:
-                    row, first, _, last = table["bounds"]
-                    for column in range(first, last + 1):
-                        table_headers[row, column] = None
-                for (r, c), (value, formula, style) in sheet["cells"].items():
-                    style = dict(style)
-                    in_table_header = (r, c) in table_headers
-                    if (in_table_header or (sheet["header"] and r == 1)) and (
-                        "fill" in style and "font_color" not in style
-                    ):
-                        # A native table may supply white text even on an explicit pale fill.
-                        light = _luminance(style["fill"][1:]) + 0.05
-                        style["font_color"] = (
-                            "#000000" if light / 0.05 >= 1.05 / light else "#FFFFFF"
-                        )
-                    if sheet["header"] and r == 1 and not in_table_header:
-                        style = {"bold": True, "fill": "#183153", "font_color": "#FFFFFF", **style}
-                    # A title or header next to another cell or at a print boundary cannot
-                    # rely on overflowing into the next column. Let the reader fit its row.
-                    last = sheet["merges"].get((r, c), c)
-                    width = sum(_column_pixels(sheet, col) for col in range(c, last + 1))
-                    font_size = style.get("font_size", 11)
-                    if (
-                        isinstance(value, str)
-                        and not formula
-                        and (style.get("bold") or in_table_header or last > c)
-                        and "wrap" not in style
-                        and max(
-                            (cell_autofit_width(line) for line in value.splitlines()), default=0
-                        )
-                        * font_size
-                        / 11
-                        + (FILTER_BUTTON_PIXELS if in_table_header else 0)
-                        > width
-                    ):
-                        style["wrap"] = True
-                    mapped = {
-                        {
-                            "fill": "bg_color",
-                            "number_format": "num_format",
-                            "wrap": "text_wrap",
-                        }.get(k, k): v
-                        for k, v in style.items()
-                    }
-                    fmt = book.add_format(mapped) if mapped else None
-                    if last > c:
-                        # Write the actual anchor below with its original literal/formula type.
-                        ws.merge_range(r - 1, c - 1, r - 1, last - 1, "", fmt)
-                    if in_table_header:
-                        # add_table rewrites these cells. Give it the intended alignment
-                        # and explicit format while letting Excel supply the table theme.
-                        table_headers[r, c] = fmt
-                    if formula:
-                        # Empty cache avoids presenting XlsxWriter's default zero as a result.
-                        ws.write_formula(r - 1, c - 1, value, fmt, "")
-                    elif isinstance(value, str):
-                        ws.write_string(r - 1, c - 1, value, fmt)
-                    elif value is None:
-                        ws.write_blank(r - 1, c - 1, None, fmt)
-                    else:
-                        ws.write(r - 1, c - 1, value, fmt)
-                for entry in sheet["charts"]:
-                    _write_chart(book, ws, sheet, entry)
-                if "print" in sheet:
-                    if sheet["print"]["orientation"] == "landscape":
-                        ws.set_landscape()
-                    ws.set_print_scale(sheet["print"]["scale"])
-                    if sheet["print"]["breaks"]:
-                        ws.set_h_pagebreaks(sheet["print"]["breaks"])
-                for table in sheet["tables"]:
-                    r1, c1, r2, c2 = table["bounds"]
-                    ws.add_table(
-                        r1 - 1,
-                        c1 - 1,
-                        r2 - 1,
-                        c2 - 1,
-                        {
-                            "name": table["name"],
-                            "style": table["style"],
-                            "columns": [
-                                {"header": h, "header_format": table_headers[r1, column]}
-                                for column, h in enumerate(table["headers"], c1)
-                            ],
-                        },
-                    )
-    return {**inspect(output), "status": "created"}
+                ws.set_print_scale(sheet["print"]["scale"])
+                if sheet["print"]["breaks"]:
+                    ws.set_h_pagebreaks(sheet["print"]["breaks"])
+            if heading := _heading_rows(sheet):
+                ws.repeat_rows(heading[0] - 1, heading[1] - 1)
+            for table in sheet["tables"]:
+                r1, c1, r2, c2 = table["bounds"]
+                ws.add_table(
+                    r1 - 1,
+                    c1 - 1,
+                    r2 - 1,
+                    c2 - 1,
+                    {
+                        "style": table["style"],
+                        "columns": [
+                            {"header": h, "header_format": table_headers[r1, column]}
+                            for column, h in enumerate(table["headers"], c1)
+                        ],
+                    },
+                )
+                # Set here: the library takes fewer names than Excel does, and leaves out the
+                # whole table over one it doesn't take.
+                ws.tables[-1]["name"] = table["name"]
+
+
+def _write_charts(sheets: list[dict], stream) -> None:
+    """The sheets' charts, with the bare values of the cells around them."""
+    import xlsxwriter
+
+    with xlsxwriter.Workbook(stream, _WRITER) as book:
+        written = [book.add_worksheet(sheet["name"]) for sheet in sheets]
+        for ws, sheet in zip(written, sheets, strict=True):
+            for (row, column), (value, _, _) in sheet["cells"].items():
+                if value is not None:
+                    ws.write(row - 1, column - 1, value)
+            for entry in sheet["charts"]:
+                _write_chart(book, ws, sheet, entry)
 
 
 def _literal_text(chart) -> None:
@@ -1271,6 +1587,19 @@ def _literal_text(chart) -> None:
     chart._process_names = lambda name, formula: (
         (name, formula) if isinstance(name, str) else resolve(name, formula)
     )
+
+
+def _only_percentages(plot) -> None:
+    """Say what the labels leave out too: some programs show whatever isn't mentioned."""
+    write = plot._write_show_percent
+
+    def written() -> None:
+        for name in ("LegendKey", "Val", "CatName", "SerName"):
+            plot._xml_empty_tag(f"c:show{name}", [("val", 0)])
+        write()
+        plot._xml_empty_tag("c:showBubbleSize", [("val", 0)])
+
+    plot._write_show_percent = written
 
 
 def _write_chart(book, ws, sheet: dict, entry: dict) -> None:
@@ -1319,6 +1648,7 @@ def _write_chart(book, ws, sheet: dict, entry: dict) -> None:
             options["marker"] = {"type": "circle", "size": 7}
         elif chart.chart == "pie":
             options["data_labels"] = {"percentage": True}
+            _only_percentages(plot)
         plot.add_series(options)
     plot.set_title({"name": chart.title} if chart.title else {"none": True})
     plot.set_legend({"position": "bottom"} if chart.legend else {"none": True})
@@ -1340,8 +1670,10 @@ def _write_chart(book, ws, sheet: dict, entry: dict) -> None:
 
 
 def _snapshot(source: Path) -> bytes:
-    if source.suffix.lower() != ".xlsx":
-        raise ValueError("Only .xlsx workbooks are supported; macro-enabled files are unsupported")
+    from . import office_format
+
+    if office_format(source) != "xlsx":
+        raise ValueError("Only .xlsx and .xlsm workbooks are supported")
     if source.stat().st_size > MAX_ZIP_BYTES:
         raise ValueError("Workbook exceeds compressed size limit")
     return source.read_bytes()
@@ -1385,10 +1717,7 @@ def _package(data: bytes, *, preservation_profile: bool = False) -> list[str]:
                     raise ValueError("Encrypted workbook parts are unsupported")
                 name = info.filename
                 if re.fullmatch(r"xl/charts/chart[0-9]+\.xml", name):
-                    blockers.add(
-                        "Charts are not kept by cell edits; create the workbook again with the "
-                        "changed values"
-                    )
+                    blockers.add("Unsupported by a full rewrite: charts")
                 if not _PARTS.fullmatch(name):
                     blockers.add(f"Unsupported package part: {name}")
                 if not name.endswith((".xml", ".rels")):
@@ -1425,7 +1754,7 @@ def _package(data: bytes, *, preservation_profile: bool = False) -> list[str]:
                         "macroenabled" in str(e.attrib).lower() or "vba" in str(e.attrib).lower()
                         for e in root
                     ):
-                        blockers.add("Macro-enabled content is unsupported")
+                        blockers.add("Unsupported by a full rewrite: macros")
                 sheet = bool(re.fullmatch(r"xl/worksheets/sheet[0-9]+\.xml", name))
                 positions = {}
                 extent_row = extent_col = row_number = column_number = 0
@@ -1445,7 +1774,7 @@ def _package(data: bytes, *, preservation_profile: bool = False) -> list[str]:
                         blockers.add("External relationships are unsupported")
                     if tag == "definedName" and not _is_local_print_area(element, root):
                         blockers.add(
-                            "Defined names other than local print areas are unsupported for editing"
+                            "Defined names other than local print areas and titles are unsupported for editing"
                         )
                     if tag == "r" and name == "xl/sharedStrings.xml":
                         blockers.add("Rich cell text is unsupported for editing")
@@ -1894,7 +2223,7 @@ def _evidence_cell(cell) -> dict:
     return entry
 
 
-def saved_values(path, locations):
+def saved_values(path, locations, *, without_new_sheets: bool = False):
     """Read selected cells from checked XLSX bytes without trusting worksheet dimension hints."""
     from openpyxl import load_workbook
 
@@ -1903,6 +2232,8 @@ def saved_values(path, locations):
         values = {}
         for name, wanted in locations.items():
             if name not in book.sheetnames:
+                if without_new_sheets:
+                    continue
                 raise ValueError("Checked cell must name an existing worksheet exactly")
             rows, columns = zip(*(_position(ref) for ref in wanted), strict=True)
             for row in book[name].iter_rows(
@@ -1924,7 +2255,8 @@ def formula_changes(source: Path, output: Path, calculation: dict) -> dict:
     for record in calculation["results"]:
         locations.setdefault(record["sheet"], set()).add(record["cell"])
 
-    before, after = saved_values(source, locations), saved_values(output, locations)
+    before = saved_values(source, locations, without_new_sheets=True)
+    after = saved_values(output, locations)
     examples = []
     changed = missing = 0
     for key, current in after.items():
@@ -1974,17 +2306,11 @@ def formula_changes(source: Path, output: Path, calculation: dict) -> dict:
 def _edit_layout(ws, change: dict) -> None:
     from openpyxl.worksheet.cell_range import CellRange
     from openpyxl.worksheet.print_settings import PrintArea
-    from openpyxl.worksheet.properties import PageSetupProperties
 
     merges = _heading_ranges(change.get("merge_ranges", []))
     heights = _row_heights(change.get("row_heights", {}), ws.max_row)
-    setup = _page_setup(change.get("page_setup", {}), allow_print_area=False)
-    if "page_setup" in change and not setup:
-        raise ValueError("page_setup must have at least one field")
-    if not merges and not heights and not setup and "extend_print_area" not in change:
-        raise ValueError(
-            "A layout change requires a merge, row height, print setup or print area extension"
-        )
+    if not merges and not heights and "extend_print_area" not in change:
+        raise ValueError("A layout change requires a merge, row height or print area extension")
     tables = [CellRange(table.ref) for table in ws.tables.values()]
     for (row, first), last in merges.items():
         if row * last > MAX_CELLS or ws.cell(row, first).value is None:
@@ -1996,10 +2322,10 @@ def _edit_layout(ws, change: dict) -> None:
             raise ValueError("A merge cannot overlap a table or an existing merge")
         for column in range(first + 1, last + 1):
             cell = ws.cell(row, column)
-            if cell.value is not None or cell.has_style or cell.comment or cell.hyperlink:
+            if cell.value is not None or cell.comment or cell.hyperlink:
                 raise SpreadsheetAuthoringError(
                     "spreadsheet_merge_occupied",
-                    "A merge cannot cover an existing value, style, link or comment",
+                    "A merge cannot cover an existing value, link or comment",
                 )
         ws.merge_cells(span.coord)
     for row, height in heights.items():
@@ -2013,13 +2339,6 @@ def _edit_layout(ws, change: dict) -> None:
         if len(old) != 1 or not next(iter(old)).issubset(CellRange(ref)):
             raise ValueError("The extended print area must include the whole original area")
         ws.print_area = ref
-    if "orientation" in setup:
-        ws.page_setup.orientation = setup["orientation"]
-    if "fit_to_pages" in setup:
-        if ws.sheet_properties.pageSetUpPr is None:
-            ws.sheet_properties.pageSetUpPr = PageSetupProperties()
-        ws.sheet_properties.pageSetUpPr.fitToPage = True
-        ws.page_setup.fitToWidth, ws.page_setup.fitToHeight = setup["fit_to_pages"]
 
 
 def epoch(from_1904: bool):
@@ -2050,11 +2369,61 @@ def cell_change(change, names: Collection[str] = ()) -> tuple[object, bool, dict
 
 def written_cells(changes: list) -> list[tuple[str, str]]:
     """The (sheet, cell) pairs that checked changes gave a value or a formula."""
+    new, others, _ = workbook_additions.split(changes)
     return [
+        (sheet["name"], _cell_name(row, column))
+        for sheet in new
+        for row, cells in enumerate(sheet.get("rows", ()), 1)
+        for column in range(1, len(cells) + 1)
+    ] + [
         (change["sheet"], change["cell"])
-        for change in cell_ranges.expand(changes, _position, MAX_CELLS)
+        for change in cell_ranges.expand(others, _position, MAX_CELLS)
         if "cell" in change and ("value" in change or "formula" in change)
     ]
+
+
+def formulas_kept_as_text(sheets: list, changes: list = ()) -> str | None:
+    """Says which texts written by a checked request read like formulas, and what to do.
+
+    A text is kept as it is given, so "=SUM(B2:B9)" shows those characters and no sum. That can
+    be meant, in a list of formulas for example; more often a formula was.
+    """
+    new, others, _ = workbook_additions.split(changes)
+    written = [
+        (sheet["name"], _cell_name(row, column), value)
+        for sheet in [*sheets, *new]
+        for row, cells in enumerate(sheet.get("rows", ()), 1)
+        for column, value in enumerate(cells, 1)
+    ]
+    written += [
+        (sheet["name"], cell, value)
+        for sheet in [*sheets, *new]
+        for cell, value in sheet.get("cells", {}).items()
+    ]
+    written += [
+        (change["sheet"], change["cell"], change["value"])
+        for change in cell_ranges.expand(others, _position, MAX_CELLS)
+        if "cell" in change and "value" in change
+    ]
+    found = []
+    for sheet, cell, value in written:
+        text = value.get("value") if isinstance(value, dict) else value
+        if not isinstance(text, str) or not text.startswith("="):
+            continue
+        try:
+            _formula(text)
+        except UnsupportedFormula:
+            pass
+        except ValueError:
+            continue
+        found.append(f"{sheet}!{cell} {text[:80]}")
+    if not found:
+        return None
+    return (
+        f"{len(found)} of the texts written here read like formulas, but they are plain text: the "
+        "sheet shows the characters and no result. For a formula write "
+        '{"formula": "=..."} in place of the text, also inside rows. ' + "; ".join(found[:5]) + "."
+    )
 
 
 def _feature(blocker: str) -> str | None:
@@ -2065,9 +2434,7 @@ def _feature(blocker: str) -> str | None:
     return None if "/" in name else name
 
 
-def _edit_in_place(
-    source: Path, data: bytes, expected: str, changes: list, output: Path, blockers: list
-) -> dict:
+def _edit_in_place(data: bytes, changes: list, blockers: list) -> tuple[bytes, dict]:
     """Change only the cells of a workbook that a resave through openpyxl would damage."""
     changes_by_cell = cell_ranges.expand(changes, _position, MAX_CELLS)
     refused = sorted(
@@ -2087,17 +2454,8 @@ def _edit_in_place(
             f"themselves. It has: {', '.join(features) or 'features of its own program'}."
         )
     result, evidence = cell_editing.edit(data, changes_by_cell, sys.modules[__name__])
-    _package(result)
-    if hashlib.sha256(_snapshot(source)).hexdigest() != expected:
-        raise ValueError("Source is stale: changed during edit")
-    with output.open("xb") as stream:
-        stream.write(result)
-    return {
-        **inspect(output),
-        "status": "edited",
+    return result, {
         "edit_profile": cell_editing.PROFILE,
-        "original_sha256": expected,
-        "changes_applied": len(changes),
         "formula_count": evidence["formula_count"],
         "results_kept": evidence["results_kept"],
         "added_cells": evidence["added_cells"],
@@ -2106,15 +2464,13 @@ def _edit_in_place(
             for key in ("extended_tables", "rows_outside_tables")
             if evidence[key]
         },
-        "revision_evidence": {"source_sha256": expected, "cell_edits": evidence["cell_edits"]},
+        "cell_edits": evidence["cell_edits"],
     }
 
 
 def _extend_tables(book, before: dict) -> tuple[list[dict], list[dict]]:
     """Take rows written directly below a table into it, as the in-place edit does. The second
     list names rows of totals that stay outside."""
-    from openpyxl.utils import get_column_letter
-
     extended, left_out = [], []
     for ws in book.worksheets:
         merged = cell_editing.Areas(area.bounds for area in ws.merged_cells.ranges)
@@ -2144,7 +2500,7 @@ def _extend_tables(book, before: dict) -> tuple[list[dict], list[dict]]:
                 left_out.append(cell_ranges.outside(ws.title, table.name, last + 1))
             if last > bottom:
                 first = table.ref.partition(":")[0]
-                table.ref = f"{first}:{get_column_letter(right)}{last}"
+                table.ref = f"{first}:{_cell_name(last, right)}"
                 if table.autoFilter:
                     table.autoFilter.ref = table.ref
                 extended.append({"sheet": ws.title, "table": table.name, "range": table.ref})
@@ -2152,9 +2508,6 @@ def _extend_tables(book, before: dict) -> tuple[list[dict], list[dict]]:
 
 
 def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
-    from openpyxl.cell.cell import MergedCell
-    from openpyxl.workbook.properties import CalcProperties
-
     _object(spec, {"expected_source_sha256", "changes", "profile"}, "edit")
     if "profile" in spec and spec["profile"] != "preserve_package_cells":
         raise ValueError("Unknown XLSX edit profile")
@@ -2170,20 +2523,55 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
         from . import preserved_cells
 
         return preserved_cells.edit(source, data, expected, spec.get("changes"), output)
-    blockers = _package(data)
+    _package(data)
     changes = spec.get("changes")
     if not isinstance(changes, list) or not 1 <= len(changes) <= MAX_CELLS:
         raise ValueError("changes must be a nonempty bounded list")
+    # A new sheet comes first, so that the other changes can use it; a chart comes last, so
+    # that it can show what they wrote.
+    new, others, extra = workbook_additions.split(changes)
+    this = sys.modules[__name__]
+    result = workbook_additions.add_sheets(data, new, this) if new else data
+    result, details = _edit_cells(result, others)
+    if extra:
+        unset = [
+            sheet["name"]
+            for sheet in new
+            if not sheet.get("page_setup", {}).keys() & {"orientation", "fit_to_pages"}
+        ]
+        result = workbook_additions.change_sheets(result, extra, this, unset=unset)
+    _package(result)
+    if hashlib.sha256(_snapshot(source)).hexdigest() != expected:
+        raise ValueError("Source is stale: changed during edit")
+    with output.open("xb") as stream:
+        stream.write(result)
+    evidence = {"source_sha256": expected, "cell_edits": details.pop("cell_edits")}
+    return {
+        **inspect(output),
+        "status": "edited",
+        "original_sha256": expected,
+        "changes_applied": len(changes),
+        **details,
+        "revision_evidence": evidence,
+    }
+
+
+def _edit_cells(data: bytes, changes: list) -> tuple[bytes, dict]:
+    """The workbook with its cells and layout changed, and what is worth saying about it."""
+    from openpyxl.cell.cell import MergedCell
+    from openpyxl.workbook.properties import CalcProperties
+
+    blockers = _package(data)
     looks = {"sheet", "cell", "range", "format", "format_like"}
     only_looks = all(isinstance(change, dict) and set(change) <= looks for change in changes)
     if blockers or only_looks:
         # A change of look keeps every result, which saving through openpyxl would drop.
-        return _edit_in_place(source, data, expected, changes, output, blockers)
+        return _edit_in_place(data, changes, blockers)
     book, notes = _load(data)
     try:
         if notes:
-            return _edit_in_place(source, data, expected, changes, output, notes)
-        names = {s.casefold() for s in book.sheetnames}
+            return _edit_in_place(data, changes, notes)
+        names = book.sheetnames
         normalized, touched = [], set()
         layouts = {}
         extended_tables = set()
@@ -2193,7 +2581,6 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
                 "merge_ranges",
                 "row_heights",
                 "extend_print_area",
-                "page_setup",
             }.intersection(change):
                 _object(
                     change,
@@ -2202,7 +2589,6 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
                         "merge_ranges",
                         "row_heights",
                         "extend_print_area",
-                        "page_setup",
                     },
                     "sheet layout change",
                 )
@@ -2245,23 +2631,35 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
             value, formula, style = cell_change(change)
             sheet, ref = change.get("sheet"), change.get("cell")
             if not isinstance(sheet, str) or sheet not in book.sheetnames:
-                raise ValueError("Change must name an existing worksheet exactly")
+                raise ValueError(cell_editing.unknown_sheet(sheet, book.sheetnames))
             if (sheet, ref) in touched:
-                raise ValueError("Specify each changed cell once")
+                raise ValueError(cell_editing.two_contents(sheet, ref))
             touched.add((sheet, ref))
             style_only = "value" not in change and "formula" not in change
             if formula:
-                _formula_sheets(value, names)
+                value = _formula_sheets(value, names)
             ws = book[sheet]
             cell = ws[ref]
             if isinstance(cell, MergedCell):
                 raise ValueError("Cannot change a merged cell except its top-left cell")
             for table in ws.tables.values():
                 r1, c1, r2, c2 = _range(table.ref)
-                if not style_only and r1 == cell.row and c1 <= cell.column <= c2:
-                    raise ValueError(
-                        "Editing table header cells is unsupported; keep table metadata consistent"
+                if (
+                    not style_only
+                    and table.headerRowCount != 0
+                    and r1 == cell.row
+                    and c1 <= cell.column <= c2
+                ):
+                    titled = table.tableColumns[cell.column - c1]
+                    others = [item.name for item in table.tableColumns if item is not titled]
+                    formulas = (
+                        other.value
+                        for page in book.worksheets
+                        for row in page.iter_rows()
+                        for other in row
+                        if other.data_type == "f" and isinstance(other.value, str)
                     )
+                    titled.name = cell_ranges.column_title(value, others, titled.name, formulas)
             if "format_like" in change:
                 cell_ranges.copy_look(cell, change["format_like"], extents[sheet])
             new_look = "number_format" in style or "format_like" in change
@@ -2310,29 +2708,17 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
         if total_text > MAX_TEXT:
             raise ValueError("Edited workbook exceeds total text limit")
         book.calculation = CalcProperties(calcMode="auto", fullCalcOnLoad=True, forceFullCalc=True)
-        # A source changed during validation is also stale. The loaded bytes remain
-        # isolated from the original, and no original file is ever opened for writes.
-        if hashlib.sha256(_snapshot(source)).hexdigest() != expected:
-            raise ValueError("Source is stale: changed during edit")
-        with output.open("xb") as stream:
-            book.save(stream)
+        stream = io.BytesIO()
+        book.save(stream)
     finally:
         book.close()
-    result = inspect(output)
-    return {
-        **result,
-        "status": "edited",
-        "original_sha256": expected,
-        "changes_applied": len(changes),
+    return stream.getvalue(), {
         **({"extended_tables": grown} if grown else {}),
         **({"rows_outside_tables": left_out} if left_out else {}),
         "added_cells": [place for place, value in before.items() if value is None],
-        "revision_evidence": {
-            "source_sha256": expected,
-            "cell_edits": {
-                "changed": changed,
-                "examples": examples,
-                "examples_truncated": changed > len(examples),
-            },
+        "cell_edits": {
+            "changed": changed,
+            "examples": examples,
+            "examples_truncated": changed > len(examples),
         },
     }

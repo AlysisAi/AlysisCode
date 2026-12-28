@@ -33,7 +33,7 @@ SCHEMA = {
             "For a substantial answer, deliver a finished, independently useful section as soon as "
             "its facts are established, while you continue composing the rest. Call this tool "
             "alone. Start at number 1. Each section is checked before the person sees it. "
-            "Write in the person's language. Never send plans, status, drafts, reasoning, "
+            "Write in the language you reply in. Never send plans, status, drafts, reasoning, "
             "unsupported claims or repeated text. After the sections, answer with only the "
             "remaining conclusion. Set ready_to_finish false only when more tool work is necessary. "
             "For a short answer just reply normally."

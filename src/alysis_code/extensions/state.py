@@ -14,7 +14,7 @@ def _load_json_object(path: Path) -> dict[str, Any] | None:
         return None
 
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
     except json.JSONDecodeError as e:
         raise RuntimeError(f"Invalid JSON in {path}") from e
     except OSError as e:

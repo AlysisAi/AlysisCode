@@ -39,7 +39,11 @@ from ..internal_artifacts import (
 from ..model_router import ROLE_CODING, resolve_model_for_role
 from ..run_outcome import task_outcome_fields
 from ..runtime_kind import RuntimeKind
-from ..safety.subagent_report import sanitize_subagent_report, subagent_report_evidence_text
+from ..safety.subagent_report import (
+    REPORT_TRUST,
+    sanitize_subagent_report,
+    subagent_report_evidence_text,
+)
 from ..session_store import SessionStore, read_session_events
 from ..step_budget import StepBudgetRequest, resolve_step_budget
 from ..subagent_labels import subagent_task_label
@@ -714,6 +718,16 @@ _SUBAGENT_PARENT_RESULT_KEYS = frozenset(
     }
 )
 
+
+def _carries_helper_text(result: dict[str, Any]) -> bool:
+    """Whether a parent-visible result holds text the helper wrote."""
+
+    if any(str(result.get(key) or "").strip() for key in ("result", "final_text")):
+        return True
+    partial = result.get("partial_report")
+    return isinstance(partial, dict) and bool(str(partial.get("excerpt") or "").strip())
+
+
 _SUBAGENT_WAIT_PARENT_ENVELOPE_KEYS = frozenset(
     {
         "results",
@@ -744,11 +758,14 @@ def _project_single_subagent_parent_result(result: dict[str, Any]) -> dict[str, 
     being copied into the parent prompt.
     """
 
-    return {
+    projected = {
         key: copy.deepcopy(value)
         for key, value in result.items()
         if key in _SUBAGENT_PARENT_RESULT_KEYS
     }
+    if _carries_helper_text(projected):
+        projected["report_trust"] = REPORT_TRUST
+    return projected
 
 
 def project_subagent_parent_result(

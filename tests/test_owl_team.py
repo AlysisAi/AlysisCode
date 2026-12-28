@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from contextlib import closing
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -16,7 +17,9 @@ from alysis_code.agent.owl_team import (
     CREATE,
     LIST,
     TEAM_ACTIONS,
+    missing_recipients,
     owl_target,
+    refresh_recipients,
     scope_team_tools,
     team_guidance,
     team_receipt,
@@ -313,9 +316,9 @@ def test_direct_named_handoffs_require_their_own_receipt(workspace, monkeypatch,
         ToolCall("named", action, new_owl if action == CREATE else BRIEF),
     ]
     if case == "remembered":
-        # A previous creation can leave a valid-looking id in the history. The
-        # handoff must wait until the current recipient can be shown by name.
-        calls.insert(0, ToolCall("remembered", ASSIGN, BRIEF))
+        # A previous turn leaves an id in the history. The host looks up who it is now, so that
+        # the card can name them, and the model isn't sent back for a list.
+        calls = [ToolCall("remembered", ASSIGN, BRIEF)]
     if case in {"renamed", "unresolved"}:
         stale = ToolCall("previous", ASSIGN, {**BRIEF, "bot_ids": ["old-id"]})
         calls.insert(1, stale)
@@ -323,6 +326,7 @@ def test_direct_named_handoffs_require_their_own_receipt(workspace, monkeypatch,
             calls.insert(2, ToolCall("refreshed", LIST, {}))
         else:
             calls[2] = ToolCall("still-missing", ASSIGN, stale.arguments)
+            calls.append(ToolCall("missing-again", ASSIGN, stale.arguments))
     if mixed:
         calls.append(
             ToolCall(
@@ -346,6 +350,11 @@ def test_direct_named_handoffs_require_their_own_receipt(workspace, monkeypatch,
                 return LLMResponse(content="", tool_calls=[calls[len(foreground) - 1]], raw={})
             return LLMResponse(content=expected, tool_calls=[], raw={})
 
+    known = []
+    know_owls = OwlTurnStream.know_owls
+    monkeypatch.setattr(
+        OwlTurnStream, "know_owls", lambda self, rows: known.append(rows) or know_owls(self, rows)
+    )
     model = Model("Η διαφορά είναι 5 €.")
     with closing(_Engine(workspace, monkeypatch, model)) as host:
         setup = host.setup("")
@@ -395,6 +404,8 @@ def test_direct_named_handoffs_require_their_own_receipt(workspace, monkeypatch,
             assert events[-1]["type"] == "turn.blocked"
             return
         assert len(foreground) == len(calls) + 1
+        # The card's names: only a list of this turn can tell who an id belongs to.
+        assert known[-1] == ([] if action == CREATE else [PEER])
         answers = [event["text"] for event in events if event["type"] == "message.delta"]
         assert private_ack not in answers
         if case == "unconfirmed":
@@ -409,8 +420,51 @@ def test_direct_named_handoffs_require_their_own_receipt(workspace, monkeypatch,
             assert events[-1]["type"] == "turn.done"
             assert events[-1]["outcome"] == ("done" if action == CREATE else "waiting")
             proof = [item["kind"] for item in events[-1]["proof"]]
-            reads = ["observedRead"] * (2 if case == "renamed" else 1)
+            reads = ["observedRead"] * {"renamed": 2, "remembered": 0}.get(case, 1)
             assert proof == reads + ["verification"] + (["verification"] if mixed else [])
+
+
+@pytest.mark.parametrize("misses", [1, 2])
+def test_work_nobody_named_an_owl_for_is_done_after_a_recipient_that_does_not_exist(
+    workspace, monkeypatch, misses
+):
+    """A model that takes another owl for its own background task does the work instead."""
+    seen = []
+
+    class Model(_Model):
+        def chat(self, *, messages, **kwargs):
+            names = {t["function"]["name"] for t in kwargs["tools"] or () if "function" in t}
+            if "start_owl_worker" not in names:
+                return super().chat(messages=messages, **kwargs)
+            seen.append(str(messages))
+            if len(seen) <= misses:
+                call = ToolCall(f"miss-{len(seen)}", ASSIGN, {**BRIEF, "bot_ids": ["worker"]})
+                return LLMResponse(content="", tool_calls=[call], raw={})
+            return LLMResponse(content="Στα 20 € η διαφορά είναι 5 €.", tool_calls=[], raw={})
+
+    with closing(_Engine(workspace, monkeypatch, Model(""))) as host:
+        setup = host.setup("")
+        setup["_meta"]["alysis"].update(
+            owlTurnEvents=True, owlProfile={"owlId": "juniper", "name": "Juniper"}
+        )
+        sid = host.call("session/new", setup)["sessionId"]
+        sent = []
+        assign = _tool(ASSIGN, {"kind": "owlAssigned", "id": PEER["id"], "ids": [PEER["id"]]})
+        run = assign.run
+        assign = replace(assign, run=lambda args: sent.append(args) or run(args))
+        host.agent._bridge._sessions[sid].agent_session.tools.update(
+            {LIST: _tool(LIST, {"kind": "owlList", "owls": [PEER]}), ASSIGN: assign}
+        )
+        prompt = _owl_prompt(sid, "own", "Βρες στο παρασκήνιο τη διαφορά 15 € και 20 €.")
+        prompt["_meta"]["alysis"]["personRequest"] = {"owlHostActions": ["agents"]}
+        host.call("session/prompt", prompt)
+        events = _owl_events(host, sid)
+    assert "start background work with start_owl_worker" in seen[-1]
+    assert events[-1]["type"] == "turn.done"
+    assert [e["text"] for e in events if e["type"] == "message.delta"] == [
+        "Στα 20 € η διαφορά είναι 5 €."
+    ]
+    assert not sent
 
 
 def test_private_task_acknowledgement_cannot_replace_the_named_handoff():
@@ -463,3 +517,16 @@ def test_a_later_handoff_clears_only_a_known_non_dispatch(uncertain):
     turn.answer_chunk("Η Νύχτα έλαβε την ανάθεση.")
     turn.finish("completed", {})
     assert events[-1]["type"] == ("turn.blocked" if uncertain else "turn.done")
+
+
+def test_a_list_of_owls_that_cannot_be_read_leaves_the_names_as_they_were():
+    names = {"peer-72": "Νύχτα"}
+
+    def unreachable(_):
+        raise ConnectionError("host closed")
+
+    refresh_recipients(replace(_tool(LIST), run=unreachable), names, None)
+    refresh_recipients(_tool(LIST), names, None)
+    assert names == {"peer-72": "Νύχτα"}
+    refresh_recipients(_tool(LIST, {"kind": "owlList", "owls": []}), names, None)
+    assert missing_recipients(BRIEF, names)

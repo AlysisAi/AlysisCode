@@ -12,6 +12,8 @@ import psutil
 import pytest
 
 from alysis_code import durable_service_manager as dsm
+from alysis_code.agent.acceptance_contract import durable_service_problem
+from alysis_code.patient_wait import PatientLimit, WorkDone
 from alysis_code.sandbox_settings import ShellSandboxSettings
 
 
@@ -243,3 +245,153 @@ def test_macos_listener_table_preserves_owner_and_wildcard_family(owner_header, 
 def test_macos_listener_table_rejects_missing_or_unparseable_ownership(output):
     with pytest.raises(ValueError):
         dsm._parse_macos_tcp_listeners(output)
+
+
+@pytest.fixture
+def without_listener_table(monkeypatch):
+    """A Mac whose netstat ends well and says nothing, as for a program without a developer's
+    signature. Other systems ask their processes the same way here."""
+    run = subprocess.run
+
+    def silent(args, **kwargs):
+        if args[0] != "/usr/sbin/netstat":
+            return run(args, **kwargs)
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(dsm.subprocess, "run", silent)
+    if sys.platform != "darwin":
+        monkeypatch.setattr(
+            dsm.psutil, "net_connections", lambda **_: dsm._macos_tcp_listeners(10.0)
+        )
+        # Linux keeps some processes from their own user, macOS doesn't.
+        here = psutil.Process()
+        monkeypatch.setattr(
+            dsm.psutil, "process_iter", lambda: iter([here, *here.children(recursive=True)])
+        )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no user ids")
+def test_a_preview_starts_where_macos_gives_no_listener_table(manager, without_listener_table):
+    readiness = preview(manager).payload["readiness"]
+    assert readiness["status"] == "ready"
+    assert readiness["endpoint_owned"] is True
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no user ids")
+@pytest.mark.parametrize("host", ["127.0.0.1", "0.0.0.0"])
+def test_without_a_listener_table_another_programs_listener_is_still_seen(
+    sleeper, without_listener_table, host
+):
+    metadata = {"pid": sleeper.pid, "pid_start_token": dsm._pid_start_token(sleeper.pid)}
+    with socket.socket() as unrelated:
+        unrelated.bind((host, 0))
+        unrelated.listen(16)
+        outcome = dsm._endpoint_ownership(
+            metadata, peer=("127.0.0.1", unrelated.getsockname()[1]), timeout_s=10
+        )
+    assert outcome["endpoint_owned"] is False
+    assert outcome["detail"] == "endpoint is occupied by an unrelated or unidentifiable listener"
+
+
+def _process(pid, *, user, address=None):
+    def net_connections(kind):
+        if address is None:
+            raise psutil.AccessDenied(pid)
+        return [
+            SimpleNamespace(status=psutil.CONN_LISTEN, laddr=(address, 8080)),
+            SimpleNamespace(status=psutil.CONN_ESTABLISHED, laddr=(address, 8081)),
+            SimpleNamespace(status=psutil.CONN_LISTEN, laddr=()),
+        ]
+
+    return SimpleNamespace(
+        pid=pid,
+        net_connections=net_connections,
+        uids=lambda: SimpleNamespace(real=501, effective=user),
+    )
+
+
+def test_a_process_of_this_user_that_cannot_be_read_leaves_ownership_open(monkeypatch):
+    monkeypatch.setattr(dsm.os, "geteuid", lambda: 501, raising=False)
+    # Another user's process, and one started by this user that runs as root.
+    processes = [_process(1, user=0), _process(2, user=502), _process(3, user=501, address="::")]
+    monkeypatch.setattr(dsm.psutil, "process_iter", lambda: iter(processes))
+    rows = dsm._own_processes_tcp_listeners(5)
+    assert [(row.laddr.ip, row.laddr.port, row.pid) for row in rows] == [
+        ("0.0.0.0", 8080, 3),
+        ("::", 8080, 3),
+    ]
+    processes.append(_process(4, user=501))
+    with pytest.raises(psutil.AccessDenied):
+        dsm._own_processes_tcp_listeners(5)
+    with pytest.raises(subprocess.TimeoutExpired):
+        dsm._own_processes_tcp_listeners(0)
+
+
+@pytest.fixture
+def slow_preview(monkeypatch):
+    """Previews whose address can be read only once ``ready`` is set."""
+    monkeypatch.setattr(dsm, "_PREVIEW_START", PatientLimit(quiet_s=0.75, longest_s=60, busy_s=60))
+    read = dsm._read_preview_ready
+    state = SimpleNamespace(ready=False, looks=0)
+
+    def reads(path, **kwargs):
+        if not state.ready:
+            raise OSError("preview readiness file has not been created")
+        return read(path, **kwargs)
+
+    monkeypatch.setattr(dsm, "_read_preview_ready", reads)
+    return state
+
+
+def test_a_preview_that_is_still_starting_is_not_ended(manager, slow_preview, monkeypatch):
+    def working(_pid):
+        slow_preview.looks += 1
+        # Three times as long as a preview may do nothing, and then until it really listens.
+        slow_preview.ready = slow_preview.looks >= 45
+        return WorkDone(cpu_s=0.0, transferred=slow_preview.looks)
+
+    monkeypatch.setattr(dsm, "process_tree_work", working)
+    started = manager.start_preview(cwd=manager.root, access="local")
+    assert started.payload["readiness"]["status"] == "ready"
+
+
+def test_a_preview_that_hangs_while_starting_is_ended(manager, slow_preview, monkeypatch):
+    monkeypatch.setattr(dsm, "process_tree_work", lambda _pid: WorkDone(cpu_s=1.0))
+    started = manager.start_preview(cwd=manager.root, access="local")
+    assert started.payload["failure_category"] == "readiness_failed"
+    assert "made no progress" in started.payload["readiness"]["detail"]
+    assert manager._popens[started.service_id].poll() is not None
+
+
+def test_stop_ends_the_wait_for_a_preview(manager, slow_preview):
+    started = manager.start_preview(cwd=manager.root, access="local", cancel_check=lambda: True)
+    assert "stopped" in started.payload["readiness"]["detail"]
+    assert manager._popens[started.service_id].poll() is not None
+
+
+@pytest.mark.parametrize("slow", ["address", "listeners"])
+def test_a_probe_without_an_answer_does_not_call_a_preview_broken(manager, monkeypatch, slow):
+    started = preview(manager)
+    if slow == "address":
+
+        def no_answer(*_args, **_kwargs):
+            raise TimeoutError("timed out")
+
+        monkeypatch.setattr(dsm.socket, "create_connection", no_answer)
+    else:
+
+        def too_slow(*_args, **_kwargs):
+            raise subprocess.TimeoutExpired("netstat", 2)
+
+        monkeypatch.setattr(dsm.psutil, "net_connections", too_slow)
+        monkeypatch.setattr(dsm, "_macos_tcp_listeners", too_slow)
+    status = manager.status(started.service_id, timeout_s=0)
+    assert status["alive"] and status["readiness"]["status"] == "unknown"
+    assert status["readiness"].get("endpoint_owned") is not True
+    assert status["failure_category"] == "readiness_unknown"
+    assert durable_service_problem(status) is None
+
+    # A preview that is gone is still a fact.
+    manager._popens[started.service_id].kill()
+    manager._popens[started.service_id].wait(timeout=10)
+    assert durable_service_problem(manager.status(started.service_id, timeout_s=0))

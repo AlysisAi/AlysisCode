@@ -2,16 +2,17 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import math
 import os
 import re
 import shlex
+import stat
 import sys
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from io import BufferedRandom
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Self
 from urllib.parse import urlsplit
@@ -26,15 +27,18 @@ from pydantic import (
     model_validator,
 )
 
-from .atomic_io import atomic_write_json, set_aside
+from .atomic_io import atomic_write_json, atomic_write_text, set_aside, system_reason
 from .branding import (
     canonical_user_config_dir,
     canonical_user_data_dir,
     env_get,
 )
 from .config_errors import ConfigError
+from .file_lock import acquire_file_lock, release_file_lock
 from .image_quality import DEFAULT_IMAGE_QUALITY, IMAGE_QUALITIES  # re-exported
 from .llm.provider_defaults import (
+    DEFAULT_LLM_NO_PROGRESS_SECONDS,
+    DEFAULT_LLM_TIMEOUT_SECONDS,
     DEFAULT_PROVIDER_CONCURRENCY_CAPS,
     DEFAULT_PROVIDER_RETRY_BASE_DELAY_SECONDS,
     DEFAULT_PROVIDER_RETRY_MAX_DELAY_SECONDS,
@@ -65,11 +69,6 @@ from .windows_verification_command import (
 if TYPE_CHECKING:
     from .saved_keys import ProtectedKeys
 
-if os.name == "nt":  # pragma: no cover - exercised on Windows
-    import msvcrt
-else:  # pragma: no cover - exercised on POSIX
-    import fcntl
-
 
 @dataclass(frozen=True)
 class ApiKeyResolution:
@@ -89,6 +88,8 @@ _VALID_TOOLBAR_ITEMS: set[str] = {
     "tokens",
     "cost",
 }
+logger = logging.getLogger(__name__)
+
 _DEFAULT_TOOLBAR_ITEMS: tuple[str, ...] = ("mode", "model", "ctx", "subagents")
 DEFAULT_SUBAGENT_TIMEOUT_S: float | None = None
 
@@ -145,8 +146,6 @@ DEFAULT_FEEDBACK_GITHUB_REPO = "AlysisAi/AlysisCode"
 _GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
 _CONFIG_STORE_LOCK = threading.RLock()
 _CONFIG_TRANSACTION_STATE = threading.local()
-
-CLOUD_PROFILE_KEY = "alysis"
 
 ImageQuality = Literal[IMAGE_QUALITIES]  # type: ignore[valid-type]
 
@@ -514,9 +513,9 @@ class AppConfig(BaseModel):
     agent_runtimes: dict[str, AgentRuntimeSettings] = Field(default_factory=dict)
     base_url: str = "https://api.openai.com/v1"
     model: str = ""
-    llm_timeout_s: float = 60.0
+    llm_timeout_s: float = DEFAULT_LLM_TIMEOUT_SECONDS
     llm_stream_no_progress_timeout_s: float = Field(
-        default=240.0,
+        default=DEFAULT_LLM_NO_PROGRESS_SECONDS,
         gt=0,
         allow_inf_nan=False,
     )
@@ -986,26 +985,6 @@ def _config_lock_path(path: Path) -> Path:
     return path.with_name(f"{path.name}.lock")
 
 
-def _acquire_config_file_lock(handle: BufferedRandom) -> None:
-    if os.name == "nt":  # pragma: no cover - exercised on Windows
-        handle.seek(0, os.SEEK_END)
-        if handle.tell() == 0:
-            handle.write(b"\0")
-            handle.flush()
-        handle.seek(0)
-        msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-        return
-    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-
-
-def _release_config_file_lock(handle: BufferedRandom) -> None:
-    if os.name == "nt":  # pragma: no cover - exercised on Windows
-        handle.seek(0)
-        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        return
-    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-
-
 def credentials_path() -> Path:
     return _config_dir() / "credentials.json"
 
@@ -1088,14 +1067,88 @@ def load_config() -> AppConfig:
         return cfg
 
     try:
+        saved = path.stat()
         # Windows editors can save UTF-8 with a byte order mark.
-        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        text = path.read_text(encoding="utf-8-sig")
+        raw = _config_object(text)
     except Exception as e:  # noqa: BLE001 - user-controlled file
-        raise ConfigError(f"Failed to read config: {path}") from e
+        last_good = _last_good_config(path) if isinstance(e, ValueError) else None
+        if last_good is None:
+            if isinstance(e, _NotAnObject):
+                raise ConfigError(f"Invalid config format (expected JSON object): {path}") from None
+            raise ConfigError(f"Failed to read config: {path}") from e
+        _warn_about_damaged_config(path)
+        return _config_from(last_good, path)
 
+    cfg = _config_from(raw, path)
+    _keep_last_good_config(path, text, saved)
+    return cfg
+
+
+class _NotAnObject(ValueError):
+    pass
+
+
+def _config_object(text: str) -> dict[str, Any]:
+    raw = json.loads(text)
     if not isinstance(raw, dict):
-        raise ConfigError(f"Invalid config format (expected JSON object): {path}")
+        raise _NotAnObject
+    return raw
 
+
+def _last_good_config_path(path: Path) -> Path:
+    return path.with_name(f"{path.name}.last-known-good")
+
+
+def _last_good_config(path: Path) -> dict[str, Any] | None:
+    """The settings as they were last read, for a file that nothing can read any more."""
+    try:
+        return _config_object(_last_good_config_path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _keep_last_good_config(path: Path, text: str, saved: os.stat_result) -> None:
+    """A copy of settings that work, renewed only when the file has another time than it."""
+    copy_path = _last_good_config_path(path)
+    try:
+        kept = copy_path.stat()
+        if kept.st_mtime_ns == saved.st_mtime_ns:
+            return
+    except OSError:
+        pass
+    try:
+        atomic_write_text(copy_path, text)
+        os.chmod(copy_path, stat.S_IMODE(saved.st_mode))
+        os.utime(copy_path, ns=(saved.st_mtime_ns, saved.st_mtime_ns))
+    except OSError:
+        # A read-only folder or a full disk: the settings themselves were read.
+        pass
+
+
+_WARNED_ABOUT_DAMAGED: set[Path] = set()
+
+
+def _warn_about_damaged_config(path: Path) -> None:
+    if path in _WARNED_ABOUT_DAMAGED:
+        return
+    _WARNED_ABOUT_DAMAGED.add(path)
+    logger.warning(
+        "The settings file is damaged, so the last settings that worked are used: %s", path
+    )
+
+
+def _set_damaged_config_aside(path: Path) -> None:
+    """Keep a file nothing can read, perhaps an edit with a typo, before a save takes its place."""
+    try:
+        _config_object(path.read_text(encoding="utf-8-sig"))
+    except ValueError:
+        set_aside(path)
+    except OSError:
+        pass
+
+
+def _config_from(raw: dict[str, Any], path: Path) -> AppConfig:
     # Allow unknown keys; stash them so we can round-trip. Map deprecated
     # web_search keys into the legacy auto/off values when older configs
     # are loaded.
@@ -1281,13 +1334,14 @@ def config_snapshot(cfg: AppConfig) -> dict[str, Any]:
 def save_config(cfg: AppConfig) -> None:
     path = config_path()
     try:
+        _set_damaged_config_aside(path)
         atomic_write_json(path, config_snapshot(cfg), ensure_ascii=True)
     except OSError as exc:
         raise _settings_not_writable(path, exc) from exc
 
 
 def _settings_not_writable(path: Path, exc: OSError) -> ConfigError:
-    return ConfigError(f"Could not save settings to {path}: {exc.strerror or exc}.")
+    return ConfigError(f"Could not save settings to {path}: {system_reason(exc) or exc}.")
 
 
 def save_config_changes(
@@ -1378,13 +1432,13 @@ def config_transaction(
             except OSError as exc:
                 raise _settings_not_writable(path, exc) from exc
             with opened as handle:
-                _acquire_config_file_lock(handle)
+                acquire_file_lock(handle)
                 try:
                     cfg = load()
                     yield cfg
                     save(cfg)
                 finally:
-                    _release_config_file_lock(handle)
+                    release_file_lock(handle)
         finally:
             _CONFIG_TRANSACTION_STATE.active = False
 
@@ -2556,7 +2610,7 @@ def resolve_llm_timeout(cfg: AppConfig | None) -> ResolvedLlmTimeout:
     cfg_timeout = _resolve_positive_timeout(getattr(cfg, "llm_timeout_s", None))
     if cfg_timeout is not None:
         return ResolvedLlmTimeout(seconds=cfg_timeout, source="config")
-    return ResolvedLlmTimeout(seconds=60.0, source="runtime_default")
+    return ResolvedLlmTimeout(seconds=DEFAULT_LLM_TIMEOUT_SECONDS, source="runtime_default")
 
 
 def resolve_llm_timeout_s(cfg: AppConfig | None) -> float:
@@ -2632,21 +2686,6 @@ def resolve_run_deadline(
             source="runtime_default",
         )
     return ResolvedRunDeadline(seconds=None, source="absent")
-
-
-def resolve_run_deadline_seconds(
-    cfg: AppConfig | None,
-    *,
-    cli_deadline_seconds: float | None = None,
-    cli_no_deadline: bool = False,
-    default_seconds: float | None = None,
-) -> float | None:
-    return resolve_run_deadline(
-        cfg,
-        cli_deadline_seconds=cli_deadline_seconds,
-        cli_no_deadline=cli_no_deadline,
-        default_seconds=default_seconds,
-    ).seconds
 
 
 def resolve_crash_diagnostic_log_path(

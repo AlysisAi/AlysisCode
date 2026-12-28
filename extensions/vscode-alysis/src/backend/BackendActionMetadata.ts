@@ -201,10 +201,6 @@ export function backendActionById(id: string): BackendActionMetadata | undefined
   return BACKEND_ACTIONS.find((action) => action.id === id);
 }
 
-export function backendActionGroupByCommandId(commandId: string): BackendActionGroup | undefined {
-  return BACKEND_ACTION_GROUPS.find((group) => group.commandId === commandId);
-}
-
 export function backendActionsForGroup(group: BackendActionGroupId): BackendActionMetadata[] {
   return BACKEND_ACTIONS.filter((action) => action.group === group);
 }

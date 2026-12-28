@@ -59,8 +59,9 @@ def _exclusive_file_lock(path: Path, *, timeout_s: float | None = None) -> Itera
     The operating system releases the lock when its holder exits, so a crashed process never
     leaves it taken. One that is stuck holds nobody longer than ``timeout_s``. Not reentrant.
     """
+    from ..file_lock import release_file_lock
     from ..provider_auth.base import ProviderAuthError
-    from ..provider_auth.store import _acquire_file_lock, _release_file_lock
+    from ..provider_auth.store import _acquire_file_lock
 
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -77,7 +78,7 @@ def _exclusive_file_lock(path: Path, *, timeout_s: float | None = None) -> Itera
         try:
             yield
         finally:
-            _release_file_lock(handle)
+            release_file_lock(handle)
 
 
 def _store_write_lock() -> Any:

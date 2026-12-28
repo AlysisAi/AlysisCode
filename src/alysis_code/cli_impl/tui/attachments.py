@@ -26,6 +26,8 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import unquote, urlparse
 
+from ...agent.model_images import MAX_IMAGE_BYTES
+
 AttachmentKind = Literal["image", "file", "folder"]
 
 # Chips are plain text in the buffer (like paste tokens) so a mangled edit makes
@@ -39,9 +41,8 @@ _KIND_TITLES: dict[AttachmentKind, str] = {
     "folder": "Folder",
 }
 
-# The turn builder rejects anything bigger, so refuse at attach time with a
-# readable message instead of failing the send.
-MAX_IMAGE_BYTES = 10 * 1024 * 1024
+# The turn builder rejects a picture bigger than MAX_IMAGE_BYTES, so refuse at attach time with
+# a readable message instead of failing the send.
 
 # A single drop can carry a whole selection. Past this many paths the paste is
 # far more likely to be a file listing than an attachment gesture.

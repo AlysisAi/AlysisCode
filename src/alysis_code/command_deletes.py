@@ -27,14 +27,21 @@ import shlex
 import stat
 import sys
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from .command_scopes import Scopes
-from .command_texts import CLOSE, OPEN, commands_only, spelled_out
-from .critical_paths import _CWD_SPELLINGS, _HOME_SPELLINGS, _is_cmd_switch
+from .command_texts import (
+    CLOSE,
+    CWD_SPELLINGS,
+    HOME_SPELLINGS,
+    OPEN,
+    commands_only,
+    is_cmd_switch,
+    spelled_out,
+)
 from .linked_folders import is_link
 from .powershell_name_filters import NameFilter, simple_filter, take_name_filters
 from .shell_command_lexer import (
@@ -125,6 +132,11 @@ _ANY_REMOVE = {
     )
     for dialect, names in _REMOVE.items()
 }
+# One quoted text, and @( … ) with nothing but such texts in it, as an argument of its own. A
+# doubled quote, a backtick or a comma inside, or anything else in the brackets, is not such a list.
+_QUOTED = r"(?:'[^',]*'|\"[^\"`,]*\")"
+_PLAIN_LIST = re.compile(rf"(?<=[\s:=,])@\(\s*({_QUOTED}(?:,{_QUOTED})*)\s*\)(?=[\s;|)}}]|$)")
+_SKIPPED_TEXT = re.compile(r"'[^']*'|\"(?:[^\"`]|`.)*\"|<#.*?#>|`.|(?<!\S)#[^\n]*", re.DOTALL)
 
 
 # PowerShell: `$f += …`, an operator that makes a new value, and a method that changes a list.
@@ -288,6 +300,14 @@ class _Target:
 
 
 _WILDCARD = re.compile(r"[*?\[]")
+# The folder a command is in, written as a command.
+_HERE = {
+    "posix": re.compile(r"\$\(pwd\)|`pwd`"),
+    "powershell": re.compile(
+        r"\$?\((?:Get-Location|gl|pwd)\)(?:\.(?:Path|ProviderPath)\b)?|\$PWD\.(?:Path|ProviderPath)\b",
+        re.IGNORECASE,
+    ),
+}
 _UNKNOWN = _Items(exact=False, missing=True)
 
 
@@ -297,6 +317,7 @@ class _State:
     may_look: Callable[[Path], bool] | None
     scopes: Scopes[_Items] = field(init=False)
     filters: list[NameFilter | str] = field(default_factory=list)
+    whole: list[_Items] = field(default_factory=list)  # what goes with everything inside it
     renames: bool = False  # the command moves files or folders, so their names can be stale
 
     def is_there(self, folder: Path) -> bool:
@@ -337,7 +358,7 @@ class _State:
         """``word`` with home and known plain values filled in; ``None`` when a part is unknown."""
 
         word = word.strip("\"'")
-        for spelling, base in ((_HOME_SPELLINGS, self.scopes.home), (_CWD_SPELLINGS, self.cwd)):
+        for spelling, base in ((HOME_SPELLINGS, self.scopes.home), (CWD_SPELLINGS, self.cwd)):
             match = spelling.match(word)
             if match:
                 if base is None:
@@ -499,6 +520,33 @@ def _above_links(text: str) -> str:
     return path
 
 
+def file_states(paths: Iterable[str]) -> dict[str, tuple[int, int, int]]:
+    """What tells a file that was changed or replaced from the one that was there before."""
+
+    states = {}
+    for path in paths:
+        try:
+            now = os.lstat(path)
+        except OSError:
+            continue
+        states[path] = (now.st_ino, now.st_size, now.st_mtime_ns)
+    return states
+
+
+def newly_deleted(
+    before: CommandDeletes, states: Mapping[str, tuple[int, int, int]], now: CommandDeletes
+) -> list[str]:
+    """Files and folders that ``now`` names and ``before`` did not, and files changed since.
+
+    ``states`` are those of the files ``before`` names. Inside a folder that goes as a whole
+    nothing is compared: programs write there all the time, and the folder was named.
+    """
+
+    current = file_states(now.files)
+    changed = [path for path, state in current.items() if states.get(path) != state]
+    return [*changed, *(folder for folder in now.folders if folder not in before.folders)]
+
+
 def command_deletes(
     command: str | Sequence[str],
     *,
@@ -522,6 +570,26 @@ def command_deletes(
     return _Lookup(found, dialect, may_look).result() if found else None
 
 
+def folders_emptied(
+    command: str, *, cwd: Path, home: Path, dialect: ShellDialect
+) -> list[tuple[Path | None, str]]:
+    """The folders that go with everything in them, or whose whole content goes.
+
+    Each as the folder it counts from and the text that names it there; without looking whether
+    it exists. The folder is ``None`` where the command changes it in a way that isn't certain.
+    """
+
+    state = _State([], None)
+    state.scopes = Scopes(dialect, cwd, home, _UNKNOWN, state.is_there)
+    _read(command, state, depth=0)
+    named = []
+    for target in (item for items in state.whole for item in items.targets):
+        picks = target.filters or target.narrowed or target.name_filter not in {"", "*", "*.*"}
+        if target.only != "file" and not picks:
+            named.append((target.folder, target.text))
+    return named
+
+
 def files_deleted(paths: Iterable[str], *, root: Path) -> CommandDeletes:
     """The same description for a tool that deletes exactly these files."""
 
@@ -538,18 +606,21 @@ def _read(command: str, state: _State, *, depth: int) -> None:
     if depth > _MAX_DEPTH:
         return
     source = command
+    if state.dialect in _HERE:  # one word, where the lexer sees a command of its own
+        command = _HERE[state.dialect].sub("$PWD", command)
     command, unread = commands_only(command, state.dialect)
     output: _Items = _UNKNOWN  # what the pipeline carries at this point
     assigned = ""  # the variable the running pipeline goes into
     brackets = 0  # how many have opened since then
     loop = ""  # a loop variable whose list comes with the next command
     array = False  # PowerShell's @( ... ): what is in it comes as the next command
+    started: list[str] = []  # PowerShell's Start-Process, while its list isn't there yet
     code = False
     changes: re.Match[str] | None = None
     added: set[str] = set()  # variables the last assignment only added something to
     written = command
     if state.dialect == "powershell":
-        command = take_name_filters(command, _NAME_FILTER, state.filters)
+        command = take_name_filters(_plain_lists(command), _NAME_FILTER, state.filters)
     scopes = state.scopes
     outer = len(scopes.frames)
     moved = False
@@ -580,7 +651,7 @@ def _read(command: str, state: _State, *, depth: int) -> None:
                 # What the loop itself sets is something else from the second round on.
                 changed = _set_in_loop(commands[at:], state.dialect, inside, scopes.setting)
                 scopes.values.update(dict.fromkeys(changed & scopes.values.keys(), _UNKNOWN))
-        words, elsewhere = _command_words(item, state.dialect)
+        words, elsewhere = command_words(item, state.dialect)
         before = words
         moved = False
         if elsewhere:
@@ -656,6 +727,12 @@ def _read(command: str, state: _State, *, depth: int) -> None:
             added.discard(loop)
             output = _UNKNOWN
             continue
+        if words[-1] == "@" and command_name(words[0]) in _STARTS and not started:
+            started = words[:-1]  # -ArgumentList @( … ): the list follows as its own command
+            continue
+        if started:
+            words, started = [*started, *words], []
+        words, certain = _started_program(words, state)
         unwrapped = unwrap_shell_payload(words)
         if unwrapped:
             payload, inner = unwrapped
@@ -668,6 +745,7 @@ def _read(command: str, state: _State, *, depth: int) -> None:
             noted = len(state.found)
             _read(payload, state, depth=depth + 1)
             state.scopes = scopes
+            state.uncertain_from(None if certain else noted)
             if len(state.found) == noted and _deletes_filled_in(payload, state, inner, depth=depth):
                 state.found.append((_UNKNOWN, False))  # c="rm -rf build"; bash -c "$c"
             continue
@@ -749,7 +827,53 @@ def _removes(text: str, dialect: ShellDialect) -> bool:
     return bool(text) and _ANY_REMOVE[dialect].search(text) is not None
 
 
+_STARTS = {"start-process", "saps", "start"}
+_START_VALUES = (
+    *("-verb", "-windowstyle", "-credential", "-environment"),
+    *("-redirectstandardoutput", "-redirectstandarderror", "-redirectstandardinput"),
+)
 _DEL_SWITCH = re.compile(r"[pfsq]|a(?::?-?[rhsaoil])*")
+
+
+def _started_program(words: list[str], state: _State) -> tuple[list[str], bool]:
+    """The command that ``Start-Process cmd -ArgumentList '/c del a.txt'`` and cmd's ``start``
+    run, and whether its folder and its words are certain."""
+
+    name = command_name(words[0])
+    if state.dialect == "cmd" and name == "start":
+        rest = list(itertools.dropwhile(lambda word: word.startswith("/"), words[1:]))
+        certain = len(rest) == len(words) - 1
+        titled = rest[1:]  # the first word may be the window's title
+        if titled and (not rest[0] or unwrap_shell_payload(titled)):
+            return titled, certain
+        return rest or words, certain
+    if state.dialect != "powershell" or name not in _STARTS:
+        return words, True
+    given: list[str] = []
+    program = passed = ""
+    certain = True
+    rest = words[1:]
+    while rest:
+        word, rest = rest[0].lower(), rest[1:]
+        if not word.startswith("-") or len(word) < 2:
+            given.append(words[len(words) - len(rest) - 1])
+        elif "-filepath".startswith(word) and rest:
+            program, rest = rest[0], rest[1:]
+        elif ("-argumentlist".startswith(word) or word == "-args") and rest:
+            passed, rest = rest[0], rest[1:]
+        elif "-workingdirectory".startswith(word) and rest:
+            certain, rest = False, rest[1:]
+        elif any(each.startswith(word) for each in _START_VALUES) and rest:
+            certain = certain and not word.startswith("-v")  # as administrator: another folder
+            rest = rest[1:]
+    program = program or (given.pop(0) if given else "")
+    passed = passed or " ".join(given)
+    if not program:
+        return words, True
+    passed = state.expand(passed) or passed
+    # 'a','b' and 'a,b' look the same here.
+    split = passed.replace(",", " ").split()
+    return [program, *split], certain and " ".join(split) == passed
 
 
 def _run_elsewhere(words: list[str]) -> str:
@@ -762,7 +886,20 @@ def _run_elsewhere(words: list[str]) -> str:
     return ""
 
 
-def _command_words(item: SimpleCommand, dialect: ShellDialect) -> tuple[list[str], bool]:
+def _plain_lists(command: str) -> str:
+    """``command`` with ``@('a', 'b')`` written ``'a','b'``, which PowerShell reads the same."""
+
+    result, at = "", 0
+    while at < len(command):
+        found = _PLAIN_LIST.match(command, at)
+        skipped = None if found else _SKIPPED_TEXT.match(command, at)
+        end = (found or skipped).end() if found or skipped else at + 1
+        result += ",".join(re.findall(_QUOTED, found.group(1))) if found else command[at:end]
+        at = end
+    return result
+
+
+def command_words(item: SimpleCommand, dialect: ShellDialect) -> tuple[list[str], bool]:
     """The command itself, and whether a program in front of it starts it in another folder."""
 
     words = list(item.words)
@@ -907,7 +1044,7 @@ def _set_in_loop(
                 depth += (token in {"(", "{"}) - (token in {")", "}"})
                 if depth <= 0:
                     return names
-        words, _elsewhere = _command_words(item, dialect)
+        words, _elsewhere = command_words(item, dialect)
         arithmetic = _in_arithmetic(item, arithmetic)
         names |= _changed(words, dialect, arithmetic)
         if words:
@@ -1219,7 +1356,9 @@ def _delete(
     arguments = words[1:]
     lowered = [word.lower() for word in arguments]
 
-    def note(items: _Items, *, to_bin: bool = False) -> bool:
+    def note(items: _Items, *, to_bin: bool = False, whole: bool = False) -> bool:
+        if whole:
+            state.whole.append(items)
         if state.scopes.picked():
             many = any(item.children or _WILDCARD.search(item.text) for item in items.targets)
             items = _narrowed(items) if many else replace(items, exact=False)
@@ -1237,22 +1376,33 @@ def _delete(
             if "whatif" in named and named["whatif"].lower() != "$false":
                 return False
             paths, literal = _paths(positional, named)
+            # A folder's "*" takes the subfolders along, after a question at most.
+            whole = "recurse" in named or any(re.search(r"(?:^|[\\/])\*$", w) for w in paths)
             if not paths:
-                return note(piped if piped is not None else _UNKNOWN)
+                return note(piped if piped is not None else _UNKNOWN, whole=whole)
             items = state.named(paths, literal=literal, hidden="force" in named)
             if "stream" in named:
                 items = replace(items, exact=False)
             elif named.keys() & {"filter", "include", "exclude"} and items.exact:
                 items = _narrowed(items)
-            return note(items)
+                if "recurse" in named:  # it picks from what is in a folder, not the folder itself
+                    targets = [
+                        item if _WILDCARD.search(item.text) else replace(item, children=True)
+                        for item in items.targets
+                    ]
+                    items = replace(items, targets=tuple(targets))
+            return note(items, whole=whole)
         if state.dialect == "cmd":
             paths, switches, sure = _cmd_paths_and_switches(arguments)
             if name in {"rd", "rmdir"}:
                 items = state.named(paths, literal=True)
-                return note(replace(items, exact=items.exact and sure))
+                return note(replace(items, exact=items.exact and sure), whole="s" in switches)
             hidden = any(switch.startswith("a") for switch in switches)
             items = state.named(paths, only="file", hidden=hidden)
             if "s" in switches or not sure:  # in every folder below as well
+                state.whole.append(state.named(paths))
+                if sure and not hidden:
+                    return note(_in_all_folders(paths, state))
                 return note(replace(items, exact=False, missing=True))
             return note(replace(items, exact=items.exact and not hidden))
         if name == "shred" and not any(re.match(r"^-(?!-)\w*u|^--remove", w) for w in arguments):
@@ -1261,7 +1411,8 @@ def _delete(
         whole = name == "rmdir" or any(
             re.match(r"^-(?!-)\w*[rRd]|^--recursive", w) for w in arguments
         )
-        return note(state.named(paths, only="" if whole else "file"))
+        items = state.named(paths, only="" if whole else "file")
+        return note(items, whole=whole and name == "rm")
     if name in _TO_TRASH or (name == "gio" and lowered[:1] == ["trash"]):
         paths = [w for w in arguments[name == "gio" :] if not w.startswith("-")]
         return bool(paths) and note(state.named(paths), to_bin=True)
@@ -1269,11 +1420,13 @@ def _delete(
         return note(_UNKNOWN)
     if name == "xargs":
         inner = next((i for i, w in enumerate(lowered) if command_name(w) in _REMOVE["posix"]), -1)
-        return inner >= 0 and note(piped if piped is not None else _UNKNOWN)
+        items = piped if piped is not None else _UNKNOWN
+        return inner >= 0 and note(items, whole=_has_recursive_flag(arguments[inner:]))
     if name == "find" and state.dialect == "posix":
         runs = {lowered[i + 1] for i, w in enumerate(lowered[:-1]) if w in {"-exec", "-execdir"}}
         if "-delete" in lowered or any(command_name(run) in _REMOVE["posix"] for run in runs):
-            return note(_find(arguments, state))
+            whole = "-delete" in lowered or _has_recursive_flag(arguments)
+            return note(_find(arguments, state), whole=whole)
         return False
     if name == "git" and lowered[:1] == ["rm"]:
         paths = [word for word in arguments[1:] if not word.startswith("-")]
@@ -1322,6 +1475,38 @@ def _delete(
     return False
 
 
+def _has_recursive_flag(arguments: list[str]) -> bool:
+    return any(
+        re.match(r"^-(?!-)[a-qs-z]*[rR][a-zA-Z]*$|^--recursive$", word) for word in arguments
+    )
+
+
+def _in_all_folders(paths: list[str], state: _State) -> _Items:
+    """``del /s old\\*.txt``: the files of that name in ``old`` and in every folder below it."""
+
+    found = []
+    for path in paths:
+        text = state.expand(path)
+        if text is None or state.held(path) is not None:
+            return replace(state.named(paths, only="file"), exact=False, missing=True)
+        whole = _absolute(text, state.cwd)
+        folder, name = os.path.split(text)
+        if whole is not None and _Lookup.is_folder(whole):
+            folder, name = text, ""
+        found.append(
+            _Target(
+                folder or ".",
+                literal=True,
+                children=True,
+                name_filter=name,
+                deep=True,
+                only="file",
+                folder=state.cwd,
+            )
+        )
+    return _Items(tuple(found), exact=bool(found), missing=not found)
+
+
 def _cmd_paths_and_switches(arguments: list[str]) -> tuple[list[str], set[str], bool]:
     """What ``del`` and ``rd`` are given, and whether that is all known.
 
@@ -1333,7 +1518,7 @@ def _cmd_paths_and_switches(arguments: list[str]) -> tuple[list[str], set[str], 
     given: list[str] = []
     sure = True
     for word in arguments:
-        if _is_cmd_switch(word):
+        if is_cmd_switch(word):
             given += word[1:].split("/")
             continue
         path, *after = word.split("/")
@@ -1393,6 +1578,7 @@ class _Lookup:
                         self.leave(target, shown, some=bool(target.filters))
                 except (_Limit, OSError, ValueError):
                     self.patterns[shown] = None
+                    self.not_only_here(target)
         prefixes = tuple(os.path.join(folder, "") for folder in self.folders)
         folders = [item for item in self.folders if not item.startswith(prefixes)]
         inside = {folder: self.files_inside(folder) for folder in folders}
@@ -1455,7 +1641,15 @@ class _Lookup:
         """Note what ``target`` names now; False when nothing there can be named."""
 
         found = self.found(target)
-        return found is not None and self.add(found, target)
+        if found is None:
+            self.not_only_here(target)
+            return False
+        return self.add(found, target)
+
+    def not_only_here(self, target: _Target) -> None:
+        """A pattern alone reads as if ``del /s`` kept to one folder."""
+
+        self.others = self.others or (target.deep and self.dialect == "cmd")
 
     def found(self, target: _Target) -> list[str] | None:
         path = _absolute(target.text, target.folder)
@@ -1509,6 +1703,8 @@ class _Lookup:
         waiting = [folder]
         while waiting:
             for entry in self.entries(waiting.pop()):
+                if target.deep and self.dialect == "cmd" and _leads_elsewhere(entry):
+                    raise _Limit
                 if not target.hidden and _is_hidden(entry, self.dialect):
                     continue
                 if not target.name_filter or self.picks(entry.name, target.name_filter):
@@ -1576,6 +1772,14 @@ class _Lookup:
             return stat.S_ISDIR(os.lstat(path).st_mode)
         except OSError:
             return False
+
+
+def _leads_elsewhere(entry: os.DirEntry[str]) -> bool:
+    """A folder of which it isn't certain that ``del /s`` goes into it: hidden, or a link."""
+
+    if entry.is_dir(follow_symlinks=False):
+        return entry.is_junction() or _is_hidden(entry, "cmd")
+    return entry.is_symlink() and entry.is_dir()
 
 
 def _is_hidden(entry: os.DirEntry[str], dialect: ShellDialect) -> bool:

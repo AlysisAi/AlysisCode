@@ -50,7 +50,7 @@ class Search(_Model):
         if MID_TURN_USER_MESSAGE_PREFIX + CHANGE not in [
             m.get("content") for m in messages if m["role"] == "user"
         ]:
-            self.reply = "Here are all five planets."
+            self.reply = "Here are all five of them."
         return super().chat(messages=messages)
 
 

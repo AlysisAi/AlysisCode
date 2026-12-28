@@ -126,7 +126,7 @@ def test_native_edit_invalidates_cached_formulas_across_tabs(book_path, monkeypa
         "xl/worksheets/sheet2.xml",
     }
     assert _digest(book_path) == before and receipt["sha256"] == _digest(result)
-    assert receipt["calculation"]["state"] == "unavailable"
+    assert receipt["calculation"]["state"] == "passed"  # Worked out anew, without LibreOffice.
     assert receipt["details"]["formula_caches_invalidated"] == 3
     assert receipt["content"]["formula_count"] == 3
     part = "xl/worksheets/sheet1.xml"
@@ -140,10 +140,10 @@ def test_native_edit_invalidates_cached_formulas_across_tabs(book_path, monkeypa
         try:
             assert inspected["Work"]["A2"].value == 55
             assert inspected["Work"]["B2"].value == (
-                None if data_only else '=IF(A2>=50,"YES","NO")'
+                "YES" if data_only else '=IF(A2>=50,"YES","NO")'
             )
-            assert inspected["Summary"]["B1"].value == (None if data_only else "=Work!A2*2")
-            assert inspected["Summary"]["B2"].value == (None if data_only else '=Work!B2="YES"')
+            assert inspected["Summary"]["B1"].value == (110 if data_only else "=Work!A2*2")
+            assert inspected["Summary"]["B2"].value == (True if data_only else '=Work!B2="YES"')
             assert inspected["Archive"]["B1"].value == 17
             assert inspected["Work"].freeze_panes == "B2"
             assert inspected["Work"].page_setup.orientation == "landscape"
@@ -267,15 +267,22 @@ def test_tool_guards_and_fresh_receipt(book_path, monkeypatch):
 
 def test_no_op_edit_does_not_inherit_cached_calculation_evidence(book_path, monkeypatch):
     _without_converter(monkeypatch)
+    # Results that don't belong to the cells: they are worked out anew, not taken over.
+    book_path = _alter(
+        book_path,
+        "xl/worksheets/sheet2.xml",
+        lambda t: next(t.iter(NS + "v")).__setattr__("text", "999"),
+    )
     req = _args(book_path, changes=[{"sheet": "Work", "cell": "A2", "value": 25}])
     receipt = native.run(req)
     assert receipt["details"]["revision_evidence"]["cell_edits"]["changed"] == 0
     assert receipt["details"]["formula_caches_invalidated"] == 3
-    assert receipt["calculation"]["state"] == "unavailable"
+    assert receipt["calculation"]["state"] == "passed"
+    assert "kept_from_source" not in receipt["calculation"]
     output = load_workbook(book_path.parent / req.output, data_only=True)
     try:
-        assert output["Work"]["B2"].value is None
-        assert output["Summary"]["B1"].value is None
+        assert output["Work"]["B2"].value == "NO"
+        assert output["Summary"]["B1"].value == 50
     finally:
         output.close()
 

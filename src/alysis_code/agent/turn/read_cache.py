@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ...tools.fs import fs_read_uses_line_range
+from ...tools.fs import fs_read_uses_line_range, rest_of_file
 from ..tools_assembly import ToolDef
 
 _SAME_BATCH_FS_READ_DEFAULT_MAX_BYTES = 12_000
@@ -68,9 +68,10 @@ def _same_batch_read_path_key(*, root: Path, raw_path: Any, raw_base: Any = None
     base = str(raw_base or "active_workdir").strip().lower() or "active_workdir"
     if base not in {"active_workdir", "workspace_root"}:
         return None
-    text = str(raw_path or "").strip()
-    if not text:
+    text = str(raw_path or "")
+    if not text.strip():
         return None
+    # As written: a name can start or end with a space.
     requested = Path(text)
     if requested.is_absolute():
         base = "workspace_root"
@@ -105,7 +106,7 @@ def _coerce_fs_read_request(
     path_key = _same_batch_read_path_key(
         root=root, raw_path=raw_path, raw_base=arguments.get("path_base")
     )
-    if not path_key:
+    if not path_key or arguments.get("encoding") is not None:
         return None
     raw_max_bytes = arguments.get("max_bytes")
     max_bytes = (
@@ -130,7 +131,7 @@ def _coerce_read_window_request(
     path_key = _same_batch_read_path_key(
         root=root, raw_path=raw_path, raw_base=arguments.get("path_base")
     )
-    if not path_key:
+    if not path_key or arguments.get("encoding") is not None:
         return None
     start_line = int(arguments["start_line"]) if arguments.get("start_line") is not None else 1
     requested_end_line = (
@@ -168,6 +169,12 @@ def _coerce_read_window_request(
         include_line_numbers,
         max_bytes,
     )
+
+
+def _continues(end_line: int, total_lines: int | None) -> dict[str, str]:
+    if end_line == total_lines:
+        return {}
+    return {"rest_of_file": rest_of_file(end_line=end_line, size_bytes=None)}
 
 
 def _build_read_window_result_from_full_read(
@@ -217,6 +224,7 @@ def _build_read_window_result_from_full_read(
         "total_lines": total_lines if actual_end_line == total_lines else None,
         "content": content,
         "truncated": requested_end_line is None and actual_end_line < total_lines,
+        **_continues(actual_end_line, total_lines),
     }
 
 
@@ -308,6 +316,7 @@ def _build_read_window_result_from_cached_range(
         ),
         "content": content,
         "truncated": truncated,
+        **_continues(actual_end_line, record.total_lines),
     }
 
 

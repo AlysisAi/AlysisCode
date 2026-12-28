@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .. import _windows_session_files as native
+from ..atomic_io import replace_file
 from ..config import ConfigError
 
 
@@ -88,6 +89,6 @@ def write(path: Path, base: Path, data: bytes) -> None:
                 os.fsync(stream.fileno())
                 native.assert_same_regular_leaf(directory, temporary.name, stream.fileno())
                 native.assert_current_user_private(stream.fileno())
-            os.replace(temporary, path)
+            replace_file(temporary, path)
         finally:
             temporary.unlink(missing_ok=True)

@@ -1,12 +1,19 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
 
 import alysis_code.tools.search as search_mod
 from alysis_code.host_programs import host_program
+
+
+@pytest.fixture(autouse=True)
+def _known_ripgrep(monkeypatch):
+    """What this computer's ripgrep can do is asked by starting it, which the tests replace."""
+    monkeypatch.setattr(search_mod, "_rg_runs_with", lambda *options: True)
 
 
 class _FakeStream:
@@ -99,9 +106,9 @@ def test_search_rg_passes_dash_prefixed_pattern_via_e_flag(
     assert cmd[0] == host_program("rg")
     assert "-e" in cmd
     idx = cmd.index("-e")
-    assert cmd[idx + 1] == "--pre=cat"
+    assert re.fullmatch(cmd[idx + 1], "--pre=cat")
     assert "--no-config" not in cmd
-    assert cmd.count("--pre=cat") == 1
+    assert not any(arg.startswith("--pre") for arg in cmd)
     # One above what is shown, so that a file with more matches still says so.
     limit = search_mod._SEARCH_RG_MAX_MATCHES_PER_FILE
     assert int(cmd[cmd.index("--max-count") + 1]) == limit + 1

@@ -12,11 +12,10 @@ from collections.abc import Mapping
 from typing import Any
 
 from ..mcp.config import host_server_id
-from ..mcp.models import ResolvedMcpServer, validate_https_url
+from ..mcp.models import DEFAULT_STARTUP_TIMEOUT_S, ResolvedMcpServer, validate_https_url
 from .errors import invalid_params
 
-# The same defaults a server in the person's own MCP settings gets.
-_STARTUP_TIMEOUT_S = 10.0
+# The same default a server in the person's own MCP settings gets.
 _CALL_TIMEOUT_S = 60.0
 MAX_SERVERS = 64
 
@@ -84,7 +83,7 @@ def _server(entry: Mapping[str, Any], *, index: int, http: bool) -> ResolvedMcpS
         "trust": "explicit",
         "allowed_tools": (),
         "denied_tools": (),
-        "startup_timeout_s": _STARTUP_TIMEOUT_S,
+        "startup_timeout_s": DEFAULT_STARTUP_TIMEOUT_S,
         "call_timeout_s": _CALL_TIMEOUT_S,
         "tool_prefix": None,
         "owl_plugin_id": _reviewed_plugin(entry),

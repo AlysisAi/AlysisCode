@@ -422,7 +422,7 @@ def test_a_compaction_leaves_one_block_that_is_never_pinned(tmp_path, monkeypatc
 
     # The plan's result was shown whole; the read beside it was replaced by a preview.
     assert json.loads(results["plan-1"])["ok"] is True
-    assert "Truncated" in results["read-1"] or "content_preview" in results["read-1"]
+    assert "Truncated" in results["read-1"]
     assert compactions == [True]
     (block,) = _blocks(after)
     assert REQUIREMENT in block and all(step in block for step in STEPS)

@@ -15,10 +15,11 @@ from pptx import Presentation
 from pptx.chart.data import CategoryChartData
 from pptx.enum.chart import XL_CHART_TYPE
 from pptx.enum.text import PP_ALIGN
+from pptx.oxml.ns import qn
 from pptx.oxml.xmlchemy import OxmlElement
 from pptx.util import Inches, Pt
 
-from alysis_code.office import slides
+from alysis_code.office import pictures, slides
 
 
 def digest(value):
@@ -218,6 +219,96 @@ def test_precise_run_edit_keeps_formatting_links_and_surrounding_text(tmp_path):
     assert paragraph.runs[1].hyperlink.address == "https://example.com/"
 
 
+def run_change(item, paragraph, run, before, text):
+    return {
+        "slide": 1,
+        "shape_id": item["shape_id"],
+        "paragraph": paragraph,
+        "run": run,
+        "expected_text_sha256": digest(before),
+        "text": text,
+    }
+
+
+def test_several_runs_of_one_text_box_are_changed_in_one_edit(tmp_path):
+    source, _ = create_deck(
+        tmp_path,
+        {"slides": [{"title": "Ergebnisse", "body": ["Umsatz 1,2 €", "Κόστος 0,9 €", "Q3"]}]},
+    )
+    presentation = Presentation(source)
+    added = presentation.slides[0].shapes[1].text_frame.paragraphs[0].add_run()
+    added.text = " (vorläufig)"
+    added.font.italic = True
+    presentation.save(source)
+    result = slides.inspect(source)
+    item = result["slides"][0]["shapes"][1]
+    output = tmp_path / "revised.pptx"
+    slides.edit(
+        source,
+        {
+            "expected_source_sha256": result["source_sha256"],
+            "edits": [
+                run_change(item, 1, 2, " (vorläufig)", " (geprüft)"),
+                run_change(item, 2, 1, "Κόστος 0,9 €", "Κόστος 1,0 €"),
+                run_change(item, 1, 1, "Umsatz 1,2 €", "Umsatz 1,5 €"),
+            ],
+        },
+        output,
+        tmp_path,
+    )
+    paragraphs = Presentation(output).slides[0].shapes[1].text_frame.paragraphs
+    assert [paragraph.text for paragraph in paragraphs] == [
+        "Umsatz 1,5 € (geprüft)",
+        "Κόστος 1,0 €",
+        "Q3",
+    ]
+    assert paragraphs[0].runs[1].font.italic
+
+
+def test_several_runs_of_one_table_cell_are_changed_in_one_edit(tmp_path):
+    table = {"type": "table", "rows": [["Ποσό", "x"]], "x": 1, "y": 1, "width": 8, "height": 3}
+    source, _ = create_deck(tmp_path, {"slides": [{"elements": [table]}]})
+    presentation = Presentation(source)
+    cell = presentation.slides[0].shapes[0].table.cell(0, 0)
+    cell.text_frame.paragraphs[0].add_run().text = " 2025"
+    presentation.save(source)
+    result = slides.inspect(source)
+    item = result["slides"][0]["shapes"][0]
+    changes = [
+        {**run_change(item, 1, 1, "Ποσό", "Σύνολο"), "row": 1, "column": 1},
+        {**run_change(item, 1, 2, " 2025", " 2026"), "row": 1, "column": 1},
+    ]
+    output = tmp_path / "revised.pptx"
+    slides.edit(
+        source,
+        {"expected_source_sha256": result["source_sha256"], "edits": changes},
+        output,
+        tmp_path,
+    )
+    assert Presentation(output).slides[0].shapes[0].table.cell(0, 0).text == "Σύνολο 2026"
+
+
+@pytest.mark.parametrize("order", [1, -1])
+@pytest.mark.parametrize("other", ["same run", "whole text"])
+def test_changes_that_touch_the_same_text_are_refused(tmp_path, order, other):
+    source, result = create_deck(tmp_path)
+    item = result["slides"][0]["shapes"][0]
+    changes = [run_change(item, 1, 1, "Αρχικός τίτλος", "Νέος τίτλος")]
+    changes.append(run_change(item, 1, 1, "Αρχικός τίτλος", "Τρίτος τίτλος"))
+    if other == "whole text":
+        del changes[1]["paragraph"], changes[1]["run"]
+    output = tmp_path / "revised.pptx"
+    reason = "changed twice" if other == "same run" else "not both"
+    with pytest.raises(ValueError, match=reason):
+        slides.edit(
+            source,
+            {"expected_source_sha256": result["source_sha256"], "edits": changes[::order]},
+            output,
+            tmp_path,
+        )
+    assert not output.exists()
+
+
 @pytest.mark.parametrize(
     "kind",
     [
@@ -227,7 +318,7 @@ def test_precise_run_edit_keeps_formatting_links_and_surrounding_text(tmp_path):
         "unknown_shape",
         "same_output",
         "overlap",
-        "paragraph_break",
+        "run_with_paragraph_break",
     ],
 )
 def test_invalid_edits_preserve_original_without_output(tmp_path, kind):
@@ -247,8 +338,8 @@ def test_invalid_edits_preserve_original_without_output(tmp_path, kind):
         output = source
     elif kind == "overlap":
         spec["edits"] *= 2
-    elif kind == "paragraph_break":
-        spec["edits"][0]["text"] = "Two\nparagraphs"
+    elif kind == "run_with_paragraph_break":
+        spec["edits"][0] |= {"text": "Two\nparagraphs", "paragraph": 1, "run": 1}
     with pytest.raises(ValueError):
         slides.edit(source, spec, output, tmp_path)
     assert source.read_bytes() == original
@@ -365,7 +456,7 @@ def test_an_image_too_large_to_decode_is_refused_by_its_size(tmp_path):
         pytest.warns(Image.DecompressionBombWarning),
         pytest.raises(ValueError, match="at most 25 million pixels"),
     ):
-        slides._image_bytes("huge.png", tmp_path)
+        pictures.image_bytes("huge.png", tmp_path)
 
 
 def test_checking_an_image_leaves_the_warning_filters_of_other_threads_alone(tmp_path, monkeypatch):
@@ -376,8 +467,8 @@ def test_checking_an_image_leaves_the_warning_filters_of_other_threads_alone(tmp
         seen.append(warnings.filters is filters)
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(slides.Image, "open", opened)
-    slides._image_bytes("small.png", tmp_path)
+    monkeypatch.setattr(pictures.Image, "open", opened)
+    pictures.image_bytes("small.png", tmp_path)
     assert seen == [True, True]
 
 
@@ -398,7 +489,7 @@ def test_dynamic_fields_are_not_flattened_and_groups_are_not_editable(tmp_path):
     result = slides.inspect(source)
     assert not result["slides"][0]["shapes"][0]["whole_text_editable"]
     assert "Grouped" in result["slides"][0]["shapes"][2]["unsupported_edit_reason"]
-    with pytest.raises(ValueError, match="Complex"):
+    with pytest.raises(ValueError, match="several lines or runs"):
         slides.edit(source, change_for(result), tmp_path / "revised.pptx", tmp_path)
 
 
@@ -614,8 +705,9 @@ def test_right_to_left_text_is_laid_out_from_the_right(tmp_path, word):
     title, body, right, left = Presentation(path).slides[0].shapes
 
     def is_marked(paragraph):
-        assert (paragraph.alignment == PP_ALIGN.RIGHT) is (paragraph._p.pPr.get("rtl") == "1")
-        return paragraph.alignment == PP_ALIGN.RIGHT
+        marked = paragraph._p.pPr.get("rtl") == "1"
+        assert not marked or paragraph.alignment == PP_ALIGN.RIGHT
+        return marked
 
     assert is_marked(title.text_frame.paragraphs[0])
     assert [is_marked(p) for p in body.text_frame.paragraphs] == [True, False, True]
@@ -627,3 +719,174 @@ def test_right_to_left_text_is_laid_out_from_the_right(tmp_path, word):
     assert cells(right) == [True, True, False, True]
     assert left.table._tbl.tblPr.get("rtl") is None
     assert cells(left) == [False, False, True, False]
+
+
+def _list_slide(tmp_path):
+    source, _ = create_deck(tmp_path)
+    presentation = Presentation(source)
+    box = presentation.slides[0].shapes.add_textbox(Inches(1), Inches(1), Inches(5), Inches(3))
+    frame = box.text_frame
+    for index, text in enumerate(("Δίκτυα 1.200 €", "Εκθέσεις 2.500 €", "Σύνολο: ")):
+        paragraph = frame.paragraphs[0] if index == 0 else frame.add_paragraph()
+        paragraph.level = index % 2
+        run = paragraph.add_run()
+        run.text, run.font.size = text, Pt(20 + index)
+    bold = frame.paragraphs[2].add_run()
+    bold.text, bold.font.bold = "3.700 €", True
+    presentation.save(source)
+    result = slides.inspect(source)
+    shape = next(item for item in result["slides"][0]["shapes"] if item["shape_id"] == box.shape_id)
+    return source, result, shape
+
+
+@pytest.mark.parametrize(
+    ("lines", "looks"),
+    [
+        # A new line looks like the one before it; the others are untouched, bold words included.
+        (
+            ["Δίκτυα 1.200 €", "Εκθέσεις 2.500 €", "Έντυπα 640 €", "Σύνολο: 3.700 €"],
+            [(0, 20), (1, 21), (1, 21), (0, 22)],
+        ),
+        (["Νέο", "Δίκτυα 1.200 €", "Σύνολο: 3.700 €"], [(0, 20), (0, 20), (0, 22)]),
+        (["Δίκτυα 900 €", "Σύνολο: 3.700 €"], [(0, 20), (0, 22)]),
+    ],
+)
+@pytest.mark.parametrize("as_list", [True, False])
+def test_lines_of_a_slide_are_added_changed_and_removed(tmp_path, lines, looks, as_list):
+    source, result, shape = _list_slide(tmp_path)
+    change = {
+        "slide": 1,
+        "shape_id": shape["shape_id"],
+        "expected_text_sha256": shape["text_sha256"],
+        "text": lines if as_list else "\n".join(lines),
+    }
+    output = tmp_path / "revised.pptx"
+    slides.edit(
+        source,
+        {"expected_source_sha256": result["source_sha256"], "edits": [change]},
+        output,
+        tmp_path,
+    )
+    frame = next(
+        item for item in Presentation(output).slides[0].shapes if item.shape_id == shape["shape_id"]
+    ).text_frame
+    assert [paragraph.text for paragraph in frame.paragraphs] == lines
+    assert [(p.level, p.runs[0].font.size.pt) for p in frame.paragraphs] == looks
+    assert frame.paragraphs[-1].runs[1].font.bold
+
+
+def test_new_lines_and_their_look_come_in_one_edit(tmp_path):
+    source, result, shape = _list_slide(tmp_path)
+    change = {
+        "slide": 1,
+        "shape_id": shape["shape_id"],
+        "expected_text_sha256": shape["text_sha256"],
+        "text": ["Δίκτυα 1.200 €", "Έντυπα 640 €", "Σύνολο: 3.700 €"],
+        "format": {"italic": True, "font_size": 18},
+    }
+    spec = {"expected_source_sha256": result["source_sha256"], "edits": [change]}
+    output = tmp_path / "revised.pptx"
+    slides.edit(source, spec, output, tmp_path)
+    frame = next(
+        item for item in Presentation(output).slides[0].shapes if item.shape_id == shape["shape_id"]
+    ).text_frame
+    assert [paragraph.text for paragraph in frame.paragraphs] == change["text"]
+    runs = [run for paragraph in frame.paragraphs for run in paragraph.runs]
+    assert [(run.font.italic, run.font.size.pt) for run in runs] == [(True, 18)] * 4
+    assert [bool(run.font.bold) for run in runs] == [False, False, False, True]
+
+
+def test_a_line_with_bold_words_is_not_flattened(tmp_path):
+    source, result, shape = _list_slide(tmp_path)
+    assert not shape["whole_text_editable"]
+    change = {
+        "slide": 1,
+        "shape_id": shape["shape_id"],
+        "expected_text_sha256": shape["text_sha256"],
+        "text": ["Δίκτυα 1.200 €", "Εκθέσεις 2.500 €", "Σύνολο: 4.340 €"],
+    }
+    spec = {"expected_source_sha256": result["source_sha256"], "edits": [change]}
+    with pytest.raises(ValueError, match="Line 3 has several runs"):
+        slides.edit(source, spec, tmp_path / "revised.pptx", tmp_path)
+
+
+def test_points_get_bullets_and_later_slides_their_number(tmp_path):
+    points = ["Two shops", "Νέο μενού", "第五家分店"]
+    deck, _ = create_deck(
+        tmp_path,
+        {
+            "slides": [
+                {"title": "Plan", "body": points},
+                {"title": "One text", "body": "A single paragraph"},
+                {"title": "Own marks", "body": ["1. First", "2. Second"]},
+                {"title": "Own dashes", "body": ["– eins", "– zwei"]},
+            ]
+        },
+    )
+    presentation = Presentation(deck)
+
+    def bullets(slide):
+        frame = slide.shapes[1].text_frame
+        return [p._p.pPr.find(qn("a:buChar")) is not None for p in frame.paragraphs]
+
+    assert [bullets(slide) for slide in presentation.slides] == [
+        [True] * 3,
+        [False],
+        [False] * 2,
+        [False] * 2,
+    ]
+    assert [p.text for p in presentation.slides[0].shapes[1].text_frame.paragraphs] == points
+    # The number comes from the layout, so a slide holds nothing but its own content.
+    assert all(len(slide.shapes) == 2 for slide in presentation.slides)
+    layout = presentation.slides[1].slide_layout
+    assert layout._element.xpath('//a:fld[@type="slidenum"]')
+    assert [slide._element.get("showMasterSp") for slide in presentation.slides] == [
+        "0",
+        None,
+        None,
+        None,
+    ]
+
+
+def test_a_slide_table_shares_its_width_by_content_and_lines_numbers_up(tmp_path):
+    rows = [["No.", "Description", "Amount"], ["1", "Καφές και πρωινό για όλους", "1.234,50 €"]]
+    element = {"type": "table", "rows": rows, "x": 1, "y": 1, "width": 9, "height": 2}
+    deck, _ = create_deck(tmp_path, {"slides": [{"elements": [element]}]})
+    table = Presentation(deck).slides[0].shapes[0].table
+    widths = [column.width for column in table.columns]
+    assert sum(widths) == Inches(9)
+    assert widths[1] > widths[2] > widths[0]
+    right = [c.text_frame.paragraphs[0].alignment == PP_ALIGN.RIGHT for c in table.rows[1].cells]
+    assert right == [True, False, True]
+
+
+def test_titles_are_title_fields_that_look_and_change_as_before(tmp_path):
+    spec = {
+        "slides": [
+            {"title": "Επισκόπηση", "body": ["Πρώτο", "Δεύτερο"]},
+            {"title": {"text": "Übersicht", "format": {"align": "center"}}, "body": "Text"},
+            {"title": "نظرة عامة", "body": "نص"},
+            {"body": "Χωρίς τίτλο"},
+        ]
+    }
+    path, result = create_deck(tmp_path, spec)
+    deck = Presentation(path)
+    titles = [slide.shapes.title for slide in deck.slides]
+    assert [title and title.text for title in titles] == [
+        "Επισκόπηση",
+        "Übersicht",
+        "نظرة عامة",
+        None,
+    ]
+    assert [title.text_frame.paragraphs[0].alignment for title in titles[:3]] == [
+        PP_ALIGN.LEFT,
+        PP_ALIGN.CENTER,
+        PP_ALIGN.RIGHT,
+    ]
+    for slide, title in zip(deck.slides, titles[:3], strict=False):
+        # "Reset slide" in PowerPoint puts the title back where it stands.
+        assert title.left == slide.slide_layout.placeholders[0].left == Inches(0.5)
+        assert not any(shape.is_placeholder and not shape.text for shape in slide.shapes)
+    output = tmp_path / "geändert.pptx"
+    slides.edit(path, change_for(result), output, tmp_path)
+    assert Presentation(output).slides[0].shapes.title.text == "Νέος τίτλος"

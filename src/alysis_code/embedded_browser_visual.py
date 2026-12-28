@@ -79,7 +79,7 @@ class EmbeddedBrowserViewer(LocalAssetViewer):
                 if Image.MIME.get(decoded.format) != envelope["mime_type"]:
                     raise ValueError("Browser image format does not match its envelope.")
                 decoded.verify()
-        except (OSError, Image.DecompressionBombError) as exc:
+        except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
             raise ValueError("Invalid browser screenshot image.") from exc
         metadata = self.observation_metadata(result)
         metadata.update(

@@ -6,20 +6,15 @@ import threading
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
-from io import BufferedRandom
 from pathlib import Path
 
 from ..atomic_io import atomic_write_json
 from ..branding import canonical_user_config_dir, env_get
+from ..file_lock import acquire_file_lock, release_file_lock
 from .discovery import CustomToolSpec
 
 _TRUST_SCHEMA_VERSION = 1
 _TRUST_STATE_LOCK = threading.RLock()
-
-if os.name == "nt":  # pragma: no cover - exercised on Windows
-    import msvcrt
-else:  # pragma: no cover - exercised on POSIX
-    import fcntl
 
 
 @dataclass(frozen=True)
@@ -205,28 +200,8 @@ def _locked_trust_state(path: Path):
     lock_path = path.with_name(f"{path.name}.lock")
     with _TRUST_STATE_LOCK:
         with lock_path.open("a+b") as handle:
-            _acquire_file_lock(handle)
+            acquire_file_lock(handle)
             try:
                 yield
             finally:
-                _release_file_lock(handle)
-
-
-def _acquire_file_lock(handle: BufferedRandom) -> None:
-    if os.name == "nt":  # pragma: no cover - exercised on Windows
-        handle.seek(0, os.SEEK_END)
-        if handle.tell() == 0:
-            handle.write(b"\0")
-            handle.flush()
-        handle.seek(0)
-        msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-        return
-    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-
-
-def _release_file_lock(handle: BufferedRandom) -> None:
-    if os.name == "nt":  # pragma: no cover - exercised on Windows
-        handle.seek(0)
-        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        return
-    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                release_file_lock(handle)

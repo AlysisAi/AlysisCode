@@ -46,7 +46,7 @@ class _FakeClient:
         if isinstance(answer, dict) and answer.get("decision") in {"allow", "deny", "ask_person"}:
             answer = {
                 "risk": "low",
-                "user_authorization": "high",
+                "user_authorization": "medium",
                 "reason": "Fixture assessment",
                 **answer,
             }
@@ -329,6 +329,36 @@ def test_a_configured_reviewer_model_gets_its_own_client(tmp_path: Path, monkeyp
     assert chat_client.calls == [] and len(role_client.calls) == 1
 
 
+@pytest.mark.parametrize(
+    ("status", "asked_once"), [(404, True), (400, False), (403, False), (500, None)]
+)
+def test_a_reviewer_model_this_connection_refuses_leaves_the_review_to_the_chats_model(
+    tmp_path: Path, monkeypatch, status: int, asked_once: bool | None
+) -> None:  # type: ignore[no-untyped-def]
+    """The reviewer model is one setting for all conversations, whatever their connection."""
+    import alysis_code.llm.factory as factory
+    from alysis_code.provider_failure_diagnostics import set_safe_provider_error_fields
+
+    def refusal() -> Exception:
+        return set_safe_provider_error_fields(RuntimeError("refused"), status=status)
+
+    role_client = _FakeClient([refusal(), refusal()])
+    role_client.model = "reviewer-model"
+    monkeypatch.setattr(factory, "make_llm_client", lambda **_: role_client)
+    monkeypatch.setenv("ALYSIS_MODEL_APPROVAL_REVIEW", "reviewer-model")
+    reviewer, chat_client, _store_ = _reviewer(tmp_path, [])
+    verdicts = [reviewer.review(_request(), workspace_root=tmp_path) for _ in range(2)]
+    if asked_once is None:
+        # A failing server says nothing about the model: the person decides, as before.
+        assert [verdict.failure for verdict in verdicts] == ["provider_error"] * 2
+        assert chat_client.calls == []
+        return
+    assert [(verdict.outcome, verdict.model) for verdict in verdicts] == [
+        ("allow", "chat-model")
+    ] * 2
+    assert len(role_client.calls) == (1 if asked_once else 2)
+
+
 # ---------------------------------------------------------------- build_tools
 
 
@@ -362,6 +392,7 @@ def _tools(
     reviewer: ApprovalReviewer | None,
     sandboxed: bool = False,
     non_interactive: bool = False,
+    yes: bool = False,
     store: SessionStore | None = None,
     mcp_manager=None,
 ):  # type: ignore[no-untyped-def]
@@ -371,7 +402,7 @@ def _tools(
         surface=surface,
         store=store or _store(tmp_path),
         mode=mode,
-        yes=False,
+        yes=yes,
         non_interactive=non_interactive,
         shell_runner=HostShellRunner(requires_command_approval=not sandboxed),
         approval_reviewer=reviewer,
@@ -733,11 +764,38 @@ def test_unmatched_ask_rule_preserves_complete_model_decision(decision):
     assessment = {
         "decision": decision,
         "risk": "low",
-        "user_authorization": "high",
+        "user_authorization": "medium",
         "reason": "Fixture assessment",
         "rule_matches": {"allow": "match", "ask": "no_match"},
     }
     assert parse_verdict(json.dumps(assessment), rules=rules).outcome == decision
+
+
+@pytest.mark.parametrize(
+    ("risk", "authorization", "outcome"),
+    [
+        ("low", "high", "ask_person"),
+        ("low", "medium", "deny"),
+        ("medium", "high", "deny"),
+        ("critical", "high", "deny"),
+    ],
+)
+def test_a_refused_harmless_step_that_was_asked_for_is_shown_to_the_person(
+    risk, authorization, outcome
+):
+    """Seen live: "delete the English version" was refused, as "clearly requested, low risk"."""
+    reason = "L’utilisateur l’a demandé, mais une suppression doit être confirmée."
+    verdict = parse_verdict(
+        json.dumps(
+            {
+                "decision": "deny",
+                "risk": risk,
+                "user_authorization": authorization,
+                "reason": reason,
+            }
+        )
+    )
+    assert (verdict.outcome, verdict.reason) == (outcome, reason)
 
 
 def test_remote_review_never_inspects_service_host(tmp_path):

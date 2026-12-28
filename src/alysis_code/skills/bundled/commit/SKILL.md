@@ -1,6 +1,7 @@
 ---
 name: commit
 description: Create a Conventional Commit from the user's changes, staging a coherent set only when nothing is staged; never amend or push unasked.
+uses_tools: [shell_run]
 ---
 
 Use when: The user asks to commit their changes, whether or not anything is staged yet.

@@ -82,3 +82,11 @@ def test_state_models_preserve_unknown_keys_when_loaded(
     assert project_overrides.model_extra is not None
     assert global_state.model_extra.get("unknown_global") == {"x": 1}
     assert project_overrides.model_extra.get("unknown_project") is True
+
+
+def test_project_overrides_saved_with_a_utf8_mark_are_read(tmp_path: Path) -> None:
+    path = tmp_path / ".alysis" / "extensions.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps({"disabled": ["example.plugin"]}), encoding="utf-8-sig")
+
+    assert load_project_overrides(tmp_path).disabled == ["example.plugin"]

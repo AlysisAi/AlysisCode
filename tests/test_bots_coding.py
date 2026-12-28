@@ -204,7 +204,7 @@ def test_review_reports_new_files_deletions_binary_and_unicode(tmp_path):
     (tmp_path / "old.txt").write_text("before\n")
     before = snapshot(tmp_path)
     (tmp_path / "old.txt").unlink()
-    (tmp_path / "νέο.txt").write_text("日本語\n")
+    (tmp_path / "νέο.txt").write_text("日本語\n", encoding="utf-8")
     (tmp_path / "binary.bin").write_bytes(b"\xff\0")
     files, diff = review_changes(before, snapshot(tmp_path))
     assert files == ["binary.bin", "old.txt", "νέο.txt"]

@@ -24,6 +24,12 @@ from alysis_code.sandbox_settings import resolve_shell_sandbox_settings
 
 
 @pytest.fixture(autouse=True)
+def _no_git_preferences(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Reading them runs Git, which these tests replace (test_sandbox_git_writes.py covers it).
+    monkeypatch.setattr(sandbox_runner_mod, "_git_preferences", lambda *_: [])
+
+
+@pytest.fixture(autouse=True)
 def controlled_host_path(monkeypatch):
     # Linux argv tests run on every host; do not inspect unrelated host SDKs.
     # Discovery tests install their own executable fixtures on PATH explicitly.
@@ -748,7 +754,18 @@ def test_bwrap_runner_clear_env_uses_minimal_env(
     assert isinstance(env, dict)
     assert env["HOME"] == "/tmp/home"
     assert set(env).issubset(
-        {"HOME", "PATH", "LANG", "DEBIAN_FRONTEND", "GIT_TERMINAL_PROMPT", "PIP_NO_INPUT"}
+        {
+            "HOME",
+            "PATH",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "DEBIAN_FRONTEND",
+            "GIT_TERMINAL_PROMPT",
+            "PIP_NO_INPUT",
+            "PYTHONDONTWRITEBYTECODE",
+            "PYTHONIOENCODING",
+        }
         | set(with_git_config({}, NO_GIT_UPKEEP))
     )
     assert env["DEBIAN_FRONTEND"] == "noninteractive"

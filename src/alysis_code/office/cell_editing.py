@@ -20,6 +20,7 @@ from openpyxl.styles.numbers import BUILTIN_FORMATS
 from openpyxl.utils.cell import get_column_letter, range_boundaries
 
 from . import cell_ranges
+from .package_parts import rels_name, target_part, xml_bytes
 
 PROFILE = "cells_in_place"
 NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
@@ -28,9 +29,10 @@ CT = "{http://schemas.openxmlformats.org/package/2006/content-types}"
 SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 _REL_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
 CELLS_ONLY = (
-    "In this workbook cells can be changed, added and formatted, and everything else, such as "
-    "charts, filters and rules, stays exactly as it is. Layout changes (merges, row heights, page "
-    "setup, print areas) are not available for it."
+    "In this workbook cells can be changed, added and formatted, sheets and charts added, and "
+    "column widths and the page setup changed; everything else, such as filters and rules, stays "
+    "exactly as it is. Layout changes other than those (merges, row heights, print areas) are not "
+    "available for it."
 )
 # What may come after an element this module adds, in the order the format prescribes.
 _AFTER_COLS = ("sheetData",)
@@ -50,21 +52,33 @@ def _xml(data: bytes):
     return root
 
 
-def _bytes(root) -> bytes:
-    return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
-
-
 def _rels(parts: dict[str, bytes], part: str) -> dict[str, tuple[str, str]]:
-    folder, name = posixpath.split(part)
-    data = parts.get(f"{folder}/_rels/{name}.rels")
+    data = parts.get(rels_name(part))
     result = {}
     for rel in _xml(data) if data else ():
         if rel.get("TargetMode") == "External":
             continue
-        target = rel.get("Target") or ""
-        path = target.lstrip("/") if target.startswith("/") else posixpath.join(folder, target)
-        result[rel.get("Id")] = (str(rel.get("Type")), posixpath.normpath(path))
+        target = target_part(part, rel.get("Target") or "")
+        result[rel.get("Id")] = (str(rel.get("Type")), target)
     return result
+
+
+def two_contents(sheet: str, reference: str) -> str:
+    return (
+        f"{sheet}!{reference} gets two contents. Give each cell one value or formula; a range "
+        "counts for every cell in it."
+    )
+
+
+def unknown_sheet(name: object, sheets) -> str:
+    """What to say about a change of a worksheet the workbook doesn't have."""
+    if not isinstance(name, str) or not name:
+        return "Each change names its worksheet: sheet, with its exact name."
+    return (
+        f"There is no worksheet named {name!r}. The workbook has: {', '.join(map(repr, sheets))}. "
+        'To add one, put {"add_sheet": {"name": ..., "rows": [[...], ...]}} into the same '
+        "changes; the other changes can then name it."
+    )
 
 
 def problem(parts) -> str | None:
@@ -72,8 +86,6 @@ def problem(parts) -> str | None:
     names = {name.lower() for name in parts}
     if any(name.startswith("_xmlsignatures/") for name in names):
         return "The workbook is digitally signed; a change would void the signature"
-    if any(name.endswith("vbaproject.bin") for name in names):
-        return "Workbooks with macros are unsupported"
     if not {"xl/workbook.xml", "xl/_rels/workbook.xml.rels", "xl/styles.xml"} <= names:
         return "The workbook's package layout is unsupported"
     return None
@@ -165,8 +177,9 @@ class _Sheet:
             for area in root.iterfind(f"{NS}mergeCells/{NS}mergeCell")
         )
         self.dimensions: dict[int, object] = {}
-        self.headers: list[tuple[int, int, int]] = []
         self.tables: dict[str, object] = {}
+        # The tables of these with a changed column title.
+        self.retitled: set = set()
         # What each changed cell held before; None for an empty one.
         self.before: dict[tuple[int, int], object] = {}
 
@@ -225,23 +238,34 @@ class _Sheet:
         dimension = self.column(column)
         return None if dimension is None else dimension.get("style")
 
-    def check(self, row: int, column: int, *, value: bool, unlocked: bool) -> None:
+    def check(self, row: int, column: int, *, unlocked: bool) -> None:
         merged = self.merged.at(row, column)
         if merged is not None and (column, row) != merged[:2]:
             raise ValueError("Cannot change a merged cell except its top-left cell")
-        if value and any(
-            top == row and left <= column <= right for top, left, right in self.headers
-        ):
-            raise ValueError(
-                "Editing table header cells is unsupported; keep table metadata consistent"
-            )
-        protection = self.root.find(NS + "sheetProtection")
-        if protection is not None and protection.get("sheet") in ("1", "true") and not unlocked:
+        if not unlocked and self.protected():
             raise ValueError(
                 f"The sheet {self.name} is protected, and {get_column_letter(column)}{row} is locked; "
                 "its owner has to unlock it first. Only the contents of cells left open for input "
                 "can be changed, without format or format_like"
             )
+
+    def protected(self) -> bool:
+        protection = self.root.find(NS + "sheetProtection")
+        return protection is not None and protection.get("sheet") in ("1", "true")
+
+    def check_unprotected(self) -> None:
+        if self.protected():
+            raise ValueError(
+                f"The sheet {self.name} is protected; its owner has to unlock it first"
+            )
+
+    def titled_column(self, row: int, column: int):
+        """The table's column whose title this cell holds, if it holds one."""
+        for table in self.tables.values():
+            left, top, right, _ = range_boundaries(table.get("ref"))
+            if table.get("headerRowCount", "1") != "0" and row == top and left <= column <= right:
+                return table.findall(f"{NS}tableColumns/{NS}tableColumn")[column - left]
+        return None
 
     def release_formula(self, row: int, column: int) -> None:
         """Free a cell from a formula it shares, so changing it leaves the others as they are."""
@@ -515,7 +539,7 @@ def _calculate_on_open(parts: dict[str, bytes], workbook, sheets: dict[str, _She
             cell.attrib.pop("t", None)
         formulas += len(cells)
         if cells and name not in loaded:
-            parts[name] = _bytes(root)
+            parts[name] = xml_bytes(root)
     return formulas
 
 
@@ -534,6 +558,18 @@ def _saved_formulas(parts: dict[str, bytes], sheets: dict[str, _Sheet]) -> int |
     return formulas
 
 
+def _formula_texts(parts: dict[str, bytes], sheets: dict[str, _Sheet]):
+    """Every formula of the workbook's cells and tables."""
+    loaded = {sheet.part: sheet.root for sheet in sheets.values()}
+    for name, data in parts.items():
+        if name.startswith("xl/worksheets/") and name.endswith(".xml"):
+            root = loaded[name] if name in loaded else _xml(data)
+            yield from (node.text or "" for node in root.iter(NS + "f"))
+        elif name.startswith("xl/tables/") and name.endswith(".xml"):
+            for kind in ("calculatedColumnFormula", "totalsRowFormula"):
+                yield from (node.text or "" for node in _xml(data).iter(NS + kind))
+
+
 def _drop_calculation_order(parts: dict[str, bytes]) -> None:
     """The saved calculation order names cells whose formulas may be gone; programs rebuild it."""
     links = "xl/_rels/workbook.xml.rels"
@@ -547,8 +583,8 @@ def _drop_calculation_order(parts: dict[str, bytes]) -> None:
             for override in types.findall(CT + "Override"):
                 if (override.get("PartName") or "").lstrip("/") == part:
                     types.remove(override)
-            parts["[Content_Types].xml"] = _bytes(types)
-            parts[links] = _bytes(relations)
+            parts["[Content_Types].xml"] = xml_bytes(types)
+            parts[links] = xml_bytes(relations)
 
 
 def edit(data: bytes, changes: list, tools) -> tuple[bytes, dict]:
@@ -566,7 +602,6 @@ def edit(data: bytes, changes: list, tools) -> tuple[bytes, dict]:
         sheet.get("name"): relations.get(sheet.get(R + "id"), ("", ""))
         for sheet in workbook.iterfind(f"{NS}sheets/{NS}sheet")
     }
-    names = {name.casefold() for name in listed}
     defined = tools.local_names(workbook, [])
     properties = workbook.find(NS + "workbookPr")
     epoch = tools.epoch(properties is not None and properties.get("date1904") in ("1", "true"))
@@ -583,30 +618,32 @@ def edit(data: bytes, changes: list, tools) -> tuple[bytes, dict]:
         name, reference = change.get("sheet"), change["cell"]
         kind, part = listed.get(name, ("", "")) if isinstance(name, str) else ("", "")
         if kind != _REL_TYPE + "worksheet" or part not in parts:
-            raise ValueError("Change must name an existing worksheet exactly")
+            raise ValueError(unknown_sheet(name, listed))
         if name not in sheets:
             sheet = sheets[name] = _Sheet(name, part, _xml(parts[part]), tools._position)
             for relation, target in _rels(parts, part).values():
                 if relation == _REL_TYPE + "table":
-                    table = sheet.tables[target] = _xml(parts[target])
-                    if table.get("headerRowCount", "1") != "0":
-                        left, top, right, _ = range_boundaries(table.get("ref"))
-                        sheet.headers.append((top, left, right))
+                    sheet.tables[target] = _xml(parts[target])
             existing[name] = set(sheet.cells)
         sheet = sheets[name]
         row, column = tools._position(reference)
         if (name, reference) in touched:
-            raise ValueError("Specify each changed cell once")
+            raise ValueError(two_contents(name, reference))
         touched.add((name, reference))
         only_value = not style_only and not {"format", "format_like"} & set(change)
         sheet.check(
             row,
             column,
-            value=not style_only,
             unlocked=only_value and styles.unlocked(int(sheet.look(row, column) or 0)),
         )
+        if not style_only and (titled := sheet.titled_column(row, column)) is not None:
+            old = titled.get("name")
+            others = [item.get("name") for item in titled.getparent() if item is not titled]
+            formulas = _formula_texts(parts, sheets)
+            sheet.retitled.add(titled.getroottree().getroot())
+            titled.set("name", cell_ranges.column_title(value, others, old, formulas))
         if is_formula:
-            tools._formula_sheets(value, names)
+            value = tools._formula_sheets(value, listed)
         if not style_only:
             sheet.release_formula(row, column)
         previous = _content(sheet.cells.get((row, column)), texts)
@@ -659,8 +696,9 @@ def edit(data: bytes, changes: list, tools) -> tuple[bytes, dict]:
     for sheet in sheets.values():
         for part, table in sheet.tables.items():
             grown, total = _extend_table(sheet, table, texts)
+            if grown or table in sheet.retitled:
+                parts[part] = xml_bytes(table)
             if grown:
-                parts[part] = _bytes(table)
                 extended.append(grown)
             if total:
                 left_out.append(total)
@@ -673,10 +711,10 @@ def edit(data: bytes, changes: list, tools) -> tuple[bytes, dict]:
         formulas = _calculate_on_open(parts, workbook, sheets)
         _drop_calculation_order(parts)
     for sheet in sheets.values():
-        parts[sheet.part] = _bytes(sheet.root)
-    parts["xl/workbook.xml"] = _bytes(workbook)
+        parts[sheet.part] = xml_bytes(sheet.root)
+    parts["xl/workbook.xml"] = xml_bytes(workbook)
     if styles.changed:
-        parts["xl/styles.xml"] = _bytes(styles.root)
+        parts["xl/styles.xml"] = xml_bytes(styles.root)
     stream = io.BytesIO()
     with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as target:
         target.comment = comment

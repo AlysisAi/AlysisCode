@@ -30,7 +30,15 @@ from ..transport_retry import (
     is_connection_drop_error,
     mark_transport_connection_failure,
 )
+from .answer_wait import (
+    current_waits,
+    forget_longer_wait,
+    has_answered,
+    note_answer,
+    wait_longer_after,
+)
 from .http_cancellation import raise_if_cancelled
+from .network_presence import network_is_missing
 from .provider_defaults import (
     DEFAULT_PROVIDER_CONCURRENCY_CAPS as DEFAULT_PROVIDER_CONCURRENCY_CAPS,
 )
@@ -47,20 +55,25 @@ from .provider_defaults import (
     DEFAULT_PROVIDER_RETRY_WALL_CLOCK_CAP_SECONDS as DEFAULT_PROVIDER_RETRY_WALL_CLOCK_CAP_SECONDS,
 )
 from .rate_limit_metadata import HARD_QUOTA_CODES, MAX_RETRY_SECONDS, bounded_seconds
-from .types import LLMStreamInterruptedError, LLMStreamNoProgressError
+from .types import (
+    LLMMalformedReplyError,
+    LLMStreamInterruptedError,
+    LLMStreamNoProgressError,
+)
 
 T = TypeVar("T")
 
 _LOGGER = logging.getLogger(__name__)
 _JITTER_RATIO = 0.25
+MALFORMED_REPLY_MAX_RETRIES = 2
 _PACED_SPREAD = 0.5
 _OWL_RATE_LIMIT_DELAYS = (1.0, 4.0)
-# An owl waits for its turn under the hosted account's own request limits, which free up by
-# themselves within a minute. Without a stated time the gateway asks for five seconds, and the
-# spread keeps owls that wait together from all returning at the same moment.
-_OWL_REQUEST_LIMIT_DELAY = 5.0
-_OWL_REQUEST_LIMIT_SPREAD = 2.0
-_OWL_REQUEST_LIMIT_MAX_WAIT = 60.0
+# Owls and tasks wait for their turn under the hosted account's own request limits, which free up
+# by themselves. Without a stated time the gateway asks for five seconds, and the spread keeps
+# those that wait together from all returning at the same moment.
+_REQUEST_LIMIT_DELAY = 5.0
+_REQUEST_LIMIT_SPREAD = 2.0
+_REQUEST_LIMIT_MAX_WAIT = 60.0
 _OWL_PROVIDER_RETRY: ContextVar[bool] = ContextVar("owl_provider_retry", default=False)
 
 
@@ -278,6 +291,7 @@ def run_provider_limited_call(
     retry_wall_clock_cap_seconds: float | None = DEFAULT_PROVIDER_RETRY_WALL_CLOCK_CAP_SECONDS,
     clock_fn: Callable[[], float] | None = None,
     cancellation_token: Any | None = None,
+    client: Any | None = None,
 ) -> T:
     """Run ``call`` under the provider concurrency cap, retrying transient failures.
 
@@ -300,8 +314,14 @@ def run_provider_limited_call(
     window. An attempt already in flight when the window closes is never
     interrupted; the cap is consulted only once that attempt has failed.
 
-    An owl whose hosted account is at its own limit of requests waits for its turn
-    until that window closes: those refusals pass by themselves and use up no budget.
+    A hosted account at its own limit of requests is no failure of the provider: the person's
+    other tasks and owls have every place, and one gets free when one of them ends. A task waits
+    for that as long as the gateway answers so, whatever the window; a deadline of the turn and
+    Stop still end it. An owl waits until the window closes. Neither uses up a budget.
+
+    ``client`` is the client the request is for. It waits longer after a silence that outlasted
+    its wait (``answer_wait``), and once it has had an answer, a connection that can't be made is
+    a network that went away, so it is tried until that window closes.
 
     The exception that finally escapes carries the attempts made and the
     retries started (``provider_attempt_counts``), so a caller can report what
@@ -322,9 +342,13 @@ def run_provider_limited_call(
     # Waits a provider named itself don't count against the retry budget.
     named_waits = 0
     named_wait_seconds = 0.0
-    # Waits under the account's own request limits, which no retry budget counts.
+    refused_before = False
+    # Waits under the account's own request limits, or for room on Alysis's servers, which no
+    # retry budget counts.
     limit_waits = 0
+    network_waits = 0
     named_limit = ""
+    waits_before = current_waits(client) if client is not None else {}
 
     while True:
         raise_if_cancelled(cancellation_token)
@@ -332,11 +356,16 @@ def run_provider_limited_call(
             semaphore.acquire(cancellation_token)
         try:
             raise_if_cancelled(cancellation_token)
+            asked_at = clock() if waits_before else 0.0
             result = call()
             # Close the small race between a provider's final transport check
             # and returning control to the turn. A cancellation already
             # published for this attempt still owns the outcome.
             raise_if_cancelled(cancellation_token)
+            if client is not None:
+                note_answer(client)
+                if waits_before:
+                    forget_longer_wait(client, waits_before, clock() - asked_at)
             return result
         except CooperativeCancellationError:
             # Cancellation is terminal, and protected transports have already
@@ -345,6 +374,8 @@ def run_provider_limited_call(
         except Exception as exc:
             raise_if_cancelled(cancellation_token)
             _tag_provider_attempt_counts(exc, retries_started=retries_used)
+            if client is not None:
+                wait_longer_after(client, exc)
             if settings.disable_retries:
                 raise
             owl = _OWL_PROVIDER_RETRY.get()
@@ -366,21 +397,29 @@ def run_provider_limited_call(
                 if connection_drop
                 else settings.max_retries
             )
+            if isinstance(exc, LLMMalformedReplyError):
+                # A damaged answer is one bad moment or a service that always answers so.
+                # Neither gets better with time, and each new answer costs the person usage.
+                retries_allowed = min(retries_allowed, MALFORMED_REPLY_MAX_RETRIES)
             owl_throttled = False
             request_limit: str | None = None
+            own_limit = False
             if owl:
                 from ..owls_recovery import permanent_rejection, throttled, transient_transport
 
                 if permanent_rejection(exc):
                     raise
-                retries_allowed = min(retries_allowed, len(_OWL_RATE_LIMIT_DELAYS))
+                if not connection_setup:
+                    # Nothing was sent when no connection could be made, so that keeps the budget
+                    # every chat has: a laptop that wakes or changes network needs seconds.
+                    retries_allowed = min(retries_allowed, len(_OWL_RATE_LIMIT_DELAYS))
                 owl_throttled = throttled(exc)
                 if owl_throttled:
                     retry_reason = "provider_throttled"
                 elif isinstance(exc, LLMStreamNoProgressError):
                     retry_reason = "provider_no_progress"
                 elif isinstance(exc, LLMStreamInterruptedError):
-                    retry_reason = "provider_stream_interrupted"
+                    retry_reason = exc.retry_reason
                 elif (
                     connection_drop
                     or transient_transport(exc)
@@ -391,7 +430,11 @@ def run_provider_limited_call(
                 ):
                     retry_reason = "provider_unavailable"
             if owl_throttled or retry_reason == "provider_throttled":
-                from .openai_compat import alysis_plan_limit_message, alysis_request_limit
+                from .openai_compat import (
+                    alysis_capacity_busy,
+                    alysis_plan_limit_message,
+                    alysis_request_limit,
+                )
 
                 # A used-up plan answers the same until its window moves on or the
                 # person acts, so asking again would only keep them waiting for it.
@@ -399,6 +442,16 @@ def run_provider_limited_call(
                     raise
                 if owl_throttled:
                     request_limit = alysis_request_limit(exc)
+                    if request_limit is None and alysis_capacity_busy(exc):
+                        # Alysis's servers have no room for a moment. The owl waits as it does for
+                        # its turn, but this is no limit of the account's, so none is named.
+                        request_limit = named_limit = ""
+                elif retries_allowed >= DEFAULT_PROVIDER_RETRY_MAX_RETRIES:
+                    # A smaller budget someone chose is a decision to give up sooner. The gateway's
+                    # short pause after a refusal names no limit; it is about the one before it.
+                    limit = alysis_request_limit(exc)
+                    request_limit = (named_limit if limit == "" else limit) or None
+                    own_limit = request_limit is not None
             if retry_reason is None or _is_provider_call_non_retryable(exc):
                 raise
             minimum_wait = bounded_seconds(getattr(exc, "provider_retry_after", 0))
@@ -408,13 +461,24 @@ def run_provider_limited_call(
             paced = (
                 retry_reason == "provider_throttled"
                 and not owl
+                and not own_limit
                 and minimum_wait > 0
                 # A smaller budget someone chose is a decision to give up sooner.
                 and retries_allowed >= DEFAULT_PROVIDER_RETRY_MAX_RETRIES
                 and retry_wall_clock_cap_seconds is not None
                 and named_wait_seconds < retry_wall_clock_cap_seconds
             )
-            budget_used = retries_used - named_waits - limit_waits
+            budget_used = retries_used - named_waits - limit_waits - network_waits
+            no_network = connection_setup and network_is_missing(
+                exc, getattr(client, "base_url", None)
+            )
+            network_gone = (
+                connection_setup
+                and (no_network or has_answered(client))
+                # A smaller budget someone chose is a decision to give up sooner.
+                and retries_allowed >= DEFAULT_PROVIDER_RETRY_MAX_RETRIES
+                and retry_wall_clock_cap_seconds is not None
+            )
             if request_limit is not None and settings.max_retries > 0:
                 limit_waits += 1
                 # The gateway's short pause after a refusal is still about the limit it named.
@@ -422,7 +486,11 @@ def run_provider_limited_call(
                 # Such a pause can also be the answer that ends the wait, so the failure itself
                 # says which limit the call waited at.
                 _tag_waited_request_limit(exc, named_limit)
-            elif not paced and connection_drop_budget_exhausted(budget_used, retries_allowed):
+            elif (
+                not paced
+                and not network_gone
+                and connection_drop_budget_exhausted(budget_used, retries_allowed)
+            ):
                 if connection_drop:
                     # Still a genuine error -- nothing was accomplished -- but
                     # a named one, so a campaign can tell a dead route from a
@@ -430,7 +498,7 @@ def run_provider_limited_call(
                     mark_transport_connection_failure(exc)
                 raise
             if request_limit is not None:
-                wait_seconds = _OWL_REQUEST_LIMIT_DELAY
+                wait_seconds = _REQUEST_LIMIT_DELAY
             elif owl_throttled:
                 wait_seconds = _OWL_RATE_LIMIT_DELAYS[budget_used] * (0.8 + 0.4 * jitter())
             elif connection_drop:
@@ -443,32 +511,44 @@ def run_provider_limited_call(
                     wait_seconds *= 1 + _PACED_SPREAD * jitter()
             else:
                 wait_seconds = _retry_delay_seconds(
-                    settings, budget_used, jitter, connection_setup=connection_setup
+                    settings,
+                    network_waits if network_gone and no_network else budget_used,
+                    jitter,
+                    connection_setup=connection_setup,
                 )
-            cap_seconds = retry_wall_clock_cap_seconds
-            if cap_seconds is None and request_limit is not None:
+                if network_gone and no_network:
+                    # The usual retries stay for the first moments after the network is back.
+                    network_waits += 1
+            cap_seconds = None if own_limit else retry_wall_clock_cap_seconds
+            if own_limit:
+                # Time spent waiting for the person's own tasks is none the provider was given.
+                cap_window_started_at = None
+            elif cap_seconds is None and request_limit is not None:
                 # No attempt budget counts these waits, so they always end with a window.
                 cap_seconds = DEFAULT_PROVIDER_RETRY_WALL_CLOCK_CAP_SECONDS
             failed_at = clock() if cap_seconds is not None else None
-            if cap_window_started_at is None:
+            # The first refusal after a request that ran for minutes opens its own window: that
+            # request's time says nothing about how long the account stays busy.
+            if cap_window_started_at is None or (paced and not refused_before):
                 cap_window_started_at = failed_at
+            refused_before = paced
             # Never shorten the server's minimum delay to fit our retry cap.
             # Return the timing to the caller if the wait exceeds this turn's budget.
             max_wait = settings.max_delay_seconds
+            if own_limit:
+                max_wait = max(max_wait, _REQUEST_LIMIT_MAX_WAIT)
             if owl:
                 from ..owls_recovery import minimum_delay
 
                 minimum_wait = minimum_delay(exc)
-                max_wait = min(
-                    max_wait, 20.0 if request_limit is None else _OWL_REQUEST_LIMIT_MAX_WAIT
-                )
+                max_wait = min(max_wait, 20.0 if request_limit is None else _REQUEST_LIMIT_MAX_WAIT)
                 wait_seconds = min(wait_seconds, max_wait)
             if minimum_wait >= MAX_RETRY_SECONDS or minimum_wait > max_wait:
                 raise
             if request_limit is None:
                 wait_seconds = max(wait_seconds, minimum_wait)
             else:
-                wait_seconds = (minimum_wait or wait_seconds) + _OWL_REQUEST_LIMIT_SPREAD * jitter()
+                wait_seconds = (minimum_wait or wait_seconds) + _REQUEST_LIMIT_SPREAD * jitter()
             if _retry_wall_clock_cap_blocks(
                 retry_reason=retry_reason,
                 cap_window_started_at=cap_window_started_at,
@@ -524,6 +604,7 @@ def run_provider_limited_call(
                                 if request_limit is not None and named_limit
                                 else {}
                             ),
+                            **({"no_network": True} if no_network else {}),
                         }
                     )
                 except Exception:  # noqa: BLE001 - observers cannot change retries.
@@ -615,7 +696,7 @@ def _provider_retry_reason(exc: Exception) -> str | None:
     if isinstance(exc, LLMStreamNoProgressError):
         return "provider_no_progress"
     if isinstance(exc, LLMStreamInterruptedError):
-        return "provider_stream_interrupted"
+        return exc.retry_reason
     if is_provider_throttling_error(exc):
         return "provider_throttled"
     if any(isinstance(item, httpx.ConnectTimeout) for item in _iter_exception_chain(exc)):
@@ -742,8 +823,11 @@ class StreamedOutput:
         self._restart = getattr(on_text_delta, "stream_restart", None)
         self.erasable = callable(self._restart)
 
-    def emit(self, callback: Callable[[str], Any] | None, delta: str) -> None:
-        if delta:
+    def emit(
+        self, callback: Callable[[str], Any] | None, delta: str, *, visible: bool = True
+    ) -> None:
+        # Not ``visible``: only telemetry gets it, so nobody would see it twice.
+        if delta and visible:
             self.shown = True
         if callback is None:
             return

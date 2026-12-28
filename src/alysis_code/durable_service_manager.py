@@ -25,6 +25,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import psutil
 
 from .agent.scoped_access import ExecutionDirectoryIdentity
+from .atomic_io import replace_file
 from .background_runner import _apply_env_overrides
 from .command_text import command_text
 from .config import ConfigError
@@ -36,6 +37,7 @@ from .execution_deadline import (
     ExecutionDeadline,
     deadline_timeout_or_raise,
 )
+from .patient_wait import PatientLimit, ProgressWatch, process_tree_work
 from .sandbox_runner import (
     _SENSITIVE_ENV_KEYS,
 )
@@ -49,6 +51,11 @@ SERVICE_PREVIEW_READY = "preview-ready.json"
 SERVICE_PREVIEW_TOKEN = "preview-token"
 _STOP_TIMEOUT_S = 3.0
 _KILL_TIMEOUT_S = 1.0
+# A preview is a second engine process. On a busy computer it can start for much longer than
+# the time it normally needs, and ending it only makes the next attempt start over.
+_PREVIEW_START = PatientLimit(quiet_s=10, longest_s=120, busy_s=60)
+# One look at the preview's address and one at who listens there.
+_PROBE_TIMEOUT_S = 2.0
 
 
 class ProcessOwnership(StrEnum):
@@ -70,6 +77,8 @@ class ReadinessStatus(StrEnum):
     READY = "ready"
     NOT_READY = "not_ready"
     FAILED = "failed"
+    # The probe got no answer in time, which says nothing about the service.
+    UNKNOWN = "unknown"
 
 
 @dataclass(frozen=True)
@@ -85,8 +94,11 @@ class DurableServiceManager:
         root: Path,
         state_dir: Path,
         settings: ShellSandboxSettings,
+        session_id: str = "",
     ) -> None:
         self.root = root.resolve()
+        # The conversation that starts the services. A later process of it can list and stop them.
+        self.session_id = session_id
         self.state_dir = state_dir.resolve()
         self.settings = settings
         self._popens: dict[str, subprocess.Popen[bytes]] = {}
@@ -104,8 +116,12 @@ class DurableServiceManager:
         access: str = "auto",
         port: int | None = None,
         execution_deadline: ExecutionDeadline | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> DurableServiceStart:
-        """Start a constrained static preview using semantic network access."""
+        """Start a constrained static preview using semantic network access.
+
+        The conversation's running preview of the same folder is returned instead of a second one:
+        it shows the files as they are now, and its address may be open already."""
 
         cwd_abs = cwd.resolve()
         try:
@@ -119,11 +135,14 @@ class DurableServiceManager:
         ):
             raise ValueError("preview port must be between 1 and 65535")
         effective_access = self.resolve_preview_access(access)
+        running = self._running_preview(cwd_abs, effective_access, port)
+        if running is not None:
+            return running
         token = secrets.token_urlsafe(32) if effective_access == "lan" else None
         readiness_spec = normalize_readiness_spec(
             {
                 "type": "preview_ready",
-                "timeout_s": 10.0,
+                "timeout_s": _PREVIEW_START.quiet_s,
                 "interval_s": 0.1,
             }
         )
@@ -162,12 +181,29 @@ class DurableServiceManager:
             readiness_spec=readiness_spec,
             launch_builder=_preview_launch,
             execution_deadline=execution_deadline,
+            cancel_check=cancel_check,
             metadata_extra={
                 "preview_access": effective_access,
                 "preview_authentication_required": token is not None,
             },
             metadata_from_readiness=_preview_metadata_from_readiness,
         )
+
+    def _running_preview(
+        self, cwd: Path, access: str, port: int | None
+    ) -> DurableServiceStart | None:
+        for preview in self.started_previews():
+            if not preview["running"] or preview["cwd"] != os.fspath(cwd):
+                continue
+            payload = self.status(preview["service_id"])
+            if (
+                payload["readiness"]["status"] == ReadinessStatus.READY.value
+                and payload.get("preview_access") == access
+                and port in {None, payload.get("preview_port")}
+            ):
+                payload["already_running"] = True
+                return DurableServiceStart(service_id=preview["service_id"], payload=payload)
+        return None
 
     def _start_prepared(
         self,
@@ -177,6 +213,7 @@ class DurableServiceManager:
         readiness_spec: dict[str, Any],
         launch_builder: Callable[[str], dict[str, Any]],
         execution_deadline: ExecutionDeadline | None = None,
+        cancel_check: Callable[[], bool] | None = None,
         execution_directory: ExecutionDirectoryIdentity | None = None,
         metadata_extra: dict[str, Any] | None = None,
         metadata_from_readiness: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
@@ -246,6 +283,7 @@ class DurableServiceManager:
             "pgid": _process_group_id(popen.pid),
             "pid_start_token": _pid_start_token(popen.pid),
             "started_at_wall": started_at,
+            "session_id": self.session_id,
             "root": os.fspath(self.root),
             "cwd": os.fspath(cwd_abs),
             "execution_directory_identity": asdict(directory),
@@ -258,7 +296,7 @@ class DurableServiceManager:
         metadata.update(metadata_extra or {})
         try:
             self._write_metadata(metadata)
-            readiness_timeout = _readiness_timeout(readiness_spec)
+            readiness_timeout = _PREVIEW_START.longest_s
             remaining_readiness_timeout = deadline_timeout_or_raise(
                 execution_deadline,
                 None,
@@ -269,6 +307,8 @@ class DurableServiceManager:
             readiness_payload = self._check_readiness(
                 metadata=metadata,
                 timeout_s=readiness_timeout,
+                watch=ProgressWatch(_PREVIEW_START, lambda: process_tree_work(popen.pid)),
+                cancel_check=cancel_check,
             )
             if execution_deadline is not None and execution_deadline.is_exhausted():
                 readiness_payload = {
@@ -428,6 +468,40 @@ class DurableServiceManager:
                 urls.extend(url for url in registered if isinstance(url, str))
         return tuple(urls)
 
+    def started_previews(self) -> list[dict[str, Any]]:
+        """The previews this conversation started and that nobody stopped, without probing them.
+
+        A preview goes on when its engine ends, so those of an earlier engine count too."""
+        service_ids = list(self._popens)
+        if self.session_id:
+            for path in sorted(self.state_dir.glob(f"*/{SERVICE_METADATA}")):
+                metadata = self._read_metadata(path.parent.name)
+                if metadata and metadata.get("session_id") == self.session_id:
+                    service_ids.append(path.parent.name)
+        previews: list[dict[str, Any]] = []
+        for service_id in dict.fromkeys(service_ids):
+            metadata = self._read_metadata(service_id)
+            if metadata is None or not metadata.get("preview_url"):
+                continue
+            popen = self._popens.get(service_id)
+            previews.append(
+                {
+                    "service_id": service_id,
+                    "cwd": str(metadata.get("cwd") or ""),
+                    # Only the process that started a preview learns how it ended.
+                    "running": all(self._metadata_process_alive(metadata))
+                    if popen is None
+                    else popen.poll() is None,
+                    "exit_code": None if popen is None else popen.poll(),
+                    "started_at_wall": metadata.get("started_at_wall"),
+                    # An address with a sign-in is of no use without its secret.
+                    "address": None
+                    if metadata.get("preview_authentication_required")
+                    else str(metadata["preview_url"]),
+                }
+            )
+        return previews
+
     def is_running(self, service_id: str) -> bool:
         """Read process identity and liveness without refreshing readiness or metadata."""
         metadata = self._read_metadata(service_id)
@@ -451,6 +525,8 @@ class DurableServiceManager:
         *,
         metadata: dict[str, Any],
         timeout_s: float,
+        watch: ProgressWatch | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         readiness = dict(metadata.get("readiness") or {})
         readiness_type = str(readiness.get("type") or "process_alive")
@@ -470,8 +546,14 @@ class DurableServiceManager:
         interval_s = max(0.02, min(float(readiness.get("interval_s") or 0.1), 1.0))
         service_id = str(metadata.get("service_id") or "")
         ready_path = self._service_dir(service_id) / SERVICE_PREVIEW_READY
-        last_detail = ""
         while True:
+            if cancel_check is not None and cancel_check():
+                return {
+                    "type": readiness_type,
+                    "status": ReadinessStatus.FAILED.value,
+                    "detail": "stopped before it was ready",
+                }
+            answered = True
             alive, identity_valid = self._metadata_process_alive(metadata)
             if not alive or not identity_valid:
                 return {
@@ -490,13 +572,11 @@ class DurableServiceManager:
                 host = str(ready["probe_host"])
                 port = int(ready["port"])
                 try:
-                    with socket.create_connection(
-                        (host, port), timeout=min(interval_s, 0.5)
-                    ) as conn:
+                    with socket.create_connection((host, port), timeout=_PROBE_TIMEOUT_S) as conn:
                         ownership = _endpoint_ownership(
                             metadata,
                             peer=conn.getpeername(),
-                            timeout_s=max(0.01, deadline - time.monotonic()),
+                            timeout_s=max(_PROBE_TIMEOUT_S, deadline - time.monotonic()),
                         )
                         if not ownership["endpoint_owned"]:
                             raise OSError(ownership["detail"])
@@ -513,12 +593,16 @@ class DurableServiceManager:
                             **ownership,
                         }
                 except OSError as exc:
+                    answered = not isinstance(exc, TimeoutError)
                     last_detail = str(exc)
-            if time.monotonic() >= deadline:
+            stuck = watch.verdict() if watch is not None else None
+            if time.monotonic() >= deadline or stuck is not None:
                 return {
                     "type": readiness_type,
-                    "status": ReadinessStatus.FAILED.value,
-                    "detail": last_detail or "readiness probe timed out",
+                    "status": (
+                        ReadinessStatus.FAILED if answered else ReadinessStatus.UNKNOWN
+                    ).value,
+                    "detail": f"{last_detail}; {stuck}" if stuck else last_detail,
                 }
             time.sleep(min(interval_s, max(0.0, deadline - time.monotonic())))
 
@@ -622,7 +706,7 @@ class DurableServiceManager:
             json.dumps(_sanitize_metadata(metadata), indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
-        os.replace(temporary, path)
+        replace_file(temporary, path)
 
     def _remove_metadata(self, metadata: dict[str, Any]) -> None:
         service_id = str(metadata.get("service_id") or "")
@@ -873,6 +957,8 @@ def _metadata_public_payload(
         "failure_category": None
         if status == DurableServiceStatus.RUNNING.value
         and readiness.get("status") == ReadinessStatus.READY.value
+        else "readiness_unknown"
+        if readiness.get("status") == ReadinessStatus.UNKNOWN.value
         else "service_not_ready",
     }
     preview_url = str(metadata.get("preview_url") or "").strip()
@@ -900,6 +986,7 @@ def _sanitize_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
         "pgid",
         "pid_start_token",
         "started_at_wall",
+        "session_id",
         "root",
         "cwd",
         "execution_directory_identity",
@@ -1041,6 +1128,8 @@ def _endpoint_ownership(
             "listener_pids": sorted({item.pid for item in matches}),
             "detail": "endpoint listener belongs to the launched service",
         }
+    except subprocess.TimeoutExpired:
+        raise TimeoutError("the list of listening programs was not read in time") from None
     except (
         psutil.Error,
         OSError,
@@ -1057,7 +1146,9 @@ def _macos_tcp_listeners(timeout_s: float) -> list[Any]:
     psutil's global scan requires root on macOS. The system netstat reads the
     kernel table, including unrelated listeners and their owning PIDs. Unknown
     output is an error, never an empty or partially trusted ownership result.
+    Where macOS gives this program no table at all, the user's processes are asked.
     """
+    started = time.monotonic()
     result = subprocess.run(
         ["/usr/sbin/netstat", "-anv", "-p", "tcp"],
         capture_output=True,
@@ -1066,7 +1157,53 @@ def _macos_tcp_listeners(timeout_s: float) -> list[Any]:
         timeout=max(0.01, timeout_s),
         env={**os.environ, "LC_ALL": "C"},
     )
+    if not result.stdout.strip():
+        # What a program without a developer's signature gets, and whatever it starts.
+        return _own_processes_tcp_listeners(timeout_s - (time.monotonic() - started))
     return _parse_macos_tcp_listeners(result.stdout)
+
+
+def _own_processes_tcp_listeners(timeout_s: float) -> list[Any]:
+    """The listeners of every process of this user, as each process reports them.
+
+    macOS shows a process's sockets to its own user only. A listener of another user can't
+    be mistaken for ours: the kernel refuses to bind an address and port that overlap with
+    those of another user's socket, except for root. A process of this user that can't be
+    read leaves the answer open, so it is an error.
+    """
+    deadline = time.monotonic() + timeout_s
+    user = os.geteuid()
+    listeners: list[Any] = []
+    for process in psutil.process_iter():
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired("listening programs", timeout_s)
+        try:
+            connections = process.net_connections(kind="tcp")
+        except psutil.NoSuchProcess:
+            continue
+        except psutil.AccessDenied:
+            try:
+                if process.uids().effective == user:
+                    raise
+            except psutil.NoSuchProcess:
+                pass
+            continue
+        for connection in connections:
+            if connection.status != psutil.CONN_LISTEN or not connection.laddr:
+                continue
+            address, port = connection.laddr
+            # An IPv6 wildcard usually takes IPv4 connections too, as netstat's tcp46 says.
+            addresses = ["0.0.0.0", "::"] if address == "::" else [address]
+            listeners.extend(
+                SimpleNamespace(
+                    type=socket.SOCK_STREAM,
+                    status=psutil.CONN_LISTEN,
+                    laddr=SimpleNamespace(ip=ip, port=port),
+                    pid=process.pid,
+                )
+                for ip in addresses
+            )
+    return listeners
 
 
 def _parse_macos_tcp_listeners(output: str) -> list[Any]:
@@ -1317,24 +1454,6 @@ def _terminate_popen_tree(popen: subprocess.Popen[bytes], *, timeout_s: float) -
         popen.wait(timeout=_KILL_TIMEOUT_S)
 
 
-def _terminate_pid_or_group(*, pid: int, pgid: Any, timeout_s: float) -> None:
-    if pid <= 0:
-        return
-    if os.name == "nt":  # pragma: no cover - exercised on Windows
-        _terminate_windows_process_tree(pid=pid, timeout_s=timeout_s)
-        return
-    _signal_pid_or_group(pid=pid, pgid=pgid, sig=signal.SIGTERM)
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        if not _pid_exists(pid):
-            return
-        if _pid_is_zombie(pid):
-            _signal_pid_or_group(pid=pid, pgid=pgid, sig=signal.SIGKILL)
-            return
-        time.sleep(0.05)
-    _signal_pid_or_group(pid=pid, pgid=pgid, sig=signal.SIGKILL)
-
-
 def _terminate_windows_process_tree(*, pid: int, timeout_s: float) -> None:
     if pid <= 0:
         return
@@ -1411,55 +1530,6 @@ def _terminate_windows_process_tree(*, pid: int, timeout_s: float) -> None:
             terminate_process(handle, 1)
         finally:
             close_handle(handle)
-
-
-def _signal_pid_or_group(*, pid: int, pgid: Any, sig: int) -> None:
-    if os.name != "nt" and isinstance(pgid, int) and pgid > 0:
-        try:
-            os.killpg(pgid, sig)
-            return
-        except ProcessLookupError:
-            return
-        except PermissionError:
-            # On macOS, an exited-but-unreaped process may keep its PID while its
-            # process group is no longer signalable. Fall back to the leader PID;
-            # a genuine permission failure still propagates from this call.
-            pass
-    with _ignore_process_lookup():
-        os.kill(pid, sig)
-
-
-def _pid_is_zombie(pid: int) -> bool:
-    if os.name == "nt" or pid <= 0:
-        return False
-    stat_path = Path("/proc") / str(pid) / "stat"
-    try:
-        text = stat_path.read_text(encoding="utf-8")
-    except OSError:
-        text = ""
-    if text:
-        try:
-            state = text.rsplit(") ", 1)[1].split(maxsplit=1)[0]
-        except (IndexError, ValueError):
-            state = ""
-        if state:
-            return state == "Z"
-
-    ps = shutil.which("ps")
-    if not ps:
-        return False
-    try:
-        completed = subprocess.run(
-            [ps, "-o", "stat=", "-p", str(pid)],
-            check=False,
-            capture_output=True,
-            **command_text(),
-            timeout=1.0,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    state = completed.stdout.strip().split(maxsplit=1)[0] if completed.stdout.strip() else ""
-    return state.startswith("Z")
 
 
 class _ignore_process_lookup:

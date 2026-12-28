@@ -20,13 +20,17 @@ unless the sandbox leaves the command no route to a remote. Then only a remote w
 the command states still does; staging, committing and branching follow the mode.
 
 Matching parses the command (``shell_command_lexer``) instead of searching its text, so
-``echo "git reset --hard"`` is not a reset and ``cmd /c "git clean -fdx"`` is.
+``echo "git reset --hard"`` is not a reset and ``cmd /c "git clean -fdx"`` is. Conditions,
+variables and programs in front of a command (``then``, ``CI=1``, ``timeout 60``, ``npx``) are
+read past. A script or a build task that publishes (``make deploy``) is not opened.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 
+from .command_deletes import command_words
 from .read_only_commands import credential_argument, names_credential_file
 from .shell_command_lexer import (
     ShellDialect,
@@ -46,7 +50,16 @@ _PUBLISH: dict[str, set[str]] = {
     "cargo": {"publish", "yank"},
     "gem": {"push", "yank"},
     "twine": {"upload"},
-    "docker": {"push"},
+    "uv": {"publish"},
+    "poetry": {"publish"},
+    "hatch": {"publish"},
+    "flit": {"publish"},
+    "pdm": {"publish"},
+    "dotnet": {"push"},
+    "mvn": {"deploy"},
+    "gradle": {"publish"},
+    "gradlew": {"publish"},
+    "docker": {"push", "--push"},
     "podman": {"push"},
     "nuget": {"push", "delete"},
     "terraform": {"apply", "destroy", "import", "taint"},
@@ -75,7 +88,18 @@ _PUBLISH: dict[str, set[str]] = {
     "flyctl": {"deploy", "destroy"},
     "fly": {"deploy", "destroy"},
     "vercel": {"deploy", "--prod", "remove", "rm"},
+    "cdk": {"deploy", "destroy"},
+    "sam": {"deploy", "delete"},
+    "serverless": {"deploy", "remove"},
+    "sls": {"deploy", "remove"},
 }
+_PUBLISHING_CMDLETS = {"publish-module", "publish-script", "publish-psresource"}
+# Programs that run another program, which is named among their arguments.
+_PROGRAM_RUNNERS = {
+    *("npx", "bunx", "uvx", "npm", "pnpm", "yarn", "bun", "pipx", "uv", "poetry", "pdm", "hatch"),
+    *("bundle", "xargs", "start", "start-process"),
+}
+_PYTHON = re.compile(r"(?:python|pypy)[\d.]*|py")
 _GH_CHANGES = {
     "release": {"create", "delete", "edit", "upload"},
     "repo": {"create", "delete", "archive", "edit", "rename", "fork"},
@@ -106,6 +130,10 @@ _CLOUD_READ_VERBS = {
     "account",
     "configure",
 }
+_CLOUD_CHANGE_VERBS = {
+    *("create", "delete", "remove", "rm", "update", "set", "put", "deploy", "destroy", "purge"),
+    *("add", "attach", "detach", "start", "stop", "restart", "terminate", "disable", "enable"),
+}
 _GIT_GLOBAL_WITH_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
 
 
@@ -124,9 +152,7 @@ def _reasons(command: str, dialect: ShellDialect, *, depth: int) -> list[str]:
         return []
     found: list[str] = []
     for item in split_simple_commands(command, dialect=dialect, strict=False) or []:
-        words = list(item.words)
-        while words and command_name(words[0]) in {"sudo", "doas", "command", "nohup", "call"}:
-            words = words[1:]
+        words, _elsewhere = command_words(item, dialect)
         for redirect in item.redirects:
             if redirect.operator != "<" and names_credential_file(redirect.target):
                 found.append(f"writes a credential file ({redirect.target})")
@@ -153,32 +179,75 @@ def _simple_reasons(words: list[str]) -> list[str]:
         if reason:
             found.append(reason)
         return found
-    if name == "python" or name == "python3" or name == "py":
-        if len(arguments) >= 3 and arguments[0] == "-m" and arguments[1] == "twine":
-            if arguments[2] == "upload":
-                found.append("publishes a package (twine upload)")
-        return found
-    verbs = _PUBLISH.get(name)
-    if verbs is not None:
-        if name == "vercel" and not arguments:
-            found.append("deploys (vercel)")
-        elif any(a.lower() in verbs for a in arguments[:3]):
-            verb = next(a for a in arguments[:3] if a.lower() in verbs)
-            found.append(f"publishes or changes shared systems ({name} {verb})")
-        return found
+    if name in _PUBLISHING_CMDLETS:
+        return [f"publishes a package ({words[0]})"]
+    verbs = _PUBLISH.get(name, set())
+    verb = next((a for a in _leading(arguments) if a.lower() in verbs), None)
+    if name == "vercel" and not arguments:
+        found.append("deploys (vercel)")
+    elif verb is not None:
+        found.append(f"publishes or changes shared systems ({name} {verb})")
+    elif inner := _program_inside(name, arguments):
+        return _simple_reasons(inner)
     if name == "gh" and arguments:
         group = arguments[0].lower()
         changes = _GH_CHANGES.get(group)
         if changes and any(a in changes for a in arguments[1:]):
             found.append(f"changes GitHub ({' '.join(words[:3])})")
         return found
-    if name in _CLOUD_CLIS and arguments:
-        if not any(
-            a.lower() in _CLOUD_READ_VERBS or a.lower().startswith(("describe", "list", "get"))
-            for a in arguments[:4]
-        ):
-            found.append(f"changes cloud resources ({name})")
+    if name in _CLOUD_CLIS and arguments and not _reads_cloud(arguments):
+        found.append(f"changes cloud resources ({name})")
     return found
+
+
+def _leading(arguments: list[str]) -> Iterator[str]:
+    """The options, and the words among which the program's own command must be.
+
+    A word after an option may be that option's value or the command, so it does not count
+    towards the three words after which only names follow.
+    """
+
+    named = 0
+    after_option = False
+    for argument in arguments:
+        option = argument.startswith("-")
+        if option or named < 3:
+            yield argument
+        if argument == "--":
+            return
+        named += not option and not after_option
+        after_option = option and "=" not in argument
+
+
+def _program_inside(name: str, arguments: list[str]) -> list[str]:
+    """The command in ``npx wrangler deploy``, ``uv run twine upload`` and ``python -m twine …``."""
+
+    if _PYTHON.fullmatch(name):
+        return arguments[arguments.index("-m") + 1 :] if "-m" in arguments else []
+    if name not in _PROGRAM_RUNNERS:
+        return []
+    known = _PUBLISH.keys() | _CLOUD_CLIS | {"git", "gh"}
+    for index, argument in enumerate(arguments):
+        program = command_name(argument.partition("@")[0] or argument)
+        # `npx -p wrangler wrangler deploy`: the program is the last of equal words.
+        if program in known and arguments[index + 1 : index + 2] != [argument]:
+            return [program, *arguments[index + 1 :]]
+    return []
+
+
+def _reads_cloud(arguments: list[str]) -> bool:
+    """Whether a cloud program only looks. Its action stands before the name of what it is for."""
+
+    after_option = False
+    for argument in arguments:
+        word = argument.lower()
+        if not after_option or word in _CLOUD_CHANGE_VERBS:
+            if word in _CLOUD_READ_VERBS or word.startswith(("describe", "list", "get")):
+                return True
+            if re.split(r"[-:]", word)[0] in _CLOUD_CHANGE_VERBS and not word.startswith("-"):
+                return False
+        after_option = word.startswith("-") and "=" not in word
+    return False
 
 
 def _git_reason(arguments: list[str]) -> str | None:
@@ -200,6 +269,10 @@ def _git_reason(arguments: list[str]) -> str | None:
         "--" in options or "." in positionals or flags & {"-f", "--force"}
     ):
         return "discards uncommitted changes (git checkout -- …)"
+    if subcommand == "checkout" and len(positionals) > 1:
+        makes_branch = flags & {"--orphan", "--track"} or set(short) & set("bBt")
+        if not makes_branch:  # git checkout HEAD~1 src/app.py
+            return "discards uncommitted changes (git checkout … file)"
     if subcommand == "restore" and not (
         {"--staged", "-S"} & flags and not {"--worktree", "-W"} & flags
     ):

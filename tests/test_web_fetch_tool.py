@@ -5,6 +5,7 @@ import json
 import socket
 import ssl
 import time
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -757,6 +758,29 @@ def test_a_pdf_longer_than_the_reading_limit_says_its_text_could_not_be_read(
         )
     # The site responded; an oversized file is URL-specific and must not
     # disable web tools for the rest of the turn.
+    assert excinfo.value.recoverable is True
+
+
+def test_a_pdf_that_arrives_too_slowly_is_not_called_too_large(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class SlowBody(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"%PDF-1.7\n"
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(web_mod, "_resolve_host_addresses", lambda _host, _port: ["93.184.216.34"])
+    monkeypatch.setattr(web_mod, "_TOTAL_TIMEOUT_SECONDS", 0.1)
+    with pytest.raises(web_mod.WebFetchError, match="too slowly") as excinfo:
+        web_mod.web_fetch(
+            url="https://docs.example.com/έκθεση.pdf",
+            transport=httpx.MockTransport(
+                lambda _request: httpx.Response(
+                    200, headers={"content-type": "application/pdf"}, stream=SlowBody()
+                )
+            ),
+            read_pdf=True,
+        )
     assert excinfo.value.recoverable is True
 
 

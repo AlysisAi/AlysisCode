@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from alysis_code.agent.acceptance_contract import AcceptanceCriterionKind, AcceptanceCriterionStatus
-from alysis_code.agent.task_artifact_binding import TOOL_NAME
+from alysis_code.agent.task_artifact_binding import TOOL_NAME, TOOL_RULES
 from alysis_code.agent_loop import ToolDef, create_session
 from alysis_code.config import AppConfig
 from alysis_code.llm.openai_compat import LLMResponse, ToolCall
@@ -129,6 +129,8 @@ def test_actual_turn_binding_precedes_work_and_cannot_certify_missing_output(tmp
                 mentions = json.loads(guidance.split("Detected mentions: ", 1)[1])
                 # Hints only: tokens written like a file, in the request's spelling.
                 assert mentions == ["bundle.zip", "notes.txt", "Supplies.csv"]
+                # The rules come with the turn that needs them, not with every request.
+                assert TOOL_RULES in guidance and TOOL_RULES not in json.dumps(kwargs["tools"])
             if any(
                 e["type"] == "task_artifact_interpretation" for e in session.store.events_snapshot()
             ):
@@ -137,7 +139,7 @@ def test_actual_turn_binding_precedes_work_and_cannot_certify_missing_output(tmp
                     for m in kwargs["messages"]
                     if m.get("role") == "system" and isinstance(m.get("content"), str)
                 )
-                assert "Detected mentions: " not in system
+                assert "Detected mentions: " not in system and TOOL_RULES not in system
                 assert "Submit task_artifacts alone" not in system
             names = {item["function"]["name"] for item in kwargs.get("tools", [])}
             assert TOOL_NAME in names
@@ -430,3 +432,59 @@ def test_followup_binding_uses_durable_user_text_without_enrolling_external_acce
         assert not (tmp_path / "external").exists()
     finally:
         session.close()
+
+
+def test_a_refused_declaration_says_that_the_work_goes_on_without_it(tmp_path):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    session = create_session(
+        cfg=AppConfig(
+            model="test-model",
+            stream=False,
+            routing_mode="code_only",
+            web_search_mode="off",
+            # The refusal and the work after it are tested here, not the sandbox: where the
+            # sandbox can't run, Alysis writes nothing in its default mode.
+            extra_fields={"shell_sandbox": {"mode": "off"}},
+        ),
+        root=root,
+        mode="fullaccess",
+        yes=False,
+        max_steps=4,
+        no_log=False,
+        api_key_override="fixture-key",
+        surface=NoopSurface(),
+        enable_compaction=False,
+        session_log_dir_override=tmp_path / "sessions",
+    )
+    invented = {"name": "/elsewhere/αρχείο.txt", "directory": "", "role": "required_output"}
+    answers = [
+        ToolCall(id="declare", name=TOOL_NAME, arguments={"paths": [invented]}),
+        ToolCall(id="work", name="fs_write", arguments={"path": "αρχείο.txt", "content": "νέο"}),
+    ]
+    refusals = []
+
+    class Client:
+        model = "test-model"
+        temperature = 0.2
+
+        def chat(self, **kwargs):
+            refusals.extend(
+                json.loads(message["content"])["message"]
+                for message in kwargs["messages"]
+                if message.get("tool_call_id") == "declare" and not refusals
+            )
+            if answers:
+                return LLMResponse(content="", tool_calls=[answers.pop(0)], raw={})
+            return LLMResponse(content="Έτοιμο.", tool_calls=[], raw={})
+
+    session.client = Client()
+    try:
+        session.run_turn('Φτιάξε το "νέα/αρχείο.txt" και γράψε μέσα "νέο".')
+    finally:
+        session.close()
+    (refusal,) = refusals
+    assert "verbatim" in refusal
+    assert "the task does not wait for it" in refusal
+    assert "Do not ask the user to confirm or repeat a path" in refusal
+    assert (root / "αρχείο.txt").read_text(encoding="utf-8") == "νέο"

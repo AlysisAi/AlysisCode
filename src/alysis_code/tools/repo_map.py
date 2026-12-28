@@ -11,7 +11,7 @@ from ..file_classification import BROAD_SOURCE_EXTENSIONS, CODE_SCAN_SKIP_DIR_NA
 from ..repo_scan import scan_workspace
 from ..workspace_context import resolve_workspace_context
 from .symbols import SymbolSearchError, symbol_search
-from .test_discovery import _git_changed_paths, test_discover
+from .test_discovery import CHANGED_FILES_UNKNOWN, _git_changed_paths, test_discover
 
 _MAX_FILE_BYTES = 512 * 1024
 _MAX_SCAN_FILES = 900
@@ -21,7 +21,6 @@ _TS_SOURCES = {
     ".mjs": (".mts",),
     ".cjs": (".cts",),
 }
-_GIT_TIMEOUT_S = 2.0
 _IMPORT_RE = re.compile(
     r"""(?:import\s+[^'"]+\s+from\s+|export\s+[^'"]+\s+from\s+|require\()\s*['"]([^'"]+)['"]"""
 )
@@ -58,8 +57,11 @@ def repo_map(
     safe_depth = max(0, min(int(depth), 4))
     normalized_paths = _normalized_input_paths(root=root_abs, paths=paths or [])
     normalized_symbols = [str(symbol).strip() for symbol in (symbols or []) if str(symbol).strip()]
+    changed_unknown = False
     if not normalized_paths:
-        normalized_paths = _git_changed_paths(root_abs)[:safe_max]
+        changed_paths = _git_changed_paths(root_abs)
+        changed_unknown = changed_paths is None
+        normalized_paths = (changed_paths or [])[:safe_max]
 
     symbol_matches = _symbol_matches(root_abs, normalized_symbols, safe_max=max(1, safe_max // 3))
     for match in symbol_matches:
@@ -147,6 +149,7 @@ def repo_map(
         "manifests": list(scan.get("manifests") or [])[:10],
         "depth": safe_depth,
         "heuristic": True,
+        **({"changed_files_note": CHANGED_FILES_UNKNOWN} if changed_unknown else {}),
     }
 
 

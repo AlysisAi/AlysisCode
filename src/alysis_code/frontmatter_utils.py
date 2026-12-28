@@ -5,6 +5,7 @@ from typing import Any
 
 
 def split_frontmatter(text: str) -> tuple[str | None, str]:
+    text = text.removeprefix("\ufeff")  # the mark Windows programs may start a file with
     if not text.startswith("---"):
         return None, text
     lines = text.splitlines()

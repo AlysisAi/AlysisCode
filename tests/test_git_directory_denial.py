@@ -63,7 +63,7 @@ def test_denial_while_asking_for_the_filters_is_the_same_denial(tmp_path, monkey
             argv, 128, b"", b"fatal: cannot change to 'C:\\synthetic': Permission denied\n"
         )
 
-    monkeypatch.setattr(bounded_capture, "run_capture", denied)
+    monkeypatch.setattr(bounded_capture, "run_patiently", denied)
     with pytest.raises(git.GitError, match="git_directory_access_denied"):
         git._run_git(tmp_path, ["status"])
 

@@ -2,14 +2,22 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from ..ide.protocol import redact_secrets
+from ..kept_output import start_and_end
 from ..private_artifact_io import _atomic_private_write_text
 from ..session_artifacts import SessionArtifactLayout
+from ..tools.artifacts import DEFAULT_SESSION_ARTIFACT_READ_BYTES
 from ..tools.registry import summarize_tool_output_chunk
+
+# Of a value beside a stored text, such as the pages left or a note on how to go on.
+MAX_KEPT_VALUE_CHARS = 1_000
+# What a document says, unlike what a change to one reports.
+_DOCUMENT_READ_STATUSES = frozenset({"read", "searched", "extracted", "inspected", "compared"})
 
 
 @dataclass(frozen=True)
@@ -59,12 +67,17 @@ class ToolOutputOffloader:
         threshold_chars: int,
         preview_chars: int,
         workspace_artifacts_enabled: bool = True,
+        document_room: Callable[[], int] | None = None,
     ) -> None:
         self._artifact_layout = artifact_layout
         self._session_artifact_root = artifact_layout.filesystem_root.resolve()
         self._workspace_root = workspace_root.resolve() if workspace_root is not None else None
         self._threshold_chars = max(1, int(threshold_chars))
         self._preview_chars = max(1, int(preview_chars))
+        # How many bytes of documents one round of tool calls may bring whole, and how many bytes
+        # of saved pages stay in the history.
+        self._document_room = document_room
+        self._document_bytes = 0
         # Retained for constructor compatibility; artifacts always follow the
         # session store, including when that store is outside the workspace.
         _ = workspace_artifacts_enabled
@@ -84,7 +97,12 @@ class ToolOutputOffloader:
     def project_completed_artifact_reads(
         self, messages: list[dict[str, Any]], *, current_user_message: dict[str, Any]
     ) -> list[dict[str, Any]]:
-        """Keep replayable range references in model history after a turn ends."""
+        """Keep the latest pages and documents in model history after a turn, and notes of the rest.
+
+        A model that no longer sees what it read takes its own right answer back, so they stay
+        while there is room for them. The room is that of the model in use now: a chat that goes
+        on with a smaller one still fits.
+        """
         boundary = next(
             (index for index, message in enumerate(messages) if message is current_user_message),
             None,
@@ -93,36 +111,69 @@ class ToolOutputOffloader:
             return messages
 
         projected = list(messages)
-        artifact_calls: set[str] = set()
+        pages: list[tuple[int, int, str]] = []
+        shortened = {
+            "session_artifact_read": self._artifact_read_reference,
+            "document_operation": self._document_note,
+        }
+        reading: dict[str, str] = {}
         for index, message in enumerate(messages[:boundary]):
             if message.get("role") == "assistant":
                 calls = message.get("tool_calls")
-                artifact_calls = (
+                reading = (
                     {
-                        call["id"]
+                        call["id"]: call["function"]["name"]
                         for call in calls
                         if isinstance(call, dict)
                         and isinstance(call.get("id"), str)
                         and isinstance(call.get("function"), dict)
-                        and call["function"].get("name") == "session_artifact_read"
+                        and call["function"].get("name") in shortened
                     }
                     if isinstance(calls, list)
-                    else set()
+                    else {}
                 )
                 continue
             call_id = message.get("tool_call_id")
             if (
                 message.get("role") == "tool"
                 and isinstance(call_id, str)
-                and call_id in artifact_calls
+                and (name := reading.pop(call_id, None))
             ):
-                artifact_calls.discard(call_id)
                 content = message.get("content")
                 if isinstance(content, str) and len(content) >= self._threshold_chars:
-                    brief = self._artifact_read_reference(content)
+                    brief = shortened[name](content)
                     if brief is not None:
-                        projected[index] = {**message, "content": brief}
+                        size = len(content.encode("utf-8", errors="replace"))
+                        pages.append((index, size, brief))
+        room = self._document_room() if self._document_room is not None else 0
+        for index, size, brief in reversed(pages):
+            room -= size
+            if room < 0:
+                projected[index] = {**messages[index], "content": brief}
         return projected
+
+    def _document_note(self, content: str) -> str | None:
+        try:
+            result = json.loads(content)
+        except ValueError:
+            return None
+        if (
+            not isinstance(result, dict)
+            or result.get("status") not in _DOCUMENT_READ_STATUSES
+            or result.get("offloaded")
+        ):
+            return None
+        kept = {
+            key: value
+            for key, value in result.items()
+            if len(json.dumps(value, ensure_ascii=False)) <= self._preview_chars // 4
+        }
+        kept["left_out"] = (
+            "You read this earlier in the conversation. Its text was taken out of this message to "
+            "make room, and what you answered from it still holds. Read the same part again when "
+            "you need its words."
+        )
+        return json.dumps(kept, ensure_ascii=False)
 
     def _artifact_read_reference(self, content: str) -> str | None:
         try:
@@ -149,11 +200,25 @@ class ToolOutputOffloader:
         except (OSError, RuntimeError, ValueError):
             return None
         page.pop("content")
-        page["content_preview"] = body[: self._preview_chars]
-        page["artifact_read"] = {"locator": locator, "offset": offset, "max_bytes": read_limit}
-        page["content_note"] = (
-            "Use session_artifact_read with artifact_read to reopen the full range."
-        )
+        page.pop("truncated", None)
+        # A model takes what stands here for all it ever got. Shown only the beginning, it told the
+        # person that its right answer from the full text was made up. So nothing of the text
+        # stays, and the first words say that it was read.
+        page = {
+            "note": (
+                f"You received and read all {page.get('bytes_returned', len(body))} bytes of this "
+                "range here before you wrote your next message, and what you said from them came "
+                "from the full text. They were removed from this history afterwards to save "
+                "space. Use session_artifact_read with artifact_read to read them again."
+                + (
+                    f" The content goes on after this range, from offset {page['next_offset']}."
+                    if page.get("has_more") and page.get("next_offset")
+                    else ""
+                )
+            ),
+            **page,
+            "artifact_read": {"locator": locator, "offset": offset, "max_bytes": read_limit},
+        }
         reference = json.dumps(page, ensure_ascii=False)
         return reference if len(reference) < len(content) else None
 
@@ -278,6 +343,49 @@ class ToolOutputOffloader:
             raise ValueError("tool output artifact path cannot be a symlink")
         return candidate
 
+    def _command_preview(self, result: Any) -> tuple[str, int] | None:
+        """What a command printed, with its end: errors and totals stand there."""
+        if not isinstance(result, dict) or not isinstance(result.get("stdout"), str):
+            return None
+        room = self._preview_chars if result.get("exit_code") == 0 else 2 * self._preview_chars
+        rest = {key: value for key, value in result.items() if key not in {"stdout", "stderr"}}
+        left = room - len(json.dumps(rest, ensure_ascii=False))
+        # With next to no room the line about what is missing would take most of it.
+        if left < max(room // 2, 200):
+            return None
+        errors, _ = start_and_end(str(result.get("stderr") or ""), max_chars=left // 2)
+        printed, _ = start_and_end(result["stdout"], max_chars=max(left // 2, left - len(errors)))
+        shown = json.dumps({**rest, "stdout": printed, "stderr": errors}, ensure_ascii=False)
+        return shown, len(shown)
+
+    def start_round(self) -> None:
+        """The tool calls of one model reply share the room for documents."""
+        self._document_bytes = 0
+
+    def _reaches_the_model_whole(self, tool_name: str, result: Any, content_json: str) -> bool:
+        """Whether what was read is given whole, not as its beginning with a stored copy.
+
+        A preview hid all but the first page of an ordinary contract. The rest came in pieces that
+        left the history after the turn, and the model then took back what it had read there.
+        Part of a text file is as long as the model asked for, and a check has shortened its own
+        output. When one page of the stored copy would hold all of it, storing it saves nothing
+        and costs one more request.
+        """
+        if self._document_room is None or not isinstance(result, dict):
+            return False
+        size = len(content_json.encode("utf-8", errors="replace"))
+        if tool_name == "document_operation":
+            if result.get("status") not in _DOCUMENT_READ_STATUSES:
+                return False
+        elif (
+            tool_name not in {"fs_read", "verify_run"} or size > DEFAULT_SESSION_ARTIFACT_READ_BYTES
+        ):
+            return False
+        if self._document_bytes + size > self._document_room():
+            return False
+        self._document_bytes += size
+        return True
+
     def maybe_offload(
         self,
         *,
@@ -295,6 +403,11 @@ class ToolOutputOffloader:
                 for key in ("total_lines", "returned_range", "next_range")
                 if key in result
             }
+        if isinstance(result, dict) and "rest_of_file" in result:
+            continuation_metadata = {
+                **(continuation_metadata or {}),
+                "rest_of_file": result["rest_of_file"],
+            }
         if tool_name == "git_diff" and isinstance(result, dict):
             # Preserve pagination even when a diff page is stored as an artifact,
             # including next_offset=None on the final page.
@@ -308,6 +421,14 @@ class ToolOutputOffloader:
                 key: result[key]
                 for key in ("generation", "next_cursor", "next_offset", "total", "general_total")
                 if key in result
+            }
+        if tool_name == "document_operation" and isinstance(result, dict):
+            # The text of a long file is stored. What says how to go on (the pages left, the ones
+            # to look at, the files inside) comes after it and would be cut off with it.
+            continuation_metadata = {
+                key: value
+                for key, value in result.items()
+                if len(json.dumps(value, ensure_ascii=False, default=str)) <= MAX_KEPT_VALUE_CHARS
             }
         if tool_name in {
             "embedded_browser_open",
@@ -383,9 +504,13 @@ class ToolOutputOffloader:
             continuation_metadata["element_details"] = (
                 "Use these observed refs with snapshot_id. Read the linked artifact for omitted controls or option values; never guess them."
             )
-        preview_text, preview_chars = _truncated_preview(content_json, self._preview_chars)
+        preview_text, preview_chars = self._command_preview(result) or _truncated_preview(
+            content_json, self._preview_chars
+        )
         shape_threshold_chars = self._transcript_shape_threshold_chars()
-        if original_chars < shape_threshold_chars:
+        if original_chars < shape_threshold_chars or self._reaches_the_model_whole(
+            tool_name, result, content_json
+        ):
             return OffloadResult(
                 content_for_message=content_json,
                 offloaded=False,
@@ -494,18 +619,14 @@ class ToolOutputOffloader:
             )
         except Exception as exc:
             safe_error = str(redact_secrets(str(exc)))
-            fallback_preview, fallback_preview_chars = _truncated_preview(
-                content_json,
-                self._preview_chars,
-            )
             content_for_message = self._build_transcript_stub(
                 tool_name=tool_name,
                 tool_call_id=tool_call_id,
                 step=step,
                 content_json=content_json,
                 original_chars=original_chars,
-                preview_text=fallback_preview,
-                preview_chars=fallback_preview_chars,
+                preview_text=preview_text,
+                preview_chars=preview_chars,
                 offloaded=False,
                 transcript_shaped=True,
                 error=safe_error,
@@ -520,7 +641,7 @@ class ToolOutputOffloader:
                 artifact_readable_via_fs=False,
                 artifact_location=None,
                 original_chars=original_chars,
-                preview_chars=fallback_preview_chars,
+                preview_chars=preview_chars,
                 message_chars=len(content_for_message),
                 error=safe_error,
             )

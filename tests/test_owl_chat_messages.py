@@ -5,7 +5,7 @@ from contextlib import closing
 import pytest
 
 from alysis_code.acp.owl_turn import OwlTurnStream
-from alysis_code.agent.owl_messages import NOTE_UNFOLLOWED, SEND
+from alysis_code.agent.owl_messages import GUIDANCE, NOTE_UNFOLLOWED, SEND
 from alysis_code.agent.owl_outcome_check import RESULT_CHECK_INSTRUCTIONS
 from alysis_code.agent.tool_definition import ToolDef
 from alysis_code.llm.types import LLMResponse, ToolCall
@@ -58,7 +58,9 @@ def test_foreground_chat_delivers_distinct_messages(workspace, monkeypatch, deli
         terminal = _terminal(host, sid)
         events = _owl_events(host, sid)
         assert terminal["type"] == "turn.done", events
-        assert SEND in repr(calls[0])
+        # The answer is the reply: told to send it with a tool, a model took any other one instead.
+        offered = next(t["function"] for t in calls[0] if t["function"]["name"] == SEND)
+        assert offered["parameters"]["properties"]["kind"]["enum"] == ["ack", "update"]
         assert len(calls) == len(steps) + (delivery == "plain")
         assert "Private" not in repr(events)
         assert "hidden-lookup" not in repr(events)
@@ -101,6 +103,7 @@ def test_silent_turn_always_has_one_final_message(status):
         '```json\n{"toolCallId":"private"}\n```',
         "send_owl_message",
         "DEBUG: private",
+        "DEBUG: private\nINFO: also private",
         "e1f1ae56-5a39-41aa-916f-268137328ad1",
     ],
 )
@@ -245,9 +248,11 @@ def test_an_owl_that_names_a_step_and_answers_without_it_is_told_once(workspace,
         assert final["text"] == answer
         assert not checked
     else:
-        assert len(seen) == 3
+        # Then told once that its guess claims a result, a different fact. The same guess again
+        # keeps the card.
+        assert len(seen) == 4
         assert NOTE_UNFOLLOWED not in repr(events)
-        assert len(checked) == 1 and guess in checked[0]
+        assert len(checked) == 2 and all(guess in read for read in checked)
         assert terminal["type"] == "turn.blocked", events
         assert guess not in repr(events)
 
@@ -280,6 +285,13 @@ def test_an_acknowledgement_is_never_proof_of_work():
         "`step_count` is the number of steps.",
         "| Key | Value |\n| --- | --- |\n| step_count | 2 |",
         "[The source](https://example.org/a/b)",
+        "Your report is at ~/Documents/report.md, next to ./notes/plan.txt.",
+        "Η αναφορά είναι στο ~/Έγγραφα/αναφορά.docx.",
+        "/etc/hosts をメモ帳で開いてください。",
+        "The order ID in the file is e1f1ae56-5a39-41aa-916f-268137328ad1.",
+        "The log stops here:\nERROR: disk full\nFree some space and run it again.",
+        "Rename `call_user` to `notify`, then do step-2 of the guide.",
+        "In the API, `web_search` is the name of the built-in search tool.",
     ],
 )
 def test_chat_preserves_authored_examples_in_the_final_reply(answer):
@@ -353,3 +365,11 @@ def test_chat_lookup_does_not_make_an_opening_note_a_result(echo):
     assert [e["kind"] for e in messages] == (["final"] if echo == "late" else ["ack", "final"])
     assert messages[-1]["messageId"] == "outcome"
     assert messages[-1]["text"] != note
+
+
+def test_the_way_to_answer_is_no_ban_on_tools():
+    """Read alone, "without a tool" made owls refuse half the reminders they were asked for."""
+    sentences = " ".join(GUIDANCE.split()).split(". ")
+    [answer] = [sentence for sentence in sentences if "itself is the final answer" in sentence]
+    assert "needs no tool to reach them" in answer
+    assert not [sentence for sentence in sentences if "without a tool" in sentence]

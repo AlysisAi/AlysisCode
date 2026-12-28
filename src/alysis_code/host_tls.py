@@ -16,6 +16,8 @@ import os
 from collections.abc import Callable, MutableMapping
 from pathlib import Path
 
+from .atomic_io import replace_file
+
 EXTRA_CA_CERTS_ENV = "ALYSIS_EXTRA_CA_CERTS"
 _BASE_BUNDLE_ENV = "SSL_CERT_FILE"
 _CHILD_BUNDLE_ENVS = ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE")
@@ -63,7 +65,7 @@ def apply_extra_ca_certs(
             target_dir.mkdir(parents=True, exist_ok=True)
             tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
             tmp.write_bytes(merged)
-            os.replace(tmp, target)
+            replace_file(tmp, target)
     except OSError as exc:
         _emit(warn, f"{EXTRA_CA_CERTS_ENV} ignored: cannot write merged bundle: {exc}")
         return None

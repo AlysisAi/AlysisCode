@@ -258,32 +258,6 @@ def test_a_catalog_model_makes_pictures_as_its_connection_declares(tmp_path, pro
     assert {sent_json(request)["model"] for request in provider.requests} == {IMAGE_MODEL}
 
 
-def test_a_saved_connection_declares_it_only_where_the_image_request_reaches(tmp_path):
-    on = ImageGenerationConfig(enabled=True, model=IMAGE_MODEL)
-    off = ImageGenerationConfig(enabled=False, model=IMAGE_MODEL)
-    own_endpoint = ImageGenerationConfig(
-        enabled=True, model=IMAGE_MODEL, base_url="https://images.example.invalid/v1"
-    )
-    assert owl_images.for_connection(on, "openai_compat") is on
-    assert owl_images.for_connection(on, "anthropic_messages") is None
-    assert owl_images.for_connection(own_endpoint, "anthropic_messages") is own_endpoint
-    assert owl_images.for_connection(off, "openai_compat") is None
-    # The service settings carry the declaration from bootstrap JSON, validated like the
-    # engine's own settings.
-    declared = settings(tmp_path)
-    assert owl_images.declared(declared).model == IMAGE_MODEL
-    assert owl_images.declared(settings(tmp_path, images=False)) is None
-    with pytest.raises(ValueError):
-        Settings(
-            database=tmp_path / "x.sqlite3",
-            token="t" * 40,
-            api_key="k",
-            base_url=ENDPOINT,
-            model="m",
-            image_generation={"enabled": True, "max_images_per_call": 9},
-        )
-
-
 # ---------------------------------------------------------------- making and changing
 
 

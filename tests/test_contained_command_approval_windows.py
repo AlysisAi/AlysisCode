@@ -1409,7 +1409,7 @@ def test_the_command_card_says_it_too_and_from_the_right_folder(harness):
 
 
 def test_a_file_tools_own_words_are_not_read_as_a_command(harness, tmp_path):
-    from alysis_code.agent.action_approval import with_deletes
+    from alysis_code.agent.action_approval import found_deletes
 
     request = ApprovalRequest(
         kind="sandbox_access",
@@ -1418,4 +1418,4 @@ def test_a_file_tools_own_words_are_not_read_as_a_command(harness, tmp_path):
         command='fs_write {"content": "x; Remove-Item *"}',
         metadata={"tool": "fs_write"},
     )
-    assert with_deletes(request, root=tmp_path, dialect=lambda _tool: "powershell") is request
+    assert found_deletes(request, root=tmp_path, dialect=lambda _tool: "powershell") is None

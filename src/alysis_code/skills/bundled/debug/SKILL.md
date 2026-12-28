@@ -1,6 +1,7 @@
 ---
 name: debug
 description: Diagnose, reproduce, fix, and verify a concrete runtime/test failure as a fallback when no narrower discovered workflow governs the request.
+uses_tools: [shell_run]
 ---
 
 Use when: The user asks to diagnose, reproduce, or resolve a concrete runtime or test failure with an observable symptom.

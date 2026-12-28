@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 import alysis_code.agent_loop as agent_loop_mod
+from alysis_code.agent import reproduction_first
 from alysis_code.agent.completion_certificate import (
     CompletionCertificateInput,
     CompletionCertificateStatus,
@@ -22,7 +23,6 @@ from alysis_code.agent.completion_certificate import (
 )
 from alysis_code.agent.reproduction_first import (
     MAX_REPRO_REVISION_ROUNDS,
-    REPRO_NOT_REPRODUCING_ADVISORY,
     REPRODUCTION_FIRST_CONDITIONAL_DIRECTIVE,
     ReproAssessment,
     ReproPhase,
@@ -33,15 +33,12 @@ from alysis_code.agent.reproduction_first import (
     assess_reproduction,
     build_repro_artifacts_nudge_line,
     build_repro_nudge_line,
-    build_repro_pre_edit_advisory,
     classify_repro_phase,
     is_delivered_test_path,
     match_repro_artifacts,
     repro_blocks_finalization,
     surviving_repro_artifacts,
-    task_shape_from_turn_semantics,
 )
-from alysis_code.agent.turn_contract import TurnOutcome, TurnSemantics, TurnTaskShape
 from alysis_code.agent.verification import (
     TurnExecutionState,
     _completion_gate_nudge_message,
@@ -134,27 +131,6 @@ def _bugfix_state() -> TurnExecutionState:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("semantic_shape", "expected"),
-    [
-        (TurnTaskShape.BUG_FIX, TaskShape.BUG_FIX),
-        (TurnTaskShape.IMPROVEMENT, TaskShape.OTHER),
-        (TurnTaskShape.GENERAL, TaskShape.OTHER),
-        (TurnTaskShape.UNKNOWN, TaskShape.OTHER),
-    ],
-)
-def test_repro_task_shape_maps_validated_semantics(
-    semantic_shape: TurnTaskShape,
-    expected: TaskShape,
-) -> None:
-    semantics = TurnSemantics(outcome=TurnOutcome.CHANGE, task_shape=semantic_shape)
-    assert task_shape_from_turn_semantics(semantics) is expected
-
-
-def test_missing_semantic_contract_is_not_bug_fix_shaped() -> None:
-    assert task_shape_from_turn_semantics(None) is TaskShape.OTHER
-
-
 # ---------------------------------------------------------------------------
 # Test 2: artifact matching and phase classification (facts, not heuristics)
 # ---------------------------------------------------------------------------
@@ -202,6 +178,66 @@ def test_inline_code_path_literals_are_not_executed_repro_artifacts() -> None:
         == ()
     )
     assert match_repro_artifacts("ruby -we 'repro_slug.py'", {"repro_slug.py"}) == ()
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rm {}",
+        "git commit -F {}",
+        "cd src && git -c user.name='Zoë' commit -F {}",
+        "grep -n λάθος {}",
+        "cat {} | head -5",
+        "cp {} copy.txt; git add {}",
+        "findstr /n λάθος {}",
+        "Get-Content {} | Select-String λάθος",
+        "Test-Path {}; Get-Item {} | Select-Object Length",
+    ],
+)
+@pytest.mark.parametrize("host", ["posix", "cmd"])
+def test_a_file_that_is_only_handled_is_no_reproduction(
+    command: str, host: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(reproduction_first, "host_dialect", lambda: host)
+    assert match_repro_artifacts(command.replace("{}", "μήνυμα.txt"), {"μήνυμα.txt"}) == ()
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git add . && python {}",
+        "cat {} | python app.py",
+        "python app.py < {}",
+        "rm old.txt; ./{}",
+        "git add .; python {}",
+        "git add . & python {}",
+        "Get-Content {} -Raw | python -",
+        "python app.py | diff {} -",
+        "git bisect run ./{}",
+        "FEHLER=1 timeout 5 python {}",
+    ],
+)
+@pytest.mark.parametrize("host", ["posix", "cmd"])
+def test_a_file_that_a_program_runs_or_reads_is_one(
+    command: str, host: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(reproduction_first, "host_dialect", lambda: host)
+    assert match_repro_artifacts(command.replace("{}", "größe.py"), {"größe.py"}) == ("größe.py",)
+
+
+def test_a_command_that_never_ran_is_no_reproduction(buggy_repo: Path) -> None:
+    state = TurnExecutionState(execution_requested=True)
+    _write_file(state, buggy_repo, "prüfung.py", created=True)
+    _record_tool_effect(
+        root=buggy_repo,
+        state=state,
+        tool_name="shell_run",
+        arguments={"cmd": "python prüfung.py"},
+        status="failed",
+        result={"error": "Nobody can be asked.", "dispatch_state": "not_dispatched"},
+        known_verification_commands=[],
+    )
+    assert state.repro_runs == []
 
 
 def test_unrelated_command_matches_no_artifact() -> None:
@@ -335,11 +371,6 @@ def test_passing_pre_fix_repro_reports_not_reproducing(buggy_repo: Path) -> None
     assessment = state.compute_repro_assessment(enabled=True, turn_intent="execute")
     assert assessment.status == ReproStatus.NOT_REPRODUCING
     assert assessment.needs_revision is True
-    # The advisory tells the agent to revise the reproduction, never to edit code.
-    advisory = build_repro_pre_edit_advisory(status=ReproStatus.NOT_REPRODUCING)
-    assert advisory == REPRO_NOT_REPRODUCING_ADVISORY
-    assert "revise the reproduction" in advisory
-    assert "not a signal to start editing" in advisory
 
 
 def test_repro_revision_rounds_are_bounded() -> None:
@@ -465,13 +496,7 @@ def test_editing_the_repro_after_the_fix_is_recorded(buggy_repo: Path) -> None:
 
 def test_non_bugfix_turn_never_enters_the_protocol(buggy_repo: Path) -> None:
     state = TurnExecutionState(execution_requested=True)
-    state.repro_task_shape = task_shape_from_turn_semantics(
-        TurnSemantics(
-            outcome=TurnOutcome.CHANGE,
-            task_shape=TurnTaskShape.IMPROVEMENT,
-        )
-    )
-    assert state.repro_task_shape == TaskShape.OTHER
+    state.repro_task_shape = TaskShape.OTHER
 
     _write_file(state, buggy_repo, "scratch_demo.py", created=True)
     _run_command(state, buggy_repo, "python scratch_demo.py", exit_code=0)
@@ -1101,10 +1126,10 @@ def test_supplemental_check_after_silent_authoritative_verify_finalizes_once(
         event.get("type") == "completion_gate_accepted_with_open_problems" for event in events
     )
     delivered = _final_text(tmp_path / "sessions", session_id)
-    assert delivered.startswith(final_text + "\n\nPreserved verified checkpoint:")
+    # The checkpoint is kept for the host. The reply stays what the model said.
+    assert delivered == final_text
     assert session.last_turn_outcome["verified_success"] is True
     checkpoint = session.last_turn_outcome["best_verified_checkpoint"]
-    assert checkpoint["archive_path"] in delivered
     assert Path(checkpoint["archive_path"]).is_file()
 
 
@@ -1202,4 +1227,5 @@ def test_conditional_directive_is_skipped_silently_for_work_that_is_not_code() -
     # QA-004: on a spreadsheet task the model told the person why the protocol did not apply.
     directive = REPRODUCTION_FIRST_CONDITIONAL_DIRECTIVE
     assert "work that is not code" in directive
+    assert "in what a file says or holds" in directive
     assert "Skip it silently: never mention this protocol" in directive

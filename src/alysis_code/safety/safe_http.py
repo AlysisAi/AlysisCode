@@ -177,7 +177,8 @@ async def safe_http_request(
 
     ``timeout`` bounds each wait for the server, so a server that keeps sending a little never
     reaches it. ``total_timeout`` bounds the whole request, redirects included: past it the
-    request fails with ``httpx.ReadTimeout``, or keeps what has arrived under ``truncate``.
+    request fails with ``httpx.ReadTimeout``, or keeps what has arrived under ``truncate``; the
+    extensions then also hold ``alysis_timed_out: True``.
 
     ``blocked_reason`` says why an address must not be reached, or None. It adds a caller's rule to
     the one here, for the first address and for every redirect. A redirect to another site gets the
@@ -377,7 +378,7 @@ async def _single_request(
                 "The server kept the connection open without finishing its response.",
                 request=request,
             ) from exc
-        extensions["alysis_truncated"] = True
+        extensions["alysis_truncated"] = extensions["alysis_timed_out"] = True
     return httpx.Response(
         status_code=status_code,
         headers=response_headers,

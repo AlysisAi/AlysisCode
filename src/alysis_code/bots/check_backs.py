@@ -36,10 +36,10 @@ from typing import Any, Literal
 
 from pydantic import AwareDatetime, Field, model_validator
 
+from ..text_search import exact_fold, loose_fold
 from .models import Input
 from .regenerate import persons_request
 from .store import TERMINAL, Conflict, LimitReached, NotFound, Store, encode, uid
-from .text_search import exact_fold, loose_fold
 from .time_zone import local_time
 
 MIN_SECONDS = 60

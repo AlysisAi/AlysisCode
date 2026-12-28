@@ -1,13 +1,16 @@
-"""Noninteractive host probes whose Windows output cannot outlive the timeout."""
+"""Noninteractive host probes whose Windows output cannot outlive them."""
 
 from __future__ import annotations
 
-import os
 import subprocess
-import tempfile
 from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
 
-from .command_text import command_text, decode_command_output
+from .command_text import decode_command_output
+from .git_safe import build_git_cmd, build_git_process_env
+from .patient_wait import PatientLimit
+from .process_reaping import run_patiently
 
 
 def _stop_owned_tree(process: subprocess.Popen[bytes]) -> None:
@@ -44,54 +47,68 @@ def run_capture(
     args: Sequence[str],
     *,
     env: Mapping[str, str],
+    limit: PatientLimit,
     text: bool = False,
-    timeout: float,
+    input: bytes | None = None,  # noqa: A002 - named as in subprocess.run
 ) -> subprocess.CompletedProcess[bytes] | subprocess.CompletedProcess[str]:
-    """Capture a finite, noninteractive probe; raise TimeoutExpired on timeout.
+    """Capture a finite, noninteractive probe; raise TimeoutExpired when it is stuck.
 
-    Python's Windows PIPE timeout path kills the leader and then drains output
-    with no timeout. An inherited pipe in a surviving descendant can block that
-    drain forever. Regular temporary files let us read a snapshot without
-    waiting for EOF. DEVNULL also keeps host probes off the IDE protocol stdin.
+    Python's Windows timeout path kills the leader and then drains output with no
+    timeout, which an inherited pipe in a surviving descendant can block forever.
+    ``run_patiently`` ends the descendants too and bounds that drain. DEVNULL also
+    keeps host probes off the IDE protocol stdin.
     """
-    if os.name != "nt":
-        return subprocess.run(
-            args,
-            check=False,
-            capture_output=True,
-            stdin=subprocess.DEVNULL,
-            **command_text(text),
-            env=env,
-            timeout=timeout,
+    result = run_patiently(
+        list(args),
+        limit=limit,
+        input=input,
+        env=env,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if not text:
+        return result
+    return subprocess.CompletedProcess(
+        args,
+        result.returncode,
+        decode_command_output(result.stdout).replace("\r\n", "\n").replace("\r", "\n"),
+        decode_command_output(result.stderr).replace("\r\n", "\n").replace("\r", "\n"),
+    )
+
+
+# One question to Git about a folder. A large repository or a busy computer can keep it
+# working for long.
+_GIT_QUESTION = PatientLimit(quiet_s=5, longest_s=60, busy_s=30)
+
+
+def run_git_question(
+    command: Sequence[str], *, env: Mapping[str, str]
+) -> subprocess.CompletedProcess[bytes]:
+    """The answer to one question; ``OSError`` also when Git did not get to one."""
+    try:
+        return run_capture(command, env=env, limit=_GIT_QUESTION)
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError("Git did not answer in time") from exc
+
+
+def ask_git(
+    root: Path,
+    args: list[str],
+    *,
+    text: bool = False,
+    input: bytes | None = None,  # noqa: A002 - named as in subprocess.run
+) -> subprocess.CompletedProcess[Any] | None:
+    """What Git says about a folder, or None when it said nothing.
+
+    None is no "no": Git is missing or did not get to an answer. A caller falls back to
+    what the files say, or passes on that it does not know.
+    """
+    try:
+        return run_capture(
+            build_git_cmd(root, args),
+            env=build_git_process_env(),
+            limit=_GIT_QUESTION,
+            text=text,
+            input=input,
         )
-    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
-        process = subprocess.Popen(
-            args,
-            stdin=subprocess.DEVNULL,
-            stdout=stdout,
-            stderr=stderr,
-            env=env,
-            close_fds=True,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-        try:
-            process.wait(timeout=timeout)
-        except BaseException:
-            _stop_owned_tree(process)
-            raise
-        # Read only the size observed when the leader exited. A surviving helper
-        # cannot keep this read running by appending more output concurrently.
-        out_size = os.fstat(stdout.fileno()).st_size
-        err_size = os.fstat(stderr.fileno()).st_size
-        stdout.seek(0)
-        stderr.seek(0)
-        out = stdout.read(out_size)
-        err = stderr.read(err_size)
-    if text:
-        return subprocess.CompletedProcess(
-            args,
-            process.returncode,
-            decode_command_output(out).replace("\r\n", "\n").replace("\r", "\n"),
-            decode_command_output(err).replace("\r\n", "\n").replace("\r", "\n"),
-        )
-    return subprocess.CompletedProcess(args, process.returncode, out, err)
+    except (OSError, subprocess.TimeoutExpired):
+        return None

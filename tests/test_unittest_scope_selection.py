@@ -304,6 +304,7 @@ def test_single_module_gate_cannot_clear_missing_neighbour_verification(repo: Pa
     assert state.blast_radius_baseline_covered_paths() == ("tests/test_alpha.py",)
     assert not state.has_blast_radius_baseline()
     state.touched_repo_paths.add("existing.py")
+    state.turn_touched_repo_paths.add("existing.py")
     _record(state, repo, [command], "verify_run")
     assert (
         state.compute_blast_radius_assessment(enabled=True, turn_intent="execute").status

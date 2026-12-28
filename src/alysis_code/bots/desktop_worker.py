@@ -100,6 +100,9 @@ UNSENT = frozenset({"bus", "request", "operation"})
 # What this desktop's own tools can do beyond the first images', declared in the ping reply beside
 # ELEMENTS, so a host offers each only for a computer that has it (an older image declares none).
 LONG_COMMANDS = "long_commands"  # commands up to COMMAND_SECONDS, waited for in short requests
+HUMAN_KEYS = (
+    "human_keys"  # the person's keys held with a click, and runs of presses (human_input.py)
+)
 PROCESS_OUTPUT = "process_output"  # a launched process's output, kept and read from an offset
 POINTER = "pointer"  # double-click, right-click, hover and drag, at pixels or at an element
 WINDOWS = "windows"  # the open windows, and bringing one to the front
@@ -1192,7 +1195,7 @@ class Computer:
         """What this desktop's own tools can do beyond the first images' (no service needed):
         xdotool and the worker's process logs always; the clipboard with xclip; the window list
         once the window manager lists its windows."""
-        features = [LONG_COMMANDS, PROCESS_OUTPUT, POINTER]
+        features = [LONG_COMMANDS, PROCESS_OUTPUT, POINTER, HUMAN_KEYS]
         if os.path.exists(XCLIP):
             features.append(CLIPBOARD)
         try:
@@ -1927,8 +1930,10 @@ class Computer:
             self._check = None
             try:
                 return {"running": False, "report": future.result()}
-            except (ValueError, OSError, ImportError, RuntimeError) as exc:
-                raise Quoting(str(exc)) from None
+            except Exception as exc:
+                # A check only reads its own copy of the file: whatever a damaged file does to
+                # it, the computer is as it was and stays open.
+                raise Quoting(str(exc) or "The file could not be checked.") from None
         if operation in {"run", "launch", "command_start", "command_wait"}:
             if operation == "command_start":
                 result = self.command_start(args)

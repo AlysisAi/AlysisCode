@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import sys
@@ -168,11 +169,42 @@ def isolate_local_memory(request: pytest.FixtureRequest, monkeypatch: pytest.Mon
     monkeypatch.setenv("ALYSIS_MEMORY_HOME", directory.name)
 
 
+# The chat's modules take their dependencies from alysis_code.cli when a command runs, so that a
+# test can patch them there. The copies outlive the patch, which only undoes its own module.
+_CHAT_MODULES = (
+    "alysis_code.cli_impl.chat",
+    "alysis_code.cli_impl.chat.loop",
+    "alysis_code.cli_impl.chat.commands",
+    "alysis_code.cli_impl.chat.rendering",
+    "alysis_code.cli_impl.chat_resume",
+)
+_CHAT_GLOBALS = pytest.StashKey[list[tuple[dict[str, Any], dict[str, Any]]]]()
+
+
+def _chat_globals() -> list[dict[str, Any]]:
+    package, loop, commands, *others = (
+        vars(importlib.import_module(name)) for name in _CHAT_MODULES
+    )
+    # What they remember of the copies they made belongs to the copies.
+    made = [package["_PUBLIC_LOOP_COPY_VALUES"], commands["_SYNCED_COMMAND_GLOBAL_VALUES"]]
+    return [package, loop, commands, *others, *made]
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_setup(item: pytest.Item):
+    item.stash[_CHAT_GLOBALS] = [(names, dict(names)) for names in _chat_globals()]
+    return (yield)
+
+
 @pytest.hookimpl(wrapper=True, tryfirst=True)
 def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None):
     try:
         return (yield)
     finally:
+        # A stand-in left in the chat would answer for the real function in every later test.
+        for names, before in item.stash.get(_CHAT_GLOBALS, ()):
+            names.clear()
+            names.update(before)
         # Fault-injection tests patch filesystem calls. Wait until ALL fixture
         # finalizers (including monkeypatch.undo) finish before removing memory.
         if _LOCAL_MEMORY_DIRECTORY in item.stash:
@@ -321,13 +353,21 @@ def isolate_alysis_config(
     A developer may point ALYSIS_CONFIG_DIR at their own folder. Signed in to Alysis, every
     model connection asks the account's picture service what it declares, so a real saved
     key would reach the live service from a test. Each test gets its own empty folder; a
-    test that needs another one still sets ALYSIS_CONFIG_DIR itself."""
-    monkeypatch.setenv("ALYSIS_CONFIG_DIR", os.fspath(tmp_path_factory.mktemp("alysis-config")))
+    test that needs another one still sets ALYSIS_CONFIG_DIR itself.
+
+    The same holds for the data folder. Requests of the app are remembered there by project
+    folder, and pytest gives the same folder names again, so a run could get the answer of an
+    earlier one."""
+    for variable, name in (("ALYSIS_CONFIG_DIR", "config"), ("ALYSIS_DATA_DIR", "data")):
+        monkeypatch.setenv(variable, os.fspath(tmp_path_factory.mktemp(f"alysis-{name}")))
     from alysis_code.account_images import forget_account_answers
+    from alysis_code.account_model_list import forget_model_lists
 
     forget_account_answers()
+    forget_model_lists()
     yield
     forget_account_answers()
+    forget_model_lists()
 
 
 @pytest.fixture(autouse=True)

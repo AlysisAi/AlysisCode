@@ -156,6 +156,20 @@ def test_github_results_bound_repository_urls_and_reject_credentials() -> None:
         )
 
 
+@pytest.mark.parametrize("name", ["mona-cat_octo", "octo_admin", "old-account-"])
+def test_github_results_take_accounts_that_a_company_manages(name: str) -> None:
+    result = {
+        **REPO_RESULT,
+        "repository": f"{name}/repo",
+        "account_login": name,
+        "url": f"https://github.com/{name}/repo",
+    }
+    assert normalize_host_action_result("github.repo.read", result) == result
+    for other in ("_octo", "mona.cat", "mona cat"):
+        with pytest.raises(HostActionError):
+            normalize_host_action_result("github.repo.read", {**result, "account_login": other})
+
+
 def test_github_broker_round_trip_uses_existing_session_job_and_workspace_fences(
     tmp_path: Path, monkeypatch
 ) -> None:

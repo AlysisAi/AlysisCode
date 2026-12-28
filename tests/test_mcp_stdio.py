@@ -26,6 +26,7 @@ from alysis_code.mcp.transport_stdio import (
     resolve_windows_command,
     windows_batch_command_line,
 )
+from alysis_code.patient_wait import PatientLimit, WorkDone
 from alysis_code.runtime_kind import RuntimeKind
 
 _FIXTURE_SERVER = (
@@ -914,6 +915,83 @@ def test_stdio_client_enforces_startup_timeout(
     try:
         with pytest.raises(McpStdioTransportTimeoutError):
             client.list_tools()
+    finally:
+        client.close()
+
+
+def _resolved_waiting_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **overrides: object):
+    """A server that answers `initialize` once ``tmp_path / "ready"`` exists."""
+    return _resolved_stdio_script_server(
+        tmp_path,
+        monkeypatch,
+        f"""
+        import json, sys, time
+        from pathlib import Path
+        for line in sys.stdin:
+            request = json.loads(line)
+            if request['method'] == 'initialize':
+                while not Path({str(tmp_path / "ready")!r}).exists():
+                    time.sleep(0.01)
+                print(json.dumps({{'jsonrpc': '2.0', 'id': request['id'], 'result': {{
+                    'protocolVersion': '2024-11-05', 'capabilities': {{}},
+                    'serverInfo': {{'name': 'slow', 'version': '1'}}}}}}), flush=True)
+        """,
+        **overrides,
+    )
+
+
+# The app writes the default into the settings file, so there it is no choice of the person.
+@pytest.mark.parametrize("overrides", [{}, {"startup_timeout_s": 10}])
+def test_a_server_that_is_still_starting_is_not_given_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, overrides: dict[str, object]
+) -> None:
+    server = _resolved_waiting_server(tmp_path, monkeypatch, **overrides)
+    monkeypatch.setattr(
+        transport_mod, "_STARTUP_LIMIT", PatientLimit(quiet_s=0.75, longest_s=60, busy_s=60)
+    )
+    looks = 0
+
+    def working(_pid: int) -> WorkDone:
+        nonlocal looks
+        looks += 1
+        if looks == 45:  # Three times as long as a server may do nothing.
+            (tmp_path / "ready").touch()
+        return WorkDone(cpu_s=0.0, transferred=looks)
+
+    monkeypatch.setattr(transport_mod, "process_tree_work", working)
+    client = McpStdioClient(server=server, workspace_root=tmp_path)
+    try:
+        client.ensure_initialized()
+        assert client.server_info["name"] == "slow"
+    finally:
+        client.close()
+
+
+def test_a_server_that_hangs_while_starting_is_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = _resolved_waiting_server(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        transport_mod, "_STARTUP_LIMIT", PatientLimit(quiet_s=0.75, longest_s=60, busy_s=60)
+    )
+    monkeypatch.setattr(transport_mod, "process_tree_work", lambda _pid: WorkDone(cpu_s=1.0))
+    client = McpStdioClient(server=server, workspace_root=tmp_path)
+    try:
+        with pytest.raises(McpStdioTransportTimeoutError, match="made no progress"):
+            client.ensure_initialized()
+    finally:
+        client.close()
+
+
+def test_a_chosen_startup_limit_is_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    server = _resolved_waiting_server(tmp_path, monkeypatch, startup_timeout_s=0.3)
+    looked = []
+    monkeypatch.setattr(transport_mod, "process_tree_work", looked.append)
+    client = McpStdioClient(server=server, workspace_root=tmp_path)
+    try:
+        with pytest.raises(McpStdioTransportTimeoutError, match="after 0.300s"):
+            client.ensure_initialized()
+        assert not looked
     finally:
         client.close()
 

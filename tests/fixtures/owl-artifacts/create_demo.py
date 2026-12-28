@@ -23,7 +23,8 @@ totals = tools["group_owl_csv"].run(
     {
         "name": "expenses.csv",
         "groupColumn": "category",
-        "monthColumn": "date",
+        "dateColumn": "date",
+        "per": "month",
         "sumColumn": "amount",
     }
 )

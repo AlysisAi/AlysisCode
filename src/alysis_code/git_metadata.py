@@ -13,17 +13,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
-from .git_shell_inspection import literal_git_argv
 from .tools.git import GitError
-
-
-def mutation_argv(command: str) -> list[str] | None:
-    argv = literal_git_argv(command)
-    if argv and argv[0] in {"switch", "checkout", "commit", "add"}:
-        return argv
-    if argv and argv[0] == "branch" and len(argv) == 2 and not argv[1].startswith("-"):
-        return argv
-    return None
 
 
 def operation(argv: list[str]) -> dict:

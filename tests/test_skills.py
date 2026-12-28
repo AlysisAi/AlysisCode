@@ -25,6 +25,7 @@ from alysis_code.skills import (
     resolve_skill_by_name,
     validate_skill_bundle,
 )
+from alysis_code.skills.loader import SkillReadError, load_skill_bundle
 from alysis_code.skills.prompting import (
     EXPLICIT_SKILL_CONTEXT_TOTAL_MAX_CHARS,
     EXPLICIT_SKILL_ENTRYPOINT_MAX_CHARS,
@@ -501,6 +502,49 @@ def test_discover_skills_skips_invalid_utf8_project_local_bundle_without_crashin
     assert any("UTF-8" in issue.message for issue in discovered.issues)
 
 
+@pytest.mark.parametrize("scope", ["project", "user"])
+@pytest.mark.parametrize(
+    ("alysis_folder", "name", "file_inside", "reported"),
+    [
+        # Folders other tools keep beside their skills, and version control in any skill folder.
+        (False, "συλλογή", "nested/SKILL.md", False),
+        (False, "empty", None, False),
+        (False, ".git", "config", False),
+        (True, ".git", "config", False),
+        # Most likely meant as skills.
+        (True, "unfinished", "notes.md", True),
+        (False, "broken", "SKILL.md", True),
+        (True, ".broken", "SKILL.md", True),
+    ],
+)
+def test_discover_skills_reports_only_folders_meant_as_skills(
+    tmp_path: Path,
+    scope: str,
+    alysis_folder: bool,
+    name: str,
+    file_inside: str | None,
+    reported: bool,
+) -> None:
+    repo, user_cfg, home_dir = (tmp_path / part for part in ("repo", "usercfg", "home"))
+    for path in (repo, user_cfg, home_dir):
+        path.mkdir()
+    if scope == "project":
+        root = repo / (".alysis_skills" if alysis_folder else ".claude/skills")
+    else:
+        root = user_cfg / "skills" if alysis_folder else home_dir / ".claude/skills"
+    folder = root / name
+    folder.mkdir(parents=True)
+    if file_inside:
+        (folder / file_inside).parent.mkdir(exist_ok=True)
+        (folder / file_inside).write_text("no frontmatter", encoding="utf-8")
+
+    discovered = discover_skills(
+        focus_path=repo, workspace_root=repo, user_config_dir=user_cfg, home_dir=home_dir
+    )
+
+    assert [issue.source_path for issue in discovered.issues] == ([folder] if reported else [])
+
+
 def test_discover_skills_skips_invalid_utf8_user_global_bundle_without_crashing(
     tmp_path: Path,
 ) -> None:
@@ -678,6 +722,31 @@ def test_skill_read_entrypoint_nested_path_and_path_traversal_protection(tmp_pat
         assert "escapes the skill bundle root" in str(exc)
     else:
         raise AssertionError("expected traversal read to fail")
+
+
+def test_a_missing_skill_file_is_answered_with_the_files_there_are(tmp_path: Path) -> None:
+    bundle = tmp_path / "δαπάνες"
+    (bundle / "references").mkdir(parents=True)
+    (bundle / "SKILL.md").write_text(
+        "---\nname: expenses\ndescription: Expenses.\n---\nAdd them up.\n", encoding="utf-8"
+    )
+    (bundle / "references" / "οδηγός.md").write_text("Οδηγός\n", encoding="utf-8")
+    skill, _ = load_skill_bundle(
+        bundle_path=bundle,
+        source_scope="project",
+        source_kind="native",
+        source_family=".alysis_skills",
+        ancestor_distance=None,
+    )
+    assert skill is not None
+    with pytest.raises(SkillReadError) as failed:
+        read_skill_bundle_file(skill, "references/formats.md")
+    assert "SKILL.md, references/οδηγός.md." in str(failed.value)
+    for number in range(100):
+        (bundle / "references" / f"{number}.md").touch()
+    with pytest.raises(SkillReadError, match="and more") as failed:
+        read_skill_bundle_file(skill, "references/formats.md")
+    assert str(failed.value).count(",") == 39
 
 
 def test_skill_advertise_and_match_blocks_stay_bounded(tmp_path: Path) -> None:

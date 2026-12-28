@@ -14,7 +14,7 @@ from ..request_estimation import estimate_provider_payload_tokens
 from ..unicode_text import well_formed_json
 from .base import input_token_count_request, scoped_input_token_counter
 from .cancellable_http import provider_httpx_client
-from .error_metadata import apply_provider_error_metadata
+from .error_metadata import apply_provider_error_metadata, google_error_reason
 from .http_cancellation import cancellable_httpx_send, raise_if_cancelled
 from .metadata import (
     GEMINI_INTERACTIONS_PROVIDER_METADATA_KEY,
@@ -27,7 +27,7 @@ from .metadata import (
     stamp_response_for_route,
 )
 from .output_limit import DeclaredOutputLimit, fit_request_output
-from .protocols import reasoning_trace_callback
+from .protocols import GEMINI_INTERACTIONS_PROTOCOL, reasoning_trace_callback
 from .provider_limits import (
     DEFAULT_PROVIDER_CONCURRENCY_CAPS,
     ProviderRetrySettings,
@@ -35,6 +35,7 @@ from .provider_limits import (
     run_provider_limited_call,
 )
 from .rate_limit_metadata import provider_error_detail
+from .request_capture import record_provider_request
 from .request_headers import sendable_headers
 from .request_plan import LLMRequestPlan
 from .request_shape import build_request_shape_report
@@ -237,6 +238,7 @@ class GeminiInteractionsClient(DeclaredOutputLimit):
 
         with input_token_count_request():
             return run_provider_limited_call(
+                client=self,
                 call=_send_request,
                 provider_key=self.provider_key,
                 provider_concurrency_caps=self.provider_concurrency_caps,
@@ -380,6 +382,9 @@ class GeminiInteractionsClient(DeclaredOutputLimit):
                     timeout=self.timeout_s, transport=self._transport
                 ) as client:
                     while True:
+                        record_provider_request(
+                            GEMINI_INTERACTIONS_PROTOCOL, payload, model=self.model
+                        )
                         response = cancellable_httpx_send(
                             client=client,
                             cancellation_token=cancellation_token,
@@ -429,6 +434,7 @@ class GeminiInteractionsClient(DeclaredOutputLimit):
         return stamp_response_for_route(
             telemetry.run(
                 lambda: run_provider_limited_call(
+                    client=self,
                     call=_send_request,
                     provider_key=provider_key,
                     provider_concurrency_caps=self.provider_concurrency_caps,
@@ -763,7 +769,8 @@ def _extract_error_message(data: Any) -> str:
         if isinstance(error, dict):
             message = error.get("message")
             if isinstance(message, str) and message.strip():
-                return message.strip()
+                reason = google_error_reason(error)
+                return f"{reason}: {message.strip()}" if reason else message.strip()
         message = data.get("message")
         if isinstance(message, str) and message.strip():
             return message.strip()

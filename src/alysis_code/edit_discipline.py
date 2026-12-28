@@ -26,9 +26,8 @@ finalization costs nothing and is the difference between a tree-state verifier
 passing and failing. This module only *identifies* them; deleting is a
 deliberate non-goal here.
 
-Stdlib only, no package imports: the agent pulls this in from the tool layer and
-the turn controller, and the tests load it straight from this file path in a
-bare interpreter.
+Stdlib only, apart from the equally plain ``line_matching``: the agent pulls this in
+from the tool layer and the turn controller.
 
 Cost note: nothing here walks the workspace. The rewrite guard is handed the
 pre-write content that the write tool has already read for its own diff preview,
@@ -38,11 +37,12 @@ already had in hand.
 
 from __future__ import annotations
 
-import difflib
 import re
 import threading
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+
+from .line_matching import LineMatcher
 
 # ---------------------------------------------------------------------------
 # Line-change fraction
@@ -54,7 +54,7 @@ def changed_line_fraction(old: str, new: str) -> float:
 
     The denominator is the longer of the two line counts, so both directions of
     size change are penalised: deleting half a file and doubling it are each a
-    large fraction. The numerator is everything ``difflib`` could not place in a
+    large fraction. The numerator is everything the comparison could not place in a
     common block, which means a line that merely *moved* still counts as
     changed. That is the intent -- a reordering serializer is exactly the thing
     this signal exists to notice.
@@ -68,7 +68,7 @@ def changed_line_fraction(old: str, new: str) -> float:
     denominator = max(len(old_lines), len(new_lines))
     if denominator == 0:
         return 0.0
-    matcher = difflib.SequenceMatcher(a=old_lines, b=new_lines, autojunk=False)
+    matcher = LineMatcher(old_lines, new_lines)
     matched = sum(block.size for block in matcher.get_matching_blocks())
     return (denominator - matched) / denominator
 

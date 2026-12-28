@@ -618,7 +618,7 @@ class SetupFlow:
             lines=[
                 ("Connect now using the provider's browser login?", "plain"),
                 (
-                    "Provider login is an immediate external side effect. Cancelling or "
+                    "Signing in to the provider takes effect at once. Cancelling or "
                     "leaving setup later does not undo it.",
                     "warn",
                 ),

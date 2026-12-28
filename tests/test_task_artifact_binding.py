@@ -43,6 +43,16 @@ def test_remote_resource_is_not_a_local_artifact(tmp_path, remote):
         )
 
 
+@pytest.mark.parametrize(
+    "moment",
+    ["2026-12-28T10:02:00.210Z", "2026-12-28 10:02:00.210+02:00", "2026-12-28T10:02:00,5"],
+)
+def test_the_seconds_of_a_moment_are_no_file(tmp_path, moment):
+    instruction = f"Η προηγούμενη εκτέλεση ({moment}) έγραψε το data/2026-12-28.csv."
+    contract = build_acceptance_contract(root=tmp_path, instruction=instruction)
+    assert [ref.display_path for ref in contract.path_refs] == ["data/2026-12-28.csv"]
+
+
 def interpret(root, instruction, entries, **requirements):
     baseline = build_acceptance_contract(root=root, instruction=instruction)
     arguments = {"paths": entries, **requirements}
@@ -858,3 +868,49 @@ def test_punctuation_followed_by_more_path_still_continues_it(tmp_path, instruct
             arguments={"paths": [binding(name, "", "existing_input")]},
             prior_refs=[],
         )
+
+
+@pytest.mark.parametrize(
+    "folder,instruction",
+    [
+        ("/reports/2027", "/reports/2027/plan.docx : make a copy next to it called {new}."),
+        ("/αναφορές", 'Φτιάξε δίπλα στο "/αναφορές/σχέδιο.docx" το αντίγραφο {new}.'),
+        (r"C:\資料\会議", r"把 C:\資料\会議\メモ.docx 复制为 {new} ，放在旁边"),
+        (r"C:\My files", 'Copy "C:\\My files\\old plan.docx" to {new} in the same folder.'),
+        ("records", "Next to records/plan.docx make {new} ."),
+    ],
+)
+@pytest.mark.parametrize("ending", ["", "/"])
+def test_the_folder_of_a_named_file_can_hold_a_named_new_file(
+    tmp_path, folder, instruction, ending
+):
+    new = "αντίγραφο-1.docx"
+    contract = interpret(
+        tmp_path,
+        instruction.format(new=new),
+        [binding(new, "", directory=folder + ending)],
+    )
+    (ref,) = contract.path_refs
+    assert ref.raw_text == new
+    assert (
+        ref.absolute_path.replace("\\", "/")
+        .casefold()
+        .endswith(f"{folder}/{new}".replace("\\", "/").casefold())
+    )
+
+
+@pytest.mark.parametrize(
+    "directory,name",
+    [
+        ("/reports", "w1.docx"),  # a folder above the file's own
+        ("2027", "w1.docx"),  # a part of the folder's name
+        ("/reports/20", "w1.docx"),
+        ("/other", "w1.docx"),
+        ("/", "w1.docx"),
+        ("/reports/2027", "w2.docx"),  # a name nobody wrote
+    ],
+)
+def test_only_the_folder_of_a_named_file_and_a_written_name_count(tmp_path, directory, name):
+    instruction = "/reports/2027/plan.docx : make a copy next to it called w1.docx"
+    with pytest.raises(ValueError, match="verbatim"):
+        interpret(tmp_path, instruction, [binding(name, "", directory=directory)])

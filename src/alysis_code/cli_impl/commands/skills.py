@@ -222,7 +222,7 @@ def skill_init(
         )
     else:
         console.print(
-            "3. This portable scaffold is unmanaged; lifecycle remove/install commands will not manage it automatically."
+            "3. Alysis does not manage this skill, so the install and remove commands leave it alone."
         )
 
 

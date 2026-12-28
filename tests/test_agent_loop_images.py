@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 from PIL import Image
 
+from alysis_code.agent.llm_calls import IMAGE_INPUT_UNSUPPORTED_CONTENT
 from alysis_code.agent_loop import _build_user_message, create_session
 from alysis_code.config import AppConfig, ConfigError
 from alysis_code.llm.openai_compat import LLMResponse
@@ -17,7 +18,7 @@ from alysis_code.llm.openai_compat import LLMResponse
 
 def test_build_user_message_with_image_hides_base64_in_logs(tmp_path: Path) -> None:
     image = tmp_path / "sample.png"
-    image.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    Image.new("RGB", (4, 4)).save(image)
 
     message, log_payload = _build_user_message(
         root=tmp_path,
@@ -40,14 +41,16 @@ def test_build_user_message_with_image_hides_base64_in_logs(tmp_path: Path) -> N
     assert "base64" not in json.dumps(log_payload)
 
 
-def test_run_turn_with_image_adds_visual_input_hint(tmp_path: Path) -> None:
+@pytest.mark.parametrize("sees", [True, False])
+def test_only_a_model_that_sees_the_image_is_told_to_use_it(tmp_path: Path, sees: bool) -> None:
     image = tmp_path / "sample.png"
-    image.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    Image.new("RGB", (4, 4000)).save(image)
     captured: dict[str, list[dict[str, Any]]] = {}
 
     class _CaptureClient:
         model = "test-model"
         temperature = 0.2
+        _text_only_model = None if sees else "test-model"
 
         def chat(
             self,
@@ -83,8 +86,8 @@ def test_run_turn_with_image_adds_visual_input_hint(tmp_path: Path) -> None:
     system_text = "\n".join(
         str(msg.get("content") or "") for msg in request_messages if msg.get("role") == "system"
     )
-    assert "includes image attachment" in system_text
-    assert "visual input" in system_text
+    assert ("includes image attachment" in system_text) is sees
+    assert ("visual input" in system_text) is sees
 
     user_messages = [msg for msg in request_messages if msg.get("role") == "user"]
     image_message = next(
@@ -92,9 +95,17 @@ def test_run_turn_with_image_adds_visual_input_hint(tmp_path: Path) -> None:
     )
     content = image_message["content"]
     assert isinstance(content, list)
-    assert content[0]["type"] == "image_url"
+    assert content[0]["type"] == ("image_url" if sees else "text")
     assert content[1]["type"] == "text"
-    assert "can you see the image?" in content[1]["text"]
+    if sees:
+        assert "Use the visual content" in content[1]["text"]
+        assert "4 x 4000 pixels" in content[1]["text"]
+    else:
+        assert content[0]["text"] == IMAGE_INPUT_UNSUPPORTED_CONTENT
+        # Only where the file is: a tool can still change a picture the model doesn't see.
+        asked, _, files = content[1]["text"].partition("\n\n")
+        assert asked == "can you see the image?"
+        assert files.startswith("[For a tool that needs the file") and "\n" not in files
 
 
 def test_build_user_message_logs_plain_instruction_verbatim(tmp_path: Path) -> None:
@@ -183,11 +194,80 @@ def test_picture_above_a_provider_limit_is_reduced(tmp_path: Path) -> None:
             assert max(sent.size) <= 3000
 
 
-def test_picture_no_provider_could_read_is_refused_before_the_turn(tmp_path: Path) -> None:
-    (tmp_path / "logo.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'/>")
+def _damaged(kind: str, fault: str) -> bytes:
+    picture = io.BytesIO()
+    Image.effect_noise((300, 200), 80).convert("RGB").save(picture, format=kind)
+    raw = picture.getvalue()
+    middle = len(raw) // 2
+    return {
+        "cut off": raw[:middle],
+        "zeros": raw[:middle] + bytes(len(raw) - middle),
+        "changed": raw[:middle] + bytes(byte ^ 0x5A for byte in raw[middle : middle + 40]),
+        "only a header": raw[:40],
+        "not a picture": b"<svg xmlns='http://www.w3.org/2000/svg'/>",
+    }[fault]
 
-    with pytest.raises(ConfigError, match="Save it as PNG or JPEG"):
-        _build_user_message(root=tmp_path, instruction="look", image_paths=["logo.svg"])
+
+@pytest.mark.parametrize(
+    ("name", "kind", "fault"),
+    [
+        ("στιγμιότυπο.png", "PNG", "cut off"),
+        ("Bild.png", "PNG", "zeros"),
+        ("图片.png", "PNG", "changed"),
+        ("scan.webp", "WEBP", "cut off"),
+        ("scan.tiff", "TIFF", "cut off"),
+        ("photo.jpg", "JPEG", "only a header"),
+        ("logo.svg", "PNG", "not a picture"),
+    ],
+)
+def test_a_picture_that_cannot_be_opened_is_named_and_the_rest_is_sent(
+    tmp_path: Path, name: str, kind: str, fault: str
+) -> None:
+    (tmp_path / name).write_bytes(_damaged(kind, fault))
+    for good in ("a.png", "b.jpg"):
+        Image.new("RGB", (6, 4), "red").save(tmp_path / good)
+
+    message, log = _build_user_message(
+        root=tmp_path, instruction="Τι δείχνουν;", image_paths=["a.png", name, "b.jpg"]
+    )
+    alone, _ = _build_user_message(root=tmp_path, instruction="Was ist das?", image_paths=[name])
+
+    *pictures, text = message["content"]
+    assert [part["type"] for part in pictures] == ["image_url", "image_url"]
+    assert text["text"].startswith("Τι δείχνουν;")
+    told, files = text["text"].split("[For a tool that needs the file")
+    assert name in told and "a.png" not in told
+    # Numbered as the model sees them: the damaged one is not among them.
+    assert files.endswith('image 1 is "a.png", image 2 is "b.jpg".]')
+    assert "2 images attached" in text["text"]
+    assert [Path(entry["path"]).name for entry in log["images"]] == ["a.png", name, "b.jpg"]
+    [only] = alone["content"]
+    assert only["text"].startswith("Was ist das?") and name in only["text"]
+    assert "Attachment context" not in only["text"]
+
+
+@pytest.mark.parametrize("missing", [4, 12])
+def test_a_png_that_only_lost_its_last_bytes_is_sent_repaired(tmp_path: Path, missing: int) -> None:
+    whole = io.BytesIO()
+    Image.effect_noise((60, 40), 80).save(whole, format="PNG")
+    (tmp_path / "shot.png").write_bytes(whole.getvalue()[:-missing])
+
+    mime, data = _sent_picture(tmp_path, "shot.png")
+
+    assert mime == "image/png"
+    with Image.open(io.BytesIO(data)) as sent:
+        sent.verify()
+    with Image.open(io.BytesIO(data)) as sent, Image.open(whole) as original:
+        assert sent.tobytes() == original.tobytes()
+
+
+def test_a_photo_that_ends_early_is_still_sent(tmp_path: Path) -> None:
+    (tmp_path / "photo.jpg").write_bytes(_damaged("JPEG", "cut off"))
+
+    assert _sent_picture(tmp_path, "photo.jpg") == (
+        "image/jpeg",
+        (tmp_path / "photo.jpg").read_bytes(),
+    )
 
 
 @pytest.mark.parametrize("kind", ["I;16", "I", "F"])
@@ -214,3 +294,45 @@ def test_a_tall_screenshot_just_over_the_limit_stays_readable(tmp_path: Path) ->
 
     with Image.open(io.BytesIO(sent)) as shown:
         assert shown.height == 8000 and shown.width >= 1180
+
+
+def _sent_text(tmp_path: Path, *names: str) -> str:
+    message, _ = _build_user_message(root=tmp_path, instruction="look", image_paths=list(names))
+    return message["content"][-1]["text"]
+
+
+def test_a_picture_seen_smaller_or_in_part_says_so_and_how_to_look_closer(tmp_path: Path) -> None:
+    Image.new("RGB", (900, 20_000), "white").save(tmp_path / "στιγμιότυπο.png")
+    turned = Image.Exif()
+    turned[0x0112] = 6
+    Image.new("RGB", (4000, 3000)).save(tmp_path / "photo.jpg", exif=turned)
+    pages = [Image.new("L", (200, 300), grey) for grey in (0, 90, 180)]
+    pages[0].save(tmp_path / "fax.tiff", save_all=True, append_images=pages[1:])
+    Image.new("RGB", (1600, 1200)).save(tmp_path / "small.png")
+
+    text = _sent_text(tmp_path, "στιγμιότυπο.png", "photo.jpg", "fax.tiff", "small.png")
+
+    assert "- στιγμιότυπο.png: 900 x 20000 pixels\n" in text
+    assert "- photo.jpg: 3000 x 4000 pixels\n" in text
+    assert (
+        "- fax.tiff: 200 x 300 pixels, 3 frames or pages, of which you see only the first" in text
+    )
+    assert "crop [left, top, right, bottom]" in text
+    assert "small.png" not in text.split("[For a tool that needs the file")[0]
+
+
+def test_an_owl_hears_too_that_it_sees_a_picture_smaller_than_it_is(tmp_path: Path) -> None:
+    Image.new("RGB", (900, 20_000), "white").save(tmp_path / "στιγμιότυπο.png")
+    message, _ = _build_user_message(
+        root=tmp_path, instruction="look", image_paths=["στιγμιότυπο.png"], owl_authored=True
+    )
+    assert "- στιγμιότυπο.png: 900 x 20000 pixels\n" in message["content"][-1]["text"]
+
+
+def test_a_photo_straight_from_a_camera_is_taken(tmp_path: Path) -> None:
+    Image.effect_noise((4200, 3200), 80).save(tmp_path / "camera.png")
+    assert (tmp_path / "camera.png").stat().st_size > 10 * 1024 * 1024
+
+    mime, _data = _sent_picture(tmp_path, "camera.png")
+
+    assert mime == "image/jpeg"

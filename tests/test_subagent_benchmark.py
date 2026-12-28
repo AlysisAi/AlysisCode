@@ -433,8 +433,10 @@ def test_subagent_benchmark_m03_multi_file_implementation(tmp_path: Path) -> Non
 
     _assert_clean_cli_result(result)
     # The parent delegates, then the child writes, verifies, checks its diff,
-    # and reports before the parent synthesizes the result.
-    assert len(requests) == 7
+    # and reports before the parent synthesizes the result. Asked for the tests it left out, the
+    # child answers without running them, and isn't asked a second time.
+    assert len(requests) == 6
+    assert len(_payloads(_session_events(tmp_path), "completion_gate_nudge")) == 1
     assert _called_tool_names(requests) == {"subagent_run", "fs_write", "verify_run"}
     assert _changed_paths(repo) == ("src/a.py", "tests/test_a.py")
     events = _session_events(tmp_path)

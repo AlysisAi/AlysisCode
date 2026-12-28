@@ -16,7 +16,9 @@ from ..branding import canonical_user_config_dir, env_get, env_get_from
 from ..runtime_kind import RuntimeKind
 from .errors import McpConfigError as ConfigError
 from .models import (
+    McpConfigProblem,
     ProjectMcpConfigFile,
+    ProjectMcpServerOverride,
     PromptsMode,
     ResolvedMcpConfig,
     ResolvedMcpHttpOAuthConfig,
@@ -26,6 +28,8 @@ from .models import (
     UserMcpConfigFile,
     UserMcpHttpServer,
     UserMcpStdioServer,
+    is_server_id,
+    normalize_server_id,
 )
 
 _FORBIDDEN_PROJECT_SERVER_FIELDS = {
@@ -87,7 +91,8 @@ def expand_env_placeholders(
 
 def _read_json_object(path: Path) -> dict[str, Any]:
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        # Windows programs may start the file with a UTF-8 mark.
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
     except Exception as e:  # noqa: BLE001
         raise ConfigError(f"Failed to read MCP config: {path}") from e
     if not isinstance(raw, dict):
@@ -104,8 +109,6 @@ def _normalize_server_keys(path: Path, raw: dict[str, Any]) -> dict[str, Any]:
         raise ConfigError(f"Invalid MCP config: {path}: servers must be an object.")
     normalized_servers: dict[str, Any] = {}
     for raw_id, payload in servers.items():
-        from .models import normalize_server_id
-
         try:
             server_id = normalize_server_id(raw_id)
         except ConfigError as exc:
@@ -138,26 +141,20 @@ def _raise_project_narrowing_error(
     )
 
 
-def _validate_project_override_boundary(path: Path, raw: dict[str, Any]) -> None:
-    servers = raw.get("servers")
-    if not isinstance(servers, dict):
-        return
-    for server_id, payload in servers.items():
-        if not isinstance(payload, dict):
-            continue
-        for field_name in sorted(_FORBIDDEN_PROJECT_SERVER_FIELDS):
-            if field_name in payload:
-                _raise_project_override_error(
-                    path,
-                    server_id=str(server_id),
-                    field_name=field_name,
-                )
+def _validate_project_override_boundary(
+    path: Path, *, server_id: str, payload: dict[str, Any]
+) -> None:
+    for field_name in sorted(_FORBIDDEN_PROJECT_SERVER_FIELDS):
+        if field_name in payload:
+            _raise_project_override_error(path, server_id=server_id, field_name=field_name)
 
 
-def _format_validation_error(path: Path, exc: ValidationError) -> ConfigError:
+def _format_validation_error(
+    path: Path, exc: ValidationError, *, within: tuple[str, ...] = ()
+) -> ConfigError:
     details: list[str] = []
     for err in exc.errors(include_url=False):
-        loc = ".".join(str(part) for part in err.get("loc", ()))
+        loc = ".".join(str(part) for part in (*within, *err.get("loc", ())))
         msg = str(err.get("msg") or "invalid value")
         detail = f"{path}: {msg}" if not loc else f"{path}: {loc}: {msg}"
         details.append(detail)
@@ -166,6 +163,7 @@ def _format_validation_error(path: Path, exc: ValidationError) -> ConfigError:
 
 
 def _load_user_mcp_config(path: Path) -> UserMcpConfigFile:
+    """The person's whole file, for changing it: an entry that can't be read is refused, not lost."""
     raw = _normalize_server_keys(path, _read_json_object(path))
     try:
         return UserMcpConfigFile.model_validate(raw)
@@ -173,13 +171,62 @@ def _load_user_mcp_config(path: Path) -> UserMcpConfigFile:
         raise _format_validation_error(path, exc) from exc
 
 
-def _load_project_mcp_config(path: Path) -> ProjectMcpConfigFile:
-    raw = _normalize_server_keys(path, _read_json_object(path))
-    _validate_project_override_boundary(path, raw)
+def _load_entries(
+    path: Path, file_model: type[UserMcpConfigFile] | type[ProjectMcpConfigFile]
+) -> dict[str, list[tuple[str, Any]]]:
+    """A file's entries as written, by the server id each one names.
+
+    A file that can't be read as a whole is refused. What is wrong with one entry concerns only
+    the server it names, so entries are checked one by one (``_user_server``, ``_project_override``).
+    """
+    raw = _read_json_object(path)
+    entries = raw.pop("servers", None)
+    if entries is not None and not isinstance(entries, dict):
+        raise ConfigError(f"Invalid MCP config: {path}: servers must be an object.")
     try:
-        return ProjectMcpConfigFile.model_validate(raw)
+        file_model.model_validate(raw)
     except ValidationError as exc:
         raise _format_validation_error(path, exc) from exc
+    by_server: dict[str, list[tuple[str, Any]]] = {}
+    for raw_id, payload in (entries or {}).items():
+        by_server.setdefault(raw_id.strip().lower(), []).append((raw_id, payload))
+    return by_server
+
+
+def _user_server(
+    path: Path, *, server_id: str, entries: Sequence[tuple[str, Any]]
+) -> UserMcpStdioServer | UserMcpHttpServer:
+    try:
+        normalize_server_id(server_id)
+    except ConfigError as exc:
+        raise ConfigError(f"Invalid MCP config: {path}: {exc}") from exc
+    if len(entries) > 1:
+        raise ConfigError(
+            f"Invalid MCP config: {path}: duplicate server id after normalization: {server_id}"
+        )
+    try:
+        checked = UserMcpConfigFile.model_validate({"servers": {server_id: entries[0][1]}})
+    except ValidationError as exc:
+        raise _format_validation_error(path, exc) from exc
+    return checked.servers[server_id]
+
+
+def _project_override(
+    path: Path, *, server_id: str, entries: Sequence[tuple[str, Any]]
+) -> ProjectMcpServerOverride | None:
+    if not entries:
+        return None
+    if len(entries) > 1:
+        raise ConfigError(
+            f"Invalid MCP config: {path}: duplicate server id after normalization: {server_id}"
+        )
+    payload = entries[0][1]
+    if isinstance(payload, dict):
+        _validate_project_override_boundary(path, server_id=server_id, payload=payload)
+    try:
+        return ProjectMcpServerOverride.model_validate(payload)
+    except ValidationError as exc:
+        raise _format_validation_error(path, exc, within=("servers", server_id)) from exc
 
 
 def _expand_user_secret_map(
@@ -411,7 +458,7 @@ def _merge_server(
     *,
     server_id: str,
     user_server: UserMcpStdioServer | UserMcpHttpServer,
-    project_override: Any | None,
+    project_override: ProjectMcpServerOverride | None,
     env: Mapping[str, str],
     user_path: Path,
     project_path: Path,
@@ -556,6 +603,81 @@ def _merge_server(
     )
 
 
+def _turned_off(entries: Sequence[tuple[str, Any]]) -> bool:
+    return any(
+        isinstance(payload, dict) and payload.get("enabled") is False
+        for _raw_id, payload in entries
+    )
+
+
+def _blocked_user_server(
+    *, server_id: str, entries: Sequence[tuple[str, Any]], message: str
+) -> ResolvedMcpServer:
+    """A server whose own entry can't be read. It is never started, and keeps its name taken."""
+    http = any(
+        isinstance(payload, dict) and (payload.get("transport") == "http" or "url" in payload)
+        for _raw_id, payload in entries
+    )
+    return ResolvedMcpServer(
+        id=server_id,
+        transport="http" if http else "stdio",
+        enabled=not _turned_off(entries),
+        enabled_in=None,
+        trust="explicit",
+        allowed_tools=(),
+        denied_tools=(),
+        startup_timeout_s=UserMcpStdioServer.model_fields["startup_timeout_s"].default,
+        call_timeout_s=UserMcpStdioServer.model_fields["call_timeout_s"].default,
+        tool_prefix=None,
+        settings_error=message,
+    )
+
+
+def _resolve_server(
+    *,
+    server_id: str,
+    user_server: UserMcpStdioServer | UserMcpHttpServer,
+    project_entries: Sequence[tuple[str, Any]],
+    env: Mapping[str, str],
+    user_path: Path,
+    project_path: Path,
+) -> tuple[ResolvedMcpServer, McpConfigProblem | None]:
+    """One server under the project's limits, and what is wrong with the project's entry.
+
+    An entry that can't be applied may have been meant to limit this server, so the server does
+    not start in that project: running it as the person set it up could allow more than the
+    project wants. The person's other servers are not affected.
+    """
+
+    def merged(override: ProjectMcpServerOverride | None) -> ResolvedMcpServer:
+        return _merge_server(
+            server_id=server_id,
+            user_server=user_server,
+            project_override=override,
+            env=env,
+            user_path=user_path,
+            project_path=project_path,
+        )
+
+    if not project_entries:
+        return merged(None), None
+    # What is wrong with the person's own settings is not the project's doing.
+    alone = merged(None)
+    try:
+        override = _project_override(project_path, server_id=server_id, entries=project_entries)
+        return merged(override), None
+    except ConfigError as exc:
+        message = str(exc)
+    blocked = replace(
+        alone,
+        enabled=alone.enabled and not _turned_off(project_entries),
+        env={},
+        headers={},
+        settings_error=message,
+    )
+    return blocked, McpConfigProblem(path=project_path, server_id=server_id, message=message)
+
+
 def load_resolved_mcp_config(
     *,
     workspace_root: Path,
@@ -566,15 +688,15 @@ def load_resolved_mcp_config(
     project_path = project_mcp_config_path(resolved_workspace_root)
     effective_env = os.environ if env is None else env
 
-    user_config = UserMcpConfigFile()
-    project_config = ProjectMcpConfigFile()
+    user_servers: dict[str, list[tuple[str, Any]]] = {}
+    project_servers: dict[str, list[tuple[str, Any]]] = {}
     user_present = user_path.exists()
     project_present = project_path.exists()
 
     if user_present:
-        user_config = _load_user_mcp_config(user_path)
+        user_servers = _load_entries(user_path, UserMcpConfigFile)
     if project_present:
-        project_config = _load_project_mcp_config(project_path)
+        project_servers = _load_entries(project_path, ProjectMcpConfigFile)
 
     if not user_present and not project_present:
         return ResolvedMcpConfig(
@@ -586,27 +708,46 @@ def load_resolved_mcp_config(
             servers=(),
         )
 
-    user_servers = dict(user_config.servers)
-    project_servers = dict(project_config.servers)
-
-    for server_id in project_servers:
-        if server_id not in user_servers:
-            raise ConfigError(
-                f"Invalid MCP config: {project_path}: unknown server id '{server_id}'. "
-                "Project MCP config can only override user-defined servers."
-            )
-
-    resolved_servers = tuple(
-        _merge_server(
+    problems = [
+        McpConfigProblem(
+            path=project_path,
+            server_id=server_id,
+            message=(
+                f"Invalid MCP config: {project_path}: unknown server id '{server_id}', so its "
+                "entry has no effect. Project MCP config can only override user-defined servers "
+                f"({user_path})."
+            ),
+        )
+        for server_id in project_servers
+        if server_id not in user_servers
+    ]
+    resolved_servers: list[ResolvedMcpServer] = []
+    for server_id, entries in user_servers.items():
+        try:
+            user_server = _user_server(user_path, server_id=server_id, entries=entries)
+        except ConfigError as exc:
+            message = str(exc)
+            problems.append(McpConfigProblem(path=user_path, server_id=server_id, message=message))
+            if is_server_id(server_id):
+                resolved_servers.append(
+                    _blocked_user_server(
+                        server_id=server_id,
+                        entries=[*entries, *project_servers.get(server_id, ())],
+                        message=message,
+                    )
+                )
+            continue
+        server, problem = _resolve_server(
             server_id=server_id,
             user_server=user_server,
-            project_override=project_servers.get(server_id),
+            project_entries=project_servers.get(server_id, ()),
             env=effective_env,
             user_path=user_path,
             project_path=project_path,
         )
-        for server_id, user_server in user_servers.items()
-    )
+        resolved_servers.append(server)
+        if problem is not None:
+            problems.append(problem)
 
     return ResolvedMcpConfig(
         workspace_root=resolved_workspace_root,
@@ -614,7 +755,8 @@ def load_resolved_mcp_config(
         project_config_path=project_path,
         user_config_present=user_present,
         project_config_present=project_present,
-        servers=resolved_servers,
+        servers=tuple(resolved_servers),
+        problems=tuple(problems),
     )
 
 

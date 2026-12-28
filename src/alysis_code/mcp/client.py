@@ -858,8 +858,10 @@ class _BaseMcpClient:
                 stderr_tail=self._diagnostic_tail(),
                 error_type=McpClientProtocolError,
             )
-        is_error = bool(result.get("isError", False))
-        if "isError" in result and not isinstance(result.get("isError"), bool):
+        # Some servers write null for what they leave empty, here a call without an error.
+        raw_is_error = result.get("isError")
+        is_error = bool(raw_is_error)
+        if raw_is_error is not None and not isinstance(raw_is_error, bool):
             raise _build_client_error(
                 server=self.server,
                 message="tools/call result.isError must be a boolean when present.",

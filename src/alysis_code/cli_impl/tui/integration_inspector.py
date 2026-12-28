@@ -140,7 +140,7 @@ def inspect_mcp(
             )
         if tools and state != "connected":
             details.append(
-                "Listed tools belong to the frozen catalog and are currently unavailable."
+                "The listed tools are from the start of this session and are not available now."
             )
         if entry.get("tools_snapshot_stale"):
             details.append("Tool catalog changed; start a new session to load it.")
@@ -190,7 +190,7 @@ def inspect_extensions(repo_root: Path) -> IntegrationSnapshot:
     except Exception:
         decision = None
         notices.append(
-            "Effective activation unavailable. Check extension configuration and workspace trust."
+            "Could not tell which plugins are on. Check the plugin configuration and workspace trust."
         )
     rows: list[IntegrationRow] = []
     for scope, (key, record) in records:

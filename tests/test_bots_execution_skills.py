@@ -164,7 +164,11 @@ def test_owl_work_offers_bundled_skills_only_when_it_has_their_tools(approved_wo
     assert set(listed) == {
         name for name, skill in bundled.items() if set(skill.uses_tools) <= offered_tools
     }
-    assert "research" in listed and "code-review" in listed
+    assert "research" in listed
+    # Owl work runs no commands, so the coding workflows built on them stay out.
+    assert "shell_run" not in offered_tools
+    for name in ("code-review", "debug", "commit", "fix-ci"):
+        assert name not in listed
     for name in ("documents", "spreadsheets", "presentations", "pdf", "office-files"):
         assert name not in listed
     # Skill folders in the controller's home are not the owl's.

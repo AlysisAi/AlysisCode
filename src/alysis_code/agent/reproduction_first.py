@@ -41,8 +41,9 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ..branding import env_get
+from ..command_texts import only_handles_files
+from ..shell_command_lexer import ShellDialect, SimpleCommand, host_dialect, split_simple_commands
 from ..verification_command_analysis import analyze_verification_command
-from .turn_contract import TurnSemantics, TurnTaskShape
 
 # ---------------------------------------------------------------------------
 # Kill-switch (mirrors the evidence-v2 / regression / turn-contract idiom)
@@ -78,14 +79,6 @@ class TaskShape(StrEnum):
     BUG_FIX = "bug_fix"
     #: Anything else (feature, docs, refactor, question). No repro phase.
     OTHER = "other"
-
-
-def task_shape_from_turn_semantics(semantics: TurnSemantics | None) -> TaskShape:
-    """Map a validated router verdict to the reproduction protocol's state."""
-
-    if semantics is None:
-        return TaskShape.OTHER
-    return TaskShape.BUG_FIX if semantics.task_shape is TurnTaskShape.BUG_FIX else TaskShape.OTHER
 
 
 # ---------------------------------------------------------------------------
@@ -141,11 +134,36 @@ def _normalize_artifact_path(path: str) -> str:
     return cleaned.strip("/")
 
 
+def _steps_that_run_something(command: str) -> str:
+    """The command without the steps that only delete, copy or read files, or give them to Git.
+
+    What such a step hands on to a program (``cat input.txt | python app.py``) stays."""
+    # On Windows a command may run in cmd or PowerShell. PowerShell's rules separate the steps of
+    # both; cmd's don't know its ";".
+    dialect: ShellDialect = "posix" if host_dialect() == "posix" else "powershell"
+    pipelines: list[list[SimpleCommand]] = []
+    for step in split_simple_commands(command, dialect=dialect, strict=False) or ():
+        if step.separator_before != "|" or not pipelines:
+            pipelines.append([])
+        pipelines[-1].append(step)
+    running = [
+        steps for steps in pipelines if not all(only_handles_files(step.words) for step in steps)
+    ]
+    if len(running) == len(pipelines):
+        return command
+    return " ".join(
+        word
+        for steps in running
+        for step in steps
+        for word in (*step.words, *(redirect.target for redirect in step.redirects))
+    )
+
+
 def _command_path_tokens(command: str) -> list[str]:
     if analyze_verification_command(command, trusted=True).uses_opaque_inline_code:
         return []
     tokens: list[str] = []
-    for raw in _COMMAND_TOKEN_SPLIT_RE.split(str(command or "")):
+    for raw in _COMMAND_TOKEN_SPLIT_RE.split(_steps_that_run_something(str(command or ""))):
         token = raw.strip().strip("`'\"").rstrip(_TOKEN_TRAILING_JUNK)
         if not token:
             continue
@@ -473,54 +491,18 @@ _REPRODUCTION_FIRST_DIRECTIVE_BODY = (
     "the problem. Keep internal protocol names out of user-facing updates."
 )
 
-REPRODUCTION_FIRST_TURN_DIRECTIVE = (
-    "Reproduction-first protocol (this task reports defective behavior):\n"
-    + _REPRODUCTION_FIRST_DIRECTIVE_BODY
-)
-
 #: Router-free variant: no pre-turn task-shape prediction exists, so the model
 #: decides applicability itself. The completion gate binds only after a failing
 #: pre-fix run has actually been observed.
 REPRODUCTION_FIRST_CONDITIONAL_DIRECTIVE = (
     "Reproduction-first protocol — apply it whenever the task reports defective "
     "behavior (an error, a crash, wrong output, a failing command); skip it for "
-    "tasks that report no symptom, and for work that is not code (a document, a "
-    "spreadsheet, a deck). Skip it silently: never mention this protocol, a "
+    "tasks that report no symptom, and for work that is not code. When the fault lies not "
+    "in how a program runs but in what a file says or holds (a document, a table, data, the "
+    "text of a page), make that change and check the result once. Skip it silently: never mention this protocol, a "
     "reproduction, or why it does not apply, in progress updates or in your answer. "
     "When it applies, the user's scope limits still apply:\n" + _REPRODUCTION_FIRST_DIRECTIVE_BODY
 )
-
-REPRO_PRE_EDIT_ADVISORY = (
-    "Reproduction advisory: you are changing product code and no reproduction of the "
-    "reported symptom has been observed failing on the unpatched tree. Without that, a "
-    "passing test after your change only confirms your interpretation of the report, "
-    "not the report itself. If you can still do it, revert nothing - just write the "
-    "smallest permitted check now, preferring existing tests or inline assertions, "
-    "run it, and confirm what it shows. Do not create extra files outside the user's "
-    "requested scope. Advisory only - this "
-    "does not block your edit."
-)
-
-REPRO_NOT_REPRODUCING_ADVISORY = (
-    "Your reproduction passed on the unpatched tree, so it does not exercise the "
-    "reported symptom. That is a signal your reading of the report is wrong, not a "
-    "signal to start editing. Re-read the report - the exact inputs, the exact expected "
-    "value, the exact observed value - and revise the reproduction so it fails first. "
-    "Do not weaken it to make it fail."
-)
-
-REPRO_ARTIFACT_EDITED_AFTER_FIX_ADVISORY = (
-    "You edited a reproduction file after changing product code. A reproduction is only "
-    "evidence while it stays the one that failed before the fix. Change it only if its "
-    "expectation is demonstrably wrong, and say so explicitly in your final answer."
-)
-
-
-def build_repro_pre_edit_advisory(*, status: ReproStatus) -> str:
-    """Pre-edit advisory, specialized for a repro that already failed to reproduce."""
-    if status == ReproStatus.NOT_REPRODUCING:
-        return REPRO_NOT_REPRODUCING_ADVISORY
-    return REPRO_PRE_EDIT_ADVISORY
 
 
 # ---------------------------------------------------------------------------
@@ -574,28 +556,3 @@ def build_repro_artifacts_nudge_line(paths: Sequence[str] | tuple[str, ...]) -> 
         f"- Reproduction scaffolding is still in the working tree: {joined}. Delete it "
         "before finalizing so the delivered diff contains only the real change."
     )
-
-
-_REPRO_STATUS_SUMMARY_LINES = {
-    ReproStatus.PASSING_POST_FIX: ("Reproduction: failed before the fix, passes after it{detail}."),
-    ReproStatus.FAILING_POST_FIX: (
-        "⚠️ Reproduction: failed before the fix and STILL FAILS after it{detail} - the "
-        "reported symptom is not resolved."
-    ),
-    ReproStatus.FAILING_PRE_FIX: (
-        "⚠️ Reproduction: failed before the fix{detail}, but was never re-run afterwards - "
-        "the fix is unconfirmed against the reported symptom."
-    ),
-    ReproStatus.NOT_REPRODUCING: (
-        "⚠️ Reproduction: could not reproduce the reported symptom on the unpatched tree, "
-        "so this change is not validated against the report{detail}."
-    ),
-    ReproStatus.PASSING_UNVALIDATED: (
-        "⚠️ Reproduction: passes, but it was never observed failing before the fix{detail}, "
-        "so it does not confirm the reported symptom was resolved."
-    ),
-    ReproStatus.NOT_ATTEMPTED: (
-        "⚠️ Reproduction: none was run{detail}. This change was not validated against the "
-        "reported symptom."
-    ),
-}

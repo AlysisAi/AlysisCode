@@ -590,7 +590,8 @@ def test_global_git_identity_is_projected_without_credentials_hooks_or_includes(
         '[user]\nname = "Δοκιμή \\"quoted\\" χρήστης"\nemail = fixture@example.invalid\n'
         "[credential]\nhelper = synthetic-private-helper\n"
         "[core]\nhooksPath = /outside/hooks\n"
-        "[include]\npath = /outside/config\n"
+        "[include]\npath = /outside/config\n",
+        encoding="utf-8",
     )
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
     root = scope["main"]

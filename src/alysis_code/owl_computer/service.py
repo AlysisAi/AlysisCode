@@ -14,6 +14,7 @@ import os
 import sys
 import threading
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from ..bots.computer_locale import time_zone_name
 from .api import PROTOCOL, ComputerHostServer
 from .cloud import CloudComputers, CloudService, cloud_spec
 from .host import DEFAULT_IDLE_SECONDS, OwlComputers
+from .one_host import only_host
 from .start_failure import start_failure_code
 
 MAX_BOOTSTRAP_BYTES = 16 * 1024
@@ -103,9 +105,12 @@ def serve(
         announced = True
 
     computers = server = thread = None
+    folder = ExitStack()
     try:
         bootstrap = read_bootstrap(stdin.readline(MAX_BOOTSTRAP_BYTES + 1))
         bootstrap.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # An earlier host of this folder may still be saving its owls' work.
+        folder.enter_context(only_host(bootstrap.directory))
         from ..bots import diagnostics
         from ..bots.device_computers import DeviceComputers
         from ..bots.local_resources import LocalResources
@@ -156,8 +161,11 @@ def serve(
         if server is not None:
             server.shutdown()
             server.server_close()
-        if computers is not None:
-            computers.close()
+        try:
+            if computers is not None:
+                computers.close()
+        finally:
+            folder.close()
 
 
 def main() -> None:

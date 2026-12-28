@@ -1,6 +1,7 @@
 ---
 name: security-review
 description: Perform a requested security review of a diff or branch and report severity-ordered findings.
+uses_tools: [shell_run]
 ---
 
 Use when: The user explicitly requests a security review, threat-focused audit, or secure diff assessment.

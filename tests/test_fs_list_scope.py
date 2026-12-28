@@ -8,6 +8,8 @@ from typing import Any
 
 import pytest
 
+from alysis_code import bounded_capture
+from alysis_code.agent.model_results import listing_for_model
 from alysis_code.tools import fs as fs_mod
 from alysis_code.tools.fs import FsError, fs_list
 from alysis_code.tools.registry import iter_builtin_tool_metadata
@@ -17,6 +19,11 @@ def _write(root: Path, name: str) -> None:
     path = root / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("source\n", encoding="utf-8")
+
+
+def _built(root: Path, folder: str) -> None:
+    for number in range(21):
+        _write(root, f"{folder}/{number}.js")
 
 
 def _git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
@@ -124,8 +131,9 @@ def test_overlapping_patterns_across_batches_do_not_consume_the_visible_file_bud
 
 
 def test_scope_exposes_exact_ignore_components_and_fixed_exclusions(tmp_path: Path) -> None:
-    for name in ["src/keep.py", "cache/drop.py", "src/build/drop.py"]:
+    for name in ["src/keep.py", "cache/drop.py"]:
         _write(tmp_path, name)
+    _built(tmp_path, "src/build")
     result = fs_list(root=tmp_path, ignore=["cache"])
     assert _paths(result) == ["src/keep.py"]
     assert result["scope"]["ignored_path_components"] == ["cache"]
@@ -141,7 +149,7 @@ def test_scope_exposes_exact_ignore_components_and_fixed_exclusions(tmp_path: Pa
 def test_plain_listing_resolves_visible_paths_and_stops_after_the_first_extra_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    names = ["build/ignored.txt", "first.txt", "extra.txt", "later.txt"]
+    names = ["venv/ignored.txt", "first.txt", "extra.txt", "later.txt"]
     for name in names:
         _write(tmp_path, name)
     resolved = []
@@ -227,14 +235,14 @@ def test_fallback_preserves_git_tracked_path_bytes(
     _write(tmp_path, name)
     _write(tmp_path, "untracked.txt")
     _git(tmp_path, "add", "-f", name)
-    real_run = fs_mod.subprocess.run
+    real_run = bounded_capture.run_patiently
 
     def unavailable(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
         if "check-ignore" in args:
             return subprocess.CompletedProcess(args, 128, stdout=b"", stderr=b"")
         return real_run(args, **kwargs)
 
-    monkeypatch.setattr(fs_mod.subprocess, "run", unavailable)
+    monkeypatch.setattr(bounded_capture, "run_patiently", unavailable)
     result = fs_list(root=tmp_path, globs=["*.txt"])
     assert _paths(result) == [name]
     assert result["scope"]["gitignore"]["evidence_sources"] == [
@@ -270,16 +278,17 @@ def test_git_path_protocol_round_trips_raw_bytes_without_newline_conversion(
     names = [os.fsdecode(name) for name in wire_names]
     wire = b"\0".join(wire_names) + b"\0"
 
-    def git_response(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+    def git_response(
+        _root: Path, args: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[bytes]:
         assert not kwargs.get("text")
-        assert not kwargs.get("encoding")
         if "check-ignore" in args:
             assert kwargs["input"] == wire
         else:
             assert args[-len(names) :] == names
         return subprocess.CompletedProcess(args, 0, stdout=wire, stderr=b"")
 
-    monkeypatch.setattr(fs_mod.subprocess, "run", git_response)
+    monkeypatch.setattr(bounded_capture, "ask_git", git_response)
     assert fs_mod._git_check_ignored(tmp_path, names) == set(names)
     assert fs_mod._git_tracked_paths(tmp_path, names) == set(names)
 
@@ -308,7 +317,7 @@ def test_unavailable_git_evidence_uses_explicitly_limited_fallback(
     _write(tmp_path, "untracked.txt")
     _write(tmp_path, "tracked.txt")
     _git(tmp_path, "add", "-f", "tracked.txt")
-    real_run = fs_mod.subprocess.run
+    real_run = bounded_capture.run_patiently
 
     def unavailable(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
         if "check-ignore" in args:
@@ -319,13 +328,28 @@ def test_unavailable_git_evidence_uses_explicitly_limited_fallback(
             return subprocess.CompletedProcess(args=args, returncode=128, stdout=b"", stderr=b"")
         return real_run(args, **kwargs)
 
-    monkeypatch.setattr(fs_mod.subprocess, "run", unavailable)
+    monkeypatch.setattr(bounded_capture, "run_patiently", unavailable)
     result = fs_list(root=tmp_path, globs=["*.txt"])
     assert _paths(result) == ["tracked.txt"]
     evidence = result["scope"]["gitignore"]
     assert evidence["evidence_sources"] == ["approximate_root_gitignore_fallback"]
     assert "approximate" in evidence["limitation"]
     assert "nested rules" in evidence["limitation"]
+
+
+def test_ignored_files_stay_out_when_git_does_not_answer_at_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _git(tmp_path, "init", "-q")
+    (tmp_path / ".gitignore").write_text("*.txt\n", encoding="utf-8")
+    _write(tmp_path, "ignored.txt")
+    _write(tmp_path, "kept.py")
+    monkeypatch.setattr(bounded_capture, "ask_git", lambda *_args, **_kwargs: None)
+
+    result = fs_list(root=tmp_path, globs=["*.txt", "*.py"])
+
+    assert _paths(result) == ["kept.py"]
+    assert "approximate" in result["scope"]["gitignore"]["limitation"]
 
 
 def test_listing_preserves_workspace_boundary_and_paths_relative_to_selected_root(
@@ -404,3 +428,180 @@ def test_listing_schema_explains_scope_without_changing_permission_or_parameters
     assert "omitting directories" in metadata.description
     assert "Path.glob" in metadata.parameters["properties"]["globs"]["description"]
     assert "not glob patterns" in metadata.parameters["properties"]["ignore"]["description"]
+
+
+@pytest.mark.parametrize("globs", [["*"], ["*.txt"], ["*", ".*"]])
+def test_a_folder_that_holds_only_folders_does_not_look_empty(
+    tmp_path: Path, globs: list[str]
+) -> None:
+    for name in ["Λήψεις/τιμολόγιο.pdf", "Archiv/2025/alt.txt", "node_modules/x.js", "a.md"]:
+        _write(tmp_path, name)
+    (tmp_path / "空").mkdir()
+
+    result = fs_list(root=tmp_path, globs=globs, ignore=["node_modules"])
+
+    assert result["folders_here"] == ["Archiv", "Λήψεις", "空"]
+    assert _paths(result) == (["a.md"] if "*" in globs else [])
+    assert result["returned_count"] == len(result["entries"])
+
+
+def test_folders_are_named_when_a_recursive_search_finds_no_file(tmp_path: Path) -> None:
+    _write(tmp_path, "Bücher/kapitel.md")
+    assert fs_list(root=tmp_path, globs=["**/*.py"])["folders_here"] == ["Bücher"]
+    assert "folders_here" not in fs_list(root=tmp_path)
+    (tmp_path / "Κενός").mkdir()
+    assert fs_list(root=tmp_path)["folders_here"] == ["Κενός"]
+    assert "folders_here" not in fs_list(root=tmp_path, globs=["**/*.md"])
+    assert "folders_here" not in fs_list(root=tmp_path, root_path="Bücher", globs=["*"])
+
+
+def test_ignored_folders_and_keys_are_not_named(tmp_path: Path) -> None:
+    _git(tmp_path, "init", "-q")
+    for name in ["έργο/a.py", "παραγωγή/b.py", ".ssh/id_rsa", ".venv/c.py"]:
+        _write(tmp_path, name)
+    (tmp_path / ".gitignore").write_text("παραγωγή/\n", encoding="utf-8")
+    result = fs_list(root=tmp_path, globs=["*"], without_keys=True)
+    assert result["folders_here"] == ["έργο"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="requires unprivileged symlink creation")
+def test_a_link_to_a_folder_is_not_named_as_a_folder(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    _write(outside, "geheim.txt")
+    root = tmp_path / "root"
+    _write(root, "innen/a.txt")
+    (root / "link").symlink_to(outside, target_is_directory=True)
+    assert fs_list(root=root, globs=["*"])["folders_here"] == ["innen"]
+
+
+def test_very_many_folders_are_counted(tmp_path: Path) -> None:
+    for index in range(130):
+        (tmp_path / f"φάκελος {index:03d}").mkdir()
+    result = fs_list(root=tmp_path, globs=["*"])
+    assert len(result["folders_here"]) == 100
+    assert "30 more are not named" in result["folders_here_note"]
+
+
+def test_a_listing_is_sorted_and_names_what_it_did_not_open(tmp_path: Path) -> None:
+    for name in ["ώρες.csv", "a.txt", "build/σχέδιο.txt", ".venv/x.py"]:
+        _write(tmp_path, name)
+    _built(tmp_path, "build/js")
+    _built(tmp_path, "Αρχείο/build")
+    result = fs_list(root=tmp_path, ignore=["Αρχείο"])
+    assert _paths(result) == ["a.txt", "ώρες.csv"]
+    assert result["scope"]["folders_not_opened"] == ["build"]
+
+    result = fs_list(root=tmp_path)
+    assert result["scope"]["folders_not_opened"] == ["build", "Αρχείο/build"]
+    assert _paths(fs_list(root=tmp_path, root_path="build", globs=["*"])) == ["σχέδιο.txt"]
+
+
+@pytest.mark.parametrize("name", ["build", "dist"])
+def test_a_folder_with_a_few_files_is_shown_whatever_its_name(tmp_path: Path, name: str) -> None:
+    files = [f"{name}/تصريح البناء.txt", f"{name}/صور/١.jpg", "ملاحظات/dist/خطة.txt", "ملاحظة.txt"]
+    for file in files:
+        _write(tmp_path, file)
+    result = fs_list(root=tmp_path)
+    assert set(_paths(result)) == set(files)
+    assert result["scope"]["folders_not_opened"] == []
+
+    result = fs_list(root=tmp_path, globs=["*"])
+    assert _paths(result) == ["ملاحظة.txt"]
+    assert result["folders_here"] == [name, "ملاحظات"]
+
+    _built(tmp_path, f"{name}/صور")
+    result = fs_list(root=tmp_path)
+    assert set(_paths(result)) == {"ملاحظات/dist/خطة.txt", "ملاحظة.txt"}
+    assert result["scope"]["folders_not_opened"] == [name]
+    assert fs_list(root=tmp_path, globs=["*"])["scope"]["folders_not_opened"] == [name]
+
+
+def test_a_file_named_like_a_build_folder_is_shown(tmp_path: Path) -> None:
+    _write(tmp_path, "build")
+    _write(tmp_path, "σενάρια/dist")
+    assert _paths(fs_list(root=tmp_path)) == ["build", "σενάρια/dist"]
+
+
+def test_few_built_files_stay_out_where_git_ignores_them_or_the_caller_does(tmp_path: Path) -> None:
+    _git(tmp_path, "init", "-q")
+    (tmp_path / ".gitignore").write_text("dist/\n", encoding="utf-8")
+    for name in ["dist/app.js", "build/主页.html"]:
+        _write(tmp_path, name)
+    assert _paths(fs_list(root=tmp_path)) == [".gitignore", "build/主页.html"]
+    assert _paths(fs_list(root=tmp_path, ignore=["build"])) == [".gitignore"]
+
+
+def test_the_model_reads_a_listing_without_the_fixed_scope(tmp_path: Path) -> None:
+    for name in ["写真/一.jpg", "メモ.txt"]:
+        _write(tmp_path, name)
+    result = fs_list(root=tmp_path)
+    assert listing_for_model(result) == {
+        "root": str(tmp_path),
+        "entries": result["entries"],
+        "truncated": False,
+    }
+    assert "scope" in result
+
+    _built(tmp_path, "dist")
+    shown = listing_for_model(fs_list(root=tmp_path, max_results=1))
+    assert shown["truncated"] is True
+    assert (shown["returned_count"], shown["max_results"]) == (1, 1)
+    shown = listing_for_model(fs_list(root=tmp_path))
+    assert shown["folders_not_opened"]["folders"] == ["dist"]
+
+
+def _packages(root: Path, folder: str) -> None:
+    for number in range(300):
+        _write(root, f"{folder}/π{number % 30}/{number}.js")
+
+
+def test_installed_packages_cost_a_fixed_number_of_questions_to_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _git(tmp_path, "init", "-q")
+    (tmp_path / ".gitignore").write_text("πακέτα/\n*.log\n", encoding="utf-8")
+    seen = ["εφαρμογή/κύριο.js", "μικτό/σημείωση.txt", "πακέτα/δικό μου.js"]
+    for name in [*seen, "μικτό/ένα.log", "μόνο/δύο.log"]:
+        _write(tmp_path, name)
+    _git(tmp_path, "add", "-f", "πακέτα/δικό μου.js")
+    asked = []
+    original = bounded_capture.ask_git
+    monkeypatch.setattr(
+        bounded_capture, "ask_git", lambda *a, **k: asked.append(a[1][0]) or original(*a, **k)
+    )
+
+    counts = []
+    for folder in ("πακέτα/α", "πακέτα/β", "πακέτα/γ"):
+        _packages(tmp_path, folder)
+        asked.clear()
+        result = fs_list(root=tmp_path)
+        counts.append(len(asked))
+        assert set(_paths(result)) == {".gitignore", *seen}
+        ignored = result["scope"]["gitignore"]["ignored_files"]
+        assert ignored == 300 * len(counts) + 2
+    assert len(set(counts)) == 1
+
+
+def test_installed_packages_do_not_push_out_the_files_of_a_folder_without_git(
+    tmp_path: Path,
+) -> None:
+    _packages(tmp_path, "node_modules")
+    _write(tmp_path, "εφαρμογή/κύριο.js")
+    result = fs_list(root=tmp_path)
+    assert _paths(result) == ["εφαρμογή/κύριο.js"]
+    assert result["truncated"] is False
+    assert result["scope"]["folders_not_opened"] == ["node_modules"]
+
+
+def test_the_model_hears_how_many_files_git_ignores(tmp_path: Path) -> None:
+    _git(tmp_path, "init", "-q")
+    (tmp_path / ".gitignore").write_text("*.log\n", encoding="utf-8")
+    for name in ["σημείωση.txt", "ένα.log", "δύο.log"]:
+        _write(tmp_path, name)
+    shown = listing_for_model(fs_list(root=tmp_path))
+    assert [entry["path"] for entry in shown["entries"]] == [".gitignore", "σημείωση.txt"]
+    assert shown["files_ignored_by_git"] == 2
+
+
+def test_an_error_stays_as_it_is() -> None:
+    assert listing_for_model({"error": "δεν υπάρχει"}) == {"error": "δεν υπάρχει"}

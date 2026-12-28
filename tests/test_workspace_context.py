@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from alysis_code import workspace_context as workspace_context_mod
+from alysis_code import bounded_capture
 from alysis_code.host_programs import host_program
 from alysis_code.workspace_context import WorkspaceContextError, resolve_workspace_context
 
@@ -73,7 +73,7 @@ def test_resolve_workspace_context_ignores_invalid_parent_git_marker(
     def fail_git_probe(*_args, **_kwargs):
         raise AssertionError("invalid parent .git should not trigger git probing")
 
-    monkeypatch.setattr(workspace_context_mod.subprocess, "run", fail_git_probe)
+    monkeypatch.setattr(bounded_capture, "run_patiently", fail_git_probe)
 
     ctx = resolve_workspace_context(workspace)
 
@@ -138,32 +138,31 @@ def test_resolve_workspace_context_errors_on_missing_path(tmp_path: Path) -> Non
         resolve_workspace_context(missing)
 
 
+@pytest.mark.parametrize("unanswered", ["", "symbolic-ref", "--verify"])
 def test_resolve_workspace_context_falls_back_when_git_probe_times_out(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unanswered: str
 ) -> None:
     monkeypatch.setenv("GIT_ASKPASS", "interactive-helper")
     monkeypatch.setenv("GCM_INTERACTIVE", "always")
     repo = tmp_path / "repo"
     _init_git_repo(repo)
     _commit_file(repo)
-    real_run = workspace_context_mod.subprocess.run
+    real_run = bounded_capture.run_patiently
     seen_envs: list[dict[str, str]] = []
-    seen_timeouts: list[float] = []
 
-    def fake_run(*args, **kwargs):
-        cmd = args[0]
-        if cmd[:3] == [host_program("git"), "-C", os.fspath(repo)]:
-            seen_envs.append(dict(kwargs["env"]))
-            seen_timeouts.append(float(kwargs["timeout"]))
-            raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs["timeout"])
-        return real_run(*args, **kwargs)
+    def slow_run(command, *, limit, env, **kwargs):
+        seen_envs.append(dict(env))
+        if command[:3] == [host_program("git"), "-C", os.fspath(repo)] and (
+            not unanswered or unanswered in command
+        ):
+            raise subprocess.TimeoutExpired(command, limit.quiet_s)
+        return real_run(command, limit=limit, env=env, **kwargs)
 
-    monkeypatch.setattr(workspace_context_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(bounded_capture, "run_patiently", slow_run)
 
     ctx = resolve_workspace_context(repo)
 
-    assert seen_timeouts
-    assert all(timeout == workspace_context_mod._GIT_PROBE_TIMEOUT_S for timeout in seen_timeouts)
+    assert seen_envs
     assert all(env["GIT_TERMINAL_PROMPT"] == "0" for env in seen_envs)
     assert all(env["GIT_ASKPASS"] == "" for env in seen_envs)
     assert all(env["SSH_ASKPASS"] == "" for env in seen_envs)

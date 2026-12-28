@@ -60,13 +60,15 @@ from alysis_code.usage_tracker import (
     usage_context_from_client_response,
 )
 
+from ..atomic_io import replace_file
+from ..taken_out_files import FILES_TAKEN_OUT_EVENT, first_try_with
 from .call_observation import measure_compactor_llm_call
 from .call_policy import compaction_cancellation_options, compaction_provider_call
 from .owl_history import PrivateToolStep, pin_sources, retained_history
 from .settings import CompactionSettings
 from .spans import (
     HOST_MESSAGE_KEYS,
-    MISSING_IMAGES_KEY,
+    SPOKEN_MESSAGE_KEYS,
     TURN_SETUP_KEY,
     TurnSpan,
     UserMessage,
@@ -620,6 +622,10 @@ _RECENT_TAIL_BUDGET_SHARE = 0.15
 _PIN_CHARS_PER_TOKEN = 4
 # Below this a summary request holds little more than its own instructions.
 _MIN_SUMMARY_REQUEST_TOKENS = 512
+# How much of a reply that is no summary may stand in for one.
+_MAX_SUMMARY_NOTE_TOKENS = 600
+# A message that has to be shortened keeps at least this much of its start and end.
+_MIN_REQUEST_TEXT_TOKENS = 1000
 
 
 def _shared_limit(sizes: list[int], room: int) -> int:
@@ -709,6 +715,11 @@ class ConversationCompactor:
         # conversation has to reach before another one is requested ahead of need.
         self._summary_postponed: tuple[str, int, int] | None = None
         self._compactor_unavailable = False
+        # Why the last summary request could not be served, when that has nothing to do with
+        # the conversation: the service was down or busy, or the credit was used up.
+        self.unavailable_error: LLMError | None = None
+        # What the model wrote instead of the summary it was asked for.
+        self._reply_without_summary = ""
         # The same for summary requests: the size that was taken after a refusal.
         self._compactor_input_ceilings: dict[str, int] = {}
         self._compactor_request_refused_as_too_long = False
@@ -859,6 +870,11 @@ class ConversationCompactor:
                 latest_boundary = index
             elif event_type == "conversation_summary_updated":
                 latest_summary = index
+            elif event_type == FILES_TAKEN_OUT_EVENT:
+                # A summary made during a try that left the conversation may quote its files.
+                start = first_try_with(events[:index], event.get("payload"))
+                if start is not None and start < latest_summary:
+                    latest_boundary = index
         return latest_boundary > latest_summary
 
     def reset_for_model_history_boundary(self) -> None:
@@ -1122,7 +1138,7 @@ class ConversationCompactor:
                 {
                     key: value
                     for key, value in message.items()
-                    if key not in HOST_MESSAGE_KEYS and key != MISSING_IMAGES_KEY
+                    if key not in HOST_MESSAGE_KEYS and key not in SPOKEN_MESSAGE_KEYS
                 }
                 for message in messages
             ]
@@ -1203,7 +1219,7 @@ class ConversationCompactor:
         warning: str,
     ) -> bool:
         try:
-            staged_path.replace(artifact_path)
+            replace_file(staged_path, artifact_path)
         except OSError as exc:
             self._store.append(
                 "compaction_warning",
@@ -1508,6 +1524,38 @@ class ConversationCompactor:
             chunk_tokens = max(256, chunk_tokens - over - chunk_tokens // 20)
 
     def _request_chunk_summary(
+        self,
+        *,
+        chunk_messages: list[dict[str, Any]],
+        focus: str | None,
+        prefix_request: tuple[list[dict[str, Any]], list[dict[str, Any]] | None] | None,
+        history_rel_path: str,
+        last_resort: bool,
+    ) -> dict[str, Any] | None:
+        """The updated summary, or None when this part of the conversation has to stay.
+
+        `last_resort` says that it can't stay: the provider refused the conversation as too
+        long. A model that answers but writes no usable summary would then end the chat for
+        good, since every later request is refused too. What it did write, or where the text
+        is archived, is kept instead.
+        """
+        summary = self._ask_for_chunk_summary(
+            chunk_messages=chunk_messages, focus=focus, prefix_request=prefix_request
+        )
+        if summary is not None or not last_resort or self._compactor_unavailable:
+            return summary
+        note, _ = trim_text_to_budget(self._reply_without_summary, _MAX_SUMMARY_NOTE_TOKENS)
+        self._store.append(
+            "compaction_warning",
+            {"warning": "compactor_failed_kept_note", "note_chars": len(note)},
+        )
+        entry = f"{note}\n" if note else ""
+        entry += f"(Earlier messages without a proper summary are archived in {history_rel_path}.)"
+        earlier = _normalize_work_done(self.state.summary.get("work_done"), max_items=9)
+        # The latest entries matter most, and the summary holds ten.
+        return _normalize_summary({"work_done": [*earlier, entry]}, self.state.summary)
+
+    def _ask_for_chunk_summary(
         self,
         *,
         chunk_messages: list[dict[str, Any]],
@@ -1841,6 +1889,8 @@ class ConversationCompactor:
         )
         self._compactor_request_refused_as_too_long = False
         self._compactor_unavailable = False
+        self.unavailable_error = None
+        self._reply_without_summary = ""
         try:
             with compaction_provider_call(self.compactor_client), measure_compactor_llm_call():
                 response = self.compactor_client.chat(
@@ -1855,6 +1905,8 @@ class ConversationCompactor:
             self._compactor_unavailable = (
                 not self._compactor_request_refused_as_too_long and _provider_cannot_answer_now(exc)
             )
+            if self._compactor_unavailable:
+                self.unavailable_error = exc
             self._store.append(
                 "compaction_warning",
                 {"warning": "compactor_llm_error", "error": str(exc)},
@@ -1881,6 +1933,7 @@ class ConversationCompactor:
         if normalized is None:
             # An object without any summary field says nothing about the
             # conversation; taking it would erase what it was meant to keep.
+            self._reply_without_summary = text if parsed is None else ""
             self._store.append(
                 "compaction_warning",
                 {"warning": "compactor_invalid_json", "preview": text[:4000]},
@@ -2389,7 +2442,11 @@ class ConversationCompactor:
             )
         )
         new_summary = self._request_chunk_summary(
-            chunk_messages=chunk_messages, focus=focus, prefix_request=prefix_request
+            chunk_messages=chunk_messages,
+            focus=focus,
+            prefix_request=prefix_request,
+            history_rel_path=history_rel_path,
+            last_resort=hard_pressure,
         )
 
         if new_summary is None:
@@ -3169,6 +3226,21 @@ class ConversationCompactor:
                 ),
                 None,
             )
+            if hard_pressure and not self.owned_owl:
+                # Before the request itself has to go, the middle of a very long one goes.
+                shortened = self._shorten_request(
+                    working,
+                    cut=chosen[0] if chosen is not None else None,
+                    tokens_needed=tokens_needed,
+                )
+                if shortened is not None:
+                    working = shortened
+                    changed = True
+                    forced_once = True
+                    tried = 0
+                    # The refusal is answered; more goes only if it is still over.
+                    hard_pressure = False
+                    continue
             tail_kept = 1.0
             chunk_plan = None
             if chosen is not None:
@@ -3343,7 +3415,11 @@ class ConversationCompactor:
                     new_summary = self._call_compactor(prompt_messages=prompt_messages)
             else:
                 new_summary = self._request_chunk_summary(
-                    chunk_messages=chunk_messages, focus=focus, prefix_request=prefix_request
+                    chunk_messages=chunk_messages,
+                    focus=focus,
+                    prefix_request=prefix_request,
+                    history_rel_path=predicted_history_rel_path,
+                    last_resort=hard_pressure,
                 )
 
             if new_summary is None:
@@ -3461,6 +3537,83 @@ class ConversationCompactor:
             # Re-enter the loop so provider-side counting can verify the exact
             # post-compaction request before it is allowed onto the wire.
             continue
+
+    def _shorten_request(
+        self,
+        working: list[dict[str, Any]],
+        *,
+        cut: _ChunkPlan | None,
+        tokens_needed: int | None,
+    ) -> list[dict[str, Any]] | None:
+        """Leave out the middle of the request being answered, when a cut would take it out.
+
+        What a person wants stands at the start or the end of a long message, around what they
+        pasted. The whole message is archived first. None when it is not long, or not reached.
+        """
+        index = self._active_request_index(working, scan_start=self.state.pinned_prefix_len)
+        if index is None or (cut is not None and not cut.start <= index < cut.end):
+            return None
+        message = deepcopy(working[index])
+        holder, key = max(
+            (
+                (part, field)
+                for part, field in self._message_texts([message])
+                if field in {"content", "text"}
+            ),
+            key=lambda item: len(item[0][item[1]]),
+            default=(None, ""),
+        )
+        if holder is None:
+            return None
+        # The app's own material stands before what the person typed. Only the longer of the two
+        # is shortened, so neither a paste nor an attached text costs the request its words.
+        whole = holder[key]
+        typed = user_side_text({**message, "content": whole})
+        typed_at = whole.rfind(typed) if typed else 0
+        parts = [whole[: max(0, typed_at)], whole[max(0, typed_at) :]]
+        longer = int(len(parts[1]) >= len(parts[0]))
+        text = parts[longer]
+        size = estimate_tokens(text)
+        # Without a known limit, a third is well below what was refused and still worth reading.
+        keep = max(_MIN_REQUEST_TEXT_TOKENS, size - tokens_needed if tokens_needed else size // 3)
+        if keep > size * 0.8:
+            return None
+        commit = self._commit_execution_artifacts(
+            chunk_messages=[working[index]],
+            first_idx=index,
+            summary=self.state.summary,
+            pins=self.state.pins,
+        )
+        if commit is None:
+            return None
+        self.state.history_chunk_index = commit.history_chunk_index
+        history_rel_path = self.artifact_display_reference(commit.history_path)
+        parts[longer] = trim_text_to_budget(
+            text,
+            keep,
+            marker=(
+                "\n\n[The middle of this message was left out here because all of it is more than "
+                f"the model can read at once. The whole message is in {history_rel_path}. "
+                "If the answer needs the missing part, read it there or say that it is missing.]"
+                "\n\n"
+            ),
+        )[0]
+        holder[key] = "".join(parts)
+        updated = [*working[:index], message, *working[index + 1 :]]
+        self._store.append(
+            "conversation_summary_updated",
+            {
+                "history_chunk_index": self.state.history_chunk_index,
+                "history_path": history_rel_path,
+                "chunk_strategy": "request_shortened",
+                "request_tokens_before": size,
+                "request_tokens_after": estimate_tokens(parts[longer]),
+                "active_conversation_messages": deepcopy(
+                    self._archived_messages(updated[self.state.pinned_prefix_len :])
+                ),
+            },
+        )
+        return updated
 
     def maybe_compact(
         self,

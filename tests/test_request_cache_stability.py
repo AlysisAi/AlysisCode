@@ -22,6 +22,7 @@ from alysis_code.config import AppConfig
 from alysis_code.llm.types import LLMResponse, ToolCall
 from alysis_code.local_memory import MemoryStore
 from alysis_code.memory_evidence import (
+    APP_NOTE,
     GUIDANCE,
     HISTORY_BUDGET,
     MAX_RECEIPTS,
@@ -29,6 +30,8 @@ from alysis_code.memory_evidence import (
     bind_session_receipts,
     delivery,
     note_session_receipt,
+    notes_where_they_were,
+    placed_notes,
     project_history,
     source,
 )
@@ -155,9 +158,9 @@ def test_a_chat_repeats_its_earlier_requests(tmp_path, monkeypatch, says_what_it
 # they must stay where they are, and say what they said, while it grows.
 
 CLOSING_NOTES = (
-    "Historical receipt coverage",
-    "Historical memory inputs for responses no longer present",
-    "Current memory observation",
+    APP_NOTE + "Historical receipt coverage",
+    APP_NOTE + "Historical memory inputs for responses no longer present",
+    APP_NOTE + "Current memory observation",
 )
 
 
@@ -169,12 +172,42 @@ def _is_closing_note(message: dict[str, Any]) -> bool:
     return str(message.get("content") or "").startswith(CLOSING_NOTES)
 
 
+def _closing_notes(request: list[dict[str, Any]]) -> list[str]:
+    return [message["content"] for message in request if _is_closing_note(message)]
+
+
 def _sent_conversation(request: list[dict[str, Any]]) -> list[str]:
-    end = len(request)
-    while end and (request[end - 1].get("role") == "system" or _is_closing_note(request[end - 1])):
-        end -= 1
-    assert not any(_is_closing_note(message) for message in request[:end])
-    return [_wire(message) for message in request[:end]]
+    return _conversation([message for message in request if not _is_closing_note(message)])
+
+
+def test_notes_stay_until_they_say_something_else():
+    def message(role, text):
+        return {"role": role, "content": text}
+
+    def note(text):
+        return {"role": "user", "content": text, "_memory_evidence_context": True}
+
+    def send(history, *notes):
+        nonlocal placed
+        request = notes_where_they_were([*history, *map(note, notes)], placed)
+        placed = placed_notes(request)
+        return [item["content"] for item in request]
+
+    placed = []
+    history = [message("user", "Τι ώρα είναι η συνάντηση;"), message("assistant", "…")]
+    assert send(history, "A", "B") == ["Τι ώρα είναι η συνάντηση;", "…", "A", "B"]
+    history += [message("tool", "10:00"), message("assistant", "Στις δέκα.")]
+    assert send(history, "A", "B")[2:] == ["A", "B", "10:00", "Στις δέκα."]
+    # A saved memory was deleted: nothing of the old notes is left, not even an unchanged one.
+    assert send(history, "A", "B2")[2:] == ["10:00", "Στις δέκα.", "A", "B2"]
+    history += [message("user", "Danke")]
+    assert send(history, "A", "B2")[-3:] == ["A", "B2", "Danke"]
+    # The chat was shortened: the notes are there once, at the end.
+    shorter = [message("user", "Zusammenfassung"), *history[2:]]
+    assert send(shorter, "A", "B2") == [*(m["content"] for m in shorter), "A", "B2"]
+    assert send(shorter[:1], "A", "B2") == ["Zusammenfassung", "A", "B2"]
+    assert send(shorter[:1]) == ["Zusammenfassung"]
+    assert placed == []
 
 
 @pytest.mark.parametrize("says_what_it_does", [False, True])
@@ -255,6 +288,22 @@ def test_a_chat_with_saved_memory_repeats_its_earlier_requests(
     conversations = [_sent_conversation(request) for request in client.requests]
     for before, after in zip(conversations, conversations[1:], strict=False):
         assert after[: len(before)] == before
+    # The notes stay where they were first sent, so that a request begins with all of the one
+    # before it, up to its last message. Only notes that say something else come at the end.
+    notes = [_closing_notes(request) for request in client.requests]
+    moved = 0
+    for index in range(1, len(client.requests)):
+        before, after = map(_conversation, client.requests[index - 1 : index + 1])
+        if after[: len(before)] != before:
+            assert notes[index] != notes[index - 1]
+            assert after[-len(notes[index]) :] == [
+                _wire({"role": "user", "content": text}) for text in notes[index]
+            ]
+            moved += 1
+        for kind in CLOSING_NOTES:
+            assert sum(text.startswith(kind) for text in notes[index]) <= 1
+    # A memory page was read, a memory was saved, and its receipt found no room.
+    assert moved == 3
     shown = [sum(_is_receipt(m) for m in request) for request in client.requests]
     assert shown[1] == 1  # the first reply's receipt is there from the request after it
     # Beside replies: the memory as it was, and what memory_read returned. Not
@@ -263,7 +312,7 @@ def test_a_chat_with_saved_memory_repeats_its_earlier_requests(
     # The memory as changed between the turns found no room beside a reply and
     # is listed after the conversation.
     assert any(
-        str(m.get("content") or "").startswith("Historical memory inputs")
+        str(m.get("content") or "").startswith(APP_NOTE + "Historical memory inputs")
         for m in client.requests[-1]
     )
 
@@ -548,7 +597,8 @@ def test_replies_of_other_turns_leave_room_for_the_turn_being_worked_on():
         current_turn="now",
     )
     assert not any(
-        str(m.get("content")).startswith("Historical memory inputs for responses") for m in out
+        str(m.get("content")).startswith(APP_NOTE + "Historical memory inputs for responses")
+        for m in out
     )
 
 
@@ -699,7 +749,7 @@ def test_the_place_of_the_newest_state_never_costs_the_size_or_the_comparison(as
     )
     evidence = [m["content"] for m in out if m.get("_memory_evidence_context")]
     assert sum(map(len, evidence)) <= HISTORY_BUDGET
-    assert any(text.startswith("Current memory observation") for text in evidence)
+    assert any(text.startswith(APP_NOTE + "Current memory observation") for text in evidence)
     assert ('"ref-8"' in json.dumps(evidence).replace("\\", "")) is (tool_reads == 3)
 
 
@@ -888,6 +938,8 @@ def test_the_newest_state_comes_first_after_the_conversation():
         receipts.append(delivery([notes(version)], text, turn_id=turn))
     bound = bind_session_receipts(_session_with(messages, receipts))
     out = project_history(messages, receipts, scope=scope, include_current=False, bound=bound)
-    block = next(m["content"] for m in out if m["content"].startswith("Historical memory inputs"))
+    block = next(
+        m["content"] for m in out if m["content"].startswith(APP_NOTE + "Historical memory inputs")
+    )
     listed = json.loads(block.split("\n", 1)[1])
     assert listed[-1]["id"] == receipts[-1]["id"]  # the block lists oldest to newest

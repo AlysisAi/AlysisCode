@@ -25,6 +25,15 @@ MAX_FRAME = 64 * 1024
 MAX_WRITE = 32 * 1024
 POINTER_INTERVAL = 0.05
 
+CAPS_LOCK = 0xFFE5
+CONTROLS = frozenset({0xFFE3, 0xFFE4})
+PASTE_KEYS = frozenset({0x56, 0x76})  # V and v
+# One paste event of the computer's input holds this much text (human_input.validate); a longer
+# text goes in several, up to this much.
+PASTE_CHARS = 8000
+MAX_PASTE_CHARS = 200_000
+# Key presses the computer's input takes in one event (human_input.MAX_PRESSES).
+RUN_OF_PRESSES = 32
 # X11 modifier keysyms: held with the next key, never pressed alone.
 MODIFIERS = frozenset(
     {
@@ -32,7 +41,7 @@ MODIFIERS = frozenset(
         0xFFE2,  # Shift_R
         0xFFE3,  # Control_L
         0xFFE4,  # Control_R
-        0xFFE5,  # Caps_Lock
+        CAPS_LOCK,
         0xFFE7,  # Meta_L
         0xFFE8,  # Meta_R
         0xFFE9,  # Alt_L
@@ -209,7 +218,8 @@ def held_with(keysym: int, held: list[int]) -> list[int]:
 
 class RfbClient:
     """Reads what a viewer sends: its handshake and picture requests go to the computer's
-    stream unchanged, its key and pointer messages become input events, anything else is
+    stream unchanged, its key and pointer messages become input events, and the clipboard text
+    it sends goes with the Ctrl+V that follows it. Anything else is
     dropped. A message this cannot read ends the viewer, since the stream cannot be resynced."""
 
     def __init__(self):
@@ -217,6 +227,8 @@ class RfbClient:
         self._phase = "version"
         self._minor = 8
         self.modifiers: list[int] = []
+        # The person's clipboard text, sent just before the Ctrl+V that is to paste it.
+        self._copied: str | None = None
 
     def feed(self, data: bytes) -> tuple[bytes, list[dict]]:
         """What to pass to the computer's stream, and the input events, from more bytes."""
@@ -255,7 +267,8 @@ class RfbClient:
         if kind == 5:
             return 6
         if kind == 6:
-            return None if len(buffer) < 8 else 8 + struct.unpack("!I", buffer[4:8])[0]
+            # A length below zero marks the extended form, which this computer does not announce.
+            return None if len(buffer) < 8 else 8 + abs(struct.unpack("!i", buffer[4:8])[0])
         if kind == 150:  # EnableContinuousUpdates
             return 10
         if kind == 248:  # Fence
@@ -290,7 +303,12 @@ class RfbClient:
         elif kind == 5:
             mask, x, y = message[1], *struct.unpack("!HH", message[2:6])
             self._pointer(mask, x, y, events)
-        # 6 (cut text) and 251 (desktop size): the person's clipboard and screen size stay theirs.
+        elif kind == 6:
+            # Held here until it is pasted: a clipboard only reaches the computer with a paste.
+            # Latin-1, as RFB's own message has it; a viewer sends other text as keys.
+            plain = message[4] < 0x80
+            self._copied = message[8:].decode("latin-1").replace("\0", "") if plain else None
+        # 251 (desktop size): the person's screen size stays theirs.
 
     def _key(self, down: bool, keysym: int, events: list[dict]) -> None:
         if keysym in MODIFIERS:
@@ -301,24 +319,39 @@ class RfbClient:
             return
         if not down or not 0 < keysym <= 0x1FFFFFFF:
             return
+        copied, self._copied = self._copied, None
+        if copied and keysym in PASTE_KEYS and set(self.modifiers) <= CONTROLS and self.modifiers:
+            if len(copied) <= MAX_PASTE_CHARS:
+                events.extend(
+                    {"kind": "text", "text": copied[start : start + PASTE_CHARS]}
+                    for start in range(0, len(copied), PASTE_CHARS)
+                )
+            return
         held = [keysym_name(key) for key in held_with(keysym, self.modifiers)][-3:]
         events.append({"kind": "key", "keys": [*held, keysym_name(keysym)]})
 
     def _pointer(self, mask: int, x: int, y: int, events: list[dict]) -> None:
         x, y = min(x, 2559), min(y, 1599)
+        # Ctrl or Shift held with a click or the wheel: a selection extended, a link in a new tab.
+        names = [keysym_name(key) for key in self.modifiers if key != CAPS_LOCK][-3:]
+        held = {"keys": names} if names else {}
         for bit, ticks in ((8, -1), (16, 1), (32, 0), (64, 0)):
             # Wheel up and down; sideways wheels are not passed.
             if mask & bit and ticks:
-                events.append({"kind": "scroll", "x": x, "y": y, "ticks": ticks})
+                events.append({"kind": "scroll", "x": x, "y": y, "ticks": ticks, **held})
         # RFB counts left, middle, right; the computer's input counts left, right, middle.
         buttons = (mask & 1) | (2 if mask & 4 else 0) | (4 if mask & 2 else 0)
-        events.append({"kind": "pointer", "x": x, "y": y, "buttons": buttons})
+        events.append(
+            {"kind": "pointer", "x": x, "y": y, "buttons": buttons, **(held if buttons else {})}
+        )
 
 
 class InputQueue:
     """The person's input, in order, on one thread. A pointer move waiting behind another move
     with the same buttons replaces it, and such moves go at most every ``POINTER_INTERVAL``;
-    presses, releases, keys and scrolls are never merged or dropped while there is room."""
+    presses, releases, keys and scrolls are never dropped while there is room. Key presses that
+    wait together go as one event (a text sent as keys, or typing faster than the computer
+    answers), in their order."""
 
     LIMIT = 512
 
@@ -345,6 +378,14 @@ class InputQueue:
                 and last["buttons"] == event["buttons"]
             ):
                 self._items[-1] = event
+            elif (
+                event["kind"] == "key"
+                and last is not None
+                and last["kind"] in {"key", "presses"}
+                and len(last.get("presses", ())) < RUN_OF_PRESSES
+            ):
+                before = last["presses"] if last["kind"] == "presses" else [last["keys"]]
+                self._items[-1] = {"kind": "presses", "presses": [*before, event["keys"]]}
             else:
                 self._items.append(event)
             self._ready.notify()

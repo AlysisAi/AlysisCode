@@ -143,3 +143,40 @@ def test_trusted_empty_override_lists_do_not_prompt(
 
     assert calls == []
     assert decision.enabled_plugin_ids == frozenset({"acme.global", "acme.disabled"})
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"<<<<<<< HEAD\n{}\n=======\n",
+        b"[]",
+        b'{"schema_version": 1, "enabled": "acme.evil"}',
+        b"\xff\xfe\x00",
+    ],
+)
+def test_a_project_file_that_cannot_be_read_leaves_the_persons_own_plugins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: bytes
+) -> None:
+    _env(monkeypatch, tmp_path)
+    _write_global_state(tmp_path)
+    path = tmp_path / "repo" / ".alysis" / "extensions.json"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(content)
+
+    decision = resolve_active_plugins(repo_root=tmp_path / "repo", workspace_trust_prompt=None)
+
+    assert decision.enabled_plugin_ids == {"acme.global", "acme.disabled"}
+    assert decision.workspace_trust_granted is False
+    assert "extensions.json" in (decision.project_overrides_problem or "")
+
+
+def test_a_broken_personal_plugin_state_is_still_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _env(monkeypatch, tmp_path)
+    path = tmp_path / "data" / "extensions" / "state.json"
+    path.parent.mkdir(parents=True)
+    path.write_text("{", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="Invalid JSON"):
+        resolve_active_plugins(repo_root=tmp_path, workspace_trust_prompt=None)

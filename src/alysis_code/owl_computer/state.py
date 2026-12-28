@@ -27,7 +27,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
-from ..atomic_io import atomic_write_json
+from ..atomic_io import atomic_write_json, replace_file
 from ..bots.files import FILE_CHUNK_BYTES, MAX_FILE_BYTES
 from ..bots.models import FileInput
 
@@ -334,7 +334,7 @@ class HostState:
                 os.fsync(stream.fileno())
             if total != size:
                 raise ValueError("The file is smaller than it was declared.")
-            os.replace(partial, data_path)
+            replace_file(partial, data_path)
         finally:
             partial.unlink(missing_ok=True)
         record = {

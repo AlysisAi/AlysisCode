@@ -218,7 +218,6 @@ def test_modal_scope_findings_errors_close(tmp_path):
     assert "Invalid scope" in modal.controller.status
     modal.base.text = "main"
     assert modal.request() == ReviewRequest.branch(base="main")
-    assert "main" in modal._scope_text()
     modal.controller.result = result()
     modal._changed()
     assert "app.py:2-2" in modal.details.text

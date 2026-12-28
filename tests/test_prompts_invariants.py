@@ -122,14 +122,14 @@ def test_alysis_prompt_declares_product_identity_and_provenance() -> None:
             "alysisai.com",
             "If asked what Alysis AI is",
             "alysiscode.com",
-            "canonical source for Alysis Code-specific product information",
+            "canonical source for Alysis product information",
             "an AI lab that builds agents",
             "Alysis Work, Alysis Code and Alysis Owls",
             "Do not invent team, legal, funding, roadmap, pricing, customer, or launch details.",
             "Do not claim to be another company's model or assistant",
             "made by the company behind the configured model or API provider",
             "underlying model/provider is unknown in trusted session context",
-            "distinguish it from Alysis Code's product identity",
+            "distinguish it from your Alysis product identity",
         ],
     )
 

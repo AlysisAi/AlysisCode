@@ -33,6 +33,7 @@ from typing import Any, Protocol, TypeAlias
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from ..branding import canonical_user_data_dir, env_get
+from ..damaged_database import recover_damaged_database
 
 __all__ = [
     "AuthorizationCodeFlowRequest",
@@ -891,6 +892,14 @@ class McpOAuthFlowRegistry:
             return max(0, int(cursor.rowcount))
 
     def _prepare_storage(self) -> None:
+        try:
+            self._prepare_storage_once()
+        except OAuthLifecycleError:
+            if not recover_damaged_database(self.path):
+                raise
+            self._prepare_storage_once()
+
+    def _prepare_storage_once(self) -> None:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             _restrict_permissions(self.path.parent, directory=True)

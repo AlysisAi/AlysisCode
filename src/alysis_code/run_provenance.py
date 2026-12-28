@@ -73,8 +73,6 @@ SEED_RANGE = (-(2**63), 2**63 - 1)
 #: bounded echo keeps the blast radius small even before that.
 MAX_WARNING_VALUE_CHARS = 40
 
-_SAMPLING_SETTING_NAMES = ("temperature", "top_p", "seed")
-
 
 @dataclass(frozen=True)
 class SamplingWarning:

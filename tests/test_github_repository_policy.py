@@ -279,3 +279,30 @@ def test_repository_order_uses_canonical_owner_slash_repo_key():
     value["repositories"].reverse()
     with pytest.raises(HostActionError):
         policy.RepositoryPolicy.parse(value)
+
+
+# A company's managed accounts are named <name>_<short code>, and its first one <short code>_admin.
+@pytest.mark.parametrize(
+    "name", ["mona-cat_octo", "octo_admin", "old-account-", "a" * 34 + "_octo"]
+)
+def test_every_kind_of_github_account_name_is_taken(name):
+    repo = dict(owner=name, repo="allowed")
+    value = {
+        **payload(),
+        "account_login": name,
+        "repositories": [repo],
+        "workspace_repository": repo,
+    }
+    assert policy.RepositoryPolicy.parse(value).payload() == value
+
+
+@pytest.mark.parametrize(
+    "name", ["", "_octo", "-mona", "Mona_octo", "mona.cat", "μόνα_octo", "mona_octo\n", "a" * 40]
+)
+def test_other_text_is_not_a_github_account_name(name):
+    for patch in (
+        dict(account_login=name),
+        dict(repositories=[dict(owner=name, repo="allowed")]),
+    ):
+        with pytest.raises(HostActionError):
+            policy.RepositoryPolicy.parse({**payload(), **patch})

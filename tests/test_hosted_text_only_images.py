@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 import pytest
+from PIL import Image
 
 from alysis_code.agent.llm_calls import (
     IMAGE_INPUT_UNSUPPORTED_CONTENT,
@@ -185,7 +186,7 @@ def test_a_vision_model_request_keeps_its_image():
 
 
 def test_run_turn_with_image_on_text_only_model_sends_the_note(tmp_path: Path) -> None:
-    (tmp_path / "sample.png").write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    Image.new("RGB", (4, 4)).save(tmp_path / "sample.png")
     captured: dict[str, list[dict[str, Any]]] = {}
 
     class _TextOnlyClient:

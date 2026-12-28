@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import hashlib
 import io
 import json
 import os
@@ -20,8 +21,27 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 
-from alysis_code.documents.__main__ import _check_execution, _path, _publish_preview, _render
-from alysis_code.office import renderer_path
+from alysis_code.documents.__main__ import (
+    PreviewLimitError,
+    _check_execution,
+    _path,
+    _pictures,
+    _publish_preview,
+    _render,
+    _shown_path,
+    _source_path,
+    keep_reviews_out_of_git,
+    save_when_allowed,
+)
+from alysis_code.execution_deadline import deadline_timeout_or_raise
+from alysis_code.office import office_format, renderer_path
+from alysis_code.office.macros import without_macros
+from alysis_code.patient_wait import (
+    OFFICE_CONVERSION,
+    PatientLimit,
+    ProgressWatch,
+    process_tree_work,
+)
 
 
 def _check_renderable(source, *, embedded=False) -> None:
@@ -162,30 +182,38 @@ def _converter_process(command, log):
         process.wait()
 
 
-def _convert(executable: Path, source: Path, destination: Path, profile: Path, **options) -> None:
+def _convert(
+    executable: Path, sources: Path | list[Path], destination: Path, profile: Path, **options
+) -> None:
+    """Convert one file, or several with different names in one start of LibreOffice."""
+    sources = [sources] if isinstance(sources, Path) else sources
     if os.name != "nt":
-        _convert_with_profile(executable, source, destination, profile, **options)
+        _convert_with_profile(executable, sources, destination, profile, **options)
         return
     # LibreOffice needs conventional filesystem paths and a short private profile.
     # Python can still stage and publish in the Owl's original long-path workspace.
     with tempfile.TemporaryDirectory(prefix="ao-") as temp:
         stage = Path(temp)
         profile = stage / "p"
-        local_source = _conventional_windows_path(source)
+        local_sources = [_conventional_windows_path(source) for source in sources]
         local_destination = _conventional_windows_path(destination)
         extension = options.get("target_format", "pdf").split(":", 1)[0]
-        expected = source.stem + "." + extension
-        if max(len(str(local_source)), len(str(local_destination / expected))) < 248:
-            _convert_with_profile(executable, local_source, local_destination, profile, **options)
+        expected = [source.stem + "." + extension for source in sources]
+        paths = [*local_sources, *(local_destination / name for name in expected)]
+        if max(len(str(path)) for path in paths) < 248:
+            _convert_with_profile(executable, local_sources, local_destination, profile, **options)
             return
-        short_source = stage / ("document" + source.suffix)
+        short_sources = []
+        for number, source in enumerate(sources):
+            short_sources.append(stage / f"document{number}{source.suffix}")
+            shutil.copyfile(source, short_sources[-1])
         short_output = stage / "out"
         short_output.mkdir()
-        shutil.copyfile(source, short_source)
-        _convert_with_profile(executable, short_source, short_output, profile, **options)
-        result = short_output / ("document." + extension)
-        if result.is_file() and not result.is_symlink():
-            shutil.copyfile(result, destination / expected)
+        _convert_with_profile(executable, short_sources, short_output, profile, **options)
+        for number, name in enumerate(expected):
+            result = short_output / f"document{number}.{extension}"
+            if result.is_file() and not result.is_symlink():
+                shutil.copyfile(result, destination / name)
 
 
 def _conventional_windows_path(path: Path) -> Path:
@@ -197,12 +225,12 @@ def _conventional_windows_path(path: Path) -> Path:
 
 def _convert_with_profile(
     executable: Path,
-    source: Path,
+    sources: list[Path],
     destination: Path,
     profile: Path,
     *,
     target_format: str = "pdf",
-    timeout_seconds: float = 90,
+    timeout_seconds: float = OFFICE_CONVERSION.longest_s,
     cancel_check: Callable[[], bool] | None = None,
 ) -> None:
     profile.mkdir()
@@ -233,7 +261,7 @@ def _convert_with_profile(
         target_format,
         "--outdir",
         str(destination),
-        str(source),
+        *map(str, sources),
     ]
     # Log to a file instead of an unbounded PIPE. The entire temporary tree is removed on exit.
     with (
@@ -243,11 +271,15 @@ def _convert_with_profile(
     ):
         try:
             deadline = time.monotonic() + timeout_seconds
+            watch = ProgressWatch(
+                PatientLimit(min(OFFICE_CONVERSION.quiet_s, timeout_seconds), timeout_seconds),
+                lambda: process_tree_work(process.pid),
+            )
             while process.poll() is None:
                 if cancel_check and cancel_check():
                     raise KeyboardInterrupt
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                if remaining <= 0 or watch.verdict() is not None:
                     raise subprocess.TimeoutExpired(command, timeout_seconds)
                 try:
                     process.wait(timeout=min(0.2, remaining))
@@ -259,7 +291,9 @@ def _convert_with_profile(
                     f"Office renderer failed (exit {status}); no preview was published."
                 )
         except subprocess.TimeoutExpired as exc:
-            raise ValueError("Office rendering timed out; no preview was published.") from exc
+            raise PreviewLimitError(
+                "Office rendering timed out; no preview was published."
+            ) from exc
 
 
 def render(source: Path, preview: Path, root: Path, source_hash: str, **conversion_options) -> dict:
@@ -323,4 +357,73 @@ def _render_office(
         _check_execution(**execution_options)
         preview.parent.mkdir(parents=True, exist_ok=True)
         _publish_directory(pages, preview)
+        keep_reviews_out_of_git(preview)
         return result
+
+
+def convert_to_pdf(
+    root: Path,
+    source_name: str,
+    output_name: str,
+    preview_name: str,
+    *,
+    write_guard=None,
+    replaces: str | None = None,
+    execution_deadline=None,
+    cancel_check=None,
+) -> dict:
+    """Save an Office file as a PDF that looks like it, with an image of each page to look at."""
+    from .__main__ import MAX_FILE, _package, _read
+
+    if renderer_path() is None:
+        raise ValueError(
+            "Nothing was written: saving an Office file as a PDF with its own look needs "
+            "LibreOffice, which this computer doesn't have. Another installed program that opens the file "
+            "and saves PDFs may do it. A PDF made from Markdown would hold the text but not the "
+            "look of the file. If you make one and it looks different, tell the person what differs "
+            "and that with LibreOffice installed the PDF keeps the look."
+        )
+    source = _source_path(root, source_name)
+    output = _path(root, output_name)
+    if output.suffix.lower() != ".pdf":
+        raise ValueError("PDF output must use the .pdf extension.")
+    data = _read(source, MAX_FILE)
+    _package(data)
+    with tempfile.TemporaryDirectory(prefix=".alysis-pdf-", dir=root) as temp:
+        stage = Path(temp)
+        snapshot = stage / f"document.{office_format(source)}"
+        snapshot.write_bytes(without_macros(data))
+        # The pictures are named from here as they will be from the person's folder.
+        pages = stage / preview_name
+        result = render(
+            snapshot,
+            pages,
+            stage,
+            hashlib.sha256(data).hexdigest(),
+            execution_deadline=execution_deadline,
+            timeout_seconds=deadline_timeout_or_raise(
+                execution_deadline,
+                OFFICE_CONVERSION.longest_s,
+                reserve_seconds=1.0,
+                operation="document_operation",
+            ),
+            cancel_check=cancel_check,
+        )
+        ready, pictures = (pages / "preview.pdf").read_bytes(), _pictures(pages)
+    save_when_allowed(
+        root,
+        ready,
+        output_name,
+        pictures,
+        preview_name,
+        made_from={source_name: data},
+        write_guard=write_guard,
+        replaces=replaces,
+        execution_deadline=execution_deadline,
+        cancel_check=cancel_check,
+    )
+    return result | {
+        "status": "created",
+        "pdf": _shown_path(root, output),
+        "editable_source": _shown_path(root, source),
+    }

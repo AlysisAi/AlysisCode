@@ -8,7 +8,7 @@ from dataclasses import replace
 import pytest
 
 import alysis_code.config as config_module
-from alysis_code import alysis_cloud
+from alysis_code import account_images, alysis_cloud
 from alysis_code.account_images import (
     account_answer,
     connection_image_generation,
@@ -105,9 +105,36 @@ def test_the_answer_is_read_once_per_key_while_it_is_kept():
     assert account_answer(ACCOUNT_KEY, fetch=fetch, now=1000.0 + 599) == ANSWER
     assert account_answer("slk_another_key_0123456789", fetch=fetch, now=1001.0) == ANSWER
     assert calls == [ACCOUNT_KEY, "slk_another_key_0123456789"]
-    # Kept no longer than _KEEP_S, and a missing answer is kept too (no request per turn).
+    # Kept no longer than _KEEP_S.
     account_answer(ACCOUNT_KEY, fetch=fetch, now=1000.0 + 601)
     assert calls[-1] == ACCOUNT_KEY and len(calls) == 3
+
+
+def test_a_service_that_cannot_be_read_does_not_take_the_pictures_away():
+    answered_with, _ = answered(ANSWER)
+    unreadable, calls = answered(None)
+
+    # Never answered: nothing is known, so the next caller asks again.
+    assert account_answer(ACCOUNT_KEY, fetch=unreadable, now=1000.0) is None
+    assert account_answer(ACCOUNT_KEY, fetch=unreadable, now=1001.0) is None
+    assert len(calls) == 2
+    assert account_answer(ACCOUNT_KEY, fetch=answered_with, now=1002.0) == ANSWER
+
+    # Its last answer stays in use, without a request in every turn.
+    assert account_answer(ACCOUNT_KEY, fetch=unreadable, now=2000.0) == ANSWER
+    assert account_answer(ACCOUNT_KEY, fetch=unreadable, now=2059.0) == ANSWER
+    assert len(calls) == 3
+    account_answer(ACCOUNT_KEY, fetch=unreadable, now=2061.0)
+    assert len(calls) == 4
+
+    # Also in the next run of the engine, but never for another account.
+    account_images._answers.clear()
+    assert account_answer(ACCOUNT_KEY, fetch=unreadable, now=0.0) == ANSWER
+    assert account_answer("slk_another_key_0123456789", fetch=unreadable, now=0.0) is None
+
+    # What the service does say counts at once.
+    refused, _ = answered({"available": False, "reason": "plan"})
+    assert account_answer(ACCOUNT_KEY, fetch=refused, now=700.0) == refused(ACCOUNT_KEY)
 
 
 def test_which_declaration_a_connection_uses():

@@ -69,7 +69,7 @@ def test_pdf_marker_injection_is_neutralized_and_no_ocr_claim(tmp_path):
     [
         {"first_page": 0},
         {"first_page": 2, "last_page": 1},
-        {"last_page": 2},
+        {"first_page": 2},
         {"max_chars": 0},
         {"max_chars": 12001},
         {"max_chars": True},
@@ -81,6 +81,20 @@ def test_extract_rejects_invalid_ranges_and_caps(tmp_path, changes):
     canvas.save()
     with pytest.raises(ValueError):
         run(arguments(tmp_path, **changes))
+
+
+@pytest.mark.parametrize(("first", "last", "read"), [(1, 20, [1, 2, 3]), (3, 4, [3])])
+def test_a_range_past_the_end_gives_the_pages_there_are(tmp_path, first, last, read):
+    canvas = Canvas(str(tmp_path / "test.pdf"))
+    for page in range(3):
+        canvas.drawString(30, 700, f"Größe {page}")
+        canvas.showPage()
+    canvas.save()
+
+    result = run(arguments(tmp_path, first_page=first, last_page=last))
+
+    assert [page["page"] for page in result["pages"]] == read
+    assert (result["page_count"], result["last_page"], result["truncated"]) == (3, 3, False)
 
 
 def test_pdf_dependency_unavailable_is_specific_in_production_turn(tmp_path, monkeypatch):

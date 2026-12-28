@@ -1,4 +1,4 @@
-"""A settings file Alysis can't use is named in plain words, and never replaced."""
+"""A settings file Alysis can't use is named in plain words, and never lost."""
 
 from __future__ import annotations
 
@@ -11,7 +11,13 @@ import pytest
 from typer.testing import CliRunner
 
 from alysis_code.cli import app
-from alysis_code.config import ConfigError, config_path, load_config
+from alysis_code.config import (
+    ConfigError,
+    config_path,
+    config_transaction,
+    load_config,
+    save_config,
+)
 from alysis_code.ide.stdio_bridge import StdioBridge
 
 DAMAGED = {
@@ -93,3 +99,84 @@ def test_settings_that_cannot_be_written_are_said_plainly(
     assert result.exit_code == 2, result.output
     assert "Could not save settings to" in result.output
     assert "Traceback" not in result.output
+
+
+@pytest.fixture
+def folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("ALYSIS_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("ALYSIS_DATA_DIR", str(tmp_path / "data"))
+    return tmp_path / "config"
+
+
+CUT_SHORT = pytest.mark.parametrize(
+    "damage",
+    [b"", b"\0" * 900, b'{"max_steps": 7, "mod', b"[]"],
+    ids=["empty", "zeros", "half", "no settings"],
+)
+
+
+@CUT_SHORT
+def test_the_last_settings_that_worked_are_used_for_a_damaged_file(
+    folder: Path, damage: bytes
+) -> None:
+    cfg = load_config()
+    cfg.max_steps = 7
+    cfg.extra_fields["όνομα"] = "Ωραία"
+    save_config(cfg)
+    load_config()
+    config_path().write_bytes(damage)
+
+    loaded = load_config()
+
+    assert (loaded.max_steps, loaded.extra_fields["όνομα"]) == (7, "Ωραία")
+    assert config_path().read_bytes() == damage  # Reading changes nothing.
+
+
+@CUT_SHORT
+def test_a_save_keeps_the_damaged_file_and_the_other_settings(folder: Path, damage: bytes) -> None:
+    cfg = load_config()
+    cfg.max_steps = 7
+    save_config(cfg)
+    load_config()
+    config_path().write_bytes(damage)
+
+    with config_transaction() as cfg:
+        cfg.extra_fields["another"] = "ναι"
+
+    assert json.loads(config_path().read_text(encoding="utf-8"))["max_steps"] == 7
+    assert (folder / "config.unreadable-1.json").read_bytes() == damage
+
+
+def test_the_copy_follows_the_settings_but_never_one_that_is_refused(folder: Path) -> None:
+    folder.mkdir()
+    for steps in ("5", "6"):
+        config_path().write_text(f'{{"max_steps": {steps}}}', encoding="utf-8")
+        assert load_config().max_steps == int(steps)
+    config_path().write_text('{"max_steps": "lots"}', encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load_config()
+    config_path().write_text("{", encoding="utf-8")
+    assert load_config().max_steps == 6
+
+
+def test_settings_deleted_on_purpose_stay_deleted(folder: Path) -> None:
+    cfg = load_config()
+    default = cfg.max_steps
+    cfg.max_steps = 7
+    save_config(cfg)
+    load_config()
+    config_path().unlink()
+    assert load_config().max_steps == default
+
+
+def test_settings_that_can_be_read_need_no_room_for_their_copy(
+    folder: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder.mkdir()
+    config_path().write_text('{"max_steps": 5}', encoding="utf-8")
+
+    def full(*_args: object) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr("alysis_code.atomic_io.os.replace", full)
+    assert load_config().max_steps == 5

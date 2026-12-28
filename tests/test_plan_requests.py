@@ -181,6 +181,11 @@ def _outside_messages(body: dict) -> dict:
     return {key: value for key, value in body.items() if key != "messages"}
 
 
+def _newest(body: dict) -> list[dict]:
+    """The newest user message, and an instruction of the app that follows it."""
+    return _messages(body)[_newest_user_index(_messages(body)) :]
+
+
 def _sent_plan_arguments(body: dict, route: str) -> dict:
     """The arguments of the plan call as the request sends it back in the history."""
     for message in _messages(body):
@@ -229,9 +234,9 @@ def test_plan_additions_come_after_every_byte_of_the_request_before_them(
     # The turn line went with the first request of the second and third turns; the reminder
     # with the request after the eighth read. Nothing else differed.
     assert added_to == [2, 3, 3 + REMINDER_ROUNDS]
-    assert TURN_LINE in _dump(_messages(with_plan.bodies[2])[-1])
-    assert TURN_LINE in _dump(_messages(with_plan.bodies[3])[-1])
-    assert 'part=\\"unfinished\\"' in _dump(_messages(with_plan.bodies[3 + REMINDER_ROUNDS])[-1])
+    assert TURN_LINE in _dump(_newest(with_plan.bodies[2]))
+    assert TURN_LINE in _dump(_newest(with_plan.bodies[3]))
+    assert 'part=\\"unfinished\\"' in _dump(_newest(with_plan.bodies[3 + REMINDER_ROUNDS]))
 
     # The Greek plan came from the provider, reached the engine and went out again unchanged.
     assert [item.text for item in state.items] == list(STEPS)

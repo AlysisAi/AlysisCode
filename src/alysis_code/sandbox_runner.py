@@ -15,8 +15,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
@@ -25,9 +25,9 @@ from typing import Protocol
 from .bwrap_etc import ensure_minimal_etc_dir
 from .command_text import command_text, use_utf8_console
 from .config import AppConfig, ConfigError
-from .git_safe import NO_GIT_UPKEEP, with_git_config
+from .git_safe import NO_GIT_UPKEEP, names_the_author, with_git_config
 from .macos_sandbox import seatbelt_profile
-from .process_basics import apply_non_interactive_defaults
+from .process_basics import COMMAND_ENV_DEFAULTS, apply_command_defaults
 from .process_reaping import (
     CommandCancelledError,
     CommandCleanupError,
@@ -43,81 +43,55 @@ _DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 _BWRAP_UNSHARE_CGROUP_SUPPORTED: bool | None = None
 _PROTECTED_REPO_META = (".git", ".alysis", ".alysis_images", "alysis-feedback")
 
-# `protect_repo_meta` mounts `.git` read-only, which blocked `git commit` —
-# the safest, most reversible git operation — with the same mechanism as
-# history rewrites. A vetted allowlist of plain staging/commit commands runs
-# with repo metadata writable for that single invocation; everything else
-# (amend, rebase, force updates, config edits, reflog) keeps the read-only
-# mount. The command must be a single simple `git` invocation: any shell
-# metacharacter disqualifies it.
-_SAFE_GIT_SHELL_METACHAR_RE = re.compile(r"[;&|<>`\n\r]|\$\(")
-_SAFE_GIT_COMMIT_VALUE_FLAGS = {"-m", "--message", "--date"}
-_SAFE_GIT_COMMIT_BARE_FLAGS = {
-    "-a",
-    "--all",
-    "-am",
-    "-q",
-    "--quiet",
-    "--no-verify",
-    "--allow-empty",
-    "--",
-}
-_SAFE_GIT_ADD_BARE_FLAGS = {"-A", "--all", "-u", "--update", "--"}
-_SAFE_GIT_CONFIG_KEYS = {"user.name", "user.email"}
+
+def _git_starts_a_named_program(words: list[str]) -> bool:
+    """Whether a Git command holds a program to run, or a submodule's place in a Git directory."""
+    if words[0] == "submodule" and any(
+        word == "foreach" or ".git" in word.casefold().split("/") for word in words
+    ):
+        return True
+    for word in words[1:]:
+        name = word[2:].partition("=")[0] if word.startswith("--") else ""
+        # Git takes the start of an option's name for the whole.
+        if name and any(o.startswith(name) for o in ("exec", "upload-pack", "receive-pack")):
+            return True
+        if words[0] == "rebase" and re.match(r"-[A-WYZa-z]*x", word):
+            return True
+    return False
 
 
 def is_safe_repo_meta_git_command(cmd: str) -> bool:
-    """True for a single plain ``git add``/``git commit`` invocation.
+    """Whether Bubblewrap gives ``cmd`` a Git directory it can write.
 
-    Deliberately conservative: unknown flags, chained commands, substitutions,
-    and every other git subcommand return False and keep the read-only mount.
+    It holds the directory as a whole or not at all (``linux_containment.receives_git_metadata``),
+    so every such command is asked about first. True for literal Git commands, also joined by
+    ``&&``, ``||`` or ``;``, whose own work is in the repository or its files: a commit, a branch,
+    a merge, a stash. Not for one whose work is what a later Git runs (``git config``,
+    ``git remote``), a setting given on the command line, Git within another command, or one
+    that starts a program it names.
     """
-    raw = str(cmd or "").strip()
-    if not raw or _SAFE_GIT_SHELL_METACHAR_RE.search(raw):
-        return False
-    try:
-        tokens = shlex.split(raw)
-    except ValueError:
-        return False
-    if not tokens or tokens[0] != "git":
-        return False
-    index = 1
-    # Optional identity config: `-c user.name=...` / `-c user.email=...` only.
-    while index + 1 < len(tokens) and tokens[index] == "-c":
-        key_value = tokens[index + 1]
-        key = key_value.split("=", 1)[0].strip().lower()
-        if key not in _SAFE_GIT_CONFIG_KEYS:
+    from .git_native import VERBS
+    from .macos_git import literal_git_commands
+    from .read_only_commands import is_read_only_command
+
+    commands = literal_git_commands(cmd) or []
+    writes = False
+    for argv, _ in commands:
+        if is_read_only_command(f"git {shlex.join(argv[1:])}", dialect="posix"):
+            continue
+        words = argv[1:]
+        while words[:1] == ["--no-pager"] or (
+            words[:1] == ["-c"] and len(words) > 1 and names_the_author(words[1])
+        ):
+            words = words[2 if words[0] == "-c" else 1 :]
+        # The first two make a repository of their own (``macos_git.git_creates_repository``).
+        # A worktree can put a branch's files into the folder of hooks.
+        if not words or words[0] not in VERBS - {"init", "clone", "worktree"}:
             return False
-        index += 2
-    if index >= len(tokens):
-        return False
-    subcommand = tokens[index]
-    rest = tokens[index + 1 :]
-    if subcommand == "add":
-        for token in rest:
-            if token.startswith("-") and token not in _SAFE_GIT_ADD_BARE_FLAGS:
-                return False
-        return True
-    if subcommand == "commit":
-        position = 0
-        while position < len(rest):
-            token = rest[position]
-            if token in _SAFE_GIT_COMMIT_VALUE_FLAGS:
-                if position + 1 >= len(rest):
-                    return False
-                position += 2
-                continue
-            if any(token.startswith(f"{flag}=") for flag in _SAFE_GIT_COMMIT_VALUE_FLAGS):
-                position += 1
-                continue
-            if token in _SAFE_GIT_COMMIT_BARE_FLAGS:
-                position += 1
-                continue
-            if token.startswith("-"):
-                return False
-            position += 1
-        return True
-    return False
+        if _git_starts_a_named_program(words):
+            return False
+        writes = True
+    return writes
 
 
 _BWRAP_SYSTEM_BIND_ROOTS = (Path("/usr"), Path("/bin"), Path("/lib"), Path("/lib64"))
@@ -138,19 +112,23 @@ class ShellRunner(Protocol):
     ) -> subprocess.CompletedProcess[str]: ...
 
 
+#: What decides which letters a command knows. An app opened from the desktop often has no LANG;
+#: Python then sets LC_CTYPE for itself and its commands, so that text is UTF-8. Without it, names
+#: in Greek or Chinese come back as codes and a search that ignores case misses them.
+_LETTER_SETTINGS = ("LANG", "LC_ALL", "LC_CTYPE")
+
+
 def _sanitized_env(*, clear_env: bool) -> dict[str, str]:
     # Every shell backend's environment funnels through here, which makes it the
     # one place to declare that nobody is at the keyboard.
     if clear_env:
         env: dict[str, str] = {"HOME": "/tmp/home"}
         env["PATH"] = os.environ.get("PATH") or _DEFAULT_PATH
-        lang = os.environ.get("LANG")
-        if lang:
-            env["LANG"] = lang
+        env.update({key: os.environ[key] for key in _LETTER_SETTINGS if os.environ.get(key)})
     else:
         blocked = {key.upper() for key in _SENSITIVE_ENV_KEYS}
         env = {k: v for k, v in os.environ.items() if k.upper() not in blocked}
-    return with_git_config(apply_non_interactive_defaults(env), NO_GIT_UPKEEP)
+    return with_git_config(apply_command_defaults(env), NO_GIT_UPKEEP)
 
 
 def _container_env(clear_env: bool, *, allowlist: tuple[str, ...] = ()) -> dict[str, str]:
@@ -254,40 +232,6 @@ def _dedupe_existing_paths(paths: list[Path]) -> tuple[Path, ...]:
         seen.add(key)
         roots.append(resolved)
     return tuple(roots)
-
-
-def _executable_symlink_mounts(executable: Path) -> tuple[tuple[Path, Path], ...]:
-    mounts: list[tuple[Path, Path]] = []
-    seen: set[str] = set()
-
-    def add_mount(host_path: Path, dest_path: Path) -> None:
-        try:
-            host_resolved = host_path.resolve()
-        except OSError:
-            return
-        if not host_resolved.exists() or _path_is_inside_system_root(host_resolved):
-            return
-        key = f"{os.fspath(host_resolved)}\0{dest_path.as_posix()}"
-        if key in seen:
-            return
-        seen.add(key)
-        mounts.append((host_resolved, dest_path))
-
-    current = executable
-    for _ in range(16):
-        try:
-            if not current.is_symlink():
-                break
-            target_raw = os.readlink(current)
-        except OSError:
-            break
-        target = Path(target_raw)
-        if not target.is_absolute():
-            target = current.parent / target
-        if not _path_is_lexically_under_any(target, (Path(sys.prefix), Path(sys.exec_prefix))):
-            add_mount(target, target)
-        current = target
-    return tuple(mounts)
 
 
 def _executable_symlink_parent_roots(executable: Path) -> tuple[Path, ...]:
@@ -475,6 +419,10 @@ def _add_python_runtime_bindings(
     return roots, links
 
 
+class _RuntimeScopeRefused(ConfigError):
+    """A runtime folder's own contents keep it from being shown to a command."""
+
+
 def _add_host_runtime_bindings(
     args: list[str],
     *,
@@ -488,7 +436,7 @@ def _add_host_runtime_bindings(
     """Use the same executable discovery as Seatbelt, plus explicit runtime data."""
     from .host_file_policy import HostFilePolicy
     from .host_runtime_policy import desktop_runtime_roots
-    from .posix_runtime_paths import path_runtime_paths
+    from .posix_runtime_paths import below_any, path_runtime_paths
 
     policy = HostFilePolicy.capture()
     home = Path.home().resolve()
@@ -504,14 +452,17 @@ def _add_host_runtime_bindings(
     requested = desktop_runtime_roots()
     admitted: list[Path] = []
     inspected_roots: set[Path] = set()
+    left_out: set[Path] = set()
+    in_private, in_workspace = below_any(policy.private_roots), below_any(workspace_roots)
+    in_available = below_any(available_roots)
+    holds_private = {p for private in policy.private_roots for p in (private, *private.parents)}
+    holds_workspace = {p for folder in workspace_roots for p in (folder, *folder.parents)}
+    home_and_above = {home, *home.parents}
     for path in dict.fromkeys((*requested, *discovered)):
         check_preparation()
         root = path.resolve()
-        holds_home = home.is_relative_to(root)
-        if holds_home or any(
-            root.is_relative_to(private) or private.is_relative_to(root)
-            for private in policy.private_roots
-        ):
+        holds_home = root in home_and_above
+        if holds_home or root in holds_private or in_private(root):
             # Discovery only infers that a folder beside a program is its code.
             # One that holds the home folder or private state is a shared data
             # folder: leave all of it out, its other contents included, and
@@ -522,20 +473,21 @@ def _add_host_runtime_bindings(
             if holds_home:
                 raise ConfigError("Runtime access requires a narrow installation directory.")
             raise ConfigError("A sandbox runtime scope cannot overlap private host state.")
-        if any(root.is_relative_to(p) or p.is_relative_to(root) for p in workspace_roots):
+        if root in holds_workspace or in_workspace(root):
             raise ConfigError("A sandbox workspace cannot overlap a trusted runtime.")
-        admitted.append(root)
+        if root in left_out:
+            continue
         # A hardlink can expose an unapproved file under a runtime's otherwise
         # ordinary name. Do not follow symlinks: their targets still need their
         # own namespace mount. Trusted runtime trees must use copied files.
         pending = []
         inspected = 0
-        already_available = any(root.is_relative_to(p) for p in available_roots)
+        already_available = in_available(root)
         try:
             if not already_available and root.exists() and root not in inspected_roots:
                 info = root.lstat()
                 if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
-                    raise ConfigError("Runtime executable is hardlinked to another file.")
+                    raise _RuntimeScopeRefused("Runtime executable is hardlinked to another file.")
                 if stat.S_ISDIR(info.st_mode):
                     pending.append(root)
                 inspected_roots.add(root)
@@ -549,25 +501,32 @@ def _add_host_runtime_bindings(
                         check_preparation()
                         inspected += 1
                         if inspected > 200_000:
-                            raise ConfigError(
+                            raise _RuntimeScopeRefused(
                                 "Runtime scope is too large; choose a narrower installation."
                             )
                         info = entry.stat(follow_symlinks=False)
                         if stat.S_ISDIR(info.st_mode):
                             pending.append(Path(entry.path))
                         elif stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
-                            raise ConfigError(
+                            raise _RuntimeScopeRefused(
                                 "Runtime scope contains hardlinked files; install with copy semantics."
                             )
+        except _RuntimeScopeRefused:
+            # Installers often link a program's files to their own cache or store.
+            # Found only through PATH, such a program is left out, like the shared
+            # folders above: it must not end every command that never runs it.
+            if path in requested:
+                raise
+            left_out.add(root)
+            continue
         except OSError as exc:
             raise ConfigError("Cannot inspect the sandbox runtime scope.") from exc
+        admitted.append(root)
         if any(link in path.parents for link in python_links):
             # A link given for Python leads there too, so the folder it names
             # cannot be made again. Show the program where that link leads.
             path = path.parent.resolve() / path.name
-        if path in python_links or any(
-            path.is_relative_to(directory) for directory in mounted_directories
-        ):
+        if path in python_links or not mounted_directories.isdisjoint((path, *path.parents)):
             continue
         if path != root:
             if _path_is_lexically_under_any(path, available_roots):
@@ -713,6 +672,7 @@ class HostShellRunner:
             registry=self.process_group_registry,
             origin="shell_run:host",
             command_label=cmd,
+            env=apply_command_defaults(dict(os.environ)),
             stdin=subprocess.DEVNULL if self.close_stdin else None,
             cancel_check=cancel_check,
         )
@@ -828,6 +788,55 @@ def _validate_bwrap_primary_host_scope(root: Path, *, filesystem_access: str) ->
         raise ConfigError("The primary sandbox workspace overlaps a trusted runtime.")
 
 
+def _held_names_for_git(cwd: Path, cmd: str) -> str:
+    """An ignore pattern for the repository's ``.alysis``, which Git can't change here.
+
+    With it in view ``git stash -u`` and ``git clean -d`` stop halfway. Other commands see one
+    that has something in it, so that it can be committed.
+    """
+    from .macos_git import literal_git_commands
+
+    clears = any({"stash", "clean"} & {*argv} for argv, _ in literal_git_commands(cmd) or [])
+    for folder in (cwd, *cwd.parents):
+        if os.path.lexists(folder / ".git"):
+            try:
+                hidden = clears or not os.listdir(folder / ".alysis")
+            except OSError as exc:
+                hidden = isinstance(exc, FileNotFoundError)
+            return "/.alysis/\n" if hidden else ""
+    return ""
+
+
+def _git_preferences(
+    etc_dir: Path, project: Path, held: str, writable: Iterable[Path] = ()
+) -> list[str]:
+    """Arguments that give Git in the sandbox the person's name and the like, and ``held``.
+
+    Without the name a commit fails there, or gets one that the model made up. The files are
+    the system's: the project's own settings and those a command makes in its HOME count first.
+    """
+    from .bwrap_etc import write_if_changed
+    from .macos_git import global_preferences
+
+    git = shutil.which("git", path=_DEFAULT_PATH)
+    if git is None:
+        return []
+    config = ignored = b""
+    with suppress(ConfigError):  # Git says itself what is wrong, or that there is no name.
+        config, ignored = global_preferences(project, git=git, writable=writable)
+    files = {"gitconfig": config, "gitignore": ignored + held.encode()}
+    if files["gitignore"]:
+        files["gitconfig"] += b"[core]\n\texcludesFile = /etc/gitignore\n"
+    args: list[str] = []
+    for name, content in files.items():
+        if content:
+            # Commands that run at once in other projects can have others.
+            path = etc_dir / f"{name}-{hashlib.sha256(content).hexdigest()[:16]}"
+            write_if_changed(path, content)
+            args.extend(["--ro-bind", os.fspath(path), f"/etc/{name}"])
+    return [*args, "--setenv", "GIT_CONFIG_SYSTEM", "/etc/gitconfig"] if args else []
+
+
 def _build_bwrap_argv(
     *,
     root: Path,
@@ -839,17 +848,18 @@ def _build_bwrap_argv(
     unshare_cgroup: bool,
     protect_repo_meta: bool = True,
     allow_repo_meta_writes: bool = False,
+    creates_repository: bool = False,
+    file_tool: bool = False,
     filesystem_access: str = "workspace-write",
     additional_workspace_roots: tuple[str, ...] = (),
     check_preparation: Callable[[], None] | None = None,
     system_path_only: bool = False,
-    confinement: tuple[int, int] | None = None,
+    confinement: tuple[int | None, int] | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Build bwrap argv + parent-process env without starting subprocesses.
 
-    ``confinement`` holds the descriptors of the system call filter and of the
-    report about the sandbox, for a command in a closed scope
-    (``bwrap_scope_is_closed``).
+    ``confinement`` holds the descriptors of the system call filter, for a command
+    in a closed scope (``bwrap_scope_is_closed``), and of the report about the sandbox.
     """
 
     if check_preparation is None:
@@ -903,15 +913,23 @@ def _build_bwrap_argv(
     # previously welded to the hardened profile, making the config knob dead on
     # the bwrap backend), and a vetted safe git write skips the read-only
     # mounts for its single invocation.
-    if profile == "hardened" and protect_repo_meta and not allow_repo_meta_writes:
-        for host_path, rel_posix_path in _protected_repo_paths(root_abs):
-            args.extend(
-                [
-                    "--ro-bind",
-                    os.fspath(host_path),
-                    f"/workspace/{rel_posix_path}",
-                ]
-            )
+    protected_paths = (
+        [
+            (path, name)
+            for path, name in _protected_repo_paths(root_abs)
+            if name != ".git" or not allow_repo_meta_writes
+        ]
+        if profile == "hardened" and protect_repo_meta
+        else []
+    )
+    for host_path, rel_posix_path in protected_paths:
+        args.extend(
+            [
+                "--ro-bind",
+                os.fspath(host_path),
+                f"/workspace/{rel_posix_path}",
+            ]
+        )
     if profile == "hardened":
         for sys_dir in ("/usr", "/bin", "/lib", "/lib64"):
             if Path(sys_dir).exists():
@@ -944,6 +962,10 @@ def _build_bwrap_argv(
         )
         if Path("/etc/alternatives").exists():
             args.extend(["--ro-bind", "/etc/alternatives", "/etc/alternatives"])
+        if not system_path_only:
+            held = _held_names_for_git(cwd.resolve(), cmd) if protect_repo_meta else ""
+            writable = (root_abs, *map(Path, additional_workspace_roots))
+            args.extend(_git_preferences(etc_dir, cwd.resolve(), held, writable))
         _add_hardened_java_config_bindings(args)
         _add_hardened_tls_bindings(args)
     else:
@@ -994,15 +1016,25 @@ def _build_bwrap_argv(
             protect_repo_meta=protect_repo_meta,
             clear_env=clear_env,
             allow_repo_meta_writes=allow_repo_meta_writes,
+            creates_repository=creates_repository,
+            file_tool=file_tool,
             runtime_roots=runtime_roots,
             check_preparation=check_preparation,
         )
     else:
         from .sandbox_workspace_linux import validate_workspace_tree
 
-        validate_workspace_tree(root_abs, check_preparation=check_preparation)
+        validate_workspace_tree(
+            root_abs,
+            protected=()
+            if filesystem_access == "read-only"
+            else tuple(path for path, _ in protected_paths),
+            check_preparation=check_preparation,
+        )
+        args.extend(_link_at_own_path(args, root_abs))
 
-    if confinement is not None:
+    command_filter, report = confinement or (None, None)
+    if command_filter is not None:
         from .linux_containment import outside_channels
 
         for channel in outside_channels(
@@ -1011,8 +1043,9 @@ def _build_bwrap_argv(
             check_preparation=check_preparation,
         ):
             args.extend(["--ro-bind", "/dev/null", os.fspath(channel)])
-        command_filter, report = confinement
-        args.extend(["--seccomp", str(command_filter), "--info-fd", str(report)])
+        args.extend(["--seccomp", str(command_filter)])
+    if report is not None:
+        args.extend(["--info-fd", str(report)])
     args.extend(
         [
             "--chdir",
@@ -1024,9 +1057,9 @@ def _build_bwrap_argv(
     )
     if path_value:
         args.extend(["--setenv", "PATH", path_value])
-    lang_value = run_env.get("LANG")
-    if lang_value:
-        args.extend(["--setenv", "LANG", lang_value])
+    for name in (*_LETTER_SETTINGS, *COMMAND_ENV_DEFAULTS):
+        if value := run_env.get(name):
+            args.extend(["--setenv", name, value])
     if clear_env:
         for key, value in with_git_config({}, NO_GIT_UPKEEP).items():
             args.extend(["--setenv", key, value])
@@ -1068,6 +1101,31 @@ def bubblewrap_is_refused(program: str) -> bool:
     return done.returncode != 0 and done.stderr.startswith(b"bwrap: ")
 
 
+def _link_at_own_path(args: list[str], root: Path) -> list[str]:
+    """The project under its own path too: people and models name it so in commands.
+
+    A link to /workspace opens nothing new and keeps every protection there. None where a
+    folder of the sandbox lies around the project or inside it: the link could not be made.
+    """
+    places = {"--ro-bind": 2, "--bind": 2, "--symlink": 2, "--tmpfs": 1, "--dir": 1}
+    for index, kind in enumerate(args):
+        if kind not in places:
+            continue
+        place = Path(args[index + places[kind]])
+        around = root.is_relative_to(place) and kind not in ("--tmpfs", "--dir")
+        if around or place.is_relative_to(root):
+            return []
+    return ["--symlink", "/workspace", os.fspath(root)]
+
+
+def host_name(name: str | PurePosixPath, root: Path) -> Path:
+    """What a path that a Bubblewrap sandbox names is called outside: ``root`` is /workspace there."""
+    inside = PurePosixPath(name)
+    if inside.is_relative_to("/workspace"):
+        return root / inside.relative_to("/workspace")
+    return Path(inside)
+
+
 def _bwrap_readonly_paths(args: list[str], root: Path) -> tuple[Path, ...]:
     """What a Bubblewrap launch mounts read-only, by its host name: ``root`` is at /workspace."""
     names = [
@@ -1075,10 +1133,7 @@ def _bwrap_readonly_paths(args: list[str], root: Path) -> tuple[Path, ...]:
         for index, option in enumerate(args)
         for offset in ((2,) if option == "--ro-bind" else (1,) if option == "--remount-ro" else ())
     ]
-    return tuple(
-        root / name.relative_to("/workspace") if name.is_relative_to("/workspace") else Path(name)
-        for name in names
-    )
+    return tuple(host_name(name, root) for name in names)
 
 
 @dataclass(frozen=True)
@@ -1102,29 +1157,33 @@ class BwrapShellRunner:
         timeout_s: int,
         cancel_check: Callable[[], bool] | None = None,
         system_path_only: bool = False,
+        file_tool: bool = False,
     ) -> subprocess.CompletedProcess[str]:
+        from .macos_git import git_creates_repository
+
         deadline = time.monotonic() + timeout_s
         check_preparation = _preparation_check(cmd, timeout_s, deadline, cancel_check)
         with ExitStack() as lifetime:
             confinement = None
             # A subclass runs for a controller of its own, with its own rules
             # about what a command may create. It was not measured with these.
-            if (
-                type(self) is BwrapShellRunner
-                and not system_path_only
-                and bwrap_scope_is_closed(
-                    network=self.network,
-                    clear_env=self.clear_env,
-                    protect_repo_meta=self.protect_repo_meta,
-                    profile=self.profile,
-                )
-            ):
+            if type(self) is BwrapShellRunner:
                 confinement = lifetime.enter_context(
                     bwrap_confinement(
                         root,
                         cmd,
+                        closed=not system_path_only
+                        and bwrap_scope_is_closed(
+                            network=self.network,
+                            clear_env=self.clear_env,
+                            protect_repo_meta=self.protect_repo_meta,
+                            profile=self.profile,
+                        ),
                         additional_workspace_roots=self.additional_workspace_roots,
                         filesystem_access=self.filesystem_access,
+                        allow_repo_meta_writes=self._writes_repo_meta(cmd),
+                        creates_repository=git_creates_repository(cmd),
+                        file_tool=file_tool,
                         check_preparation=check_preparation,
                     )
                 )
@@ -1134,6 +1193,7 @@ class BwrapShellRunner:
                 cmd=cmd,
                 check_preparation=check_preparation,
                 system_path_only=system_path_only,
+                file_tool=file_tool,
                 confinement=confinement.launch if confinement is not None else None,
             )
             return run_in_tracked_process_group(
@@ -1146,7 +1206,7 @@ class BwrapShellRunner:
                 command_label=cmd,
                 stdin=subprocess.DEVNULL if self.close_stdin else None,
                 cancel_check=cancel_check,
-                **({"pass_fds": confinement.launch} if confinement is not None else {}),
+                **({"pass_fds": confinement.inherited} if confinement is not None else {}),
             )
 
     def run_in_host_sandbox(
@@ -1178,6 +1238,7 @@ class BwrapShellRunner:
             check_preparation=_preparation_check(label, timeout_s, deadline, cancel_check),
             # Git and ripgrep come from the system's own folders (confined_worker_environment).
             system_path_only=True,
+            file_tool=True,
         )
         resolved = root.resolve()
         readonly = _bwrap_readonly_paths(mounts, resolved)
@@ -1204,6 +1265,11 @@ class BwrapShellRunner:
             track_descendants=True,
         )
 
+    def _writes_repo_meta(self, cmd: str) -> bool:
+        return bool(
+            self.protect_repo_meta and self.safe_git_writes and is_safe_repo_meta_git_command(cmd)
+        )
+
     def _launch(
         self,
         *,
@@ -1212,9 +1278,12 @@ class BwrapShellRunner:
         cmd: str,
         check_preparation: Callable[[], None],
         system_path_only: bool,
-        confinement: tuple[int, int] | None = None,
+        file_tool: bool = False,
+        confinement: tuple[int | None, int] | None = None,
     ) -> tuple[list[str], dict[str, str]]:
         """The arguments and environment of one Bubblewrap launch, its folders checked."""
+        from .macos_git import git_creates_repository
+
         return _build_bwrap_argv(
             root=root,
             cwd=cwd,
@@ -1224,11 +1293,9 @@ class BwrapShellRunner:
             profile=self.profile,
             unshare_cgroup=_supports_bwrap_unshare_cgroup(),
             protect_repo_meta=self.protect_repo_meta,
-            allow_repo_meta_writes=bool(
-                self.protect_repo_meta
-                and self.safe_git_writes
-                and is_safe_repo_meta_git_command(cmd)
-            ),
+            allow_repo_meta_writes=self._writes_repo_meta(cmd),
+            creates_repository=git_creates_repository(cmd),
+            file_tool=file_tool,
             filesystem_access=self.filesystem_access,
             additional_workspace_roots=self.additional_workspace_roots,
             check_preparation=check_preparation,
@@ -1261,15 +1328,19 @@ def bwrap_scope_is_closed(
 
 @dataclass
 class BwrapConfinement:
-    """The limits of one launch in a closed scope, held until its sandbox is gone.
+    """The limits of one launch and the names reserved for it, held until its sandbox is gone.
 
-    bwrap inherits ``launch``: the filter it reads and the report it writes.
+    ``launch`` is the filter bwrap reads, in a closed scope, and the report it writes.
     """
 
-    launch: tuple[int, int]
+    launch: tuple[int | None, int]
     report: int
     reserved: tuple[tuple[Path, int], ...]
     handed_over: bool = False  # another process holds them now and gives them back
+
+    @property
+    def inherited(self) -> tuple[int, ...]:
+        return tuple(descriptor for descriptor in self.launch if descriptor is not None)
 
 
 @contextmanager
@@ -1277,16 +1348,38 @@ def bwrap_confinement(
     root: Path,
     cmd: str,
     *,
+    closed: bool,
     additional_workspace_roots: tuple[str, ...] = (),
     filesystem_access: str,
+    allow_repo_meta_writes: bool = False,
+    creates_repository: bool = False,
+    file_tool: bool = False,
     check_preparation: Callable[[], None],
-) -> Iterator[BwrapConfinement]:
-    """Prepare the limits of one command and reserve the names it must not create."""
-    from .bubblewrap_owner import sandbox_ended
-    from .linux_containment import command_filter, filter_descriptor, program_folders_reserved
+) -> Iterator[BwrapConfinement | None]:
+    """Prepare the limits of one command and reserve the names it must not create.
 
-    program = command_filter()
-    if program is None:
+    None where there is nothing to limit or to reserve.
+    """
+    from .bubblewrap_owner import sandbox_ended
+    from .host_runtime_policy import desktop_runtime_roots
+    from .linux_containment import command_filter, filter_descriptor, program_folders_reserved
+    from .sandbox_workspace_linux import protected_names
+
+    def mount_points(folder: Path) -> tuple[str, ...]:
+        folders, files = protected_names(
+            folder,
+            allow_repo_meta_writes=allow_repo_meta_writes,
+            creates_repository=creates_repository and folder == root.resolve(),
+            file_tool=file_tool,
+        )
+        return (*folders, *files) if mounts else ()
+
+    mounts = bool(additional_workspace_roots or allowed_roots(root)[1:] or desktop_runtime_roots())
+    if not closed and (filesystem_access == "read-only" or not mounts):
+        yield None
+        return
+    program = command_filter() if closed else None
+    if closed and program is None:
         raise ConfigError("This command needs a system call filter that is not available here.")
     report, reported = os.pipe()
     with ExitStack() as lifetime:
@@ -1299,7 +1392,8 @@ def bwrap_confinement(
         reserved = lifetime.enter_context(
             program_folders_reserved(
                 roots if filesystem_access != "read-only" else (),
-                names=_reserved_names(cmd),
+                names=_reserved_names(cmd) if closed else (),
+                mount_points=mount_points,
                 ended=lambda: (
                     not (confinement is not None and confinement.handed_over)
                     and sandbox_ended(report)
@@ -1308,7 +1402,8 @@ def bwrap_confinement(
             )
         )
         lifetime.callback(written.close)
-        launch = (lifetime.enter_context(filter_descriptor(program)), reported)
+        filtered = lifetime.enter_context(filter_descriptor(program)) if program else None
+        launch = (filtered, reported)
         confinement = BwrapConfinement(launch=launch, report=report, reserved=reserved)
         yield confinement
 
@@ -1725,7 +1820,7 @@ def seatbelt_execution(
     git_programs_protected: bool = True,
     check_preparation: Callable[[], None] | None = None,
 ):
-    from .macos_git import stage_global_preferences
+    from .macos_git import global_preferences
     from .macos_sandbox import project_read_paths, runtime_read_paths
     from .sandbox_workspace import contains_workspace_path
 
@@ -1808,7 +1903,14 @@ def seatbelt_execution(
         # Git may be launched by any contained program, including the fixed
         # read worker. Its private configuration must not depend on recognizing
         # the outer command. Metadata write authority remains separate below.
-        stage_global_preferences(scratch / "home")
+        preferences = global_preferences(
+            cwd, writable=(*allowed_roots(root), *map(Path, additional_workspace_roots))
+        )
+        ignored = scratch / "home" / ".gitignore"
+        ignored.write_bytes(preferences.ignored)
+        (scratch / "home" / ".gitconfig").write_bytes(
+            preferences.config + f'[core]\nexcludesFile = "{ignored}"\n'.encode()
+        )
         env.update(
             GIT_CONFIG_GLOBAL=str(scratch / "home" / ".gitconfig"),
             GIT_CONFIG_NOSYSTEM="1",

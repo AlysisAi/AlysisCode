@@ -45,12 +45,16 @@ class _SaysWhenRefused:
 _BACKENDS = ("yahoo", "duckduckgo", "yandex", "mojeek")
 _ATTEMPT_SECONDS = 4
 _TOTAL_SECONDS = 16.0
-DDGS_RETRY_GUIDANCE = "No results right now. Try other wording or read a known public page."
+# web_fetch opens only addresses the person gave or a search returned, so this never sends it to others.
+DDGS_RETRY_GUIDANCE = (
+    "No results right now. Try other wording, or open a known public page in your browser if you "
+    "have one. Otherwise go on with what you know and say it wasn't looked up."
+)
 DDGS_UNREACHABLE_GUIDANCE = (
     "The search did not run: no search site could be reached. This is a connection problem, "
     "not a search without results. Do not report that nothing was found. Try once more, or "
-    "read a known public page. If that fails too, tell the person that web search can't be "
-    "reached from this computer right now."
+    "open a known public page in your browser if you have one. If that fails too, tell the person "
+    "that web search can't be reached from this computer right now."
 )
 DDGS_REFUSED_GUIDANCE = (
     "The search did not run: the search sites refused it, as they do after many searches from "

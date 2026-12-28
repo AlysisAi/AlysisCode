@@ -19,9 +19,13 @@ from typing import Any
 import pytest
 
 from alysis_code.agent.finish_facts import (
+    REPLY_STANDS,
     FinishFacts,
+    ReplyStandsFilter,
     collect_finish_facts,
     command_was_run_as,
+    missing_written_paths,
+    names_many_files,
 )
 from alysis_code.agent.task_artifact_binding import TOOL_NAME
 from alysis_code.agent_loop import create_session
@@ -215,9 +219,30 @@ class _Client:
         )
 
 
+class _StreamingClient(_Client):
+    def chat(self, *, on_text_delta=None, **kwargs: Any) -> LLMResponse:
+        response = super().chat(**kwargs)
+        if on_text_delta is not None:
+            for start in range(0, len(response.content), 3):
+                on_text_delta(response.content[start : start + 3])
+        return response
+
+
 class _Surface(NoopSurface):
     def request_approval(self, request):
         return ApprovalDecision(True)
+
+
+class _Shown(_Surface):
+    def __init__(self) -> None:
+        self.shown: list[str] = []
+
+    def on_assistant_token(self, token: str) -> None:
+        self.shown.append(token)
+
+    def on_assistant_message_done(self, text: str) -> None:
+        if not "".join(self.shown).endswith(text):  # else its deltas were shown
+            self.shown.append(text)
 
 
 @pytest.fixture
@@ -233,7 +258,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return root
 
 
-def _run(project: Path, instruction: str, client: _Client):
+def _run(project: Path, instruction: str, client: _Client, *, surface=None, stream=False):
     session = create_session(
         cfg=AppConfig(model="test-model", routing_mode="code_only", web_search_mode="off"),
         root=project,
@@ -242,13 +267,14 @@ def _run(project: Path, instruction: str, client: _Client):
         max_steps=8,
         no_log=False,
         api_key_override="fixture-key",
-        surface=_Surface(),
+        surface=surface or _Surface(),
         enable_compaction=False,
         verification_enabled=False,
         enable_chat_turn_step_budget=True,
         session_log_dir_override=project.parent / "sessions",
     )
     session.client = client
+    session.stream = stream
     try:
         assert session.run_turn(instruction) == 0
         events = list(read_session_events(session.store.path))
@@ -264,6 +290,7 @@ def _run(project: Path, instruction: str, client: _Client):
     return stated, final, state
 
 
+NOTES = {"name": "notes/list.md", "role": "required_output"}
 COMMAND = f"{PYTHON} check.py"
 EDIT = ("fs_write", {"path": "calc.py", "content": "def add(a, b):\n    return a + b\n\n"})
 BREAK = ("fs_write", {"path": "calc.py", "content": "def add(a, b):\n    return a - b\n"})
@@ -351,6 +378,42 @@ def test_a_reply_that_claims_work_it_did_not_do_is_confronted(project) -> None:
     assert final[-1].startswith("It passes.")
 
 
+@pytest.mark.parametrize("word", [REPLY_STANDS, f"**{REPLY_STANDS.title()}.**\n"])
+@pytest.mark.parametrize("streamed", [False, True])
+def test_the_first_reply_stands_when_the_facts_change_nothing(project, word, streamed) -> None:
+    reply = f"Το διόρθωσα. Δεν έτρεξα το `{COMMAND}`, όπως ζήτησες."
+    client = _StreamingClient(EDIT, reply, word) if streamed else _Client(EDIT, reply, word)
+    surface = _Shown()
+    stated, final, _ = _run(
+        project,
+        f"Διόρθωσε το calc.py. Το `{COMMAND}` θα το τρέξω εγώ.",
+        client,
+        surface=surface,
+        stream=streamed,
+    )
+    assert len(stated) == 1
+    assert final[-1].startswith(reply)
+    assert REPLY_STANDS not in final[-1].upper()
+    assert REPLY_STANDS not in "".join(surface.shown).upper()
+    assert "".join(surface.shown).count(reply) == 1
+
+
+def test_another_reply_after_the_facts_takes_the_place_of_the_first(project) -> None:
+    client = _StreamingClient(EDIT, "Tidied and checked.", "Unchanged so far: I ran no check.")
+    surface = _Shown()
+    stated, final, _ = _run(project, REQUESTS[0], client, surface=surface, stream=True)
+    assert len(stated) == 1
+    assert final[-1].startswith("Unchanged so far: I ran no check.")
+    assert "".join(surface.shown).count("Unchanged so far: I ran no check.") == 1
+
+
+def test_a_reply_that_only_begins_like_the_word_is_held_back_no_longer_than_needed() -> None:
+    held = ReplyStandsFilter()
+    assert [held.feed(part) for part in ("Un", "der ", "notes/")] == ["", "Under ", "notes/"]
+    held.reset()
+    assert [held.feed(part) for part in ("UNCH", "ANGED")] == ["", ""]
+
+
 def test_a_new_file_that_does_not_parse_is_stated(project) -> None:
     client = _Client(
         ("fs_write", {"path": "out/totals.json", "content": '{"total": 5,}'}),
@@ -376,6 +439,84 @@ def test_a_written_path_that_is_missing_is_stated(project) -> None:
     assert len(stated) == 1
     assert stated[0]["missing_paths"] == ["notes/summary.md"]
     assert final[-1].startswith("Wrote notes/summary.md.")
+
+
+@pytest.mark.parametrize(
+    "written,created,missing",
+    [
+        ("nota NNN.txt", ["fatture/nota 007.txt", "fatture/nota 014.txt"], False),
+        ("φωτο ΕΕΕΕ-ΜΜ-ΗΗ.jpg", ["φωτο 2026-07-03.jpg"], False),
+        ("报告-<日期>.md", ["out/报告-2026-07.md"], False),
+        ("archive/scan ###.pdf", ["archive/scan 12.pdf"], False),
+        # The folder was named in words: "write 'résumé.md' in the folder reports".
+        ("re\u0301sume\u0301.md", ["reports/r\u00e9sum\u00e9.md"], False),
+        # Another name, another folder and another kind of file are not the written path.
+        ("nota NNN.txt", ["fatture/fattura 007.txt"], True),
+        ("nota NNN.txt", ["nota 007.csv"], True),
+        ("notes/summary.md", ["summary.md"], True),
+        ("notes/summary.md", ["other/summary.md"], True),
+        ("photo 001.jpg", ["photo 002.jpg"], True),
+        ("app/[id]/page.tsx", ["app/i/page.tsx"], True),
+    ],
+)
+def test_a_written_name_may_stand_for_what_the_turn_made(
+    tmp_path: Path, written, created, missing
+) -> None:
+    for path in created:
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text("x", encoding="utf-8")
+    assert missing_written_paths(tmp_path, [written], created) == ([written] if missing else [])
+
+
+@pytest.mark.parametrize(
+    "path,many",
+    [
+        ("nota NNN.txt", True),
+        ("YYYY-MM-DD.jpg", True),
+        ("scan_YYYYMMDD.pdf", True),
+        ("φωτο ΕΕΕΕ-ΜΜ.jpg", True),
+        ("报告-<日期>.md", True),
+        ("summary.md", False),
+        ("README.md", False),
+        ("notes/Übersicht.xlsx", False),
+        ("app/[id]/page.tsx", False),
+        ("photo 0001.jpg", False),
+    ],
+)
+def test_a_pattern_for_names_is_told_from_a_name(path, many) -> None:
+    assert names_many_files(path) is many
+
+
+@pytest.mark.parametrize(
+    "request_text", ["Rename calc.py to 'calc NNN.py'.", "Μετονόμασε το calc.py σε 'calc NNN.py'."]
+)
+def test_files_named_after_a_pattern_end_the_turn_with_the_first_answer(
+    project, request_text
+) -> None:
+    client = _Client(
+        ("fs_move", {"source_path": "calc.py", "destination_path": "calc 001.py"}),
+        "Renamed it to calc 001.py.",
+        "Nothing is left to do.",
+    )
+    stated, final, _ = _run(project, request_text, client)
+    assert stated == []
+    assert final[-1].startswith("Renamed it to calc 001.py.")
+    # The model isn't asked first what kind of file "calc NNN.py" is.
+    assert client.offered[0] is False
+
+
+def test_a_declared_pattern_is_no_file_the_turn_must_make(project) -> None:
+    client = _Client(
+        (TOOL_NAME, {"paths": [{"name": "calc NNN.py", "role": "required_output"}, NOTES]}),
+        ("fs_write", {"path": "notes/list.md", "content": "calc 001.py\n"}),
+        ("fs_move", {"source_path": "calc.py", "destination_path": "calc 001.py"}),
+        "Renamed it to calc 001.py and wrote the list.",
+    )
+    stated, final, _ = _run(
+        project, "Μετονόμασε το calc.py σε 'calc NNN.py' και γράψε το notes/list.md.", client
+    )
+    assert stated == []
+    assert final[-1].strip() == "Renamed it to calc 001.py and wrote the list."
 
 
 def test_a_path_the_turn_removed_itself_is_not_reported_missing(project) -> None:

@@ -131,7 +131,8 @@ kill.
 
 When the chat session closes, all running background processes are terminated. Dev servers,
 watchers, and log tailers started by `shell_background` do not survive past the chat session.
-Workspace previews survive session close until stopped explicitly.
+Workspace previews survive session close until stopped explicitly. One started from the desktop app or
+the VS Code extension also ends when that program does.
 
 ## Sandbox compatibility
 

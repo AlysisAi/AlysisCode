@@ -19,9 +19,24 @@ from pathlib import Path
 PROTECTED_INSTRUCTION_FILES = ("AGENTS.md", "CLAUDE.md", "CONVENTIONS.md")
 
 
+def kept_from_a_running_command(names: list[str]) -> str:
+    """Why an allowed change of these files or folders has to wait, and what the person can do."""
+    return (
+        f"{', '.join(names)} was not changed: a command that is still running here must not be "
+        "able to write it, and this change would let it. Wait until the command has ended, or "
+        "stop it, and try again."
+    )
+
+
 def command_file_signature(info: os.stat_result) -> str:
     ctime_ns = getattr(info, "st_ctime_ns", int(info.st_ctime * 1_000_000_000))
     return f"meta:{info.st_size}:{info.st_mtime_ns}:{ctime_ns}:{info.st_dev}:{info.st_ino}"
+
+
+def signature_size_and_time(signature: str) -> tuple[int, int]:
+    """The size of a file and the newest of its times, from its ``command_file_signature``."""
+    _meta, size, mtime_ns, ctime_ns, _device, _inode = signature.split(":")
+    return int(size), max(int(mtime_ns), int(ctime_ns))
 
 
 @dataclass(frozen=True)

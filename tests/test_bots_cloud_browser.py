@@ -513,3 +513,44 @@ def test_a_page_read_too_large_to_receive_reaches_the_reader_as_a_page_limit(kin
     )
     with pytest.raises(BrowserLimitError, match="browser_source"):
         RemoteBrowser(executor).snapshot("bot", "session", kind=kind)
+
+
+@pytest.mark.parametrize(
+    ("url", "reply", "error", "says"),
+    [
+        ("http://10.0.0.7/", "BrowserSecurityError", "BrowserSecurityError", "private"),
+        ("παράδειγμα.gr/σελίδα", "BrowserSecurityError", "BrowserSecurityError", "HTTP and HTTPS"),
+        ("https://u:p@example.org/", "BrowserSecurityError", "BrowserSecurityError", "credentials"),
+        # Only the computer looked the name up: the host says what such a refusal can mean.
+        ("https://εσωτερικό.example/", "BrowserSecurityError", "BrowserSecurityError", "public"),
+        (
+            "https://ανύπαρκτο.example/",
+            "BrowserDestinationUnresolvedError",
+            "BrowserDestinationUnresolvedError",
+            "could not be found",
+        ),
+    ],
+)
+def test_an_address_that_was_not_opened_says_why(tmp_path, url, reply, error, says):
+    from alysis_code.ide import managed_browser
+
+    provider = BrowserProvider()
+    factory = CloudDesktopFactory(
+        "owner", provider, ComputerSpec("image"), tmp_path, browser_enabled=True
+    )
+    browser = factory.browser("bot", lambda: False)
+    known = {"BrowserSecurityError"}
+    provider.error_reply = {
+        "error": "untrusted details excluded",
+        # An older image names an error it does not send as the plain one.
+        "error_type": reply if reply in known else "BrowserError",
+        "error_class": reply,
+        "fatal": False,
+    }
+    try:
+        with pytest.raises(getattr(managed_browser, error), match=says) as refused:
+            browser.browser.navigate("bot", browser.session_id, url, expected_generation=8)
+        assert "untrusted" not in str(refused.value)
+    finally:
+        provider.error_reply = None
+        browser.close()

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import config_path
+from ..file_lock import acquire_file_lock, release_file_lock
 from ..mcp.errors import McpTokenStoreCorruptError
 from ..mcp.token_store import (
     load_token_payload_result,
@@ -31,11 +32,6 @@ _STORE_LOCK_TIMEOUT_SECONDS = 10.0
 _STORE_LOCK_POLL_SECONDS = 0.05
 # One refresh is up to three requests: the token, then the identity check's two.
 _REFRESH_LOCK_TIMEOUT_SECONDS = 90.0
-
-if os.name == "nt":  # pragma: no cover - exercised on Windows
-    import msvcrt
-else:  # pragma: no cover - exercised on POSIX
-    import fcntl
 
 
 def _new_credential_generation() -> str:
@@ -314,7 +310,7 @@ def _locked_provider_store(path: Path) -> Iterator[None]:
             try:
                 yield
             finally:
-                _release_file_lock(handle)
+                release_file_lock(handle)
     finally:
         _STORE_LOCK.release()
 
@@ -343,7 +339,7 @@ def provider_refresh_lock(
         try:
             yield
         finally:
-            _release_file_lock(handle)
+            release_file_lock(handle)
 
 
 def _acquire_file_lock(
@@ -357,15 +353,7 @@ def _acquire_file_lock(
         if on_wait is not None:
             on_wait()
         try:
-            if os.name == "nt":  # pragma: no cover - exercised on Windows
-                handle.seek(0, os.SEEK_END)
-                if handle.tell() == 0:
-                    handle.write(b"\0")
-                    handle.flush()
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquire_file_lock(handle, wait=False)
             return
         except OSError as exc:
             if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
@@ -375,14 +363,6 @@ def _acquire_file_lock(
                     "The provider credential store is busy; try again shortly."
                 ) from exc
             time.sleep(_STORE_LOCK_POLL_SECONDS)
-
-
-def _release_file_lock(handle: BufferedRandom) -> None:
-    if os.name == "nt":  # pragma: no cover - exercised on Windows
-        handle.seek(0)
-        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        return
-    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 __all__ = [

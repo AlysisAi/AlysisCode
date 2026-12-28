@@ -438,6 +438,40 @@ def test_mcp_prompt_cli_refresh_flags_are_host_controlled_and_deterministic(
     assert get_payload["messages"][0]["content"][0]["text"] == expected_text
 
 
+def test_mcp_status_names_the_project_entries_that_were_not_applied(tmp_path: Path) -> None:
+    env = _write_user_stdio_prompt_config(
+        tmp_path,
+        fixture_payload={"capabilities": {"prompts": {}}, "prompts_pages": [[{"name": "review"}]]},
+    )
+    project_path = tmp_path / ".alysis" / "mcp.json"
+    project_path.parent.mkdir(parents=True, exist_ok=True)
+    project_path.write_text(json.dumps({"servers": {"removed": {"enabled": False}}}))
+
+    def status(*args: str) -> str:
+        result = CliRunner().invoke(
+            cli_mod.app,
+            ["mcp", "status", "--path", str(tmp_path), *args],
+            env=env,
+            terminal_width=400,
+        )
+        assert result.exit_code == 0, result.output
+        return result.output
+
+    payload = json.loads(status("--json"))
+    (problem,) = payload["config_problems"]
+    assert (problem["path"], problem["server_id"]) == (str(project_path), "removed")
+    assert [row["server_id"] for row in payload["rows"]] == ["alpha"]
+    shown = "".join(status().split())
+    assert "unknownserverid'removed'" in shown
+    assert "".join(str(project_path).split()) in shown
+
+    # The project may have meant to limit this one: it doesn't start, and its reason is said once.
+    project_path.write_text(json.dumps({"servers": {"alpha": {"allowed_tool": ["read"]}}}))
+    (row,) = json.loads(status("--json"))["rows"]
+    assert "servers.alpha.allowed_tool" in row["startup_error"]
+    assert "MCP config warning" not in status()
+
+
 def test_mcp_status_cli_reports_snapshot_and_stale_observability(tmp_path: Path) -> None:
     env = _write_user_stdio_prompt_config(
         tmp_path,

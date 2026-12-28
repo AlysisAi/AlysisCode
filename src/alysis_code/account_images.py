@@ -31,10 +31,13 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from contextlib import suppress
 from http.client import HTTPException
+from pathlib import Path
 from typing import Any
 
 from . import alysis_cloud as cloud
+from .atomic_io import atomic_write_json
 from .config import IMAGE_QUALITIES, ImageGenerationConfig
 from .llm.managed_gateway_tls import account_opener
 from .llm.protocols import OPENAI_COMPAT_PROTOCOL
@@ -42,15 +45,17 @@ from .provider_url import is_alysis_gateway_url
 
 _TIMEOUT_S = 4.0
 _MAX_BYTES = 65_536
-# An answer, or the lack of one, is kept this long per key: the plan rarely changes, and a
-# session or owl turn must not wait on the image service each time.
+# An answer is kept this long per key: the plan rarely changes, and a session or owl turn must
+# not wait on the image service each time.
 _KEEP_S = 600.0
+# While the service can't be read, its last answer is used this long before asking again.
+_RETRY_S = 60.0
 _MAX_MODEL_ID = 200
 
 Fetch = Callable[[str], "dict[str, Any] | None"]
 
 _lock = threading.Lock()
-_answers: dict[str, tuple[float, dict[str, Any] | None]] = {}
+_answers: dict[str, tuple[float, dict[str, Any]]] = {}
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -165,8 +170,29 @@ def declared_by_account(
         return None
 
 
+def _last_answer_path() -> Path:
+    from .config import _config_dir
+
+    return _config_dir() / "account-images.json"
+
+
+def _last_answer(slot: str) -> dict[str, Any] | None:
+    """What the service last said for this key, also in an earlier run of the engine."""
+    try:
+        saved = json.loads(_last_answer_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(saved, dict) or saved.get("key") != slot:
+        return None
+    return saved["answer"] if isinstance(saved.get("answer"), dict) else None
+
+
 def account_answer(key: str, *, fetch: Fetch | None = None, now: float | None = None):
-    """The image service's answer for ``key``, read at most once per _KEEP_S."""
+    """The image service's answer for ``key``, read at most once per _KEEP_S.
+
+    A service that can't be read has not said that the account makes no pictures, and a chat
+    built without them never gets them. So its last answer stays in use, and without one the
+    next caller asks again. None when it never answered."""
     slot = hashlib.sha256(key.encode("utf-8")).hexdigest()
     moment = time.monotonic() if now is None else now
     with _lock:
@@ -174,6 +200,14 @@ def account_answer(key: str, *, fetch: Fetch | None = None, now: float | None = 
         if kept is not None and moment - kept[0] < _KEEP_S:
             return kept[1]
     answer = (fetch or _fetch)(key)
+    if answer is None:
+        answer = kept[1] if kept is not None else _last_answer(slot)
+        if answer is None:
+            return None
+        moment -= _KEEP_S - _RETRY_S
+    else:
+        with suppress(OSError):
+            atomic_write_json(_last_answer_path(), {"key": slot, "answer": answer})
     with _lock:
         _answers[slot] = (moment, answer)
     return answer
@@ -181,7 +215,7 @@ def account_answer(key: str, *, fetch: Fetch | None = None, now: float | None = 
 
 def picture_models(key: str, *, fetch: Fetch | None = None) -> frozenset[str]:
     """The models the account's image service declares for ``key``: they make pictures, so a
-    model picker leaves them out. Empty when it declares none or could not be read."""
+    model picker leaves them out. Empty when it declares none or could never be read."""
     answer = account_answer(key, fetch=fetch)
     if not isinstance(answer, dict) or answer.get("available") is not True:
         return frozenset()
@@ -199,6 +233,8 @@ def forget_account_answers() -> None:
     """Read every account's answer again next time (after signing in or a plan change)."""
     with _lock:
         _answers.clear()
+    with suppress(OSError):
+        _last_answer_path().unlink()
 
 
 def connection_image_generation(

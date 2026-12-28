@@ -106,7 +106,7 @@ CONNECTION_DROP_TYPE_NAMES: frozenset[str] = frozenset(
 TRANSPORT_FAILURE_ATTR = "_transport_connection_failure"
 
 
-def _iter_exception_chain(error: BaseException | None) -> Iterator[BaseException]:
+def iter_exception_chain(error: BaseException | None) -> Iterator[BaseException]:
     """Yield ``error`` and everything it was raised from, without cycling."""
     seen: set[int] = set()
     current: BaseException | None = error
@@ -143,7 +143,7 @@ def is_connection_drop_error(error: BaseException | None, *, match_text: bool = 
     """
     if error is None:
         return False
-    for exc in _iter_exception_chain(error):
+    for exc in iter_exception_chain(error):
         if isinstance(exc, (ConnectionResetError, ConnectionAbortedError)):
             return True
         if type(exc).__name__ in CONNECTION_DROP_TYPE_NAMES:
@@ -239,7 +239,7 @@ def transport_connection_failure_reason(error: BaseException | None) -> str | No
     """
     if error is None:
         return None
-    for exc in _iter_exception_chain(error):
+    for exc in iter_exception_chain(error):
         if getattr(exc, TRANSPORT_FAILURE_ATTR, False):
             return STOP_REASON_TRANSPORT_CONNECTION_FAILURE
     if is_connection_drop_error(error):

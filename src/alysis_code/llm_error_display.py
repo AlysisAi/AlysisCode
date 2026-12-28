@@ -139,13 +139,7 @@ def friendly_llm_error_message(error: Any) -> str:
             "Wait a moment and try again."
         )
 
-    # A 403 also refuses a region, a model or a plan. It is the key's only when the provider says
-    # so or gives no reason at all.
-    if (
-        status == 401
-        or (status == 403 and not detail)
-        or _looks_like_auth_error(detail.casefold() if status == 403 else lowered)
-    ):
+    if is_refused_api_key(error) or (status != 403 and _looks_like_auth_error(lowered)):
         return f"Your API key was rejected{status_suffix}. Update it with /config.{url_suffix}"
 
     if status is None and "certificate verify failed" in lowered:
@@ -213,6 +207,25 @@ def friendly_llm_error_message(error: Any) -> str:
     if status is not None and detail and detail != text:
         return f"The model provider rejected the request ({status}): {_single_line(detail)}"
     return text
+
+
+def is_refused_api_key(error: Any) -> bool:
+    """Whether the provider refused the API key itself, not what was asked with it.
+
+    A 403 also refuses a region, a model or a plan. It is the key's only when the provider says
+    so or gives no reason at all.
+    """
+    if any(
+        getattr(exc, "provider_error_code", None) in ("invalid_api_key", "authentication_error")
+        for exc in _exception_chain(error)
+    ):
+        return True
+    text = str(error or "")
+    status = _llm_error_status_code(text)
+    if status != 403:
+        return status == 401
+    detail = _provider_error_detail(text)
+    return not detail or (not _is_web_page(detail) and _looks_like_auth_error(detail.casefold()))
 
 
 def classify_llm_error_display(text: str) -> LLMErrorDisplay:
@@ -304,6 +317,7 @@ def _looks_like_auth_error(lowered: str) -> bool:
         for token in (
             "invalid api key",
             "invalid_api_key",
+            "api_key_invalid",
             "incorrect api key",
             "missing api key",
             "api key is invalid",

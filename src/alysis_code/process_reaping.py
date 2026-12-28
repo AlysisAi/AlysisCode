@@ -79,6 +79,9 @@ _GROUP_EXIT_POLL_SECONDS = 0.02
 # the moment the command exits, so this only bounds how long a cancelled command
 # keeps running; a desktop host gives a Stop 1.5 s to be confirmed.
 CANCEL_CHECK_INTERVAL_SECONDS = 0.1
+# When a look comes this much later than planned, the computer slept, or was too busy to run
+# anything, the command included.
+_SLEPT_SECONDS = 5.0
 # SIGTERM grace for a cancelled command's group, within that 1.5 s.
 _CANCEL_REAP_GRACE_SECONDS = 0.5
 
@@ -510,6 +513,15 @@ def reap_process_group(
     )
 
 
+def ask_tracked_groups_to_stop(registry: ProcessGroupRegistry | None) -> None:
+    """SIGTERM for every tracked group that is still alive, without waiting for any."""
+    if registry is None or not process_groups_supported():
+        return
+    for record in registry.live():
+        if _pgid_is_signalable(record.pgid) and _start_token_matches(record):
+            signal_process_group(record.pgid, signal.SIGTERM)
+
+
 def reap_tracked_groups(
     registry: ProcessGroupRegistry | None,
     *,
@@ -742,6 +754,28 @@ def _finish_windows_command(
         failure.stdout, failure.stderr = cleanup.output
 
 
+class PreparationTimeout(subprocess.TimeoutExpired):
+    """A launcher did not say in time that the command has started."""
+
+    def __str__(self) -> str:
+        return (
+            f"The sandbox was stopped after {self.timeout:g} seconds. Nothing had shown "
+            "by then that the command started, so it may not have run"
+        )
+
+
+@dataclass(frozen=True)
+class Preparation:
+    """The time before a launcher starts the command it was given.
+
+    ``started`` tells whether the command runs by now. The command's own limit counts
+    from then on; until then the launcher has ``longest_s`` seconds.
+    """
+
+    started: Callable[[], bool]
+    longest_s: float
+
+
 def communicate_until_cancelled(
     process: subprocess.Popen[Any],
     *,
@@ -750,6 +784,7 @@ def communicate_until_cancelled(
     input: bytes | str | None = None,
     process_owner: MacSandboxOwner | None = None,
     measure: Callable[[], WorkDone] | None = None,
+    preparation: Preparation | None = None,
 ) -> tuple[Any, Any]:
     """``process.communicate(timeout=timeout)`` that reads ``cancel_check`` while it waits.
 
@@ -760,11 +795,19 @@ def communicate_until_cancelled(
     Neither stops the process; the caller does. Optional stdin is supplied only
     to the first communicate call; retries continue that same request.
 
+    ``timeout`` is time the computer was awake: on Windows its clock goes on while it
+    sleeps, and a command that slept as well has not used that time.
+
     Inside :func:`patient_wait.patiently` the wait also ends when the command stops
     making progress, with a :class:`PatientTimeout`; ``timeout`` is then the longest
     it may take. ``measure`` tells what the command's processes have done.
+
+    With ``preparation``, ``process`` is a launcher. ``timeout`` then counts from the start
+    of the command, and :class:`PreparationTimeout` is raised when that is never reported.
+    ``cancel_check`` is read during the preparation as well.
     """
-    deadline = None if timeout is None else time.monotonic() + timeout
+    allowed = timeout if preparation is None else preparation.longest_s
+    deadline = None if allowed is None else time.monotonic() + allowed
     limit = current_limit()
     watch = (
         None
@@ -772,8 +815,12 @@ def communicate_until_cancelled(
         else ProgressWatch(limit, measure or (lambda: process_tree_work(process.pid)))
     )
     while True:
+        looked_at = time.monotonic()
         if cancel_check():
             raise CommandCancelledError(process.args)
+        if preparation is not None and preparation.started():
+            preparation = None
+            deadline = None if timeout is None else time.monotonic() + timeout
         step = CANCEL_CHECK_INTERVAL_SECONDS
         if deadline is not None:
             step = min(step, max(0.0, deadline - time.monotonic()))
@@ -783,11 +830,18 @@ def communicate_until_cancelled(
             first_input, input = input, None
             return process.communicate(input=first_input, timeout=step)
         except subprocess.TimeoutExpired as exc:
+            missed = time.monotonic() - looked_at - step
+            if deadline is not None and missed > _SLEPT_SECONDS:
+                deadline += missed
             if process_owner is not None and process.poll() is not None:
                 # Detached grandchildren may hold stdout open after the leader
                 # exits. End their command authority before waiting for EOF.
                 if not process_owner.terminate():
                     raise CommandCleanupError(_describe_command(process.args)) from None
+            if preparation is not None:
+                if time.monotonic() >= deadline and not preparation.started():
+                    raise PreparationTimeout(process.args, preparation.longest_s) from None
+                continue
             if timeout is not None and deadline is not None and time.monotonic() >= deadline:
                 if watch is not None:
                     raise PatientTimeout(
@@ -808,7 +862,11 @@ def communicate_until_cancelled(
 
 
 def run_patiently(
-    args: list[str], *, limit: PatientLimit, **popen_kwargs: Any
+    args: list[str],
+    *,
+    limit: PatientLimit,
+    input: bytes | None = None,  # noqa: A002 - named as in subprocess.run
+    **popen_kwargs: Any,
 ) -> subprocess.CompletedProcess[bytes]:
     """``subprocess.run(capture_output=True)`` for a small helper program, with a patient limit.
 
@@ -816,12 +874,12 @@ def run_patiently(
     (:func:`patient_wait.stopping_with`). The program and what it started are
     ended before this raises, and its output can't hold the caller up.
     """
-    popen_kwargs.setdefault("stdin", subprocess.DEVNULL)
+    popen_kwargs.setdefault("stdin", subprocess.DEVNULL if input is None else subprocess.PIPE)
     process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **popen_kwargs)
     try:
         with patiently(limit):
             stdout, stderr = communicate_until_cancelled(
-                process, timeout=limit.longest_s, cancel_check=stop_requested
+                process, timeout=limit.longest_s, cancel_check=stop_requested, input=input
             )
     except BaseException:
         from .bounded_capture import _stop_owned_tree
@@ -973,8 +1031,8 @@ def run_in_tracked_process_group(
             cleanup_requested = True
             diagnostic_stdout = decode_command_output(exc.stdout)
             diagnostic_stderr = decode_command_output(exc.stderr)
-            # Seatbelt must clean up now, including detached observed children.
-            # Other runners retain their existing finalization policy.
+            # The caller reports the command as stopped, so what it started ends as well:
+            # a server that a build tool started would keep its port otherwise.
             if os.name == "nt":  # pragma: no cover - exercised on Windows
                 cleanup_transferred = True
                 _finish_windows_command(process, exc, registry)
@@ -983,7 +1041,7 @@ def run_in_tracked_process_group(
                     tracked.process_tree.signal(signal.SIGTERM)
                 process.kill()
                 process.wait()
-                if (track_descendants or current_limit() is not None) and tracked is not None:
+                if tracked is not None:
                     reap_process_group(tracked, grace_seconds=_CANCEL_REAP_GRACE_SECONDS)
                 if current_limit() is not None:
                     _confirm_output_closed(process, exc)

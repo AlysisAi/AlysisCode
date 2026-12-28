@@ -533,7 +533,7 @@ def test_document_failures_report_actual_cli_result_without_cu_retry(tmp_path, m
         else:
             pdf(source, 51 if case == "many_pages" else 1)
         extra = (
-            ["--last-page", "2"]
+            ["--first-page", "2"]
             if case == "range"
             else ["--max-chars", "12001"]
             if case == "char_cap"

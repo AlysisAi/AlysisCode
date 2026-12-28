@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import copy
 import tempfile
-from pathlib import PurePath
 
+from ...agent.plan_context import HOST_CONTEXT_KEY
+from ...agent.prompt_context import attached_files
 from ...agent.steering import build_steer_messages
-from ...compaction.spans import MISSING_IMAGES_KEY
+from ...compaction.spans import ATTACHED_FILES_KEY, MISSING_IMAGES_KEY
+from ...ide.host_context import TURN_CONTEXT_PARTS_KEY, forget_kept_context
 from ...internal_artifacts import mark_message_internal
 from ...safety.subagent_report import sanitize_subagent_report
 from ...llm.metadata import RESUME_CONTEXT_MESSAGE_KEY
+from ...taken_out_files import without_files_taken_out
 from ...token_budget import input_window, trim_text_to_budget
 from ..permission_modes import DEFAULT_PERMISSION_MODE, PERMISSION_MODE_LABELS
 from .cli_common import *
+from ...atomic_io import replace_file
 
 _RECORD_ONLY_EVENT_TYPES = frozenset({"finish_evidence"})
 _CHAT_MODEL_HISTORY_BOUNDARY_EVENTS = frozenset(
@@ -152,7 +156,7 @@ def _write_session_metadata(path: Path, metadata: dict[str, Any]) -> None:
             temp_path.unlink(missing_ok=True)
             raise
     try:
-        temp_path.replace(metadata_path)
+        replace_file(temp_path, metadata_path)
     finally:
         temp_path.unlink(missing_ok=True)
 
@@ -831,12 +835,15 @@ def _load_chat_resume_messages(
     event_records: Any = None,
     memory_head: list[int] | None = None,
     owl_retention: dict[str, Any] | None = None,
+    turn_context: bool = False,
 ) -> list[dict[str, Any]]:
     """The model's view of a saved conversation, rebuilt from its log.
 
     ``memory_head``, when given, receives how many messages at the start are the conversation's
     memory rather than its turns: the memory receipts, then the pins and the summary the latest
     compaction snapshot starts with. A replay that keeps only the newest turns keeps these too.
+    ``turn_context`` puts back what a host added to each message, where the model had it, for a
+    conversation the model goes on with; a transcript to show leaves it out.
     """
     from ...memory_evidence import EVENT, bounded, history_marker
 
@@ -932,7 +939,7 @@ def _load_chat_resume_messages(
     if (path is None) == (event_records is None):
         raise ValueError("Provide exactly one session path or admitted event snapshot")
     events = event_records if event_records is not None else read_session_events(path)
-    for event in events:
+    for event in without_files_taken_out(events):
         if not isinstance(event, dict):
             continue
         event_type = str(event.get("type") or "")
@@ -988,6 +995,32 @@ def _load_chat_resume_messages(
                         pending_tool_calls,
                         pending_tool_index,
                     ) = _restored_snapshot_pending_tool_state(restored)
+        elif event_type == "turn_context_dropped":
+            forget_kept_context(out)
+        elif event_type == "turn_context_kept":
+            content = payload.get("content")
+            target = payload.get("user_message_event_id")
+            index = next(
+                (
+                    i
+                    for i in range(len(out) - 1, -1, -1)
+                    if target is not None and out[i].get("_memory_turn_id") == target
+                ),
+                None,
+            )
+            if turn_context and index is not None and isinstance(content, str) and content:
+                parts = payload.get("parts")
+                out.insert(
+                    index,
+                    {
+                        "role": "user",
+                        "content": content,
+                        HOST_CONTEXT_KEY: True,
+                        TURN_CONTEXT_PARTS_KEY: [
+                            part for part in parts or () if isinstance(part, str)
+                        ],
+                    },
+                )
         elif event_type == "user_message":
             previous_count = len(out)
             _append_message("user", _user_message_display_content(payload))
@@ -997,13 +1030,16 @@ def _load_chat_resume_messages(
                 out[-1]["_memory_turn_id"] = event.get("event_id")
             images = payload.get("images")
             if len(out) > previous_count and isinstance(images, list):
-                names = [
-                    PurePath(image["path"].replace("\\", "/")).name
+                paths = [
+                    image["path"]
                     for image in images
                     if isinstance(image, dict) and isinstance(image.get("path"), str)
                 ]
-                if names:
-                    out[-1][MISSING_IMAGES_KEY] = names
+                if paths:
+                    out[-1][MISSING_IMAGES_KEY] = paths
+            if len(out) > previous_count and "_owl_source" not in out[-1]:
+                if files := attached_files(payload.get("content") or ""):
+                    out[-1][ATTACHED_FILES_KEY] = files
         elif event_type == "steer_message_delivered":
             # Messages the user sent during a turn joined history at a step
             # boundary; replay them where they were delivered.
@@ -1349,7 +1385,7 @@ def _build_chat_resume_context_message(path: Path) -> str | None:
     total_tool_events = 0
     skipped_payload_events = 0
 
-    for event in read_session_events(path):
+    for event in without_files_taken_out(read_session_events(path)):
         if not isinstance(event, dict):
             skipped_payload_events += 1
             continue

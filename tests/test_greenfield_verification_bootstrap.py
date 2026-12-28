@@ -331,3 +331,43 @@ def test_bootstrap_kill_switch_restores_legacy_behavior(tmp_path: Path, monkeypa
         assert session.verification_contract_type != "best_effort"
     finally:
         session.close()
+
+
+@pytest.mark.parametrize(
+    ("command", "adopted"),
+    [
+        ("pytest -q tests/test_λογική.py; pytest -q", []),
+        ("pytest -q | tail -5", []),
+        ("pytest -q tests/test_λογική.py 2>&1", ["pytest -q tests/test_λογική.py"]),
+        ("python -m unittest tests.test_größe", ["python -m unittest tests.test_größe"]),
+    ],
+)
+def test_only_a_command_that_can_run_again_as_a_check_is_adopted(
+    tmp_path: Path, monkeypatch, command: str, adopted: list[str]
+) -> None:
+    from alysis_code.agent.verification import maybe_bootstrap_agent_verification_contract
+
+    monkeypatch.delenv("ALYSIS_GREENFIELD_VERIFY_BOOTSTRAP", raising=False)
+    session = _session(tmp_path)
+    # As in a turn on a project without a check of its own.
+    session.verification_contract_type = "unavailable"
+    session.effective_verification_commands = []
+    session.authoritative_verification_commands = None
+    try:
+        maybe_bootstrap_agent_verification_contract(
+            session,
+            tool_name="shell_run",
+            arguments={"cmd": command},
+            result={"cmd": command, "exit_code": 0, "stdout": "3 passed", "stderr": ""},
+        )
+        assert session.effective_verification_commands == adopted
+        # A later check on its own still becomes the one that later changes are held to.
+        maybe_bootstrap_agent_verification_contract(
+            session,
+            tool_name="verify_run",
+            arguments={},
+            result={"status": "passed", "commands": ["pytest -q"]},
+        )
+        assert session.effective_verification_commands == (adopted or ["pytest -q"])
+    finally:
+        session.close()

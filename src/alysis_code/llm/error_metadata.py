@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Any, TypeVar
 
@@ -12,7 +13,7 @@ from .rate_limit_metadata import (
     requires_provider_billing,
     retry_timing,
 )
-from .types import LLMError
+from .types import LLMError, LLMReplyWithheldError
 
 _Error = TypeVar("_Error", bound=BaseException)
 
@@ -49,6 +50,28 @@ STREAM_ERROR_STATUS = {
     "service_unavailable": 503,
     "hosted_routing_unavailable": 503,
 }
+
+
+GOOGLE_ERROR_INFO = "type.googleapis.com/google.rpc.ErrorInfo"
+GOOGLE_KEY_REASONS = frozenset({"API_KEY_INVALID"})
+
+# Declared codes that mean the same as LLMReplyWithheldError.
+_WITHHELD_REPLY_CODES = frozenset({"content_filter", "content_policy_violation", "safety_blocked"})
+
+
+def reply_was_withheld(error: BaseException) -> bool:
+    """Whether the provider refused or filtered the reply, by the error's type or declared code."""
+    cause: BaseException | None = error
+    seen: set[int] = set()
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if (
+            isinstance(cause, LLMReplyWithheldError)
+            or getattr(cause, "provider_response_code", None) in _WITHHELD_REPLY_CODES
+        ):
+            return True
+        cause = cause.__cause__
+    return False
 
 
 def raise_if_web_page(response: Any) -> None:
@@ -88,7 +111,62 @@ def stream_error_status(error: Any) -> int | None:
     return None
 
 
+def google_error_reason(error: Any) -> str | None:
+    """The reason Google names in an error's ``details`` (google.rpc.ErrorInfo), such as
+    ``API_KEY_INVALID``. A refused key comes as a plain HTTP 400 ``INVALID_ARGUMENT``, the same
+    as a malformed request: only this field, from Google's closed list, tells them apart.
+    """
+    details = error.get("details") if isinstance(error, Mapping) else None
+    for item in details if isinstance(details, list) else []:
+        if isinstance(item, Mapping) and item.get("@type") == GOOGLE_ERROR_INFO:
+            reason = item.get("reason")
+            if isinstance(reason, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,62}", reason):
+                return reason
+    return None
+
+
+# Some services answer a refused key with a plain HTTP 400 or 403, the same status as for a
+# malformed request or a model the account may not use, and only their words tell them apart.
+_KEY_REFUSAL_STATUSES = frozenset({400, 401, 403})
+_KEY_REFUSAL_MESSAGE = re.compile(
+    r"\b(?:incorrect|invalid|wrong|expired|revoked) (?:x-)?api[ _-]?key\b"
+    r"|\bapi[ _-]?key\b[^.;:]{0,40}?\b(?:not valid|invalid|expired|revoked|disabled|leaked)\b"
+    r"|\bapi[ _-]?key (?:was |is )?(?:not found|not recogni[sz]ed)\b",
+    re.IGNORECASE,
+)
+
+
+def refuses_api_key(status: int | None, detail: Mapping[str, Any]) -> bool:
+    """Whether the provider's own error says that the API key itself is no good."""
+    if google_error_reason(detail) in GOOGLE_KEY_REASONS:
+        return True
+    if status == 400 and isinstance(detail.get("status"), str):
+        # Google's form of error: with this status, its details name a refused key.
+        return False
+    message = detail.get("message")
+    if status not in _KEY_REFUSAL_STATUSES or not isinstance(message, str):
+        return False
+    return _KEY_REFUSAL_MESSAGE.search(" ".join(message.split())) is not None
+
+
+# A model the account may not use, or that wants another client, comes as a plain HTTP 400 too.
+_MODEL_REFUSAL_STATUSES = frozenset({400, 403, 404})
+_MODEL_REFUSAL_MESSAGE = re.compile(
+    r"\bmodel (?:is not (?:supported|available)|requires a newer version)\b", re.IGNORECASE
+)
+
+
+def refuses_model(status: int | None, detail: Mapping[str, Any]) -> bool:
+    """Whether the provider's own error says that this model can't be used with this connection."""
+    message = detail.get("message")
+    if status not in _MODEL_REFUSAL_STATUSES or not isinstance(message, str):
+        return False
+    return _MODEL_REFUSAL_MESSAGE.search(" ".join(message.split())) is not None
+
+
 def _declared_code(detail: Mapping[str, Any], allowed: frozenset[str]) -> str | None:
+    if google_error_reason(detail) in GOOGLE_KEY_REASONS:
+        return "invalid_api_key"
     # A generic or unknown code must not hide a permanent quota in error.type.
     codes = [
         value
@@ -105,7 +183,21 @@ def provider_error_code(detail: Mapping[str, Any], *, status: int | None = None)
     code = _declared_code(detail, DIAGNOSTIC_CODES)
     if code not in HARD_QUOTA_CODES and requires_provider_billing(status, detail):
         return BILLING_ERROR_CODE
+    if code not in HARD_QUOTA_CODES and refuses_api_key(status, detail):
+        return "invalid_api_key"
+    if code in (None, "invalid_request_error") and refuses_model(status, detail):
+        return "model_not_found"
     return code
+
+
+def text_with_named_cause(code: str | None, detail: Mapping[str, Any], shown: str) -> str:
+    """The answer as shown, with the cause in front when the service said it only in its own way.
+
+    An error is kept and shown as text, so the text has to name the cause.
+    """
+    if code not in ("invalid_api_key", "model_not_found") or code in shown:
+        return shown
+    return f"{code}: {detail.get('message') or shown}"
 
 
 def apply_provider_error_metadata(

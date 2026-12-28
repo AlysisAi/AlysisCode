@@ -34,7 +34,9 @@ Engine event inventory (migration targets; current call sites are intentionally 
 
 from __future__ import annotations
 
+import json
 import math
+from collections.abc import Mapping
 from dataclasses import MISSING, dataclass, field, fields
 from typing import Any, ClassVar, Literal, TypeAlias, get_args
 
@@ -49,6 +51,40 @@ def _truncate_preview(text: str, *, max_chars: int = MAX_ARGUMENTS_PREVIEW_CHARS
     if max_chars <= 3:
         return text[:max_chars]
     return text[: max_chars - 3] + "..."
+
+
+def _arguments_kept(preview: str, *, max_chars: int = MAX_ARGUMENTS_PREVIEW_CHARS) -> dict:
+    """The arguments that still fit when the preview is cut, the shortest first.
+
+    A cut preview is no JSON any more. What a step does, such as a document's action, is a short
+    value beside a long path or text, and without it a read passes for a change.
+    """
+    try:
+        arguments = json.loads(preview)
+    except ValueError:
+        return {}
+    if not isinstance(arguments, dict):
+        return {}
+    kept: dict = {}
+    for size, key in sorted((len(json.dumps(item)), item[0]) for item in arguments.items()):
+        max_chars -= size
+        if max_chars < 0:
+            break
+        kept[key] = arguments[key]
+    return kept
+
+
+def started_arguments(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """What a ``tool_call_started`` payload says of the arguments: all of them or, when they were
+    too long for it, those that fitted."""
+    kept = payload.get("arguments_kept")
+    if isinstance(kept, dict):
+        return kept
+    try:
+        arguments = json.loads(payload.get("arguments_preview") or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return arguments if isinstance(arguments, dict) else {}
 
 
 def _json_safe(value: Any) -> JsonValue:
@@ -143,10 +179,17 @@ class ToolCallStarted:
     # says only that it is an external tool: a host that mounted the server tells its tools apart
     # by it, for its approval cards and the grants it saves.
     mcp_tool: str | None = None
+    # Filled when arguments_preview is cut: the arguments that still fit, each of them whole.
+    arguments_kept: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = _to_dict(self)
-        data["arguments_preview"] = _truncate_preview(str(data["arguments_preview"]))
+        preview = str(data["arguments_preview"])
+        data["arguments_preview"] = _truncate_preview(preview)
+        if data["arguments_preview"] != preview:
+            data["arguments_kept"] = _arguments_kept(preview)
+        if not data.get("arguments_kept"):
+            data.pop("arguments_kept", None)
         if data.get("mcp_tool") is None:
             data.pop("mcp_tool", None)
         return data

@@ -7,6 +7,10 @@ if __name__ == "__main__":
 
         sys.argv = [sys.argv[0], *sys.argv[2:]]
         raise SystemExit(main())
+    if sys.argv[1:] == ["--alysis-internal-pdf-worker"]:
+        from alysis_code.documents.pdf_program import main
+
+        raise SystemExit(main())
     # Quiet browser requests relaunch this executable, which is not a Python
     # interpreter. Handle them before importing the CLI or loading user state.
     if sys.argv[1:2] == ["--alysis-internal-open-url"]:

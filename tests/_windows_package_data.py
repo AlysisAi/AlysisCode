@@ -3,7 +3,9 @@
 A standard wheel carries the Git signer, the bundled Git and the sandbox helper, and
 the build hook refuses one whose folder is missing or differs from its inventory. A
 tree that only exercises the hook's other rules gets small stand-ins for the first
-two; the helper bundle is copied, since its files are pinned by digest.
+two; the helper bundle is copied, since its files are pinned by digest. The hook also
+writes the modules of the file worker and of the engine's start into one file each, so the
+tree gets a small file worker.
 """
 
 from __future__ import annotations
@@ -27,6 +29,9 @@ def add_windows_package_data(root: Path, *, helper_bundle: bool = False) -> None
     (git / "bundle-manifest.json").write_text(
         json.dumps({"files": ["cmd/git.exe"]}), encoding="utf-8"
     )
+    for name in ("one_file_modules.py", "one_file_engine.py"):
+        shutil.copy2(REPOSITORY / "src/alysis_code" / name, package)
+    (package / "host_read_worker.py").write_text("import json\n", encoding="utf-8")
     if helper_bundle:
         shutil.copy2(
             REPOSITORY / "src/alysis_code/windows_mxc_bundle.py",

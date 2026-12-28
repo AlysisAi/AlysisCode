@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -16,17 +17,18 @@ import time
 import unicodedata
 import uuid
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from ..branding import canonical_user_data_dir, env_get
+from ..file_lock import acquire_file_lock, release_file_lock
 from ..git_safe import build_git_cmd, build_git_process_env
-from ..host_programs import host_program
-from ..permission_policy import _acquire_file_lock, _release_file_lock
-from ..tools.fs import classify_sensitive_path
+from ..patient_wait import PatientLimit, report_progress
+from ..process_reaping import run_patiently
+from ..tools.fs import _private_name, classify_sensitive_path
 
 _logger = logging.getLogger(__name__)
 _SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -39,6 +41,20 @@ _RECORDED_KINDS = _KINDS | {_TURN_START_KIND}
 _MAX_DIFF_BYTES = 2 * 1024 * 1024
 _DEFAULT_MAX_FILE_BYTES = 25 * 1024 * 1024
 _DEFAULT_MAX_SNAPSHOT_BYTES = 256 * 1024 * 1024
+# One Git process. Reading a batch of large files takes minutes when other programs use the
+# whole processor, and starting Git alone can take one.
+_GIT_WORK = PatientLimit(quiet_s=120, longest_s=1800)
+# File times count as older than a look at the project only when they are older by this much:
+# some disks keep them in steps of two seconds.
+_FILE_TIME_SLACK_NS = 5_000_000_000
+# How long looks at the whole project may hold up one step, and one message in total.
+_LOOK_SECONDS = 1.0
+_LOOK_SECONDS_IN_TOTAL = 5.0
+# Hardly anyone saves a file just while a command runs that is over sooner than this.
+_BRIEF_COMMAND_NS = 5_000_000_000
+# What a chat's steps wrote is of use to other chats only while their commands run.
+_STEP_NOTES_KEPT_NS = 24 * 60 * 60 * 1_000_000_000
+_ABANDONED_SCRATCH_SECONDS = 24 * 60 * 60
 _ZERO_OID = "0" * 40
 _SESSION_REF_PREFIX = "refs/heads/sessions/"
 _METADATA_PREFIX = "Alysis Code-Checkpoint-Metadata: "
@@ -51,8 +67,6 @@ _ALL_PATHS_NON_REVERTIBLE = "*"
 # person's file back. This file outranks every .gitattributes of the project and the user.
 _ATTRIBUTES = "* -text -ident -filter -working-tree-encoding\n"
 _EXACT_BYTES_VERSION = "1"
-# Looking for what changed can read every file of the project once, as the first checkpoint does.
-_REFRESH_TIMEOUT_SECONDS = 300.0
 # Every Git process writes the whole index again, so a project of 20,000 files saved in small groups
 # spends most of its first restore point on that.
 _BULK_FILES = 2000
@@ -60,7 +74,9 @@ _BATCH_FILES = 128
 # A file changed this recently could change again without its time showing it: disks keep times in
 # steps of up to two seconds.
 _SETTLED_NS = 3_000_000_000
-_BUSY_TIMEOUT_SECONDS = 30.0
+# Other chats of the project hold the database while they save what changed, and the system frees
+# it when their engine ends, so whoever holds it for long is still working.
+_BUSY_TIMEOUT_SECONDS = 300.0
 _BUSY_MESSAGE = "Checkpoint storage is busy. Try again in a moment."
 _EXCLUDES = """\
 /.git/
@@ -83,6 +99,10 @@ _EXCLUDES = """\
 
 class ChangeLedgerError(RuntimeError):
     """A safe, user-displayable checkpoint failure."""
+
+
+class ChangeLedgerBusyError(ChangeLedgerError):
+    """The computer was too slow for a checkpoint step; the same step can work later."""
 
 
 class StaleWorkspaceError(ChangeLedgerError):
@@ -139,6 +159,10 @@ class Checkpoint:
     redoes_id: str | None = None
 
 
+# How a folder is told apart from a file where a file's mode and object are compared.
+_FOLDER = ("040000", "directory")
+
+
 @dataclass(frozen=True)
 class _StageResult:
     omitted_paths: tuple[str, ...]
@@ -174,6 +198,57 @@ class _RestoreMutation:
     displaced_path: Path | None
 
 
+class LeftOut(NamedTuple):
+    """Files Alysis changed that an undo leaves as they are."""
+
+    # Others changed them too, or may have.
+    shared: list[str] = []
+    # Too large for a checkpoint.
+    too_large: list[str] = []
+    # Repositories inside the project. No checkpoint holds their files.
+    repositories: list[str] = []
+
+
+@dataclass
+class TurnFiles:
+    """The files Alysis changed for one message, told apart from what anyone else changes.
+
+    The person, or another chat, may edit the project between two messages and while Alysis
+    works. An undo must leave that alone.
+    """
+
+    # The project without Alysis's changes, which is what an undo goes back to, and its files:
+    # mode, object and size of each.
+    before: _TurnStart | None = None
+    saved: dict[str, tuple[str, str, int]] = field(default_factory=dict)
+    # The saved files by the spelling that this disk takes for the same file.
+    names: dict[str, str] = field(default_factory=dict)
+    # Whether a file is still as a reply left it that was cut off before this message.
+    left_before: Callable[[str], bool] | None = None
+    # Files no checkpoint holds, such as ignored ones.
+    never_saved: set[str] = field(default_factory=set)
+    # Each file as Alysis's last step left it. None: the file is gone.
+    left: dict[str, tuple[str, str] | None] = field(default_factory=dict)
+    # Files looked at right before a step that names them, and when.
+    named: dict[str, int] = field(default_factory=dict)
+    # Files where changes of others are on top of Alysis's, or may be. An undo leaves them alone.
+    shared: set[str] = field(default_factory=set)
+    # Files that only commands changed. Whether the person saved one meanwhile can't be seen.
+    # True: the command ran so long that this is likely enough to ask.
+    during_commands: dict[str, bool] = field(default_factory=dict)
+    # Files that others changed since the message began.
+    others_worked_on: set[str] = field(default_factory=set)
+    command_runs: bool = False
+    # When the whole project was last looked at, and how long looks held up the message.
+    looked_at: int = 0
+    look_seconds: float = 0.0
+    # Looking at the whole project takes too long on this computer. Then only the files a step
+    # names can be told apart.
+    too_large: bool = False
+    # Alysis's steps left every file as it was, so there is nothing to save.
+    nothing_changed: bool = False
+
+
 class ChangeLedger:
     """Durable, external Git-backed checkpoints for one workspace.
 
@@ -189,7 +264,7 @@ class ChangeLedger:
         storage_root: Path | None = None,
         max_file_bytes: int = _DEFAULT_MAX_FILE_BYTES,
         max_snapshot_bytes: int = _DEFAULT_MAX_SNAPSHOT_BYTES,
-        git_timeout_seconds: float = 30.0,
+        git_limit: PatientLimit = _GIT_WORK,
     ) -> None:
         self.workspace_root = workspace_root.expanduser().resolve(strict=True)
         if not self.workspace_root.is_dir():
@@ -201,35 +276,82 @@ class ChangeLedger:
         self.pending_operation_path = self.storage_dir / "pending-operation.json"
         self.max_file_bytes = max(1, int(max_file_bytes))
         self.max_snapshot_bytes = max(self.max_file_bytes, int(max_snapshot_bytes))
-        self.git_timeout_seconds = max(1.0, float(git_timeout_seconds))
+        self.git_limit = git_limit
         self._lock = threading.RLock()
         self._turn_starts: dict[str, _TurnStart] = {}
         self._open_turns: dict[str, _OpenTurn] = {}
         self._initialize()
 
     def ensure_baseline(self, session_id: str) -> Checkpoint:
-        session = _validate_session_id(session_id)
-        with self._lock:
-            self._reconcile_storage(session_id=session)
-        with self._lock, self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            owner = self._lineage_owner_locked(db, session)
-            current = self._head_locked(db, owner)
-            if current is not None:
-                db.commit()
-                return current
-            result = self._capture_locked(
-                db,
-                session_id=owner,
-                turn_id=None,
-                step_id=None,
-                kind="baseline",
-                message="Initial workspace baseline",
-                paths=None,
-                require_every_path=False,
-            )
-            db.commit()
-            return result
+        return self._first_checkpoint(_validate_session_id(session_id))[0]
+
+    def _first_checkpoint(self, session: str) -> tuple[Checkpoint, bool]:
+        """The chat's newest checkpoint, and whether it was made here because it had none.
+
+        Reading a large project takes minutes on a slow computer. The database is not held
+        meanwhile, or every other chat of the project would wait for it. What was read is
+        saved only if the chat is as it was and no undo changed the files in between.
+        """
+        while True:
+            with self._lock:
+                self._reconcile_storage(session_id=session)
+            with self._connect() as db:
+                db.execute("BEGIN")
+                base = self._capture_base(db, session)
+            owner, head, _restores = base
+            if head is not None:
+                return head, False
+            with self._private_index() as env:
+                tree_oid, staged, failure = "", _StageResult((), ()), None
+                try:
+                    self._read_tree(None, env=env)
+                    staged = self._stage_workspace(
+                        env=env,
+                        paths=None,
+                        inherited_non_revertible=(),
+                        require_every_path=False,
+                    )
+                    tree_oid = self._write_tree(env=env)
+                except ChangeLedgerError as exc:
+                    failure = exc
+                with self._lock, self._connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if (
+                        self.pending_operation_path.exists()
+                        or self._capture_base(db, session) != base
+                    ):
+                        continue
+                    if failure is not None:
+                        raise failure
+                    # It knows each file it read, so the next look need not read them again.
+                    with suppress(OSError):
+                        os.replace(
+                            env["GIT_INDEX_FILE"], self._session_git_env(owner)["GIT_INDEX_FILE"]
+                        )
+                    result = self._save_staged_locked(
+                        db,
+                        session_id=owner,
+                        head=None,
+                        turn_start=None,
+                        tree_oid=tree_oid,
+                        staged=staged,
+                        turn_id=None,
+                        step_id=None,
+                        kind="baseline",
+                        message="Initial workspace baseline",
+                    )
+                    db.commit()
+                    return result, True
+
+    def _capture_base(
+        self, db: sqlite3.Connection, session: str
+    ) -> tuple[str, Checkpoint | None, str]:
+        """What a checkpoint builds on: its lineage, that lineage's head, and the undos so far."""
+        owner = self._lineage_owner_locked(db, session)
+        restores = db.execute(
+            "SELECT value FROM ledger_schema WHERE key = 'workspace_restores'"
+        ).fetchone()
+        return owner, self._head_locked(db, owner), str(restores["value"]) if restores else ""
 
     def begin_turn(self, session_id: str) -> None:
         """Remember the workspace as it is now, before the turn that starts changes it.
@@ -246,27 +368,17 @@ class ChangeLedger:
         """
 
         session = _validate_session_id(session_id)
+        first, made_now = self._first_checkpoint(session)
         with self._lock:
-            self._reconcile_storage(session_id=session)
             with self._connect() as db:
                 db.execute("BEGIN IMMEDIATE")
                 owner = self._lineage_owner_locked(db, session)
                 self._turn_starts.pop(owner, None)
                 head = self._head_locked(db, owner)
                 start: _TurnStart | None = None
-                unsaved = None if head is None else self._read_open_turn(owner, head)
-                if head is None:
-                    head = self._capture_locked(
-                        db,
-                        session_id=owner,
-                        turn_id=None,
-                        step_id=None,
-                        kind="baseline",
-                        message="Initial workspace baseline",
-                        paths=None,
-                        require_every_path=False,
-                    )
-                else:
+                assert head is not None
+                unsaved = self._read_open_turn(owner, head)
+                if not made_now or head.checkpoint_id != first.checkpoint_id:
                     start = self._turn_start_locked(owner, head, unsaved)
                     if start is not None:
                         self._turn_starts[owner] = start
@@ -423,7 +535,6 @@ class ChangeLedger:
             ],
             env=env,
             check=True,
-            timeout=max(self.git_timeout_seconds, _REFRESH_TIMEOUT_SECONDS),
         ).stdout
         protected = set(base_non_revertible)
         as_the_turn_left_it = self._left_by_turn(unsaved.touched if unsaved is not None else {})
@@ -446,7 +557,6 @@ class ChangeLedger:
             staged = self._stage_workspace(
                 env=env,
                 paths=tuple(drifted),
-                parent_oid=base_oid,
                 inherited_non_revertible=base_non_revertible,
                 require_every_path=False,
             )
@@ -504,6 +614,446 @@ class ChangeLedger:
             # Kept until here: a capture that failed is tried again with the same start.
             self._turn_starts.pop(owner, None)
             return result
+
+    def _begin_telling_apart(self, session: str, turn: TurnFiles) -> bool:
+        """Take the state the turn started from as the one an undo goes back to."""
+        if turn.before is not None:
+            return True
+        with self._lock:
+            with self._connect() as db:
+                owner = self._lineage_owner_locked(db, session)
+                head = self._head_locked(db, owner)
+            if head is None:
+                return False
+            turn.before = self._turn_starts.get(owner) or _TurnStart(
+                tree_oid=self._tree_oid(head),
+                staged=_StageResult((), head.non_revertible_paths),
+            )
+            open_turn = self._open_turns.get(session)
+        turn.saved = self._tree_files(turn.before.tree_oid)
+        one_spelling = self._one_spelling()
+        turn.names = {one_spelling(path): path for path in turn.saved}
+        if open_turn is not None and open_turn.touched:
+            # What a reply wrote that was cut off is Alysis's too, unless someone changed it since.
+            turn.left_before = self._left_by_turn(open_turn.touched)
+            for path in self._own_files(turn, open_turn.touched):
+                if turn.left_before(path):
+                    turn.left.setdefault(path, self._worktree_identity(path))
+        return True
+
+    def _own_files(self, turn: TurnFiles, paths: Iterable[str]) -> set[str]:
+        """The files of the project that a step named. A folder stands for its files."""
+        one_spelling = self._one_spelling()
+        named: set[str] = set()
+        for path in _with_own_names(
+            self.workspace_root, _normalize_scope_paths(self.workspace_root, paths)
+        ):
+            path = path if path in turn.saved else turn.names.get(one_spelling(path), path)
+            named.add(path)
+            identity = self._worktree_identity(path)
+            if identity is None or identity == _FOLDER:
+                named.update(name for name in turn.saved if name.startswith(f"{path}/"))
+            if identity == _FOLDER:
+                named |= self._present_files((path,))
+        return named
+
+    def save_outside_changes(
+        self,
+        session_id: str,
+        turn: TurnFiles,
+        *,
+        paths: Iterable[str] | None = None,
+        project: dict[str, tuple[int, int]] | None = None,
+    ) -> None:
+        """Save what others changed since the last checkpoint, before Alysis's next step.
+
+        An undo of Alysis's changes goes back to this. It becomes a checkpoint only together
+        with them. ``paths`` are the files the step is about. ``project`` is the size and the
+        newest time of every file, from a caller that has just looked. Without either, the
+        whole project is looked at, for a second at most.
+        """
+        session = _validate_session_id(session_id)
+        if not self._begin_telling_apart(session, turn):
+            return
+        looked_at = time.time_ns()
+        turn.command_runs = project is not None
+        if paths is not None:
+            one_spelling = self._one_spelling()
+            named = [
+                path if path in turn.saved else turn.names.get(one_spelling(path), path)
+                for path in _with_own_names(
+                    self.workspace_root, _normalize_scope_paths(self.workspace_root, paths)
+                )
+            ]
+            self._save_changed(turn, named)
+            turn.named.update(dict.fromkeys(named, looked_at))
+            return
+        if project is None and not turn.too_large and turn.look_seconds < _LOOK_SECONDS_IN_TOTAL:
+            project = self._look_at_project(turn)
+        if project is None:
+            turn.too_large = True
+            self._save_changed(turn, turn.left.keys() | turn.named.keys())
+            return
+        last_look = turn.looked_at or self._baseline_time(session)
+        unchanged_before = last_look - _FILE_TIME_SLACK_NS
+        maybe_changed = {path for path in turn.saved if path not in project}
+        for path, (size, newest) in project.items():
+            if size != turn.saved.get(path, ("", "", -1))[2] or newest >= unchanged_before:
+                maybe_changed.add(path)
+        self._save_changed(turn, maybe_changed)
+        turn.looked_at = looked_at
+
+    def _look_at_project(self, turn: TurnFiles) -> dict[str, tuple[int, int]] | None:
+        """The size and the newest time of every file. None when that takes too long."""
+        started = time.monotonic()
+        try:
+            present = self._present_files(limit=PatientLimit(_LOOK_SECONDS, _LOOK_SECONDS))
+        except ChangeLedgerBusyError:
+            return None
+        files: dict[str, tuple[int, int]] = {}
+        for path in turn.saved.keys() | present:
+            if time.monotonic() - started > _LOOK_SECONDS:
+                return None
+            with suppress(OSError):
+                found = os.lstat(self.workspace_root / path)
+                files[path] = found.st_size, max(found.st_mtime_ns, found.st_ctime_ns)
+        turn.look_seconds += time.monotonic() - started
+        return files
+
+    def _save_changed(self, turn: TurnFiles, paths: Iterable[str]) -> None:
+        """Save those of ``paths`` that are neither as Alysis left them nor as they were saved."""
+        assert turn.before is not None
+        protected = set(turn.before.staged.non_revertible_paths)
+        candidates = [
+            path
+            for path in sorted(paths)
+            if path not in turn.shared
+            and path not in turn.never_saved
+            and not path.endswith("/")
+            and not _is_runtime_or_sensitive(path)
+            and not _path_is_non_revertible(path, protected)
+        ]
+        unknown = [path for path in candidates if path not in turn.saved and path not in turn.left]
+        turn.never_saved |= self._ignored(unknown)
+        found: dict[str, tuple[str, str] | None] = {}
+        linked_folders: dict[str, bool] = {}
+        for path in candidates:
+            if path in turn.never_saved:
+                continue
+            behind_link = self._is_behind_link(path, linked_folders)
+            identity = None if behind_link else self._worktree_identity(path)
+            report_progress()
+            if path in turn.left:
+                if identity != turn.left[path]:
+                    turn.shared.add(path)
+            elif identity != (turn.saved[path][:2] if path in turn.saved else None):
+                if turn.left_before is not None and turn.left_before(path):
+                    turn.left[path] = identity
+                else:
+                    found[path] = identity
+        turn.others_worked_on.update(found)
+        while found:
+            try:
+                staged = self._stage_outside(turn.before, tuple(found))
+            except StaleWorkspaceError:
+                # Someone is writing to a file right now. The others can still be saved.
+                moving = {path for path in found if self._worktree_identity(path) != found[path]}
+                moving = moving or set(found)
+                turn.shared |= moving
+                found = {path: found[path] for path in found if path not in moving}
+                continue
+            turn.before = staged
+            for path in found:
+                turn.saved.pop(path, None)
+            turn.saved.update(self._tree_files(staged.tree_oid, tuple(found)))
+            turn.never_saved |= {
+                path for path in found if found[path] is not None and path not in turn.saved
+            }
+            # A file that no longer fits the limits is still saved as it was before. An undo
+            # must not go back to that.
+            turn.shared |= {
+                path
+                for path, identity in found.items()
+                if path in turn.saved and turn.saved[path][:2] != identity
+            }
+            break
+
+    def _ignored(self, paths: list[str]) -> set[str]:
+        """Those of ``paths`` that a checkpoint leaves out by the ignore rules."""
+        if not paths:
+            return set()
+        raw = self._git(
+            ["check-ignore", "--no-index", "-z", "--stdin"],
+            input_bytes=b"".join(os.fsencode(path) + b"\0" for path in paths),
+            check=False,
+        )
+        return {_decode_git_path(name) for name in raw.stdout.split(b"\0") if name}
+
+    def note_left(self, session_id: str, turn: TurnFiles, paths: Iterable[str]) -> None:
+        """Note how a step of Alysis left the files it changed. A folder stands for its files.
+
+        A command's step brings along whatever changed while it ran. What another chat of the
+        project wrote meanwhile is that chat's.
+        """
+        session = _validate_session_id(session_id)
+        left = self._own_files(turn, paths)
+        if turn.too_large:
+            turn.shared |= left - turn.left.keys() - turn.named.keys()
+        now = {path: self._worktree_identity(path) for path in left}
+        named = {
+            path: identity
+            for path, identity in now.items()
+            if any(name in turn.named for name in (path, *_folders_above(path)))
+        }
+        others = self._exchange_steps(session, look_for=now, note=named)
+        for path, identity in now.items():
+            last_look = max(turn.looked_at, turn.named.get(path, 0))
+            for at, theirs in others.get(path, ()):
+                if theirs == identity and at >= last_look - _FILE_TIME_SLACK_NS:
+                    break
+                if at >= last_look:
+                    turn.shared.add(path)
+            else:
+                turn.left[path] = identity
+                if path in others:
+                    turn.others_worked_on.add(path)
+                if turn.command_runs and path not in named:
+                    turn.during_commands[path] = (
+                        turn.during_commands.get(path, False)
+                        or time.time_ns() - turn.looked_at > _BRIEF_COMMAND_NS
+                    )
+
+    def _finish_restore_locked(self, db: sqlite3.Connection) -> None:
+        """Forget the pending restore and let captures that read files during it notice it.
+
+        Done before the commit, since another engine can start its own restore right after it.
+        If this engine ends in between, the checkpoint is recovered from its ref.
+        """
+        self.pending_operation_path.unlink(missing_ok=True)
+        db.execute(
+            "INSERT INTO ledger_schema(key, value) VALUES ('workspace_restores', '1') "
+            "ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1"
+        )
+
+    def _note_restored(self, session: str, paths: Iterable[str]) -> None:
+        """An undo or redo, too, is no change of a command that another chat is running."""
+        with suppress(ChangeLedgerError):
+            restored = {path: self._worktree_identity(path) for path in paths}
+            self._exchange_steps(session, look_for=(), note=restored)
+
+    def _exchange_steps(
+        self,
+        session: str,
+        *,
+        look_for: Iterable[str],
+        note: dict[str, tuple[str, str] | None],
+    ) -> dict[str, list[tuple[int, tuple[str, str] | None]]]:
+        """Note the files this chat's steps named, and find what other chats noted.
+
+        For each file: when another chat noted it, and how that left the file.
+        """
+        at = time.time_ns()
+        others: dict[str, list[tuple[int, tuple[str, str] | None]]] = {}
+        with self._connect() as db:
+            for path in look_for:
+                for row in db.execute(
+                    "SELECT at, mode, oid FROM chat_steps WHERE path = ? AND session_id != ?",
+                    (path, session),
+                ):
+                    identity = (row["mode"], row["oid"]) if row["mode"] else None
+                    others.setdefault(path, []).append((int(row["at"]), identity))
+            if note:
+                db.execute("DELETE FROM chat_steps WHERE at < ?", (at - _STEP_NOTES_KEPT_NS,))
+                db.executemany(
+                    "INSERT OR REPLACE INTO chat_steps(path, session_id, at, mode, oid) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    [(path, session, at, *(found or ("", ""))) for path, found in note.items()],
+                )
+                db.commit()
+        return others
+
+    def _stage_outside(self, before: _TurnStart, paths: tuple[str, ...]) -> _TurnStart:
+        with self._private_index() as env:
+            self._read_tree(before.tree_oid, env=env)
+            staged = self._stage_workspace(
+                env=env,
+                paths=paths,
+                inherited_non_revertible=before.staged.non_revertible_paths,
+            )
+            return _TurnStart(tree_oid=self._write_tree(env=env), staged=staged)
+
+    def capture_turn(
+        self, session_id: str, turn: TurnFiles, *, turn_id: str | None, message: str = ""
+    ) -> Checkpoint | None:
+        """Save what Alysis changed for one message, or None when it left every file as it was.
+
+        Files that others changed on top of that are left out, so an undo never touches them.
+        """
+        session = _validate_session_id(session_id)
+        with self._lock:
+            self._reconcile_storage(session_id=session)
+        self._begin_telling_apart(session, turn)
+        turn.shared.update(
+            path for path, left in turn.left.items() if self._worktree_identity(path) != left
+        )
+        left_out = turn.shared & turn.left.keys()
+        with self._lock, self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            owner = self._lineage_owner_locked(db, session)
+            head = self._head_locked(db, owner)
+            before = turn.before if head is not None else None
+            tree_oid, staged = self._stage_locked(
+                owner,
+                before,
+                paths=tuple(sorted(turn.left.keys() - turn.shared)),
+                require_every_path=True,
+                left_out=left_out,
+            )
+            if before is not None and not left_out and tree_oid == before.tree_oid:
+                turn.nothing_changed = True
+                return None
+            result = self._save_staged_locked(
+                db,
+                session_id=owner,
+                head=head,
+                turn_start=(
+                    before
+                    if before is not None
+                    and head is not None
+                    and before.tree_oid != self._tree_oid(head)
+                    else None
+                ),
+                tree_oid=tree_oid,
+                staged=staged,
+                turn_id=_bounded_label(turn_id),
+                step_id=None,
+                kind="turn",
+                message=_bounded_message(message),
+            )
+            db.commit()
+            self._turn_starts.pop(owner, None)
+        self._note_changed_during_commands(result, turn)
+        return result
+
+    def _note_changed_during_commands(self, checkpoint: Checkpoint, turn: TurnFiles) -> None:
+        rows = [
+            (
+                checkpoint.checkpoint_id,
+                record.path,
+                turn.during_commands[record.path] or record.path in turn.others_worked_on,
+            )
+            for record in checkpoint.changes
+            if record.path in turn.during_commands
+        ]
+        if rows:
+            with self._connect() as db:
+                db.executemany(
+                    "INSERT OR REPLACE INTO changed_during_commands"
+                    "(checkpoint_id, path, maybe_others) VALUES (?, ?, ?)",
+                    rows,
+                )
+                db.commit()
+
+    def changed_during_commands(self, checkpoint: Checkpoint) -> dict[str, bool]:
+        """The files that changed while a command of Alysis ran, and that no other step named.
+
+        True: someone else may well have made the change, since the command took a while or
+        others worked on the file during the same message.
+        """
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT path, maybe_others FROM changed_during_commands WHERE checkpoint_id = ?",
+                (self._original(checkpoint).checkpoint_id,),
+            ).fetchall()
+        changed = {record.path for record in checkpoint.changes}
+        return {row["path"]: bool(row["maybe_others"]) for row in rows if row["path"] in changed}
+
+    def edited_since(self, checkpoint: Checkpoint) -> list[str]:
+        """The files of a checkpoint that are no longer as it holds them."""
+        return [
+            path
+            for path in _record_paths(checkpoint.changes)
+            if self._worktree_identity(path) != self._tree_identity(checkpoint.commit_oid, path)
+        ]
+
+    def _original(self, checkpoint: Checkpoint) -> Checkpoint:
+        while checkpoint.redoes_id is not None:
+            checkpoint = self.get(checkpoint.redoes_id)
+        return checkpoint
+
+    def files_left_out(self, checkpoint: Checkpoint) -> LeftOut:
+        """The files Alysis changed that an undo of this checkpoint leaves as they are.
+
+        Ignored files are left out as well, but nobody expects them back.
+        """
+        checkpoint = self._original(checkpoint)
+        saved = set(_record_paths(checkpoint.changes))
+        scope = tuple(
+            path
+            for path in checkpoint.omitted_paths
+            if path not in saved and not _is_runtime_or_sensitive(path)
+        )
+        repositories = [
+            path.rstrip("/")
+            for path in scope
+            if path.endswith("/") and os.path.lexists(self.workspace_root / path / ".git")
+        ]
+        scope = tuple(path for path in scope if not path.endswith("/"))
+        if not scope or checkpoint.parent_id is None:
+            return LeftOut(repositories=repositories)
+        others = set(self._tree_files(self.get(checkpoint.parent_id).commit_oid, scope))
+        too_large: set[str] = set()
+        for path in self._present_files(scope):
+            with suppress(OSError):
+                size = os.lstat(self.workspace_root / path).st_size
+                (others if size <= self.max_file_bytes else too_large).add(path)
+        return LeftOut(
+            sorted((others - too_large).intersection(scope)),
+            sorted(too_large.intersection(scope)),
+            repositories,
+        )
+
+    def _baseline_time(self, session: str) -> int:
+        """When this chat's first checkpoint was saved, or 0."""
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT created_at FROM checkpoints WHERE session_id = ? ORDER BY sequence LIMIT 1",
+                (self._lineage_owner_locked(db, session),),
+            ).fetchone()
+        return int(datetime.fromisoformat(row["created_at"]).timestamp() * 1e9) if row else 0
+
+    def _tree_files(
+        self, tree_oid: str, scope: tuple[str, ...] | None = None
+    ) -> dict[str, tuple[str, str, int]]:
+        """The files a saved tree holds: mode, object and size of each."""
+        files: dict[str, tuple[str, str, int]] = {}
+        for batch in [[]] if scope is None else _batches(list(scope)):
+            raw = self._git(["ls-tree", "-r", "-z", "-l", tree_oid, "--", *batch], check=True)
+            for entry in filter(None, raw.stdout.split(b"\0")):
+                header, _separator, name = entry.partition(b"\t")
+                mode, _kind, oid, size = header.decode("ascii").split()
+                files[_decode_git_path(name)] = mode, oid, int(size) if size != "-" else -1
+        return files
+
+    def _present_files(
+        self, scope: tuple[str, ...] | None = None, *, limit: PatientLimit | None = None
+    ) -> set[str]:
+        """The files in the project that a checkpoint may hold."""
+        files: set[str] = set()
+        with self._private_index() as env:
+            for batch in [[]] if scope is None else _batches(list(scope)):
+                raw = self._git(
+                    ["ls-files", "-o", "--exclude-standard", "-z", "--", *batch],
+                    env=env,
+                    check=True,
+                    limit=limit,
+                )
+                files.update(_decode_git_path(name) for name in raw.stdout.split(b"\0") if name)
+        return files
+
+    def _tree_oid(self, checkpoint: Checkpoint) -> str:
+        tree = self._git(["rev-parse", f"{checkpoint.commit_oid}^{{tree}}"], check=True)
+        return tree.stdout.decode().strip()
 
     def list(self, session_id: str, *, limit: int = 100) -> tuple[Checkpoint, ...]:
         session = _validate_session_id(session_id)
@@ -634,7 +1184,10 @@ class ChangeLedger:
                 db.commit()
                 return source_owner
 
-    def revert(self, session_id: str, checkpoint_id: str) -> Checkpoint:
+    def revert(
+        self, session_id: str, checkpoint_id: str, *, only: Iterable[str] | None = None
+    ) -> Checkpoint:
+        """Undo a checkpoint, or ``only`` some of its files."""
         session = _validate_session_id(session_id)
         with self._lock:
             self._reconcile_storage(session_id=session)
@@ -654,7 +1207,7 @@ class ChangeLedger:
             if target.parent_id is None:
                 raise ChangeLedgerError("The initial workspace baseline cannot be reverted.")
             parent = self._checkpoint_locked(db, target.parent_id)
-            paths = _record_paths(target.changes)
+            paths = _record_paths(_chosen_records(target.changes, only))
             self._require_paths_revertible(paths, target, parent)
             self._require_paths_match(target.commit_oid, paths, restore_oid=parent.commit_oid)
             pending = self._pending_restore_payload(
@@ -682,11 +1235,19 @@ class ChangeLedger:
                 paths=paths,
                 checkpoint_id=str(pending["checkpoint_id"]),
             )
+            self._finish_restore_locked(db)
             db.commit()
-            self.pending_operation_path.unlink(missing_ok=True)
-            return result
+        self._note_restored(session, paths)
+        return result
 
-    def redo(self, session_id: str, *, expected_checkpoint_id: str | None = None) -> Checkpoint:
+    def redo(
+        self,
+        session_id: str,
+        *,
+        expected_checkpoint_id: str | None = None,
+        only: Iterable[str] | None = None,
+    ) -> Checkpoint:
+        """Take back the undo that is the current checkpoint, or ``only`` some of its files."""
         session = _validate_session_id(session_id)
         with self._lock:
             self._reconcile_storage(session_id=session)
@@ -699,7 +1260,8 @@ class ChangeLedger:
             if expected_checkpoint_id is not None and head.checkpoint_id != expected_checkpoint_id:
                 raise ChangeLedgerError("The reviewed checkpoint is no longer current.")
             original = self._checkpoint_locked(db, head.reverts_id)
-            paths = _record_paths(original.changes)
+            # An undo may have covered some of the files only.
+            paths = _record_paths(_chosen_records(head.changes, only))
             self._require_paths_revertible(paths, original, head)
             self._require_paths_match(head.commit_oid, paths, restore_oid=original.commit_oid)
             pending = self._pending_restore_payload(
@@ -727,9 +1289,10 @@ class ChangeLedger:
                 paths=paths,
                 checkpoint_id=str(pending["checkpoint_id"]),
             )
+            self._finish_restore_locked(db)
             db.commit()
-            self.pending_operation_path.unlink(missing_ok=True)
-            return result
+        self._note_restored(session, paths)
+        return result
 
     def create_branch(self, session_id: str, name: str, checkpoint_id: str) -> str:
         checkpoint = self.get_for_session(session_id, checkpoint_id)
@@ -752,11 +1315,11 @@ class ChangeLedger:
         self.storage_dir.mkdir(parents=True, exist_ok=True)
         self.index_dir.mkdir(parents=True, exist_ok=True)
         with self._only_one_sets_up():
-            if not self.git_dir.exists():
-                self._make_repository()
             if not self.database_path.exists():
                 with self._connect():
                     pass  # The switch to WAL is refused, not waited for, while others open it too.
+            self._remove_abandoned_scratch()
+            self._object_hash_name = self._open_object_store()
             # Windows refuses to replace a file while another engine reads it.
             info_dir = self.git_dir / "info"
             info_dir.mkdir(parents=True, exist_ok=True)
@@ -764,9 +1327,6 @@ class ChangeLedger:
                 path = info_dir / name
                 if not path.exists() or path.read_text(encoding="utf-8") != text:
                     _atomic_write(path, text.encode("utf-8"), mode=None)
-        self._object_hash_name = (
-            self._git(["rev-parse", "--show-object-format"], check=True).stdout.decode().strip()
-        )
         if self._object_hash_name not in {"sha1", "sha256"}:
             raise ChangeLedgerError("Unsupported checkpoint Git object format.")
         with self._connect() as db:
@@ -800,6 +1360,20 @@ class ChangeLedger:
                 CREATE TABLE IF NOT EXISTS session_lineages (
                     session_id TEXT PRIMARY KEY,
                     owner_session_id TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS chat_steps (
+                    path TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    at INTEGER NOT NULL,
+                    mode TEXT NOT NULL,
+                    oid TEXT NOT NULL,
+                    PRIMARY KEY (path, session_id)
+                );
+                CREATE TABLE IF NOT EXISTS changed_during_commands (
+                    checkpoint_id TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    maybe_others INTEGER NOT NULL,
+                    PRIMARY KEY (checkpoint_id, path)
                 );
                 CREATE TABLE IF NOT EXISTS ledger_schema (
                     key TEXT PRIMARY KEY,
@@ -839,37 +1413,76 @@ class ChangeLedger:
 
         with open(self.storage_dir / "setup.lock", "a+b") as handle:
             try:
-                _acquire_file_lock(handle)
+                acquire_file_lock(handle)
             except OSError:
                 raise ChangeLedgerError(_BUSY_MESSAGE) from None
             try:
                 yield
             finally:
-                _release_file_lock(handle)
+                release_file_lock(handle)
 
-    def _make_repository(self) -> None:
-        try:
-            result = subprocess.run(
-                [
-                    host_program("git"),
-                    *(["-c", "core.longpaths=true"] if os.name == "nt" else []),
-                    "init",
-                    "--bare",
-                    "--quiet",
-                    "objects.git",
-                ],
-                cwd=self.storage_dir,
-                capture_output=True,
-                timeout=self.git_timeout_seconds,
-                check=False,
-                env=build_git_process_env(),
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            raise ChangeLedgerError(
-                "Checkpoint storage could not start Git. Install Git and check that it can run."
-            ) from None
-        if result.returncode != 0:
+    def _open_object_store(self) -> str:
+        """The object format of ``objects.git``, which is made first when there is none.
+
+        A ``git init`` that was ended halfway leaves a folder that Git does not take for a
+        repository. It is made again, only while nothing was ever saved in it.
+        """
+        show_format = ["rev-parse", "--show-object-format"]
+        # Each Git start takes long on a slow computer: none for a folder that isn't there.
+        found = self._run_git(show_format) if self.git_dir.exists() else None
+        if found is None or found.returncode != 0:
+            try:
+                with self._connect() as db:
+                    self._require_no_saved_objects(db)
+                if self.git_dir.exists():
+                    shutil.rmtree(self.git_dir)
+            except OSError:
+                raise ChangeLedgerError(
+                    "Unable to initialize external checkpoint storage."
+                ) from None
+            self._run_git(["init", "--bare", "--quiet"])
+            found = self._run_git(show_format)
+        if found.returncode != 0:
             raise ChangeLedgerError("Unable to initialize external checkpoint storage.")
+        return found.stdout.decode().strip()
+
+    def _require_no_saved_objects(self, db: sqlite3.Connection) -> None:
+        def unreadable(error: OSError) -> None:
+            raise error
+
+        holds_files = (self.git_dir / "packed-refs").exists() or any(
+            files
+            for name in ("objects", "refs")
+            if (self.git_dir / name).exists()
+            for _folder, _subfolders, files in os.walk(self.git_dir / name, onerror=unreadable)
+        )
+        has_table = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'checkpoints'"
+        ).fetchone()
+        if holds_files or (has_table and db.execute("SELECT 1 FROM checkpoints").fetchone()):
+            raise ChangeLedgerError(
+                "Checkpoint storage could not be read. The restore points in it were left as they are."
+            )
+
+    def _remove_abandoned_scratch(self) -> None:
+        """Remove the index folders of engines that were ended during a checkpoint.
+
+        A process in another container is not visible here, so a folder also has to be old.
+        """
+        import psutil
+
+        for folder in self.index_dir.glob("*-*"):
+            owner = folder.name.partition("-")[0]
+            try:
+                abandoned = (
+                    owner.isdigit()
+                    and time.time() - folder.stat().st_mtime > _ABANDONED_SCRATCH_SECONDS
+                    and not psutil.pid_exists(int(owner))
+                )
+            except OSError:
+                continue
+            if abandoned:
+                shutil.rmtree(folder, ignore_errors=True)
 
     def _forget_converted_indexes(self, db: sqlite3.Connection) -> None:
         """Make files saved under the project's conversion rules be read again, once.
@@ -894,20 +1507,18 @@ class ChangeLedger:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        db = sqlite3.connect(self.database_path, timeout=_BUSY_TIMEOUT_SECONDS)
         try:
-            db.row_factory = sqlite3.Row
-            db.execute("PRAGMA journal_mode = WAL")
-            db.execute("PRAGMA synchronous = FULL")
-            db.execute("PRAGMA foreign_keys = ON")
-            yield db
-        except sqlite3.OperationalError as error:
-            if getattr(error, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY:
-                raise
-            # Another window saves this project's state right now.
-            raise ChangeLedgerError(_BUSY_MESSAGE) from None
-        finally:
-            db.close()
+            with closing(sqlite3.connect(self.database_path, timeout=_BUSY_TIMEOUT_SECONDS)) as db:
+                db.row_factory = sqlite3.Row
+                db.execute("PRAGMA journal_mode = WAL")
+                db.execute("PRAGMA synchronous = FULL")
+                db.execute("PRAGMA foreign_keys = ON")
+                yield db
+        except sqlite3.Error as error:
+            if getattr(error, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_BUSY:
+                # Another window saves this project's state right now.
+                raise ChangeLedgerBusyError(_BUSY_MESSAGE) from None
+            raise ChangeLedgerError("Checkpoint storage is unavailable.") from error
 
     def _backfill_non_revertible_metadata_locked(
         self,
@@ -977,29 +1588,27 @@ class ChangeLedger:
         to either finish the operation or roll its partial workspace changes back.
         """
 
-        pending = self._read_pending_operation()
         sessions: set[str] = set()
         if session_id is not None:
             sessions.add(_validate_session_id(session_id))
-        if pending is not None:
-            sessions.add(_validate_session_id(str(pending.get("session_id") or "")))
 
-        clear_pending = False
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            # Read inside the write transaction: another engine's undo is over by then.
+            pending = self._read_pending_operation()
+            if pending is not None:
+                sessions.add(_validate_session_id(str(pending.get("session_id") or "")))
             sessions.update(
                 str(row["session_id"])
                 for row in db.execute("SELECT DISTINCT session_id FROM checkpoints").fetchall()
             )
             # Read inside the write transaction: refs move only under it, as SQLite does.
-            ref_oids = self._session_ref_oids()
+            ref_oids = self._session_ref_oids() if sessions else {}
             for session in sorted(sessions):
                 self._reconcile_session_ref_locked(db, session, ref_oids)
-            if pending is not None:
-                clear_pending = self._reconcile_pending_restore_locked(db, pending)
+            if pending is not None and self._reconcile_pending_restore_locked(db, pending):
+                self._finish_restore_locked(db)
             db.commit()
-        if clear_pending:
-            self.pending_operation_path.unlink(missing_ok=True)
 
     def _reconcile_session_ref_locked(
         self,
@@ -1217,7 +1826,6 @@ class ChangeLedger:
         if source_identity is None:
             return ()
         target = _safe_workspace_path(self.workspace_root, rel_path)
-        prefix = f".{target.name}."
         matches: list[Path] = []
         try:
             siblings = tuple(target.parent.iterdir())
@@ -1225,8 +1833,7 @@ class ChangeLedger:
             return ()
         for candidate in siblings:
             if (
-                candidate.name.startswith(prefix)
-                and candidate.name.endswith(".displaced")
+                _is_copy_of(target.name, candidate.name, "displaced")
                 and self._path_identity(candidate) == source_identity
             ):
                 matches.append(candidate)
@@ -1236,9 +1843,12 @@ class ChangeLedger:
         """What ``_stage_file`` made beside ``rel_path`` for a restore that was cut off."""
 
         target = _safe_workspace_path(self.workspace_root, rel_path)
-        ours = re.compile(rf"\.{re.escape(target.name)}\.[a-z0-9_]{{8}}\.staged")
         try:
-            return tuple(path for path in target.parent.iterdir() if ours.fullmatch(path.name))
+            return tuple(
+                path
+                for path in target.parent.iterdir()
+                if _is_copy_of(target.name, path.name, "staged")
+            )
         except OSError:
             return ()
 
@@ -1411,10 +2021,76 @@ class ChangeLedger:
         checkpoint_id: str | None = None,
         turn_start: _TurnStart | None = None,
         require_every_path: bool = True,
+        left_out: Iterable[str] = (),
     ) -> Checkpoint:
         head = self._head_locked(db, session_id)
+        if head is None:
+            turn_start = None
+        tree_oid, staged = self._stage_locked(
+            session_id,
+            turn_start or head,
+            paths=paths,
+            require_every_path=require_every_path,
+            left_out=left_out,
+        )
+        return self._save_staged_locked(
+            db,
+            session_id=session_id,
+            head=head,
+            turn_start=turn_start,
+            tree_oid=tree_oid,
+            staged=staged,
+            turn_id=turn_id,
+            step_id=step_id,
+            kind=kind,
+            message=message,
+            reverts_id=reverts_id,
+            redoes_id=redoes_id,
+            checkpoint_id=checkpoint_id,
+        )
+
+    def _stage_locked(
+        self,
+        session_id: str,
+        base: Checkpoint | _TurnStart | None,
+        *,
+        paths: tuple[str, ...] | None,
+        require_every_path: bool,
+        left_out: Iterable[str] = (),
+    ) -> tuple[str, _StageResult]:
+        env = self._session_git_env(session_id)
+        base_oid, inherited = _saved_state(base)
+        self._read_tree(base_oid, env=env)
+        staged = self._stage_workspace(
+            env=env,
+            paths=paths,
+            inherited_non_revertible=inherited,
+            require_every_path=require_every_path,
+        )
+        if left_out:
+            omitted = tuple(sorted({*staged.omitted_paths, *left_out}))
+            staged = replace(staged, omitted_paths=omitted)
+        return self._write_tree(env=env), staged
+
+    def _save_staged_locked(
+        self,
+        db: sqlite3.Connection,
+        *,
+        session_id: str,
+        head: Checkpoint | None,
+        turn_start: _TurnStart | None,
+        tree_oid: str,
+        staged: _StageResult,
+        turn_id: str | None,
+        step_id: str | None,
+        kind: str,
+        message: str,
+        reverts_id: str | None = None,
+        redoes_id: str | None = None,
+        checkpoint_id: str | None = None,
+    ) -> Checkpoint:
         parent = head
-        if head is not None and turn_start is not None:
+        if turn_start is not None:
             parent = self._record_locked(
                 db,
                 session_id=session_id,
@@ -1426,16 +2102,6 @@ class ChangeLedger:
                 tree_oid=turn_start.tree_oid,
                 staged=turn_start.staged,
             )
-        parent_oid = parent.commit_oid if parent else None
-        env = self._session_git_env(session_id)
-        self._read_tree(parent_oid, env=env)
-        staged = self._stage_workspace(
-            env=env,
-            paths=paths,
-            parent_oid=parent_oid,
-            inherited_non_revertible=(parent.non_revertible_paths if parent is not None else ()),
-            require_every_path=require_every_path,
-        )
         result = self._record_locked(
             db,
             session_id=session_id,
@@ -1444,7 +2110,7 @@ class ChangeLedger:
             kind=kind,
             message=message,
             parent=parent,
-            tree_oid=self._write_tree(env=env),
+            tree_oid=tree_oid,
             staged=staged,
             reverts_id=reverts_id,
             redoes_id=redoes_id,
@@ -1471,6 +2137,8 @@ class ChangeLedger:
         # has the ledger's own write lock.
         with suppress(OSError):
             os.unlink(f"{env['GIT_INDEX_FILE']}.lock")
+        if commit_oid is None and not os.path.exists(env["GIT_INDEX_FILE"]):
+            return  # It starts empty.
         args = ["--reset", commit_oid] if commit_oid else ["--empty"]
         self._git(["read-tree", *args], env=env, check=True)
 
@@ -1571,7 +2239,6 @@ class ChangeLedger:
         *,
         env: dict[str, str],
         paths: tuple[str, ...] | None,
-        parent_oid: str | None,
         inherited_non_revertible: tuple[str, ...],
         require_every_path: bool = True,
     ) -> _StageResult:
@@ -1602,6 +2269,13 @@ class ChangeLedger:
         candidates = sorted(candidate_set)
         protected = set(inherited_non_revertible)
         omitted: set[str] = set(ignored_set)
+        # Git says nothing about a named file in a repository inside the project.
+        named_folders = {folder for path in paths or () for folder in _folders_above(path)}
+        omitted.update(
+            f"{folder}/"
+            for folder in named_folders
+            if os.path.lexists(self.workspace_root / folder / ".git")
+        )
         deleted: list[str] = []
         linked_folders: dict[str, bool] = {}
         junctions: dict[str, str | None] = {}
@@ -1669,15 +2343,20 @@ class ChangeLedger:
                 raise StaleWorkspaceError(
                     "Workspace files changed while the checkpoint was being captured; retry."
                 )
+            report_progress()
             total += size
             accepted.append(rel_path)
             expected_identities[rel_path] = identity
             if time.time_ns() - max(found.st_mtime_ns, found.st_ctime_ns) > _SETTLED_NS:
                 seen[rel_path] = _stat_fingerprint(found)
+        incomplete = False
         for batch in _batches(self._add_many(accepted, expected_identities, env=env)):
-            added = self._git(["add", "--", *batch], env=env, check=require_every_path)
+            added = self._git(["add", "--", *batch], env=env, check=False)
             if added.returncode == 0:
                 continue
+            if require_every_path:
+                incomplete = True  # Where a file went away meanwhile, that is what is said below.
+                break
             # One file that went away meanwhile fails the whole batch; only that one is left out.
             failed = [
                 path
@@ -1701,15 +2380,12 @@ class ChangeLedger:
             raise StaleWorkspaceError(
                 "Workspace files changed while the checkpoint was being captured; retry."
             )
+        if incomplete:
+            raise ChangeLedgerError("Checkpoint Git operation failed.")
         omitted.update(stale)
-        for path in omitted:
-            if (
-                not require_every_path
-                or path.endswith("/")
-                or parent_oid is None
-                or self._tree_identity(parent_oid, path) is None
-            ):
-                protected.add(path)
+        # The index was the base's tree when it was listed.
+        in_base = _with_folders(tracked) if require_every_path else set()
+        protected.update(path for path in omitted if path not in in_base)
         if len(omitted) > _MAX_OMITTED_PATHS or len(protected) > _MAX_OMITTED_PATHS:
             raise _TooMuchLeftOut(
                 "Checkpoint omission metadata exceeds the safe limit; refusing an incomplete snapshot."
@@ -1731,7 +2407,7 @@ class ChangeLedger:
         files: list[str] = []
         for path in paths:
             # A folder where Git knows a file: ``git add`` follows that, this command doesn't.
-            (left if identities[path] == ("040000", "directory") else files).append(path)
+            (left if identities[path] == _FOLDER else files).append(path)
         for batch in _batches(files, _BULK_FILES):
             added = self._git(
                 [
@@ -1743,7 +2419,6 @@ class ChangeLedger:
                 env=env,
                 input_bytes=b"".join(os.fsencode(path) + b"\0" for path in batch),
                 check=False,
-                timeout=max(self.git_timeout_seconds, _REFRESH_TIMEOUT_SECONDS),
             )
             # One file that can't be saved fails the group. A name Git takes for unsafe is only
             # reported.
@@ -1769,13 +2444,17 @@ class ChangeLedger:
         ignored: set[str] = set()
         for scope in [None] if paths is None else _batches(list(paths)):
             pathspec = [] if scope is None else ["--", *scope]
-            for names, options in (
-                (tracked, []),
-                (candidates, ["-co", "--exclude-standard"]),
-                (ignored, ["-o", "-i", "--exclude-standard", "--directory"]),
-            ):
-                raw = self._git(["ls-files", *options, "-z", *pathspec], env=env, check=True).stdout
-                names.update(_decode_git_path(part) for part in raw.split(b"\0") if part)
+            # "-t" puts a letter and a space before each path; "?" says it isn't saved.
+            listing = ["ls-files", "-t", "-co", "--exclude-standard", "-z", *pathspec]
+            for part in self._git(listing, env=env, check=True).stdout.split(b"\0"):
+                if part:
+                    path = _decode_git_path(part[2:])
+                    candidates.add(path)
+                    if not part.startswith(b"?"):
+                        tracked.add(path)
+            listing = ["ls-files", "-o", "-i", "--exclude-standard", "--directory", "-z", *pathspec]
+            raw = self._git(listing, env=env, check=True).stdout
+            ignored.update(_decode_git_path(part) for part in raw.split(b"\0") if part)
         return tracked, candidates, ignored
 
     def _changes_between(self, parent_oid: str | None, commit_oid: str) -> tuple[ChangeRecord, ...]:
@@ -2096,7 +2775,7 @@ class ChangeLedger:
                 return "unstable", "unstable"
             return "120000", self._blob_oid(data)
         if not path.is_file():
-            return "040000", "directory"
+            return _FOLDER
         try:
             with path.open("rb") as stream:
                 before = os.fstat(stream.fileno())
@@ -2114,6 +2793,22 @@ class ChangeLedger:
         env["GIT_INDEX_FILE"] = os.fspath(self.index_dir / f"{_session_key(session_id)}.index")
         return env
 
+    @contextmanager
+    def _private_index(self) -> Iterator[dict[str, str]]:
+        """The environment for an index that no other Git process uses.
+
+        Git locks an index with a file next to it. A Git process that is ended leaves that
+        file, or goes on writing after its engine has ended. With an index of its own, no
+        checkpoint can be stopped or changed by what an earlier one left.
+        """
+        folder = Path(tempfile.mkdtemp(prefix=f"{os.getpid()}-", dir=self.index_dir))
+        try:
+            env = build_git_process_env()
+            env["GIT_INDEX_FILE"] = os.fspath(folder / "index")
+            yield env
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
     def _git(
         self,
         args: list[str],
@@ -2121,10 +2816,24 @@ class ChangeLedger:
         env: dict[str, str] | None = None,
         input_bytes: bytes | None = None,
         check: bool,
-        timeout: float | None = None,
+        limit: PatientLimit | None = None,
+    ) -> subprocess.CompletedProcess[bytes]:
+        result = self._run_git(args, env=env, input_bytes=input_bytes, limit=limit)
+        report_progress()
+        if check and result.returncode != 0:
+            raise ChangeLedgerError("Checkpoint Git operation failed.")
+        return result
+
+    def _run_git(
+        self,
+        args: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        input_bytes: bytes | None = None,
+        limit: PatientLimit | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
         process_env = dict(env or build_git_process_env())
-        # A file name is a name, also when it holds characters Git reads as a pattern.
+        # A file's name is never a pattern, also when it holds brackets or a star.
         process_env["GIT_LITERAL_PATHSPECS"] = "1"
         command = [
             # Index and reference updates run hooks. A relative core.hooksPath in the
@@ -2132,7 +2841,8 @@ class ChangeLedger:
             *build_git_cmd(self.storage_dir, [], env=process_env),
             *(["-c", "core.longpaths=true"] if os.name == "nt" else []),
             "--git-dir=objects.git",
-            f"--work-tree={os.fspath(self.workspace_root)}",
+            # Git refuses to make a bare repository that is given a work tree.
+            *([] if args[0] == "init" else [f"--work-tree={os.fspath(self.workspace_root)}"]),
             "-c",
             "core.autocrlf=false",
             "-c",
@@ -2140,20 +2850,21 @@ class ChangeLedger:
             *args,
         ]
         try:
-            result = subprocess.run(
+            return run_patiently(
                 command,
-                cwd=self.storage_dir,
+                limit=limit or self.git_limit,
                 input=input_bytes,
-                capture_output=True,
-                timeout=timeout or self.git_timeout_seconds,
-                check=False,
+                cwd=self.storage_dir,
                 env=process_env,
             )
-        except (OSError, subprocess.TimeoutExpired):
-            raise ChangeLedgerError("Checkpoint storage is unavailable.") from None
-        if check and result.returncode != 0:
-            raise ChangeLedgerError("Checkpoint Git operation failed.")
-        return result
+        except subprocess.TimeoutExpired:
+            raise ChangeLedgerBusyError(
+                "Saving a restore point took too long. This computer may be busy."
+            ) from None
+        except OSError:
+            raise ChangeLedgerError(
+                "Checkpoint storage could not start Git. Install Git and check that it can run."
+            ) from None
 
     def _head_locked(self, db: sqlite3.Connection, session_id: str) -> Checkpoint | None:
         row = db.execute(
@@ -2282,8 +2993,8 @@ def _normalize_scope_paths(root: Path, paths: Iterable[object]) -> tuple[str, ..
     normalized_paths: set[str] = set()
     for raw in paths:
         value = str(raw or "").replace("\\", "/").strip()
-        if not value:
-            continue
+        if not value or "\0" in value:
+            continue  # No file can have a name with this sign.
         candidate_path = Path(value)
         if candidate_path.is_absolute():
             raise ChangeLedgerError("Checkpoint paths must be workspace-relative.")
@@ -2294,6 +3005,16 @@ def _normalize_scope_paths(root: Path, paths: Iterable[object]) -> tuple[str, ..
         _safe_workspace_path(root, normalized)
         normalized_paths.add(normalized)
     return tuple(sorted(normalized_paths))
+
+
+def _saved_state(base: Checkpoint | _TurnStart | None) -> tuple[str | None, tuple[str, ...]]:
+    """The commit or tree of a saved state, and what in it no checkpoint can restore."""
+
+    if base is None:
+        return None, ()
+    if isinstance(base, Checkpoint):
+        return base.commit_oid, base.non_revertible_paths
+    return base.tree_oid, base.staged.non_revertible_paths
 
 
 def _with_own_names(root: Path, paths: tuple[str, ...]) -> tuple[str, ...]:
@@ -2345,6 +3066,23 @@ def _record_paths(records: tuple[ChangeRecord, ...]) -> tuple[str, ...]:
         if record.previous_path:
             paths.add(record.previous_path)
     return tuple(sorted(paths))
+
+
+def _chosen_records(
+    records: tuple[ChangeRecord, ...], only: Iterable[str] | None
+) -> tuple[ChangeRecord, ...]:
+    if only is None:
+        return records
+    chosen = set(only)
+    found = tuple(record for record in records if record.path in chosen)
+    if not found or {record.path for record in found} != chosen:
+        raise ChangeLedgerError("Choose files that this checkpoint changed.")
+    return found
+
+
+def _folders_above(path: str) -> list[str]:
+    parts = path.split("/")
+    return ["/".join(parts[:end]) for end in range(1, len(parts))]
 
 
 def _batches(paths: list[str], size: int = _BATCH_FILES) -> list[list[str]]:
@@ -2413,9 +3151,17 @@ def _free_name(target: Path, purpose: str) -> Path:
     """An unused name beside ``target``. Nothing is made there: an end here leaves nothing."""
 
     while True:
-        path = target.with_name(f".{target.name}.{secrets.token_hex(4)}.{purpose}")
+        ending = f".{secrets.token_hex(4)}.{purpose}"
+        path = target.with_name(_private_name(target.name, ending))
         if not os.path.lexists(path):
             return path
+
+
+def _is_copy_of(name: str, candidate: str, purpose: str) -> bool:
+    """Whether ``candidate`` is a name that ``_free_name`` gives beside the file ``name``."""
+
+    ending = re.search(rf"\.[a-z0-9_]{{8}}\.{purpose}\Z", candidate)
+    return ending is not None and candidate == _private_name(name, ending.group())
 
 
 def _publish_entry_no_replace(source: Path, target: Path) -> bool:
@@ -2528,6 +3274,7 @@ def _remove_empty_parents(path: Path, *, stop: Path) -> None:
 
 __all__ = [
     "ChangeLedger",
+    "ChangeLedgerBusyError",
     "ChangeLedgerError",
     "ChangeRecord",
     "Checkpoint",

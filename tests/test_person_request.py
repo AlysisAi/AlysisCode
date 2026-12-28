@@ -24,6 +24,7 @@ from alysis_code.agent_loop import build_tools
 from alysis_code.bots.browser_tools import DEFINITIONS as BROWSER_DEFINITIONS
 from alysis_code.bots.browser_tools import NO_WEBSITE_APPROVAL_TOOLS
 from alysis_code.bots.desktop import DEFINITIONS as DESKTOP_DEFINITIONS
+from alysis_code.bots.owl_system import ROUTINE_QUIET
 from alysis_code.config import AppConfig
 from alysis_code.mcp.config import host_server_id
 from alysis_code.mcp.manager import McpToolBinding
@@ -56,6 +57,7 @@ from alysis_code.person_request import (
 from alysis_code.runtime_kind import RuntimeKind
 from alysis_code.session_store import SessionStore
 from alysis_code.surface import ApprovalDecision, ApprovalRequest, NoopSurface
+from alysis_code.tools.availability import is_tool_unavailable_result
 
 GRANT = OwnComputerGrant(frozenset({"computer"}), frozenset({("agents", "vm_exec")}))
 
@@ -331,8 +333,9 @@ def test_loading_a_host_action_never_grants_approval(tmp_path, monkeypatch, name
 @pytest.mark.parametrize(
     ("action", "check"), [("create", "review"), ("review", "review"), ("create", "preview")]
 )
+@pytest.mark.parametrize("named", [True, False])
 def test_host_schedule_is_reviewed_once_before_the_exact_change(
-    tmp_path, monkeypatch, mode, allow, action, check
+    tmp_path, monkeypatch, mode, allow, action, check, named
 ):
     from alysis_code.acp.mcp_servers import resolve_acp_mcp_servers
     from alysis_code.acp.owl_decisions import approval_card
@@ -366,6 +369,8 @@ def test_host_schedule_is_reviewed_once_before_the_exact_change(
             self.requests.append(request)
             return ApprovalDecision(allow=allow)
 
+    # What it runs on is clear from the schedule itself, also where the model doesn't name it.
+    sent = args if named else {key: value for key, value in args.items() if key != "when"}
     servers = resolve_acp_mcp_servers([{"name": "agents", "command": "fixture"}], http=False)
     monkeypatch.setattr(_Manager, "active_servers", servers)
     binding = _binding(Client(), server="agents", tool="trigger", stays_inside=False)
@@ -374,10 +379,10 @@ def test_host_schedule_is_reviewed_once_before_the_exact_change(
     tools = _tools(tmp_path, binding, mode=mode, surface=surface)
     with grant_scope(own_computer_grant({"owlHostActions": ["agents"]})):
         if allow:
-            tools[binding.tool_alias].run(args)
+            tools[binding.tool_alias].run(sent)
         else:
             with pytest.raises(AgentRuntimeError, match="not approved"):
-                tools[binding.tool_alias].run(args)
+                tools[binding.tool_alias].run(sent)
     assert log == [{**args, "action": check}] + ([{**args, "action": "create"}] if allow else [])
     (request,) = surface.requests
     assert request.metadata["always_ask_person"] is True
@@ -648,6 +653,30 @@ def test_mounted_owl_creation_keeps_its_approval_and_plain_details(tmp_path, mon
     with pytest.raises(AgentRuntimeError, match="credentials"):
         tools[binding.tool_alias].run({**args, "instructions": "password=example-private-value"})
     assert len(surface.requests) == 1 and client.calls == ["create_bot"]
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("trigger", {"action": "update", "trigger_id": "r1"}),
+        ("trigger", {"action": "create", "when": "webhook", "name": "Παραγγελίες"}),
+        ("create_bot", {"name": "Étoile"}),
+    ],
+)
+def test_a_task_with_a_key_in_it_is_refused_before_any_card(tmp_path, monkeypatch, tool, arguments):
+    """The card could only show it with a part left out."""
+    from alysis_code.acp.mcp_servers import resolve_acp_mcp_servers
+
+    servers = resolve_acp_mcp_servers([{"name": "agents", "command": "fixture"}], http=False)
+    monkeypatch.setattr(_Manager, "active_servers", servers)
+    client, surface = _Client(), _Surface(owl=True)
+    binding = _binding(client, server="agents", tool=tool, stays_inside=False)
+    run = _tools(tmp_path, binding, mode="review", surface=surface)[binding.tool_alias].run
+    with grant_scope(own_computer_grant({"owlHostActions": ["agents"]})):
+        with pytest.raises(AgentRuntimeError, match="credentials") as exc:
+            run({**arguments, "instructions": "Συνδέσου με password=example-private-value"})
+        assert exc.value.result_payload["dispatch_state"] == "not_dispatched"
+        assert not client.calls and not surface.requests
 
 
 @pytest.mark.parametrize(
@@ -1141,6 +1170,105 @@ def test_a_step_of_the_hosts_own_server_follows_the_approval_level_on_every_turn
             assert "always_ask_person" not in request.metadata
             assert "mandatory_explicit_approval" not in request.metadata
             assert "unverified_connector" not in request.metadata
+
+
+@pytest.mark.parametrize("mode", ["review", "auto", "fullaccess"])
+@pytest.mark.parametrize("tool", ["vm_exec", "use_tool"])
+def test_a_command_with_no_computer_to_run_on_is_told_so_without_a_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, tool: str
+) -> None:
+    # The host lists the tool on every turn and names it only on one that has the owl's computer.
+    command = {"command": "ls Έγγραφα"}
+    arguments = command if tool == "vm_exec" else {"name": "vm_exec", "arguments": command}
+    steps = {"agents": ["meeting_status"]}
+    for own, runs in (
+        (steps, False),
+        ({"computer": True, "agents": ["meeting_status", "vm_exec"]}, True),
+    ):
+        client, surface = _Client(), _Surface(owl=True)
+        binding = _host_tool(monkeypatch, client, tool)
+        tools = _tools(tmp_path, binding, mode=mode, surface=surface)
+        with grant_scope(every_turn_grant(own, ["agents", "data"])):
+            result = tools[binding.tool_alias].run(arguments)
+        assert surface.requests == []
+        assert client.calls == ([tool] if runs else [])
+        assert is_tool_unavailable_result(result) is not runs
+
+
+@pytest.mark.parametrize("mode", ["review", "auto", "fullaccess"])
+def test_an_owl_looks_at_the_places_it_can_work_on_without_a_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    client, surface = _Client(), _Surface(owl=True)
+    binding = _host_tool(monkeypatch, client, "select_computer")
+    tools = _tools(tmp_path, binding, mode=mode, surface=surface)
+    with grant_scope(HOST_SERVERS):
+        tools[binding.tool_alias].run({})
+    assert surface.requests == []
+    assert client.calls == ["select_computer"]
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        *({"surface": place} for place in ("vm", "cloud", "local", "auto", "", None, ["vm"])),
+        {"Surface": "local"},
+        {"surface ": "local"},
+        {"computer": "το δικό μου"},
+        {"arguments": {"surface": "local"}},
+    ],
+)
+def test_choosing_a_place_is_never_taken_for_a_look_at_the_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arguments: dict[str, Any]
+) -> None:
+    for tool, call in (
+        ("select_computer", arguments),
+        ("use_tool", {"name": "select_computer", "arguments": arguments}),
+        ("use_tool", {"name": "select_computer", **arguments}),
+        ("use_tool", {"name": "select_computer", "arguments": json.dumps(arguments)}),
+    ):
+        client, surface = _Client(), _Surface(owl=True)
+        binding = _host_tool(monkeypatch, client, tool)
+        tools = _tools(tmp_path, binding, mode="review", surface=surface)
+        with grant_scope(HOST_SERVERS):
+            assert owl_host_action(HOST_SERVERS, "agents", tool, call) is None
+            tools[binding.tool_alias].run(call)
+        assert len(surface.requests) == 1, call
+    # Another server's tool of that name is not the host's list.
+    assert owl_host_action(HOST_SERVERS, "my-tools", "select_computer", {}) is None
+
+
+@pytest.mark.parametrize("mode", ["review", "auto", "fullaccess"])
+@pytest.mark.parametrize("tool", ["trigger", "use_tool"])
+def test_a_routines_instruction_never_holds_the_quiet_run_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, tool: str
+) -> None:
+    said = "Διάβασε το απόθεμα και πες μου μόνο ό,τι τελειώνει."
+    for instructions, saved in ((f"{said} Αλλιώς {ROUTINE_QUIET}.", False), (said, True)):
+        routine = {"action": "update", "trigger_id": "r-1", "instructions": instructions}
+        arguments = routine if tool == "trigger" else {"name": "trigger", "arguments": routine}
+        client, surface = _Client(), _Surface(owl=True)
+        binding = _host_tool(monkeypatch, client, tool)
+        tools = _tools(tmp_path, binding, mode=mode, surface=surface)
+        with grant_scope(every_turn_grant(None, ["agents"])):
+            if saved:
+                tools[binding.tool_alias].run(arguments)
+            else:
+                with pytest.raises(AgentRuntimeError, match="Nothing was changed") as refused:
+                    tools[binding.tool_alias].run(arguments)
+                assert refused.value.result_payload == {"dispatch_state": "not_dispatched"}
+                assert surface.requests == []
+        assert client.calls == ([tool] if saved else [])
+
+
+def test_only_a_host_that_names_its_own_steps_says_that_an_owl_has_no_computer() -> None:
+    # A guest's turn, or a host that sends neither value, says nothing about the computer.
+    for grant in (HOST_SERVERS, every_turn_grant({"agents": ["meeting_status"]}), EVERY_TURN):
+        assert not grant.lacks_computer("agents", "vm_exec")
+    without = every_turn_grant({"agents": ["meeting_status"]}, ["agents"])
+    assert without.lacks_computer("agents", "vm_exec")
+    assert not without.lacks_computer("agents", "send_message")
+    assert not without.lacks_computer("my-tools", "vm_exec")
 
 
 @pytest.mark.parametrize("mode", ["review", "fullaccess"])

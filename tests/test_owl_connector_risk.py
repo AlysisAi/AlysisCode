@@ -1,5 +1,6 @@
 """Owl connector decisions bind the action once and project the same risk to the card."""
 
+import json
 from dataclasses import replace
 
 import pytest
@@ -241,6 +242,37 @@ def test_opaque_hub_reply_cannot_prove_completion(tmp_path, client, monkeypatch,
     assert len(calls) == len(surface.requests) == 1
 
 
+def test_a_card_that_opens_data_says_from_where():
+    metadata = {"mcp_server_id": "data", "mcp_tool_id": "data_load"}
+    for source, shown in (
+        ("https://example.org/τιμές.csv", "https://example.org/τιμές.csv"),
+        ("C:\\Users\\Ana\\ventas.xlsx", "C:\\Users\\Ana\\ventas.xlsx"),
+        (".alysis_files/1a505835ab374687/κρατήσεις.csv", "κρατήσεις.csv"),
+    ):
+        card = approval_card(
+            {"metadata": metadata}, {"rawInput": {"source": source, "name": "sales"}}
+        )
+        assert {"label": "Scope", "value": f"{shown} · sales"} in card["details"]
+    hidden = approval_card(
+        {"metadata": metadata},
+        {"rawInput": {"source": "postgres://ana:s3cretPassw0rd@db.example.org/shop"}},
+    )
+    assert "s3cretPassw0rd" not in json.dumps(hidden)
+
+
+def test_a_card_never_names_a_bare_number():
+    metadata = {"mcp_server_id": "data", "mcp_tool_id": "data_sql"}
+    card = approval_card({"metadata": metadata}, {"rawInput": {"sql": "SELECT 1", "limit": 20}})
+    assert card["title"] == "Data sql?"
+    assert [item["label"] for item in card["details"]] == ["Action"]
+    # The number stays readable with its name, in the whole request.
+    assert '"limit": 20' in card["raw"]["request"]
+    named = approval_card(
+        {"metadata": metadata}, {"rawInput": {"name": "Κρατήσεις", "limit": 20, "count": 3}}
+    )
+    assert named["title"] == "Data sql (Κρατήσεις)?"
+
+
 @pytest.mark.parametrize("kind", ["fs_write", "fs_edit"])
 def test_local_file_review_shows_one_exact_target_and_keeps_the_request(kind):
     path = "notes/plan.md"
@@ -294,3 +326,32 @@ def test_an_action_that_cant_be_undone_is_not_called_a_deletion():
     assert "delete" not in archive["action"].casefold()
     unnamed = approval_card({"metadata": {"destructive": True}}, {"rawInput": {}})
     assert unnamed["title"] == "Allow an action that can't be undone?"
+
+
+@pytest.mark.parametrize(
+    "tool, words",
+    [
+        ("publish_page", "Publish page"),
+        ("manageRoom", "Manage room"),
+        ("ενημέρωση_λίστας", "Ενημέρωση λίστας"),
+        ("更新-列表", "更新 列表"),
+    ],
+)
+def test_a_tool_without_a_title_is_named_by_its_own_name(tool, words):
+    metadata = {"mcp_server_id": "agents", "mcp_tool_id": tool, "host_mcp_tool": tool}
+    card = approval_card({"metadata": metadata}, {"rawInput": {"title": "Μενού"}})
+    assert card["title"] == f"{words}?"
+    assert {"label": "Action", "value": words} in card["details"]
+
+
+@pytest.mark.parametrize(
+    "asked, shown",
+    [
+        ({"command": "make check", "preview": "checks", "reason": "needs a look"}, "make check"),
+        ({"preview": "Κοινή χρήση στο δίκτυο", "reason": "needs a look"}, "Κοινή χρήση στο δίκτυο"),
+        ({"reason": "Shares this folder"}, "Shares this folder"),
+    ],
+)
+def test_no_card_asks_without_saying_what_about(asked, shown):
+    card = approval_card({"approval_kind": "something_new", **asked}, {})
+    assert shown in [item["value"] for item in card["details"]]

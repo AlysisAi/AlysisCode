@@ -39,6 +39,7 @@ _BILLING_MESSAGE = re.compile(
     r"\b(?:insufficient (?:account |credit )?(?:balance|credits?|funds)"
     r"|(?:credit |account )?balance is (?:too low|insufficient)"
     r"|out of credits|not enough credits|no (?:remaining credits|credits (?:left|remaining))|payment required"
+    r"|(?:doesn['’]t|does not|don['’]t|do not) have any credits"
     r"|no (?:active (?:subscription|plan)|resource package)"
     r"|(?:subscription|plan) (?:has expired|is (?:expired|inactive))"
     r"|(?:subscription|plan) does not (?:yet )?include access to"
@@ -68,6 +69,9 @@ def provider_error_detail(data: Any) -> Mapping[str, Any]:
     """Read only the error envelope (or a plain-text rejection), never other payload fields."""
     if isinstance(data, str):
         return {"message": data}
+    # Google's OpenAI-compatible API puts the envelope into a list of one.
+    if isinstance(data, list) and len(data) == 1:
+        data = data[0]
     if not isinstance(data, Mapping):
         return {}
     nested = data.get("error")
@@ -75,6 +79,8 @@ def provider_error_detail(data: Any) -> Mapping[str, Any]:
         return nested
     if isinstance(nested, str) and not data.get("message"):
         return {**data, "message": nested}
+    if isinstance(data.get("detail"), str) and not data.get("message"):
+        return {**data, "message": data["detail"]}
     return data
 
 

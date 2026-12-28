@@ -9,7 +9,7 @@ import pytest
 
 from alysis_code.llm import openai_compat as compat
 from alysis_code.llm.provider_limits import ProviderRetrySettings
-from alysis_code.llm.types import LLMError
+from alysis_code.llm.types import LLMError, LLMMalformedReplyError
 from alysis_code.provider_telemetry import (
     ProviderCallTelemetryRecorder,
     last_provider_call_summary,
@@ -42,7 +42,7 @@ def _summary():
 
 
 @pytest.mark.parametrize("bad_event", [b"data: not-json\n\n", b"data: []\n\n"])
-def test_malformed_complete_event_cannot_be_accepted_or_retried(bad_event):
+def test_malformed_event_is_never_accepted_and_asked_for_again(bad_event):
     calls = []
 
     def handler(request):
@@ -51,11 +51,21 @@ def test_malformed_complete_event_cannot_be_accepted_or_retried(bad_event):
 
     with pytest.raises(LLMError, match="malformed JSON"):
         _chat(_client(handler))
-    assert len(calls) == 1
+    # This client asks once more; the damaged answers' own usage stays unknown.
+    assert len(calls) == 2
     summary = _summary()
     assert summary["status_category"] == "invalid_response"
     assert summary["attempts"][0]["terminal_reason"] == "malformed_event"
     assert summary["usage"]["total_tokens"] is None
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
+@pytest.mark.parametrize("rest", [b"", b'data: {"choices":[{"delta":{"content":"late"}}]}'])
+def test_a_damaged_event_ends_the_attempt_where_the_event_ends(newline, rest):
+    body = b'data: {"id":"c","choi' + newline * 2 + (rest + newline * 2 if rest else b"")
+    with pytest.raises(LLMMalformedReplyError):
+        _chat(_client(lambda _: httpx.Response(200, content=body)))
+    assert _summary()["attempts"][0]["terminal_reason"] == "malformed_event"
 
 
 def test_multiline_and_legacy_events_keep_unicode_and_tool_arguments():

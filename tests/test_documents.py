@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from alysis_code.documents import pdf_capability_status
-from alysis_code.documents.__main__ import run
+from alysis_code.documents.__main__ import _make_pdf, run
 
 
 def create(root, text, **kwargs):
@@ -76,8 +76,30 @@ def test_create_renders_all_pages_and_preserves_multilingual_content(tmp_path, m
         "Channel 54",
     ]:
         assert phrase in content
-    assert (tmp_path / "draft.md").read_text() == text
+    assert (tmp_path / "draft.md").read_text(encoding="utf-8") == text
     assert not list(tmp_path.glob(".alysis-pdf-*"))
+
+
+def test_a_long_table_starts_below_its_heading_and_a_short_one_stays_whole(tmp_path):
+    pypdfium2 = pytest.importorskip("pypdfium2")
+
+    def pages(rows):
+        body = "\n\n".join(["Κείμενο"] * 24)
+        table = "| Πόλη | Ποσό |\n|---|--:|\n" + "".join(
+            f"| Πόλη{n} | {n} |\n" for n in range(rows)
+        )
+        name = f"rows-{rows}"
+        output = tmp_path / f"{name}.pdf"
+        _make_pdf(f"{body}\n\n## Κατάλογος\n\n{table}", output, name)
+        with closing(pypdfium2.PdfDocument(output)) as pdf:
+            return [page.get_textpage().get_text_range() for page in pdf]
+
+    first, second, *_ = pages(60)
+    assert "Κατάλογος" in first and "Πόλη1" in first and "Πόλη59" not in first
+    assert "Ποσό" in second
+    first, second = pages(7)
+    assert "Κατάλογος" not in first
+    assert "Κατάλογος" in second and "Πόλη0" in second and "Πόλη6" in second
 
 
 @pytest.mark.parametrize(
@@ -88,7 +110,7 @@ def test_create_renders_all_pages_and_preserves_multilingual_content(tmp_path, m
         ("# 𠮷", "Unsupported font glyphs: U\\+20BB7"),
         ("![image](https://example.com/image.png)", "Unsupported Markdown"),
         ("[unsafe](relative-file)", "links must use"),
-        ("العربية", "complex-script shaping"),
+        ("العربية", "complex-script shaping.*Word document.*\\.docx"),
     ],
 )
 def test_invalid_sources_publish_no_pdf_or_previews(tmp_path, text, reason):
@@ -97,6 +119,67 @@ def test_invalid_sources_publish_no_pdf_or_previews(tmp_path, text, reason):
     assert not (tmp_path / "outputs/report.pdf").exists()
     assert not (tmp_path / "scratch/review").exists()
     assert not list(tmp_path.glob(".alysis-pdf-*"))
+
+
+def test_a_checklists_boxes_and_marks_are_drawn(tmp_path):
+    create(
+        tmp_path,
+        "# Λίστα ⭐\n\n☐ Σκηνή\n\n☑ **Νερό ✓**\n\n☒ *Μαχαίρι ✗*\n\n"
+        "| 项目 | OK |\n|---|---|\n| 地图 | ✅ |\n| 水 | ❌️ |\n",
+    )
+    content = " ".join(extracted(tmp_path / "outputs/report.pdf").split())
+    # Signs no font here has come out as the closest one a font has.
+    for shown in ("Λίστα ★", "□ Σκηνή", "✔ Νερό ✓", "✘ Μαχαίρι ✗", "✔", "✘"):
+        assert shown in content
+
+
+@pytest.mark.parametrize("lines", [3, 60], ids=["one-page", "two-pages"])
+def test_only_a_file_of_several_pages_has_page_numbers(tmp_path, lines):
+    import pypdfium2 as pdfium
+
+    create(tmp_path, "# Πρόσκληση\n\n" + "Έλα στον κήπο μας.\n\n" * lines)
+    with pdfium.PdfDocument(tmp_path / "outputs/report.pdf") as pdf:
+        feet = [page.get_textpage().get_text_bounded(top=45).strip() for page in pdf]
+        assert "Πρόσκληση" in pdf[0].get_textpage().get_text_range()
+    assert feet == ([""] if lines == 3 else [str(n) for n in range(1, len(feet) + 1)])
+
+
+def test_lines_written_one_under_the_other_stay_that_way(tmp_path):
+    long = "Θερμικά εσώρουχα για δύο μεγάλες μέρες στην πίστα και ένα κρύο βράδυ"
+    create(
+        tmp_path,
+        "Μαρία Παπαδοπούλου\nΛεωφ. Κηφισίας 12\n**Αθήνα** 115 26\n\n"
+        f"⬜ Κράνος\n⬜ {long}\n⬜ Σκούφος\n\n"
+        "- [ ] Skihelm\n- [x] Skibrille\n\n1. [ ] Eins\n\n第一行\n第二行\n",
+    )
+    lines = [line.strip() for line in extracted(tmp_path / "outputs/report.pdf").splitlines()]
+    for line in (
+        "Μαρία Παπαδοπούλου",
+        "Λεωφ. Κηφισίας 12",
+        "Αθήνα 115 26",
+        "□ Κράνος",
+        f"□ {long}",
+        "□ Σκούφος",
+        "□ Skihelm",
+        "✔ Skibrille",
+        "第一行",
+        "第二行",
+    ):
+        assert line in lines
+    assert "•" not in "".join(lines)
+
+
+def test_text_wrapped_at_a_width_is_one_paragraph(tmp_path):
+    create(
+        tmp_path,
+        "This text was wrapped by a tool at a fixed width of seventy-two columns, so\n"
+        "its lines are joined again into one paragraph, the way that Markdown says it\n"
+        "should be.\n",
+    )
+    content = extracted(tmp_path / "outputs/report.pdf")
+    assert "columns, so its lines are joined" in content.replace("\r\n", " ")
+    first = content.splitlines()[0]
+    assert not first.endswith("columns, so")
 
 
 def test_raw_html_is_literal_and_never_fetches_external_assets(tmp_path):

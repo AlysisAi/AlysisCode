@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from alysis_code.tools import fs as fs_mod
+from alysis_code import bounded_capture
 from alysis_code.tools.fs import FsError, fs_list, fs_read
 
 
@@ -70,6 +70,8 @@ def test_fs_read_range_returns_requested_range_with_line_numbers(tmp_path: Path)
         "total_lines": None,
         "content": "2: beta\n3: gamma\n",
         "truncated": False,
+        "rest_of_file": "The file goes on after line 3; what follows is not in this result. "
+        "The whole file has 23 bytes.",
     }
 
 
@@ -123,6 +125,19 @@ def test_fs_read_range_rejects_start_line_beyond_eof(tmp_path: Path) -> None:
         fs_read(root=tmp_path, path="demo.txt", start_line=5)
 
 
+@pytest.mark.parametrize(
+    "asked", [{"include_line_numbers": True}, {"start_line": 1, "end_line": 9}]
+)
+def test_fs_read_range_of_an_empty_file_is_empty_not_an_error(tmp_path: Path, asked) -> None:
+    (tmp_path / "κενό.py").touch()
+
+    result = fs_read(root=tmp_path, path="κενό.py", **asked)
+
+    assert (result["content"], result["total_lines"], result["truncated"]) == ("", 0, False)
+    with pytest.raises(FsError, match="beyond end of file"):
+        fs_read(root=tmp_path, path="κενό.py", start_line=2)
+
+
 def test_fs_read_range_marks_truncated_when_max_lines_caps_output(tmp_path: Path) -> None:
     path = tmp_path / "demo.txt"
     path.write_text("one\ntwo\nthree\nfour\nfive\n", encoding="utf-8", newline="\n")
@@ -138,6 +153,8 @@ def test_fs_read_range_marks_truncated_when_max_lines_caps_output(tmp_path: Path
         "truncated": True,
         "returned_range": {"start_line": 2, "end_line": 3},
         "next_range": {"start_line": 4, "end_line": 5},
+        "rest_of_file": "The file goes on after line 3; what follows is not in this result. "
+        "The whole file has 24 bytes.",
     }
 
 
@@ -215,7 +232,7 @@ def test_fs_list_plain_dir_does_not_probe_git(tmp_path: Path, monkeypatch) -> No
     def fail_git_probe(*_args, **_kwargs) -> subprocess.CompletedProcess[str]:
         raise KeyboardInterrupt("plain directory should not probe git")
 
-    monkeypatch.setattr(fs_mod.subprocess, "run", fail_git_probe)
+    monkeypatch.setattr(bounded_capture, "ask_git", fail_git_probe)
 
     result = fs_list(root=tmp_path, globs=["*"], max_results=10)
 

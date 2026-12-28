@@ -204,3 +204,21 @@ class _Reader:
             return data
         text = data.decode(stream.encoding, stream.errors or "strict")
         return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def start_and_end(text: str, *, max_chars: int) -> tuple[str, bool]:
+    """The start and the end of what a command printed, and whether anything is left out.
+
+    What went wrong stands at the end, for example under a traceback. A model shown only the
+    start read the stored output with one more request before it could correct anything.
+    """
+    if len(text) <= max_chars:
+        return (text, False)
+    start = text[: max_chars // 3]
+    end = text[len(text) - (max_chars - len(start)) :]
+    # Whole lines, unless a single line is longer than the part.
+    start = start[: start.rfind("\n") + 1] or start
+    end = end[end.find("\n") + 1 :] or end
+    left_out = len(text) - len(start) - len(end)
+    separator = "" if start.endswith("\n") else "\n"
+    return (f"{start}{separator}...({left_out} characters left out)...\n{end}", True)

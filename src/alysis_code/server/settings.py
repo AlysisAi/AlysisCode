@@ -7,7 +7,6 @@ from pathlib import Path
 from ..branding import canonical_server_data_dir, env_get
 from ..config import ConfigError
 
-_LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost"}
 _WORKER_BACKENDS = {"bwrap"}
 _SANDBOX_MODES = {"off", "warn", "strict"}
 _NETWORK_MODES = {"off", "on"}
@@ -84,30 +83,6 @@ class ServerSettings:
     default_base_url: str | None
     allow_client_model: bool
     allow_client_base_url: bool
-
-    @property
-    def allow_unauthenticated_localhost_only(self) -> bool:
-        return self.token is None
-
-    @property
-    def host_is_local(self) -> bool:
-        return self.host.strip().lower() in _LOCAL_HOSTS
-
-    @property
-    def server_model(self) -> str | None:
-        return self.default_model
-
-    @property
-    def server_base_url(self) -> str | None:
-        return self.default_base_url
-
-    @property
-    def allow_client_model_override(self) -> bool:
-        return self.allow_client_model
-
-    @property
-    def allow_client_base_url_override(self) -> bool:
-        return self.allow_client_base_url
 
 
 def resolve_server_settings(

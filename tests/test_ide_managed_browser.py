@@ -2416,6 +2416,35 @@ def test_close_page_preserves_dialogs_and_checks_ownership_generation_and_busy(t
         service.close_all()
 
 
+def test_a_page_whose_script_never_ends_can_still_be_closed(tmp_path):
+    service, executable, _, _, factory = make_service(tmp_path)
+    transport = factory.transport
+    original = transport.call
+    pages = [
+        dict(targetId=p, type="page", url="https://example.org/") for p in ("target-1", "popup")
+    ]
+    transport.guarded_page_sessions = lambda **k: {"popup": "popup-session"}
+
+    def call(method, *args, **kwargs):
+        if method == "Target.getTargets":
+            return {"targetInfos": list(pages)}
+        if method == "Page.enable" and kwargs.get("session_id") == "popup-session":
+            raise BrowserTimeoutError("The browser page did not answer in time.")
+        if method == "Page.close":
+            pages.pop()
+        return original(method, *args, **kwargs)
+
+    session = service.start("owner", executable_path=executable)
+    transport.call = call
+    try:
+        assert service.close_page("owner", session.session_id, "popup", expected_generation=0) == {
+            "closed": True,
+            "reason": "closed",
+        }
+    finally:
+        service.close_all()
+
+
 class CookieTransport(FakeTransport):
     """A browser holding cookies of two sites, with their values."""
 

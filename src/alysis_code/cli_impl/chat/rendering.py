@@ -243,8 +243,8 @@ def _print_chat_context(*, console: Console, session: Any) -> None:
 
     if effective_input_budget is not None and total_request_tokens > effective_input_budget:
         console.print(
-            "[yellow]Request estimate exceeds effective input budget.[/yellow] "
-            "Run /compact to reduce context."
+            "[yellow]The next request is probably too long for this model.[/yellow] "
+            "Run /compact to shorten the conversation."
         )
 
     sanitized_messages = _sanitize_messages_for_estimation(messages)

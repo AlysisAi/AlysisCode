@@ -315,10 +315,9 @@ def test_batch_outcomes_and_metadata_remain_per_command(python_repo: Path) -> No
     assert all(item["tool_name"] == "verify_run" for item in evidence)
     assert all(Path(item["cwd"]).resolve() == python_repo.resolve() for item in evidence)
     assert evidence[0]["executed_test_count"] == 1
-    # The production payload bounds stdout to 400 characters. The failure's
-    # final pytest summary is beyond that preview, so its count is unknown.
-    assert result["command_results"][1]["output_truncated"] is True
-    assert evidence[1]["executed_test_count"] is None
+    # What a failed command printed is shown with its end, where pytest counts.
+    assert result["command_results"][1]["output_truncated"] is False
+    assert evidence[1]["executed_test_count"] == 1
     assert all(item["result_id"] for item in evidence)
     assert len({item["result_id"] for item in evidence}) == 2
 

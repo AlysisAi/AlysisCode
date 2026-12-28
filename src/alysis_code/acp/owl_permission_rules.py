@@ -61,9 +61,11 @@ class PermissionRules:
         ``covered`` says whether one of their own-word rules may be about a step that shows no card
         by itself; without it, every such step asks.
         """
-        if request.kind == "image_generate" and self.ask_rules:
-            return covered is None or covered(request)
         metadata = request.metadata if isinstance(request.metadata, dict) else {}
+        # An owl's new picture or document asks nothing by itself (guard_write).
+        makes_new = request.kind == "image_generate" or metadata.get("new_document") is True
+        if makes_new and self.ask_rules:
+            return covered is None or covered(request)
         server = metadata.get("mcp_server_id")
         tool = metadata.get(
             "mcp_called_tool" if metadata.get("mcp_call_through") is True else "mcp_tool_id"

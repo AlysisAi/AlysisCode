@@ -16,6 +16,7 @@ from alysis_code.compaction.tool_output_offload import ToolOutputOffloader
 from alysis_code.config import AppConfig
 from alysis_code.ide.artifacts import ArtifactRoot, ArtifactStore
 from alysis_code.llm.types import LLMResponse, ToolCall
+from alysis_code.plan_limits import bind_plan_limits
 from alysis_code.session_artifacts import SessionArtifactLayout
 from alysis_code.session_store import read_session_events
 from alysis_code.surface import ApprovalDecision, NoopSurface
@@ -519,7 +520,7 @@ def test_artifact_read_stays_complete_during_the_turn_and_is_reopenable_later(
         "large-source.txt",
     )
     artifact_path.parent.mkdir(parents=True, exist_ok=True)
-    original = "artifact-page:" + "x" * 8_000
+    original = "σελίδα-文書:" + "x" * 8_000
     artifact_path.write_text("  " + original, encoding="utf-8")
     client = _ArtifactReaderClient(
         locator=session.store.session_artifact_layout.locator_for_path(artifact_path)
@@ -556,8 +557,12 @@ def test_artifact_read_stays_complete_during_the_turn_and_is_reopenable_later(
     assert read_result["bytes_returned"] == len(original.encode("utf-8"))
     assert read_result["has_more"] is False
     assert "offloaded" not in read_result
-    assert page_reference["content_preview"] == original[:2_000]
-    assert "content" not in page_reference
+    # Nothing of the page stands there as if it were all that came back: the model read it whole.
+    assert original[:20] not in later_tool_message["content"]
+    assert "truncated" not in page_reference
+    assert next(iter(page_reference)) == "note"
+    assert f"read all {read_result['bytes_returned']} bytes" in page_reference["note"]
+    assert "goes on after this range" not in page_reference["note"]
     assert page_reference["artifact_read"] == {
         "locator": read_result["locator"],
         "offset": read_result["offset"],
@@ -587,6 +592,31 @@ def test_artifact_read_stays_complete_during_the_turn_and_is_reopenable_later(
         and (event.get("payload") or {}).get("tool") == "session_artifact_read"
     ]
     assert reader_offloads == []
+
+
+def test_a_page_read_in_part_says_where_the_content_goes_on(tmp_path: Path) -> None:
+    layout = SessionArtifactLayout(filesystem_root=tmp_path / "session-store")
+    saved = layout.artifact_fs_path("tool_outputs", "κείμενο.txt")
+    saved.parent.mkdir(parents=True)
+    saved.write_text("δοκιμή " * 2_000, encoding="utf-8")
+    page = session_artifact_read(
+        artifact_layout=layout, locator=layout.locator_for_path(saved), max_bytes=9_000
+    )
+    offloader = ToolOutputOffloader(
+        artifact_layout=layout, workspace_root=tmp_path, threshold_chars=50, preview_chars=10
+    )
+    question = {"role": "user", "content": "Συνέχισε."}
+    call = {"id": "read", "function": {"name": "session_artifact_read", "arguments": "{}"}}
+    shown = {"role": "tool", "tool_call_id": "read", "content": json.dumps(page)}
+
+    _, later, _ = offloader.project_completed_artifact_reads(
+        [{"role": "assistant", "tool_calls": [call]}, shown, question],
+        current_user_message=question,
+    )
+
+    reference = json.loads(later["content"])
+    assert "content" not in reference and "δοκιμή" not in later["content"]
+    assert f"from offset {page['next_offset']}." in reference["note"]
 
 
 def test_offloaded_truncated_read_keeps_continuation_and_artifact_reference(
@@ -1252,3 +1282,304 @@ def test_a_shortened_shell_result_says_how_its_errors_begin_and_end() -> None:
     trace = "Traceback (most recent call last):\n  File x\nValueError: 値がありません"
     summary = _summary_shell_run({"exit_code": 1, "stdout": "", "stderr": trace})
     assert "Traceback" in summary and "ValueError: 値がありません" in summary
+
+
+def test_a_long_document_read_keeps_what_says_how_to_go_on(tmp_path: Path) -> None:
+    offloader = ToolOutputOffloader(
+        workspace_root=tmp_path,
+        artifact_layout=SessionArtifactLayout(filesystem_root=tmp_path / "session"),
+        threshold_chars=6_000,
+        preview_chars=2_000,
+    )
+    result = {
+        "page_count": 40,
+        "pages": [{"page": page, "content": "κείμενο " * 60} for page in range(1, 41)],
+        "next_pages": "41-90",
+        "look_at": list(range(1, 41)),
+        "note": "look_at names the pages to look at with asset_view.",
+    }
+    content = json.dumps(result, ensure_ascii=False)
+    kept = offloader.maybe_offload(
+        tool_name="document_operation",
+        tool_call_id="call",
+        step=1,
+        result=result,
+        content_json=content,
+    )
+    seen = json.loads(kept.content_for_message)
+    assert kept.offloaded and len(kept.content_for_message) < len(content) / 3
+    assert {key: seen[key] for key in result if key != "pages"} == {
+        key: value for key, value in result.items() if key != "pages"
+    }
+    assert "pages" not in seen
+
+
+def _contract(script: str, characters: int) -> dict[str, object]:
+    line = {
+        "de": "§ 52 Bei einer Kündigung fällt eine Gebühr von 80 % der Miete an.\n",
+        "el": "Άρθρο 52 Σε περίπτωση ακύρωσης οφείλεται το 80 % του μισθώματος.\n",
+        "zh": "第五十二条 取消预订须支付租金的百分之八十。\n",
+    }[script]
+    return {"status": "read", "format": "Word document", "text": line * (characters // len(line))}
+
+
+def _offload_documents(tmp_path: Path, *, room: int, results: list[dict[str, object]]):
+    offloader = ToolOutputOffloader(
+        artifact_layout=SessionArtifactLayout(filesystem_root=tmp_path / "session"),
+        workspace_root=tmp_path,
+        threshold_chars=6000,
+        preview_chars=2000,
+        document_room=lambda: room,
+    )
+
+    def shown(step: int, number: int, result: dict[str, object]):
+        content = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+        return offloader.maybe_offload(
+            tool_name="document_operation",
+            tool_call_id=f"call-{step}-{number}",
+            step=step,
+            result=result,
+            content_json=content,
+        )
+
+    offloader.start_round()
+    first = [shown(1, number, result) for number, result in enumerate(results)]
+    offloader.start_round()
+    return first, shown(1, 99, results[-1])
+
+
+@pytest.mark.parametrize("script", ["de", "el", "zh"])
+def test_a_document_reaches_the_model_whole(tmp_path: Path, script: str) -> None:
+    contract = _contract(script, 30_000)
+    (shown,), _again = _offload_documents(tmp_path, room=125_000, results=[contract])
+    assert shown.offloaded is False
+    assert json.loads(shown.content_for_message) == contract
+
+
+@pytest.mark.parametrize(("characters", "stored"), [(9_000, False), (90_000, True)])
+def test_a_check_is_shown_as_it_shortened_itself(
+    tmp_path: Path, characters: int, stored: bool
+) -> None:
+    offloader = ToolOutputOffloader(
+        artifact_layout=SessionArtifactLayout(filesystem_root=tmp_path / "session"),
+        workspace_root=tmp_path,
+        threshold_chars=6000,
+        preview_chars=2000,
+        document_room=lambda: 125_000,
+    )
+    result = {"status": "failed", "summary": "Σφάλμα " * (characters // 7)}
+    content = json.dumps(result, ensure_ascii=False)
+    shown = offloader.maybe_offload(
+        tool_name="verify_run", tool_call_id="c", step=1, result=result, content_json=content
+    )
+    assert shown.offloaded is stored
+    assert stored or shown.content_for_message == content
+
+
+@pytest.mark.parametrize("word", ["error: missing ;", "σφάλμα: λείπει ;", "エラー"])
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+@pytest.mark.parametrize("exit_code", [0, 2])
+def test_a_long_command_output_is_shown_with_its_end(
+    tmp_path: Path, word: str, stream: str, exit_code: int
+) -> None:
+    offloader = ToolOutputOffloader(
+        artifact_layout=SessionArtifactLayout(filesystem_root=tmp_path / "session"),
+        workspace_root=tmp_path,
+        threshold_chars=6000,
+        preview_chars=2000,
+    )
+    printed = "first line\n" + "compiling a module\n" * 900 + word + "\n"
+    result = {"exit_code": exit_code, "stdout": "", "stderr": "", stream: printed}
+    content = json.dumps(result, ensure_ascii=False)
+    stub = json.loads(
+        offloader.maybe_offload(
+            tool_name="shell_run", tool_call_id="c", step=1, result=result, content_json=content
+        ).content_for_message
+    )
+    preview = json.loads(stub["preview"])
+    assert preview[stream].startswith("first line\n")
+    assert preview[stream].endswith(word + "\n")
+    assert preview["exit_code"] == exit_code
+    assert stub["content_truncated"] is True and stub["artifact_saved"] is True
+    assert len(stub["preview"]) < 5000
+
+
+def test_documents_read_together_share_the_room_and_the_next_round_has_it_again(
+    tmp_path: Path,
+) -> None:
+    contract = _contract("el", 20_000)
+    shown, again = _offload_documents(tmp_path, room=60_000, results=[contract, contract])
+    assert [one.offloaded for one in shown] == [False, True]
+    assert again.offloaded is False
+
+
+def test_what_a_change_to_a_document_reports_is_still_shortened(tmp_path: Path) -> None:
+    edited = {**_contract("de", 30_000), "status": "edited"}
+    (shown,), _again = _offload_documents(tmp_path, room=125_000, results=[edited])
+    assert shown.offloaded is True
+
+
+def test_a_chat_gives_documents_a_share_of_its_models_window(tmp_path: Path) -> None:
+    cfg = AppConfig(model="gpt-5-nano")
+    session = create_session(
+        cfg=cfg,
+        root=tmp_path,
+        mode="readonly",
+        yes=False,
+        max_steps=1,
+        no_log=False,
+        api_key_override="test-key",
+        enable_compaction=False,
+        enable_tool_output_offload=True,
+        enable_conversation_summarization=False,
+    )
+    try:
+        contract = _contract("el", 40_000)
+        shown = session.tool_output_offloader.maybe_offload(
+            tool_name="document_operation",
+            tool_call_id="call-1",
+            step=1,
+            result=contract,
+            content_json=json.dumps(contract, ensure_ascii=False),
+        )
+        assert json.loads(shown.content_for_message) == contract
+    finally:
+        session.close()
+
+
+def test_the_latest_saved_pages_stay_in_the_history_while_there_is_room(tmp_path: Path) -> None:
+    layout = SessionArtifactLayout(filesystem_root=tmp_path / "session")
+    pages, history = [], []
+    for number in range(3):
+        saved = layout.artifact_fs_path("tool_outputs", f"page{number}.txt")
+        saved.parent.mkdir(parents=True, exist_ok=True)
+        saved.write_text(f"Σελίδα {number}: " + "τιμή " * 2_000, encoding="utf-8")
+        page = session_artifact_read(
+            artifact_layout=layout, locator=layout.locator_for_path(saved), max_bytes=40_000
+        )
+        pages.append(json.dumps(page, ensure_ascii=False))
+        call = {"id": f"read-{number}", "function": {"name": "session_artifact_read"}}
+        history += [
+            {"role": "assistant", "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": f"read-{number}", "content": pages[-1]},
+        ]
+    question = {"role": "user", "content": "Τι έγραφε;"}
+
+    def seen(room: int) -> list[bool]:
+        offloader = ToolOutputOffloader(
+            artifact_layout=layout,
+            workspace_root=tmp_path,
+            threshold_chars=6000,
+            preview_chars=2000,
+            document_room=lambda: room,
+        )
+        shown = offloader.project_completed_artifact_reads(
+            [*history, question], current_user_message=question
+        )
+        return [
+            message["content"] == page for message, page in zip(shown[1::2], pages, strict=False)
+        ]
+
+    size = len(pages[0].encode("utf-8"))
+    assert seen(3 * size + 10) == [True, True, True]
+    assert seen(2 * size + 10) == [False, True, True]
+    assert seen(0) == [False, False, False]
+
+
+def test_the_accounts_limit_holds_for_documents_and_saved_pages(tmp_path: Path) -> None:
+    model = "claude-haiku-5-5"
+    line = "Άρθρο 52 Σε περίπτωση ακύρωσης οφείλεται το 80 % του μισθώματος.\n"
+    (tmp_path / "long.txt").write_text(line * 4_000, encoding="utf-8")
+    session = create_session(
+        cfg=AppConfig(model=model),
+        root=tmp_path,
+        mode="auto",
+        yes=True,
+        max_steps=1,
+        no_log=False,
+        api_key_override="test-key",
+        session_log_dir_override=tmp_path / "runtime" / "sessions",
+        enable_compaction=False,
+        enable_tool_output_offload=True,
+        enable_conversation_summarization=False,
+    )
+
+    def read() -> tuple[str, bool]:
+        result = session.tools["document_operation"].run({"action": "read", "source": "long.txt"})
+        content = json.dumps(result, ensure_ascii=False)
+        shown = session.tool_output_offloader.maybe_offload(
+            tool_name="document_operation",
+            tool_call_id="call-1",
+            step=1,
+            result=result,
+            content_json=content,
+        )
+        return content, shown.offloaded
+
+    def together() -> int:
+        session.tool_output_offloader.start_round()
+        return [read()[1] for _ in range(6)].count(False)
+
+    try:
+        before = session.model_window()
+        part, _ = read()
+        bind_plan_limits(session, {model: 50_000}, None)
+        # The account's limit is known only after the session and its tools were made.
+        assert session.model_window() < 50_000 < before
+        smaller, _ = read()
+        assert len(smaller) < len(part) / 2
+        whole = together()
+        assert 0 < whole < 6
+        assert whole * len(smaller.encode("utf-8")) < session.model_window()
+
+        saved = session.store.session_artifact_layout.artifact_fs_path("tool_outputs", "page.txt")
+        saved.parent.mkdir(parents=True, exist_ok=True)
+        saved.write_text(line * 4_000, encoding="utf-8")
+        locator = session.store.session_artifact_layout.locator_for_path(saved)
+        page = session.tools["session_artifact_read"].run(
+            {"locator": locator, "max_bytes": 400_000}
+        )
+        assert len(page["content"].encode("utf-8")) < session.model_window()
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("script", ["de", "el", "zh"])
+def test_documents_of_earlier_turns_leave_room_for_the_rest_of_the_chat(
+    tmp_path: Path, script: str
+) -> None:
+    contents, history = [], [{"role": "user", "content": "Mein Auto: ΙΚΡ 4821"}]
+    for number in range(4):
+        part = {**_contract(script, 20_000), "source": f"{number}.pdf", "next_pages": "18-112"}
+        contents.append(json.dumps(part, ensure_ascii=False))
+        call = {"id": f"read-{number}", "function": {"name": "document_operation"}}
+        history += [
+            {"role": "assistant", "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": f"read-{number}", "content": contents[-1]},
+        ]
+    question = {"role": "user", "content": "…?"}
+    size = len(contents[0].encode("utf-8"))
+
+    def shown(room: int, current=question) -> list[dict[str, object]]:
+        offloader = ToolOutputOffloader(
+            artifact_layout=SessionArtifactLayout(filesystem_root=tmp_path / "session"),
+            workspace_root=tmp_path,
+            threshold_chars=6000,
+            preview_chars=2000,
+            document_room=lambda: room,
+        )
+        return offloader.project_completed_artifact_reads(
+            [*history, question], current_user_message=current
+        )
+
+    assert shown(5 * size) == [*history, question]
+    kept = shown(2 * size + 10)
+    assert [message == before for message, before in zip(kept, history, strict=False)] == [
+        *[True, True, False, True, False],
+        *[True, True, True, True],
+    ]
+    note = json.loads(kept[2]["content"])
+    assert note["source"] == "0.pdf" and note["next_pages"] == "18-112"
+    assert "text" not in note and "still holds" in note["left_out"]
+    # What the running turn reads is never taken away from it.
+    assert shown(0, current=history[0]) == [*history, question]

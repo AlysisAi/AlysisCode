@@ -248,6 +248,8 @@ class _Owl:
     session: str | None = None
     turn: Turn | None = None
     idle_since: float | None = None
+    # The computer whose incomplete last save a command's note has already told the owl of.
+    told_not_saved: str | None = None
     # Stops the calls no turn makes, when the computer is stopped; replaced after each stop.
     unheld: threading.Event = field(default_factory=threading.Event)
 
@@ -371,6 +373,9 @@ class OwlComputers:
             browser_states=self.browser_storage,
             keep_computers=self.sleeps,
         )
+        # Only an owl that is being deleted leaves nothing behind.
+        self._deleting: set[str] = set()
+        self.factory.keeps_unfinished = lambda owl: owl not in self._deleting
         self.factory.lifecycle = lambda owl, phase: self.views.set_lifecycle(owner, owl, phase)
         self.desktops = DesktopComputers(
             owner,
@@ -590,10 +595,13 @@ class OwlComputers:
         once it has it): the file is checked first, as ``computer_save_file`` checks it. ``path``
         is in ``/workspace``, absolute or relative to it."""
         relative = workspace_relative(path)
-        if "/" not in relative:
+        if "/" not in relative and len(relative) <= 160 and relative == relative.strip():
             return self.call(owl, "computer_save_file", {"name": relative})
-        # The save tool takes a file at the top of the workspace: a copy goes there for it.
-        staged = f"alysis-handoff-{secrets.token_hex(4)}-{PurePosixPath(relative).name}"[:160]
+        # The save tool takes a file at the top of the workspace, with a name it accepts: a copy
+        # goes there for it. Its name is short whatever the file's own is (a disk counts bytes,
+        # and most scripts take two or more a letter) and ends the same, for the checks.
+        suffix = PurePosixPath(relative).suffix.strip()
+        staged = f"alysis-handoff-{secrets.token_hex(8)}{suffix if len(suffix) <= 16 else ''}"
         copied = self.call(
             owl,
             "computer_run",
@@ -610,8 +618,18 @@ class OwlComputers:
 
     def run(self, owl: str, command: str, timeout: int):
         """A command in the owl's computer (the host's own command tool), with the same rules
-        as ``computer_run``."""
-        return self.call(owl, "computer_run", {"command": command, "timeout": timeout})
+        as ``computer_run``. The first one after the computer started from a save that could not
+        keep everything says so in its ``note``, which is what the caller shows the owl."""
+        result = self.call(owl, "computer_run", {"command": command, "timeout": timeout})
+        missing = result.get("workspace_not_saved") if isinstance(result, dict) else None
+        if isinstance(missing, dict):
+            entry = self._owl(owl)
+            computer = result.get("computer_session_id")
+            if entry.told_not_saved != computer:
+                entry.told_not_saved = computer
+                notes = [result.get("note"), missing.get("note")]
+                result = {**result, "note": " ".join(note for note in notes if note)}
+        return result
 
     # The computer itself --------------------------------------------------------------------
 
@@ -619,15 +637,17 @@ class OwlComputers:
         """Start the owl's computer now (for a person who opens it, or to have it ready)."""
         entry = self._owl(owl)
         with entry.lock:
+            # Set when the owl is deleted or its computer stopped by force: a start that waits for
+            # a free place would keep them waiting for as long as the other computers are on.
+            unwanted = entry.unheld
             with self._guard:
                 if entry.session is None:
                     entry.session = self.state.begin(owl)
                     entry.idle_since = self.clock()
                 session = entry.session
-            stopping = threading.Event()
             return self.desktops.open(
                 owl,
-                cancel=lambda: stopping.is_set() or self._closed.is_set(),
+                cancel=lambda: unwanted.is_set() or self._closed.is_set(),
                 task={"id": session, "bot_id": owl, "config": {"files_enabled": True}},
             )
 
@@ -692,6 +712,13 @@ class OwlComputers:
     def delete(self, owl: str) -> None:
         """The owl is gone: stop its computer without saving, and remove what it kept."""
         entry = self._owl(owl)
+        self._deleting.add(owl)
+        try:
+            self._delete(owl, entry)
+        finally:
+            self._deleting.discard(owl)
+
+    def _delete(self, owl: str, entry: _Owl) -> None:
         with self._guard:
             turn = entry.turn
         if turn is not None:

@@ -387,7 +387,7 @@ def test_large_ide_catalog_discovers_optional_tools_through_normal_dispatch(tmp_
         assert ("repo_map", 1) in guard_calls
         assert tool_schema_token_total(client.schemas[0]) < DEFAULT_TOOL_SCHEMA_BUDGET_TOKENS
         assert original_schema_tokens[0] > DEFAULT_TOOL_SCHEMA_BUDGET_TOKENS
-        assert {"shell_run", "document_operation"}.isdisjoint(initial_names | discovered_names)
+        assert {"shell_run", "artifact_check"}.isdisjoint(initial_names | discovered_names)
         assert all(
             messages[0] == {"role": "system", "content": initial_identity}
             for messages in client.messages
@@ -528,6 +528,22 @@ def test_a_search_for_a_tool_this_turn_added_says_it_is_already_there(lookup):
     assert "call them directly" in result["guidance"]
     # The session's own catalog is unchanged.
     assert "send_chat_message" not in tools
+
+
+@pytest.mark.parametrize("query", ["create_note", "create_note για την αγορά", "读 create_note"])
+def test_a_search_for_a_tool_it_has_brings_no_others(query):
+    # Shown six other tools and told those were loaded, a model searched for the same tool again.
+    tools = {
+        "create_note": tool(
+            "create_note", "Creates a note", tool_type="builtin", eager_schema=True
+        ),
+        "mcp__crm__create_notebook": tool("mcp__crm__create_notebook", "Creates a notebook"),
+    }
+    install_tool_discovery(tools, declared_tool_limit=128)
+    result = tools["tool_search"].run({"query": query})
+    assert result["tools"] == []
+    assert [entry["name"] for entry in result["already_available"]] == ["create_note"]
+    assert result["guidance"].startswith("You already have")
 
 
 def test_a_tool_the_turn_left_out_is_unavailable_to_a_search():
@@ -682,6 +698,38 @@ def test_loaded_schema_reaches_next_model_request_in_same_turn(tmp_path, monkeyp
         assert "tool_search" in request_names[0]
         assert "connected_inventory" in request_names[1]
         assert "connected_inventory" in {t["function"]["name"] for t in session.tool_list}
+    finally:
+        session.close()
+
+
+def test_the_reader_a_long_result_names_is_offered_with_it(tmp_path, monkeypatch):
+    """Shown only the start of a result and no tool for the rest, a model answers from the start."""
+
+    class RecordingClient(_Client):
+        schemas: list = []
+
+        def chat(self, **kwargs):
+            self.schemas.append({t["function"]["name"] for t in kwargs.get("tools") or ()})
+            return super().chat(**kwargs)
+
+    client = RecordingClient(
+        [
+            _response(ToolCall(id="short", name="connected_short", arguments={})),
+            _response(ToolCall(id="long", name="connected_long", arguments={})),
+            LLMResponse(content="Read.", tool_calls=[], raw={}),
+        ]
+    )
+    client.schemas = []
+    session = _session(tmp_path, monkeypatch, client)
+    session.tools["connected_short"] = tool("connected_short")
+    session.tools["connected_long"] = replace(
+        tool("connected_long"), run=lambda _: {"text": "Σελίδα " * 20_000}
+    )
+    install_tool_discovery(session.tools, defer_builtin_schemas=True)
+    try:
+        assert session.run_turn("Read all of it.") == 0
+        offered = ["session_artifact_read" in names for names in client.schemas[:3]]
+        assert offered == [False, False, True]
     finally:
         session.close()
 

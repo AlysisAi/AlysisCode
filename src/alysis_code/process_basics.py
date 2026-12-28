@@ -16,28 +16,33 @@ import errno
 import os
 
 # ---------------------------------------------------------------------------
-# Non-interactive shell defaults
+# Defaults for the commands Alysis runs
 # ---------------------------------------------------------------------------
 
 # The standard opt-outs for the three ecosystems that prompt most often. apt
 # asks about config files and service restarts; git asks for credentials on a
 # private remote; pip asks before overwriting. Each one is a silent stall.
-NON_INTERACTIVE_ENV_DEFAULTS: dict[str, str] = {
+COMMAND_ENV_DEFAULTS: dict[str, str] = {
     "DEBIAN_FRONTEND": "noninteractive",
     "GIT_TERMINAL_PROMPT": "0",
     "PIP_NO_INPUT": "1",
+    # Python would leave a folder __pycache__ beside the person's files for each small check.
+    "PYTHONDONTWRITEBYTECODE": "1",
+    # On Windows Python writes into a pipe with the letters of the computer's language only: text
+    # in another one ends the program or arrives as "?" and codes.
+    "PYTHONIOENCODING": "utf-8",
 }
 
 
-def apply_non_interactive_defaults(env: dict[str, str]) -> dict[str, str]:
-    """Fill in the non-interactive defaults ``env`` does not already set.
+def apply_command_defaults(env: dict[str, str]) -> dict[str, str]:
+    """Fill in the defaults for a command that ``env`` does not already set.
 
     Never overrides. A task that deliberately exports ``DEBIAN_FRONTEND=dialog``
     keeps it -- these are defaults for the unconfigured case, not policy.
     """
 
     merged = dict(env)
-    for key, value in NON_INTERACTIVE_ENV_DEFAULTS.items():
+    for key, value in COMMAND_ENV_DEFAULTS.items():
         if key not in merged:
             merged[key] = value
     return merged

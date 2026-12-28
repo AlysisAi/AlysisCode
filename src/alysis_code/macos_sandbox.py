@@ -171,6 +171,8 @@ def runtime_read_paths(
             "/Library/Developer",
             "/Library/Frameworks",
             "/Library/Java/JavaVirtualMachines",
+            # Where macOS' own Ruby keeps its gems. It lists them as it starts.
+            "/Library/Ruby",
             "/private/var/db/dyld",
             "/private/var/db/timezone",
             "/private/etc/ssl/cert.pem",
@@ -194,10 +196,13 @@ def runtime_read_paths(
     # Its etc/var directories can contain database state or credentials.
     for prefix in ("/usr/local", "/opt/homebrew"):
         candidates.extend(Path(prefix) / name for name in ("Cellar", "opt"))
-        # Homebrew Node/OpenSSL loads this public runtime configuration.
+        # Homebrew's Node/OpenSSL loads this public runtime configuration, from the
+        # folder of the version it was built with, and doesn't start without it.
         # Keep adjacent service settings and credentials outside the grant.
         candidates.extend(
-            Path(prefix) / "etc/openssl@3" / name for name in ("openssl.cnf", "cert.pem")
+            version / name
+            for version in sorted((Path(prefix) / "etc").glob("openssl@[0-9]*"))
+            for name in ("openssl.cnf", "cert.pem")
         )
     check_preparation()
     candidates.extend(_selected_xcode_code_paths())

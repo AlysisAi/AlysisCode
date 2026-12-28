@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from .atomic_io import replace_file
 from .branding import canonical_user_data_dir, env_get
 from .command_text import command_text
 from .host_programs import host_program
@@ -201,7 +202,7 @@ class TerminalOwnershipLedger:
                     stream.write(raw)
                     stream.flush()
                     os.fsync(stream.fileno())
-                os.replace(temporary, path)
+                replace_file(temporary, path)
                 _fsync_directory(self.state_dir)
             finally:
                 with contextlib.suppress(OSError):

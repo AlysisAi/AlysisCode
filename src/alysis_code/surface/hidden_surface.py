@@ -7,7 +7,6 @@ from typing import Any
 
 from ..safety.subagent_report import sanitize_subagent_report
 from .base import Surface
-from .events import Event
 from .noop_surface import NoopSurface
 from .types import (
     ApprovalDecision,
@@ -58,96 +57,6 @@ class HiddenApprovalSurface(NoopSurface):
         standing = getattr(self._parent_surface, "standing_approval", None)
         return standing(request) if callable(standing) else None
 
-    def emit_message_delta(
-        self,
-        text: str,
-        *,
-        worker_id: str | None = None,
-        role: str | None = None,
-    ) -> None:
-        _ = (text, worker_id, role)
-
-    def emit_message_end(
-        self,
-        text: str = "",
-        *,
-        worker_id: str | None = None,
-        role: str | None = None,
-    ) -> None:
-        _ = (text, worker_id, role)
-
-    def emit_tool_call_started(
-        self,
-        call_id: str,
-        name: str,
-        arguments_preview: str,
-        *,
-        worker_id: str | None = None,
-        role: str | None = None,
-    ) -> None:
-        _ = (call_id, name, arguments_preview, worker_id, role)
-
-    def emit_tool_call_progress(
-        self,
-        call_id: str,
-        text: str,
-        *,
-        worker_id: str | None = None,
-        role: str | None = None,
-    ) -> None:
-        _ = (call_id, text, worker_id, role)
-
-    def emit_tool_call_completed(
-        self,
-        call_id: str,
-        success: bool,
-        result_preview: str,
-        *,
-        worker_id: str | None = None,
-        role: str | None = None,
-    ) -> None:
-        _ = (call_id, success, result_preview, worker_id, role)
-
-    def emit_status_update(
-        self,
-        *,
-        tokens_in: int | None = None,
-        tokens_out: int | None = None,
-        cached_tokens: int | None = None,
-        cost_usd: float | None = None,
-        mode: str | None = None,
-        model: str | None = None,
-        step: int | None = None,
-        step_budget: int | None = None,
-    ) -> None:
-        _ = (
-            tokens_in,
-            tokens_out,
-            cached_tokens,
-            cost_usd,
-            mode,
-            model,
-            step,
-            step_budget,
-        )
-
-    def emit_mode_changed(self, mode: str) -> None:
-        _ = mode
-
-    def emit_persona_changed(self, persona: str, effective_mode: str, source: str = "user") -> None:
-        _ = (persona, effective_mode, source)
-
-    def emit_verify_gate_result(
-        self,
-        command: str,
-        success: bool,
-        summary: str,
-        *,
-        worker_id: str | None = None,
-        role: str | None = None,
-    ) -> None:
-        _ = (command, success, summary, worker_id, role)
-
     def emit_approval_reviewed(
         self,
         outcome: str,
@@ -172,44 +81,6 @@ class HiddenApprovalSurface(NoopSurface):
                 worker_id=worker_id,
                 role=role,
             )
-
-    def emit_error(
-        self,
-        code: str,
-        message: str,
-        recoverable: bool,
-        *,
-        worker_id: str | None = None,
-        role: str | None = None,
-    ) -> None:
-        _ = (code, message, recoverable, worker_id, role)
-
-    def emit_warning(
-        self,
-        message: str,
-        *,
-        worker_id: str | None = None,
-        role: str | None = None,
-    ) -> None:
-        _ = (message, worker_id, role)
-
-    def emit_info(
-        self,
-        message: str,
-        *,
-        worker_id: str | None = None,
-        role: str | None = None,
-    ) -> None:
-        _ = (message, worker_id, role)
-
-    def emit_prompt_for_input(self, prompt_id: str, prompt_text: str, kind: str) -> None:
-        _ = (prompt_id, prompt_text, kind)
-
-    def emit_config_form_request(self, form_id: str, schema: dict[str, Any]) -> None:
-        _ = (form_id, schema)
-
-    def emit(self, event: Event) -> None:
-        _ = event
 
 
 class NestedSubagentSurface(HiddenApprovalSurface):

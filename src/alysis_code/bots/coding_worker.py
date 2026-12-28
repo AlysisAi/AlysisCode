@@ -6,7 +6,6 @@ receives the provider credential, and no worker capability enters the workspace.
 
 from __future__ import annotations
 
-import difflib
 import json
 import math
 import os
@@ -20,6 +19,7 @@ import httpx
 
 from ..atomic_io import atomic_write_json
 from ..cancellation import EventCancellationToken
+from ..line_matching import unified_diff
 from ..llm.types import (
     LLMError,
     LLMOutputLimitError,
@@ -273,11 +273,11 @@ def review_changes(before: dict[str, bytes], after: dict[str, bytes]) -> tuple[l
             if "\0" in a or "\0" in b:
                 raise UnicodeError()
             diff = "".join(
-                difflib.unified_diff(
+                unified_diff(
                     a.splitlines(True),
                     b.splitlines(True),
-                    fromfile="before/" + name,
-                    tofile="after/" + name,
+                    before="before/" + name,
+                    after="after/" + name,
                 )
             )
         except UnicodeError:

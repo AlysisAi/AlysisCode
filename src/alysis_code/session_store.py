@@ -6,6 +6,7 @@ import os
 import re
 import socket
 import stat
+import sys
 import threading
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -1068,14 +1069,19 @@ class _UncommittedRange:
     source: str  # marker | sidecar
 
 
-def _iter_log_lines(path: Path) -> Iterable[tuple[int, dict[str, Any]]]:
-    """``(byte_offset, record)`` for every parseable JSON object line."""
+def _iter_log_lines(
+    path: Path, *, holding: bytes | None = None
+) -> Iterable[tuple[int, dict[str, Any]]]:
+    """``(byte_offset, record)`` for every parseable JSON object line, with ``holding`` only for
+    the lines that hold these bytes, which spares parsing the others."""
 
     offset = 0
     with path.open("rb") as fh:
         for raw in fh:
             record_offset = offset
             offset += len(raw)
+            if holding is not None and holding not in raw:
+                continue
             # A crash or power loss can leave bytes that are not even text. Such a line is
             # damaged like any other malformed one: it is skipped, not the whole log.
             try:
@@ -1094,9 +1100,9 @@ def _uncommitted_ranges(path: Path) -> list[_UncommittedRange]:
 
     ranges: list[_UncommittedRange] = []
     marker_starts: set[int | None] = set()
-    log_end = 0
-    for record_offset, obj in _iter_log_lines(path):
-        log_end = max(log_end, record_offset + 1)
+    # The store writes this ASCII name as it is, never with escapes.
+    marker = SESSION_STORE_UNCOMMITTED_EVENT.encode("ascii")
+    for record_offset, obj in _iter_log_lines(path, holding=marker):
         if str(obj.get("type") or "") != SESSION_STORE_UNCOMMITTED_EVENT:
             continue
         boundary = obj.get("payload")
@@ -1123,15 +1129,18 @@ def _uncommitted_ranges(path: Path) -> list[_UncommittedRange]:
                 # No record is appended after a sidecar-only refusal until the
                 # marker is in the log, so the disowned bytes run to the end.
                 try:
-                    end = int(path.stat().st_size)
+                    end = path.stat().st_size
                 except OSError:
-                    end = log_end
+                    # Never read a refused record as committed: disown all from the start on.
+                    end = sys.maxsize
             ranges.append(_UncommittedRange(start=start, end=end, source="sidecar"))
     return ranges
 
 
-def read_session_events(path: Path) -> Iterable[dict[str, Any]]:
-    """Replay a session log's committed records in order.
+def read_session_events(path: Path, *, kind: str | None = None) -> Iterable[dict[str, Any]]:
+    """Replay a session log's committed records in order, with ``kind`` only those of that type.
+
+    A long chat's log takes a while to parse, so ask for the type where only that is needed.
 
     Malformed and blank lines are skipped. Every uncommitted-record boundary
     the log declares — a ``session_store_uncommitted`` marker written by the
@@ -1157,7 +1166,10 @@ def read_session_events(path: Path) -> Iterable[dict[str, Any]]:
         (item.start, item.end) for item in ranges if item.start is not None
     ]
     unidentified = [item for item in ranges if item.start is None]
-    for record_offset, obj in _iter_log_lines(path):
+    holding = kind.encode("ascii") if kind is not None else None
+    for record_offset, obj in _iter_log_lines(path, holding=holding):
+        if kind is not None and obj.get("type") != kind:
+            continue
         if str(obj.get("type") or "") == SESSION_STORE_UNCOMMITTED_EVENT:
             payload = obj.get("payload")
             if isinstance(payload, dict) and _offset_or_none(payload.get("from_offset")) is None:
@@ -1166,6 +1178,8 @@ def read_session_events(path: Path) -> Iterable[dict[str, Any]]:
         if any(start <= record_offset < end for start, end in identified):
             continue
         yield obj
+    if kind not in {None, SESSION_STORE_UNCOMMITTED_EVENT}:
+        return
     for item in unidentified:
         if item.source == "sidecar":
             yield {

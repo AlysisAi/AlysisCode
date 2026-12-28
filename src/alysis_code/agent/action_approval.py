@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from ..approval_scope import SCOPE_EXACT_FILE_SET, exact_file_set_scope
-from ..command_deletes import command_deletes, files_deleted
+from ..command_deletes import CommandDeletes, command_deletes, files_deleted
 from ..shell_command_lexer import ShellDialect
 from ..surface import ApprovalDecision, ApprovalRequest, StandingApproval
 from ..surface.approval_text import approval_review_line
@@ -70,37 +70,42 @@ def mcp_call_approval(decision: ApprovalDecision) -> str:
 SHELL_TOOLS = frozenset({"shell_run", "shell_background", "verify_run"})
 
 
-def with_deletes(
+def found_deletes(
     request: ApprovalRequest,
     *,
     root: Path,
     dialect: Callable[[str], ShellDialect],
     commands: Sequence[str] | None = None,
     may_look: Callable[[Path], bool] | None = None,
-) -> ApprovalRequest:
-    """``request`` saying also which files the action deletes, when it deletes any.
+) -> CommandDeletes | None:
+    """What the action asked about deletes, or ``None`` when it deletes nothing.
 
     Access is approved together with the exact command it is for, so a request for a folder
-    must say this as well as a request for the command. A surface that knows the fields shows
-    ``metadata["deletes"]``; every other one shows the sentence in front of the reason.
+    must say this as well as a request for the command.
     """
 
     access = request.kind == "sandbox_access"
     tool = str(request.metadata.get("tool") or "") if access else request.kind
     if tool == "fs_delete":
         files = request.metadata.get("deleted_files") if access else request.files
-        found = files_deleted(files, root=root) if files else None
-    elif tool in SHELL_TOOLS and request.command:
-        found = command_deletes(
+        return files_deleted(files, root=root) if files else None
+    if tool in SHELL_TOOLS and request.command:
+        return command_deletes(
             commands or request.command,
             cwd=Path(str(request.metadata.get("cwd") or root)),
             dialect=dialect(tool),
             may_look=may_look,
         )
-    else:
-        return request
-    if found is None:
-        return request
+    return None
+
+
+def with_deletes(request: ApprovalRequest, found: CommandDeletes) -> ApprovalRequest:
+    """``request`` saying also which files the action deletes.
+
+    A surface that knows the fields shows ``metadata["deletes"]``; every other one shows the
+    sentence in front of the reason.
+    """
+
     deletes = found.as_payload()
     if request.kind == "fs_delete":  # its card is about nothing else
         return replace(request, metadata={**request.metadata, "deletes": deletes})

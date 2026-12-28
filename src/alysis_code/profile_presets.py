@@ -1944,7 +1944,7 @@ PROFILE_PRESETS: tuple[ProfilePreset, ...] = (
             ReviewedModel("mistral-large-4", "mistral-normal"),
             ReviewedModel("minimax-m3.1-flash", "minimax-expanded"),
             ReviewedModel("reflection-beam", "general-expanded"),
-            ReviewedModel("nemotron-3.5-super-vl", "general-expanded"),
+            ReviewedModel("nemotron-3.5-super-vl", "nemotron-expanded"),
             ReviewedModel("glm-5.3", "glm-normal"),
             ReviewedModel("kimi-k3", "kimi-normal"),
             ReviewedModel("gpt-6.1-terra", "gpt-normal"),

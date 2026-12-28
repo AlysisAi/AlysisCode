@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Barrier
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
+from alysis_code.ide import stdio_bridge
 from alysis_code.ide.prompt_queue import (
     DurablePromptQueue,
     PromptIdempotencyConflict,
@@ -206,6 +210,71 @@ def test_renew_and_release_require_a_live_fenced_lease(tmp_path: Path) -> None:
     claimed_again = queue.claim_next(session_id="session-1", owner_id="bridge-2")
     assert claimed_again is not None
     assert claimed_again.item.attempts == 2
+
+
+def test_a_lease_that_ran_out_in_a_sleep_goes_on_until_someone_claims_the_prompt(
+    tmp_path: Path,
+) -> None:
+    clock = ManualClock()
+    queue = _queue(tmp_path, clock)
+    item = _enqueue(queue, "request-1")
+    lease = queue.claim_next(session_id="session-1", owner_id="bridge-1", lease_seconds=5)
+    assert lease is not None
+    fence = {
+        "session_id": "session-1",
+        "prompt_id": item.prompt_id,
+        "lease_token": lease.lease_token,
+    }
+
+    clock.advance(3600)
+    queue.renew(**fence, lease_seconds=10)
+    assert queue.claim_next(session_id="session-1", owner_id="bridge-2") is None
+
+    clock.advance(3600)
+    assert queue.claim_next(session_id="session-1", owner_id="bridge-2") is not None
+    with pytest.raises(PromptLeaseLost):
+        queue.renew(**fence)
+
+
+@pytest.mark.parametrize(
+    ("answers", "lost"),
+    [
+        ([PromptQueueStorageError("busy"), PromptQueueStorageError("busy"), None], False),
+        ([None, PromptLeaseLost("claimed by another one")], True),
+    ],
+)
+def test_a_running_turn_ends_only_when_its_prompt_was_claimed_by_another(
+    monkeypatch: pytest.MonkeyPatch, answers: list[Exception | None], lost: bool
+) -> None:
+    waits: list[float] = []
+    pending = list(answers)
+
+    class _Stop:
+        def wait(self, seconds: float) -> bool:
+            waits.append(seconds)
+            return not pending
+
+    def renew(**_: Any) -> SimpleNamespace:
+        answer = pending.pop(0)
+        if answer is not None:
+            raise answer
+        return SimpleNamespace(expires_at=7.0)
+
+    monkeypatch.setattr(stdio_bridge, "_LEASE_RENEWAL_RETRY_SECONDS", 0.5)
+    job = SimpleNamespace(cancellation_event=threading.Event(), prompt_lease_expires_at=None)
+    gone = threading.Event()
+    stdio_bridge.StdioBridge._prompt_lease_heartbeat(
+        SimpleNamespace(_prompt_queue=SimpleNamespace(renew=renew)),  # type: ignore[arg-type]
+        SimpleNamespace(session_id="session-1"),  # type: ignore[arg-type]
+        job,  # type: ignore[arg-type]
+        SimpleNamespace(item=SimpleNamespace(prompt_id="p"), lease_token="t"),  # type: ignore[arg-type]
+        _Stop(),  # type: ignore[arg-type]
+        gone,
+    )
+    assert gone.is_set() is job.cancellation_event.is_set() is lost
+    assert not pending
+    assert job.prompt_lease_expires_at == 7.0
+    assert waits == ([30.0, 30.0] if lost else [30.0, 0.5, 0.5, 30.0])
 
 
 def test_delete_only_cancels_pending_items_and_retains_audit_row(tmp_path: Path) -> None:

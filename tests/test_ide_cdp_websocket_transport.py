@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 from websockets.sync.server import ServerConnection, serve
 
+from alysis_code.ide import cdp_websocket_transport as cdp_transport
 from alysis_code.ide.cdp_websocket_transport import (
     WebSocketCdpTransport,
     WebSocketCdpTransportFactory,
@@ -17,8 +18,11 @@ from alysis_code.ide.cdp_websocket_transport import (
 )
 from alysis_code.ide.managed_browser import (
     BrowserCancelledError,
+    BrowserDialogOpenError,
     BrowserError,
     BrowserLimitError,
+    BrowserPageCrashedError,
+    BrowserPageUnreachableError,
     BrowserSecurityError,
     BrowserTimeoutError,
 )
@@ -520,6 +524,86 @@ def _commit_without_load(connection: FakeWebSocket) -> None:
     _pause(connection, "initial-request", "https://example.com/")
     connection.respond(connection.next_command("Fetch.continueRequest"))
     connection.respond(navigate, {"frameId": "frame-1", "loaderId": "loader-1"})
+
+
+def test_a_website_that_never_answers_is_given_up_and_the_browser_stays() -> None:
+    connection = FakeWebSocket()
+    transport = WebSocketCdpTransport(connection)
+    outcome: dict[str, Any] = {}
+    try:
+        thread = _run_guarded_navigation(transport, lambda url: url, outcome)
+        _enable_persistent_guard(connection)
+        navigate = connection.next_command("Page.navigate")
+        _pause(connection, "initial-request", "https://example.com/")
+        connection.respond(connection.next_command("Fetch.continueRequest"))
+        stop = connection.next_command("Page.stopLoading", timeout=3)
+        assert stop["sessionId"] == "session-1"
+        connection.respond(stop)
+        # Chromium then ends the navigation it had pending.
+        connection.respond(navigate, {"frameId": "frame-1", "errorText": "net::ERR_ABORTED"})
+        thread.join(timeout=3)
+        assert not thread.is_alive()
+        assert isinstance(outcome["error"], BrowserPageUnreachableError)
+        assert outcome["error"].net_error == "net::ERR_TIMED_OUT"
+        # Its other pages, and the guard for what this one still loads, are as they were.
+        assert transport.healthy and not connection.closed.is_set()
+        _pause(connection, "late-request", "https://cdn.example.com/app.js")
+        continued = connection.next_command("Fetch.continueRequest")
+        assert continued["params"]["requestId"] == "late-request"
+    finally:
+        transport.close(timeout=0.2)
+
+
+@pytest.mark.parametrize("asked", ["before", "on leaving"])
+def test_opening_an_address_from_a_page_that_shows_a_dialog_reports_the_dialog(asked: str) -> None:
+    connection = FakeWebSocket()
+    transport = WebSocketCdpTransport(connection)
+    outcome: dict[str, Any] = {}
+    opening = {
+        "method": "Page.javascriptDialogOpening",
+        "params": {"type": "beforeunload", "message": "Να φύγω;", "url": "https://example.com/a"},
+        "sessionId": "session-1",
+    }
+    try:
+        if asked == "before":
+            connection.receive_json(opening)
+            deadline = time.monotonic() + 2
+            while transport.open_dialog(session_id="session-1") is None:
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            thread = _run_guarded_navigation(transport, lambda url: url, outcome)
+            navigate = None
+        else:
+            thread = _run_guarded_navigation(transport, lambda url: url, outcome)
+            _enable_persistent_guard(connection)
+            navigate = connection.next_command("Page.navigate")
+            connection.receive_json(opening)
+        thread.join(timeout=1.5)
+        assert not thread.is_alive()
+        assert isinstance(outcome["error"], BrowserDialogOpenError)
+        assert outcome["error"].dialog_message == "Να φύγω;"
+        # The browser is as it was: the dialog can be answered, and the page then goes on.
+        assert transport.healthy and not connection.closed.is_set()
+        answer = threading.Thread(
+            target=lambda: outcome.update(
+                answered=transport.call(
+                    "Page.handleJavaScriptDialog",
+                    {"accept": True},
+                    session_id="session-1",
+                    timeout=2,
+                )
+            )
+        )
+        answer.start()
+        connection.respond(connection.next_command("Page.handleJavaScriptDialog"))
+        answer.join(timeout=3)
+        assert outcome["answered"] == {}
+        if navigate is not None:
+            connection.respond(navigate, {"frameId": "frame-1", "loaderId": "loader-2"})
+            time.sleep(0.05)
+        assert transport.healthy
+    finally:
+        transport.close(timeout=0.2)
 
 
 def test_a_committed_page_whose_load_event_is_late_is_returned_still_loading() -> None:
@@ -2308,3 +2392,155 @@ def test_input_keeps_waiting_while_its_dialog_is_answered():
     finally:
         transport.close(timeout=1)
         worker.join(timeout=1)
+
+
+def _answering(connection, *, silent=(), after=None):
+    """A browser that answers every command except the ``silent`` methods, until ``after`` was sent."""
+    seen: list[dict[str, Any]] = []
+    held: list[dict[str, Any]] = []
+    silent = set(silent)
+
+    def serve() -> None:
+        while not connection.closed.is_set():
+            try:
+                command = connection.outbound.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            seen.append(command)
+            if command["method"] in silent:
+                held.append(command)
+                continue
+            connection.respond(command, {})
+            if command["method"] == after:
+                silent.clear()
+                for late in held:
+                    connection.respond(late, {})
+
+    threading.Thread(target=serve, daemon=True).start()
+    return seen, held
+
+
+def test_a_page_that_never_answers_fails_its_own_command_and_keeps_the_browser() -> None:
+    connection = FakeWebSocket()
+    transport = WebSocketCdpTransport(connection)
+    try:
+        _, held = _answering(connection, silent={"Runtime.evaluate"})
+        with pytest.raises(BrowserTimeoutError):
+            transport.call("Runtime.evaluate", session_id="frozen", timeout=0.1)
+        assert transport.healthy
+        assert transport.call("DOM.getDocument", session_id="other", timeout=1) == {}
+        # The page answers after all, much later: nobody waits for it any more.
+        connection.respond(held[0], {"result": {"value": "αργά"}})
+        assert transport.call("DOM.getDocument", session_id="other", timeout=1) == {}
+        assert transport.healthy
+    finally:
+        transport.close(timeout=0.2)
+
+
+def test_a_silent_browser_still_ends_the_connection(monkeypatch) -> None:
+    monkeypatch.setattr(cdp_transport, "_BROWSER_ANSWER_SECONDS", 0.1)
+    connection = FakeWebSocket()
+    transport = WebSocketCdpTransport(connection)
+    with pytest.raises(BrowserTimeoutError):
+        transport.call("Runtime.evaluate", session_id="page", timeout=0.1)
+    assert connection.closed.wait(timeout=1)
+    assert not transport.healthy
+
+
+def test_leaving_a_frozen_page_stops_its_script(monkeypatch) -> None:
+    monkeypatch.setattr(cdp_transport, "_LEFT_PAGE_ANSWER_SECONDS", 0.05)
+    connection = FakeWebSocket()
+    transport = WebSocketCdpTransport(connection)
+    try:
+        seen, _ = _answering(
+            connection,
+            silent={"Target.setAutoAttach", "Page.navigate"},
+            after="Runtime.terminateExecution",
+        )
+        with pytest.raises(BrowserSecurityError, match="loader id"):
+            # It got as far as the navigation's own (here empty) answer.
+            transport.guarded_navigate(
+                "https://example.test/επόμενη",
+                session_id="page",
+                authorize_url=lambda url: url,
+                timeout=3,
+                pause_requests=False,
+            )
+        methods = [command["method"] for command in seen]
+        assert methods.index("Runtime.terminateExecution") < methods.index("Page.navigate")
+        assert seen[methods.index("Runtime.terminateExecution")]["sessionId"] == "page"
+    finally:
+        transport.close(timeout=0.2)
+
+
+def test_a_crashed_page_says_so_at_once_and_opens_the_next_address() -> None:
+    connection = FakeWebSocket()
+    transport = WebSocketCdpTransport(connection)
+    try:
+        failed: list[BaseException] = []
+
+        def read() -> None:
+            try:
+                transport.call("DOM.getDocument", session_id="page", timeout=5)
+            except BrowserPageCrashedError as exc:
+                failed.append(exc)
+
+        reader = threading.Thread(target=read)
+        reader.start()
+        waiting = connection.next_command("DOM.getDocument")
+        connection.receive_json(
+            {"method": "Inspector.targetCrashed", "params": {}, "sessionId": "page"}
+        )
+        reader.join(timeout=1)
+        assert len(failed) == 1  # the one that waited is told, instead of its time running out
+        with pytest.raises(BrowserPageCrashedError):
+            transport.call("DOM.getDocument", session_id="page", timeout=5)
+        connection.respond(waiting, {})  # held by the browser until the page reloaded
+        seen, _ = _answering(connection)
+        assert transport.call("DOM.getDocument", session_id="other", timeout=1) == {}
+        with pytest.raises(BrowserPageCrashedError):
+            # This browser never shows the page again, so nothing after the blank page is sent.
+            transport._interception_policies["page"] = cdp_transport._InterceptionPolicy(
+                authorize_url=lambda url: url, timeout=1, pause_requests=False
+            )
+            transport.guarded_navigate(
+                "https://example.test/σελίδα",
+                session_id="page",
+                authorize_url=lambda url: url,
+                timeout=1,
+                pause_requests=False,
+            )
+        blank = [c["params"]["url"] for c in seen if c["method"] == "Page.navigate"]
+        assert blank == ["about:blank"]
+        connection.receive_json(
+            {"method": "Inspector.targetReloadedAfterCrash", "params": {}, "sessionId": "page"}
+        )
+        assert transport.call("Browser.getVersion", timeout=1) == {}
+        assert transport.call("DOM.getDocument", session_id="page", timeout=1) == {}
+    finally:
+        transport.close(timeout=0.2)
+
+
+def test_events_a_busy_page_loses_are_not_a_lost_download() -> None:
+    connection = FakeWebSocket()
+    transport = WebSocketCdpTransport(connection, max_event_count=2)
+    try:
+        for index in range(5):
+            connection.receive_json(
+                {"method": "Page.frameNavigated", "params": {"n": index}, "sessionId": "page"}
+            )
+        begin = {"method": "Browser.downloadWillBegin", "params": {"guid": "1"}}
+        connection.receive_json(begin)
+        _wait = time.monotonic() + 1
+        while transport.dropped_event_count < 4 and time.monotonic() < _wait:
+            time.sleep(0.01)
+        assert transport.drain_browser_events(max_events=10, timeout=0.2) == [begin]
+        # The browser's own events that were lost are still reported.
+        for index in range(3):
+            connection.receive_json({"method": "Browser.downloadProgress", "params": {"n": index}})
+        assert transport._closed is False
+        time.sleep(0.05)
+        first, *_ = transport.drain_browser_events(max_events=10, timeout=0.2)
+        assert first["method"] == "Alysis.eventsDropped"
+    finally:
+        transport.close(timeout=0.2)

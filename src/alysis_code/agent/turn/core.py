@@ -13,9 +13,10 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
+from functools import partial
 from itertools import count
 from pathlib import Path
-from time import perf_counter, sleep
+from time import perf_counter, sleep, time
 from typing import Any, Literal, cast
 
 from ...budget_policy import (
@@ -51,7 +52,8 @@ from ...file_classification import is_generated_or_vendor_path, is_repository_me
 from ...hooks import HookDispatchResult
 from ...ide.activity_events import document_action_reads
 from ...llm.base import effective_tools_for_client
-from ...llm.metadata import assistant_message_from_response
+from ...llm.image_input import reads_text_only
+from ...llm.metadata import assistant_message_from_response, provider_search_results
 from ...llm.output_limit import response_cut_off_by_output_limit
 from ...llm.tool_call_markup import ToolCallMarkupFilter, contains_tool_call_markup
 from ...llm.types import (
@@ -64,13 +66,16 @@ from ...llm.types import (
 from ...next_steps import DISPLAY_ONLY_TOOL_NAMES
 from ...person_request import (
     FILE_CHANGE_RECEIPT,
-    FILE_CHANGE_TOOLS,
+    FILE_STEP_TOOLS,
     FILE_UNCHANGED_RECEIPT,
     HOST_STEP_RECEIPTS,
     OWN_COMPUTER_COMMAND,
     OwnComputerGrant,
+    agents_step_receipt,
+    engine_step_receipt,
+    host_attach_tool,
     host_schedule_tool,
-    owl_host_action,
+    owl_host_receipt_kind,
     schedule_target_matches,
     shows_own_screen,
 )
@@ -78,7 +83,7 @@ from ...person_request import turn_tools as person_request_turn_tools
 from ...project_folders import scoped_turn
 from ...project_folders import turn_tools as project_turn_tools
 from ...request_estimation import estimate_request_tokens
-from ...run_outcome import open_requests
+from ...run_outcome import check_notes, open_requests
 from ...runtime_kind import RuntimeKind
 from ...step_budget import StepBudgetRequest, resolve_step_budget, step_budget_is_autonomous
 from ...subagents import (
@@ -91,6 +96,7 @@ from ...subagents import (
 from ...surface import NoopSurface, ToolEndEvent, ToolOutputEvent, ToolStartEvent
 from ...surface.base import Surface
 from ...task_scope import (
+    committed_to_a_local_branch_since,
     inspect_workspace_git_diff,
     list_untracked_entries,
     resolve_workspace_git_base,
@@ -130,6 +136,7 @@ from ...tools.registry import (
 )
 from ...user_questions import question_broker
 from ...verify_gate import VerifyError, required_verify_commands
+from ...web_research import PROVIDER_WEB_SEARCH_EVENT
 from ..acceptance_contract import (
     AcceptanceCriterionKind,
     AcceptancePathRole,
@@ -146,8 +153,8 @@ from ..blast_radius import (
     _blast_radius_gate_enabled,
     absent_agent_created_tests,
     apply_scope_shrink_rounds,
+    blast_radius_findings,
     build_blast_radius_scope_advisory,
-    build_blast_radius_status_summary,
     build_repo_test_index,
     resolve_blast_radius_policy,
     select_blast_radius_scope,
@@ -178,10 +185,23 @@ from ..empty_response_stall import (
     response_is_contentless,
 )
 from ..errors import UNANSWERED_STEP, AgentRuntimeError, ApprovalDeclinedError
-from ..file_change_record import FILE_CHANGE_RECORD_ARG, FileChangeRecord, OwlFileOutcomes
-from ..finish_facts import FinishFacts, collect_finish_facts
+from ..file_change_record import (
+    FILE_CHANGE_RECORD_ARG,
+    FileChangeRecord,
+    OwlFileOutcomes,
+    attached_file_record,
+    saved_file_record,
+)
+from ..finish_facts import (
+    FinishFacts,
+    ReplyStandsFilter,
+    collect_finish_facts,
+    says_reply_stands,
+)
+from ..hook_approval import hook_approval_refusal
 from ..llm_calls import (
     TOOL_CONTEXT_MESSAGE_KEY,
+    TURN_CONTEXT_PARTS_KEY,
     TURN_SETUP_MESSAGE_KEY,
     RequestPhaseFailures,
     _classify_zero_activity_disposition,
@@ -191,12 +211,26 @@ from ..llm_calls import (
     _request_messages_with_volatile_suffix,
     _safe_forced_tool_choice_for_recovery,
 )
-from ..owl_messages import CUT_REPLY_UNSEEN, NOTE_UNFOLLOWED, RESULT_UNFOLLOWED
+from ..model_results import result_for_model
+from ..office_originals import shown_in
+from ..owl_deliveries import OwlDeliveries, attach_finished_files, undelivered_feedback
+from ..owl_messages import (
+    CUT_REPLY_UNSEEN,
+    NOTE_UNFOLLOWED,
+    QUIET_UNLOOKED,
+    RESULT_UNFOLLOWED,
+    answer_held_back,
+)
 from ..owl_outcome_check import (
+    MAX_STEP_ERRORS,
     OutcomeCheckUnavailable,
+    RefusedLists,
     StepClaim,
+    UnconfirmedStep,
+    announced_feedback,
     answer_claims_result,
     check_outcome_claims,
+    misreported,
     outcome_feedback,
 )
 from ..plan_wiring import (
@@ -287,8 +321,6 @@ from ..tools_assembly import (
 )
 from ..turn_contract import (
     _turn_contract_v2_enabled,
-    build_advisory_completion_summary,
-    resolve_advisory_completion,
 )
 from ..turn_path import (
     CHAT_ONLY_SYSTEM_PROMPT,
@@ -305,6 +337,7 @@ from ..verification import (
     ADVERSARIAL_FINALIZE_REVIEW_ADVISORY,
     EVIDENCE_REPAIR_ROUND_BOUND,
     REGRESSION_BASELINE_PRE_EDIT_ADVISORY,
+    RUN_MISSING_PROBLEMS,
     VENDORED_PATH_EDIT_ADVISORY,
     TurnExecutionState,
     _adversarial_finalize_enabled,
@@ -323,15 +356,12 @@ from ..verification import (
     _sorted_missing_verification_commands,
     _successful_verification_claim_kind,
     _verification_expected_for_turn,
-    build_regressions_unresolved_marker,
-    build_unattributed_failures_marker,
     build_zero_coverage_marker,
     maybe_bootstrap_agent_verification_contract,
     scope_environment_is_host,
     uncovered_new_agent_modules,
 )
 from ..verification_evidence import _evidence_v2_enabled
-from ..verification_result import shell_result_for_model, verification_result_for_model
 from .events import (
     _emit_assistant_message_events,
     _emit_message_delta_event,
@@ -406,6 +436,8 @@ MAX_IDENTICAL_FAILED_EDIT_ATTEMPTS = 2
 # mutate files, plus the shell, because the observed thrash was a script being
 # rewritten and re-run rather than an edit that kept failing.
 _EDIT_DISCIPLINE_TRACKED_TOOLS = frozenset({"fs_write", "fs_edit", "git_apply_patch", "shell_run"})
+# Tools that can run the failing test or assertion a reproduction needs.
+_REPRODUCTION_RUN_TOOLS = frozenset({"shell_run", "verify_run"})
 MAX_EDIT_NUDGES_PER_TURN = 1
 
 
@@ -484,8 +516,10 @@ def _display_only_reply(response: Any) -> str:
 MAX_EMPTY_RESPONSE_ANOMALY_RECOVERIES = 2
 MAX_OUTPUT_LIMIT_RECOVERIES = 2
 # How often one turn shortens the conversation again because the shortened
-# request was refused too. Each time has to free something first.
+# request was refused too. Each time has to free something first. Only times that
+# freed little count: a long chat of a small model can need more of the others.
 MAX_REPEATED_OVERFLOW_RECOVERIES = 4
+LITTLE_FREED_SHARE = 0.05
 
 
 def _child_tool_outcome_fingerprint(
@@ -539,6 +573,15 @@ Give the person a concise summary of:
 - any known issues or risks in the current state
 Write it in the language of the person's latest message, unless they asked for another.
 """
+OWL_STEP_DECLINED = (
+    "The person declined this step, so it did not run and no more steps run in this turn. Do not "
+    "ask for it again or suggest another way to do it. Write the answer now, in the language of "
+    "the person's latest message: give everything your earlier steps found or finished and every "
+    "part of the request you can answer from the conversation. The person sees only this answer, "
+    "never what you put into a step, the declined one included: write out here whatever text you "
+    "prepared for it that they asked for, or its main points when it is long. Then say in one "
+    "short sentence what was left undone. Never say a step that did not run was done."
+)
 _FINAL_TOOL_ENABLED_STEP_SYSTEM_PROMPT = """This is your last tool-enabled step for this turn.
 If one high-value action remains, use this step for that action.
 If the task is complete, provide the final answer.
@@ -629,6 +672,7 @@ def _spec_faithfulness_advisory_message(
 # How many drafts saying an undone step happened an owl may correct in one turn.
 OWL_OUTCOME_REPAIRS = 1
 OWL_NOTE_REPAIRS = 1
+OWL_RESULT_REPAIRS = 1
 # Batches an owl may have held one after another, with nothing run between them, before the turn
 # ends: a cost cap on a loop, not a judgement of the owl's way.
 OWL_HELD_BATCHES = 3
@@ -1562,6 +1606,38 @@ def _note_finish_evidence_tool_effect(
     recorder.note_tool_effect(**common)
 
 
+# Renewed on each owl turn without archiving a copy after each request. Rules the owl's system
+# prompt already states (question cards, refused approvals, reply language) are not repeated here.
+OWL_TURN_NOTE = (
+    "Never fill a gap with a plausible fact. Ground consequential facts in this "
+    "request, a file, remembered facts or successful observations. Only cite pages "
+    "you opened. When evidence is missing, say what you couldn't find or confirm, "
+    "name where you looked if you actually looked, and offer one way to get it. "
+    "Describe failures in plain words without quoting internal diagnostics. "
+    "Use the conversation alone if saved notes aren't available, and mention the gap "
+    "only when it matters. For a proposal or capability question, explain prerequisites "
+    "conditionally, without checking accounts, showing sign-in cards, saving preferences "
+    "or scheduling work for it. Missing app tools do not establish that an account is "
+    "disconnected. "
+    "Preserve partial results. "
+    "When asked to create or edit a file in a workspace or project, use workspace "
+    "tools at the requested path only with the required permissions and approvals. "
+    "Verify the change there and confirm the location or explain what failed. "
+    "A file card cannot replace that edit. Attach a copy only if asked. "
+    "A file this owl delivered earlier on a file card is not in the workspace: open it "
+    "with read_owl_file and save the changed whole file with make_owl_file under the "
+    "same name with replace. "
+    "A translated, reworded or filled-in version of an office file the person gave is an "
+    "edit of that file with document_operation to a new path, which keeps its look; "
+    "make_owl_file would write it anew. "
+    "For downloads and other files to deliver in chat, including templates, use "
+    "make_owl_file when a new attachment is needed. The verified file card supplies "
+    "the link and summary. Honor any requested chat content and report failures. Otherwise "
+    "give just a distinct finding or a brief acknowledgement. "
+    "If an attached file cannot be read, explain why and ask for another copy."
+)
+
+
 @scoped_turn
 def run_turn(
     self,
@@ -1577,13 +1653,34 @@ def run_turn(
     task_relation: str | None = None,
 ) -> int:
     investigation = getattr(self, "owl_investigation", False) is True
-    greeting = getattr(self, "owl_greeting", False) is True
-    chat_only = chat_only or investigation or greeting
+    # The instructions of a session that only writes text: no tools, no history.
+    text_only_system = getattr(self, "text_only_system", None)
+    text_only_system = text_only_system if isinstance(text_only_system, str) else ""
+    chat_only = chat_only or investigation or bool(text_only_system)
     # Capture from the original prompt before history/context/provider work.
     explicit_instruction = new_task_instruction(
         self, instruction, task_relation, chat_only=chat_only
     )
     self._active_turn_message_start_index = len(self.messages)
+    # What the host added to this message. A turn of the conversation keeps it in the history
+    # where it is sent (before the message), so every later request starts with what this one
+    # sent; a turn outside it (a peer's message, a chat-only answer) uses it for this turn only.
+    kept_context = getattr(self, "kept_turn_context", None)
+    self.kept_turn_context = None
+    # The rest of what the host added, when it asked for it after the conversation: it goes at
+    # the end of each request of this turn and is never kept, so dropping it at the next message
+    # leaves everything before it as the provider last saw it.
+    context_after = getattr(self, "turn_context_after", None) or ""
+    self.turn_context_after = None
+    keep_context_in_history = (
+        kept_context is not None
+        and not chat_only
+        and getattr(self, "_chat_peer_message", None) is None
+    )
+    # It joins the history when the turn ends, and only once a model request has carried it:
+    # until then it stays a per-turn message, so a turn that fails before sending anything (a
+    # message too large for the model, say) leaves the conversation as it was.
+    kept_context_sent = False
     # A host that cannot take request phases is reported once a turn, not once a request.
     request_phase_failures = RequestPhaseFailures()
 
@@ -1606,6 +1703,7 @@ def run_turn(
             EVENT,
             delivery,
             note_session_receipt,
+            placed_notes,
             prepare_request,
             session_receipts,
         )
@@ -1617,9 +1715,12 @@ def run_turn(
             # Where the conversation ends now: the reply comes right after.
             note_session_receipt(self, receipt)
 
+        nonlocal kept_context_sent
+        kept_context_sent = keep_context_in_history
         messages, inputs = prepare_request(
             kwargs["messages"], artifact_resolver=lambda value: artifact_source(self, value)
         )
+        self._placed_notes = placed_notes(kwargs["messages"])
         # A conversation that has never received any memory records needs no
         # historical ledger. Retain subsequent empty snapshots after it has.
         record_inputs = inputs and (any(s["records"] for s in inputs) or session_receipts(self))
@@ -2127,6 +2228,32 @@ def run_turn(
         self.store.append("scratch_files", payload)
         _diagnostic_event("scratch_files", payload, durable=True)
 
+    def _keep_turn_context() -> None:
+        """Put what the host added to this message into the history, where the model had it."""
+        nonlocal kept_context_sent
+        kept_context_sent = False
+        index = next((i for i, m in enumerate(self.messages) if m is user_message), None)
+        if index is None or kept_context is None:
+            return
+        self.messages.insert(
+            index,
+            {
+                "role": "user",
+                "content": kept_context.content,
+                TOOL_CONTEXT_MESSAGE_KEY: True,
+                TURN_CONTEXT_PARTS_KEY: list(kept_context.parts),
+            },
+        )
+        # Saved apart from the message, so a reopened conversation has it in the same place.
+        self.store.append(
+            "turn_context_kept",
+            {
+                "user_message_event_id": user_turn_id,
+                "content": kept_context.content,
+                "parts": list(kept_context.parts),
+            },
+        )
+
     def _finish_turn(
         code: int,
         *,
@@ -2134,6 +2261,8 @@ def run_turn(
         final_text: str = "",
         provider_diagnostic: str | None = None,
     ) -> int:
+        if kept_context_sent:
+            _keep_turn_context()
         _record_scratch_files(reason=reason)
         pending_background_run_ids = _pending_background_run_ids()
         if pending_background_run_ids and self.child_scheduler is not None:
@@ -2280,6 +2409,9 @@ def run_turn(
     last_gate_clear_assistant_text = ""
     # The reply written beside a display-only call in the step before (see _display_only_reply).
     display_only_reply = ""
+    # The reply the person gets if the model has nothing to add after the host's facts.
+    standing_reply = ""  # the reply a note asked about: it goes out if the model leaves it as it is
+    asked_to_run_at: int | None = None  # the step whose reply was sent back for missing test runs
 
     def _record_turn_llm_error(err: LLMError) -> None:
         # Failure belongs to the answer attempt, not to accepted conversation
@@ -2294,7 +2426,11 @@ def run_turn(
         str(prompt or "").strip() for prompt in (ephemeral_system_messages or [])
     ]
     ephemeral_turn_system_messages = [prompt for prompt in ephemeral_turn_system_messages if prompt]
-    if image_paths and _IMAGE_ATTACHMENT_TURN_SYSTEM_HINT not in ephemeral_turn_system_messages:
+    if (
+        image_paths
+        and not reads_text_only(self.client)
+        and _IMAGE_ATTACHMENT_TURN_SYSTEM_HINT not in ephemeral_turn_system_messages
+    ):
         _append_controller_ephemeral_system_message(
             ephemeral_turn_system_messages,
             _IMAGE_ATTACHMENT_TURN_SYSTEM_HINT,
@@ -2314,6 +2450,10 @@ def run_turn(
         str(prompt or "").strip() for prompt in (ephemeral_user_messages or [])
     ]
     ephemeral_turn_user_messages = [prompt for prompt in ephemeral_turn_user_messages if prompt]
+    if kept_context is not None:
+        ephemeral_turn_user_messages.insert(
+            0, kept_context.content if keep_context_in_history else kept_context.full
+        )
     ephemeral_turn_user_messages.extend(hook_turn_user_messages)
     turn_language = ""
     turn_script = ""
@@ -2559,11 +2699,14 @@ def run_turn(
 
         turn_tools[SEND] = message_tool(self.surface)
         ephemeral_turn_system_messages.append(GUIDANCE)
+    # Rules that stay the same as long as the owl's tools do. They stand before the conversation:
+    # after it, each step of the turn would pay for them again.
+    owl_standing_rules: list[str] = []
     owl_team_actions: tuple[str, ...] = ()
     owl_named_handoff = False
     owl_recipients: dict[str, str] = {}
     owl_team_receipts: list[dict[str, Any]] = []
-    owl_roster_requested = False
+    owl_unknown_recipients = 0
     specialists = None
     if owl_mode:
         from ..owl_source_content import SOURCE_GUIDANCE, fence_owl_results, owl_source
@@ -2574,6 +2717,7 @@ def run_turn(
             TEAM_WRITES,
             SpecialistTurn,
             missing_recipients,
+            refresh_recipients,
             scope_team_tools,
             team_guidance,
             team_receipt,
@@ -2581,7 +2725,7 @@ def run_turn(
             update_recipient_names,
         )
 
-        ephemeral_turn_system_messages.append(SOURCE_GUIDANCE)
+        owl_standing_rules.append(SOURCE_GUIDANCE)
         if not getattr(self, "owl_connection_cards_enabled", True):
             # A routine or returned assignment cannot ask the person to sign in.
             # Already connected app tools keep their ordinary access checks.
@@ -2601,14 +2745,12 @@ def run_turn(
             ephemeral_turn_system_messages.append(PEER_GUIDANCE)
         elif owl_team_actions:
             specialists = SpecialistTurn.for_turn(self, owl_team_actions)
-            ephemeral_turn_system_messages.append(
-                team_guidance(owl_team_actions, lead=specialists is not None)
-            )
+            owl_standing_rules.append(team_guidance(owl_team_actions, lead=specialists is not None))
         question_cards = getattr(self, "owl_question_cards", None)
         if question_cards is not None and question_cards.publish is not None:
             from ...acp.owl_decisions import DECISION_GUIDANCE, FIRST_RUN_CARD_GUIDANCE
 
-            ephemeral_turn_system_messages.append(DECISION_GUIDANCE)
+            owl_standing_rules.append(DECISION_GUIDANCE)
             if question_cards.first_run is not None:
                 from ...bots.owl_system import first_run_section
 
@@ -2680,7 +2822,7 @@ def run_turn(
             },
         )
     turn_tool_list = _registered_tool_schema_list(turn_tools, self.tool_list)
-    from ..tool_discovery import model_visible, offer_turn_tools
+    from ..tool_discovery import model_visible, offer_tool, offer_turn_tools
 
     # Deferred private tools have supplied no private observations and are not
     # offered to the model yet. They must not disable ordinary streaming or
@@ -2900,7 +3042,14 @@ def run_turn(
         turn_reply_check(
             self,
             request=str(instruction or ""),
-            context=ephemeral_turn_user_messages,
+            context=[
+                *(
+                    [kept_context.full, *ephemeral_turn_user_messages[1:]]
+                    if keep_context_in_history
+                    else ephemeral_turn_user_messages
+                ),
+                *((context_after,) if context_after else ()),
+            ],
             log_start=log_position(self.store),
             earlier_turns=any(
                 message.get("role") == "assistant"
@@ -3029,11 +3178,9 @@ def run_turn(
 
     recent_visible_non_repo_history = _recent_visible_non_repo_history(self.messages)
     if chat_only:
-        # Host-initiated greetings and investigations must not inherit history or tools.
-        if greeting:
-            from ...bots.owl_system import OWL_GREETING
-
-            system = OWL_GREETING
+        # What a host starts itself must not inherit history or tools.
+        if text_only_system:
+            system = text_only_system
         elif investigation:
             system = (
                 "You are the lead owl. Investigate the reported failure using only the supplied facts. "
@@ -3044,7 +3191,7 @@ def run_turn(
         else:
             system = CHAT_ONLY_SYSTEM_PROMPT
         chat_messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
-        if not investigation and not greeting and recent_visible_non_repo_history:
+        if not investigation and not text_only_system and recent_visible_non_repo_history:
             chat_messages.extend(recent_visible_non_repo_history)
         chat_messages.append({"role": "user", "content": instruction})
         if not _deadline_allows(
@@ -3231,9 +3378,22 @@ def run_turn(
     owl_file_outcomes = OwlFileOutcomes()
     owl_file_changes: dict[str, FileChangeRecord] = {}
     owl_outcome_repairs = 0
+    # The files it put in the chat. An answer naming one that isn't there is sent back once.
+    owl_deliveries = OwlDeliveries(Path(self.root))
+
+    def _show_owl_files(files: list[str], step: int) -> list[str]:
+        """Put these in the chat without a model call. Returns the ones that couldn't be."""
+        shown = attach_finished_files(turn_tools, owl_deliveries, files)
+        if shown:
+            self.store.append("owl_files_attached", {"step": step, "files": shown})
+        return [path for path in files if path not in shown]
+
+    owl_delivery_told = False
     # The owl's opening note named its next step and no step has run since: it is told so once.
     owl_note_unfollowed = False
     owl_note_repairs = 0
+    owl_result_repairs = 0
+    owl_held_back_told = False
     # An opening note was sent, a tool searched for or a step tried, and no step has produced
     # anything (each one tried failed before doing anything): whether its answer says the turn
     # produced a result (read by the ACP host from the turn's outcome: acp/owl_turn.py).
@@ -3241,7 +3401,15 @@ def run_turn(
     owl_sought_tool = False
     owl_step_shown = False
     owl_step_produced = False
+    owl_step_errors: list[str] = []
     self.owl_answer_claims_result = None
+    # Whether the answer was read against the steps that did not happen, and says of none of them
+    # that it did (read by the ACP host from the turn's outcome: acp/owl_turn.py).
+    self.owl_undone_steps_told = False
+    # The attached lists that reading or adding up was refused for, and that no later step worked
+    # out. The ACP host shows no answer while one is left (acp/owl_turn.py).
+    owl_refused_lists = RefusedLists()
+    self.owl_lists_settled = True
     # Whether its answer says nothing of what its last steps on its own computer led to, which it
     # didn't look at, and tells of each that may or may not have gone out (read by the ACP host
     # from the turn's outcome: acp/owl_turn.py).
@@ -3258,6 +3426,12 @@ def run_turn(
     # Past that cap the owl takes no more steps, and answers from what it has: a turn is not
     # ended without the answer it could already give.
     owl_answer_only = False
+    # The steps a person said no to: its answer never says one of them happened.
+    owl_declined_steps: list[UnconfirmedStep] = []
+    owl_declined_calls = 0
+    # Set by the ACP host as the person says no, whichever step or helper had asked: a tool that
+    # only reports the refusal in its result can't let the turn go on to another step.
+    self.owl_step_declined = False
     owl_retry_at: dict[str, float] = {}
     # Steps refused before anything was done, with nothing done since.
     owl_refused_steps: set[str] = set()
@@ -3267,39 +3441,23 @@ def run_turn(
         # Renew this guidance on each turn without archiving a copy after each request.
         _append_controller_ephemeral_system_message(
             ephemeral_turn_system_messages,
-            "Never fill a gap with a plausible fact. Ground consequential facts in this "
-            "request, a file, remembered facts or successful observations. Only cite pages "
-            "you opened. When evidence is missing, say what you couldn't find or confirm, "
-            "name where you looked if you actually looked, and offer one way to get it. "
-            "Describe failures in plain words without quoting internal diagnostics. "
-            "Use the conversation alone if saved notes aren't available, and mention the gap "
-            "only when it matters. For a proposal or capability question, explain prerequisites "
-            "conditionally. Do not check accounts, show sign-in cards, save preferences or "
-            "schedule work. Missing app tools do not establish that an account is disconnected. "
-            "If an unanswered decision has "
-            "a few clear options, use the question card by itself and wait for an answer. "
-            "Check the shared profile and known preferences first. Ask open-ended questions "
-            "in plain text. Preserve partial results. "
-            "When asked to create or edit a file in a workspace or project, use workspace "
-            "tools at the requested path only with the required permissions and approvals. "
-            "Verify the change there and confirm the location or explain what failed. "
-            "A file card cannot replace that edit. Attach a copy only if asked. "
-            "A file this owl delivered earlier on a file card is not in the workspace: open it "
-            "with read_owl_file and save the changed whole file with make_owl_file under the "
-            "same name with replace. "
-            "For downloads and other files to deliver in chat, including templates, use "
-            "make_owl_file when a new attachment is needed. The verified file card supplies "
-            "the link and summary. Honor any requested chat content and report failures. Otherwise "
-            "give just a distinct finding or a brief acknowledgement. "
-            "If the attached CSV cannot be read, explain why and ask for another copy. "
-            "After a denied or expired "
-            "approval, stop that action without rephrasing or retrying it. If the person asks for "
-            "it again in a later message, that is a new request: take the step, and its own "
-            "approval asks them if it needs to. Don't ask first whether you should.",
+            OWL_TURN_NOTE,
             intervention_class="context_setup",
             detail="owl_truthful_outcomes",
             step=0,
         )
+        owl_call = getattr(self, "owl_call", None)
+        if isinstance(owl_call, dict):
+            from ...bots.reply_style import owl_call_note
+
+            # The reply is read aloud: spoken-style rules for this turn only.
+            _append_controller_ephemeral_system_message(
+                ephemeral_turn_system_messages,
+                owl_call_note(room=owl_call.get("room") is True),
+                intervention_class="context_setup",
+                detail="owl_live_call",
+                step=0,
+            )
         owl_progress = TurnUpdates(
             watched=True, started_at=perf_counter(), clock=perf_counter, allow_long_forecast=True
         )
@@ -3517,6 +3675,9 @@ def run_turn(
             TOOL_NAME as ARTIFACT_BINDING_TOOL,
         )
         from ..task_artifact_binding import (
+            TOOL_RULES as ARTIFACT_BINDING_RULES,
+        )
+        from ..task_artifact_binding import (
             bind_declared_requirements,
             bind_path_interpretation,
             binding_parameters,
@@ -3600,7 +3761,11 @@ def run_turn(
                     "error": "invalid_task_artifacts",
                     "message": str(exc)
                     + (
-                        ""
+                        # Only bookkeeping was refused. The work, and any access it needs, isn't.
+                        " Correct the entry or leave it out. This declaration only records the "
+                        "request, and the task does not wait for it: carry on with the tools that "
+                        "do the work, which ask the user themselves for access they need. Do not "
+                        "ask the user to confirm or repeat a path for it."
                         if retryable
                         else " The other calls in this response start the work, so the declaration cannot be sent again in this turn. Continue with the task."
                     ),
@@ -3702,20 +3867,9 @@ def run_turn(
         # tool that came and went with the request would make every turn that
         # differs start with nothing cached. Whether to ask is said in the
         # turn's own guidance below, which follows the conversation.
-        # On Owl turns the declaration is often a no-op. Keep its schema and
-        # short description stable, and send the full protocol with the offer.
-        binding_description = ARTIFACT_BINDING_DESCRIPTION
-        binding_details = ""
-        if owl_mode:
-            binding_description = (
-                "Declare named local paths and checkable requirements once before work, only "
-                "when the host asks for task_artifacts or offers it this turn. A declaration "
-                "grants no access, performs no actions and never proves completion."
-            )
-            binding_details = ARTIFACT_BINDING_DESCRIPTION + "\n"
         turn_tools[ARTIFACT_BINDING_TOOL] = ToolDef(
             name=ARTIFACT_BINDING_TOOL,
-            description=binding_description
+            description=ARTIFACT_BINDING_DESCRIPTION
             + f" The current active_workdir is {turn_path_base!r} relative to workspace_root. Returned paths use path_base workspace_root."
             + (
                 f" The host's default deliverable directory for this task is {turn_output_directory!r}. "
@@ -3740,7 +3894,8 @@ def run_turn(
         )
     if acceptance_contract is not None and not artifact_binding_offered and request_commands:
         artifact_binding_guidance = (
-            "task_artifacts is optional in this turn."
+            ARTIFACT_BINDING_RULES
+            + "\ntask_artifacts is optional in this turn."
             + command_guidance
             + " Do not spend a response on it: put it first in the same response as the tool "
             "calls that start your work, with paths as an empty list unless the request also "
@@ -3749,13 +3904,14 @@ def run_turn(
         )
         _append_controller_ephemeral_system_message(
             ephemeral_turn_system_messages,
-            binding_details + artifact_binding_guidance,
+            artifact_binding_guidance,
             intervention_class="context_setup",
             detail="task_requirements_optional_guidance",
         )
     if acceptance_contract is not None and artifact_binding_offered:
         artifact_binding_guidance = (
-            "For ordinary repository work, when a request names files to create/change, inputs to use, or files to preserve, "
+            ARTIFACT_BINDING_RULES
+            + "\nFor ordinary repository work, when a request names files to create/change, inputs to use, or files to preserve, "
             "call task_artifacts once per user request, before actions or verification. After "
             "a successful declaration, proceed without repeating it. Read-only context such as saved "
             "memory may be consulted first. Use exactly the published schema. "
@@ -3786,7 +3942,7 @@ def run_turn(
         )
         _append_controller_ephemeral_system_message(
             ephemeral_turn_system_messages,
-            binding_details + artifact_binding_guidance,
+            artifact_binding_guidance,
             intervention_class="context_setup",
             detail="task_artifact_interpretation_guidance",
         )
@@ -3822,7 +3978,16 @@ def run_turn(
     unified_repro_guidance = bool(
         _reproduction_first_enabled(self.cfg) and self.subagent_depth == 0
     )
-    if unified_repro_guidance and execution_safeguards_enabled:
+    # The directive is resent on every step, so it is spent only where a reproduction
+    # can actually be run; the gate still binds from observed runs either way. An owl is the
+    # person's assistant: a protocol for repairing code has no place in its chat.
+    can_run_reproduction = bool(_REPRODUCTION_RUN_TOOLS & turn_tools.keys())
+    if (
+        unified_repro_guidance
+        and execution_safeguards_enabled
+        and can_run_reproduction
+        and not owl_mode
+    ):
         _append_controller_ephemeral_system_message(
             ephemeral_turn_system_messages,
             REPRODUCTION_FIRST_CONDITIONAL_DIRECTIVE,
@@ -3868,6 +4033,13 @@ def run_turn(
             background_processes_started_this_turn - background_processes_killed_this_turn,
         )
 
+    def _turn_office_losses() -> FinishFacts:
+        """What commands left out of Office files, whatever else the turn was about."""
+        if self.office_originals is None:
+            return FinishFacts()
+        losses = self.office_originals.still_lost(shown=shown_in(self.root))
+        return FinishFacts(office_losses=tuple(map(str, losses)))
+
     def _turn_finish_facts() -> FinishFacts:
         contract = execution_state.acceptance_contract
         if contract is None:
@@ -3898,6 +4070,7 @@ def run_turn(
             created_paths=(
                 execution_state.agent_created_paths & execution_state.turn_touched_repo_paths
             ),
+            touched_paths=execution_state.turn_touched_repo_paths,
             written_paths=[path for path in written_request_paths if path not in declared_paths],
             services_not_ready=_turn_services_not_ready(),
         )
@@ -4029,6 +4202,7 @@ def run_turn(
         and self.runtime_kind == RuntimeKind.INTERACTIVE_CHAT
     )
     completion_gate_enabled = execution_follow_through_enabled
+    work_started_at = time()  # as Git dates its commits
     workspace_git_base = resolve_workspace_git_base(self.root) if completion_gate_enabled else None
     # What Git does not track, as the turn begins: the end-of-turn check can then
     # tell that a log, build output or an ignored folder was removed.
@@ -4187,6 +4361,7 @@ def run_turn(
     root_shell_recovery_sent = False
     stagnation_nudges_sent = 0
     blocked_steps_in_a_row = 0
+    unreadable_calls_in_a_row = 0
     exploration_attempt_call_counts: dict[str, int] = {}
     exploration_attempt_similarity_counts: dict[str, int] = {}
     consecutive_exploration_success_count = 0
@@ -4238,6 +4413,7 @@ def run_turn(
     tool_markup_recoveries = 0
     output_limit_recoveries = 0
     repeated_overflow_recoveries = 0
+    refused_after_shortening: int | None = None
     output_limit_recovery_pending = False
     tool_contract_recoveries = 0
     tool_contract_recovery_pending = False
@@ -5165,6 +5341,17 @@ def run_turn(
         steps_attempted = step
         _deliver_completed_children(step=step)
         step_ephemeral_suffix_system_messages: list[str] = []
+        if owl_mode and self.owl_step_declined:
+            owl_answer_only = True
+            # For this turn's requests only: left in the history, it would steer the answers to
+            # the person's next messages, in the language of this one.
+            _append_controller_ephemeral_system_message(
+                step_ephemeral_suffix_system_messages,
+                OWL_STEP_DECLINED,
+                intervention_class="other",
+                detail="owl_step_declined",
+                step=step,
+            )
         can_mark_social = (
             owl_mode
             and reply_check is not None
@@ -5330,6 +5517,7 @@ def run_turn(
             from ...memory_evidence import (
                 INPUT_KEY,
                 bind_session_receipts,
+                notes_where_they_were,
                 project_history,
                 session_receipts,
             )
@@ -5366,6 +5554,7 @@ def run_turn(
                     source_reader=lambda **args: read_source_context(self, **args),
                     bound=kept_receipts,
                 )
+                messages = notes_where_they_were(messages, getattr(self, "_placed_notes", []))
             # Availability notices stay in the suffix. A present (even empty)
             # snapshot is read afresh and keeps its receipt metadata.
             memory_in_prefix = prefix_memory_snapshot and bool(supplied)
@@ -5377,6 +5566,7 @@ def run_turn(
                     *messages,
                 ],
                 prefix_system_prompts=(
+                    *owl_standing_rules,
                     *((memory_context,) if memory_in_prefix else ()),
                     *prefix_budget_notes,
                 ),
@@ -5384,6 +5574,7 @@ def run_turn(
                     turn_prompts if memory_in_prefix else (*turn_prompts, memory_context)
                 ),
                 turn_user_contexts=user_context_messages,
+                trailing_user_contexts=(context_after,) if context_after else (),
                 step_system_prompts=suffix_prompts,
                 turn_request=user_message if peer_message is None else None,
             )
@@ -5459,10 +5650,15 @@ def run_turn(
 
         streamed_text_emitted = False
         tool_markup_filter = ToolCallMarkupFilter()
-        # What the person has seen of this response. If they stop it, the session keeps this
-        # (AgentSession._keep_stopped_reply). Private material never leaves the step this way.
+        reply_stands_filter = ReplyStandsFilter() if standing_reply else None
+        # What the person has seen of this response. If they stop it or it fails, the session keeps
+        # this (AgentSession._keep_unfinished_reply). Private material never leaves the step this
+        # way.
         self._forget_recorded_reply()
         shown_reply: list[str] = []
+        # Set while the provider is asked again after the reply broke off. The new attempt may
+        # never write anything, so the text before it counts as shown until the new one replaces it.
+        shown_reply_superseded = False
         keep_shown_reply = not (
             owl_mode
             or self.subagent_depth > 0
@@ -5476,9 +5672,12 @@ def run_turn(
             _shown: list[str] = shown_reply,
             _keep: bool = keep_shown_reply,
         ) -> None:
-            nonlocal streamed_text_emitted
+            nonlocal shown_reply_superseded, streamed_text_emitted
             if delta:
-                if _keep:
+                if shown_reply_superseded and delta.strip():
+                    shown_reply_superseded = False
+                    _shown.clear()
+                if _keep and not shown_reply_superseded:
                     if not _shown:
                         self._shown_reply = (len(self.messages), _shown)
                     _shown.append(delta)
@@ -5492,22 +5691,32 @@ def run_turn(
             _filter: ToolCallMarkupFilter = tool_markup_filter,
             _has_tools: bool = bool(turn_tool_list),
             _hold_social_marker: bool = can_mark_social,
+            _stands_filter: ReplyStandsFilter | None = reply_stands_filter,
         ) -> bool:
             _throw_if_cancelled()  # interruptible mid-stream (see _on_reasoning_delta)
             if _hold_social_marker:
                 # The final reply is already held for review. Keep its private marker off the wire.
                 return False
             visible = _filter.feed(delta) if _has_tools else delta
+            if _stands_filter is not None:
+                visible = _stands_filter.feed(visible)
             _emit_filtered_text_delta(visible)
             return bool(visible.strip())
 
         def _on_stream_restart(
             _filter: ToolCallMarkupFilter = tool_markup_filter,
             _shown: list[str] = shown_reply,
+            _stands_filter: ReplyStandsFilter | None = reply_stands_filter,
+            *,
+            asked_again: bool = False,
         ) -> None:
-            nonlocal streamed_text_emitted
+            nonlocal shown_reply_superseded, streamed_text_emitted
             _filter.reset()
-            _shown.clear()
+            if _stands_filter is not None:
+                _stands_filter.reset()
+            shown_reply_superseded = asked_again and bool(_shown)
+            if not shown_reply_superseded:
+                _shown.clear()
             if live_reasoning_sink is not None:
                 live_reasoning_sink.restart()
             had_visible_text = streamed_text_emitted
@@ -5528,7 +5737,9 @@ def run_turn(
 
         # Duck-typed channel consumed by the LLM client's retry recorder; a
         # plain callable attribute keeps every chat() signature unchanged.
-        _on_text_delta.stream_restart = _on_stream_restart  # type: ignore[attr-defined]
+        _on_text_delta.stream_restart = partial(  # type: ignore[attr-defined]
+            _on_stream_restart, asked_again=True
+        )
 
         # Apply resolved operations before user steering at the worker-thread
         # step boundary. The UI validates and queues these operations, but only
@@ -5676,6 +5887,7 @@ def run_turn(
         output_limit_seen_in_reply = False
         request_messages = _request_messages_for_step(self.messages)
         local_oversize = False
+        refused_request: LLMError | None = None
         try:
             if self.conversation_compactor is not None:
                 pre_compact_message_count = len(self.messages)
@@ -5921,7 +6133,12 @@ def run_turn(
             resp = e.response
             output_limit_reached = True
             _record_deadline_duration(DeadlineOperation.MAIN_LLM, operation_started)
-        except LLMError as e:
+        except LLMError as caught:
+            refused_request = caught
+        # Handled after the except block: a request made inside it would carry this error as its
+        # context, and its own failure would be read as this one (too long, not worth a retry).
+        if refused_request is not None:
+            e = refused_request
             context_overflow_recovered = False
             compact_for_overflow = getattr(
                 self.conversation_compactor,
@@ -6150,7 +6367,14 @@ def run_turn(
                             # The real limit is lower than anything known here. The next step
                             # starts from the shortened conversation and shortens it further;
                             # with nothing left to remove it ends with this same error.
-                            repeated_overflow_recoveries += 1
+                            still_refused = estimate_request_tokens(self.messages, None)
+                            if (
+                                refused_after_shortening is not None
+                                and still_refused
+                                > refused_after_shortening * (1 - LITTLE_FREED_SHARE)
+                            ):
+                                repeated_overflow_recoveries += 1
+                            refused_after_shortening = still_refused
                             self.store.append(
                                 "warning",
                                 {
@@ -6180,6 +6404,10 @@ def run_turn(
                         if salvage_exit is not None:
                             return salvage_exit
                         raise
+
+                else:
+                    # The chat could not be shortened because the model can't be asked now.
+                    e = getattr(self.conversation_compactor, "unavailable_error", None) or e
 
             if context_overflow_recovered:
                 pass
@@ -6320,7 +6548,7 @@ def run_turn(
                 )
                 if salvage_exit is not None:
                     return salvage_exit
-                raise
+                raise e
 
         if not output_limit_reached:
             # Anthropic Messages and chat-completions replies cut off by the output limit
@@ -6471,6 +6699,12 @@ def run_turn(
             taints=durable_response_taints,
             tool_metadata_by_name=tool_retention_metadata,
         )
+        # Pages the provider's own search found can be opened like those of web_search.
+        searched = provider_search_results(
+            getattr(persistence_safe_response_with_replay, "provider_metadata", None)
+        )
+        if searched is not None:
+            self.store.append(PROVIDER_WEB_SEARCH_EVENT, {"step": step, "result": searched})
         persistence_safe_response = (
             strip_ephemeral_provider_state_for_persistence(persistence_safe_response_with_replay)
             if ephemeral_tools_exposed
@@ -6660,6 +6894,9 @@ def run_turn(
             resp = LLMResponse(content=display_only_reply, tool_calls=[], raw={})
             response_contentless = False
             self.store.append("display_only_reply_kept", {"step": step})
+        if standing_reply and not resp.tool_calls and says_reply_stands(resp.content or ""):
+            resp = LLMResponse(content=standing_reply, tool_calls=[], raw={})
+            self.store.append("standing_reply_kept", {"step": step})
         display_only_reply = _display_only_reply(resp)
         if response_contentless:
             # An empty aggregation may still have delivered deltas. Neither
@@ -6708,13 +6945,35 @@ def run_turn(
                 continue
 
         tool_calls = resp.tool_calls
+        if owl_mode and self.owl_step_declined:
+            owl_answer_only = True
+            # The gate would send the owl back to the work the person just stopped.
+            completion_gate_enabled = False
         if owl_answer_only and tool_calls:
             _on_stream_restart()
+            if self.owl_step_declined and not owl_declined_calls and _step_limit_allows_more(step):
+                # Not every model can be held to answering without a call: it is told once more.
+                owl_declined_calls += 1
+                continue
             self.owl_loop_ended = True
             return _finish_with_host_message(
                 "I couldn’t make progress with the available information.",
                 reason="blocked",
                 exit_code=1,
+            )
+        # A message from an earlier turn may hold an id for an owl that has since been renamed or
+        # removed. The current name is looked up here, before a sharing card is offered.
+        unknown_recipient = bool(
+            owl_team_actions and ASSIGN in owl_team_actions and LIST in owl_team_actions
+        ) and any(
+            call.name == ASSIGN and missing_recipients(call.arguments, owl_recipients)
+            for call in tool_calls
+        )
+        if unknown_recipient:
+            refresh_recipients(turn_tools[LIST], owl_recipients, cancellation_token, self.surface)
+            unknown_recipient = any(
+                call.name == ASSIGN and missing_recipients(call.arguments, owl_recipients)
+                for call in tool_calls
             )
         if specialists and (team_review := specialists.review(tool_calls, owl_recipients)):
             _on_stream_restart()
@@ -6731,29 +6990,30 @@ def run_turn(
                 step=step,
             )
             continue
-        # A previous message may contain an id for an owl that has since been
-        # renamed or removed. Resolve the name before offering a sharing card.
-        if (
-            owl_team_actions
-            and ASSIGN in owl_team_actions
-            and LIST in owl_team_actions
-            and any(
-                call.name == ASSIGN and missing_recipients(call.arguments, owl_recipients)
-                for call in tool_calls
-            )
-        ):
+        if unknown_recipient:
             _on_stream_restart()
-            if owl_roster_requested:
+            owl_unknown_recipients += 1
+            if owl_unknown_recipients >= OWL_HELD_BATCHES:
                 return _finish_with_host_message(
                     "I couldn't confirm who should receive this task. Which owl did you mean?",
                     reason="blocked",
                     exit_code=1,
                 )
-            owl_roster_requested = True
+            # Someone who named no owl asked for the work, not for a choice between owls.
+            here = (
+                "do the work here"
+                if "start_owl_worker" not in turn_tools
+                else "do the work here, or start background work with start_owl_worker"
+            )
             _append_controller_system_message(
-                "No action from this step ran. Call list_bots now, on its own. Use the "
+                "No action from this step ran: no owl here was found for it. If the person "
+                f"named no owl, {here}. If they named one, call list_bots now, on its own. Use the "
                 "current recipient id to share the task only once, after checking the name. "
-                "If there is no unique match, ask the person which owl they mean.",
+                "If there is no unique match, ask the person which owl they mean."
+                if owl_unknown_recipients == 1
+                else "No action from this step ran: that recipient still isn't an owl here. Don't "
+                f"hand this over again. If the person named no owl, {here}. If they named one, "
+                "ask them which owl they mean.",
                 intervention_class="repeated_failure_block",
                 detail="owl_recipient_lookup",
                 step=step,
@@ -6811,7 +7071,7 @@ def run_turn(
                     or (call.name in owl_team_actions and call.name in TEAM_WRITES)
                     or (
                         call.name.startswith("mcp__agents__")
-                        and owl_host_action(
+                        and owl_host_receipt_kind(
                             getattr(self, "own_computer_grant", None),
                             "agents",
                             call.name.removeprefix("mcp__agents__"),
@@ -7123,6 +7383,8 @@ def run_turn(
                 else:
                     repo_unknown_tool_activity_observed = True
             same_batch_read_cache = _SameBatchReadReuseCache()
+            if self.tool_output_offloader is not None:
+                self.tool_output_offloader.start_round()
             parallel_subagent_run_ids: dict[str, str] = {}
             turn_scoped_subagent_run_ids: dict[str, str] = {}
             parallel_subagent_wait_state: dict[str, Any] = {}
@@ -7207,7 +7469,7 @@ def run_turn(
                             cancellation_token,
                         )
                     if (
-                        tool_name in FILE_CHANGE_TOOLS
+                        tool_name in FILE_STEP_TOOLS
                         and (getattr(tool, "metadata", None) or {}).get("tool_type") == "builtin"
                         and source_call is not None
                     ):
@@ -7788,6 +8050,8 @@ def run_turn(
                     )
                 )
                 invalid_tool_arguments_json = _tool_call_has_invalid_tool_arguments_json(tc)
+                if not invalid_tool_arguments_json:
+                    unreadable_calls_in_a_row = 0
                 subagent_blocked_by_turn_policy = (
                     str(tc.name or "").strip().lower() == "subagent_run"
                     and subagent_turn_policy.reason == "user_opt_out"
@@ -7805,6 +8069,11 @@ def run_turn(
                     )
                 elif invalid_tool_arguments_json:
                     result = _invalid_tool_arguments_json_result()
+                    # The model has been told what is wrong. Its next damaged call differs a
+                    # little from this one, so they are counted together, not by arguments.
+                    unreadable_calls_in_a_row += 1
+                    if unreadable_calls_in_a_row > MAX_IDENTICAL_TOOL_CALL_FAILURES:
+                        step_blocked_calls += 1
                     _record_controller_intervention(
                         "other",
                         "invalid_tool_arguments_json",
@@ -7874,6 +8143,14 @@ def run_turn(
                     result = {
                         "error_code": "owl_missing_result",
                         "error": "Use the exact reference from the original preview. Do not retry other offsets.",
+                        "dispatched": False,
+                        "dispatch_state": "not_dispatched",
+                    }
+                elif owl_mode and self.owl_step_declined:
+                    # A person said no to a step of this batch: nothing after it runs.
+                    result = {
+                        "error_code": "owl_step_declined",
+                        "error": "Not run: the person declined a step before this one.",
                         "dispatched": False,
                         "dispatch_state": "not_dispatched",
                     }
@@ -8112,9 +8389,26 @@ def run_turn(
                         effective_tool_arguments = copy.deepcopy(
                             pre_tool_hook_result.modified_input
                         )
+                    blocked_reason = ""
                     if pre_tool_hook_result.blocked:
-                        pre_tool_blocked = True
                         blocked_reason = pre_tool_hook_result.reason or f"{tc.name} blocked by hook"
+                    elif pre_tool_hook_result.ask_requested:
+                        blocked_reason = (
+                            hook_approval_refusal(
+                                surface=self.surface,
+                                non_interactive=self.non_interactive,
+                                tool_name=effective_tool_name,
+                                tool_input=redact_sensitive_tool_arguments(
+                                    effective_tool_name,
+                                    effective_tool_arguments,
+                                    boundary=sensitive_boundary,
+                                ),
+                                reason=pre_tool_hook_result.ask_reason,
+                            )
+                            or ""
+                        )
+                    if blocked_reason:
+                        pre_tool_blocked = True
                         _record_controller_intervention(
                             "safety_block",
                             "pre_tool_use_hook",
@@ -9114,7 +9408,8 @@ def run_turn(
                     # a file the agent created this turn has no dependants yet.
                     scope_inputs = tuple(
                         sorted(
-                            execution_state.touched_repo_paths - execution_state.agent_created_paths
+                            execution_state.turn_touched_repo_paths
+                            - execution_state.agent_created_paths
                         )
                     )
                     if scope_inputs and (
@@ -9241,8 +9536,10 @@ def run_turn(
                     _regression_baseline_enabled(self.cfg)
                     and execution_safeguards_enabled
                     and not execution_state.regression_baseline_pre_edit_nudge_sent
-                    and verification_relevant_generation_before_tool == 0
-                    and execution_state.verification_relevant_edit_generation >= 1
+                    and verification_relevant_generation_before_tool
+                    == execution_state.turn_start_generation
+                    and execution_state.verification_relevant_edit_generation
+                    > execution_state.turn_start_generation
                     and known_verification_commands
                     and not execution_state.has_usable_pre_edit_baseline()
                 ):
@@ -9464,6 +9761,9 @@ def run_turn(
                     failure = (
                         tool_cause(result_dict, effective_tool_name, effective_tool_arguments)
                         if status != "done"
+                        # A tool that isn't there did nothing.
+                        else ErrorCause.TOOL_FAILED
+                        if tool_unavailable
                         else None
                     )
                     tool_metadata = getattr(tool, "metadata", None) or {}
@@ -9533,6 +9833,11 @@ def run_turn(
                     read_only = (
                         effective_tool_name in WEB_TOOL_NAMES
                         or document_action_reads(effective_tool_name, effective_tool_arguments)
+                        # The Engine's own check of a file opens it and changes nothing.
+                        or (
+                            effective_tool_name == "artifact_check"
+                            and tool_metadata.get("tool_type") == "builtin"
+                        )
                         or _owl_step_reads(
                             tool_metadata,
                             effective_tool_arguments,
@@ -9556,26 +9861,18 @@ def run_turn(
                         )
                     )
                     file_step = (
-                        effective_tool_name in FILE_CHANGE_TOOLS
+                        effective_tool_name in FILE_STEP_TOOLS
                         and tool_metadata.get("tool_type") == "builtin"
+                        # A look at a document changes no file.
+                        and not document_action_reads(effective_tool_name, effective_tool_arguments)
                     )
+                    self.owl_undone_steps_told = False
                     # A call held back before it reached its tool has no record: it changed nothing.
                     file_changes = owl_file_changes.pop(tc.id, None) or FileChangeRecord()
-                    # A file for the person is saved whole, or not at all and the tool says why.
-                    owl_file_step = (
-                        effective_tool_name == "make_owl_file"
-                        and tool_metadata.get("tool_type") != "mcp"
-                        and (failure is None or result_dict.get("dispatched") is False)
-                    )
-                    if owl_file_step:
-                        named = file_changes.names(
-                            [str(effective_tool_arguments.get("name") or "file")]
-                        )
-                        if failure is None:
-                            file_changes.changed |= named
                     uncertain = (
                         failure is not None
                         and not read_only
+                        and not tool_unavailable
                         and not (file_step and file_changes.nothing_changed)
                         and result_dict.get("dispatched") is not False
                         and result_dict.get("dispatch_state") != "not_dispatched"
@@ -9640,7 +9937,7 @@ def run_turn(
                             result=_owl_step_message(result_dict),
                             command=own_command,
                         )
-                    elif file_step or owl_file_step:
+                    elif file_step:
                         owl_file_outcomes.record(
                             call_id=tc.id,
                             tool=tc.name,
@@ -9649,8 +9946,48 @@ def run_turn(
                             result=_owl_step_message(result_dict)
                             or json.dumps(result_dict, ensure_ascii=False),
                             changes=file_changes,
-                            handed_over=owl_file_step,
                         )
+                    elif effective_tool_name == "make_owl_file":
+                        owl_deliveries.gave_a_file |= failure is None
+                        owl_file_outcomes.record(
+                            call_id=tc.id,
+                            tool=tc.name,
+                            arguments=tc.arguments,
+                            result=_owl_step_message(result_dict),
+                            changes=saved_file_record(tc.arguments, result_dict),
+                            whole=True,
+                        )
+                    elif failure is None and host_attach_tool(effective_tool_name, tool_metadata):
+                        owl_deliveries.attached(effective_tool_arguments.get("path"))
+                        owl_file_outcomes.record(
+                            call_id=tc.id,
+                            tool=tc.name,
+                            arguments=tc.arguments,
+                            result=_owl_step_message(result_dict),
+                            changes=attached_file_record(effective_tool_arguments),
+                            whole=True,
+                        )
+                    elif not read_only and failure is None:
+                        owl_file_outcomes.after(
+                            call_id=tc.id,
+                            tool=tc.name,
+                            arguments=tc.arguments,
+                            result=_owl_step_message(result_dict)
+                            or json.dumps(result_dict, ensure_ascii=False, default=str),
+                        )
+                    owl_refused_lists.record(
+                        call_id=tc.id,
+                        tool=effective_tool_name,
+                        arguments=effective_tool_arguments,
+                        server=tool_metadata.get("mcp_server_id"),
+                        refusal=(
+                            _owl_step_message(result_dict)
+                            if failure == ErrorCause.TOOL_FAILED
+                            else None
+                        ),
+                        ok=failure is None,
+                    )
+                    self.owl_lists_settled = not owl_refused_lists.steps
                     if not owl_step_produced and (failure is None or uncertain):
                         from ...acp.updates import shown_owl_step
 
@@ -9659,6 +9996,10 @@ def run_turn(
                             # answer after it rests on its result, not on its own words.
                             owl_step_produced = True
                             self.owl_answer_claims_result = None
+                    elif not owl_step_produced and (error := _owl_step_message(result_dict)):
+                        # What a failed step answered, which the owl may pass on.
+                        if error not in owl_step_errors:
+                            owl_step_errors = [*owl_step_errors, error][-MAX_STEP_ERRORS:]
                     if (uncertain and not own_command) or failure in {
                         ErrorCause.SAFETY,
                         ErrorCause.APP_SIGN_IN,
@@ -9691,6 +10032,10 @@ def run_turn(
                             ):
                                 if callable(emit_file):
                                     emit_file(picture["name"], {"artifact": picture})
+                    if effective_tool_name == "document_operation" and failure is None:
+                        owl_files = getattr(self, "owl_file_tools", None)
+                        if owl_files is not None:
+                            owl_files.documents.saw(effective_tool_arguments, result_dict)
                     if effective_tool_name == "make_owl_file":
                         emit_file = getattr(self.surface, "emit_owl_file_receipt", None)
                         artifact = result_dict.pop("_owl_artifact", None)
@@ -9708,7 +10053,11 @@ def run_turn(
                         # observation on the same upload. Keep retry limits per
                         # exact call, and keep other files' failures independent.
                         receipt_key = (
-                            (effective_tool_name, effective_tool_arguments.get("name"))
+                            (
+                                effective_tool_name,
+                                effective_tool_arguments.get("names")
+                                or effective_tool_arguments.get("name"),
+                            )
                             if effective_tool_name in {"read_owl_csv", "group_owl_csv"}
                             and failure in {None, ErrorCause.TOOL_FAILED}
                             else retry_key
@@ -9719,17 +10068,20 @@ def run_turn(
                         tool_name = result_dict.get("tool_name")
                         # Only the host's own binding of its built-in tool (whatever its alias),
                         # never a same-name tool of another server.
+                        host_binding = (
+                            _called_tool_is(
+                                effective_tool_name, tool_metadata, server_id, tool_name
+                            )
+                            and tool_metadata.get("host_mcp_tool") == tool_name
+                        )
                         host_action = (
-                            owl_host_action(
+                            owl_host_receipt_kind(
                                 getattr(self, "own_computer_grant", None),
                                 server_id,
                                 tool_name,
                                 effective_tool_arguments,
                             )
-                            if _called_tool_is(
-                                effective_tool_name, tool_metadata, server_id, tool_name
-                            )
-                            and tool_metadata.get("host_mcp_tool") == tool_name
+                            if host_binding
                             else None
                         )
                         if failure is None and not result_dict.get("is_error"):
@@ -9738,10 +10090,6 @@ def run_turn(
                             declared_read = (
                                 tool_metadata.get("owl_observed_read") is True
                                 or tool_metadata.get("owl_hub_read") is True
-                                or (
-                                    effective_tool_name == "session_artifact_read"
-                                    and tool_metadata.get("tool_type") == "builtin"
-                                )
                             )
                             grant = getattr(self, "own_computer_grant", None)
                             # The step ran inside the owl's own computer (its desktop or browser),
@@ -9802,6 +10150,20 @@ def run_turn(
                                         # what its earlier input there did (owl_turn.py). Its
                                         # clipboard, files or list of pages don't.
                                         host_receipt["screen"] = True
+                            elif host_binding and (
+                                agents_step := agents_step_receipt(
+                                    grant,
+                                    server_id,
+                                    result_dict["structured_content"].get("owlHostAction")
+                                    if isinstance(result_dict.get("structured_content"), dict)
+                                    else None,
+                                )
+                            ):
+                                # The host's own agents server says it carried the step out: a
+                                # change to a routine, the app's settings, the owl's own next look.
+                                host_receipt = {
+                                    "kind": "read" if agents_step == "hostRead" else agents_step
+                                }
                             elif own_command:
                                 host_receipt = {"kind": OWN_COMPUTER_COMMAND}
                                 if tool_metadata.get("owl_only_starts") is True:
@@ -9878,6 +10240,10 @@ def run_turn(
                                         if file_changes.changed
                                         else FILE_UNCHANGED_RECEIPT
                                     }
+                            elif engine_receipt := engine_step_receipt(
+                                effective_tool_name, tool_metadata, result_dict
+                            ):
+                                host_receipt = engine_receipt
                             elif (
                                 result_dict.get("completed") is True
                                 and isinstance(grant, OwnComputerGrant)
@@ -9910,11 +10276,7 @@ def run_turn(
                             # An input on its own computer whose outcome is unknown: whether it
                             # happened shows in the owl's next look at its screen (owl_turn.py).
                             host_receipt = {"kind": "ownComputerInput"}
-                        elif (
-                            failure is not None
-                            and (file_step or owl_file_step)
-                            and file_changes.nothing_changed
-                        ):
+                        elif failure is not None and file_step and file_changes.nothing_changed:
                             host_receipt = {"kind": FILE_UNCHANGED_RECEIPT}
                         elif (
                             failure is not None
@@ -10054,12 +10416,8 @@ def run_turn(
                                 **parent_result,
                                 "verified_checkpoint": checkpoint_event,
                             }
-                model_result = (
-                    verification_result_for_model(parent_result)
-                    if effective_tool_name == "verify_run" and isinstance(parent_result, dict)
-                    else shell_result_for_model(parent_result, effective_tool_arguments.get("cmd"))
-                    if effective_tool_name == "shell_run" and isinstance(parent_result, dict)
-                    else parent_result
+                model_result = result_for_model(
+                    effective_tool_name, parent_result, effective_tool_arguments
                 )
                 content_for_message = json.dumps(
                     model_result,
@@ -10103,6 +10461,9 @@ def run_turn(
                         # snapshots without losing the pending delivery receipt.
                         same_batch_read_cache.clear()
                     if offload_result.offloaded:
+                        # The result says to read on with this tool. A model that isn't shown it
+                        # may answer from the beginning alone.
+                        offer_tool(turn_tools, "session_artifact_read")
                         if effective_tool_name == "memory_read" and turn_memory is not None:
                             from ...memory_artifacts import register_memory_artifact
 
@@ -10538,6 +10899,8 @@ def run_turn(
                     system_messages=hook_runtime_system_messages,
                     user_messages=hook_runtime_user_messages,
                 )
+                if owl_mode and self.owl_step_declined:
+                    owl_answer_only = True
                 if terminal_approval_declined_error is not None:
                     _shutdown_parallel_subagent_executor()
                     changed_files = _kept_file_names(
@@ -10559,6 +10922,32 @@ def run_turn(
                     }
                     self.store.append("approval_declined", approval_payload)
                     _diagnostic_event("approval_declined", approval_payload, durable=True)
+                    if (
+                        owl_mode
+                        and approval_payload["approval_status"] == "declined"
+                        and _step_limit_allows_more(step)
+                    ):
+                        # The person said no. No step runs after it, in this batch or later, and
+                        # the owl still tells them what its earlier steps found.
+                        owl_answer_only = self.owl_step_declined = True
+                        # A helper's result says itself what it did before the step it asked for.
+                        if "stopped_on_approval" not in (
+                            terminal_approval_declined_error.result_payload or {}
+                        ):
+                            from ...ide.protocol import redact_secrets
+
+                            owl_declined_steps.append(
+                                UnconfirmedStep(
+                                    id=tc.id,
+                                    tool=tc.name,
+                                    state="refused_not_done",
+                                    entry=json.dumps(
+                                        redact_secrets(tc.arguments), ensure_ascii=False
+                                    ),
+                                    result="The person declined this step, so it did not run.",
+                                )
+                            )
+                        continue
                     if owl_mode:
                         # An owl reports to someone who may be away: it says what it finished, in
                         # one call with no tools, so the action can't run again in this turn.
@@ -11307,6 +11696,8 @@ def run_turn(
 
         final_text = resp.content.strip() if resp.content else ""
         finalization_notes: list[str] = []
+        # What the turn's files and the tests around them showed, for the lines below the reply.
+        check_findings: list[tuple[str, int | Sequence[str]]] = []
         # What the closing note names instead of saying that something is open.
         open_points: dict[str, Any] = {}
 
@@ -11318,7 +11709,10 @@ def run_turn(
         if final_text and pending_background_run_ids:
             policy = _background_turn_end_policy()
             assistant_message = assistant_message_from_response(resp, content=final_text)
-            if background_child_nudges_sent < MAX_BACKGROUND_CHILD_NUDGES_PER_TURN:
+            if (
+                background_child_nudges_sent < MAX_BACKGROUND_CHILD_NUDGES_PER_TURN
+                and not owl_answer_only
+            ):
                 background_child_nudges_sent += 1
                 self.messages.append(assistant_message)
                 last_visible_assistant_text = self._keep_assistant_draft(
@@ -11919,6 +12313,9 @@ def run_turn(
                 )
                 and workspace_diff is not None
                 and workspace_diff.empty
+                and not committed_to_a_local_branch_since(
+                    self.root, work_started_at, base_ref=workspace_git_base
+                )
             ):
                 empty_diff_payload = {
                     "step": step,
@@ -12211,7 +12608,13 @@ def run_turn(
             # Stated once; what they mean for this request is the model's call.
             # A turn that only read files answered a question; it is not held
             # to facts about work, in a chat or in a one-shot run.
-            finish_facts = FinishFacts()
+            finish_facts = office_losses = FinishFacts()
+            if (
+                not gate_problems
+                and not blocked_response_allows_completion
+                and _step_limit_allows_more(step)
+            ):
+                finish_facts = office_losses = _turn_office_losses()
             if (
                 not gate_problems
                 and not finish_facts_stated
@@ -12248,6 +12651,7 @@ def run_turn(
                             )
                     if facts_disposition != "work_claim":
                         finish_facts = FinishFacts()
+                finish_facts = replace(finish_facts, office_losses=office_losses.office_losses)
             if finish_facts:
                 # The facts come before an optional second opinion on the work.
                 adversarial_review_applicable = False
@@ -12261,7 +12665,11 @@ def run_turn(
                 and not adversarial_review_applicable
                 and not blocked_response_allows_completion
                 and _step_limit_allows_more(step)
-                and (self.one_shot_execution or completion_gate_turn_intent == "execute")
+                and (
+                    self.one_shot_execution
+                    or completion_gate_turn_intent == "execute"
+                    or office_losses
+                )
             ):
                 # The ordinary completion gate is already clear at this point.
                 # Keep that model answer as a safe fallback if the optional
@@ -12349,6 +12757,8 @@ def run_turn(
                 # Facts are stated once on their own account. They do not use
                 # up the gate's one repair round, and do not depend on it.
                 finish_facts_stated = finish_facts_stated or bool(finish_facts)
+                if finish_facts and final_text:
+                    standing_reply = final_text
                 finalization_checklist_sent = (
                     finalization_checklist_sent or background_advisory_needed
                 )
@@ -12541,6 +12951,12 @@ def run_turn(
                     blast_radius_active
                     and gate_stage in {"blast_radius_regressions", "blast_radius_unverified"}
                 )
+                # Asked to run the tests, the model answered without taking a step: the person said
+                # not to, or it can't. Asking again brings no run, only another wording of the
+                # reply. The line below the reply says what was not run.
+                leaves_tests_unrun = not self.one_shot_execution and (
+                    asked_to_run_at is not None and step == asked_to_run_at + 1
+                )
                 if ordering_evidence_deficit:
                     # A post-edit execution-evidence deficit is action-only:
                     # prose cannot clear it, only a new qualifying run can. Nudge
@@ -12549,8 +12965,10 @@ def run_turn(
                     evidence_repair_rounds = (
                         execution_state.completion_gate_missing_verify_repair_attempts
                     )
-                    if evidence_repair_rounds >= EVIDENCE_REPAIR_ROUND_BOUND or _step_limit_reached(
-                        step
+                    if (
+                        evidence_repair_rounds >= EVIDENCE_REPAIR_ROUND_BOUND
+                        or leaves_tests_unrun
+                        or _step_limit_reached(step)
                     ):
                         accept_open_problems_now = True
                         honest_unverified_finalization = True
@@ -12575,7 +12993,7 @@ def run_turn(
                 elif unattributed_deficit:
                     # Unattributed failures need a fact (a rerun of the
                     # baseline-known command) to be attributed. One repair round,
-                    # then finalize honestly with an UNATTRIBUTED FAILURES marker.
+                    # then finalize honestly with a note that names them.
                     unattributed_repair_rounds = (
                         execution_state.completion_gate_unattributed_repair_attempts
                     )
@@ -12614,6 +13032,7 @@ def run_turn(
                     )
                     if (
                         blast_radius_repair_rounds >= EVIDENCE_REPAIR_ROUND_BOUND
+                        or (leaves_tests_unrun and gate_stage == "blast_radius_unverified")
                         or _step_limit_reached(step)
                     ):
                         accept_open_problems_now = True
@@ -12769,17 +13188,10 @@ def run_turn(
                                 **_acceptance_contract_fields(),
                             },
                         )
-                        regression_marker = build_regressions_unresolved_marker(
-                            regressed_ids,
-                            baseline_command=regression_baseline_command,
-                        )
-                        if regression_marker.strip() and regression_marker not in (
-                            final_text or ""
-                        ):
-                            finalization_notes.append(regression_marker)
+                        check_findings.append(("tests_broken", regressed_ids))
                     if unattributed_failures_finalization:
                         # Fail honest: failures whose relationship to the change
-                        # could not be established are finalized as UNATTRIBUTED,
+                        # could not be established are said to have an unknown cause,
                         # never as silent success.
                         regression_diff_payload = dict(execution_state.latest_regression_diff)
                         unattributed_ids = list(regression_diff_payload.get("unattributed") or [])
@@ -12807,11 +13219,7 @@ def run_turn(
                                 **_acceptance_contract_fields(),
                             },
                         )
-                        unattributed_marker = build_unattributed_failures_marker(unattributed_ids)
-                        if unattributed_marker.strip() and unattributed_marker not in (
-                            final_text or ""
-                        ):
-                            finalization_notes.append(unattributed_marker)
+                        check_findings.append(("tests_cause_unknown", unattributed_ids))
                     if expectations_unconfirmed_finalization:
                         # Fail honest (turn-contract v2): task-named expectations
                         # neither confirmed by observed evidence nor disposed are
@@ -12921,21 +13329,14 @@ def run_turn(
                         and not repro_unconfirmed_finalization
                         and not blast_radius_unresolved_finalization
                     ):
-                        # Apply-don't-advise (turn-contract v2): an execute-intent
-                        # turn finalizing with zero material edits must record an
-                        # explicit advisory-completion reason, surfaced in the
-                        # summary. Never silent — the gate always resolves one.
-                        advisory = resolve_advisory_completion(
-                            execution_state.recorded_advisory_completion
-                        )
+                        # Turn-contract v2: a turn that worked on files and ends with every
+                        # one of them as it was says so, whatever the reply claims.
                         self.store.append(
                             "advisory_completion",
                             {
                                 "step": step,
                                 "runtime_kind": self.runtime_kind.value,
                                 "stage": gate_stage,
-                                "reason": advisory.reason.value,
-                                "explanation": advisory.explanation,
                                 "material_edit_count": execution_state.material_edit_count,
                                 "no_material_edits_repair_rounds": (
                                     execution_state.completion_gate_no_material_edits_repair_attempts
@@ -12950,17 +13351,10 @@ def run_turn(
                                 **_acceptance_contract_fields(),
                             },
                         )
-                        advisory_summary = build_advisory_completion_summary(
-                            advisory.reason, advisory.explanation
-                        )
                         # An owl's answer says in the person's own language what became of its file
                         # steps, and was read against the ones that changed nothing.
-                        if (
-                            not owl_mode
-                            and advisory_summary.strip()
-                            and advisory_summary not in (final_text or "")
-                        ):
-                            finalization_notes.append(advisory_summary)
+                        if not owl_mode:
+                            check_findings.append(("no_files_changed", 0))
                 else:
                     self.store.append(
                         completion_gate_failed_event,
@@ -12996,6 +13390,13 @@ def run_turn(
                             else "after your last edit"
                         )
                         execution_evidence_missing_detail = f"{where} (step {step})"
+                    only_runs_missing = set(gate_problems) <= RUN_MISSING_PROBLEMS
+                    asked_to_run_at = step if only_runs_missing else None
+                    reply_may_stand = bool(
+                        only_runs_missing and final_text and not self.one_shot_execution
+                    )
+                    if reply_may_stand:
+                        standing_reply = final_text
                     regression_diff_for_nudge = dict(execution_state.latest_regression_diff)
                     nudge = _completion_gate_nudge_message(
                         gate_problems,
@@ -13035,6 +13436,7 @@ def run_turn(
                                 turn_intent=completion_gate_turn_intent,
                             )
                         ),
+                        reply_may_stand=reply_may_stand,
                     )
                     if _nudge_would_repeat_without_progress(nudge, decision):
                         self.store.append(
@@ -13202,14 +13604,29 @@ def run_turn(
             and completion_gate_enabled
             and execution_state.material_edit_count > 0
         ):
-            blast_radius_summary = build_blast_radius_status_summary(
-                execution_state.compute_blast_radius_assessment(
-                    enabled=True,
-                    turn_intent=_completion_gate_repo_turn_execution_intent(),
+            check_findings.extend(
+                blast_radius_findings(
+                    execution_state.compute_blast_radius_assessment(
+                        enabled=True,
+                        turn_intent=_completion_gate_repo_turn_execution_intent(),
+                    ),
+                    code_changed_earlier=execution_state.turn_start_generation > 0,
                 )
             )
-            if blast_radius_summary.strip() and blast_radius_summary not in (final_text or ""):
-                finalization_notes.append(blast_radius_summary)
+        if (
+            _regression_baseline_enabled(self.cfg)
+            and completion_gate_enabled
+            and execution_state.material_edit_count > 0
+            and (older_failures := execution_state.note_failures_from_before())
+        ):
+            check_findings.append(
+                (
+                    "tests_failed_at_start"
+                    if execution_state.turn_start_generation > 0
+                    else "tests_failed_before",
+                    older_failures,
+                )
+            )
         if (
             zero_coverage_advisory_enabled(self.cfg)
             and completion_gate_enabled
@@ -13261,6 +13678,7 @@ def run_turn(
             chat_messages
             and final_text
             and owl_note_unfollowed
+            and not owl_answer_only
             and owl_note_repairs < OWL_NOTE_REPAIRS
             and _step_limit_allows_more(step)
         ):
@@ -13276,7 +13694,79 @@ def run_turn(
                 step=step,
             )
             continue
-        contradicted = [*owl_outcomes.undone(), *owl_file_outcomes.undone()]
+        if (
+            owl_mode
+            and final_text
+            and self.owl_quiet_unlooked is not None
+            and _step_limit_allows_more(step)
+            and self.owl_quiet_unlooked(final_text)
+        ):
+            if streamed_text_emitted:
+                self.surface.reset_streamed_assistant()
+            self.messages.append(assistant_message_from_response(resp, content=final_text))
+            _append_controller_system_message(
+                QUIET_UNLOOKED,
+                intervention_class="finalization_checklist",
+                detail="owl_quiet_unlooked",
+                step=step,
+            )
+            continue
+        if (
+            owl_mode
+            and final_text
+            and not owl_held_back_told
+            and self.owl_answer_held_back is not None
+            and _step_limit_allows_more(step)
+            and (found := self.owl_answer_held_back(final_text)) is not None
+        ):
+            # The host would show none of it, and the person would only read that there is no result.
+            owl_held_back_told = True
+            if streamed_text_emitted:
+                self.surface.reset_streamed_assistant()
+            self.messages.append(assistant_message_from_response(resp, content=final_text))
+            _append_controller_system_message(
+                answer_held_back(found),
+                intervention_class="finalization_checklist",
+                detail="owl_answer_held_back",
+                step=step,
+            )
+            continue
+        undelivered: list[str] = []
+        if owl_mode and final_text and not owl_delivery_told and not owl_answer_only:
+            undelivered = _show_owl_files(
+                owl_deliveries.missing(execution_state.turn_touched_repo_paths, final_text), step
+            )
+        if (
+            undelivered
+            and _step_limit_allows_more(step)
+            and any(
+                host_attach_tool(name, getattr(tool, "metadata", None))
+                for name, tool in self.tools.items()
+            )
+        ):
+            owl_delivery_told = True
+            if streamed_text_emitted:
+                self.surface.reset_streamed_assistant()
+            self.messages.append(assistant_message_from_response(resp, content=final_text))
+            _append_controller_system_message(
+                undelivered_feedback(undelivered),
+                intervention_class="finalization_checklist",
+                detail="owl_file_undelivered",
+                step=step,
+                metadata={"files": undelivered},
+            )
+            continue
+        contradicted = list(
+            {
+                item.id: item
+                for item in (
+                    *owl_outcomes.undone(),
+                    *owl_file_outcomes.undone(),
+                    *owl_declined_steps,
+                    *owl_refused_lists.steps,
+                )
+            }.values()
+        )
         unseen = [
             item for item in owl_outcomes.unseen() if item.id not in {c.id for c in contradicted}
         ]
@@ -13285,9 +13775,10 @@ def run_turn(
             # whose effect the owl didn't look at: the conversation's model reads the draft for a
             # sentence saying it happened, and for one telling that a step may have.
             claimed: list[StepClaim] | None = None
+            announced: list[StepClaim] = []
             self.owl_unseen_steps_unclaimed = False
             try:
-                claimed = check_outcome_claims(
+                found = check_outcome_claims(
                     review_chat(self, cancellation_token, operation="owl_outcome_check"),
                     final_text,
                     undone,
@@ -13296,7 +13787,7 @@ def run_turn(
                 )
             except OutcomeCheckUnavailable:
                 self.store.append("owl_outcome_check_unavailable", {"step": step})
-                if contradicted:
+                if any(step not in owl_refused_lists.steps for step in contradicted):
                     if streamed_text_emitted:
                         self.surface.reset_streamed_assistant()
                     return _finish_with_host_message(
@@ -13304,17 +13795,48 @@ def run_turn(
                         reason="reply_check_unavailable",
                         exit_code=1,
                     )
+                # Unread, an answer about a refused list isn't shown: the host's card names the list.
             else:
+                claimed = misreported(found, undone)
+                # A step that may have gone out is looked at first, never simply done again.
+                repeatable = {item.id for item in contradicted}
+                announced = [
+                    claim for claim in found if claim not in claimed and claim.id in repeatable
+                ]
                 self.store.append(
                     "owl_outcome_check",
                     {
                         "step": step,
                         "steps": [item.id for item in undone],
-                        "claimed": [claim.model_dump(exclude_unset=True) for claim in claimed],
+                        "claimed": [
+                            claim.model_dump(exclude_unset=True, exclude={"announces"})
+                            for claim in claimed
+                        ],
+                        "announced": [claim.id for claim in announced],
                         "draft": final_text,
                     },
                 )
                 self.owl_unseen_steps_unclaimed = not claimed and bool(owl_outcomes.unseen())
+            if (
+                announced
+                and not claimed
+                and not owl_answer_only
+                and owl_outcome_repairs < OWL_OUTCOME_REPAIRS
+                and _step_limit_allows_more(step)
+            ):
+                # "I'll make it again" as the last words of a turn: nothing runs after them.
+                if streamed_text_emitted:
+                    self.surface.reset_streamed_assistant()
+                owl_outcome_repairs += 1
+                self.messages.append(assistant_message_from_response(resp, content=final_text))
+                _append_controller_system_message(
+                    announced_feedback(announced, undone),
+                    intervention_class="finalization_checklist",
+                    detail="owl_step_announced",
+                    step=step,
+                    metadata={"announced": [claim.id for claim in announced]},
+                )
+                continue
             if claimed:
                 if streamed_text_emitted:
                     self.surface.reset_streamed_assistant()
@@ -13338,6 +13860,12 @@ def run_turn(
                     metadata={"claimed": [claim.id for claim in claimed]},
                 )
                 continue
+            # Not without a reading: an answer let through because the check was unavailable.
+            self.owl_undone_steps_told = claimed is not None
+            self.owl_lists_settled = claimed is not None or not owl_refused_lists.steps
+        elif owl_mode and final_text and owl_file_outcomes.steps:
+            # Each file step that had failed was made good since: the answer can't claim one.
+            self.owl_undone_steps_told = True
         if (
             owl_mode
             and final_text
@@ -13356,6 +13884,8 @@ def run_turn(
                     final_text,
                     owl_name=getattr(getattr(self, "owl_profile", None), "name", ""),
                     request=str(instruction or ""),
+                    failed_steps=owl_step_errors,
+                    given=ephemeral_turn_user_messages,
                 )
             except OutcomeCheckUnavailable:
                 self.owl_answer_claims_result = None
@@ -13365,12 +13895,12 @@ def run_turn(
             )
             if (
                 self.owl_answer_claims_result
-                and owl_note_repairs < OWL_NOTE_REPAIRS
+                and owl_result_repairs < OWL_RESULT_REPAIRS
                 and _step_limit_allows_more(step)
             ):
                 # Facts only: the owl decides whether to take a step now or to answer without
                 # the result it claimed.
-                owl_note_repairs += 1
+                owl_result_repairs += 1
                 self.owl_answer_claims_result = None
                 if streamed_text_emitted:
                     self.surface.reset_streamed_assistant()
@@ -13450,6 +13980,12 @@ def run_turn(
             note = unconfirmed_claim_note(verdict)
             if note and note not in finalization_notes:
                 finalization_notes.append(note)
+        if owl_mode and final_text:
+            touched = execution_state.turn_touched_repo_paths
+            _show_owl_files(
+                owl_deliveries.missing(touched, final_text) or owl_deliveries.results(touched),
+                step,
+            )
         if final_text:
             # Retention is terminal metadata, not part of an intermediate model
             # answer that may still pass through completion-gate decision points.
@@ -13520,6 +14056,7 @@ def run_turn(
                 "verification_notice": verification_notice,
             },
             finalization_notes=tuple(finalization_notes),
+            check_notes=check_notes(check_findings),
         )
         assistant_message_emitted = True
         return _finish_turn(0, reason="completed", final_text=final_text)

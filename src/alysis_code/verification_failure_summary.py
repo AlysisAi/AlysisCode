@@ -10,15 +10,18 @@ _PYTEST_FAILED_RE = re.compile(
 _PYTHON_FILE_RE = re.compile(
     r'File "(?P<path>[^"]+\.py)", line (?P<line>\d+), in (?P<symbol>[^\s]+)'
 )
-_PYTEST_SHORT_FILE_RE = re.compile(
-    r"(?P<path>[A-Za-z0-9_./\\-]+\.py):(?P<line>\d+):(?:\s+)?(?P<msg>.+)"
-)
-_JS_FAIL_RE = re.compile(r"\b(?:FAIL|Failed)\s+(?P<path>[^\s]+(?:\.[cm]?[jt]sx?))")
+# Where a path can begin. Without it, a long run of letters or dots in a test's output is looked
+# through again from every character.
+_PATH_START = r"(?<![A-Za-z0-9_./\\-])"
 _JS_FRAME_RE = re.compile(
-    r"(?:at\s+(?P<symbol>[^\s(]+)\s+\()?(?P<path>[A-Za-z0-9_./\\-]+(?:\.[cm]?[jt]sx?)):(?P<line>\d+):(?P<column>\d+)\)?"
+    r"(?:at\s+(?P<symbol>[^\s(]+)\s+\()?"
+    + _PATH_START
+    + r"(?P<path>[A-Za-z0-9_./\\-]+(?:\.[cm]?[jt]sx?)):(?P<line>\d+):(?P<column>\d+)\)?"
 )
 _GO_FAIL_RE = re.compile(r"---\s+FAIL:\s+(?P<name>[A-Za-z0-9_/.-]+)")
-_GO_FILE_RE = re.compile(r"(?P<path>[A-Za-z0-9_./\\-]+\.go):(?P<line>\d+):\s*(?P<msg>.+)")
+_GO_FILE_RE = re.compile(
+    _PATH_START + r"(?P<path>[A-Za-z0-9_./\\-]+\.go):(?P<line>\d+):\s*(?P<msg>.+)"
+)
 _RUST_FAIL_RE = re.compile(r"----\s+(?P<name>[^-\n]+?)\s+stdout\s+----")
 _RUST_PANIC_RE = re.compile(
     r"panicked at (?P<path>[A-Za-z0-9_./\\-]+\.rs):(?P<line>\d+):(?P<column>\d+)"
@@ -27,7 +30,7 @@ _JAVA_FRAME_RE = re.compile(
     r"at\s+(?P<symbol>[A-Za-z0-9_.$<>]+)\((?P<path>[A-Za-z0-9_.$/-]+\.java):(?P<line>\d+)\)"
 )
 _PATH_LINE_RE = re.compile(
-    r"(?P<path>[A-Za-z0-9_./\\-]+\.(?:py|js|jsx|ts|tsx|go|rs|java)):(?P<line>\d+)"
+    _PATH_START + r"(?P<path>[A-Za-z0-9_./\\-]+\.(?:py|js|jsx|ts|tsx|go|rs|java)):(?P<line>\d+)"
 )
 _EXCEPTION_SUMMARY_RE = re.compile(
     r"^(?:[A-Za-z_][\w.]*\.)?[A-Za-z_]\w*(?:Error|Exception|Warning|Interrupt|Exit):(?:\s+.+)?$"

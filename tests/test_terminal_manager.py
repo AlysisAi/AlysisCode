@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -802,6 +803,63 @@ def test_shutdown_all_kills_running_and_is_idempotent(tmp_path: Path) -> None:
         assert manager.list() == ()
     finally:
         manager.shutdown_all()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX signal contract")
+def test_shutdown_tells_every_process_before_waiting_for_a_slow_one(tmp_path: Path) -> None:
+    """A host may end the engine while it still waits for the first process."""
+    manager = _manager(_settings())
+    slow = manager.start(
+        cmd=_python_cmd(
+            "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "print('ready', flush=True); time.sleep(60)"
+        ),
+        cwd=tmp_path,
+        root=tmp_path,
+    )
+    server = manager.start(
+        cmd=_python_cmd("import time; print('ready', flush=True); time.sleep(60)"),
+        cwd=tmp_path,
+        root=tmp_path,
+    )
+    for process_id in (slow, server):
+        assert manager.wait_for_output(process_id, timeout_s=30)[0].lines
+    shutdown = threading.Thread(target=manager.shutdown_all, kwargs={"kill_timeout_s": 5})
+    started = time.monotonic()
+    shutdown.start()
+    try:
+        snapshot, timed_out = manager.wait_for_output(
+            server, since=10**6, timeout_s=4, until="process_exited"
+        )
+        assert not timed_out and snapshot.status == "killed"
+        assert time.monotonic() - started < 4 and manager.read(slow).status == "running"
+    finally:
+        shutdown.join(timeout=30)
+
+
+@pytest.mark.skipif(shutil.which("yes") is None, reason="needs the program yes")
+def test_a_process_that_never_stops_printing_leaves_the_engine_time(tmp_path: Path) -> None:
+    def work() -> float:
+        started = time.perf_counter()
+        total = 0
+        for number in range(400_000):
+            total += number
+        return time.perf_counter() - started
+
+    alone = min(work() for _ in range(5))
+    manager = _manager(_settings())
+    process_id = manager.start(
+        cmd="yes a line that never ends",
+        cwd=tmp_path,
+        root=tmp_path,
+    )
+    try:
+        assert manager.wait_for_output(process_id, timeout_s=30)[0].lines
+        beside = sum(work() for _ in range(3)) / 3
+    finally:
+        manager.shutdown_all(kill_timeout_s=1)
+    # Reading without a pause made the same work take 20 to 100 times as long.
+    assert beside < 10 * alone
 
 
 def test_cwd_escape_rejected(tmp_path: Path) -> None:

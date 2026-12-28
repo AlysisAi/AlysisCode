@@ -154,6 +154,27 @@ def test_explicit_prompt_rechecks_a_previously_limited_account(world: _World):
     assert "result" in _prompt(host, opened["sessionId"])
 
 
+def test_a_picked_model_waits_for_a_list_still_on_its_way(world: _World):
+    from dataclasses import replace
+
+    pending = replace(_PLAN, models=(), discovery_incomplete=True, discovery_pending=True)
+    world.connected["alysis"] = pending
+    host = world.host()
+    session = _open(host)["sessionId"]
+    plans = [pending, pending, _PLAN]
+    world.monkeypatch.setattr(
+        host.agent._source_catalog, "_read", lambda: AiSources((plans.pop(0),), active="alysis")
+    )
+    assert "result" in _pick(host, session, "seeing")
+    assert not plans
+    # One that never comes is still refused.
+    world.monkeypatch.setattr(host.agent._source_catalog, "_known", None)
+    world.monkeypatch.setattr(
+        host.agent._source_catalog, "_read", lambda: AiSources((pending,), active="alysis")
+    )
+    assert _refused(_pick(host, session, "seeing"))[0] == "modelDiscoveryIncomplete"
+
+
 def _pick(host: _Host, session_id: str, value: str) -> dict[str, Any]:
     request_id = host.request(
         "session/set_config_option", {"sessionId": session_id, "configId": "model", "value": value}
@@ -199,6 +220,34 @@ def test_bridge_import_overlaps_only_the_first_session_source_read(world: _World
     host.call("session/new", params)
     assert imports == [True]
     assert [_runs_on(session) for session in host.sessions] == [("alysis", "small")] * 2
+
+
+def test_getting_ready_opens_nothing_and_the_first_session_is_the_same(world: _World) -> None:
+    host = world.host()
+    loaded = []
+    host.agent._load_agent = lambda: loaded.append(True)
+    initialized = host.call("initialize", {"protocolVersion": 1, "clientCapabilities": TAKES})
+    assert initialized["agentCapabilities"]["_meta"]["alysis"]["getReady"] == 1
+    assert host.call("_alysis/ready", {}) == {}
+    assert loaded == [True] and not host.sessions and host.agent._live_bridge is None
+    assert _model_option(_open(host))["currentValue"] == "auto"
+    assert [_runs_on(session) for session in host.sessions] == [("alysis", "small")]
+
+
+def test_what_fails_while_getting_ready_is_said_by_the_session(world: _World) -> None:
+    host = world.host()
+
+    def broken():
+        raise ImportError("a damaged file")
+
+    host.agent._load_agent = broken
+    read = host.agent._source_catalog._read
+    world.monkeypatch.setattr(host.agent._source_catalog, "_read", broken)
+    host.call("initialize", {"protocolVersion": 1, "clientCapabilities": TAKES})
+    assert host.call("_alysis/ready", {}) == {}
+    # A list that couldn't be read then is read again for the session.
+    world.monkeypatch.setattr(host.agent._source_catalog, "_read", read)
+    assert _model_option(_open(host))["currentValue"] == "auto"
 
 
 def test_every_connected_source_is_offered_the_plan_first(world: _World) -> None:
@@ -749,6 +798,70 @@ def test_incomplete_plan_has_distinct_acp_signal_then_revalidates_saved_choice(w
     assert "result" in _prompt(host, sid) and calls == ["seeing"]
 
 
+@pytest.mark.parametrize("model", ["c-1", "c-2"])
+@pytest.mark.parametrize("effort", ["medium", ""])
+def test_an_owl_answers_with_its_saved_effort_while_the_account_list_is_unread(
+    world: _World, capsys: pytest.CaptureFixture[str], model: str, effort: str
+) -> None:
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from tests.test_acp_agent import _owl_prompt
+
+    original = _FakeSession.__init__
+
+    def create(session, *args, **kwargs):
+        original(session, *args, **kwargs)
+        session.client = SimpleNamespace(reasoning_effort=None, enable_thinking=None)
+
+    world.monkeypatch.setattr(_FakeSession, "__init__", create)
+    calls = []
+    host = world.host(
+        lambda session, message, token: (
+            calls.append((session.cfg.model, session.client.reasoning_effort)) or 0
+        )
+    )
+    world.connected["chatgpt"] = replace(_ACCOUNT, discovery_incomplete=True)
+    host.call("initialize", {"protocolVersion": 1, "clientCapabilities": TAKES})
+    opened = host.call(
+        "session/new",
+        {
+            "cwd": os.fspath(host.workspace),
+            "_meta": {
+                "alysis": {
+                    "owlId": "juniper",
+                    "owlTurnEvents": True,
+                    "memory": False,
+                    "owlProfile": {"name": "Γλαύκα", "owlId": "juniper"},
+                }
+            },
+        },
+    )
+    sid = opened["sessionId"]
+    told = {group["group"]: group["_meta"]["alysis"] for group in _model_option(opened)["options"]}
+    assert told["chatgpt"]["modelDiscoveryIncomplete"] is True
+    assert "modelDiscoveryIncomplete" not in told["alysis"]
+    assert "modelDiscoveryIncomplete" not in told["mine"]
+    assert "result" in _pick(host, sid, f"chatgpt::{model}")
+    params = _owl_prompt(sid, "first", "Γεια σου")
+    params["_meta"]["alysis"]["reasoningEffort"] = effort
+    host.call("session/prompt", params)
+    assert calls == [(model, effort or None)]
+    # A list that was read still says which levels there are.
+    world.connected["chatgpt"] = replace(_ACCOUNT)
+    host.agent._source_catalog._known = None
+    assert "result" in _pick(host, sid, "chatgpt::c-1")
+    params = _owl_prompt(sid, "second", "Γεια σου")
+    params["_meta"]["alysis"]["reasoningEffort"] = "medium"
+    request_id = host.request("session/prompt", params)
+    refused = host.out.wait_for(lambda m: m.get("id") == request_id and "method" not in m)
+    assert "error" in refused and len(calls) == 1
+    # The host's log says what was raised and where, never what was asked or picked.
+    line = next(x for x in capsys.readouterr().err.splitlines() if "could not start" in x)
+    assert "AcpError -32602 in _queue_prompt" in line and "ValueError in apply_effort" in line
+    assert not any(word in line for word in ("Γεια", "c-1", "medium", "juniper", sid))
+
+
 def test_plan_usage_keeps_nominal_size_and_updates_distinct_effective_budget(world: _World):
     host = world.host()
     sid = _open(host)["sessionId"]
@@ -840,6 +953,19 @@ def test_verified_options_are_for_display_only_on_temporary_failure(world: _Worl
     assert _refused(blocked)[0] == "modelDiscoveryIncomplete"
     assert "providerOutage" in json.dumps(host.updates(sid))
     assert not calls
+    # The account ended the sign-in: the owl asks for a new one, and offers it on its message.
+    world.connected["alysis"] = replace(plan, models=(), sign_in_refused=True)
+    assert _refused(_pick(host, sid, "seeing")) == ("notConnected", None)
+    ended = _owl_prompt(sid, "ended", "Question")
+    host.out.wait_for(
+        lambda item, asked=host.request("session/prompt", ended): item.get("id") == asked
+    )
+    asked = [update.get("event", {}) for update in host.updates(sid)]
+    assert [event["cause"] for event in asked if event.get("type") == "turn.failed"][-1] == (
+        "providerSignedOut"
+    )
+    assert [event["app"] for event in asked if event.get("type") == "connect.requested"]
+    assert not calls
     world.connected["alysis"] = plan
     prompt = _owl_prompt(sid, "first", "Question")
     prompt["_meta"]["alysis"]["reasoningEffort"] = "high"
@@ -887,3 +1013,109 @@ def test_same_profile_after_account_change_requires_rebinding(world: _World):
     assert "result" in result and scope[0] not in json.dumps(result)
     assert requests[0]["reload_profile"] is True
     assert host.agent._session(sid).choice.source.account_scope == scope[0]
+
+
+def _list_models(host: _Host, capabilities: dict[str, Any] = TAKES) -> dict[str, Any]:
+    host.call("initialize", {"protocolVersion": 1, "clientCapabilities": capabilities})
+    request_id = host.request("_alysis/models/list", {})
+    return host.out.wait_for(lambda m: m.get("id") == request_id and "method" not in m)
+
+
+def _new_session_reply(host: _Host) -> dict[str, Any]:
+    request_id = host.request("session/new", {"cwd": os.fspath(host.workspace), "mcpServers": []})
+    return host.out.wait_for(lambda m: m.get("id") == request_id and "method" not in m)
+
+
+@pytest.mark.parametrize("missing", ["", "alysis", "chatgpt", "mine", "all"])
+@pytest.mark.parametrize("plan", ["whole", "pending", "rateLimited"])
+def test_the_model_list_is_the_one_a_new_session_has(
+    world: _World, missing: str, plan: str
+) -> None:
+    from dataclasses import replace
+
+    if plan != "whole":
+        world.connected["alysis"] = replace(
+            _PLAN,
+            models=(),
+            discovery_incomplete=True,
+            discovery_pending=plan == "pending",
+            discovery_limit="rateLimited" if plan == "rateLimited" else "",
+        )
+    if missing == "all":
+        world.connected.clear()
+    else:
+        world.connected.pop(missing, None)
+    host = world.host()
+    listed = _list_models(host)
+    # Nothing of a session was opened for it.
+    assert not host.sessions and host.agent._live_bridge is None
+    created = _new_session_reply(host)
+    if "error" in created:
+        assert listed["error"] == created["error"]
+        assert missing == "all"
+    else:
+        assert listed["result"] == {"configOptions": [_model_option(created["result"])]}
+
+
+def test_the_model_list_can_be_read_while_a_sign_in_is_needed(world: _World) -> None:
+    """As with session/new: reading what is connected is allowed, running on it isn't."""
+    del world.connected["alysis"]
+    needs = {"_meta": {"alysis": {"aiSources": True, "aiSourcesNeedSignIn": True}}}
+    [option] = _list_models(world.host(), needs)["result"]["configOptions"]
+    assert [group["group"] for group in option["options"]] == ["chatgpt", "mine"]
+
+
+def test_only_a_host_that_picks_sources_gets_the_model_list(world: _World) -> None:
+    host = world.host()
+    assert _list_models(host, {})["error"]["code"] == -32600
+
+
+def _in_a_new_process(tmp_path: Path, *methods: str) -> tuple[dict[int, Any], str]:
+    """The answers to `methods` after initialize, and which modules of a session were loaded."""
+    import json
+    import subprocess
+    import sys
+
+    program = (
+        "import sys, atexit; sys.argv = ['alysis', 'acp']\n"
+        "heavy = ('alysis_code.ide.stdio_bridge', 'alysis_code.agent.session')\n"
+        "atexit.register(lambda: print('LOADED', [n for n in heavy if n in sys.modules], "
+        "file=sys.stderr))\n"
+        "import runpy; runpy.run_module('alysis_code', run_name='__main__')\n"
+    )
+    messages = [
+        {"id": 1, "method": "initialize", "params": {"clientCapabilities": TAKES}},
+        *({"id": n, "method": method, "params": {}} for n, method in enumerate(methods, 2)),
+    ]
+    environment = {
+        **os.environ,
+        "ALYSIS_CONFIG_DIR": str(tmp_path / "config"),
+        "ALYSIS_DATA_DIR": str(tmp_path / "data"),
+        "PYTHONPATH": str(Path(stdio_bridge.__file__).parents[2]),
+    }
+    done = subprocess.run(
+        [sys.executable, "-c", program],
+        input="".join(json.dumps({"jsonrpc": "2.0", **m}) + "\n" for m in messages),
+        capture_output=True,
+        encoding="utf-8",
+        env=environment,
+        cwd=tmp_path,
+        timeout=100,
+    )
+    return {m["id"]: m for m in map(json.loads, done.stdout.splitlines())}, done.stderr
+
+
+def test_the_model_list_loads_nothing_a_session_needs(tmp_path: Path) -> None:
+    """In a new process, as a host reads it at its start."""
+    answers, loaded = _in_a_new_process(tmp_path, "_alysis/models/list")
+    assert answers[1]["result"]["agentCapabilities"]["_meta"]["alysis"]["modelList"] == 1
+    # Nothing is connected in the empty settings, which is an answer too.
+    assert answers[2]["error"]["data"]["alysis"]["aiSource"]["reason"] == "notConnected"
+    assert "LOADED []" in loaded
+
+
+def test_getting_ready_loads_what_a_session_needs_and_saves_no_chat(tmp_path: Path) -> None:
+    answers, loaded = _in_a_new_process(tmp_path, "_alysis/ready")
+    assert answers[2]["result"] == {}
+    assert "LOADED ['alysis_code.ide.stdio_bridge', 'alysis_code.agent.session']" in loaded
+    assert not list((tmp_path / "data").rglob("*.jsonl"))

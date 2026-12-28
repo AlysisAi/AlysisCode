@@ -9,8 +9,7 @@ from pathlib import Path
 from time import monotonic
 from typing import Any
 
-from ...git_safe import build_git_process_env, git_listing_may_apply
-from ...host_programs import host_program
+from ...git_safe import build_git_cmd, build_git_process_env, git_listing_may_apply
 from ...linked_folders import link_above, walk_without_links
 from ...runtime_artifacts import is_runtime_artifact_path
 from ...sandbox_bookkeeping import (
@@ -45,16 +44,7 @@ def _list_git_workspace_snapshot_paths(
         return None
     try:
         proc = subprocess.run(
-            [
-                host_program("git"),
-                "-C",
-                os.fspath(root),
-                "ls-files",
-                "-z",
-                "--cached",
-                "--others",
-                "--exclude-standard",
-            ],
+            build_git_cmd(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]),
             check=False,
             capture_output=True,
             env=build_git_process_env(),
@@ -217,6 +207,7 @@ def _run_with_command_mutation_detection(
     enabled: bool,
     ignored_paths: Iterable[Path] = (),
     operation: Callable[[], Any],
+    pre_snapshot_sink: Callable[[dict[str, str]], None] | None = None,
     post_snapshot_sink: Callable[[dict[str, str]], None] | None = None,
 ) -> tuple[Any, list[str]]:
     if not enabled:
@@ -227,6 +218,8 @@ def _run_with_command_mutation_detection(
         for rel_path, signature in _snapshot_workspace_for_command_mutation_detection(root).items()
         if not _path_matches_snapshot_ignore(rel_path, ignored_paths=ignored)
     }
+    if pre_snapshot_sink is not None:
+        pre_snapshot_sink(before_snapshot)
     with capture_instruction_creations(root) as created:
         result = operation()
     for receipt in created:

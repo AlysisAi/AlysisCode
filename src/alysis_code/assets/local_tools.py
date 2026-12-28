@@ -14,6 +14,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from ..agent.model_images import MAX_IMAGE_BYTES, UnreadablePicture, on_paper
 from ..config import AppConfig
 from ..execution_deadline import ExecutionDeadline, deadline_timeout_or_raise
 from ..host_file_handles import open_host_file_read
@@ -22,9 +23,9 @@ from ..project_folders import containing_root, relative_path
 from .models import AssetError
 from .untrusted_content import build_untrusted_asset_text_block
 
-_MAX_IMAGE_BYTES = 20 * 1024 * 1024
+_MAX_RENDERED_BYTES = 20 * 1024 * 1024
 _MAX_VIDEO_BYTES = 512 * 1024 * 1024
-_MAX_PIXELS = 32_000_000
+_MAX_PDF_BYTES = 50 * 1024 * 1024
 _VIDEO_FORMATS = {
     ".mp4": "mov",
     ".mov": "mov",
@@ -32,6 +33,19 @@ _VIDEO_FORMATS = {
     ".webm": "matroska",
     ".avi": "avi",
 }
+
+
+def _visual_bytes(data: bytes, inside: str | None) -> bytes:
+    """The file's own bytes, or those of the picture or PDF inside it."""
+    if inside is None:
+        return data
+    from ..bots.documents import DocumentError
+    from ..documents.reading import file_inside
+
+    try:
+        return file_inside(data, inside)
+    except DocumentError as exc:
+        raise ValueError(str(exc)) from None
 
 
 class LocalAssetViewer:
@@ -110,11 +124,44 @@ class LocalAssetViewer:
             return {"status": "tool_unavailable", "tool": "asset_view", **readiness}
         try:
             return self._view(args)
+        except UnreadablePicture:
+            return {
+                "error": "This file can't be opened as a picture here: it is damaged, or of a kind "
+                "that isn't supported. A copy saved as JPEG or PNG can be looked at.",
+                "error_code": "asset_view_failed",
+                "visual_delivered": False,
+            }
         except (OSError, ValueError, AssetError, subprocess.SubprocessError) as exc:
             return {"error": str(exc), "error_code": "asset_view_failed", "visual_delivered": False}
 
+    def view_together(self, paths: list[str]) -> tuple[str | None, list[str]]:
+        """Several workspace pictures as one delivery: its id, and the ones it holds."""
+        content: list[dict[str, Any]] = []
+        shown = []
+        if self.status()["state"] == "ready":
+            for path in paths:
+                message = self.take_visual_message(
+                    self.view({"path": path}).get("visual_delivery_id")
+                )
+                if message is not None:
+                    content += message["content"]
+                    shown.append(path)
+        if not shown:
+            return None, []
+        return self._stage(content), shown
+
+    def _stage(self, content: list[dict[str, Any]]) -> str:
+        """Keep visual content until the turn takes it for the model's next request."""
+        delivery_id = uuid.uuid4().hex
+        while len(self._pending) >= 8:
+            self._pending.pop(next(iter(self._pending)))
+        self._pending[delivery_id] = {"role": "user", "content": content}
+        return delivery_id
+
     def _view(self, args: dict[str, Any]) -> dict[str, Any]:
         from PIL import Image, ImageOps
+
+        from ..documents.__main__ import _there
 
         raw_path = str(args.get("path") or "")
         if not raw_path or raw_path.startswith(("artifact:", "session_artifacts/")):
@@ -124,8 +171,27 @@ class LocalAssetViewer:
         source = (self.root / raw_path).resolve()
         containing_root(self.root, source)  # raises for a path outside every open folder
         is_video = source.suffix.lower() in _VIDEO_FORMATS
-        size = source.stat().st_size
-        limit = _MAX_VIDEO_BYTES if is_video else _MAX_IMAGE_BYTES
+        inside = args.get("inside")
+        if inside is not None and (not isinstance(inside, str) or not inside or is_video):
+            raise ValueError(
+                "inside must name a picture or PDF in the document, email or ZIP at path."
+            )
+        is_pdf = Path(inside or source.name).suffix.lower() == ".pdf"
+        page_number = args.get("page")
+        if page_number is not None and is_video:
+            raise ValueError("page applies to PDF files and pictures; use timestamp_s for a video.")
+        if page_number is not None or is_pdf:
+            page_number = 1 if page_number is None else page_number
+            if type(page_number) is not int or page_number < 1:
+                raise ValueError("page must be a page number, counted from 1.")
+        size = _there(source).stat().st_size
+        limit = (
+            _MAX_VIDEO_BYTES
+            if is_video
+            else _MAX_PDF_BYTES
+            if is_pdf or inside
+            else MAX_IMAGE_BYTES
+        )
         if size > limit:
             raise ValueError(
                 f"Visual input exceeds the {limit}-byte limit; provide a bounded source."
@@ -145,7 +211,7 @@ class LocalAssetViewer:
         )
         requested_timestamp = args.get("timestamp_s")
         actual_timestamp = None
-        video_source_dimensions = None
+        source_dimensions = None
         crop = args.get("crop")
         if crop is not None:
             if (
@@ -225,23 +291,46 @@ class LocalAssetViewer:
                 r"\bs:(\d+)x(\d+)", decoded.stderr.decode("utf-8", errors="replace")
             )
             if dimensions:
-                video_source_dimensions = [int(dimensions.group(1)), int(dimensions.group(2))]
+                source_dimensions = [int(dimensions.group(1)), int(dimensions.group(2))]
             image = Image.open(io.BytesIO(decoded.stdout))
+        elif is_pdf:
+            if requested_timestamp is not None:
+                raise ValueError("timestamp_s applies to video inputs only.")
+            from ..documents.pdf_reading import draw_page
+
+            with open_host_file_read(source) as source_file:
+                document = _visual_bytes(source_file.read(_MAX_PDF_BYTES + 1), inside)
+            image, source_dimensions = draw_page(
+                document, page_number, crop, execution_deadline=self.execution_deadline
+            )
         else:
             if requested_timestamp is not None:
                 raise ValueError("timestamp_s applies to video inputs only.")
             with open_host_file_read(source) as source_file:
-                image_bytes = source_file.read(_MAX_IMAGE_BYTES + 1)
-            if len(image_bytes) > _MAX_IMAGE_BYTES:
+                image_bytes = _visual_bytes(
+                    source_file.read((_MAX_PDF_BYTES if inside else MAX_IMAGE_BYTES) + 1), inside
+                )
+            if len(image_bytes) > MAX_IMAGE_BYTES:
                 raise ValueError("Visual input exceeds the bounded image limit.")
-            with Image.open(io.BytesIO(image_bytes)) as checked:
-                checked.verify()
-            image = Image.open(io.BytesIO(image_bytes))
+            try:
+                with Image.open(io.BytesIO(image_bytes)) as checked:
+                    checked.verify()
+                image = Image.open(io.BytesIO(image_bytes))
+                pages = getattr(image, "n_frames", 1)
+                if (page_number or 1) <= pages:
+                    image.seek((page_number or 1) - 1)
+                    image.load()
+            except Image.DecompressionBombError as exc:
+                raise ValueError(
+                    "The picture has too many pixels to open; make a smaller copy of it first."
+                ) from exc
+            except Exception as exc:  # Pillow raises many types for a file it can't read.
+                raise UnreadablePicture from exc
+            if (page_number or 1) > pages:
+                raise ValueError(f"The picture has {pages} frames or pages.")
         with image:
-            if image.width * image.height > _MAX_PIXELS:
-                raise ValueError("Image exceeds the decoded pixel limit; provide a smaller image.")
-            normalized = ImageOps.exif_transpose(image).convert("RGB")
-        source_dimensions = video_source_dimensions or [normalized.width, normalized.height]
+            normalized = ImageOps.exif_transpose(image)
+        source_dimensions = source_dimensions or [normalized.width, normalized.height]
         if crop is not None:
             left, top, right, bottom = crop
             if not (
@@ -249,13 +338,14 @@ class LocalAssetViewer:
                 and 0 <= top < bottom <= source_dimensions[1]
             ):
                 raise ValueError("crop must lie within the oriented source image dimensions.")
-            if not is_video:
+            if not is_video and not is_pdf:
                 normalized = normalized.crop(tuple(crop))
+        normalized = on_paper(normalized)
         normalized.thumbnail((2048, 2048))
         encoded = io.BytesIO()
         normalized.save(encoded, format="PNG")
         png = encoded.getvalue()
-        if len(png) > _MAX_IMAGE_BYTES:
+        if len(png) > _MAX_RENDERED_BYTES:
             raise ValueError("Rendered visual input exceeds the model attachment limit.")
         source_sha256 = source_hash.hexdigest()
         current_hash = hashlib.sha256()
@@ -268,15 +358,16 @@ class LocalAssetViewer:
         if current_hash.hexdigest() != source_sha256:
             raise ValueError("Visual source changed during inspection; retry the current file.")
         asset_id = "asset:" + source_sha256[:20]
-        delivery_id = uuid.uuid4().hex
         metadata = {
             "asset_id": asset_id,
             "source_path": relative_path(self.root, source),
+            **({"inside": inside} if inside else {}),
             "source_sha256": source_sha256,
             "rendered_sha256": hashlib.sha256(png).hexdigest(),
             "source_dimensions": source_dimensions,
             "rendered_dimensions": [normalized.width, normalized.height],
             "crop": crop,
+            **({"page": page_number} if page_number is not None else {}),
             "requested_timestamp_s": requested_timestamp,
             "frame_timestamp_s": actual_timestamp,
             "timestamp_uncertainty": "decoder did not report presentation time"
@@ -293,11 +384,8 @@ class LocalAssetViewer:
                 mime_type="image/png",
             )
         )
-        while len(self._pending) >= 8:
-            self._pending.pop(next(iter(self._pending)))
-        self._pending[delivery_id] = {
-            "role": "user",
-            "content": [
+        delivery_id = self._stage(
+            [
                 {
                     "type": "image_url",
                     "image_url": {
@@ -305,14 +393,16 @@ class LocalAssetViewer:
                     },
                 },
                 {"type": "text", "text": framing},
-            ],
-        }
+            ]
+        )
         return {
             **metadata,
             "visual_delivery_id": delivery_id,
             "visual_delivery": "pending_context_append",
             "reopen": {
                 "path": raw_path,
+                **({"inside": inside} if inside else {}),
+                **({"page": page_number} if page_number is not None else {}),
                 **({"crop": crop} if crop else {}),
                 **({"timestamp_s": requested_timestamp} if is_video else {}),
             },

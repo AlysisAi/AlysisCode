@@ -6,6 +6,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -20,18 +21,24 @@ from ..command_text import command_text
 from ..file_worker_confinement import worker_is_confined
 from ..host_programs import host_program
 from ..linked_folders import has_second_name, walk_without_links
+from ..patient_wait import PatientLimit, ProgressWatch, WorkDone, process_tree_work
+from ..process_reaping import run_patiently
 from ..project_folders import containing_root
 from ..sensitive_paths import in_key_folder
+from ..unicode_text import ALIKE_CHARACTERS
 from .errors import SearchError
 from .path_globs import clean_globs, glob_matches, matches_globs
 
-_RG_NO_CONFIG_SUPPORTED: bool | None = None
+# Whether a ripgrep file runs with these options. Asking starts it, which takes longer than
+# most searches.
+_RG_RUNS_WITH: dict[tuple[tuple[Any, ...], tuple[str, ...]], bool] = {}
 _SEARCH_RG_MAX_MATCHES_PER_FILE = 8
 _SEARCH_RG_MAX_MATCH_TEXT_CHARS = 240
 _SEARCH_RG_MAX_OUTPUT_CHARS = 12_000
 _SEARCH_RG_MAX_CONTEXT_LINES = 5
 _SEARCH_RG_MAX_RESULTS = 500
-_RG_PROBE_TIMEOUT_S = 2.0
+_RG_PROBE_LIMIT = PatientLimit(quiet_s=5, longest_s=60)
+# The time one search gets to work. On a busy computer that takes longer on the clock.
 _SEARCH_RG_TIMEOUT_S = 15.0
 # On a line of a few megabytes, such as a JSON file without line breaks, ``re`` can take minutes
 # or hours, and nothing can stop it. Longer lines go to ``regex``, which takes a time limit.
@@ -42,39 +49,46 @@ _CARRIAGE_RETURN_RE = re.compile(
     r"\[\^\]?(?:\\.|\[:\^?\w+:\]|[^\]\\])*\]|\\\\|(\r|\\r|\\x0[dD]|\\u000[dD]|\\[xuU]\{0*[dD]\})",
     re.DOTALL,
 )
+_SEARCH_RG_LONGEST_S = 45.0
+_ENCODING_CHECK_LIMIT = PatientLimit(quiet_s=5, longest_s=30, busy_s=15)
+_SEARCH_RG_MAX_NOT_UTF8 = 10
+# A line that isn't UTF-8: a continuation byte with no letter before it, or a letter that stops
+# after its first byte. Text in the older encodings of every script has one of them.
+_NOT_UTF8 = r"(?-u:(?:^|[\x00-\x7F])[\x80-\xBF]|[\xC0-\xFF](?:[\x00-\x7F\xC0-\xFF]|$))"
+
+
+def _rg_file() -> tuple[Any, ...] | None:
+    """The ripgrep that would run and what tells it from another one put in its place."""
+    path = shutil.which("rg")
+    if path is None:
+        return None
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _rg_runs_with(*options: str) -> bool:
+    file = _rg_file()
+    known = _RG_RUNS_WITH.get((file, options)) if file is not None else None
+    if known is not None:
+        return known
+    try:
+        done = run_patiently([host_program("rg"), *options, "--version"], limit=_RG_PROBE_LIMIT)
+    except (OSError, subprocess.TimeoutExpired):
+        return False  # Not kept: the next search may find a ripgrep that answers.
+    if file is not None:
+        _RG_RUNS_WITH[(file, options)] = done.returncode == 0
+    return done.returncode == 0
 
 
 def _rg_available() -> bool:
-    try:
-        cp = subprocess.run(
-            [host_program("rg"), "--version"],
-            check=False,
-            capture_output=True,
-            **command_text(),
-            timeout=_RG_PROBE_TIMEOUT_S,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return cp.returncode == 0
+    return _rg_supports_no_config() or _rg_runs_with()
 
 
 def _rg_supports_no_config() -> bool:
-    global _RG_NO_CONFIG_SUPPORTED
-    if _RG_NO_CONFIG_SUPPORTED is not None:
-        return _RG_NO_CONFIG_SUPPORTED
-    try:
-        cp = subprocess.run(
-            [host_program("rg"), "--no-config", "--version"],
-            check=False,
-            capture_output=True,
-            **command_text(),
-            timeout=_RG_PROBE_TIMEOUT_S,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        _RG_NO_CONFIG_SUPPORTED = False
-        return False
-    _RG_NO_CONFIG_SUPPORTED = cp.returncode == 0
-    return _RG_NO_CONFIG_SUPPORTED
+    return _rg_runs_with("--no-config")
 
 
 def _clip_match_text(
@@ -260,6 +274,36 @@ def _read_context_lines(
         return {}
 
 
+def _names_a_carriage_return(pattern: str) -> bool:
+    """Whether a pattern looks for the "\\r" itself. For all others, "$" is the end of a line in
+    files from Windows too, which end their lines with it."""
+    return any(found[1] for found in _CARRIAGE_RETURN_RE.finditer(pattern))
+
+
+#: For a plain space, quote or dash: what finds it and the special ones that texts have there.
+_ALIKE = {
+    plain: f"[{alike}{re.escape(plain) if plain == '-' else plain}]"
+    for plain, alike in ALIKE_CHARACTERS.items()
+}
+_REGEX_SIGNS = frozenset(r"\.+*?()|[]{}^$")
+
+
+def _with_alike_characters(pattern: str, *, literal: bool) -> tuple[str, bool]:
+    """The pattern, and whether it still is literal text, so that "3 €" also finds a price with a
+    no-break space and "l'été" one with a curly apostrophe. Models write the plain ones."""
+    if not any(plain in pattern for plain in _ALIKE):
+        return pattern, literal
+    if literal:
+        return "".join(
+            _ALIKE.get(char) or (f"\\{char}" if char in _REGEX_SIGNS else char) for char in pattern
+        ), False
+    if "[" in pattern or "(?" in pattern:  # there the same signs can mean something else
+        return pattern, literal
+    return re.sub(
+        r"\\.|.", lambda m: _ALIKE.get(m.group()[-1], m.group()), pattern, flags=re.DOTALL
+    ), False
+
+
 def _pattern_spellings(pattern: str, *, literal: bool) -> list[str]:
     """The pattern as given and, for accented letters, in the other Unicode form: the same word
     can be saved with one character per letter or with its accents apart (names from macOS,
@@ -277,8 +321,9 @@ def _compile_python_matchers(
     *, pattern: str, literal: bool, case_sensitive: bool
 ) -> Callable[[str, float], int | None]:
     matchers = [
-        _compile_python_matcher(pattern=spelling, literal=literal, case_sensitive=case_sensitive)
+        _compile_python_matcher(pattern=wider, literal=as_is, case_sensitive=case_sensitive)
         for spelling in _pattern_spellings(pattern, literal=literal)
+        for wider, as_is in [_with_alike_characters(spelling, literal=literal)]
     ]
     if len(matchers) == 1:
         return matchers[0]
@@ -425,6 +470,45 @@ def _only_errors_outside(stderr_text: str, *, base: Path) -> bool:
     return True
 
 
+def _in_another_encoding(command: list[str], *, base: Path) -> list[Path] | None:
+    """The text files that ``command``, ripgrep with the search's own scope, finds not to be UTF-8.
+
+    None when it did not get to an answer.
+    """
+    try:
+        done = run_patiently(
+            [*command, "--files-with-matches", "--null", "-e", _NOT_UTF8, os.fspath(base)],
+            limit=_ENCODING_CHECK_LIMIT,
+            cwd=os.fspath(base if base.is_dir() else base.parent),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return [Path(os.fsdecode(name)) for name in done.stdout.split(b"\0") if name]
+
+
+def _other_encodings_note(paths: list[str] | None) -> dict[str, Any]:
+    if paths is None:
+        return {
+            "encoding_not_checked": (
+                "There was no time to look for text files that are not saved as UTF-8. The letters "
+                "of this pattern can't be recognised in such a file, so it may still contain it."
+            )
+        }
+    if not paths:
+        return {}
+    return {
+        "not_utf8": {
+            "files": sorted(paths)[:_SEARCH_RG_MAX_NOT_UTF8],
+            "count": len(paths),
+            "note": (
+                "These text files are not saved as UTF-8, so the letters of this pattern could not "
+                "be recognised in them. They may still contain it: read them with their own "
+                "encoding before you say that it is not there."
+            ),
+        }
+    }
+
+
 def search_rg(
     *,
     root: Path,
@@ -490,9 +574,21 @@ def search_rg(
                 elsewhere[path] = True
         return elsewhere[path]
 
+    def _left_out(path: Path) -> bool:
+        if without_links and _belongs_elsewhere(path):
+            return True
+        return without_keys and in_key_folder(_rel_path(root_abs, path))
+
+    started = time.monotonic()
+    limit = PatientLimit(quiet_s=_SEARCH_RG_TIMEOUT_S, longest_s=_SEARCH_RG_LONGEST_S)
+
+    def _out_of_time(watch: ProgressWatch) -> bool:
+        return time.monotonic() - started >= limit.longest_s or watch.verdict() is not None
+
     def _timeout_message(*, backend: str) -> str:
         return (
-            f"{backend} search timed out after {_SEARCH_RG_TIMEOUT_S:g}s; "
+            f"{backend} search timed out after {time.monotonic() - started:.0f}s: no match yet, "
+            "but not everything was searched; "
             "try a narrower root_path, globs, or pattern"
         )
 
@@ -550,39 +646,38 @@ def search_rg(
     if _rg_available():
         # A bounded search must not open ignore/Git files above its search scope.
         # Those parents may be outside the OS sandbox's approved workspace.
-        cmd = [host_program("rg"), "--no-ignore-parent", "--no-require-git"]
-        if not any(found[1] for found in _CARRIAGE_RETURN_RE.finditer(pattern)):
-            # Without it, "$" never matches in a file with Windows line endings. With it, ripgrep
-            # refuses a pattern that looks for those endings.
-            cmd.append("--crlf")
+        scope = [host_program("rg"), "--no-ignore-parent", "--no-require-git"]
         if _rg_supports_no_config():
-            cmd.append("--no-config")
+            scope.append("--no-config")
         if worker_is_confined():
             # An ignore file can be a link to any file, whose lines would then shape the result.
-            cmd.append("--no-ignore")
-        if literal:
+            scope.append("--no-ignore")
+        if include_hidden:
+            scope.append("--hidden")
+        for g in cleaned_globs:
+            scope.extend(["--glob", g])
+        if include_hidden:
+            # Last, so that no pattern of the call brings Git's own files back.
+            scope.extend(["--glob", "!.git", "--glob", "!.git/**"])
+        cmd = [
+            *scope,
+            "--json",
+            "--line-buffered",
+            # One more than is shown, which tells that there are more. A log can hold
+            # millions of matches, and reading them all leaves no time for other files.
+            "--max-count",
+            str(_SEARCH_RG_MAX_MATCHES_PER_FILE + 1),
+        ]
+        if _with_alike_characters(pattern, literal=bool(literal))[1]:
             cmd.append("--fixed-strings")
         if not case_sensitive:
             cmd.append("--ignore-case")
-        if include_hidden:
-            cmd.append("--hidden")
-        cmd.extend(
-            [
-                "--json",
-                "--line-buffered",
-                # One more than is shown, which tells that there are more. A log can hold
-                # millions of matches, and reading them all leaves no time for other files.
-                "--max-count",
-                str(_SEARCH_RG_MAX_MATCHES_PER_FILE + 1),
-            ]
-        )
+        # Without it, "$" never matches in a file with Windows line endings. With it, ripgrep
+        # refuses a pattern that looks for those endings.
+        if not _names_a_carriage_return(pattern) and _rg_runs_with("--crlf"):
+            cmd.append("--crlf")
         for spelling in _pattern_spellings(pattern, literal=bool(literal)):
-            cmd.extend(["-e", spelling])
-        for g in cleaned_globs:
-            cmd.extend(["--glob", g])
-        if include_hidden:
-            # Last, so that no pattern of the call brings Git's own files back.
-            cmd.extend(["--glob", "!.git", "--glob", "!.git/**"])
+            cmd.extend(["-e", _with_alike_characters(spelling, literal=bool(literal))[0]])
         cmd.append(os.fspath(base))
         try:
             proc = subprocess.Popen(
@@ -615,13 +710,12 @@ def search_rg(
         )
         stdout_thread.start()
         stderr_thread.start()
-        deadline = time.monotonic() + _SEARCH_RG_TIMEOUT_S
+        watch = ProgressWatch(limit, lambda: process_tree_work(proc.pid, descendants=False))
         stdout_finished = False
         terminated_early = False
 
         while not stdout_finished:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if _out_of_time(watch):
                 if matches:
                     # What was found in time is worth more than an error.
                     truncated = timed_out = terminated_early = True
@@ -631,7 +725,7 @@ def search_rg(
                 stderr_thread.join(timeout=0.5)
                 raise SearchError(_timeout_message(backend="ripgrep"))
             try:
-                line = stdout_queue.get(timeout=min(0.1, remaining))
+                line = stdout_queue.get(timeout=0.1)
             except queue.Empty:
                 if proc.poll() is not None and not stdout_thread.is_alive():
                     stdout_finished = True
@@ -653,9 +747,7 @@ def search_rg(
             if not path or not line_number:
                 continue
             source = _rg_output_path_to_context_path(raw_path=path, root=root_abs)
-            if without_links and _belongs_elsewhere(source):
-                continue
-            if without_keys and in_key_folder(_rel_path(root_abs, source)):
+            if _left_out(source):
                 continue
             rel = _shown_path(_rg_rel_path(raw_path=path, root=root_abs))
             append_status = _append_match(
@@ -683,6 +775,8 @@ def search_rg(
         ):
             raise SearchError(stderr_text or f"rg failed with exit code {returncode}")
 
+        not_utf8 = [] if pattern.isascii() else _in_another_encoding(scope, base=base)
+
         return {
             "pattern": pattern,
             "matches": matches,
@@ -698,6 +792,15 @@ def search_rg(
             "include_hidden": bool(include_hidden),
             "before_context": safe_before_context,
             "after_context": safe_after_context,
+            **_other_encodings_note(
+                None
+                if not_utf8 is None
+                else [
+                    _shown_path(_rel_path(root_abs, path))
+                    for path in not_utf8
+                    if not _left_out(path)
+                ]
+            ),
         }
 
     matcher = _compile_python_matchers(
@@ -706,7 +809,12 @@ def search_rg(
         case_sensitive=bool(case_sensitive),
     )
 
-    deadline = time.monotonic() + _SEARCH_RG_TIMEOUT_S
+    files_searched = 0
+    cpu_before = time.thread_time()
+    watch = ProgressWatch(
+        limit,
+        lambda: WorkDone(cpu_s=time.thread_time() - cpu_before, transferred=files_searched),
+    )
 
     def _end_out_of_time() -> None:
         nonlocal truncated, timed_out
@@ -715,10 +823,12 @@ def search_rg(
         truncated = timed_out = True
 
     def _python_timed_out() -> bool:
-        if time.monotonic() < deadline:
+        if not _out_of_time(watch):
             return False
         _end_out_of_time()
         return True
+
+    not_utf8_shown: dict[str, None] = {}
 
     def _search_file(p: Path) -> bool:
         """Add a file's matches. False ends the search."""
@@ -726,9 +836,13 @@ def search_rg(
             for i, line in enumerate(handle, start=1):
                 if _python_timed_out():
                     return False
-                line = line.rstrip("\r\n")
+                line = line.rstrip("\n" if _names_a_carriage_return(pattern) else "\r\n")
+                if "\ufffd" in line and not pattern.isascii():
+                    not_utf8_shown[_shown_path(_rel_path(root_abs, p))] = None
+                # A single line shows no progress while it is searched, so it gets the quiet time.
+                left = min(limit.quiet_s, started + limit.longest_s - time.monotonic())
                 try:
-                    match_start = matcher(line, max(0.001, deadline - time.monotonic()))
+                    match_start = matcher(line, max(0.001, left))
                 except TimeoutError:
                     _end_out_of_time()
                     return False
@@ -755,6 +869,7 @@ def search_rg(
     ):
         if _python_timed_out():
             break
+        files_searched += 1
         try:
             if without_links and has_second_name(p):
                 continue
@@ -782,4 +897,5 @@ def search_rg(
         "include_hidden": bool(include_hidden),
         "before_context": safe_before_context,
         "after_context": safe_after_context,
+        **_other_encodings_note(list(not_utf8_shown)),
     }

@@ -1,7 +1,6 @@
 import { CliDetectionResult, AlysisConfig, redactForDisplay } from "../client/CliDiscovery";
 import {
   BridgeHealth,
-  BridgeHealthError,
   ProtocolMismatchDirection,
   protocolMismatchDirection
 } from "../client/AlysisProtocol";
@@ -425,13 +424,6 @@ export function protocolStatusFromCode(code: string): BridgeProtocolHealthStatus
   }
   if (code === "invalid_json" || code === "invalid_health" || code === "bridge_unhealthy") {
     return "error";
-  }
-  return "error";
-}
-
-export function protocolStatusFromError(error: unknown): BridgeProtocolHealthStatus {
-  if (error instanceof BridgeHealthError) {
-    return protocolStatusFromCode(error.code);
   }
   return "error";
 }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import os
 import shutil
 import subprocess
@@ -9,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+import alysis_code
 from alysis_code.git_safe import build_git_cmd, build_git_process_env
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="requires git")
@@ -34,7 +36,8 @@ def _git(root: Path, *args: str) -> None:
 def _repository(root: Path) -> Path:
     root.mkdir(parents=True)
     _git(root, "init", "-q")
-    (root / "σημείωση.txt").write_text("one\n", encoding="utf-8")
+    # The same bytes on every system: Windows would write its own line ends.
+    (root / "σημείωση.txt").write_bytes(b"one\n")
     _git(root, "add", "-A")
     _git(root, "commit", "-qm", "first")
     return root
@@ -182,6 +185,51 @@ def test_diffs_start_no_program_of_the_project(tmp_path, args):
     assert {"--no-ext-diff", "--no-textconv"} <= set(command)
 
 
+def test_blame_converts_no_text_with_a_program_of_the_project(tmp_path):
+    root = _repository(tmp_path / "project")
+    marker = tmp_path / "ran"
+    program = tmp_path / "program.sh"
+    program.write_text(f"#!/bin/sh\necho ran >> '{marker}'\ncat \"$1\"\n", encoding="utf-8")
+    program.chmod(0o755)
+    (root / ".git/info/attributes").write_text("*.txt diff=own\n", encoding="utf-8")
+    _git(root, "config", "diff.own.textconv", str(program))
+    args = ["blame", "--line-porcelain", "-L1,1", "--", "σημείωση.txt"]
+
+    result = _run(root, args)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.endswith(b"\tone\n")
+    assert not marker.exists()
+    assert "--no-textconv" in build_git_cmd(root, args)
+
+
+@pytest.mark.parametrize("args", [["diff"], ["diff", "--cached"], ["show", "HEAD"], ["log", "-p"]])
+def test_no_second_diff_runs_inside_a_nested_repository(tmp_path, args):
+    root = _repository(tmp_path / "project")
+    inner = _repository(root / "inner")
+    marker = tmp_path / "ran"
+    program = tmp_path / "program.sh"
+    program.write_text(f"#!/bin/sh\necho ran >> '{marker}'\n", encoding="utf-8")
+    program.chmod(0o755)
+    _git(inner, "config", "diff.external", str(program))
+    _git(root, "config", "diff.submodule", "diff")
+    for step in ("add", "again", "staged", "changed"):
+        (inner / "σημείωση.txt").write_text(f"{step}\n", encoding="utf-8")
+        _git(inner, "commit", "-qam", step)
+        if step != "changed":
+            _git(root, "add", "inner")
+        if step in ("add", "again"):
+            _git(root, "commit", "-qm", step)
+
+    result = _run(root, args)
+
+    assert result.returncode == 0, result.stderr
+    # Git names the two commits, not what changed between them.
+    assert b"+Subproject commit " in result.stdout
+    assert b"Submodule inner" not in result.stdout
+    assert not marker.exists()
+
+
 def test_a_missing_object_is_not_fetched(tmp_path):
     root = _repository(tmp_path / "project")
     blob = subprocess.run(
@@ -206,6 +254,37 @@ def test_a_missing_object_is_not_fetched(tmp_path):
 
     assert result.returncode != 0
     assert b"a-program" not in result.stderr and b"cannot run" not in result.stderr
+
+
+# Places that start Git without the shared command, and why no project decides what runs.
+ELSEWHERE = {
+    "build_identity.py": "stamps a build of Alysis's own source, and must load by itself",
+    "bots/hosted_release.py": "builds a release from Alysis's own source",
+    "windows_mxc_candidate_builder.py": "builds a release from Alysis's own source",
+    "extensions/install.py": "a new repository that the install itself makes",
+    "skills/install.py": "a new repository that the install itself makes",
+    "skills/workbench.py": "a new repository that the install itself makes",
+    "git_safe.py": "the shared command",
+}
+
+
+def test_every_git_the_engine_starts_uses_the_shared_command():
+    """A new ``["git", …]`` belongs in ``build_git_cmd`` or ``ask_git``."""
+    source = Path(alysis_code.__file__).parent
+    found = set()
+    for path in source.rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        if "git" not in text:
+            continue
+        for node in ast.walk(ast.parse(text)):
+            if not isinstance(node, ast.List) or len(node.elts) < 2:
+                continue
+            first = node.elts[0]
+            if isinstance(first, ast.Call) and first.args:  # host_program("git")
+                first = first.args[0]
+            if isinstance(first, ast.Constant) and first.value in {"git", "git.exe"}:
+                found.add(path.relative_to(source).as_posix())
+    assert found <= set(ELSEWHERE), sorted(found - set(ELSEWHERE))
 
 
 def test_the_environment_of_every_git_forbids_the_network():

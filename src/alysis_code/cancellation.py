@@ -30,6 +30,19 @@ class CooperativeCancellationError(Exception):
         self.reason = str(reason or "cancelled_by_user")
 
 
+def note_progress(token: Any | None) -> None:
+    """Tell the token's owner that the work it watches received something new.
+
+    A provider can stream private reasoning or tool arguments for minutes without
+    any visible event. Only the client sees that traffic, and the token is the one
+    object the job owner and the client already share.
+    """
+
+    note = getattr(token, "note_progress", None)
+    if callable(note):
+        note()
+
+
 class EventCancellationToken:
     """Duck-typed cancellation token backed by a ``threading.Event``."""
 
@@ -70,6 +83,10 @@ class CombinedCancellationToken:
     @property
     def is_cancelled(self) -> bool:
         return any(bool(getattr(token, "is_cancelled", False)) for token in self._tokens)
+
+    def note_progress(self) -> None:
+        for token in self._tokens:
+            note_progress(token)
 
     def throw_if_cancelled(self, reason: str = "cancelled_by_user") -> None:
         for token in self._tokens:

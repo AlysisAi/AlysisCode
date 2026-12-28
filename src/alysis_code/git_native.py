@@ -13,14 +13,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import stat
 import tempfile
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .config import ConfigError
-from .git_safe import NO_GIT_UPKEEP
+from .git_safe import NO_GIT_UPKEEP, names_the_author
 from .git_shell_inspection import literal_git_argv
 
 VERBS = frozenset(
@@ -75,6 +76,24 @@ READ_VERBS = frozenset(
 METADATA_VERBS = frozenset({"config", "remote"})
 
 
+def _personal_config_files() -> list[Path]:
+    return [Path.home() / ".config/git/config", Path.home() / ".gitconfig"]
+
+
+def _personal_ignore_rules(writable: list[Path]) -> bytes:
+    from dulwich.config import ConfigFile
+
+    from .git_ignore_rules import personal_ignore_rules
+
+    configured = None
+    for source in _personal_config_files():
+        if source.is_file():
+            with suppress(KeyError):
+                value = ConfigFile.from_path(source).get((b"core",), b"excludesfile")
+                configured = os.fsdecode(value)
+    return personal_ignore_rules(configured, writable=writable)
+
+
 def safe_global_config(destination: Path):
     """Carry identity/format preferences, never credentials or executable hooks."""
     from dulwich.config import ConfigFile
@@ -89,20 +108,20 @@ def safe_global_config(destination: Path):
         ("core", "autocrlf"),
         ("core", "eol"),
         ("core", "safecrlf"),
+        ("core", "quotepath"),
         ("commit", "gpgsign"),
         ("tag", "gpgsign"),
         ("gpg", "format"),
         ("gpg.ssh", "program"),
         ("i18n", "commitencoding"),
     ]
+    # Otherwise Git writes every name outside English as numbers, as in "\316\261.txt".
+    result.set((b"core",), b"quotepath", b"false")
     tools = installed_tools()
     if "git-sign" in tools:
         result.set((b"gpg", b"ssh"), b"program", str(tools["git-sign"][0]).encode())
-    sources = ([tools["git"][1] / "etc/gitconfig"] if "git" in tools else []) + [
-        Path.home() / ".config/git/config",
-        Path.home() / ".gitconfig",
-    ]
-    for source in sources:
+    sources = [tools["git"][1] / "etc/gitconfig"] if "git" in tools else []
+    for source in [*sources, *_personal_config_files()]:
         if not source.is_file():
             continue
         config = ConfigFile.from_path(source)
@@ -128,9 +147,12 @@ def local_config_query_key(argv: list[str]) -> str | None:
     return None
 
 
-def _ssh_config_argument(value: str) -> bool:
+def _accepted_setting(value: str) -> bool:
+    """Whether the Git job takes this ``-c`` setting: an author's name, or the way to a server."""
     key, separator, command = value.partition("=")
-    return bool(separator and key.lower() == "core.sshcommand" and command.strip())
+    if separator and key.lower() == "core.sshcommand" and command.strip():
+        return True
+    return names_the_author(value)
 
 
 def native_argv(
@@ -148,7 +170,7 @@ def native_argv(
         elif (
             argv[position] == "-c"
             and position + 1 < len(argv)
-            and _ssh_config_argument(argv[position + 1])
+            and _accepted_setting(argv[position + 1])
         ):
             position += 2
         else:
@@ -488,6 +510,36 @@ def clone_destination(argv: list[str], cwd: Path, roots: list[Path]) -> Path:
     return destination
 
 
+def _sees_folders_above(target: Path, request: dict) -> bool:
+    """Whether a command with this policy can look at every folder above ``target``."""
+    target = target.resolve()
+    return any(target.is_relative_to(Path(root)) for root in request.get("enumerate", [])) and (
+        not any(target.is_relative_to(Path(root)) for root in request.get("discovery_deny", []))
+    )
+
+
+def _made_elsewhere(argv: list[str], folder: Path) -> list[str]:
+    """The same plain ``init`` or ``clone``, for the repository to be made in ``folder``."""
+    if argv[0] == "clone":
+        return [*argv[:-1], str(folder)]
+    words = ["init"]
+    for before, word in zip(argv, argv[1:], strict=False):
+        if word.startswith("-") or before in ("-b", "--initial-branch"):
+            words.append(word)
+    return [*words, str(folder)]
+
+
+def _put_in_place(made: Path, destination: Path) -> None:
+    """Copy a finished repository to where it belongs, or leave nothing of it there."""
+    if destination.exists() and any(destination.iterdir()):  # An empty one reserves the name.
+        raise FileExistsError(f"{destination} appeared while the repository was made.")
+    try:
+        shutil.copytree(made, destination, symlinks=True, dirs_exist_ok=True)
+    except BaseException:
+        shutil.rmtree(destination, ignore_errors=True)
+        raise
+
+
 def run(
     *,
     settings,
@@ -539,7 +591,7 @@ def run(
             cwd = (cwd / argv.pop(0)).resolve()
             if not any(cwd.is_relative_to(p) for p in roots):
                 raise ConfigError("Git working directory is outside the approved folders")
-        elif argv[0] == "-c" and len(argv) > 1 and _ssh_config_argument(argv[1]):
+        elif argv[0] == "-c" and len(argv) > 1 and _accepted_setting(argv[1]):
             prefix.extend([argv.pop(0), argv.pop(0)])
         else:
             break
@@ -569,7 +621,11 @@ def run(
             )
     destination = clone_destination(argv, cwd, roots) if argv[0] == "clone" else None
     new_repository = None
-    if argv[0] == "init" and not whole_metadata:
+    if argv[0] == "init" and whole_metadata and creates_plain_repository(argv):
+        target, new = _init_target(argv, cwd, roots)
+        new_repository = target / ".git" if new else None
+        metadata = [] if new else repository_metadata(cwd, roots)
+    elif argv[0] == "init" and not whole_metadata:
         if not creates_plain_repository(argv):
             raise ConfigError(
                 "This git init decides the new repository's configuration, hooks or location. "
@@ -611,6 +667,10 @@ def run(
     linked_inspection = inspection and metadata and (repository_root / ".git").is_file()
     resources = ExitStack()
     credential = None
+    # Git looks at every folder above a repository it makes, and gives up halfway where the
+    # sandbox hides one: the application's own data holds the folders of tasks without a
+    # project. There Git makes it in a temporary folder, and it is copied from it.
+    staged: Path | None = None
     try:
         for workspace in sorted(roots, key=lambda p: str(p).casefold()):
             lease = GitLease(workspace, timeout_s, cancel_check)
@@ -631,7 +691,7 @@ def run(
             tempfile.TemporaryDirectory(prefix="alysis-git-preferences-")
         )
         records = ForegroundRecords(roots)
-        reservations = GitReservations(on_made=records.remember)
+        reservations = GitReservations(on_made=records.remember, on_planned=records.plan)
         resources.callback(lambda: records.close(reservations.close()))
         global_config = Path(global_directory) / "config"
         exclusions = Path(global_directory) / "exclude"
@@ -648,6 +708,17 @@ def run(
             request["write"] = [] if inspection else [str(p) for p in roots]
             request["read"].append(str(global_config))
             request["deny_write"].append(str(global_config))
+            nonlocal staged
+            making = destination or (new_repository and new_repository.parent)
+            words = argv
+            if making and not _sees_folders_above(making, request):
+                stage = Path(
+                    resources.enter_context(tempfile.TemporaryDirectory(prefix="alysis-git-new-"))
+                ).resolve()
+                if _sees_folders_above(stage, request):
+                    staged = stage / making.name
+                    words = _made_elsewhere(argv, staged)
+                    request["write"].append(str(stage))
             unlocked = [*metadata]
             if new_repository:
                 unlocked.append(new_repository)
@@ -702,13 +773,13 @@ def run(
             reserved = [p for p, *_ in reservations.created]
             for workspace in roots:
                 reserved.extend(p for p in recorded_files(workspace) if p not in reserved)
-            exclusions.write_text(
-                "".join(
+            exclusions.write_bytes(
+                _personal_ignore_rules(roots)
+                + "".join(
                     "/" + p.relative_to(cwd).as_posix() + "\n"
                     for p in reserved
                     if p.is_relative_to(cwd)
-                ),
-                encoding="utf-8",
+                ).encode("utf-8")
             )
             request["read"].append(str(exclusions))
             request["deny_write"].append(str(exclusions))
@@ -779,7 +850,7 @@ def run(
                 "-c",
                 f"core.excludesFile={exclusions}",
                 *prefix,
-                *argv,
+                *words,
             ]
             request["network"] = settings.network
             if entries is not None:
@@ -803,6 +874,16 @@ def run(
         completed = GitRunner(
             replace(settings, filesystem_access="read-only", github_auth=False)
         ).run(root=root, cwd=cwd, cmd="", timeout_s=timeout_s, cancel_check=cancel_check)
+        if staged is not None:
+            making = destination or new_repository.parent
+            if completed.returncode == 0:
+                if destination:
+                    _put_in_place(staged, destination)
+                else:
+                    _put_in_place(staged / ".git", new_repository)
+            for spelled in (str, Path.as_posix):
+                completed.stdout = completed.stdout.replace(spelled(staged), spelled(making))
+                completed.stderr = completed.stderr.replace(spelled(staged), spelled(making))
         completed.inspection_backend = (
             "contained-native-git-readonly" if inspection else "contained-native-git"
         )
@@ -853,4 +934,9 @@ def run(
                     )
         raise
     finally:
+        with suppress(OSError):
+            half = new_repository and not (new_repository / "HEAD").exists()
+            if half and any(new_repository.iterdir()):
+                # It is no repository, and stands in the way of the next try.
+                shutil.rmtree(new_repository, ignore_errors=True)
         resources.close()

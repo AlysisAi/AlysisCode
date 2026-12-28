@@ -920,19 +920,6 @@ class ConfigFlow:
             busy_label="Removing subscription credentials…",
         )
 
-    def _advanced_summary(self) -> str:
-        sub = self._subagent_override_summary()
-        if sub == "none":
-            return "per-role model overrides (none set)"
-        return f"subagents {sub}"
-
-    def _workspace_summary(self) -> str:
-        cur = Path(self.current_workspace).name if self.current_workspace else "—"
-        default = self.state.default_workspace_path
-        if default:
-            return f"current: {cur} · default: {Path(default).name}"
-        return f"current: {cur} · switch project or set a default"
-
     def _subagent_override_summary(self) -> str:
         values = {role: self.state.role_models.get(role, "") for role in ROLE_ORDER}
         if _temperature_controls_available(self.state):

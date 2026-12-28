@@ -7,7 +7,6 @@ import { CLI_INSTALL_COMMAND, SETUP_GUIDE_URL } from "../client/compatibility";
 import {
   InstalledRuntime,
   ManagedCliError,
-  ManagedCliRuntime
 } from "./ManagedCliRuntime";
 
 export interface ManagedRuntimeStore {
@@ -359,13 +358,6 @@ export class ManagedRuntimeCoordinator {
     this.reportedSelection = key;
     this.options.report?.(message);
   }
-}
-
-export function createManagedRuntimeCoordinator(
-  runtime: ManagedCliRuntime,
-  options?: ManagedRuntimeCoordinatorOptions
-): ManagedRuntimeCoordinator {
-  return new ManagedRuntimeCoordinator(runtime, options);
 }
 
 function withSelection(baseConfig: AlysisConfig, selection: AlysisRuntimeSelection): AlysisConfig {

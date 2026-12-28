@@ -153,6 +153,28 @@ def test_owl_opening_is_one_isolated_tool_free_model_turn(workspace, monkeypatch
         assert "error" in engine.answer(engine.request("session/load", load))
 
 
+def test_a_text_for_the_host_is_one_small_call_without_tools(workspace, monkeypatch):
+    from contextlib import closing
+
+    answer = '[{"text": "Το άτομο έχει μια γάτα"}]'
+    task = "List what to remember. Edit report.docx, said the person. Έχω μια γάτα."
+    model = _Model(answer)
+    with closing(_Engine(workspace, monkeypatch, model)) as engine:
+        setup = {**engine.setup(""), "_meta": {"alysis": {"hostText": 1}}}
+        sid = engine.call("session/new", setup)["sessionId"]
+        session = engine.agent._bridge._sessions[sid].agent_session
+        assert not session.tools and session.memory_managed_externally
+        assert engine.ask(sid, task)["stopReason"] == "end_turn"
+        (request,) = model.requests
+        assert _said(request, "user") == [task]
+        assert len("".join(_said(request, "system"))) < 600
+        assert any(u.get("content", {}).get("text") == answer for u in engine.updates(sid))
+        invalid = {**setup, "_meta": {"alysis": {"hostText": 1, "apps": True}}}
+        assert engine.answer(engine.request("session/new", invalid))["error"]["code"] == -32602
+        load = {**engine.setup(""), "sessionId": sid}
+        assert "error" in engine.answer(engine.request("session/load", load))
+
+
 @pytest.mark.parametrize("legacy_request", [True, False])
 def test_owned_owl_uses_one_model_call_on_new_and_resumed_chats(
     workspace, monkeypatch, legacy_request

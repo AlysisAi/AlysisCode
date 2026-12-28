@@ -713,6 +713,12 @@ def profile_check(
         False, "--api-key-stdin", help="Check the API key read from stdin, not the saved one."
     ),
     base_url: str | None = typer.Option(None, "--base-url", help="Check against this base URL."),
+    protocol: str | None = typer.Option(
+        None,
+        "--protocol",
+        help="With --base-url: check an endpoint that is not saved yet, on this protocol.",
+    ),
+    model: str | None = typer.Option(None, "--model", help="Ask this model."),
     json_output: bool = typer.Option(False, "--json", help="Emit a JSON object."),
 ) -> None:
     """Check an API key with one small request to the provider, as `alysis setup` does.
@@ -726,13 +732,20 @@ def profile_check(
         get_preset,
         make_profile_from_preset,
     )
-    from ...profiles import get_profile
+    from ...profiles import ProfileSpec, get_profile, validate_base_url
     from ..setup_wizard import _validate_api_key
 
     profile_name = str(name or "").strip()
     cfg = _patchable("load_config", load_config)()
     profile = get_profile(cfg, profile_name)
     preset = get_preset(profile.name if profile is not None else profile_name)
+    if profile is None and preset is None and protocol and base_url:
+        try:
+            profile = ProfileSpec(
+                name=profile_name, protocol=protocol, base_url=validate_base_url(base_url)
+            )
+        except ConfigError as exc:
+            _profile_selection_error(str(exc), json_output=json_output, cause=exc)
     if profile is None:
         if preset is None:
             _profile_selection_error(
@@ -764,6 +777,7 @@ def profile_check(
     result = _validate_api_key(
         profile=profile,
         api_key=key_value,
+        model=model,
         suggested_models=suggested,
         validation_model=validation_model or None,
     )
@@ -775,6 +789,7 @@ def profile_check(
                     "ok": not rejected,
                     "profile": profile.name,
                     "status": result.status,
+                    "reason": result.reason,
                     "message": result.message,
                 },
                 sort_keys=True,
@@ -785,3 +800,48 @@ def profile_check(
         _console().print(f"[{style}]{result.status}[/{style}] {result.message}".rstrip())
     if rejected:
         raise typer.Exit(code=1)
+
+
+@profile_app.command("models")
+def profile_models(
+    name: str = typer.Argument(..., help="Profile name or preset key."),
+    base_url: str | None = typer.Option(None, "--base-url", help="Ask this base URL."),
+    json_output: bool = typer.Option(False, "--json", help="Emit a JSON object."),
+) -> None:
+    """List the models that a connection's server has, those for chats first."""
+    from dataclasses import asdict, replace
+
+    from ...profile_presets import get_preset, make_profile_from_preset
+    from ...profiles import get_profile
+    from ...provider_model_catalog import ProviderModelCatalogError
+    from ...server_models import server_models
+
+    profile_name = str(name or "").strip()
+    cfg = _patchable("load_config", load_config)()
+    profile = get_profile(cfg, profile_name)
+    if profile is None and (preset := get_preset(profile_name)) is not None:
+        profile = make_profile_from_preset(preset, name=preset.key)
+    if profile is None or profile.auth_provider:
+        _profile_selection_error(
+            f"Unknown profile or preset: {profile_name}"
+            if profile is None
+            else "Subscription models are listed with `alysis auth models`.",
+            json_output=json_output,
+        )
+    if base_url is not None and base_url.strip():
+        profile = replace(profile, base_url=base_url.strip())
+    try:
+        models = server_models(profile, resolve_profile_api_key(cfg, profile.name).key)
+    except ProviderModelCatalogError as exc:
+        if json_output:
+            typer.echo(json.dumps({"ok": False, "error": str(exc), "reason": exc.reason}))
+        else:
+            _console().print(f"[red]Profile error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+    if json_output:
+        listed = [asdict(model) for model in models]
+        typer.echo(json.dumps({"ok": True, "profile": profile.name, "models": listed}))
+        return
+    for model in models:
+        note = "" if model.chat is not False else " [dim](not for chats)[/dim]"
+        _console().print(f"{model.id}{note}")

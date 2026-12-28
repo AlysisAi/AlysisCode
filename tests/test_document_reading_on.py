@@ -71,6 +71,18 @@ def test_words_are_found_wherever_they_stand_in_a_long_pdf(long_pdf, words, matc
     assert result["pages_without_text"] == 1 and "121" in result["guidance"]
 
 
+@pytest.mark.parametrize(
+    ("words", "written"),
+    [("Lodz", "Łódź"), ("sorensen", "Sørensen"), ("ısparta", "ISPARTA"), ("Қазан", "Казан")],
+)
+def test_a_letter_is_found_by_the_plain_one_people_type_for_it(words, written):
+    from alysis_code.documents.finding import look_for
+
+    texts = ["…", f"12. {written}, 2026"]
+    assert look_for(texts, words) == ("without accents", [(1, 4)])
+    assert look_for([*texts, words], words) == ("as written", [(2, 0)])
+
+
 def test_a_search_counts_every_spelling_and_words_split_at_a_line_end(tmp_path):
     from reportlab.pdfgen.canvas import Canvas
 
@@ -108,6 +120,7 @@ def test_a_search_says_when_nothing_is_found_and_keeps_to_its_pages(long_pdf):
     common = operate(long_pdf, source="έκθεση.pdf", find="Σελίδα")
 
     assert nothing["found_on_pages"] == [] and nothing["matched"] == "nothing"
+    assert "in other words" in nothing["guidance"] and "in other words" not in common["guidance"]
     assert elsewhere["found_on_pages"] == [] and elsewhere["pages_searched"] == "1-50"
     assert len(common["found_on_pages"]) == 40 and common["more_pages_with_matches"] == 80
 
@@ -158,7 +171,7 @@ def test_a_range_is_saved_as_csv_for_calculating(tmp_path):
     with (tmp_path / "w/a.csv").open(encoding="utf-8", newline="") as stream:
         saved = list(csv.reader(stream))
     assert result["csv_rows"] == len(saved) == 901
-    assert saved[1] == ["2026-01-01T00:00:00", "Kunde 0", "0"]
+    assert saved[1] == ["2026-01-01", "Kunde 0", "0"]
     assert sum(int(row[2]) for row in saved[1:]) == total
 
 
@@ -254,7 +267,9 @@ def test_formulas_show_their_text_and_saved_result(tmp_path):
         ({"cells": "Notizen!hello"}, "must end in a range"),
         ({"output": "a.csv"}, "only with cells"),
         ({"cells": "Notizen", "output": "a.xlsx"}, ".csv"),
-        ({"find": "x"}, "only to inspecting a PDF"),
+        ({"cells": "Notizen!A1:B2;Blatt!A1"}, "Umsätze 2026, Notizen"),
+        ({"cells": "Notizen!A1;A2", "output": "a.csv"}, "one area"),
+        ({"find": "x", "cells": "Notizen", "output": "a.csv"}, "find or output"),
     ],
 )
 def test_a_wrong_request_says_what_to_change(tmp_path, arguments, said):

@@ -262,6 +262,7 @@ def make_llm_client(
         from . import openai_responses
 
         return _finish_client(
+            cfg,
             model_meta,
             openai_responses.OpenAIResponsesClient(
                 base_url=base_url,
@@ -293,6 +294,7 @@ def make_llm_client(
 
     if protocol == ANTHROPIC_MESSAGES_PROTOCOL:
         return _finish_client(
+            cfg,
             model_meta,
             anthropic_messages.AnthropicMessagesClient(
                 base_url=base_url,
@@ -300,6 +302,7 @@ def make_llm_client(
                 model=model,
                 default_max_tokens=model_meta.max_output_tokens,
                 timeout_s=60.0 if timeout_s is None else timeout_s,
+                stream_no_progress_timeout_s=cfg.llm_stream_no_progress_timeout_s,
                 temperature=temperature,
                 prompt_cache_key=cache_policy.prompt_cache_key,
                 prompt_cache_retention=cache_policy.prompt_cache_retention,
@@ -329,12 +332,14 @@ def make_llm_client(
         if provider_key == "alysis" and search_mode != "off":
             search_mode = "external"
         return _finish_client(
+            cfg,
             model_meta,
             gemini_generate_content.GeminiGenerateContentClient(
                 base_url=base_url,
                 api_key=api_key,
                 model=model,
                 timeout_s=60.0 if timeout_s is None else timeout_s,
+                stream_no_progress_timeout_s=cfg.llm_stream_no_progress_timeout_s,
                 temperature=temperature,
                 prompt_cache_key=cache_policy.prompt_cache_key,
                 prompt_cache_retention=cache_policy.prompt_cache_retention,
@@ -365,6 +370,7 @@ def make_llm_client(
                 gemini_interactions.gemini_interactions_disabled_message()
             )
         return _finish_client(
+            cfg,
             model_meta,
             gemini_interactions.GeminiInteractionsClient(
                 base_url=base_url,
@@ -400,6 +406,7 @@ def make_llm_client(
     from .output_limit import catalogued_output_ceiling
 
     return _finish_client(
+        cfg,
         model_meta,
         openai_compat.OpenAICompatClient(
             base_url=base_url,
@@ -447,14 +454,18 @@ def resolve_model_protocol(
     return declared_model_protocol(provider_key, model) or protocol
 
 
-def _finish_client(model_meta: ModelMeta, client: ChatClient, capability: object) -> ChatClient:
-    """Attach the trace dialect, the output limit the route declares for the model, and
-    whether the model is declared to read text only."""
+def _finish_client(
+    cfg: AppConfig, model_meta: ModelMeta, client: ChatClient, capability: object
+) -> ChatClient:
+    """Attach the trace dialect, the output limit the route declares for the model, whether the
+    model is declared to read text only, and how long it may take to answer."""
+    from .answer_wait import bind_answer_wait
     from .image_input import bind_image_input
     from .output_limit import bind_request_context, declared_output_limit
 
     bind_request_context(client, model_meta)
     bind_image_input(client, model_meta)
+    bind_answer_wait(client, cfg, base_url=getattr(client, "base_url", None))
     if getattr(client, "provider_key", None) == "alysis" and model_meta.plan_output_ceiling:
         client._plan_output_limit = client.model, model_meta.effective_max_output_tokens
     set_limit = getattr(client, "set_declared_output_limit", None)

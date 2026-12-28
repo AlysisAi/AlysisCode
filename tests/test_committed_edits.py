@@ -70,7 +70,7 @@ def test_binary_and_large_files_report_only_content_identities(tmp_path):
     receipts = []
     data = bytes(range(256))
     (tmp_path / "binary").write_bytes(data)
-    text = "a" * 9000
+    text = "a" * (committed_edits._MAX_COUNT_BYTES + 1)
     with committed_edits.observe(tmp_path, receipts.append):
         fs.fs_delete(root=tmp_path, path="binary")
         fs.fs_write(root=tmp_path, path="large", content=text)
@@ -78,6 +78,16 @@ def test_binary_and_large_files_report_only_content_identities(tmp_path):
         {"path": "binary", "before": digest(data), "after": None},
         {"path": "large", "before": None, "after": digest(text.encode())},
     ]
+
+
+def test_a_change_in_a_long_file_is_counted_like_any_other(tmp_path):
+    receipts = []
+    lines = [f"γραμμή {number % 40}\n" for number in range(5_000)]
+    (tmp_path / "λίστα.txt").write_text("".join(lines), encoding="utf-8", newline="")
+    with committed_edits.observe(tmp_path, receipts.append):
+        lines[3_000:3_002] = ["νέα\n"]
+        fs.fs_write(root=tmp_path, path="λίστα.txt", content="".join(lines))
+    assert [(receipt["added"], receipt["removed"]) for receipt in receipts] == [(1, 2)]
 
 
 def test_worker_envelope_matches_request_and_only_reports_success(tmp_path, monkeypatch, capsys):

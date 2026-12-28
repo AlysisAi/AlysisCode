@@ -406,12 +406,6 @@ def _table_grid(*args: Any, **kwargs: Any) -> Any:
     return Table.grid(*args, **kwargs)
 
 
-def _prompt_ask(*args: Any, **kwargs: Any) -> Any:
-    from rich.prompt import Prompt
-
-    return Prompt.ask(*args, **kwargs)
-
-
 def _Live(*args: Any, **kwargs: Any) -> Any:
     from rich.live import Live
 

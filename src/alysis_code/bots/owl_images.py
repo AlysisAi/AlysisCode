@@ -110,19 +110,6 @@ def declared(settings: Any) -> ImageGenerationConfig | None:
     return None
 
 
-def for_connection(config: ImageGenerationConfig, protocol: str) -> ImageGenerationConfig | None:
-    """The image generation a saved model connection on this computer declares.
-
-    The person's image generation settings, when they are on, for a connection the image request
-    can reach: one with an image endpoint of its own, or one whose endpoint speaks the
-    OpenAI-compatible protocol, as the request does. Otherwise, signed in to Alysis, what the
-    account declares, with the account's own key.
-    """
-    from ..account_images import connection_image_generation
-
-    return connection_image_generation(config, base_url=None, api_key=None, protocol=protocol)
-
-
 def _picture_name(value: str) -> str:
     name = _library_name(value)
     if not name.casefold().endswith(EXTENSIONS):

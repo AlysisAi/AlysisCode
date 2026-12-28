@@ -44,3 +44,23 @@ assert session.mode == 'auto' and calls == ['auto', 'auto'], calls
         timeout=30,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("turn", ["patched", "next"])
+def test_a_patched_dependency_of_the_chat_ends_with_its_test(turn, monkeypatch):
+    # The chat's modules copy what they need from the command line, so a patch there used to
+    # answer in every later test of the same process.
+    from alysis_code import cli
+    from alysis_code.cli_impl import chat
+    from alysis_code.cli_impl.chat import commands, loop
+
+    def stand_in(**_kwargs):
+        raise AssertionError("A stand-in of another test.")
+
+    if turn == "patched":
+        monkeypatch.setattr(cli, "_rebuild_session_tools_for_mode", stand_in)
+        chat._sync_cli_globals(cli)
+        commands._sync_command_globals(vars(chat))
+    for module in (chat, loop, commands):
+        rebuild = vars(module).get("_rebuild_session_tools_for_mode")
+        assert (rebuild is not None and rebuild.__module__ == __name__) is (turn == "patched")

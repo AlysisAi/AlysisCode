@@ -10,7 +10,7 @@ from typing import Any
 
 import httpx
 
-from ..cancellation import CooperativeCancellationError
+from ..cancellation import CooperativeCancellationError, note_progress
 from ..error_text import sanitize_error_text_for_output
 from ..mcp import github_policy_json
 from ..mcp.github_policy_json import arguments as github_policy_arguments
@@ -18,6 +18,7 @@ from ..provider_telemetry import ProviderCallTelemetryRecorder
 from ..request_estimation import estimate_provider_payload_tokens
 from ..unicode_text import well_formed_json
 from ..web_search_adapters import ANTHROPIC_MESSAGES_ADAPTER, AUTO_WEB_SEARCH_ADAPTER
+from .answer_wait import StreamProgress
 from .base import (
     input_token_count_request,
     omitted_reasoning_display_required,
@@ -56,7 +57,8 @@ from .output_limit import (
     inline_media_estimate,
     plan_limited_output,
 )
-from .protocols import reasoning_trace_callback
+from .protocols import ANTHROPIC_MESSAGES_PROTOCOL, reasoning_trace_callback
+from .provider_defaults import DEFAULT_LLM_NO_PROGRESS_SECONDS
 from .provider_limits import (
     DEFAULT_PROVIDER_CONCURRENCY_CAPS,
     ProviderRetrySettings,
@@ -65,7 +67,8 @@ from .provider_limits import (
     run_provider_limited_call,
 )
 from .rate_limit_metadata import provider_error_detail
-from .request_headers import sendable_headers
+from .request_capture import record_provider_request
+from .request_headers import request_headers_to_send
 from .request_plan import LLMRequestPlan, RequestCachePlan, WireRequestDiagnostics
 from .request_shape import build_request_shape_report
 from .streaming import (
@@ -77,14 +80,17 @@ from .streaming import (
 )
 from .temperature_compat import documented_temperature_omit_reason
 from .tool_call_ids import ANTHROPIC_TOOL_CALL_IDS, RequestToolCallIds
+from .tool_payloads import argument_object, content_text, function_name, non_negative_int
 from .types import (
     InputTokenCount,
     LLMEmptyResponseError,
     LLMError,
     LLMMalformedReplyError,
     LLMOutputLimitError,
+    LLMReplyWithheldError,
     LLMResponse,
     LLMStreamInterruptedError,
+    LLMStreamTruncatedError,
     LLMUsage,
     ReasoningOutput,
     ReasoningOutputKind,
@@ -97,7 +103,6 @@ from .types import parse_token_count as _as_non_negative_int
 _LOGGER = logging.getLogger(__name__)
 _DEFAULT_ANTHROPIC_VERSION = "2023-06-01"
 ANTHROPIC_MESSAGES_ROUTE_REVISION = _DEFAULT_ANTHROPIC_VERSION
-_DEFAULT_ACCEPT_ENCODING = "identity"
 _ANTHROPIC_METADATA_KEY = ANTHROPIC_MESSAGES_PROVIDER_METADATA_KEY
 _ALYSIS_WEB_SEARCH_FUNCTION_NAME = "web_search"
 _ANTHROPIC_WEB_SEARCH_TOOL_TYPE = "web_search_20260209"
@@ -358,21 +363,6 @@ def _anthropic_thinking_plan(
     )
 
 
-def _headers_with_default_accept_encoding(headers: dict[str, str]) -> dict[str, str]:
-    request_headers = sendable_headers(headers)
-    if not any(key.lower() == "accept-encoding" for key in request_headers):
-        request_headers["accept-encoding"] = _DEFAULT_ACCEPT_ENCODING
-    return request_headers
-
-
-def _non_negative_int(value: Any) -> int | None:
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError):
-        return None
-    return parsed if parsed >= 0 else None
-
-
 def _normalize_prompt_cache_control_ttl(value: str | None) -> str:
     normalized = str(value or "").strip().lower() or "5m"
     return normalized if normalized in _ANTHROPIC_CACHE_CONTROL_TTLS else "5m"
@@ -403,43 +393,6 @@ def _response_with_cache_policy_metadata(
     )
 
 
-def _content_to_text(raw: Any) -> str:
-    if raw is None:
-        return ""
-    if isinstance(raw, str):
-        return raw
-    if isinstance(raw, list):
-        parts: list[str] = []
-        for item in raw:
-            if isinstance(item, str):
-                parts.append(item)
-            elif isinstance(item, dict):
-                text = item.get("text") or item.get("content")
-                if isinstance(text, str):
-                    parts.append(text)
-        return "".join(parts)
-    if isinstance(raw, dict):
-        text = raw.get("text") or raw.get("content")
-        return text if isinstance(text, str) else json.dumps(raw, ensure_ascii=False)
-    return str(raw)
-
-
-def _json_arguments(args: Any) -> dict[str, Any]:
-    if isinstance(args, dict):
-        return dict(args)
-    if args is None:
-        return {}
-    if isinstance(args, str):
-        try:
-            parsed = json.loads(args)
-        except json.JSONDecodeError:
-            return {"_raw_arguments": args}
-        if isinstance(parsed, dict):
-            return parsed
-        return {"_raw_arguments": args}
-    return {"_raw_arguments": json.dumps(args, ensure_ascii=False)}
-
-
 # An attached file travels as a data URL. Messages takes inline images only as a
 # base64 source; its URL source is for web links and refuses data URLs.
 _DATA_URL_IMAGE_RE = re.compile(r"^data:(image/[A-Za-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$")
@@ -462,7 +415,7 @@ def _anthropic_blocks_from_content(raw: Any, *, role: str) -> list[dict[str, Any
     if isinstance(raw, str):
         return [{"type": "text", "text": raw}] if raw else []
     if not isinstance(raw, list):
-        text = _content_to_text(raw)
+        text = content_text(raw)
         return [{"type": "text", "text": text}] if text else []
 
     blocks: list[dict[str, Any]] = []
@@ -504,17 +457,8 @@ def _anthropic_blocks_from_content(raw: Any, *, role: str) -> list[dict[str, Any
     return blocks
 
 
-def _function_name_from_tool(tool: dict[str, Any]) -> str:
-    function = tool.get("function")
-    if isinstance(function, dict):
-        return str(function.get("name") or "").strip()
-    if str(tool.get("type") or "") == "function":
-        return str(tool.get("name") or "").strip()
-    return ""
-
-
 def _is_alysis_web_search_function(tool: dict[str, Any]) -> bool:
-    return _function_name_from_tool(tool) == _ALYSIS_WEB_SEARCH_FUNCTION_NAME
+    return function_name(tool) == _ALYSIS_WEB_SEARCH_FUNCTION_NAME
 
 
 def _is_anthropic_hosted_web_search_tool(tool: dict[str, Any]) -> bool:
@@ -702,10 +646,10 @@ def _tool_use_blocks_from_tool_calls(
         function = raw_tool_call.get("function")
         if isinstance(function, dict):
             name = str(function.get("name") or "").strip()
-            arguments = _json_arguments(function.get("arguments"))
+            arguments = argument_object(function.get("arguments"))
         else:
             name = str(raw_tool_call.get("name") or "").strip()
-            arguments = _json_arguments(raw_tool_call.get("arguments"))
+            arguments = argument_object(raw_tool_call.get("arguments"))
         if not name:
             continue
         if not call_id:
@@ -719,6 +663,12 @@ def _tool_use_blocks_from_tool_calls(
             }
         )
     return blocks
+
+
+# Said with each of them, so that it is not taken for the words of the tool result it follows.
+_INSTRUCTION_IN_PLACE = "From the app you are running in, not from the person or a tool:"
+# (address, model) that refused the role. The API is the one that knows which models take it.
+_NO_INSTRUCTIONS_IN_PLACE: set[tuple[str, str]] = set()
 
 
 def _thinking_key(block: Any) -> str | None:
@@ -744,14 +694,39 @@ def _anthropic_messages_from_messages(
     messages: list[dict[str, Any]],
     *,
     preserve_system_cache_prefix: bool = False,
+    instructions_in_place: bool = False,
     unusable_thinking: Collection[str] = (),
 ) -> tuple[str | list[dict[str, Any]] | None, list[dict[str, Any]], int | None]:
+    """The request's system prompt, its messages, and how many system blocks never change.
+
+    An instruction that comes during the conversation goes to the top of the request, or with
+    ``instructions_in_place`` where it stands. At the top it changes what comes before every
+    message: the provider reads the whole chat again, and thinking it signed earlier no longer
+    belongs to this conversation.
+    """
     system_parts: list[str] = []
     system_blocks: list[dict[str, Any]] = []
     anthropic_messages: list[dict[str, Any]] = []
     trailing_system_instruction = False
     stable_system_blocks = None
     call_ids = RequestToolCallIds(ANTHROPIC_TOOL_CALL_IDS)
+    waiting_instructions: list[str] = []
+
+    def _place_instructions() -> None:
+        """Put them where the API takes them: after a user message, before the next reply."""
+        if not waiting_instructions:
+            return
+        if anthropic_messages[-1]["role"] == "assistant":
+            if any(block.get("type") == "tool_use" for block in anthropic_messages[-1]["content"]):
+                system_parts.extend(waiting_instructions)  # Nothing may stand before the result.
+                waiting_instructions.clear()
+                return
+            anthropic_messages.append(
+                {"role": "user", "content": [{"type": "text", "text": "Continue."}]}
+            )
+        text = "\n\n".join([_INSTRUCTION_IN_PLACE, *waiting_instructions])
+        waiting_instructions.clear()
+        anthropic_messages.append({"role": "system", "content": [{"type": "text", "text": text}]})
 
     def _flush_system_parts() -> None:
         if not system_parts:
@@ -769,7 +744,11 @@ def _anthropic_messages_from_messages(
             trailing_system_instruction = False
         if role in {"system", "developer"}:
             content = message.get("content")
-            text = _content_to_text(content).strip()
+            text = content_text(content).strip()
+            if instructions_in_place and anthropic_messages:
+                if text:
+                    waiting_instructions.append(text)
+                continue
             if text:
                 trailing_system_instruction = True
                 if (
@@ -798,6 +777,7 @@ def _anthropic_messages_from_messages(
                 anthropic_messages.append({"role": "user", "content": blocks})
             continue
         if role == "assistant":
+            _place_instructions()
             metadata_blocks = [
                 block
                 for block in _metadata_content_blocks(message)
@@ -821,7 +801,7 @@ def _anthropic_messages_from_messages(
             tool_result_block = {
                 "type": "tool_result",
                 "tool_use_id": call_ids.result(tool_use_id),
-                "content": _content_to_text(message.get("content")),
+                "content": content_text(message.get("content")),
             }
             if anthropic_messages and _is_tool_result_user_message(anthropic_messages[-1]):
                 content = anthropic_messages[-1].setdefault("content", [])
@@ -838,6 +818,7 @@ def _anthropic_messages_from_messages(
                 )
             continue
         raise LLMError(f"Anthropic Messages cannot send message role {role!r}")
+    _place_instructions()
     if (
         trailing_system_instruction
         and anthropic_messages
@@ -856,6 +837,8 @@ def _anthropic_messages_from_messages(
             }
         )
     if system_blocks:
+        if system_parts and stable_system_blocks is None:
+            stable_system_blocks = len(system_blocks)
         _flush_system_parts()
         system: str | list[dict[str, Any]] | None = system_blocks
     else:
@@ -906,6 +889,38 @@ def _anthropic_system_with_cache_control(
         block[CACHE_CONTROL_FIELD] = cache_control_payload
         return copied, True
     return system, False
+
+
+def _mark_end_of_tools(tools: Any, cache_control: Mapping[str, Any]) -> None:
+    """Let other chats reuse the tools, the longest part of a short chat's request.
+
+    They stand first and are the same for many chats, whatever follows: an owl's name or a
+    project's rules in the system prompt already make everything up to its end one of a kind.
+    """
+    if isinstance(tools, list) and tools:
+        tools[-1] = {**tools[-1], CACHE_CONTROL_FIELD: copy.deepcopy(dict(cache_control))}
+
+
+def _mark_end_of_conversation(
+    messages: list[dict[str, Any]], cache_control: Mapping[str, Any]
+) -> None:
+    """Let the next request reuse everything up to the last reply, tool result or picture.
+
+    What the app adds after it, such as the current memory, moves and changes with every request.
+    A marker only on the very last block is then never met again, and the results of the latest
+    step are paid for and read twice.
+    """
+    for message in reversed(messages):
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in reversed(content):
+            kind = block.get("type")
+            if kind in {"tool_result", "tool_use", "image"} or (
+                kind == "text" and message.get("role") == "assistant" and block.get("text")
+            ):
+                block[CACHE_CONTROL_FIELD] = copy.deepcopy(dict(cache_control))
+                return
 
 
 def _cache_control_ttl(cache_control: Mapping[str, Any] | None) -> str:
@@ -967,6 +982,10 @@ def _apply_anthropic_cache_control_plan(
         )
         if has_system_cache_control:
             payload["system"] = updated_system
+        if count_explicit_cache_control_blocks(payload) < explicit_slot_limit:
+            _mark_end_of_conversation(payload["messages"], cache_control)
+        if count_explicit_cache_control_blocks(payload) < explicit_slot_limit:
+            _mark_end_of_tools(payload.get("tools"), cache_control)
 
     if top_level_allowed:
         payload[CACHE_CONTROL_FIELD] = copy.deepcopy(dict(cache_control))
@@ -1394,6 +1413,8 @@ class _AnthropicStreamAccumulator:
         self.event_count = 0
         self.seen_message_start = False
         self.seen_message_stop = False
+        # Whether a block of thinking has begun and not ended.
+        self.thinking = False
 
     def handle(self, frame: SSEFrame, data: dict[str, Any]) -> None:
         event_type = str(data.get("type") or frame.event or "").strip()
@@ -1458,6 +1479,7 @@ class _AnthropicStreamAccumulator:
             block["type"] = "unknown"
         block.setdefault("_stream_index", index)
         self.content_blocks[index] = block
+        self.thinking = block["type"] in {"thinking", "redacted_thinking"}
         if (
             block.get("type") == "thinking"
             and self.reasoning_is_summary
@@ -1517,6 +1539,7 @@ class _AnthropicStreamAccumulator:
 
     def _handle_content_block_stop(self, data: dict[str, Any]) -> None:
         index = _event_index(data, event_type="content_block_stop")
+        self.thinking = False
         block = self.content_blocks.get(index)
         if block is None:
             raise LLMError(
@@ -1557,7 +1580,7 @@ class _AnthropicStreamAccumulator:
                 "Anthropic Messages stream returned no message_start event"
             )
         if not self.seen_message_stop:
-            raise LLMStreamInterruptedError("Anthropic Messages stream ended before message_stop")
+            raise LLMStreamTruncatedError("Anthropic Messages stream ended before message_stop")
         for index in tuple(self.input_json_chunks):
             self._handle_content_block_stop({"index": index})
         if self.unparsed_tool_inputs and not anthropic_reply_hit_output_limit(self.message):
@@ -1635,6 +1658,7 @@ class AnthropicMessagesClient:
         api_key: str,
         model: str,
         timeout_s: float = 20.0,
+        stream_no_progress_timeout_s: float = DEFAULT_LLM_NO_PROGRESS_SECONDS,
         temperature: float = 1.0,
         prompt_cache_key: str | None = None,
         prompt_cache_retention: str | None = None,
@@ -1663,6 +1687,7 @@ class AnthropicMessagesClient:
             "sonnet", 5, 5
         )
         self.timeout_s = timeout_s
+        self.stream_no_progress_timeout_s = stream_no_progress_timeout_s
         self.temperature = temperature
         self.prompt_cache_key = str(prompt_cache_key or "").strip() or None
         self.prompt_cache_retention = str(prompt_cache_retention or "").strip() or None
@@ -1712,22 +1737,27 @@ class AnthropicMessagesClient:
         self._unusable_thinking: set[str] = set()
         self._wire_request_diagnostics = WireRequestDiagnostics()
 
-    def _learn_unusable_thinking(self, error: LLMError, sent: list[dict[str, Any]]) -> bool:
-        """Whether the same conversation can be sent again without the thinking in it.
+    def _instructions_in_place(self) -> bool:
+        # These two either take an instruction at its place in the conversation or refuse it in
+        # plain words. Another service might pass over it, so there it stays at the top.
+        return (
+            self.provider_key == "alysis" or httpx.URL(self.base_url).host == "api.anthropic.com"
+        ) and (self.base_url, self.model) not in _NO_INSTRUCTIONS_IN_PLACE
 
-        A signature holds only while nothing before its block has changed. Notes, tools and a
-        shortened chat do change it. Text and tool calls stay, and so does later thinking.
-        """
-        said = str(getattr(error, "provider_error_body", "")).casefold()
-        if (
-            getattr(error, "provider_status_code", None) != 400
-            or "thinking" not in said
-            or "signature" not in said
-        ):
+    def _learn_from_refusal(self, error: LLMError, sent: list[dict[str, Any]]) -> bool:
+        """Whether the same conversation can be sent in another form after this refusal."""
+        if getattr(error, "provider_status_code", None) != 400:
             return False
-        found = {_thinking_key(block) for item in sent for block in item["content"]} - {None}
-        self._unusable_thinking |= found
-        return bool(found)
+        said = str(getattr(error, "provider_error_body", "")).casefold()
+        if re.search(r"\broles?\b", said) and any(item["role"] == "system" for item in sent):
+            _NO_INSTRUCTIONS_IN_PLACE.add((self.base_url, self.model))
+            return True
+        if "thinking" in said and "signature" in said:
+            # Text and tool calls stay. What it thinks from now on is kept again.
+            found = {_thinking_key(block) for item in sent for block in item["content"]} - {None}
+            self._unusable_thinking |= found
+            return bool(found)
+        return False
 
     def _headers(self) -> dict[str, str]:
         headers = merge_canonical_headers(
@@ -1743,7 +1773,7 @@ class AnthropicMessagesClient:
             },
             self.extra_headers,
         )
-        return _headers_with_default_accept_encoding(headers)
+        return request_headers_to_send(headers)
 
     @staticmethod
     def _llm_error_from_response(response: httpx.Response) -> LLMError:
@@ -1791,6 +1821,7 @@ class AnthropicMessagesClient:
         system, anthropic_messages, stable_system_blocks = _anthropic_messages_from_messages(
             messages,
             preserve_system_cache_prefix=self.prompt_cache_control_enabled,
+            instructions_in_place=self._instructions_in_place(),
             unusable_thinking=self._unusable_thinking,
         )
         tool_mapping = _anthropic_tools(
@@ -1871,7 +1902,7 @@ class AnthropicMessagesClient:
                 data = response.json()
             except Exception as exc:  # noqa: BLE001
                 raise LLMError("Anthropic input token count returned non-JSON response") from exc
-            count = _non_negative_int(data.get("input_tokens") if isinstance(data, dict) else None)
+            count = non_negative_int(data.get("input_tokens") if isinstance(data, dict) else None)
             if count is None:
                 raise LLMError("Anthropic input token count response omitted input_tokens")
             self._input_token_count_available = True
@@ -1883,6 +1914,7 @@ class AnthropicMessagesClient:
         try:
             with input_token_count_request():
                 return run_provider_limited_call(
+                    client=self,
                     call=_send_request,
                     provider_key=self.provider_key,
                     provider_concurrency_caps=self.provider_concurrency_caps,
@@ -1893,7 +1925,7 @@ class AnthropicMessagesClient:
                     retry_deadline_allows=getattr(self, "_provider_retry_deadline_allows", None),
                 )
         except LLMError as error:
-            if not self._learn_unusable_thinking(error, anthropic_messages):
+            if not self._learn_from_refusal(error, anthropic_messages):
                 raise
         return self.count_input_tokens(messages=messages, tools=tools, tool_choice=tool_choice)
 
@@ -1956,6 +1988,7 @@ class AnthropicMessagesClient:
         system, anthropic_messages, stable_system_blocks = _anthropic_messages_from_messages(
             messages,
             preserve_system_cache_prefix=cache_control is not None,
+            instructions_in_place=self._instructions_in_place(),
             unusable_thinking=self._unusable_thinking,
         )
         tool_mapping = _anthropic_tools(
@@ -2177,10 +2210,10 @@ class AnthropicMessagesClient:
         output = StreamedOutput(on_text_delta)
 
         def _tracked_text_delta(delta: str) -> None:
-            output.emit(telemetry_on_text_delta, delta)
+            output.emit(telemetry_on_text_delta, delta, visible=on_text_delta is not None)
 
         def _tracked_reasoning_delta(delta: str) -> None:
-            output.emit(telemetry_on_reasoning_delta, delta)
+            output.emit(telemetry_on_reasoning_delta, delta, visible=on_reasoning_delta is not None)
 
         def _on_provider_retry(attempt: int, reason: str, wait_seconds: float) -> None:
             output.erase_before_retry()
@@ -2253,6 +2286,9 @@ class AnthropicMessagesClient:
                     temperature_retry_used = False
                     thinking_display_retry_used = False
                     while True:
+                        record_provider_request(
+                            ANTHROPIC_MESSAGES_PROTOCOL, request_payload, model=self.model
+                        )
                         if stream:
                             with cancellable_httpx_request(
                                 client=client,
@@ -2395,6 +2431,8 @@ class AnthropicMessagesClient:
                                                 if telemetry_on_reasoning_delta is not None
                                                 else None
                                             ),
+                                            cancellation_token=cancellation_token,
+                                            progress=StreamProgress.of(self),
                                             reasoning_is_summary=(
                                                 _payload_requests_summarized_thinking(
                                                     request_payload
@@ -2562,6 +2600,7 @@ class AnthropicMessagesClient:
             result = stamp_response_for_route(
                 telemetry.run(
                     lambda: run_provider_limited_call(
+                        client=self,
                         call=_send_request,
                         provider_key=provider_key,
                         provider_concurrency_caps=self.provider_concurrency_caps,
@@ -2584,8 +2623,11 @@ class AnthropicMessagesClient:
                 self.route_identity,
             )
         except LLMError as error:
-            if not self._learn_unusable_thinking(error, anthropic_messages):
+            if not self._learn_from_refusal(error, anthropic_messages):
                 raise
+            result = None
+        if result is None:
+            # Outside the handler: a failure of this request must not carry the refusal along.
             return self.chat(**asked)
         if _unusable_interrupted_reply(
             result.raw, text=result.content, has_tool_calls=bool(result.tool_calls)
@@ -2603,13 +2645,15 @@ class AnthropicMessagesClient:
         on_text_delta: Callable[[str], None] | None,
         on_reasoning_delta: Callable[[str], None] | None,
         reasoning_is_summary: bool,
+        cancellation_token: Any | None = None,
+        progress: StreamProgress | None = None,
     ) -> LLMResponse:
         accumulator = _AnthropicStreamAccumulator(
             on_text_delta=on_text_delta,
             on_reasoning_delta=on_reasoning_delta,
             reasoning_is_summary=reasoning_is_summary,
         )
-        lines = WatchedStreamLines(iter_response_lines(response))
+        lines = WatchedStreamLines(iter_response_lines(response, progress))
         for frame in iter_sse_frames(lines):
             raw_event = parse_sse_json_frame(frame, stream_name="Anthropic Messages stream")
             if github_policy_json.active():
@@ -2617,6 +2661,12 @@ class AnthropicMessagesClient:
             if not isinstance(raw_event, dict):
                 raise LLMError("Anthropic Messages stream emitted non-object JSON event")
             accumulator.handle(frame, raw_event)
+            if raw_event.get("type") != "ping":
+                note_progress(cancellation_token)
+                if progress is not None:
+                    progress.note()
+                    # Without a summary, nothing but pings comes until the model has thought.
+                    progress.works_unseen = accumulator.thinking and not reasoning_is_summary
             if accumulator.seen_message_stop:
                 # The reply is whole. What the connection does next cannot take it back.
                 break
@@ -2666,7 +2716,7 @@ class AnthropicMessagesClient:
 
         stop_reason = str(data.get("stop_reason") or "").strip()
         if stop_reason == "refusal":
-            raise LLMError(
+            raise LLMReplyWithheldError(
                 "Anthropic Messages refusal: the model declined to answer this request. "
                 "Rephrase it, or choose another model."
             )
@@ -2675,7 +2725,7 @@ class AnthropicMessagesClient:
             if isinstance(block, dict) and str(block.get("type") or "") == "refusal":
                 text = str(block.get("text") or block.get("refusal") or "").strip()
                 suffix = f": {text}" if text else ""
-                raise LLMError(f"Anthropic Messages refusal{suffix}")
+                raise LLMReplyWithheldError(f"Anthropic Messages refusal{suffix}")
 
         text = _text_from_content_blocks(content)
         tool_calls = _parse_tool_calls(content)

@@ -64,7 +64,11 @@ from ..extensions.install import (
     uninstall_plugin,
 )
 from ..extensions.manifest import PluginManifestError, load_manifest
-from ..extensions.models import normalize_extension_id
+from ..extensions.models import (
+    ExtensionState,
+    ProjectExtensionOverrides,
+    normalize_extension_id,
+)
 from ..extensions.paths import installed_plugin_root, project_extensions_path
 from ..extensions.registry import find_by_id, load_registry
 from ..extensions.registry import search as search_extensions
@@ -1939,11 +1943,22 @@ def _ext_search(params: dict[str, Any], _request_id: RequestId) -> dict[str, Any
     }
 
 
+def _project_plugins(repo_root: Path) -> tuple[ProjectExtensionOverrides, ExtensionState]:
+    """What the project's plugin file says, or nothing when it can't be read.
+
+    The file comes with the repository, so a broken one must not hide the person's own plugins or
+    stop a chat. Changing it still fails, so nothing overwrites it.
+    """
+    try:
+        return load_project_overrides(repo_root), load_project_state(repo_root)
+    except (RuntimeError, ValueError):
+        return ProjectExtensionOverrides(), ExtensionState()
+
+
 def _ext_list(params: dict[str, Any], request_id: RequestId) -> dict[str, Any]:
     repo_root = _workspace_root_from_params(params, request_id=request_id, required=False)
     global_state = load_global_state()
-    project_overrides = load_project_overrides(repo_root)
-    project_state = load_project_state(repo_root)
+    project_overrides, project_state = _project_plugins(repo_root)
     effective_enabled = set(
         resolve_active_plugins(repo_root=repo_root, workspace_trust_prompt=None).enabled_plugin_ids
     )
@@ -1971,8 +1986,7 @@ def _ext_info(params: dict[str, Any], request_id: RequestId) -> dict[str, Any]:
     repo_root = _workspace_root_from_params(params, request_id=request_id, required=False)
     registry = load_registry()
     global_state = load_global_state()
-    project_overrides = load_project_overrides(repo_root)
-    project_state = load_project_state(repo_root)
+    project_overrides, project_state = _project_plugins(repo_root)
     entry = find_by_id(registry, ext_id)
     normalized = normalize_extension_id(entry.id if entry is not None else ext_id)
     global_record = _installed_record(global_state, normalized)
@@ -2825,16 +2839,6 @@ def _unsupported_remote_source(source: str) -> bool:
     return True
 
 
-def _looks_like_local_path(source: str) -> bool:
-    return (
-        "/" in source
-        or "\\" in source
-        or source.startswith(".")
-        or source.startswith("~")
-        or Path(source).is_absolute()
-    )
-
-
 def _session_log_path(params: dict[str, Any], *, request_id: RequestId) -> Path:
     session_id = _required_str(params, "session_id", request_id=request_id)
     sanitized = sanitize_session_id(session_id)
@@ -3122,16 +3126,6 @@ def _positive_int(
     except (TypeError, ValueError):
         return default
     return max(0, min(parsed, upper))
-
-
-def _string_list_param(value: Any) -> list[str]:
-    if value is None:
-        return []
-    if isinstance(value, str):
-        return [value.strip()] if value.strip() else []
-    if isinstance(value, list):
-        return [str(item).strip() for item in value if str(item).strip()]
-    return []
 
 
 def _ext_install_trust_approval_param(

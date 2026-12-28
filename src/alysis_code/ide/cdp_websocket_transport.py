@@ -19,6 +19,7 @@ is paused, so the browser sends them as it would for a person.
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import json
 import math
@@ -42,6 +43,7 @@ from .managed_browser import (
     BrowserError,
     BrowserLaunchError,
     BrowserLimitError,
+    BrowserPageCrashedError,
     BrowserPageUnavailableError,
     BrowserPageUnreachableError,
     BrowserSecurityError,
@@ -105,6 +107,18 @@ _WAIT_POLL_SECONDS = 0.05
 # past its DOMContentLoaded, or this close to the navigation deadline.
 _LOAD_GRACE_AFTER_READY_SECONDS = 5.0
 _LOAD_WAIT_MARGIN_SECONDS = 0.25
+# A website that has answered nothing this close to the navigation deadline is given up: the
+# browser is told to stop, which leaves the page that was open, its other tabs and the guard as
+# they were. (At most this share of the whole deadline, for a short one.)
+_STOP_MARGIN_SECONDS = 2.0
+_STOP_MARGIN_SHARE = 0.25
+# Commands the browser carries out itself for a page whose own process has ended.
+_ANSWERED_WITHOUT_ITS_PAGE = frozenset({"Page.close", "Page.navigate", "Page.stopLoading"})
+# How long the browser itself has to answer after one of its pages did not: a page whose script
+# never ends answers nothing, while the browser and its other pages work as before.
+_BROWSER_ANSWER_SECONDS = 5.0
+# A page asked to be left that answers nothing for this long has its running script stopped.
+_LEFT_PAGE_ANSWER_SECONDS = 3.0
 # Documents that frames start before Page.navigate has answered and named its own frame.
 _EARLY_DOCUMENT_EVENTS = 64
 _DEVTOOLS_PATH_RE = re.compile(r"^/devtools/browser/[A-Za-z0-9._-]{1,160}$")
@@ -415,10 +429,14 @@ class WebSocketCdpTransport(CdpTransport):
         # Teardown is observed by the reader before the interception pump may
         # process it. Retain a bounded set for commands/events already in flight.
         self._detached_sessions: deque[str] = deque(maxlen=_MAX_DETACHED_SESSIONS)
+        self._crashed_sessions: set[str] = set()
         self._detached_response_ids: deque[int] = deque(maxlen=_MAX_PENDING_CALLS)
         self._events: deque[_QueuedEvent] = deque()
         self._event_bytes = 0
         self._dropped_events = 0
+        # Of those, the browser's own (downloads): pages report far more than anyone reads, and
+        # what they lose says nothing about a download.
+        self._dropped_browser_events = 0
         self._navigation_drop_generation = 0
         self._next_id = 1
         self._terminal_error: BrowserError | None = None
@@ -464,7 +482,14 @@ class WebSocketCdpTransport(CdpTransport):
         session_id: str | None = None,
         timeout: float,
         cancel: CancelCheck = None,
+        stop_script_after: float | None = None,
     ) -> Mapping[str, Any]:
+        """Send one command and wait for its answer.
+
+        A page that does not answer in time fails this command alone (BrowserTimeoutError, its
+        late answer ignored) while the browser still answers; a browser that does not answer
+        ends the connection. ``stop_script_after``: a page that is about to be left and is still
+        silent after this many seconds has its running script stopped, so that it can go."""
         normalized_method = _validated_method(method)
         normalized_session = _validated_session_id(session_id)
         call_timeout = _validated_timeout(timeout)
@@ -475,6 +500,11 @@ class WebSocketCdpTransport(CdpTransport):
             self._raise_if_unavailable_locked()
             if normalized_session in self._detached_sessions:
                 raise BrowserPageUnavailableError("The browser page has detached.")
+            if (
+                normalized_session in self._crashed_sessions
+                and normalized_method not in _ANSWERED_WITHOUT_ITS_PAGE
+            ):
+                raise _page_crashed()
             if yields and normalized_session in self._open_dialogs:
                 raise _dialog_error(self._open_dialogs[normalized_session])
             if len(self._pending) >= _MAX_PENDING_CALLS:
@@ -523,6 +553,11 @@ class WebSocketCdpTransport(CdpTransport):
                 raise error
         if outbound.error is not None:
             raise outbound.error
+        stop_script_at = (
+            time.monotonic() + stop_script_after
+            if stop_script_after is not None and normalized_session is not None
+            else math.inf
+        )
         while not pending.event.wait(
             timeout=min(_WAIT_POLL_SECONDS, max(0.0, deadline - time.monotonic()))
         ):
@@ -531,9 +566,22 @@ class WebSocketCdpTransport(CdpTransport):
                 self._fail_transport(error)
                 raise error
             if time.monotonic() >= deadline:
+                if normalized_session is not None:
+                    self._give_up_page_command(request_id, waited=call_timeout)
+                    if pending.event.is_set():
+                        break
+                    raise BrowserTimeoutError("The browser page did not answer in time.")
                 error = BrowserTimeoutError("Browser CDP command timed out.")
                 self._fail_transport(error)
                 raise error
+            if time.monotonic() >= stop_script_at:
+                stop_script_at = math.inf
+                with contextlib.suppress(CdpCommandError, BrowserPageUnavailableError):
+                    self.call(
+                        "Runtime.terminateExecution",
+                        session_id=normalized_session,
+                        timeout=_BROWSER_ANSWER_SECONDS,
+                    )
         if pending.error is not None:
             raise pending.error
         response = pending.response
@@ -559,6 +607,14 @@ class WebSocketCdpTransport(CdpTransport):
             self._fail_transport(error)
             raise error
         return dict(result)
+
+    def _give_up_page_command(self, request_id: int, *, waited: float) -> None:
+        """Forget a command its page did not answer, once the browser has proved it still works.
+        The browser's own silence ends the connection, as for any browser command."""
+        self.call("Browser.getVersion", timeout=min(_BROWSER_ANSWER_SECONDS, max(1.0, waited)))
+        with self._lock:
+            if self._pending.pop(request_id, None) is not None:
+                self._detached_response_ids.append(request_id)
 
     def guarded_navigate(
         self,
@@ -588,6 +644,7 @@ class WebSocketCdpTransport(CdpTransport):
         navigation_done = threading.Event()
         navigation_outcome: dict[str, Any] = {}
         navigation_started = False
+        guarded_before = False
         try:
             initial_url = _authorize(authorize_url, url)
             policy = _InterceptionPolicy(
@@ -597,79 +654,8 @@ class WebSocketCdpTransport(CdpTransport):
             )
             with self._lock:
                 self._raise_if_unavailable_locked()
+                guarded_before = normalized_session in self._interception_policies
                 self._interception_policies[normalized_session] = policy
-            self.call(
-                "Target.setAutoAttach",
-                {
-                    "autoAttach": True,
-                    "waitForDebuggerOnStart": True,
-                    "flatten": True,
-                },
-                session_id=normalized_session,
-                timeout=_remaining(deadline),
-                cancel=cancel,
-            )
-            self.call(
-                "Page.setLifecycleEventsEnabled",
-                {"enabled": True},
-                session_id=normalized_session,
-                timeout=_remaining(deadline),
-                cancel=cancel,
-            )
-            if pause_requests:
-                self.call(
-                    "Fetch.enable",
-                    {
-                        "patterns": [
-                            {"urlPattern": "*", "requestStage": "Request"},
-                            {"urlPattern": "*", "requestStage": "Response"},
-                        ],
-                        "handleAuthRequests": False,
-                    },
-                    session_id=normalized_session,
-                    timeout=_remaining(deadline),
-                    cancel=cancel,
-                )
-            with self._lock:
-                drop_generation = self._navigation_drop_generation
-            if root_target_id is not None and self._page_watch_root is None:
-                # Page-scoped auto-attach covers workers/frames, not new tabs.
-                # This transport belongs to one private browser process. Watch
-                # page creation at the browser endpoint before page code runs.
-                targets = self.call(
-                    "Target.getTargets",
-                    {"filter": [{"type": "page"}, {"exclude": True}]},
-                    timeout=_remaining(deadline),
-                    cancel=cancel,
-                )
-                infos = targets.get("targetInfos")
-                if (
-                    not isinstance(infos, list)
-                    or len(infos) > 8
-                    or any(
-                        not isinstance(info, Mapping) or info.get("url") not in ("", "about:blank")
-                        for info in infos
-                    )
-                ):
-                    raise BrowserSecurityError(
-                        "Browser page guard requires a fresh private browser."
-                    )
-                with self._lock:
-                    self._page_watch_existing = {info["targetId"] for info in infos}
-                    if root_target_id not in self._page_watch_existing:
-                        raise BrowserSecurityError("Browser root target is unavailable.")
-                    self._page_watch_root = normalized_session
-                self.call(
-                    "Target.setAutoAttach",
-                    {
-                        "autoAttach": True,
-                        "waitForDebuggerOnStart": True,
-                        "flatten": True,
-                        "filter": [{"type": "page"}, {"exclude": True}],
-                    },
-                    timeout=_remaining(deadline),
-                    cancel=cancel,
-                )
 
             def main_frame() -> Mapping[str, Any]:
                 tree = self.call(
@@ -684,19 +670,116 @@ class WebSocketCdpTransport(CdpTransport):
                     raise BrowserSecurityError("Browser did not report its main frame.")
                 return frame
 
-            # A move to a section of the current document has no new loader or load event.
-            # Save the browser's own frame and loader before asking it to move.
-            previous = main_frame() if "#" in initial_url else None
+            with self._lock:
+                crashed = normalized_session in self._crashed_sessions
+            if crashed:
+                # A crashed page answers nothing until it shows something again: a blank page
+                # first, so that the guard below is in place before the website opens.
+                self.call(
+                    "Page.navigate",
+                    {"url": "about:blank"},
+                    session_id=normalized_session,
+                    timeout=_remaining(deadline),
+                    cancel=cancel,
+                )
 
-            def navigate() -> None:
-                try:
-                    navigation_outcome["result"] = self.call(
-                        "Page.navigate",
-                        {"url": initial_url},
+            # A page that shows a dialog already answers none of these until it is answered.
+            with self.yielding_to_dialogs():
+                self.call(
+                    "Target.setAutoAttach",
+                    {
+                        "autoAttach": True,
+                        "waitForDebuggerOnStart": True,
+                        "flatten": True,
+                    },
+                    session_id=normalized_session,
+                    timeout=_remaining(deadline),
+                    cancel=cancel,
+                    stop_script_after=_LEFT_PAGE_ANSWER_SECONDS,
+                )
+                self.call(
+                    "Page.setLifecycleEventsEnabled",
+                    {"enabled": True},
+                    session_id=normalized_session,
+                    timeout=_remaining(deadline),
+                    cancel=cancel,
+                    stop_script_after=_LEFT_PAGE_ANSWER_SECONDS,
+                )
+                if pause_requests:
+                    self.call(
+                        "Fetch.enable",
+                        {
+                            "patterns": [
+                                {"urlPattern": "*", "requestStage": "Request"},
+                                {"urlPattern": "*", "requestStage": "Response"},
+                            ],
+                            "handleAuthRequests": False,
+                        },
                         session_id=normalized_session,
                         timeout=_remaining(deadline),
                         cancel=cancel,
+                        stop_script_after=_LEFT_PAGE_ANSWER_SECONDS,
                     )
+                with self._lock:
+                    drop_generation = self._navigation_drop_generation
+                if root_target_id is not None and self._page_watch_root is None:
+                    # Page-scoped auto-attach covers workers/frames, not new tabs.
+                    # This transport belongs to one private browser process. Watch
+                    # page creation at the browser endpoint before page code runs.
+                    targets = self.call(
+                        "Target.getTargets",
+                        {"filter": [{"type": "page"}, {"exclude": True}]},
+                        timeout=_remaining(deadline),
+                        cancel=cancel,
+                    )
+                    infos = targets.get("targetInfos")
+                    if (
+                        not isinstance(infos, list)
+                        or len(infos) > 8
+                        or any(
+                            not isinstance(info, Mapping)
+                            or info.get("url") not in ("", "about:blank")
+                            for info in infos
+                        )
+                    ):
+                        raise BrowserSecurityError(
+                            "Browser page guard requires a fresh private browser."
+                        )
+                    with self._lock:
+                        self._page_watch_existing = {info["targetId"] for info in infos}
+                        if root_target_id not in self._page_watch_existing:
+                            raise BrowserSecurityError("Browser root target is unavailable.")
+                        self._page_watch_root = normalized_session
+                    self.call(
+                        "Target.setAutoAttach",
+                        {
+                            "autoAttach": True,
+                            "waitForDebuggerOnStart": True,
+                            "flatten": True,
+                            "filter": [{"type": "page"}, {"exclude": True}],
+                        },
+                        timeout=_remaining(deadline),
+                        cancel=cancel,
+                    )
+
+                # A move to a section of the current document has no new loader or load event.
+                # Save the browser's own frame and loader before asking it to move.
+                previous = main_frame() if "#" in initial_url else None
+
+            def navigate() -> None:
+                try:
+                    # A page with a dialog open, or that asks before it is left (unsaved
+                    # changes), goes nowhere until that is answered: the caller hears of the
+                    # dialog instead of waiting for it. The browser goes on once it is answered,
+                    # under the guard installed above.
+                    with self.yielding_to_dialogs():
+                        navigation_outcome["result"] = self.call(
+                            "Page.navigate",
+                            {"url": initial_url},
+                            session_id=normalized_session,
+                            timeout=_remaining(deadline),
+                            cancel=cancel,
+                        )
                 except BaseException as exc:  # noqa: BLE001 - delivered to caller below
                     navigation_outcome["error"] = exc
                 finally:
@@ -712,7 +795,22 @@ class WebSocketCdpTransport(CdpTransport):
             ready_at: dict[str, float] = {}
             document = _NavigatedDocument()
             committed: dict[str, Any] | None = None
+            stop_margin = min(_STOP_MARGIN_SECONDS, call_timeout * _STOP_MARGIN_SHARE)
+            stopped = False
             while True:
+                if (
+                    not stopped
+                    and not navigation_done.is_set()
+                    and deadline - time.monotonic() <= stop_margin
+                ):
+                    stopped = True
+                    self.call(
+                        "Page.stopLoading",
+                        {},
+                        session_id=normalized_session,
+                        timeout=_remaining(deadline),
+                        cancel=cancel,
+                    )
                 with self._lock:
                     dialog = normalized_session in self._open_dialogs
                 if committed is not None and (
@@ -778,6 +876,9 @@ class WebSocketCdpTransport(CdpTransport):
                     if error_text:
                         # Page.navigate finished: Chromium shows its own error page under the
                         # guard installed above, so nothing about interception is ambiguous.
+                        # One that was stopped keeps showing the page it had.
+                        if stopped:
+                            raise BrowserPageUnreachableError("net::ERR_TIMED_OUT")
                         raise BrowserPageUnreachableError(str(error_text))
                     loader_id = result.get("loaderId")
                     if "loaderId" not in result and previous is not None:
@@ -813,12 +914,24 @@ class WebSocketCdpTransport(CdpTransport):
             self._fail_transport(exc)
             raise
         except BrowserTimeoutError as exc:
-            self._fail_transport(exc)
+            # A page that was guarded already and did not even answer that it may be left stays
+            # as it is, under the same guard.
+            if navigation_started or not guarded_before:
+                self._fail_transport(exc)
             raise
-        except (BrowserDownloadRequiredError, BrowserPageUnreachableError):
+        except (
+            BrowserDialogOpenError,
+            BrowserDownloadRequiredError,
+            BrowserPageUnreachableError,
+        ):
             # Page.navigate has completed and interception remains installed.
             # Keep the originating document so its download control is usable, and keep
-            # the browser after a network error page.
+            # the browser after a network error page. A dialog holds the page as it is.
+            raise
+        except BrowserPageCrashedError as exc:
+            # The guard belongs to the browser and outlives the page's own process.
+            if not navigation_started and not guarded_before:
+                self._fail_transport(exc)
             raise
         except BrowserError as exc:
             # A setup or navigation failure can leave lifecycle/interception
@@ -866,15 +979,23 @@ class WebSocketCdpTransport(CdpTransport):
         with self._event_changed:
             while True:
                 self._raise_if_unavailable_locked()
-                if self._dropped_events and len(output) < max_events:
+                dropped = (
+                    self._dropped_browser_events
+                    if normalized_session is None
+                    else self._dropped_events
+                )
+                if dropped and len(output) < max_events:
                     output.append(
                         {
                             "method": "Alysis.eventsDropped",
-                            "params": {"count": self._dropped_events},
+                            "params": {"count": dropped},
                             "sessionId": normalized_session,
                         }
                     )
-                    self._dropped_events = 0
+                    if normalized_session is None:
+                        self._dropped_browser_events = 0
+                    else:
+                        self._dropped_events = 0
                 if len(output) < max_events:
                     retained: deque[_QueuedEvent] = deque()
                     while self._events:
@@ -1417,8 +1538,14 @@ class WebSocketCdpTransport(CdpTransport):
         queued = _QueuedEvent(payload=payload, size_bytes=size_bytes, session_id=session_id)
         if method in {"Page.javascriptDialogOpening", "Page.javascriptDialogClosed"} and session_id:
             self._track_dialog(method, params, session_id)
+        if (
+            method in {"Inspector.targetCrashed", "Inspector.targetReloadedAfterCrash"}
+            and session_id
+        ):
+            self._track_crash(method, session_id)
         if method == "Target.detachedFromTarget" and isinstance(params.get("sessionId"), str):
             with self._lock:
+                self._crashed_sessions.discard(params["sessionId"])
                 self._open_dialogs.pop(params["sessionId"], None)
         if method in {
             "Fetch.authRequired",
@@ -1493,6 +1620,8 @@ class WebSocketCdpTransport(CdpTransport):
                 removed = self._events.popleft()
                 self._event_bytes -= removed.size_bytes
                 self._dropped_events += 1
+                if removed.session_id is None:
+                    self._dropped_browser_events += 1
                 # Routine diagnostic events are deliberately lossy. Request
                 # interception has its own fail-closed queue; navigation only
                 # depends on lifecycle events in this general queue.
@@ -1500,12 +1629,34 @@ class WebSocketCdpTransport(CdpTransport):
                     self._navigation_drop_generation += 1
             if size_bytes > self._max_event_bytes:
                 self._dropped_events += 1
+                if session_id is None:
+                    self._dropped_browser_events += 1
                 if queued.payload.get("method") == "Page.lifecycleEvent":
                     self._navigation_drop_generation += 1
             else:
                 self._events.append(queued)
                 self._event_bytes += size_bytes
             self._event_changed.notify_all()
+
+    def _track_crash(self, method: str, session_id: str) -> None:
+        """Note a page (or a frame with a process of its own) whose process ended, or that shows
+        something again. The browser holds commands to a crashed page until then, so whoever
+        waits for one is told at once."""
+        with self._lock:
+            if method == "Inspector.targetReloadedAfterCrash":
+                self._crashed_sessions.discard(session_id)
+                return
+            self._crashed_sessions.add(session_id)
+            self._open_dialogs.pop(session_id, None)
+            for request_id, pending in tuple(self._pending.items()):
+                if (
+                    pending.session_id == session_id
+                    and pending.method not in _ANSWERED_WITHOUT_ITS_PAGE
+                ):
+                    self._pending.pop(request_id)
+                    self._detached_response_ids.append(request_id)
+                    pending.error = _page_crashed()
+                    pending.event.set()
 
     def _track_dialog(self, method: str, params: Mapping[str, Any], session_id: str) -> None:
         """Note a page's dialog opening or closing. Reads waiting on that page (inside
@@ -1683,6 +1834,10 @@ def _continue_paused_request(
             raise
         return "Gone"
     return "Response" if response_stage else "Request"
+
+
+def _page_crashed() -> BrowserPageCrashedError:
+    return BrowserPageCrashedError("The browser page crashed; input may have been sent.")
 
 
 def _dialog_error(details: Mapping[str, Any]) -> BrowserDialogOpenError:

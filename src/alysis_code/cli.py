@@ -3,6 +3,15 @@ from __future__ import annotations
 
 import sys
 
+# An engine for the app loads most of the package, so it takes its modules from the one file
+# that packaging made of them. First, because everything below loads more of them.
+if sys.argv[1:2] in (["ide-bridge"], ["acp"]):
+    from os.path import dirname
+
+    from .one_file_engine import use_one_file
+
+    use_one_file(dirname(__file__))
+
 
 def _harden_stdio() -> None:
     """Make stdout/stderr tolerant of glyphs the console encoding can't map

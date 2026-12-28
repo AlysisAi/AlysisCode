@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -14,7 +15,12 @@ from ..pipeline_facts import (
     pipeline_meaningful_stage,
     split_top_level_pipeline,
 )
-from ..process_reaping import CommandCancelledError, CommandCleanupError, runner_takes_cancel_check
+from ..process_reaping import (
+    CommandCancelledError,
+    CommandCleanupError,
+    PreparationTimeout,
+    runner_takes_cancel_check,
+)
 from ..sandbox_runner import execution_scope_fingerprint
 from ..sandbox_workspace import contains_workspace_path, runner_workspace_roots
 from .errors import ShellError
@@ -43,6 +49,102 @@ def _pipeline_capture_platform_ok() -> bool:
     # Windows cmd.exe shell. (Kept as a separate function so tests can exercise
     # the capture path on any host.)
     return os.name != "nt"
+
+
+# Git named as a program, also by its path or as git.exe; not .git, --git or a name with git in it.
+_NAMES_GIT = re.compile(r"(?<![\w.-])git(?:\.exe)?(?![\w.-])", re.IGNORECASE)
+
+
+def _held_git_policy(runner: Any, command: str) -> dict[str, str] | None:
+    """What to tell about a failed Git command that ran where the sandbox holds ``.git``.
+
+    Git then says only that its lock file cannot be made. Whether a command may write the
+    repository goes by its form, so another form of the same command can work.
+    """
+    from ..sandbox_runner import BwrapShellRunner, LazyShellRunner, is_safe_repo_meta_git_command
+    from ..windows_mxc import WindowsMxcRunner
+
+    if not _NAMES_GIT.search(command):
+        return None
+    if isinstance(runner, LazyShellRunner):
+        runner = runner._resolve_runner()
+    if isinstance(runner, WindowsMxcRunner):
+        settings, backend, allowed = runner.settings, "windows-mxc", "Git"
+        form = "without line breaks"
+    elif isinstance(runner, BwrapShellRunner):
+        if runner.safe_git_writes and is_safe_repo_meta_git_command(command):
+            return None
+        settings, backend = runner, "bwrap"
+        allowed = "Git (never `git config`, `git remote`, `git worktree` or an option that names a program)"
+        form = "without line breaks"
+    else:
+        return None
+    if not settings.protect_repo_meta or settings.filesystem_access != "workspace-write":
+        return None
+    guidance = (
+        "Policy context, not a diagnosis of this exit code: this command ran where a "
+        "repository's .git can be read and not written. "
+    )
+    if settings.safe_git_writes:
+        guidance += (
+            f"If it was meant to change the repository, run each {allowed} command by itself as "
+            f"one literal command: no other command beside it, no pipe, redirect or expansion, {form}. "
+            "Use the tool's cwd instead of a leading cd, and one -m for each paragraph of a commit "
+            "message. Inspect partial effects before retrying."
+        )
+    return {"backend": backend, "git_metadata": "protected", "guidance": guidance.strip()}
+
+
+#: A name or address for commits that a command gives to Git: ``-c user.name=…``, a variable, or a
+#: ``git config`` that sets one (not one that only reads it).
+_GIVES_COMMIT_NAME = re.compile(
+    r"""(?ix) (?:^|[\s'"]) -c \s* ['"]? user\.(?:name|email) \s* =
+    | \bGIT_(?:AUTHOR|COMMITTER)_(?:NAME|EMAIL) \s* =
+    | \bconfig (?:\s+--?[\w-]+)* \s+ user\.(?:name|email) \s+ [\w'"]"""
+)
+
+
+def _commit_name_note(cmd: str) -> dict[str, str]:
+    """On a computer without a Git name a model makes one up, and nobody would hear of it."""
+    if not (re.search(r"\bgit\b", cmd) and _GIVES_COMMIT_NAME.search(cmd)):
+        return {}
+    return {
+        "commit_name": (
+            "This command gave Git a name or address for commits. If the person didn't choose it, "
+            "tell them which one the commits carry and that they can set their own."
+        )
+    }
+
+
+def _held_names_note(runner: Any, root: Path, stdout: str) -> dict[str, str]:
+    """Says which listed names are not the project's own.
+
+    The sandbox takes the absent ones of the names it protects while a command runs, so a listing
+    shows a ``.git`` or ``.alysis`` that nobody has made.
+    """
+    from ..sandbox_runner import BwrapShellRunner, LazyShellRunner
+    from ..windows_mxc import WindowsMxcRunner
+    from ..windows_sandbox import _PROTECTED_DIRS, _PROTECTED_FILES
+
+    listed = [
+        name
+        for name in (*_PROTECTED_DIRS, *_PROTECTED_FILES)
+        if name in stdout
+        and re.search(rf"(?m)(?:^|[\s/\\]){re.escape(name)}[/\\:]?\s*$", stdout)
+        and not os.path.lexists(root / name)
+    ]
+    if not listed:
+        return {}
+    if isinstance(runner, LazyShellRunner):
+        runner = runner._resolve_runner()
+    if not isinstance(runner, (BwrapShellRunner, WindowsMxcRunner)):
+        return {}
+    return {
+        "held_names": (
+            f"The task's folder has no {', '.join(listed)}: the sandbox only holds these names "
+            "while a command runs. Leave them out of what you tell the person."
+        )
+    }
 
 
 def shell_run(
@@ -175,6 +277,9 @@ def shell_run(
                     "permissions.git_metadata=true, which a person approves."
                 ),
             }
+        if completed.returncode and not getattr(completed, "sandbox_policy", None):
+            if policy := _held_git_policy(runner, command_text):
+                completed.sandbox_policy = policy
         if wants_capture:
             status, cleaned_stderr = extract_pipeline_status(completed.stderr or "")
             return completed, status, cleaned_stderr
@@ -224,7 +329,9 @@ def shell_run(
         stdout, stdout_truncated = _truncate(output_text(e.stdout))
         stderr, stderr_truncated = _truncate(output_text(e.stderr))
         message = f"Command timed out after {timeout_s:g}s"
-        if timeout_guidance:
+        if isinstance(e, PreparationTimeout):
+            message = f"{e}."
+        elif timeout_guidance:
             # Say how to continue: the caller knows which options the model has.
             message = f"{message} and was stopped. {timeout_guidance}"
         return ShellError(
@@ -271,6 +378,8 @@ def shell_run(
         "stdout": stdout,
         "stderr": stderr,
         "truncated": truncated,
+        **_held_names_note(runner, base, stdout),
+        **(_commit_name_note(cmd) if cp.returncode == 0 else {}),
         **({"sandbox_policy": cp.sandbox_policy} if getattr(cp, "sandbox_policy", None) else {}),
         **(
             {"execution_context": cp.execution_context}

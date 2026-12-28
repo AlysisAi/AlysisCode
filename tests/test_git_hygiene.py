@@ -43,11 +43,11 @@ def test_fs_list_parent_dir_named_like_ignored_dir_does_not_hide_repo_files(
     repo.mkdir(parents=True)
     (repo / "a.txt").write_text("ok\n", encoding="utf-8")
     (repo / "build").mkdir()
-    (repo / "build" / "x.txt").write_text("ignored\n", encoding="utf-8")
+    for number in range(21):  # a few files would be shown
+        (repo / "build" / f"{number}.txt").write_text("ignored\n", encoding="utf-8")
 
     result = fs_list(root=repo)
     paths = {entry["path"] for entry in result["entries"]}
 
-    assert "a.txt" in paths
-    assert "build/x.txt" not in paths
+    assert paths == {"a.txt"}
     assert result["truncated"] is False

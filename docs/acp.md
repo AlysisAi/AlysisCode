@@ -84,6 +84,16 @@ A host whose agents should think only while someone is signed in to Alysis, also
 subscription or a key, adds `"aiSourcesNeedSignIn": true`. While nobody is, every choice and every
 prompt is refused as if no source were connected.
 
+To show the choices before any session is open, send `_alysis/models/list` (no parameters) when
+`agentCapabilities._meta.alysis.modelList` is 1. It answers `{"configOptions": [<model option>]}`,
+the same `model` option a new session would have at that moment, and fails as `session/new` would
+when no source is connected or the plan's list isn't there yet. It opens no session, so it is much
+faster in a new process. It needs `aiSources` in `initialize`.
+
+An account whose own list couldn't be read has `"modelDiscoveryIncomplete": true` in the
+`_meta.alysis` of its group. The group then holds the default model without its details: what is
+missing says nothing about what the account offers, and its saved models and effort levels still run.
+
 Each `session/prompt` result names what ran in `_meta.alysis`: `aiSource` (`id`, `kind`: `plan`,
 `account` or `key`, and `name`), `model`, and on the plan `creditsMicrousd`, the credits the
 prompt's calls cost at the plan's rates, left out when a rate isn't known.
@@ -393,7 +403,9 @@ answer changes: a step that would show a decision card runs without one, unless 
 carries `fullAccessAllows` (whether Full access would have let the step run), and `approval.decide`
 with `fullAccess` allows the step and treats the rest of the turn as Full access. The host sends it
 only after it has switched the owl to Full access; the engine refuses it for a step that asks every
-time.
+time. Where a turn has no decision cards (a room), the `session/request_permission` of an owl's
+session carries `toolCall._meta.alysis.fullAccessAllows: false` for such a step, and the host asks the
+person whatever the owl's level.
 
 An engine that says `agentCapabilities._meta.alysis.owlApprovalCopy: 1` can name a card's fixed
 words for the host to show in the person's language. With `owlTurn.approvalCopy: 1` the card's
@@ -470,6 +482,11 @@ are data, not instructions. The answer is one or two short sentences in that lan
 introduce the owl by name. The session has no tools, history, memory, skills, hooks or helpers
 and can't be opened again. Any other field in `_meta.alysis` is refused as invalid params.
 
+When it says `hostText: 1`, a host can have the engine write a text it needs for its own work, such
+as a chat's title or the notes to keep of a conversation. The session is opened the same way, with
+exactly `{"hostText": 1}`, and its prompt holds the task and the material. It is as closed as the
+greeting's, so the text costs one model call without the tools and instructions of a task.
+
 On a direct request, the host names its mounted `agents` server in
 `personRequest.owlHostActions`. The engine uses only the available actions on that
 server, with ordinary approvals. Creation also requires `chiefOfStaff: true`.
@@ -509,6 +526,12 @@ can tell which of its servers' tools asks.
 
 The answer goes back bound to the exact action that asked. A `cancelled` outcome, an error reply
 or no answer within 15 minutes is a denial.
+
+After a denial in an owl's turn, the engine runs no other step in that turn: later calls in the same
+batch are not dispatched and nothing more is asked. The owl then answers with what its earlier
+steps found, checked so that it never says the declined step happened, and the turn ends with
+`turn.blocked` (`title.actionNotApproved`). An approval nobody answered in time ends the turn
+without an answer.
 
 Some actions need a fresh decision every time: an action whose tool asks before every call, a
 sensitive file, a folder outside the workspace, a destructive action. Their tool call carries

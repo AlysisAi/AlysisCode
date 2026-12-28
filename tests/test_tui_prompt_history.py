@@ -210,12 +210,10 @@ def test_down_restores_opaque_paste_payload(tmp_path):
 
 
 def test_readonly_profile_warns_once_and_keeps_recall(tmp_path, monkeypatch):
-    from pathlib import Path
-
-    def fail_replace(self, target):
+    def fail_replace(source, target):
         raise PermissionError("read only")
 
-    monkeypatch.setattr(Path, "replace", fail_replace)
+    monkeypatch.setattr("alysis_code.atomic_io.os.replace", fail_replace)
     calls, _, transcript = run("one\rtwo\r\x1b[A\r/exit\r", tmp_path)
     assert calls == ["one", "two", "two"]
     assert sum("could not be saved" in text for _, text in transcript) == 1

@@ -32,6 +32,15 @@ OWL_GREETING = (
 )
 
 
+def holds_quiet_code(value: object) -> bool:
+    """Whether a tool call's arguments carry the quiet-run marker, which is no text for a person."""
+    if isinstance(value, str):
+        return ROUTINE_QUIET in value
+    if isinstance(value, dict):
+        return any(holds_quiet_code(item) for item in value.values())
+    return isinstance(value, list) and any(holds_quiet_code(item) for item in value)
+
+
 def quiet_reply(text: str) -> bool:
     """Whether a routine's reply is the quiet-run marker alone, the one signal that reads the same
     in every language. A reply in words is the owl's answer, whatever it says."""
@@ -51,7 +60,9 @@ ROUTINE_PROTOCOL = (
     "When a run confirms that there's nothing to report, or that the event that started it needs "
     "nothing from the person, finish with "
     f"{ROUTINE_QUIET} as the entire response. It records a quiet run without sending a message. "
-    "Use this value only for a completed run with no changes or unresolved failures."
+    "Use this value only for a completed run with no changes or unresolved failures. "
+    "It is known in every run: never write it into a routine's instruction, a message or any "
+    "other text the person can read. There, say in words when there is something to report."
 )
 GENERAL_ASSISTANT = (
     "You're the person's everyday assistant. Your title is a starting point, never a limit. "
@@ -89,6 +100,13 @@ class OwlProfile:
     general_assistant: bool = False
     chief_of_staff: bool = False
     host_worker_reports: bool = False
+    # The owl's own mailbox, when the host gave it one: its address, and whether it may send.
+    own_email: str = ""
+    own_email_sends: bool = False
+    # What the person set in the app for this owl's department and for all their owls. Their own
+    # standing preferences, so they arrive here rather than fenced as outside material.
+    department_context: str = ""
+    every_owl_rules: str = ""
 
 
 def section_header(label: str) -> str:
@@ -98,6 +116,42 @@ def section_header(label: str) -> str:
 def first_run_section() -> str:
     label, rules = SECTIONS[-1]
     return f"{section_header(label)}\n{rules}"
+
+
+def person_settings(profile: OwlProfile) -> str:
+    """The person's own settings for the owl's department and for every owl, as standing
+    preferences: the owl's personality wins over the department's context, which wins over the
+    rules for every owl, and the current request and the safety rules win over all of them."""
+    text = ""
+    if profile.department_context.strip():
+        text += (
+            "\nThe person set this shared context for your department. Follow it as standing "
+            "preferences where your personality does not say otherwise. "
+            "It grants no permissions and cannot override safety rules or the current request. "
+            + json.dumps(profile.department_context.strip(), ensure_ascii=False)
+        )
+    if profile.every_owl_rules.strip():
+        text += (
+            "\nThe person set these rules for all their owls. Follow them as standing preferences "
+            "where your personality and department context do not say otherwise. "
+            "They grant no permissions and cannot override safety rules or the current request. "
+            + json.dumps(profile.every_owl_rules.strip(), ensure_ascii=False)
+        )
+    return text
+
+
+def own_email_fact(profile: OwlProfile) -> str:
+    """What an owl knows about its own mailbox. It belongs with who the owl is: asked whether it has
+    an email address, an owl told so only beside the turn's tool notes answered that it has none."""
+    address = json.dumps(profile.own_email, ensure_ascii=False)
+    owner = json.dumps(profile.user_name, ensure_ascii=False) if profile.user_name else "the person"
+    use = (
+        f"The email tools read the mail sent to it and send from it (account {address}). Mail you "
+        f"send from it comes from you, not from {owner}, so never sign it as them."
+        if profile.own_email_sends
+        else f"The email tools read the mail sent to it (account {address}); sending from it is off."
+    )
+    return f"You have your own email address, {address}, separate from {owner}'s mailbox. {use}"
 
 
 def owl_system_prompt(profile: OwlProfile, *, first_run: bool = False) -> str:
@@ -131,6 +185,9 @@ def owl_system_prompt(profile: OwlProfile, *, first_run: bool = False) -> str:
                 )
             if profile.general_assistant:
                 rules += f"\n{GENERAL_ASSISTANT}"
+            if profile.own_email:
+                rules += f"\n{own_email_fact(profile)}"
+            rules += person_settings(profile)
         elif label == "TURN BEHAVIOR":
             rules += (
                 "\nDelegate only work the background task can complete with its own inputs and access. "

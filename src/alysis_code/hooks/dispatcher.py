@@ -6,12 +6,15 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from ..bounded_capture import _stop_owned_tree
 from ..command_text import command_text
 from .audit import build_hook_audit_event
 from .config import ResolvedHookConfig, ResolvedHookMatcherGroup
@@ -40,8 +43,8 @@ _PARALLELIZABLE_EVENTS: frozenset[str] = frozenset(
 )
 _TOOL_MATCHER_EVENTS: frozenset[str] = frozenset({"PreToolUse", "PostToolUse", "SubagentStop"})
 _SESSION_END_EVENT = "SessionEnd"
-_SESSION_START_EVENT = "SessionStart"
 _TURN_COMPLETE_EVENT = "TurnComplete"
+_MAX_ADDED_CONTEXT_CHARS = 24_000
 
 
 def _legacy_event_alias(event_name: CanonicalHookEventName) -> str | None:
@@ -66,6 +69,56 @@ def _normalize_text_messages(value: object) -> list[str]:
                 normalized.append(text)
         return normalized
     return []
+
+
+def _bounded_messages(messages: list[str]) -> tuple[list[str], bool]:
+    """At most ``_MAX_ADDED_CONTEXT_CHARS`` of a hook's messages, and whether any was cut.
+
+    They stay in the conversation, so one that is larger than the model's context would fail
+    every later request.
+    """
+    kept: list[str] = []
+    left = _MAX_ADDED_CONTEXT_CHARS
+    for message in messages:
+        if len(message) > left:
+            if left > 0:
+                kept.append(message[:left] + "\n...(truncated)")
+            return kept, True
+        kept.append(message)
+        left -= len(message)
+    return kept, False
+
+
+def _run_hook_process(
+    command: str, *, cwd: str, env: dict[str, str], input: str, timeout: float
+) -> subprocess.CompletedProcess[str]:
+    """Run a hook's command. When it takes too long, end it and the programs it started.
+
+    ``subprocess.run`` ends only the shell. The hook itself would go on, and on Windows it
+    would hold the output open, which ``run`` then waits for without a limit.
+    """
+    # From a file, so that a hook that doesn't read its input can't hold up the time limit.
+    with tempfile.TemporaryFile() as payload:
+        payload.write(input.encode("utf-8"))
+        payload.seek(0)
+        process = subprocess.Popen(
+            command,
+            shell=True,
+            cwd=cwd,
+            env=env,
+            stdin=payload,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            **command_text(),
+        )
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except BaseException:
+        _stop_owned_tree(process)
+        with suppress(subprocess.TimeoutExpired):
+            process.communicate(timeout=1.0)
+        raise
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
 def _coerce_decision(value: object) -> str:
@@ -697,15 +750,11 @@ class HookDispatcher:
 
         try:
             started_at = time.monotonic()
-            proc = subprocess.run(
+            proc = _run_hook_process(
                 hook.command,
-                shell=True,
                 cwd=os.fspath(self.workspace_root),
                 env=env,
                 input=payload_json,
-                **command_text(),
-                capture_output=True,
-                check=False,
                 timeout=hook.timeout,
             )
             duration_ms = max(0, int((time.monotonic() - started_at) * 1000))
@@ -815,8 +864,6 @@ class HookDispatcher:
                 payload_bytes=payload_bytes_original,
             )
         )
-        for warning in parsed.warnings:
-            self._warn(warning)
         return parsed
 
     def _parse_hook_output(
@@ -975,8 +1022,18 @@ class HookDispatcher:
             _normalize_text_messages(hook_specific.get("additionalUserMessages"))
         )
 
+        additional_system_messages, system_cut = _bounded_messages(additional_system_messages)
+        additional_user_messages, user_cut = _bounded_messages(additional_user_messages)
+        if system_cut or user_cut:
+            warnings.append(
+                f"{event_name} hook added more context than fits; only its first "
+                f"{_MAX_ADDED_CONTEXT_CHARS:,} characters are used."
+            )
+
         if returncode == 0 and warnings:
             status = "warning"
+        for warning in warnings:
+            self._warn(warning)
 
         return ParsedHookOutput(
             blocked=blocked,
@@ -1023,6 +1080,8 @@ class HookDispatcher:
                 status="blocked",
             )
         warnings = () if failure_policy == "continue" else (message,)
+        for warning in warnings:
+            self._warn(warning)
         return ParsedHookOutput(
             blocked=False,
             reason=reason or message,

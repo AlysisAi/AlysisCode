@@ -1,4 +1,4 @@
-"""Dispatch timing policy: cancellable waits, promotion thresholds, overhead.
+"""Dispatch timing policy: cancellable waits and overhead.
 
 This module is deliberately dependency-light -- standard library only, and no
 imports from the rest of the package -- for the same two reasons as
@@ -55,18 +55,12 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-# How long a foreground command may hold a blocking dispatch slot before it is
-# considered "long running". Small on purpose: the point of the threshold is
-# that a build or install stops occupying the agent loop almost immediately.
-DEFAULT_BACKGROUND_PROMOTION_SECONDS = 10.0
-
 # Granularity at which a long wait re-reads the cancellation token. Each slice
 # is a real completion-driven wait, not a sleep: it returns early the moment
 # output arrives or the process exits, so the slice size bounds *cancellation
 # latency* only, never how quickly a finished command is noticed.
 DEFAULT_WAIT_SLICE_SECONDS = 0.5
 
-BACKGROUND_PROMOTION_SECONDS_ENV = "ALYSIS_SHELL_BACKGROUND_PROMOTION_SECONDS"
 WAIT_SLICE_SECONDS_ENV = "ALYSIS_SHELL_WAIT_SLICE_SECONDS"
 
 # ``duration_observations`` category for time spent inside the dispatch
@@ -116,18 +110,6 @@ def _finite_or(value: object, fallback: float) -> float:
     if not math.isfinite(number):
         return fallback
     return number
-
-
-def resolve_background_promotion_seconds(environ: Mapping[str, str] | None = None) -> float:
-    """Seconds a foreground command may block dispatch before it counts as long.
-
-    ``ALYSIS_SHELL_BACKGROUND_PROMOTION_SECONDS`` overrides
-    :data:`DEFAULT_BACKGROUND_PROMOTION_SECONDS`.
-    """
-    return _positive_float(
-        _env_value(BACKGROUND_PROMOTION_SECONDS_ENV, environ),
-        DEFAULT_BACKGROUND_PROMOTION_SECONDS,
-    )
 
 
 def resolve_wait_slice_seconds(environ: Mapping[str, str] | None = None) -> float:

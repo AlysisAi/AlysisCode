@@ -323,7 +323,10 @@ def test_default_owl_discovers_optional_tools_and_keeps_team_actions_up_front():
     assert "mcp__own__tool_0" not in search.description
     assert not model_visible(tools["mcp__own__tool_0"])
     names = ["mcp__agents__tool_39", "git_diff"]
-    assert all(name in search.description and not model_visible(tools[name]) for name in names)
+    # The names to choose from are of tools that are not loaded, and stand there only once.
+    offered = search.parameters["properties"]["names"]["items"]["enum"]
+    assert set(names) <= set(offered) and not any(model_visible(tools[name]) for name in offered)
+    assert not any(name in search.description for name in offered)
     result = search.run({"names": names})
     assert [tool["name"] for tool in result["tools"]] == names
     assert all(model_visible(tools[name]) for name in names)
@@ -347,7 +350,7 @@ def test_default_owl_catalog_respects_declared_limits_and_team_scope():
     assert [server["up_front"] for server in report] == [1, 1]
     assert model_visible(tools["mcp__agents__list_bots"])
     assert not model_visible(tools["mcp__agents__create_bot"])
-    assert "create_bot" not in tools["tool_search"].description
-    assert "coordinate_bots" not in tools["tool_search"].description
+    shown = str(tools["tool_search"].as_openai_tool())
+    assert "create_bot" not in shown and "coordinate_bots" not in shown
     tools["tool_search"].run({"query": "agents", "limit": 20})
     assert sum(model_visible(t) for t in tools.values()) + 5 <= 32

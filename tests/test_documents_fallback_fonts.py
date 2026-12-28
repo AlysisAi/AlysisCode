@@ -228,6 +228,20 @@ def test_characters_no_bundled_font_can_draw_still_fail_clearly(tmp_path, text, 
     assert not (tmp_path / "scratch/review").exists()
 
 
+def test_small_numbers_and_fractions_without_a_glyph_are_drawn_from_their_parts(tmp_path):
+    source = (
+        "CO₂, 10⁻⁵ m², **⅔ TL** Zimt, 180 ℃\n\n| Μενού | 数量 |\n|---|---|\n| ⅓ κούπα | H₂O 两杯 |"
+    )
+    create(tmp_path, source)
+    found = characters(tmp_path / "outputs/report.pdf")
+    assert drawn_text(found) == "CO2,10−5m²,2⁄3TLZimt,180°CΜενού数量1⁄3κούπαH2O两杯"
+    height = {}
+    for item in found:
+        height.setdefault(item.char, item.line[1])
+    assert height["2"] < height["C"] == height["O"] < height["−"] == height["5"]
+    assert_inside_content_frame(found)
+
+
 def test_decomposed_hangul_needs_shaping_and_is_refused(tmp_path):
     with pytest.raises(ValueError, match="complex-script shaping"):
         create(tmp_path, "\u1112\u1161\u11ab\u1100\u116e\u11a8")

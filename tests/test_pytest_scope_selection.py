@@ -285,7 +285,16 @@ def _state() -> TurnExecutionState:
     return state
 
 
-def _record(state: TurnExecutionState, repo: Path, options: str, tool: str, *, cwd: str = "."):
+def _record(
+    state: TurnExecutionState,
+    repo: Path,
+    options: str,
+    tool: str,
+    *,
+    cwd: str = ".",
+    environment_known: bool = True,
+    scope: str | None = None,
+):
     command = _command(options)
     result = _run(repo, command, cwd=repo / cwd)
     item = {
@@ -293,6 +302,7 @@ def _record(state: TurnExecutionState, repo: Path, options: str, tool: str, *, c
         "exit_code": result.returncode,
         "stdout": result.stdout,
         "stderr": result.stderr,
+        "verification_execution_scope": scope,
     }
     if tool == "verify_run":
         payload = {
@@ -313,7 +323,7 @@ def _record(state: TurnExecutionState, repo: Path, options: str, tool: str, *, c
         result=payload,
         known_verification_commands=[],
         verification_authoritative=True,
-        scope_environment_known=True,
+        scope_environment_known=environment_known,
     )
     return result
 
@@ -325,6 +335,7 @@ def test_partial_passes_cannot_clear_file_scope_gate_or_baseline(repo: Path, too
     assert not state.has_blast_radius_baseline()
     assert state.blast_radius_runs[0].selectors is None
     state.touched_repo_paths.add("existing.py")
+    state.turn_touched_repo_paths.add("existing.py")
     assert _record(state, repo, "unit/test_alpha.py -k safe -q", tool).returncode == 0
     assert (
         state.compute_blast_radius_assessment(enabled=True, turn_intent="execute").status
@@ -338,6 +349,7 @@ def test_full_observed_scope_still_baselines_and_verifies(repo: Path, tool: str)
     assert _record(state, repo, "-q", tool).returncode == 0
     assert state.has_blast_radius_baseline()
     state.touched_repo_paths.add("existing.py")
+    state.turn_touched_repo_paths.add("existing.py")
     assert _record(state, repo, "unit integration -q", tool).returncode == 0
     assert (
         state.compute_blast_radius_assessment(enabled=True, turn_intent="execute").status
@@ -345,10 +357,47 @@ def test_full_observed_scope_still_baselines_and_verifies(repo: Path, tool: str)
     )
 
 
+@pytest.mark.parametrize("tool", ["shell_run", "verify_run"])
+@pytest.mark.parametrize(
+    ("scope", "options", "expected"),
+    [
+        ("5" * 64, "", BlastRadiusStatus.CLEAN),
+        # A container or a custom runner names no scope, and may set anything.
+        (None, "", BlastRadiusStatus.GATE_MISSING),
+        ("5" * 64, "-k safe", BlastRadiusStatus.GATE_MISSING),
+    ],
+)
+def test_tests_run_in_the_engines_own_sandbox_count_as_run(
+    repo: Path, tool: str, scope: str | None, options: str, expected: BlastRadiusStatus
+):
+    state = _state()
+    for command in ("-q", f"{options} -q"):
+        done = _record(state, repo, command, tool, environment_known=False, scope=scope)
+        assert done.returncode == 0
+        state.touched_repo_paths.add("existing.py")
+        state.turn_touched_repo_paths.add("existing.py")
+    assessment = state.compute_blast_radius_assessment(enabled=True, turn_intent="execute")
+    assert assessment.status == expected
+
+
+@pytest.mark.parametrize("name", ["PYTEST_ADDOPTS", "PYTEST_PLUGINS"])
+def test_a_variable_that_may_not_reach_the_sandbox_leaves_its_choice_unknown(
+    repo: Path, monkeypatch, name: str
+):
+    monkeypatch.setenv(name, "")
+    state = _state()
+    _record(state, repo, "-q", "verify_run", environment_known=False, scope="5" * 64)
+    assert state.blast_radius_runs[-1].selectors
+    monkeypatch.setenv(name, "-q" if name == "PYTEST_ADDOPTS" else "pytest")
+    _record(state, repo, "-q", "verify_run", environment_known=False, scope="5" * 64)
+    assert state.blast_radius_runs[-1].selectors is None
+
+
 def test_real_failing_scope_remains_failed_and_regression_is_not_suppressed(repo: Path):
     state = _state()
     _record(state, repo, "-q", "verify_run")
     state.touched_repo_paths.add("integration/test_beta.py")
+    state.turn_touched_repo_paths.add("integration/test_beta.py")
     (repo / "integration/test_beta.py").write_text("def test_beta():\n    assert False\n")
     assert _record(state, repo, "-q", "verify_run").returncode == 1
     assert state.last_verification_passed is False

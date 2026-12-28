@@ -28,6 +28,8 @@ RootsMode = Literal["disabled", "workspace"]
 ResourcesMode = Literal["disabled", "listed_read_only"]
 PromptsMode = Literal["disabled", "listed_get_only"]
 
+DEFAULT_STARTUP_TIMEOUT_S = 10.0
+
 _SERVER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*(/[a-z0-9][a-z0-9._-]*)?$")
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _TOOL_PREFIX_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
@@ -43,6 +45,10 @@ def normalize_server_id(raw_value: object) -> str:
             "with at most one plugin scope slash."
         )
     return value
+
+
+def is_server_id(value: str) -> bool:
+    return _SERVER_ID_RE.fullmatch(value) is not None
 
 
 def normalize_ordered_name_list(
@@ -290,20 +296,6 @@ def validate_env_name(name: str) -> None:
         raise ValueError("env keys must be valid environment variable names.")
 
 
-def validate_tool_policy_overlap(
-    *,
-    server_id: str,
-    allowed_tools: tuple[str, ...],
-    denied_tools: tuple[str, ...],
-) -> None:
-    overlap = sorted(set(allowed_tools) & set(denied_tools))
-    if overlap:
-        joined = ", ".join(overlap)
-        raise ConfigError(
-            f"MCP server '{server_id}' cannot allow and deny the same tool(s): {joined}"
-        )
-
-
 class _StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -314,7 +306,7 @@ class _PolicyModel(_StrictModel):
     trust: StrictStr = "explicit"
     allowed_tools: list[StrictStr] = Field(default_factory=list)
     denied_tools: list[StrictStr] = Field(default_factory=list)
-    startup_timeout_s: float = 10.0
+    startup_timeout_s: float = DEFAULT_STARTUP_TIMEOUT_S
     call_timeout_s: float = 60.0
     tool_prefix: StrictStr | None = None
     roots_mode: RootsMode = "disabled"
@@ -620,6 +612,12 @@ class ResolvedMcpServer:
     # The ACP host bound this exact server to its private verified plugin mount.
     owl_plugin_id: str | None = None
 
+    @property
+    def has_default_startup_timeout(self) -> bool:
+        """Nobody chose this server's limit. The desktop app writes the default into every
+        server it saves, so its presence in the file doesn't tell."""
+        return self.startup_timeout_s == DEFAULT_STARTUP_TIMEOUT_S
+
     def enabled_for(self, runtime_kind: RuntimeKind) -> bool:
         if not self.enabled:
             return False
@@ -664,6 +662,15 @@ class ResolvedMcpServer:
 
 
 @dataclass(frozen=True)
+class McpConfigProblem:
+    """One entry of a config file that could not be applied; the rest of the file still counts."""
+
+    path: Path
+    server_id: str
+    message: str
+
+
+@dataclass(frozen=True)
 class ResolvedMcpConfig:
     workspace_root: Path
     user_config_path: Path
@@ -671,6 +678,7 @@ class ResolvedMcpConfig:
     user_config_present: bool
     project_config_present: bool
     servers: tuple[ResolvedMcpServer, ...] = ()
+    problems: tuple[McpConfigProblem, ...] = ()
 
     @property
     def has_any_config(self) -> bool:

@@ -16,6 +16,7 @@ from typing import Any
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from . import __version__
+from .atomic_io import replace_file
 from .config import (
     AppConfig,
     resolve_feedback_github_enabled,
@@ -1176,7 +1177,7 @@ def _write_deterministic_zip(*, bundle_dir: Path, zip_path: Path) -> None:
                     _checkpoint()
                     target.write(chunk)
     _checkpoint()
-    partial.replace(zip_path)
+    replace_file(partial, zip_path)
 
 
 def _render_feedback_markdown(

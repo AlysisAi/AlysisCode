@@ -2084,3 +2084,89 @@ def test_private_transcript_permissions_on_create_and_legacy_append(tmp_path: Pa
         store.append("final", {"content": "synthetic"})
         store.close()
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def _log(path: Path, *records: dict[str, Any] | bytes) -> list[int]:
+    """Write the log and tell where each record starts."""
+    starts, data = [], b""
+    for record in records:
+        starts.append(len(data))
+        line = record if isinstance(record, bytes) else json.dumps(record).encode()
+        data += line + b"\n"
+    path.write_bytes(data)
+    return starts
+
+
+def test_reading_one_type_gives_what_filtering_the_whole_log_gives(tmp_path: Path) -> None:
+    path = tmp_path / "chat.jsonl"
+    records: list[dict[str, Any] | bytes] = [
+        {"type": "session_start", "payload": {}},
+        {"type": "llm_usage", "payload": {"n": 1}},
+        # The name inside a text is no record of that type.
+        {"type": "user_message", "payload": {"content": 'τι είναι "llm_usage";'}},
+        b'{"type": "llm_usage", "payload": \xff\xfe',
+        {"type": "llm_usage", "payload": {"n": "refused"}},
+        {"type": "final", "payload": {"content": "refused"}},
+        b"",
+        {"type": "llm_usage", "payload": {"n": 2}},
+        {"type": "final", "payload": {"content": "session_store_uncommitted"}},
+    ]
+    starts = _log(path, *records)
+    marker = {
+        "type": "session_store_uncommitted",
+        "payload": {"from_offset": starts[4], "to_offset": starts[6]},
+    }
+    records.insert(6, marker)
+    _log(path, *records)
+    whole = list(read_session_events(path))
+    assert [event["type"] for event in whole] == [
+        "session_start",
+        "llm_usage",
+        "user_message",
+        "llm_usage",
+        "final",
+    ]
+    for kind in ("session_start", "llm_usage", "user_message", "final", "unknown"):
+        assert list(read_session_events(path, kind=kind)) == [
+            event for event in whole if event["type"] == kind
+        ]
+
+
+def test_reading_one_type_keeps_to_the_boundary_beside_the_log(tmp_path: Path) -> None:
+    path = tmp_path / "chat.jsonl"
+    starts = _log(
+        path,
+        {"type": "llm_usage", "payload": {"n": 1}},
+        {"type": "llm_usage", "payload": {"n": "refused"}},
+    )
+    sidecar = path.with_name(path.name + ".uncommitted.json")
+    sidecar.write_text(json.dumps({"from_offset": starts[1]}), encoding="utf-8")
+    kept = [{"type": "llm_usage", "payload": {"n": 1}}]
+    assert list(read_session_events(path)) == kept
+    assert list(read_session_events(path, kind="llm_usage")) == kept
+
+    # A boundary without a start is told, and only to a reader who can hear it.
+    sidecar.write_text(json.dumps({}), encoding="utf-8")
+    assert [event["type"] for event in read_session_events(path)][-1] == (
+        "session_store_uncommitted"
+    )
+    assert all(e["type"] == "llm_usage" for e in read_session_events(path, kind="llm_usage"))
+
+
+def test_a_refused_record_stays_refused_when_the_logs_size_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "chat.jsonl"
+    starts = _log(path, {"type": "final", "n": 1}, {"type": "final", "n": "refused"})
+    path.with_name(path.name + ".uncommitted.json").write_text(
+        json.dumps({"from_offset": starts[1]}), encoding="utf-8"
+    )
+    real = Path.stat
+
+    def stat(self: Path, **kwargs: Any) -> os.stat_result:
+        if self == path:
+            raise PermissionError(errno.EACCES, "in use")
+        return real(self, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    assert list(read_session_events(path)) == [{"type": "final", "n": 1}]

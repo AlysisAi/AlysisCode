@@ -63,3 +63,23 @@ the same prompt; intentional model or configuration changes refresh the known
 host guidance without replacing conversation history or appended role and
 custom instructions. Stable prompt text may help cache reuse, but it does not
 guarantee a provider cache hit.
+
+## Seeing the exact request
+
+The text a model receives is assembled from several places: this system
+prompt, session context, per-turn notes, tool definitions, and context that a
+host such as the desktop app or Owls adds to the conversation. To see the final
+result, set `ALYSIS_CAPTURE_REQUESTS` to a folder before starting the CLI, the
+desktop app's engine, or an owl engine:
+
+```bash
+ALYSIS_CAPTURE_REQUESTS=~/alysis-requests alysis
+```
+
+Every request prepared for a provider, after provider adaptation and right
+before it is sent, is appended to `requests-<process id>.jsonl` in that folder,
+including retries and helper calls. Each line holds the time, the protocol, the
+requested model, and the request body. Nothing is written unless the variable is
+set. The copies contain conversation content: they are created for the current
+user only, credential-like strings are masked as in the logs, and inline image
+or file data is replaced by its size. Delete the folder when you are done.

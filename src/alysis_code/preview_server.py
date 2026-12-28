@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import http.cookies
+import io
 import ipaddress
 import json
 import os
@@ -18,12 +20,113 @@ from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
+from .atomic_io import replace_file
 from .command_text import command_text
+from .ide.parent_watchdog import start_parent_watchdog
 
 PREVIEW_ACCESS_SCOPES = frozenset({"local", "lan"})
 _TOKEN_QUERY_PARAMETER = "alysis_token"
+# A program on this computer accepts at once; a firewall that swallows the attempt must not hold
+# the preview up.
+_TAKEN_PORT_TIMEOUT_S = 0.5
+
+# Hidden names are never served, so no file of the workspace is shadowed by these.
+_FOLLOW_SCRIPT_PATH = "/.alysis-preview/follow.js"
+_FOLLOW_REVISION_PATH = "/.alysis-preview/revision"
+# Runs in the previewed page: it loads the page again once a file the page shows has changed.
+# The server going away ends it, so a page left open doesn't fill its console with failures.
+_FOLLOW_SCRIPT = b"""(() => {
+  const script = new URL(document.currentScript.src);
+  let failures = 0;
+  const look = async () => {
+    if (!document.hidden) {
+      try {
+        const answer = await fetch(new URL("revision", script), { cache: "no-store" });
+        failures = 0;
+        if (answer.ok && await answer.text() !== script.searchParams.get("since")) {
+          location.reload();
+          return;
+        }
+      } catch {
+        if (++failures === 3) return;
+      }
+    }
+    setTimeout(look, 1000);
+  };
+  setTimeout(look, 1000);
+})();
+"""
+_MAX_FOLLOWED_PAGE_BYTES = 8 * 1024 * 1024
+_MAX_FOLLOWED_FILES = 2000
+
+
+class PreviewedFiles:
+    """The files that make up the pages shown, and a revision that moves when one of them changes."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._states: dict[Path, tuple[int, int]] = {}
+        self._server = secrets.token_hex(4)
+        self._count = 0
+        self._settled = 0
+
+    def add(self, path: Path) -> None:
+        with self._lock:
+            if path in self._states or len(self._states) < _MAX_FOLLOWED_FILES:
+                self._look_at(path)
+
+    def loaded_revision(self) -> str:
+        """The revision a page that is being loaded now shows."""
+        with self._lock:
+            self._look()
+            self._settled = self._count
+            return self._name(self._count)
+
+    def revision(self) -> str:
+        """The newest revision whose files stopped changing: several files are often saved one after another."""
+        with self._lock:
+            if not self._look():
+                self._settled = self._count
+            return self._name(self._settled)
+
+    def _name(self, count: int) -> str:
+        return f"{self._server}-{count}"
+
+    def _look(self) -> bool:
+        before = self._count
+        for path in list(self._states):
+            self._look_at(path)
+        return self._count != before
+
+    def _look_at(self, path: Path) -> None:
+        try:
+            stat = path.stat()
+        except OSError:
+            # Deleted, or about to be written again: the page keeps what it shows until the file is back.
+            return
+        state = (stat.st_mtime_ns, stat.st_size)
+        if self._states.setdefault(path, state) != state:
+            self._states[path] = state
+            self._count += 1
+
+
+INDEX_PAGES = ("index.html", "index.htm")
+
+
+def pages_in_folder(folder: Path) -> list[str]:
+    """The names of the pages that lie in a folder, by name; the hidden ones are not served."""
+    try:
+        return sorted(
+            entry.name
+            for entry in folder.iterdir()
+            if entry.suffix.lower() in {".html", ".htm"}
+            and not entry.name.startswith(".")
+            and entry.is_file()
+        )
+    except OSError:
+        return []
 
 
 class WorkspacePreviewHandler(SimpleHTTPRequestHandler):
@@ -36,8 +139,10 @@ class WorkspacePreviewHandler(SimpleHTTPRequestHandler):
         *args: Any,
         directory: str,
         auth_token: str | None = None,
+        files: PreviewedFiles | None = None,
         **kwargs: Any,
     ) -> None:
+        self._files = files
         self._preview_root = Path(directory).resolve()
         self._auth_token = auth_token
         digest = hashlib.sha256((auth_token or "local").encode("utf-8")).hexdigest()[:12]
@@ -47,12 +152,30 @@ class WorkspacePreviewHandler(SimpleHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 - inherited HTTP handler API
         if not self._authorize_request():
             return
+        if self._send_follow_answer():
+            return
         super().do_GET()
 
     def do_HEAD(self) -> None:  # noqa: N802 - inherited HTTP handler API
         if not self._authorize_request():
             return
         super().do_HEAD()
+
+    def _send_follow_answer(self) -> bool:
+        path = urlsplit(self.path).path
+        if self._files is None or path not in {_FOLLOW_SCRIPT_PATH, _FOLLOW_REVISION_PATH}:
+            return False
+        is_script = path == _FOLLOW_SCRIPT_PATH
+        body = _FOLLOW_SCRIPT if is_script else self._files.revision().encode("ascii")
+        self.send_response(200)
+        self.send_header(
+            "Content-Type",
+            "text/javascript; charset=utf-8" if is_script else "text/plain; charset=utf-8",
+        )
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+        return True
 
     def _authorize_request(self) -> bool:
         if self._auth_token is None:
@@ -112,8 +235,11 @@ class WorkspacePreviewHandler(SimpleHTTPRequestHandler):
         except ValueError:
             self.send_error(403, "Path escapes the preview root")
             return None
-        if candidate.is_dir():
-            for index_name in ("index.html", "index.htm"):
+        # Without its slash a folder is redirected first, so its page's relative addresses work.
+        is_folder = candidate.is_dir()
+        complete = urlsplit(self.path).path.endswith("/") == is_folder
+        if is_folder:
+            for index_name in INDEX_PAGES:
                 index_path = candidate / index_name
                 if not index_path.exists():
                     continue
@@ -122,8 +248,52 @@ class WorkspacePreviewHandler(SimpleHTTPRequestHandler):
                 except ValueError:
                     self.send_error(403, "Index file escapes the preview root")
                     return None
+                candidate = index_path
                 break
+            else:
+                pages = pages_in_folder(candidate) if complete else []
+                if len(pages) == 1:
+                    # Its own address, so the page's relative addresses and a reload keep working.
+                    self.send_response(302)
+                    self.send_header("Location", quote(pages[0], safe=""))
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return None
+        # A browser says what it loads a file for. Data a page asks for itself, and a program
+        # that reads a file, get exactly what is on the disk.
+        purpose = self.headers.get("Sec-Fetch-Dest", "")
+        if (
+            self._files is not None
+            and purpose not in {"", "empty"}
+            and complete
+            and candidate.is_file()
+        ):
+            self._files.add(candidate)
+            if purpose in {"document", "iframe", "frame"}:
+                page = self._page_that_follows_its_files(candidate, self._files)
+                if page is not None:
+                    return page
         return super().send_head()
+
+    def _page_that_follows_its_files(self, path: Path, files: PreviewedFiles) -> io.BytesIO | None:
+        if self.guess_type(os.fspath(path)) != "text/html":
+            return None
+        revision = files.loaded_revision()
+        try:
+            with path.open("rb") as handle:
+                content = handle.read(_MAX_FOLLOWED_PAGE_BYTES + 1)
+        except OSError:
+            return None
+        if len(content) > _MAX_FOLLOWED_PAGE_BYTES or content.startswith(
+            (b"\xff\xfe", b"\xfe\xff")
+        ):
+            return None
+        content += f'<script src="{_FOLLOW_SCRIPT_PATH}?since={revision}"></script>'.encode("ascii")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        return io.BytesIO(content)
 
     def list_directory(self, path: str):  # type: ignore[no-untyped-def]
         _ = path
@@ -144,7 +314,8 @@ class WorkspacePreviewHandler(SimpleHTTPRequestHandler):
 
 class WorkspacePreviewHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    # On Windows this would let two programs listen at one address, and a taken port look free.
+    allow_reuse_address = os.name != "nt"
 
 
 def run_preview_server(
@@ -173,6 +344,7 @@ def run_preview_server(
         WorkspacePreviewHandler,
         directory=os.fspath(preview_root),
         auth_token=auth_token,
+        files=PreviewedFiles(),
     )
     runtime = _runtime_environment()
     server, family = _create_preview_server(
@@ -228,6 +400,11 @@ def _create_preview_server(
         # consumer LAN routers. This orders system-provided candidates; it does
         # not select or embed a machine-specific address.
         candidates.sort(key=lambda candidate: candidate[0] != socket.AF_INET)
+    unable = f"Unable to bind the {access} preview server"
+    if port and _something_answers_at(port):
+        # A bind alone doesn't tell: localhost has an address per family, and beside a program that
+        # listens on all of them some systems still give out a single one.
+        raise OSError(f"{unable}: another program already uses port {port}")
     errors: list[str] = []
     seen: set[tuple[int, tuple[Any, ...]]] = set()
     for family, _socktype, _proto, _canonname, sockaddr in candidates:
@@ -247,8 +424,26 @@ def _create_preview_server(
             return server_type(sockaddr, handler), family
         except OSError as exc:
             errors.append(str(exc))
+            if port and exc.errno == errno.EADDRINUSE:
+                # On the next address, "localhost" would still lead to the program on this one.
+                break
     detail = "; ".join(dict.fromkeys(errors)) or "no usable TCP address was found"
-    raise OSError(f"Unable to bind the {access} preview server: {detail}")
+    raise OSError(f"{unable}: {detail}")
+
+
+def _something_answers_at(port: int) -> bool:
+    """Whether a program listens at this port on any address of localhost."""
+    for family, kind, proto, _canonname, sockaddr in socket.getaddrinfo(
+        "localhost", port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP
+    ):
+        try:
+            with socket.socket(family, kind, proto) as probe:
+                probe.settimeout(_TAKEN_PORT_TIMEOUT_S)
+                probe.connect(sockaddr)
+        except OSError:
+            continue
+        return True
+    return False
 
 
 def _probe_host_for_family(family: int, port: int) -> str:
@@ -266,7 +461,8 @@ def _probe_host_for_family(family: int, port: int) -> str:
 
 def _preview_urls(*, access: str, family: int, port: int, probe_host: str) -> list[str]:
     if access == "local":
-        hosts = [probe_host, "localhost"]
+        # The name comes first: every browser opens it, whichever address the server got.
+        hosts = ["localhost", probe_host]
     else:
         hosts = _discover_lan_hosts(family)
         # A verified local URL remains useful when interface discovery is limited
@@ -421,7 +617,7 @@ def _write_ready_file(path: Path, payload: dict[str, Any]) -> None:
         temporary.chmod(0o600)
     except OSError:
         pass
-    temporary.replace(target)
+    replace_file(temporary, target)
 
 
 def _runtime_environment() -> str:
@@ -446,13 +642,20 @@ def main() -> None:
     parser.add_argument("--ready-file", type=Path, required=True)
     parser.add_argument("--token-file", type=Path)
     args = parser.parse_args()
-    run_preview_server(
-        root=args.root,
-        access=args.access,
-        port=args.port,
-        ready_file=args.ready_file,
-        token_file=args.token_file,
-    )
+    # Once the app or editor that started it has quit, nobody could stop the preview any more.
+    start_parent_watchdog(grace_seconds=0)
+    try:
+        run_preview_server(
+            root=args.root,
+            access=args.access,
+            port=args.port,
+            ready_file=args.ready_file,
+            token_file=args.token_file,
+        )
+    except (OSError, ValueError) as exc:
+        # Only the start of this output is passed on. Behind a traceback, whose length depends
+        # on where Alysis is installed, the reason itself was cut off.
+        parser.exit(1, f"{exc}\n")
 
 
 if __name__ == "__main__":

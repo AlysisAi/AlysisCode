@@ -25,6 +25,7 @@ from alysis_code.surface.events import (
     VerifyGateResult,
     WarningEmitted,
     event_from_dict,
+    started_arguments,
 )
 from alysis_code.surface.hidden_surface import HiddenApprovalSurface
 from alysis_code.surface.noop_surface import NoopSurface
@@ -248,3 +249,15 @@ def test_rich_surface_status_and_mode_suppressed_when_trace_off() -> None:
     surface.emit_mode_changed("auto")
 
     assert buffer.getvalue() == ""
+
+
+def test_a_cut_preview_comes_with_the_arguments_that_still_fit() -> None:
+    arguments = {"action": "read", "pages": "5-14", "source": "Κανονισμός " * 60}
+    data = ToolCallStarted(
+        call_id="call", name="document_operation", arguments_preview=json.dumps(arguments)
+    ).to_dict()
+    assert data["arguments_kept"] == {"action": "read", "pages": "5-14"}
+    assert started_arguments(data) == {"action": "read", "pages": "5-14"}
+    assert event_from_dict(data).to_dict() == data
+    whole = ToolCallStarted(call_id="call", name="x", arguments_preview='{"path": "α"}').to_dict()
+    assert "arguments_kept" not in whole and started_arguments(whole) == {"path": "α"}

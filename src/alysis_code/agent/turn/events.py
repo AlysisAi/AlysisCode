@@ -11,11 +11,15 @@ def _legacy_message_tool_events_required(surface: Surface | object) -> bool:
     return not bool(getattr(surface, "canonical_message_tool_events", False))
 
 
-def _event_preview(value: Any, *, max_chars: int = 500) -> str:
+def _event_text(value: Any) -> str:
     try:
-        text = json.dumps(value, ensure_ascii=True, default=str)
+        return json.dumps(value, ensure_ascii=True, default=str)
     except (TypeError, ValueError):
-        text = repr(value)
+        return repr(value)
+
+
+def _event_preview(value: Any, *, max_chars: int = 500) -> str:
+    text = _event_text(value)
     if len(text) <= max_chars:
         return text
     return text[: max_chars - 3].rstrip() + "..."
@@ -80,7 +84,7 @@ def _emit_tool_call_started_event(
         handler(
             call_id,
             name,
-            _event_preview(arguments),
+            _event_text(arguments),  # whole: the event cuts it and says what a cut one holds
             worker_id=worker_id,
             role=role,
         )

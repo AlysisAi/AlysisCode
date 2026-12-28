@@ -28,7 +28,7 @@ def test_clean_reopen_preserves_storage_and_does_not_copy_tabs(store):
     lease = store.acquire("synthetic-account", "bot-α")
     assert lease.owner_id == "bot-α"
     path = lease.path
-    path.joinpath("synthetic-storage").write_text("local value Ελληνικά")
+    path.joinpath("synthetic-storage").write_text("local value Ελληνικά", encoding="utf-8")
     path.joinpath("Sessions").mkdir()
     path.joinpath("Sessions", "synthetic-tab").write_text("owned tab bytes")
     path.joinpath("DevToolsActivePort").write_text("12345\n/devtools/browser/old")
@@ -43,7 +43,9 @@ def test_clean_reopen_preserves_storage_and_does_not_copy_tabs(store):
     reopened = store.acquire("synthetic-account", "bot-α")
     try:
         assert reopened.path == path
-        assert path.joinpath("synthetic-storage").read_text() == "local value Ελληνικά"
+        assert (
+            path.joinpath("synthetic-storage").read_text(encoding="utf-8") == "local value Ελληνικά"
+        )
     finally:
         reopened.release()
 

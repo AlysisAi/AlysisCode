@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import platform
 import shutil
-from collections.abc import Collection, Iterator
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any
 
@@ -118,14 +118,15 @@ DESKTOP_FEATURES: tuple[str, ...] = (
     # `alysis profile check NAME [--api-key-stdin] [--base-url URL] --json`: the setup wizard's key
     # check, without saving anything.
     "profile.check-json",
+    # The same with `--protocol` and `--model`: an endpoint that isn't saved yet. The answer's
+    # `reason` says what stood in the way when the key itself was not refused.
+    "profile.check-endpoint-json",
+    # `alysis profile models NAME [--base-url URL] --json`: the models the connection's server has.
+    "profile.models-json",
     "server.instance-id",
     "server.shutdown",
     "usage.context-left",
 )
-
-
-def iter_capability_definitions() -> Iterator[CapabilityDefinition]:
-    return iter(_CAPABILITY_DEFINITIONS)
 
 
 def get_capability_definition(name: str) -> CapabilityDefinition | None:

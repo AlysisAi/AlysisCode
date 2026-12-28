@@ -3748,7 +3748,7 @@ def test_print_chat_context_uses_single_request_total_for_budget_table(
     assert "Conversation Context Left" in rendered
     assert "dynamic_context_left_percent" in rendered
     assert "50.0%" in rendered
-    assert "Request estimate exceeds effective input budget" not in rendered
+    assert "The next request is probably too long" not in rendered
 
 
 def test_chat_status_and_model_info_show_bundled_catalog_registry_diagnostics(

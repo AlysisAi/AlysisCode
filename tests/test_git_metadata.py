@@ -2,8 +2,8 @@ import subprocess
 
 import pytest
 
-from alysis_code.git_metadata import execute, mutation_argv, operation
-from alysis_code.git_shell_inspection import git_shell_inspect, inspection_argv
+from alysis_code.git_metadata import execute, operation
+from alysis_code.git_shell_inspection import git_shell_inspect, inspection_argv, literal_git_argv
 from alysis_code.tools.git import GitError
 
 
@@ -55,9 +55,11 @@ def test_create_branch_and_commit_preserve_dirty_worktree(repository, monkeypatc
 
     with monkeypatch.context() as patch:
         patch.setattr(subprocess, "Popen", NoProcess)
-        execute(root, operation(mutation_argv("git switch -c test/alysis-git-20261024")))
+        execute(root, operation(literal_git_argv("git switch -c test/alysis-git-20261024")))
         assert (root / ".git/index").read_bytes() == index
-        result = execute(root, operation(mutation_argv('git commit -m "Test Alysis Git commit"')))
+        result = execute(
+            root, operation(literal_git_argv('git commit -m "Test Alysis Git commit"'))
+        )
     assert git("branch", "--show-current") == "test/alysis-git-20261024"
     assert git("show", "--format=", "--name-only", "HEAD") == "staged.txt"
     assert git("log", "-1", "--format=%s") == "Test Alysis Git commit"
@@ -119,7 +121,7 @@ def test_commit_only_refuses_partially_staged_content(repository):
 def test_unsupported_operations_do_not_write(repository, command):
     root, _ = repository
     before = {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
-    argv = mutation_argv(command)
+    argv = literal_git_argv(command)
     if argv:
         with pytest.raises((GitError, ValueError)):
             execute(root, operation(argv))

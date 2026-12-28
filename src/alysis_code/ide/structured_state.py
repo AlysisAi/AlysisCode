@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from ..branding import canonical_user_data_dir, env_get
+from ..damaged_database import recover_damaged_database, says_damaged
 
 SCHEMA_VERSION = 1
 DEFAULT_QUESTION_LEASE_SECONDS = 120.0
@@ -1084,6 +1085,7 @@ class DurableStructuredState:
         )
 
     def _prepare_storage(self) -> None:
+        recovered = False
         deadline = time.monotonic() + self.config.busy_timeout_seconds
         while True:
             try:
@@ -1096,6 +1098,10 @@ class DurableStructuredState:
                         "Could not initialize structured-state storage."
                     ) from None
                 time.sleep(min(0.05, remaining))
+            except StructuredStateStorageError:
+                if recovered or not recover_damaged_database(self.path):
+                    raise
+                recovered = True
 
     def _prepare_storage_once(self) -> None:
         try:
@@ -1244,20 +1250,29 @@ class DurableStructuredState:
 
     @contextmanager
     def _transaction(self) -> Any:
-        with self._connection() as connection:
-            try:
-                connection.execute("BEGIN IMMEDIATE")
-                yield connection
-                connection.execute("COMMIT")
-            except StructuredStateError:
-                _rollback_quietly(connection)
-                raise
-            except sqlite3.Error:
-                _rollback_quietly(connection)
-                raise StructuredStateStorageError("Structured-state operation failed.") from None
-            except BaseException:
-                _rollback_quietly(connection)
-                raise
+        damaged = False
+        try:
+            with self._connection() as connection:
+                try:
+                    connection.execute("BEGIN IMMEDIATE")
+                    yield connection
+                    connection.execute("COMMIT")
+                except StructuredStateError:
+                    _rollback_quietly(connection)
+                    raise
+                except sqlite3.Error as error:
+                    damaged = says_damaged(error)
+                    _rollback_quietly(connection)
+                    raise StructuredStateStorageError(
+                        "Structured-state operation failed."
+                    ) from None
+                except BaseException:
+                    _rollback_quietly(connection)
+                    raise
+        finally:
+            # This step fails, but the next one finds storage that works.
+            if damaged and recover_damaged_database(self.path):
+                self._prepare_storage()
 
 
 def _questions_json(questions: Sequence[StructuredQuestion]) -> str:

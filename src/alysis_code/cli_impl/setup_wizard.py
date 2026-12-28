@@ -29,8 +29,10 @@ from ..config import (
     saved_keys_path,
     set_config_value,
 )
+from ..failure_category import is_provider_billing_error
 from ..llm.factory import make_llm_client
 from ..llm.types import LLMError
+from ..llm_error_display import is_refused_api_key
 from ..profile_presets import (
     NATIVE_PROFILE_PROTOCOLS,
     PROFILE_PRESETS,
@@ -174,6 +176,8 @@ class _SandboxStepResult:
 class _ApiKeyValidationResult:
     status: _ValidationStatus
     message: str = ""
+    # What stood in the way, for a program that reads the result (`alysis profile check --json`).
+    reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -967,20 +971,36 @@ def _validation_result_from_error(
 
     if status_code == 200:
         return _ApiKeyValidationResult(status="validated")
-    if status_code in {401, 403}:
+    if is_provider_billing_error(exc):
+        return _ApiKeyValidationResult(
+            status="inconclusive",
+            message="The provider asks for credit or an active plan before it answers.",
+            reason="no_credit",
+        )
+    if is_refused_api_key(exc):
         return _ApiKeyValidationResult(
             status="failed",
-            message=f"Provider rejected the API key (HTTP {status_code}).",
+            message="Provider rejected the API key"
+            + (f" (HTTP {status_code})." if status_code is not None else "."),
         )
-    if status_code == 400 and _is_model_not_found_error(error_text_lower):
+    if status_code in {400, 403, 404} and _is_model_not_found_error(exc, error_text_lower):
         return _ApiKeyValidationResult(
             status="model_not_found",
             message=f"Model '{model}' not found at this provider. Pick a different model in the next step.",
+            reason="model_not_found",
+        )
+    if status_code == 403:
+        return _ApiKeyValidationResult(
+            status="inconclusive",
+            message="The provider refused the test request (HTTP 403), but not because of the key. "
+            "The account may not be allowed to use this model, or not from here.",
+            reason="not_allowed",
         )
     if status_code == 404:
         return _ApiKeyValidationResult(
             status="inconclusive",
             message=f"Provider endpoint not found at {base_url}. Check the base URL.",
+            reason="address_not_found",
         )
     if status_code == 429:
         return _ApiKeyValidationResult(
@@ -998,19 +1018,26 @@ def _validation_result_from_error(
         return _ApiKeyValidationResult(
             status="inconclusive",
             message=f"Could not reach {base_url}: validation request timed out.",
+            # A model that is slow to answer was reached all the same.
+            reason="unreachable" if isinstance(cause, httpx.ConnectTimeout) else "",
         )
     if isinstance(cause, httpx.HTTPError):
         return _ApiKeyValidationResult(
             status="inconclusive",
             message=f"Could not reach {base_url}: {cause}",
+            reason="unreachable" if isinstance(cause, httpx.ConnectError) else "",
         )
     return _ApiKeyValidationResult(
         status="inconclusive",
         message=f"Could not verify {base_url}: {exc}",
+        # Without a status, what answered did not speak this protocol: a web page, say.
+        reason="address_not_found" if status_code in (None, 405) else "",
     )
 
 
-def _is_model_not_found_error(error_text_lower: str) -> bool:
+def _is_model_not_found_error(error: LLMError, error_text_lower: str) -> bool:
+    if getattr(error, "provider_error_code", None) == "model_not_found":
+        return True
     if "not_found" in error_text_lower and "model" in error_text_lower:
         return True
     if "model_not_found" in error_text_lower:
@@ -1256,8 +1283,8 @@ def _model_picker_rows(
         if option.chat_compatibility == "unknown":
             label = f"{label} (chat compatibility unverified)"
             description = (
-                f"{description} · provider catalog does not declare endpoint compatibility; "
-                "selection is validated before setup completes"
+                f"{description} · the provider doesn't say whether this model works in chat; "
+                "setup checks it before it finishes"
             )
         rows.append((model_id, label, description))
     if custom_row not in rows:
@@ -1306,8 +1333,8 @@ def _prompt_setup_reasoning_label(
     )
     if labels == ("auto",) and preset.key == _NVIDIA_PRESET_KEY:
         console.print(
-            "[dim]Reasoning controls for this NVIDIA-hosted model are not verified; "
-            "using the provider default without sending a guessed parameter.[/dim]"
+            "[dim]The reasoning levels of this NVIDIA-hosted model are not known, "
+            "so the provider's default is used.[/dim]"
         )
         return "auto"
     descriptions = {
@@ -1617,7 +1644,7 @@ def _maybe_connect_delegated_runtime(
 
     console.print()
     console.print(
-        "[yellow]Provider login is an immediate external side effect. "
+        "[yellow]Signing in to the provider takes effect at once. "
         "Cancelling or going back later does not undo it.[/yellow]"
     )
     try:

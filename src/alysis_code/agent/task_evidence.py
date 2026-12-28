@@ -133,6 +133,7 @@ def seed_execution_state(state: Any, baseline: TaskEvidenceState) -> None:
     # for the current request. Generations remain monotonic across the chat.
     state.material_edit_generation = baseline.material_edit_generation
     state.verification_relevant_edit_generation = baseline.verification_relevant_edit_generation
+    state.turn_start_generation = baseline.verification_relevant_edit_generation
     state.touched_repo_paths.update(baseline.touched_repo_paths)
     state.touched_external_paths.update(baseline.touched_external_paths)
 

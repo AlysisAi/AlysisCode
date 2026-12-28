@@ -11,6 +11,7 @@ from alysis_code.cli_impl.commands.chat_resume_helpers import _load_chat_resume_
 from alysis_code.llm.openai_compat import LLMError
 from alysis_code.local_memory import MemoryStore, memory_turn
 from alysis_code.memory_evidence import (
+    APP_NOTE,
     EVENT,
     GUIDANCE,
     HISTORY_BUDGET,
@@ -293,7 +294,7 @@ def test_later_edits_never_rewrite_historical_evidence_or_claim_unknown_is_absen
         projected = project_history(messages, [receipt], scope="local:test", current=current)
         history.append(next(m["content"] for m in projected if m["content"].startswith(GUIDANCE)))
         now = projected[-1]
-        assert now["content"].startswith("Current memory observation")
+        assert now["content"].startswith(APP_NOTE + "Current memory observation")
         assert projected.index(now) > next(
             i for i, m in enumerate(projected) if m["content"] == "Current question"
         )

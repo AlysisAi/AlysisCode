@@ -104,7 +104,8 @@ conversion, signature checks, and transports. This includes configuration files 
 repositories nested in it. Content filters the person set up for their account or computer, such as
 Git LFS, keep working. A file that only a filter of the project converts, as with git-crypt, is
 read as it is on disk and can count as changed. Objects that a partial clone lacks are not fetched.
-Git commands the agent runs as shell
+All of this is in `git_safe.build_git_cmd` and `git_safe.build_git_process_env`, which every such
+command goes through; a test fails when a new one does not. Git commands the agent runs as shell
 commands are ordinary commands: their hooks and filters run, inside the sandbox when it is on.
 
 Verification and acceptance evidence also has a provenance boundary. Host

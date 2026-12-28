@@ -20,6 +20,7 @@ from .protocol import (
     parse_request_line,
     reject_inline_secrets,
     response_message,
+    unexpected_error,
 )
 from .stdio_transport import JsonLineBridge, claim_protocol_streams
 
@@ -87,12 +88,8 @@ class ManagementBridge(JsonLineBridge):
             reply = error_message(
                 exc.request_id if exc.request_id is not None else request_id, exc.code, exc.message
             )
-        except Exception:
-            reply = error_message(
-                request_id,
-                "internal_error",
-                "The IDE bridge encountered an unexpected internal error.",
-            )
+        except Exception as exc:
+            reply = error_message(request_id, *unexpected_error(exc))
         self._write(reply)
 
 

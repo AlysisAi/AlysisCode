@@ -21,6 +21,14 @@ def test_model_identity_comes_from_client_metadata_not_a_model_or_question_match
     assert model not in request_model_identity(client)
 
 
+def test_model_identity_defers_to_the_surface_on_naming_the_model():
+    # An owl is told not to name the provider, a Work or Code chat may name it: the shared
+    # note neither claims one product's identity nor overrides those instructions.
+    text = request_model_identity(SimpleNamespace(model="model-ä"))
+    assert "Alysis Code" not in text
+    assert "follow your instructions on naming it" in text
+
+
 @pytest.mark.parametrize("model", [None, "", "bad\nidentifier", "x" * 513])
 def test_missing_or_invalid_client_identity_is_not_invented(model):
     assert "unavailable" in request_model_identity(SimpleNamespace(model=model))

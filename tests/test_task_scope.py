@@ -6,11 +6,10 @@ from pathlib import Path
 
 import pytest
 
+from alysis_code import task_scope
 from alysis_code.runtime_artifacts import is_runtime_artifact_path
 from alysis_code.task_scope import (
-    extract_repo_path_hints,
     inspect_workspace_git_diff,
-    is_existing_test_layout_path,
     is_non_material_untracked_path,
     is_untracked_source_path,
     list_untracked_entries,
@@ -38,21 +37,6 @@ def test_normalize_repo_path_entry_rejects_prose_and_accepts_repo_paths() -> Non
     assert normalize_repo_path_entry("docs/") == "docs/**"
     assert normalize_repo_path_entry("Add responsive nav in index.html") is None
     assert normalize_repo_path_entry("/tmp/absolute.txt") is None
-
-
-def test_extract_repo_path_hints_finds_paths_in_task_text() -> None:
-    text = (
-        "Create index.html, styles.css, script.js, and README.md. "
-        "Update scripts/verify_site.sh as needed. Mention e.g. python -m http.server, "
-        "http://localhost:8000/index.html, and grid/flex."
-    )
-    assert extract_repo_path_hints(text) == [
-        "index.html",
-        "styles.css",
-        "script.js",
-        "README.md",
-        "scripts/verify_site.sh",
-    ]
 
 
 def test_scope_path_matches_globstar_direct_child_and_nested_paths() -> None:
@@ -173,15 +157,6 @@ def test_untracked_source_classifier_excludes_prose_and_runtime_output() -> None
     assert is_untracked_source_path("pytest_output.txt") is False
 
 
-def test_existing_test_layout_path_matches_supported_repo_conventions() -> None:
-    assert is_existing_test_layout_path("tests/migrations/test_loader.py") is True
-    assert is_existing_test_layout_path("pkg/testing/cases/data.json") is True
-    assert is_existing_test_layout_path("test_parser.py") is True
-    assert is_existing_test_layout_path("pkg/parser_test.py") is True
-    assert is_existing_test_layout_path("pkg/parser.py") is False
-    assert is_existing_test_layout_path("docs/test_notes.rst") is False
-
-
 def _git_repo_with_readme(tmp_path: Path) -> Path:
     root = tmp_path / "repo"
     root.mkdir()
@@ -284,6 +259,23 @@ def test_a_head_that_cannot_be_read_has_no_base_rather_than_an_empty_one(tmp_pat
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="requires git")
+def test_work_committed_after_an_unread_base_is_not_reported_as_no_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _git_repo_with_readme(tmp_path)
+    with monkeypatch.context() as slow:
+        slow.setattr(task_scope, "ask_git", lambda *_args, **_kwargs: None)
+        base = resolve_workspace_git_base(root)
+    (root / "notes.md").write_text("- one\n", encoding="utf-8")
+    _commit_all(root, "second")
+
+    state = inspect_workspace_git_diff(root, base_ref=base)
+
+    assert not state.available
+    assert not state.empty
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="requires git")
 def test_untracked_entries_are_listed_as_git_groups_them(tmp_path: Path) -> None:
     root = _git_repo_with_readme(tmp_path)  # ignores out/
     (root / ".gitignore").write_text("out/\n*.log\n", encoding="utf-8")
@@ -377,3 +369,12 @@ def test_touched_paths_that_left_no_change_do_not_count(tmp_path: Path) -> None:
         },
     )
     assert state.empty and state.untracked_turn_paths == ()
+
+
+@pytest.mark.parametrize("lockfile", ["bun.lock", "bun.lockb"])
+def test_changing_a_bun_package_may_change_its_lockfile(tmp_path: Path, lockfile: str) -> None:
+    (tmp_path / "package.json").write_text('{"packageManager":"bun@1.4.5"}\n', encoding="utf-8")
+    (tmp_path / lockfile).write_text("", encoding="utf-8")
+    assert task_scope._node_lock_support_patterns_for_path(root=tmp_path, path="package.json") == [
+        lockfile
+    ]

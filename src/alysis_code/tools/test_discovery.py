@@ -1,27 +1,22 @@
 from __future__ import annotations
 
 import json
-import subprocess
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from ..command_text import command_text
-from ..git_safe import build_git_cmd, build_git_process_env
+from ..bounded_capture import ask_git
 from ..repo_scan import scan_workspace
 from ..verification_command_analysis import analyze_verification_command
 from ..workspace_context import resolve_workspace_context
 from ..workspace_provisioning import detect_declared_test_runner
 
-
-class TestDiscoveryError(RuntimeError):
-    pass
-
-
 _PY_EXTENSIONS = {".py"}
 _JS_EXTENSIONS = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}
-_SOURCE_PREFIXES = ("src/", "lib/", "app/", "packages/")
 _MAX_TEST_FILE_SCAN = 600
-_GIT_TIMEOUT_S = 2.0
+CHANGED_FILES_UNKNOWN = (
+    "Git did not say which files changed, so none are included here. "
+    "This does not mean that nothing changed."
+)
 
 
 def test_discover(
@@ -37,8 +32,11 @@ def test_discover(
     root_abs = root.resolve()
     safe_max = max(1, min(int(max_results), 100))
     normalized_paths = _normalized_input_paths(root=root_abs, paths=paths or [])
+    changed_unknown = False
     if changed_only and not normalized_paths:
-        normalized_paths = _git_changed_paths(root_abs)
+        changed_paths = _git_changed_paths(root_abs)
+        changed_unknown = changed_paths is None
+        normalized_paths = changed_paths or []
 
     summary_paths, summary_tests = _paths_from_failure_summary(
         root=root_abs,
@@ -127,6 +125,7 @@ def test_discover(
             "Repository/test hints only. Runner availability is unverified; "
             "this tool does not execute tests."
         ),
+        **({"changed_files_note": CHANGED_FILES_UNKNOWN} if changed_unknown else {}),
     }
 
 
@@ -177,21 +176,15 @@ def _path_from_normalized_pytest_nodeid(nodeid: str) -> str:
     return ""
 
 
-def _git_changed_paths(root: Path) -> list[str]:
-    """Changed files below this folder, named from it and exactly as on disk."""
+def _git_changed_paths(root: Path) -> list[str] | None:
+    """Changed files below this folder, named from it and exactly as on disk.
+
+    None when Git did not say.
+    """
     # A diff can rewrite the index, which runs the project's hooks.
-    try:
-        cp = subprocess.run(
-            build_git_cmd(root, ["diff", "--name-only", "--relative", "-z", "HEAD", "--"]),
-            cwd=root,
-            capture_output=True,
-            env=build_git_process_env(),
-            **command_text(),
-            timeout=_GIT_TIMEOUT_S,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return []
+    cp = ask_git(root, ["diff", "--name-only", "--relative", "-z", "HEAD", "--"], text=True)
+    if cp is None:
+        return None
     if cp.returncode != 0:
         return []
     return _dedupe([path for path in cp.stdout.split("\0") if path])

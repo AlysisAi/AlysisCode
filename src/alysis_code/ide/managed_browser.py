@@ -53,6 +53,7 @@ from pathlib import Path
 from typing import Any, Protocol, TypeAlias
 from urllib.parse import unquote, urlsplit, urlunsplit
 
+from ..atomic_io import replace_file
 from ..branding import canonical_user_data_dir, env_get
 from ..command_text import command_text
 from .browser_egress_proxy import BrowserEgressProxy, BrowserEgressProxyLimits
@@ -138,6 +139,17 @@ _FRAME_URL_CHARS = 512
 # snapshot byte limit. A frame left out (over either limit, or gone while it was read) is counted
 # in omitted_frames.
 _FRAME_SNAPSHOT_SECONDS = 5.0
+# How long after its click a download has to begin, and to complete.
+_DOWNLOAD_START_SECONDS = 25.0
+_DOWNLOAD_SECONDS = 120.0
+# How often the page is looked at meanwhile, for a file it shows instead of downloading.
+_SHOWN_FILE_POLL_SECONDS = 0.5
+_FILE_READ_BYTES = 1024 * 1024
+# What a page is made of; anything else a tab shows is a file by itself (a PDF, a picture).
+_PAGE_TYPES = frozenset({"text/html", "application/xhtml+xml"})
+# How much of a read's time another site's frame has to answer, so that one that never does
+# leaves the rest of the page time to be read.
+_FRAME_ANSWER_SHARE = 0.5
 # The DOM snapshot the page and each frame are captured with: structure, text and form values.
 _DOM_SNAPSHOT_PARAMS: Mapping[str, Any] = {
     "computedStyles": (),
@@ -194,7 +206,7 @@ _READ_FUNCTION = """function() {
         return {...found, kind: this.type, value: this.value,
             checked: this.indeterminate ? 'mixed' : this.checked};
     if (this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement)
-        return {...found, kind: 'field', value: this.value};
+        return {...found, kind: 'field', type: this.type, value: this.value};
     if (this instanceof HTMLSelectElement)
         return {...found, kind: 'select', value: this.value,
             selected: Array.from(this.selectedOptions, option => option.text)};
@@ -206,6 +218,37 @@ _READ_FUNCTION = """function() {
     }
     if (this.isContentEditable) return {...found, kind: 'editable', value: this.innerText};
     return {...found, kind: 'text', value: this.innerText};
+}"""
+# Native fields whose value is picked from a control the browser draws (a calendar, a clock, a
+# slider, a palette) rather than typed: HTML gives each one a written form, the same in every
+# language, and a keyboard cannot enter it as text. The value is set as the control sets it, run
+# in an isolated world. One the field does not hold as asked is undone before the page hears of it.
+_PICKED_FIELDS = {
+    "date": "a date written like 2026-03-15",
+    "time": "a time written like 14:30",
+    "datetime-local": "a date and time written like 2026-03-15T14:30",
+    "month": "a month written like 2026-03",
+    "week": "a week written like 2026-W11",
+    "color": "a colour written like #1a2b3c",
+    "range": "a number within the slider's limits and steps",
+}
+_FOCUS_WITHIN_FUNCTION = """function() {
+    return this instanceof HTMLInputElement && this.isConnected &&
+        this.getRootNode().activeElement === this && this.ownerDocument.hasFocus();
+}"""
+_SET_PICKED_FUNCTION = """function(text) {
+    if (!this.isConnected) return {changed: false, held: false, open: false};
+    if (this.readOnly || this.matches(':disabled')) return {changed: false, held: false, open: false};
+    const before = this.value, wanted = text.trim();
+    this.value = wanted;
+    const held = this.type === 'range' ? wanted !== '' && Number(this.value) === Number(wanted) :
+        this.type === 'color' ? this.value.toLowerCase() === wanted.toLowerCase() :
+        (this.value === '') === (wanted === '');
+    if (!held) this.value = before;
+    if (!held || this.value === before) return {changed: false, held: held, open: true};
+    this.dispatchEvent(new Event('input', {bubbles: true, composed: true}));
+    this.dispatchEvent(new Event('change', {bubbles: true}));
+    return {changed: true, held: true, open: true};
 }"""
 # Notes whether a native (HTML) drag starts from the element's page; read by _DRAG_STARTED_FUNCTION.
 _DRAG_WATCH_FUNCTION = """function() {
@@ -320,6 +363,7 @@ __all__ = [
     "BrowserDependencyError",
     "BrowserDialogOpenError",
     "BrowserExecutable",
+    "BrowserFieldValueError",
     "BrowserInputUnconfirmedError",
     "BrowserLaunchError",
     "BrowserLaunchSpec",
@@ -418,6 +462,10 @@ class BrowserDownloadRequiredError(BrowserError):
     """Chromium identified a download rather than a navigable document."""
 
 
+class BrowserNoDownloadError(BrowserError):
+    """The click was sent, and no file came of it: the page shows something else, or nothing."""
+
+
 class BrowserPageUnreachableError(BrowserError):
     """The address answered with a network error page; the browser and its guard are intact.
 
@@ -444,6 +492,10 @@ class BrowserCancelledError(BrowserError):
 
 class BrowserLimitError(BrowserError):
     pass
+
+
+class BrowserDownloadTooLargeError(BrowserLimitError):
+    """The file is larger than what may be saved. Nothing was saved."""
 
 
 class BrowserOwnershipError(BrowserError):
@@ -492,6 +544,17 @@ class BrowserInputUnconfirmedError(BrowserControlError):
     """Input was sent once, but the page does not show the requested result."""
 
 
+class BrowserFieldValueError(BrowserValidationError):
+    """A native date, time, colour or slider field cannot hold the text given. It keeps what it
+    had; ``field_type`` is the field's HTML type, which says the form it takes."""
+
+    def __init__(self, field_type: str | None = None) -> None:
+        known = isinstance(field_type, str) and field_type in _PICKED_FIELDS
+        self.field_type = field_type if known else None
+        form = _PICKED_FIELDS[field_type] if known else "another form of value"
+        super().__init__(f"This field takes {form}, whatever the page shows or its language.")
+
+
 class BrowserWaitTimeoutError(BrowserTimeoutError):
     """The page did not reach the awaited state in time. Nothing was changed."""
 
@@ -528,6 +591,11 @@ class BrowserDialogOpenError(BrowserControlError):
 
 class BrowserPageUnavailableError(BrowserControlError):
     """An observed page disappeared; any in-flight input may have been sent."""
+
+
+class BrowserPageCrashedError(BrowserPageUnavailableError):
+    """The page's own process ended (often out of memory). The tab stays, and shows a page again
+    once an address is opened in it; the browser and its other pages are fine."""
 
 
 @dataclass
@@ -581,7 +649,8 @@ class CdpTransport(Protocol):
 
     Implementations must also cap every inbound WebSocket frame and decoded
     command/event payload at 8 MiB, reject duplicate/unknown response ids, and
-    interrupt pending calls on cancellation or timeout.  The service applies
+    interrupt pending calls on cancellation or timeout (one page's silence fails that call
+    alone; only a browser that no longer answers ends the connection).  The service applies
     tighter output-specific limits after that transport boundary.
     """
 
@@ -1804,7 +1873,16 @@ class ManagedBrowserService:
             if len(pages) == 1:
                 return {"closed": False, "reason": "last_page_retained"}
             child = handles[page_id]
-            session.transport.call("Page.enable", session_id=child, timeout=timeout, cancel=cancel)
+            try:
+                session.transport.call(
+                    "Page.enable", session_id=child, timeout=timeout, cancel=cancel
+                )
+            except BrowserPageCrashedError:
+                pass  # nothing left in it to ask about leaving
+            except BrowserTimeoutError:
+                # A page whose script never ends cannot say anything; it can still be closed.
+                if not session.transport.healthy:
+                    raise
             with session.control_lock:
                 _check_cancel(cancel)
                 _require_generation(session, expected_generation)
@@ -1979,7 +2057,7 @@ class ManagedBrowserService:
                         "Page.getFrameTree",
                         {},
                         session_id=child,
-                        timeout=call_timeout,
+                        timeout=min(call_timeout, max(0.1, deadline - time.monotonic())),
                         cancel=cancel,
                     )
                 )[0]
@@ -1987,11 +2065,14 @@ class ManagedBrowserService:
                     "DOMSnapshot.captureSnapshot",
                     _DOM_SNAPSHOT_PARAMS,
                     session_id=child,
-                    timeout=call_timeout,
+                    timeout=min(call_timeout, max(0.1, deadline - time.monotonic())),
                     cancel=cancel,
                 )
             except BrowserError as exc:
-                if not _frame_gone(exc):
+                # A frame that does not answer (its script never ends) is left out like one that
+                # went away: the page around it can be read all the same.
+                silent = isinstance(exc, BrowserTimeoutError) and session.transport.healthy
+                if not silent and not _frame_gone(exc):
                     raise
                 omitted += 1
                 continue
@@ -2043,10 +2124,28 @@ class ManagedBrowserService:
         page = session.cdp_session_id
         limit = self._config.max_snapshot_bytes
 
+        silent: set[str] = set()  # frames' processes that did not answer
+
         def call(method: str, params: Mapping[str, Any], cdp_session: str) -> Mapping[str, Any]:
-            return session.transport.call(
-                method, params, session_id=cdp_session, timeout=call_timeout, cancel=cancel
-            )
+            if cdp_session in silent:
+                raise _frame_silent()
+            try:
+                return session.transport.call(
+                    method,
+                    params,
+                    session_id=cdp_session,
+                    timeout=call_timeout
+                    if cdp_session == page
+                    else call_timeout * _FRAME_ANSWER_SHARE,
+                    cancel=cancel,
+                )
+            except BrowserTimeoutError:
+                if cdp_session == page or not session.transport.healthy:
+                    raise
+                # A frame whose script never ends: described as unavailable, like one that
+                # went away, and the page around it is read all the same.
+                silent.add(cdp_session)
+                raise _frame_silent() from None
 
         def describe(frame: Mapping[str, Any]) -> dict[str, Any]:
             return {
@@ -3311,6 +3410,7 @@ class ManagedBrowserService:
                 frame_tree = act.call("Page.getFrameTree", {}, session=element.session)
                 frame_id = element.frame_id or frame_tree["frameTree"]["frame"]["id"]
                 transport.drain_browser_events(max_events=2000, timeout=0.05, cancel=cancel)
+                before = self._documents(session, call_timeout, cancel)
                 directory = _assert_owned_session_dir(
                     self._artifacts_root, session.artifact_dir, session.session_id
                 )
@@ -3331,10 +3431,28 @@ class ManagedBrowserService:
                         )
                         self._click(act, element, verify=expected_backend_node_id is not None)
                         clicked = True
-                        deadline = time.monotonic() + max(call_timeout, 120)
+                        started = time.monotonic()
+                        look_at = started + _SHOWN_FILE_POLL_SECONDS
                         while completed is None:
                             _check_cancel(cancel)
-                            if time.monotonic() >= deadline:
+                            now = time.monotonic()
+                            if not pending and now >= look_at:
+                                look_at = now + _SHOWN_FILE_POLL_SECONDS
+                                shown = self._shown_file(session, before, call_timeout, cancel)
+                                if shown is not None:
+                                    completed = "shown"
+                                    self._save_shown_file(
+                                        session,
+                                        *shown,
+                                        Path(temporary) / completed,
+                                        max_bytes=max_bytes,
+                                        timeout=call_timeout,
+                                        cancel=cancel,
+                                    )
+                                    break
+                            if not pending and now - started >= _DOWNLOAD_START_SECONDS:
+                                raise BrowserNoDownloadError("The click started no download.")
+                            if now - started >= max(call_timeout, _DOWNLOAD_SECONDS):
                                 raise BrowserTimeoutError(
                                     "Download did not complete. The click was sent once; inspect before retrying."
                                 )
@@ -3354,7 +3472,17 @@ class ManagedBrowserService:
                                     ):
                                         raise BrowserSecurityError("Invalid download identity.")
                                     pending.add(guid)
-                                    if params.get("frameId") != frame_id or len(pending) != 1:
+                                    begun_in = params.get("frameId")
+                                    if len(pending) != 1 or (
+                                        # The page's own, or a frame or tab it opened for it;
+                                        # never what another tab was doing at the time.
+                                        begun_in != frame_id
+                                        and (
+                                            not isinstance(begun_in, str)
+                                            or not begun_in
+                                            or begun_in in before["elsewhere"]
+                                        )
+                                    ):
                                         raise BrowserSecurityError(
                                             "Download did not match one file from the observed page."
                                         )
@@ -3368,7 +3496,7 @@ class ManagedBrowserService:
                                         params.get("receivedBytes", 0) > max_bytes
                                         or params.get("totalBytes", 0) > max_bytes
                                     ):
-                                        raise BrowserLimitError(
+                                        raise BrowserDownloadTooLargeError(
                                             "Download exceeds its byte allowance."
                                         )
                                     if params.get("state") == "canceled":
@@ -3439,6 +3567,125 @@ class ManagedBrowserService:
                             {"behavior": "deny", "eventsEnabled": False},
                             timeout=call_timeout,
                         )
+
+    def _documents(self, session: _BrowserSession, timeout: float, cancel: CancelCheck):
+        """What each tab shows now: its document, and the frames of the tabs other than the
+        active one (what they do is not the active page's)."""
+        root = session.root_cdp_session_id
+        tabs = {
+            root: session.root_target_id,
+            **{
+                child: target
+                for target, child in session.transport.guarded_page_sessions(
+                    session_id=root
+                ).items()
+            },
+        }
+        loaders: dict[str, str] = {}
+        elsewhere: set[str] = set()
+        for tab in tabs:
+            try:
+                frames = session.transport.call(
+                    "Page.getFrameTree", {}, session_id=tab, timeout=timeout, cancel=cancel
+                ).get("frameTree")
+            except (BrowserPageUnavailableError, BrowserTimeoutError):
+                if not session.transport.healthy:
+                    raise
+                continue
+            waiting = [frames]
+            while waiting and len(elsewhere) < _MAX_FRAMES * 8:
+                tree = waiting.pop()
+                frame = tree.get("frame") if isinstance(tree, Mapping) else None
+                if not isinstance(frame, Mapping):
+                    continue
+                if tree is frames:
+                    loaders[tab] = str(frame.get("loaderId"))
+                if tab != session.cdp_session_id:
+                    elsewhere.add(str(frame.get("id")))
+                waiting.extend(tree.get("childFrames") or ())
+        return {"loaders": loaders, "elsewhere": elsewhere}
+
+    def _shown_file(self, session, before, timeout, cancel) -> tuple[str, Mapping[str, Any]] | None:
+        """The file a click opened in its tab, or in a new one, instead of downloading it: many
+        links to a PDF or a picture do. None while there is none; a click that ended on the
+        browser's own error page started nothing."""
+        root = session.root_cdp_session_id
+        tabs = {root, *session.transport.guarded_page_sessions(session_id=root).values()}
+        for tab in tabs:
+            if tab in before["loaders"] and tab != session.cdp_session_id:
+                continue  # it was there before the click
+            try:
+                tree = session.transport.call(
+                    "Page.getFrameTree", {}, session_id=tab, timeout=timeout, cancel=cancel
+                ).get("frameTree")
+            except BrowserError as exc:
+                if not _frame_gone(exc):
+                    raise
+                continue  # a new tab that closed again, as one opened for a download does
+            frame = tree.get("frame") if isinstance(tree, Mapping) else None
+            if not isinstance(frame, Mapping) or frame.get("loaderId") == before["loaders"].get(
+                tab
+            ):
+                continue
+            if frame.get("unreachableUrl"):
+                raise BrowserNoDownloadError("The website did not give the file.")
+            kind, url = frame.get("mimeType"), frame.get("url")
+            if (
+                isinstance(kind, str)
+                and kind
+                and kind.lower() not in _PAGE_TYPES
+                and isinstance(url, str)
+                and url.startswith(("https://", "http://"))
+            ):
+                return tab, frame
+        return None
+
+    def _save_shown_file(
+        self, session, tab, frame, target: Path, *, max_bytes: int, timeout: float, cancel
+    ) -> None:
+        """Save the file ``tab`` shows, as the browser loads it again for that same document:
+        with its sign-ins, through the same network guard."""
+
+        def call(method, params):
+            return session.transport.call(
+                method, params, session_id=tab, timeout=timeout, cancel=cancel
+            )
+
+        loaded = call(
+            "Network.loadNetworkResource",
+            {
+                "frameId": frame["id"],
+                "url": frame["url"],
+                "options": {"disableCache": False, "includeCredentials": True},
+            },
+        ).get("resource")
+        status = loaded.get("httpStatusCode") if isinstance(loaded, Mapping) else None
+        stream = loaded.get("stream") if isinstance(loaded, Mapping) else None
+        if not isinstance(stream, str) or type(status) is not int or not 200 <= status < 300:
+            raise BrowserNoDownloadError("The website did not give the file again.")
+        try:
+            received = 0
+            with target.open("xb") as output:
+                while True:
+                    _check_cancel(cancel)
+                    part = call("IO.read", {"handle": stream, "size": _FILE_READ_BYTES})
+                    data = part.get("data")
+                    if not isinstance(data, str):
+                        raise BrowserSecurityError("Browser file data was invalid.")
+                    data = (
+                        base64.b64decode(data, validate=True)
+                        if part.get("base64Encoded")
+                        else data.encode("utf-8")
+                    )
+                    received += len(data)
+                    if received > max_bytes:
+                        raise BrowserDownloadTooLargeError("Download exceeds its byte allowance.")
+                    output.write(data)
+                    if part.get("eof"):
+                        break
+        finally:
+            with suppress(BrowserError):
+                call("IO.close", {"handle": stream})
 
     def upload_file(
         self,
@@ -3601,8 +3848,19 @@ class ManagedBrowserService:
             ):
                 element = self._locate(act, *target)
                 self._focus(act, element)
+                state = self._read(act, element) if replace else {}
+                if state.get("type") in _PICKED_FIELDS:
+                    self._set_picked(act, element, state["type"], text, entered)
+                    return {
+                        "session_id": session.session_id,
+                        "command_generation": generation,
+                        "typed": True,
+                        "character_count": len(text),
+                        "value_matches": True,
+                        **act.report(),
+                    }
                 if replace:
-                    self._clear_entry(act, element, entered)
+                    self._clear_entry(act, element, state, entered)
                 self._assert_focused(act, element)
                 act.call("Input.insertText", {"text": text})
                 entered.sent = True
@@ -3674,18 +3932,23 @@ class ManagedBrowserService:
             ):
                 element = self._locate(act, *target)
                 self._focus(act, element)
-                self._clear_entry(act, element, entered)
-                if str(self._read(act, element).get("value") or "").strip("\n"):
-                    raise BrowserInputUnconfirmedError(
-                        "The field kept its text after it was cleared, so nothing was typed. "
-                        "Observe the field before retrying."
-                    )
-                self._assert_focused(act, element)
-                if text:
-                    act.call("Input.insertText", {"text": text})
-                    entered.sent = True
-                value = self._read(act, element).get("value")
-                matches = isinstance(value, str) and _entry_form(value) == _entry_form(text)
+                state = self._read(act, element)
+                if state.get("type") in _PICKED_FIELDS:
+                    self._set_picked(act, element, state["type"], text, entered)
+                    matches = True
+                else:
+                    self._clear_entry(act, element, state, entered)
+                    if str(self._read(act, element).get("value") or "").strip("\n"):
+                        raise BrowserInputUnconfirmedError(
+                            "The field kept its text after it was cleared, so nothing was typed. "
+                            "Observe the field before retrying."
+                        )
+                    self._assert_focused(act, element)
+                    if text:
+                        act.call("Input.insertText", {"text": text})
+                        entered.sent = True
+                    value = self._read(act, element).get("value")
+                    matches = isinstance(value, str) and _entry_form(value) == _entry_form(text)
                 # A field that refused or changed the text is never sent.
                 submitted = submit and matches
                 if submitted:
@@ -4394,10 +4657,28 @@ class ManagedBrowserService:
         act.call("DOM.focus", element.ref, session=element.session)
         self._assert_focused(act, element)
 
-    def _clear_entry(self, act: _Actions, element: _Element, entered: _Entry) -> None:
+    def _set_picked(
+        self, act: _Actions, element: _Element, field_type: str, text: str, entered: _Entry
+    ) -> None:
+        """Set a field that is picked rather than typed (_PICKED_FIELDS)."""
+        outcome = act.run(element, _SET_PICKED_FUNCTION, arguments=(text,))
+        if not isinstance(outcome, Mapping):
+            raise BrowserSecurityError("Browser script response was invalid.")
+        if outcome.get("changed") is True:
+            entered.sent = True
+        if outcome.get("open") is not True:
+            raise BrowserInputUnconfirmedError(
+                "The field cannot be changed (read-only or disabled), so nothing was entered."
+            )
+        if outcome.get("held") is not True:
+            raise BrowserFieldValueError(field_type)
+
+    def _clear_entry(
+        self, act: _Actions, element: _Element, state: Mapping[str, Any], entered: _Entry
+    ) -> None:
         """Clear a field before an entry: once it holds text, clearing it changes the page, so
         the entry counts as sent from there (a failure after it never says nothing was sent)."""
-        if str(self._read(act, element).get("value") or "").strip("\n"):
+        if str(state.get("value") or "").strip("\n"):
             entered.sent = True
         self._clear(act, element)
 
@@ -4486,14 +4767,22 @@ class ManagedBrowserService:
             {**element.ref, "fetchRelatives": False},
             session=element.session,
         )
-        return any(
+        if any(
             item.get("backendDOMNodeId") == element.backend_node_id
             and any(
                 p.get("name") == "focused" and p.get("value", {}).get("value") is True
                 for p in item.get("properties", [])
             )
             for item in tree.get("nodes", [])
-        )
+        ):
+            return True
+        # A native field drawn in parts (the day, month and year of a date) reports the part
+        # that holds the focus, not itself. Read in the isolated world, like every field check.
+        # An answer that is no answer says nothing holds it.
+        try:
+            return act.run(element, _FOCUS_WITHIN_FUNCTION) is True
+        except BrowserSecurityError:
+            return False
 
     def _assert_focused(self, act: _Actions, element: _Element) -> None:
         if not self._has_focus(act, element):
@@ -5212,9 +5501,19 @@ class _Actions:
             self._worlds[key] = _required_cdp_int(made, "executionContextId")
         return self._worlds[key]
 
-    def run(self, element: _Element, function: str, *, by_value: bool = True) -> Any:
-        """Run a fixed function on the element in its frame's isolated world."""
-        return self.call_on(element, self.isolated_object(element), function, by_value=by_value)
+    def run(
+        self,
+        element: _Element,
+        function: str,
+        *,
+        arguments: Sequence[Any] = (),
+        by_value: bool = True,
+    ) -> Any:
+        """Run a fixed function on the element in its frame's isolated world; ``arguments`` are
+        plain values it gets as data."""
+        return self.call_on(
+            element, self.isolated_object(element), function, arguments=arguments, by_value=by_value
+        )
 
     def isolated_object(self, element: _Element) -> str:
         """The element as an object of its frame's isolated world, released with the operation."""
@@ -5247,11 +5546,22 @@ class _Actions:
         return _script_value(result, by_value=False)
 
     def call_on(
-        self, element: _Element, object_id: str, function: str, *, by_value: bool = True
+        self,
+        element: _Element,
+        object_id: str,
+        function: str,
+        *,
+        arguments: Sequence[Any] = (),
+        by_value: bool = True,
     ) -> Any:
         result = self.call(
             "Runtime.callFunctionOn",
-            {"objectId": object_id, "functionDeclaration": function, "returnByValue": by_value},
+            {
+                "objectId": object_id,
+                "functionDeclaration": function,
+                "returnByValue": by_value,
+                **({"arguments": [{"value": value} for value in arguments]} if arguments else {}),
+            },
             session=element.session,
         )
         return _script_value(result, by_value=by_value)
@@ -6106,7 +6416,7 @@ def _write_owned_marker(path: Path, marker: _OwnershipMarker, *, replace: bool =
     temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
     try:
         _write_private_file(temporary, payload)
-        os.replace(temporary, path)
+        replace_file(temporary, path)
     finally:
         with suppress(OSError):
             temporary.unlink()
@@ -6881,6 +7191,10 @@ def _frame_gone(exc: BrowserError) -> bool:
     if isinstance(exc, BrowserPageUnavailableError):
         return True
     return not isinstance(exc, BrowserDialogOpenError) and type(getattr(exc, "code", None)) is int
+
+
+def _frame_silent() -> BrowserPageUnavailableError:
+    return BrowserPageUnavailableError("This frame did not answer in time.")
 
 
 def _framed_accessibility(nodes: Any, frame_id: str, prefix: str | None) -> list[dict[str, Any]]:

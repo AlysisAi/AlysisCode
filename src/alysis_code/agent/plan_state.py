@@ -28,6 +28,8 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any
 
+from ..taken_out_files import without_files_taken_out
+
 
 class PlanStatus(StrEnum):
     PENDING = "pending"
@@ -245,7 +247,7 @@ def restore_plan_from_events(events: Iterable[Any]) -> PlanState | None:
     The walk is linear in the log and does not depend on which messages a resume replays.
     """
     plan: PlanState | None = None
-    for event in events:
+    for event in without_files_taken_out(events):
         if not isinstance(event, Mapping):
             continue
         event_type = event.get("type")

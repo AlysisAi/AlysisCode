@@ -7,6 +7,7 @@ import os
 import tomllib
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
 from hatchling.builders.sdist import SdistBuilder
@@ -16,11 +17,11 @@ from alysis_code.wheel_platforms import (
     WHEEL_PLATFORM_ENVIRONMENT,
     WINDOWS_ONLY_ASSET_DIRECTORIES,
     WINDOWS_WHEEL_TAG,
-    windows_asset_member,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / "src/alysis_code/assets"
+ONE_FILE_MODULES = {"alysis_code/one_file_modules.bin", "alysis_code/one_file_engine.bin"}
 
 
 def _hook_module():
@@ -68,8 +69,11 @@ def test_default_and_windows_wheels_carry_every_windows_file(
     build_data = _initialize(WheelBuilder, tmp_path)
 
     forced = build_data["force_include"]
-    assert set(forced.values()) == _windows_files()
-    assert all(Path(source).is_file() for source in forced)
+    assert set(forced.values()) == _windows_files() | ONE_FILE_MODULES
+    # The files with modules are temporary ones of the build hook, gone with it.
+    assert all(
+        Path(source).is_file() for source in forced if forced[source] not in ONE_FILE_MODULES
+    )
     if platform == "windows":
         assert build_data["tag"] == WINDOWS_WHEEL_TAG
         assert build_data["pure_python"] is False
@@ -84,8 +88,7 @@ def test_portable_wheel_carries_no_windows_file(
     monkeypatch.delenv("ALYSIS_LOCAL_CANDIDATE", raising=False)
     build_data = _initialize(WheelBuilder, tmp_path)
 
-    forced = build_data.get("force_include", {}).values()
-    assert not any(windows_asset_member(path) for path in forced)
+    assert set(build_data["force_include"].values()) == ONE_FILE_MODULES
     assert "tag" not in build_data
 
 
@@ -175,3 +178,21 @@ def test_asset_files_refuse_links(tmp_path: Path) -> None:
     (assets / "git-sign/link.exe").symlink_to(assets / "git-sign/alysis-git-ssh-sign.exe")
     with pytest.raises(ValueError, match="cannot contain links"):
         _hook_module().windows_asset_files(tmp_path, WINDOWS_ONLY_ASSET_DIRECTORIES, bundle)
+
+
+def test_a_built_wheel_brings_the_file_workers_modules_for_this_python(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from alysis_code import one_file_modules
+
+    monkeypatch.setenv(WHEEL_PLATFORM_ENVIRONMENT, "portable")
+    monkeypatch.delenv("ALYSIS_LOCAL_CANDIDATE", raising=False)
+    wheel = next(WheelBuilder(str(ROOT)).build(directory=str(tmp_path), versions=["standard"]))
+    with ZipFile(wheel) as archive:
+        archive.extractall(tmp_path / "installed")
+        record = next(name for name in archive.namelist() if name.endswith(".dist-info/RECORD"))
+        recorded = archive.read(record).decode()
+        assert all(f"{name},sha256=" in recorded for name in ONE_FILE_MODULES)
+    assert one_file_modules.loader_code(tmp_path / "installed/alysis_code")
+    # Nothing of it stays in the source.
+    assert not any((ROOT / "src" / name).exists() for name in ONE_FILE_MODULES)

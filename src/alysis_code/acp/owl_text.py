@@ -16,7 +16,7 @@ from ..bots.owl_system import ROUTINE_QUIET, section_header
 from ..bots.reply_style import owl_reply_body
 from ..ide.protocol import redact_secrets
 from ..owls_failures import diagnostic_record, says_more
-from ..private_text import holds_private_text
+from ..private_text import holds_private_text, without_private_text
 
 # Reserved channel delimiters, including unclosed reasoning on Stop. A tool
 # name, field name, Markdown heading or data format has no such meaning.
@@ -114,23 +114,41 @@ def _contains_prompt_section(text: str, *, owl_name: str = "") -> bool:
     return False
 
 
+def _held_back(text: str, private_values: set[str], *, owl_name: str = "") -> str | None:
+    """What keeps ``text`` from the person, said to the owl that wrote it, or None."""
+    inspected = _inspection_text(text)
+    plain = normalized(inspected)
+    # A report can quote the marker. Only a standalone value belongs to the protocol.
+    if plain.strip() == ROUTINE_QUIET.casefold():
+        return "only an internal marker"
+    if holds_private_text(inspected):
+        return "a password, a key or another secret"
+    if _nothing_but_records(text):
+        return "nothing but lines of an error report or a log"
+    if frame := _CONTROL_FRAME.search(inspected):
+        return f"the internal marker {frame[0].strip()}"
+    if _contains_prompt_section(inspected, owl_name=owl_name):
+        return "your own instructions"
+    for value in sorted(private_values):
+        if _has_reference(plain, value):
+            return f"the internal name {value}"
+    return None
+
+
 def screened_body(text: str, private_values: set[str], *, owl_name: str = "") -> str:
     """Keep authored formatting, including paragraph breaks between streamed chunks."""
     text = owl_reply_body(text)
-    inspected = _inspection_text(text)
-    plain = normalized(inspected)
-    if (
-        # A report can quote the marker. Only a standalone value belongs to the protocol.
-        plain.strip() == ROUTINE_QUIET.casefold()
-        or holds_private_text(inspected)
-        or _nothing_but_records(text)
-        or _CONTROL_FRAME.search(inspected)
-        or _contains_prompt_section(inspected, owl_name=owl_name)
-    ):
+    return "" if _held_back(text, private_values, owl_name=owl_name) is not None else text
+
+
+def held_back(text: str, private_values: set[str], *, chat: bool) -> str | None:
+    """What keeps this whole answer from the person, or None. Empty: it says nothing but a value."""
+    # A secret is hidden in place, so it doesn't keep the rest from the person.
+    if not (text := without_private_text(owl_reply_body(text)).strip()):
+        return None
+    if chat and not chat_answer(text):
         return ""
-    if any(_has_reference(plain, value) for value in private_values):
-        return ""
-    return text
+    return _held_back(text, private_values)
 
 
 _CHAT_RECORD = re.compile(
@@ -179,6 +197,7 @@ def chat_note(text: str) -> str:
     if (
         len(text) > 180
         or not chat_answer(text)
+        or _CHAT_INTERNAL.search(_inspection_text(text))
         or _CHAT_INTERNAL.search(normalized(text))
         or _NOTE_CONTROL.search(normalized(text))
         or _NOTE_CONTROL.search(text)

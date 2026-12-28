@@ -332,10 +332,6 @@ class OwlOutcomes:
         self._unseen_steps: dict[str, UnconfirmedStep] = {}
 
     @property
-    def unsent_entry(self) -> bool:
-        return bool(self.unsent)
-
-    @property
     def refused(self) -> int:
         return len(self.refused_steps)
 

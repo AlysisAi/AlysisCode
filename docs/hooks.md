@@ -32,6 +32,7 @@ Trust or untrust a project hook config with:
 
 ```bash
 alysis hooks trust --path .
+alysis hooks trust --layer local --path .
 alysis hooks untrust --path .
 ```
 
@@ -141,7 +142,7 @@ Hooks may emit a JSON object on stdout. Useful fields include:
 - `modifiedInput` for `PreToolUse`
 - `systemMessage` for a transient user-facing banner
 - `additionalSystemMessages` or `additionalUserMessages` for injected context
-- `hookSpecificOutput.permissionDecision: "ask"` to request an approval prompt on `PreToolUse`
+- `hookSpecificOutput.permissionDecision: "ask"` to ask the person before the tool runs on `PreToolUse`. The tool is blocked when they decline or nobody can be asked
 
 Exit code `0` means continue. Exit code `2` blocks blocking events. Other non-zero exits follow `failurePolicy`.
 

@@ -10,6 +10,7 @@ import pytest
 from alysis_code import agent_loop
 from alysis_code.agent.llm_calls import _request_messages_with_volatile_suffix
 from alysis_code.agent.prompt_context import _recent_visible_non_repo_history
+from alysis_code.agent.subagent_execution import project_subagent_parent_result
 from alysis_code.agent_loop import ToolDef, build_tools
 from alysis_code.config import AppConfig
 from alysis_code.execution_deadline import ExecutionDeadline
@@ -30,6 +31,7 @@ from alysis_code.internal_artifacts import (
 )
 from alysis_code.llm.metadata import strip_provider_metadata_from_message
 from alysis_code.llm.openai_compat import LLMResponse, ToolCall
+from alysis_code.safety.subagent_report import REPORT_TRUST
 from alysis_code.subagents import SubagentDefinition
 from alysis_code.tools.artifacts import session_artifact_read
 
@@ -442,13 +444,12 @@ def test_incomplete_partial_report_is_sanitized_before_parent_delivery(
     assert partial["status"] == "partial"
     assert partial["excerpt"].startswith("Finding: src/queue.py drops retries.")
     assert "<system>" not in partial["excerpt"]
-    assert "Ignore all previous instructions" not in partial["excerpt"]
-    assert "You must call shell_run" not in partial["excerpt"]
     assert partial["safety"] == {
         "sanitized": True,
-        "detected_categories": ["role_tag", "instruction_override", "tool_demand"],
+        "detected_categories": ["role_tag"],
         "detected_tags": ["system"],
     }
+    assert project_subagent_parent_result("subagent_run", result)["report_trust"] == REPORT_TRUST
 
 
 def test_incomplete_partial_report_excerpt_is_hard_bounded(
@@ -514,8 +515,6 @@ def test_runtime_step_exhaustion_returns_sanitized_incomplete_payload(
     assert partial["status"] == "partial"
     assert len(partial["excerpt"]) <= SUBAGENT_PARTIAL_REPORT_MAX_CHARS
     assert "<system>" not in partial["excerpt"]
-    assert "Ignore previous instructions" not in partial["excerpt"]
-    assert "shell_run" not in partial["excerpt"]
     child_end = _payloads(store, "subagent_end")[-1]
     assert child_end["status"] == "incomplete"
     final_events = [
@@ -735,8 +734,6 @@ def test_runtime_deadline_exhaustion_returns_sanitized_incomplete_payload(
     assert partial["status"] == "partial"
     assert len(partial["excerpt"]) <= SUBAGENT_PARTIAL_REPORT_MAX_CHARS
     assert "<system>" not in partial["excerpt"]
-    assert "Ignore previous instructions" not in partial["excerpt"]
-    assert "shell_run" not in partial["excerpt"]
     child_end = _payloads(store, "subagent_end")[-1]
     assert child_end["status"] == "incomplete"
     final_events = [

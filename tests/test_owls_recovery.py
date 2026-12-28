@@ -53,7 +53,7 @@ def rejected(status, *, delay=None, code=None):
         (rejected(429), "plan", "retry", "busy"),
         (rejected(503), "account", "retry", "responding"),
         (ConnectionRefusedError(RAW), "key", "retry", "network"),
-        (ConnectionResetError(RAW), "key", "retry", "time"),
+        (ConnectionResetError(RAW), "key", "retry", "network"),
         (httpx.ReadTimeout(RAW), "plan", "retry", "time"),
         (RuntimeError(RAW), "key", "retry", "finish"),
     ],
@@ -592,3 +592,52 @@ def test_owl_retries_require_structured_evidence(text, status, code, attempts, p
         else:
             run_read(fail, clock)
     assert len(calls) == attempts
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.ConnectError("[Errno -3] Temporary failure in name resolution"),
+        httpx.ConnectTimeout("timed out"),
+    ],
+)
+@pytest.mark.parametrize("dropped", [False, True])
+def test_an_owl_waits_for_a_connection_that_comes_back(error, dropped):
+    """A laptop that wakes or changes network is back within seconds; the turn goes on."""
+    calls = []
+    clock = Clock()
+
+    def call():
+        calls.append(True)
+        if dropped and len(calls) == 1:
+            raise httpx.ReadError("[Errno 104] Connection reset by peer")
+        if len(calls) <= 6:
+            raise error
+        return "Έγινε."
+
+    with owl_provider_retry_scope(True):
+        assert (
+            run_provider_limited_call(
+                call=call, operation="chat", provider_key=None, sleep_fn=clock.wait
+            )
+            == "Έγινε."
+        )
+    assert len(clock.waits) == 6
+    assert 8 < sum(clock.waits) < 20
+
+
+def test_an_owl_does_not_wait_longer_for_a_busy_provider():
+    from alysis_code.llm.error_metadata import apply_provider_error_metadata
+    from alysis_code.llm.types import LLMError
+
+    calls = []
+
+    def call():
+        calls.append(True)
+        raise apply_provider_error_metadata(LLMError("busy"), status=503, detail={})
+
+    with owl_provider_retry_scope(True), pytest.raises(LLMError):
+        run_provider_limited_call(
+            call=call, operation="chat", provider_key=None, sleep_fn=Clock().wait
+        )
+    assert len(calls) == 3

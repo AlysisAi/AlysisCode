@@ -17,6 +17,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from ipaddress import ip_address
 from typing import Any
 
 import httpcore
@@ -25,6 +26,37 @@ import httpx
 from ..cancellation import CooperativeCancellationError
 
 _LEGACY_TOKEN_OBSERVATION_SECONDS = 0.05
+# A socket wait looks around every 0.05 s. When this much time went by between two looks, the
+# computer slept: the connection is most likely gone, and nobody will say so.
+_SLEPT_SECONDS = 20.0
+_WAIT_AFTER_SLEEP_SECONDS = 5.0
+
+
+def _keepalive_options() -> list[tuple[int, int, int]]:
+    """Ask the system to notice when the other end of a silent connection is gone.
+
+    A model may work for minutes without sending a byte. Without this, a network that went away
+    in the meantime looks the same until the wait for the answer is over.
+    """
+    options = [(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)]
+    # macOS names the first one differently. A system without one keeps its own time.
+    for names, value in (
+        (("TCP_KEEPIDLE", "TCP_KEEPALIVE"), 30),
+        (("TCP_KEEPINTVL",), 10),
+        (("TCP_KEEPCNT",), 4),
+    ):
+        option = next((getattr(socket, name) for name in names if hasattr(socket, name)), None)
+        if option is not None:
+            options.append((socket.IPPROTO_TCP, option, value))
+    return options
+
+
+def _leaves_computer(raw: socket.socket) -> bool:
+    """Whether the other end is on another computer, so a sleep cuts the connection."""
+    try:
+        return not ip_address(raw.getpeername()[0]).is_loopback
+    except (OSError, ValueError, IndexError, TypeError):
+        return False
 
 
 def _shutdown_stream(stream: Any) -> None:
@@ -140,6 +172,9 @@ class _InterruptibleNetworkStream:
         pending = memoryview(b"" if reading else data)
         original_timeout = raw.gettimeout()
         until = None if timeout is None else time.monotonic() + timeout
+        slept = False
+        # The wall clock goes on while the computer sleeps; the other one may not.
+        looked_at = time.time()
         raw.setblocking(False)
         try:
             while True:
@@ -160,8 +195,17 @@ class _InterruptibleNetworkStream:
                     wants_read = isinstance(exc, ssl.SSLWantReadError) or (
                         isinstance(exc, BlockingIOError) and reading
                     )
+                    previous_look, looked_at = looked_at, time.time()
+                    if looked_at - previous_look > _SLEPT_SECONDS and _leaves_computer(raw):
+                        slept = True
+                        soon = time.monotonic() + _WAIT_AFTER_SLEEP_SECONDS
+                        until = soon if until is None else min(until, soon)
                     remaining = None if until is None else until - time.monotonic()
                     if remaining is not None and remaining <= 0:
+                        if slept:
+                            raise ConnectionAbortedError(
+                                "The connection was lost while the computer slept"
+                            ) from exc
                         raise TimeoutError("HTTP socket operation timed out") from exc
                     wait = 0.05 if remaining is None else min(0.05, remaining)
                     self._wait_socket_ready(raw, wants_read, wait)
@@ -328,7 +372,7 @@ class _InterruptibleNetworkBackend:
             port,
             timeout=timeout,
             local_address=local_address,
-            socket_options=socket_options,
+            socket_options=[*_keepalive_options(), *(socket_options or ())],
         )
         return self._track(stream)
 

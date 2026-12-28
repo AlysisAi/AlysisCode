@@ -291,10 +291,3 @@ def plan_tool_def(store: PlanStore) -> ToolDef:
             "bounded_output_max_chars": PLAN_TOOL_RESULT_MAX_CHARS,
         },
     )
-
-
-def plan_tool_defs(*, enabled: bool, store: PlanStore | None) -> list[ToolDef]:
-    """The tools a session adds for its plan: none when the setting is off."""
-    if not enabled or store is None:
-        return []
-    return [plan_tool_def(store)]

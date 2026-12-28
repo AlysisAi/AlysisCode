@@ -1,6 +1,5 @@
 """Create a workbook from the data in one approved assignment."""
 
-import json
 import re
 from importlib.util import find_spec
 from io import BytesIO
@@ -163,27 +162,6 @@ class CreateWorkbook(Input):
 
 def workbook_available() -> bool:
     return find_spec("openpyxl") is not None
-
-
-def workbook_text(data: CreateWorkbook, max_chars: int = 12_000) -> str:
-    """The workbook's sheets and cells as text, one row a line, for checking what was saved.
-    Rows past ``max_chars`` are counted rather than shown."""
-    lines: list[str] = []
-    used = 0
-    left_out = 0
-    for sheet in data.sheets:
-        heading = f"Sheet {json.dumps(sheet.name, ensure_ascii=False)}:"
-        for index, line in enumerate(
-            [heading, *(json.dumps(row, ensure_ascii=False) for row in sheet.rows)]
-        ):
-            if left_out or used + len(line) + 1 > max_chars:
-                left_out += index > 0
-                continue
-            lines.append(line)
-            used += len(line) + 1
-    if left_out:
-        lines.append(f"({left_out} more rows not shown)")
-    return "\n".join(lines)
 
 
 def save_workbook(store: Store, owner: str, task: dict, data: CreateWorkbook) -> dict:

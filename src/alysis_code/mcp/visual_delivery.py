@@ -73,7 +73,7 @@ class McpVisualDelivery:
                 parts.append(
                     {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}}
                 )
-        except (OSError, ValueError, binascii.Error, Image.DecompressionBombError):
+        except (OSError, SyntaxError, ValueError, binascii.Error, Image.DecompressionBombError):
             return {"visual_delivered": False, "visual_error": "invalid_or_unsupported_image"}
         delivery_id = uuid.uuid4().hex
         self._pending[delivery_id] = {"role": "user", "content": parts}

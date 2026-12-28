@@ -1,6 +1,7 @@
 ---
 name: skill-creator
 description: Create or update a reusable Alysis Code skill through its supported scaffold and validation workflow.
+uses_tools: [shell_run]
 ---
 
 Use when: The user wants to create or revise a reusable Alysis Code skill.

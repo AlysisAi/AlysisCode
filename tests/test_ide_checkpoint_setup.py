@@ -3,14 +3,17 @@ from __future__ import annotations
 import os
 import subprocess
 import threading
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from alysis_code.agent.errors import AgentRuntimeError
+from alysis_code.agent.turn.snapshot import _run_with_command_mutation_detection
 from alysis_code.ide import stdio_bridge
-from alysis_code.ide.change_ledger import ChangeLedgerError
+from alysis_code.ide.change_ledger import ChangeLedgerError, TurnFiles
+from alysis_code.patient_wait import ProgressWatch, report_progress
 
 
 def _session(tmp_path: Path, ledger: object = None) -> SimpleNamespace:
@@ -84,16 +87,13 @@ def test_timed_out_checkpoint_setup_is_adopted_only_by_next_request(
     monkeypatch.setattr(stdio_bridge, "ChangeLedger", lambda root: ledger)
     try:
         assert (
-            stdio_bridge._prepare_change_ledger_with_deadline(session, deadline_seconds=0.01)
-            is False
+            stdio_bridge._prepare_change_ledger_with_deadline(session, quiet_seconds=0.01) is False
         )
         assert session.change_ledger is None
         assert len(session.warnings) == 1
         assert "Actions that may change files are paused" in session.warnings[0]
         pending = session.checkpoint_setup
-        assert (
-            stdio_bridge._prepare_change_ledger_with_deadline(session, deadline_seconds=0) is False
-        )
+        assert stdio_bridge._prepare_change_ledger_with_deadline(session, quiet_seconds=0) is False
         assert session.checkpoint_setup is pending
     finally:
         release.set()
@@ -102,6 +102,57 @@ def test_timed_out_checkpoint_setup_is_adopted_only_by_next_request(
     assert stdio_bridge._prepare_change_ledger_with_deadline(session) is True
     assert session.change_ledger is ledger
     assert session.checkpoint_setup is None
+
+
+@pytest.mark.parametrize("progresses", [True, False])
+def test_a_long_setup_is_waited_for_while_it_gets_somewhere(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, progresses: bool
+) -> None:
+    session = _session(tmp_path)
+    looked = threading.Semaphore(0)
+    worked = threading.Semaphore(0)
+    now = 0.0
+
+    class SlowLedger:
+        def begin_turn(self, session_id: str) -> None:
+            for _ in range(20):
+                assert looked.acquire(timeout=5)
+                report_progress()
+                worked.release()
+
+    def clock() -> float:
+        """Every look at the clock comes a minute later, with one more step done by then."""
+        nonlocal now
+        now += 60
+        if progresses:
+            looked.release()
+            worked.acquire(timeout=0.5)
+        return now
+
+    monkeypatch.setattr(stdio_bridge, "ChangeLedger", lambda root: SlowLedger())
+    monkeypatch.setattr(stdio_bridge, "ProgressWatch", partial(ProgressWatch, clock=clock))
+
+    assert stdio_bridge._prepare_change_ledger_with_deadline(session) is progresses
+    assert (session.checkpoint_setup is None) is progresses
+    if not progresses:
+        assert "still being prepared" in session.warnings[0]
+        looked.release(20)
+
+
+def test_every_file_of_a_baseline_counts_as_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    for index in range(50):
+        (workspace / f"{index}.txt").write_text(str(index), encoding="utf-8")
+    monkeypatch.setenv("ALYSIS_DATA_DIR", str(tmp_path / "data"))
+
+    done, outcome = stdio_bridge._start_change_ledger_setup(_session(workspace))
+
+    assert done.wait(timeout=60)
+    assert "error" not in outcome
+    assert outcome["steps"] > 50
 
 
 def test_tool_checkpoint_guard_serializes_setup_and_checks_again_until_ready(
@@ -140,7 +191,7 @@ def test_tool_checkpoint_guard_serializes_setup_and_checks_again_until_ready(
                 result.result(timeout=5)
             assert refused.value.result_payload["error_code"] == "checkpoint_unavailable"
             assert refused.value.result_payload["dispatch_state"] == "not_dispatched"
-            assert refused.value.result_payload["retryable"] is False
+            assert refused.value.result_payload["retryable"] is True
     # One at a time, never in parallel; the second call checks again after the first.
     assert calls == ["job-1", "job-1"]
     with pytest.raises(AgentRuntimeError, match="restore snapshot"):
@@ -289,7 +340,7 @@ def test_a_change_after_the_baseline_finishes_proceeds_in_the_same_request(
     monkeypatch.setattr(
         stdio_bridge,
         "_prepare_change_ledger_with_deadline",
-        lambda owner: prepare(owner, deadline_seconds=0.05),
+        lambda owner: prepare(owner, quiet_seconds=0.05),
     )
     with pytest.raises(AgentRuntimeError, match="restore snapshot") as refused:
         guard.check_tool_call("fs_write", {})
@@ -449,24 +500,57 @@ def test_a_windows_computer_without_git_uses_the_engines_own_git(
     assert "notes.txt" in git_status(root=workspace)["status"]
 
 
-def test_a_result_from_an_earlier_request_is_brought_up_to_date(
+def test_what_others_changed_is_saved_before_each_step_that_may_change_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    session = _session(tmp_path)
-    session.active_job = stdio_bridge.BridgeJob("job-1", session.session_id, "now")
-    release = threading.Event()
-    saved_for: list[str] = []
-
-    class Ledger:
-        def begin_turn(self, session_id: str) -> None:
-            saved_for.append(session.active_job.job_id)
-            assert release.wait(timeout=5)
-
-    monkeypatch.setattr(stdio_bridge, "ChangeLedger", lambda root: Ledger())
-    assert (
-        stdio_bridge._prepare_change_ledger_with_deadline(session, deadline_seconds=0.01) is False
+    session = _guarded_session(tmp_path)
+    looks: list[object] = []
+    session.turn_files = TurnFiles()
+    session.change_ledger = SimpleNamespace(
+        save_outside_changes=lambda session_id, turn, *, paths, project: looks.append(
+            paths or project
+        )
     )
-    session.active_job = stdio_bridge.BridgeJob("job-2", session.session_id, "now")
-    release.set()
-    assert stdio_bridge._prepare_change_ledger_with_deadline(session) is True
-    assert saved_for == ["job-1", "job-2"]
+    monkeypatch.setattr(stdio_bridge, "_prepare_change_ledger_with_deadline", lambda owner: True)
+    guard = stdio_bridge._CheckpointToolDispatchGuard({"session": session})
+
+    def step(tool: str, **arguments: object) -> list[object]:
+        looks.clear()
+        guard.check_tool_call(
+            tool, dict(arguments), resolve_rel_path=lambda *, raw_path, **_names: str(raw_path)
+        )
+        return list(looks)
+
+    # A step that names its files needs a look at them only.
+    assert step("fs_write", path="a.txt") == [["a.txt"]]
+    assert step("fs_delete", paths=["a.txt", "b.txt"]) == [["a.txt", "b.txt"]]
+    assert step("fs_move", source_path="a.txt", destination_path="b.txt") == [["a.txt", "b.txt"]]
+    assert step("git_apply_patch", patch="…") == [None]
+    assert step("fs_read", path="a.txt") == []
+
+    # A command brings the look at the project that it starts with anyway.
+    assert step("shell_run", cmd="make") == []
+    (tmp_path / "σημείωση.txt").write_text("mine", encoding="utf-8")
+
+    def command(root: Path) -> list[object]:
+        looks.clear()
+        result, touched = _run_with_command_mutation_detection(
+            root=root,
+            enabled=True,
+            operation=lambda: list(looks),
+            pre_snapshot_sink=lambda snapshot: guard.before_command(root, snapshot),
+        )
+        assert touched == []
+        return result
+
+    [project] = command(tmp_path)
+    found = (tmp_path / "σημείωση.txt").stat()
+    assert project["σημείωση.txt"] == (4, max(found.st_mtime_ns, found.st_ctime_ns))
+    # A command in a copy of the project says nothing about the project.
+    (tmp_path / "copy").mkdir()
+    assert command(tmp_path / "copy") == []
+
+    # Files that a background child changes are Alysis's too.
+    assert step("subagent_spawn") == [None]
+    assert step("git_apply_patch", patch="…") == []
+    assert command(tmp_path) == []

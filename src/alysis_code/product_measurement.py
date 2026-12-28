@@ -12,6 +12,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from .atomic_io import replace_file
+
 _lock = threading.Lock()
 _sent_day: str | None = None
 
@@ -131,7 +133,7 @@ def _write_state(path: Path, state: dict, *, create_only: bool = False) -> None:
             except FileExistsError:
                 pass
         else:
-            os.replace(temporary, path)
+            replace_file(temporary, path)
     finally:
         Path(temporary).unlink(missing_ok=True)
 

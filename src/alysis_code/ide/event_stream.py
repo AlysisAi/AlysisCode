@@ -73,8 +73,7 @@ def _arguments_from_preview(arguments_preview: str) -> dict[str, Any]:
     """Recover structured tool arguments from the canonical JSON preview, best effort.
 
     The canonical emit path only carries the serialized preview. It is the same JSON the
-    core produced from the tool arguments, so it round-trips unless it was truncated, in
-    which case the activity simply has no target to show.
+    core produced from the tool arguments, so it round-trips.
     """
     try:
         parsed = json.loads(arguments_preview)
@@ -569,6 +568,10 @@ class ProtocolEventSurface(NoopSurface):
 
     def emit_owl_progress_note(self, kind: str, text: str) -> None:
         self._emit_event(ProtocolPayloadEvent("owl_progress_note", {"kind": kind, "text": text}))
+
+    def emit_owl_roster(self, owls: list[dict[str, Any]]) -> None:
+        """The host's list of owls, read before a handoff: its card names who receives the work."""
+        self._emit_event(ProtocolPayloadEvent("owl_roster", {"owls": owls}))
 
     def emit_owl_model_retry(self, request_limit: str | None = None, seconds: float = 0) -> None:
         """The model's provider asked for a pause of ``seconds``, after which the request goes out

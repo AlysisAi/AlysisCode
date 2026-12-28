@@ -241,7 +241,7 @@ def test_verify_locator_survives_the_model_visible_turn_projection(
         assert session.run_turn("Run the configured tests and read their full saved output.") == 0
         assert client.calls == 3
         assert client.visible_verify is not None
-        assert client.visible_verify["artifact_path"] is None
+        assert "artifact_path" not in client.visible_verify
         assert client.visible_verify["command_results"][0]["output_truncated"] is True
         assert client.visible_read is not None
         assert client.visible_read["locator"] == client.visible_verify["artifact_locator"]

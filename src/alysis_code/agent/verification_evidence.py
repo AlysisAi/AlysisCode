@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from ..branding import env_get
+from ..check_programs import STATIC_CHECK_FAMILIES
 from ..pipeline_facts import pipeline_meaningful_stage
 from ..verification_command_analysis import (
     VerificationCommandEvidentiaryCapability,
@@ -24,10 +25,13 @@ from .verification_commands import (
     _parse_verification_command_shape,
 )
 
+# The reason of a command that is simply no check, such as a listing or a commit.
+NO_VERIFICATION_SIGNAL = "no_verification_signal"
+
 # Recognized static-analysis families that inspect code without executing it.
 # They do not qualify as post-edit *execution* evidence for the ordering rule
 # (they are supplementary signals only); test runners and black-box checks do.
-_STATIC_ONLY_EVIDENCE_FAMILIES = frozenset({"mypy", "ruff:check"})
+_STATIC_ONLY_EVIDENCE_FAMILIES = STATIC_CHECK_FAMILIES | {"mypy", "ruff:check"}
 
 
 def _evidence_v2_enabled(cfg: Any | None) -> bool:
@@ -318,6 +322,10 @@ def _diff_or_cmp_has_real_operands(parts: list[str]) -> bool:
         return False
     operands = [part for part in parts[1:] if part != "--" and not part.startswith("-")]
     return len(operands) >= 2 and all(_is_repo_local_path(item) for item in operands[:2])
+
+
+def is_file_comparison(command: str) -> bool:
+    return _diff_or_cmp_has_real_operands(_command_parts(command))
 
 
 def _is_known_non_executing_verification_form(parts: list[str]) -> bool:
@@ -775,7 +783,7 @@ def _classify_verification_evidence_legacy(
         category=VerificationEvidenceCategory.NOT_VERIFICATION,
         normalized_command=normalized,
         real_execution=real_execution,
-        reason="no_verification_signal",
+        reason=NO_VERIFICATION_SIGNAL,
     )
 
 

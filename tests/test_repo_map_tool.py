@@ -3,11 +3,13 @@ from __future__ import annotations
 import io
 from pathlib import Path
 
+import pytest
 from rich.console import Console
 
 from alysis_code.agent_loop import build_tools
 from alysis_code.config import AppConfig
 from alysis_code.session_store import SessionStore
+from alysis_code.tools import test_discovery
 from alysis_code.tools.repo_map import repo_map
 
 
@@ -36,6 +38,21 @@ def _build_tools(tmp_path: Path):
 def _write(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
+
+
+def test_repo_map_does_not_take_an_unanswered_question_for_no_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Not a repository: Git answers, and there is nothing to add.
+    assert "changed_files_note" not in repo_map(root=tmp_path)
+
+    monkeypatch.setattr(test_discovery, "ask_git", lambda *_args, **_kwargs: None)
+    discovered = test_discovery.test_discover(root=tmp_path, changed_only=True)
+    for result in (repo_map(root=tmp_path), discovered):
+        assert result["paths"] == []
+        assert "does not mean that nothing changed" in result["changed_files_note"]
+    # Named files need no answer from Git.
+    assert "changed_files_note" not in repo_map(root=tmp_path, paths=["a.py"])
 
 
 def test_repo_map_collects_imports_tests_and_commands(tmp_path: Path) -> None:

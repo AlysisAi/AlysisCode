@@ -117,7 +117,9 @@ folder is refused, and so is any overlap with a writable workspace.
 New non-system runtime grants require copy installation semantics, rather than hardlinks to
 an external package store. Workspace symlinks, including npm executable links,
 resolve within the mounted namespace; external ungranted targets stay unavailable.
-Workspace hardlinks are rejected because they can alias unapproved host content.
+A workspace file with several hardlinked names is accepted when all of them lie in
+the approved folders, and all or none of them in protected metadata. Any other
+hardlink is rejected because it can alias unapproved host content.
 Approved Git metadata writes remain available when runtime or extra workspace
 mounts are present; ordinary commands retain metadata protection on both aliases.
 Missing future runtime generations stay protected but
@@ -255,7 +257,7 @@ Run `alysis sandbox doctor --smoke` to verify native readiness on the current Ma
 Background commands belong to the agent session on every system and backend:
 they stop when the session closes, and none can be kept running after it. The
 only process that outlives a session is a workspace preview (see "Local workspace
-previews" below), which runs no commands. Its metadata contains process
+previews" below), which runs no commands and ends with the desktop app or editor that started it. Its metadata contains process
 identity, readiness config, and runtime log paths, not raw commands or
 inherited secret environment values.
 
@@ -595,8 +597,10 @@ with nobody to ask refuses it.
 Some commands keep the person in every case:
 
 - A push, a pull request or another write to a remote that the command states.
-- `git add`, `git commit` and `git init`. They get the whole Git directory
+- A Git command that changes the repository (`git add`, `git commit`, `git switch`,
+  `git merge`, `git init` and so on). It gets the whole Git directory
   writable, which includes the configuration and hooks that a later Git runs.
+  `git config`, `git remote` and Git within a script never get it.
 
 A command can still create a repository in a subfolder, as in the Windows sandbox.
 Commands after that need a person, because the project then contains another

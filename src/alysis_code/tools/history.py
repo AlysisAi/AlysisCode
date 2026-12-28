@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -79,26 +80,30 @@ def _iter_target_files(
     include_history: bool,
     include_tool_outputs: bool,
     include_memory: bool,
+    left_out: Callable[[Path], bool] | None,
 ) -> tuple[list[tuple[str, Path, SessionArtifactLayout | None]], bool]:
+    def usable(path: Path, base: Path) -> bool:
+        return _is_safe_artifact_file(path=path, root=base) and not (left_out and left_out(path))
+
     targets: list[tuple[str, Path, SessionArtifactLayout | None]] = []
     for artifact_root in roots:
         base = artifact_root.path
         if include_history:
             for path in sorted((base / "history").glob("chunk_*.jsonl")):
-                if _is_safe_artifact_file(path=path, root=base):
+                if usable(path, base):
                     targets.append(("history", path, artifact_root.layout))
                     if len(targets) >= _MAX_TARGET_FILES:
                         return targets, True
         if include_tool_outputs:
             for path in sorted((base / "tool_outputs").glob("*.json")):
-                if _is_safe_artifact_file(path=path, root=base):
+                if usable(path, base):
                     targets.append(("tool_output", path, artifact_root.layout))
                     if len(targets) >= _MAX_TARGET_FILES:
                         return targets, True
         if include_memory:
             for filename in ("summary.json", "pins.json"):
                 path = base / "memory" / filename
-                if _is_safe_artifact_file(path=path, root=base):
+                if usable(path, base):
                     targets.append(("memory", path, artifact_root.layout))
                     if len(targets) >= _MAX_TARGET_FILES:
                         return targets, True
@@ -145,6 +150,7 @@ def history_search(
     include_history: bool = True,
     include_tool_outputs: bool = True,
     include_memory: bool = True,
+    left_out: Callable[[Path], bool] | None = None,
 ) -> dict[str, Any]:
     root_abs = root.resolve()
 
@@ -183,6 +189,7 @@ def history_search(
         include_history=include_history,
         include_tool_outputs=include_tool_outputs,
         include_memory=include_memory,
+        left_out=left_out,
     )
     truncated = target_list_truncated
 

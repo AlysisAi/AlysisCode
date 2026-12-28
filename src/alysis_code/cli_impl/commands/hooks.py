@@ -647,7 +647,7 @@ def _find_hook_in_layer(
     path: Path,
     hook_id: str,
 ) -> tuple[dict[str, Any], dict[str, Any]] | None:
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw = json.loads(path.read_text(encoding="utf-8-sig"))
     hooks_root = raw.get("hooks")
     if not isinstance(hooks_root, dict):
         return None

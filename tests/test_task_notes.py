@@ -66,6 +66,14 @@ def test_notes_entry_is_pinned_without_creating_files_or_changing_tools(
         session.close()
 
 
+def test_an_owl_keeps_no_work_notes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    session = _session(tmp_path, monkeypatch, _Client([]), compact_owl_catalog=True)
+    try:
+        assert not any("task_notes_context" in str(m.get("content")) for m in session.messages)
+    finally:
+        session.close()
+
+
 def test_notes_paths_are_stable_and_isolate_opaque_conversation_ids() -> None:
     ids = ["chat_one", "work_one", "../chat_one", "CHAT_ONE", "έργο/日本語"]
     paths = [task_notes_index(value) for value in ids]

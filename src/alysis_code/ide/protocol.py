@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, TypeAlias
 
+from ..atomic_io import is_disk_full, is_disk_read_only
 from ..command_redaction import (
     COMMAND_APPROVAL_KINDS,
     COMMAND_FIELDS,
@@ -25,34 +26,118 @@ JsonPrimitive: TypeAlias = str | int | float | bool | None
 JsonValue: TypeAlias = JsonPrimitive | list["JsonValue"] | dict[str, "JsonValue"]
 RequestId: TypeAlias = str | int | None
 
-_SECRET_KEY_PATTERN = re.compile(
-    r"(api[_-]?key|token|secret|password|credential|authorization)", re.I
+REDACTED_VALUE = "<redacted>"
+REDACTED_PRIVATE_KEY = "<redacted-private-key>"
+
+# Tokenizers and secretaries keep no secrets.
+# "/etc/passwd: Permission denied" names a file.
+_SECRET_WORDS = (
+    r"api[_-]?key|token(?!i[sz][aei])|secret(?!ar)|password|credential"
+    r"|passphrase|passcode|(?<!/)passwd"
 )
+_SECRET_KEY_PATTERN = re.compile(rf"({_SECRET_WORDS}|authorization)", re.I)
 _SECRET_VALUE_MIN_LENGTH = 6
+# A name or a token is read from its first character only. Trying again at every hyphen and dot in
+# it finds nothing more and takes minutes for a long run without spaces, such as encoded data.
 _GENERIC_SECRET_PATTERNS = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"),
-    re.compile(r"\b[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\b"),
 )
 # A name is read once, from the start of its run of name signs to its last secret word and on to the
 # end of the run. Trying every place of a long run again took time that grew with the square of its
 # length.
-_SECRET_ASSIGNMENT_PATTERN = re.compile(
+SECRET_ASSIGNMENT_PATTERN = re.compile(
     r"(?i)(?<![A-Z0-9_.-])((?>[A-Z0-9_.-]*(?:api[_-]?key|token|secret|password|credential)"
     r"[A-Z0-9_.-]*)\s*[:=]\s*)([^\s,;&]+)"
 )
-# In a text that went through here before, what stands behind a hidden value is no part of it.
-_HIDDEN_ASSIGNMENT_PATTERN = re.compile(
-    _SECRET_ASSIGNMENT_PATTERN.pattern.replace("([^\\s,;&]+)", "(<redacted>|[^\\s,;&]+)")
+# "pwd" is short for a password and for the folder one is in: the value tells which. In a text
+# inside another one, backslashes also stand before a quote and in "\\u00e9".
+_FOLDER = (
+    r"(?:\\*[\"'`])?(?:(?:~|\.\.?)(?=[/\\\s\"'`,;]|\Z)|/|[A-Z]:[/\\]|\$\(|%cd%"
+    r"|\\{2,}(?![\\\"']|u[0-9a-f]{4}))"
 )
+_SECRET_NAME = (
+    rf"(?=[A-Z0-9_.-]*?(?:{_SECRET_WORDS}|pwd(?![A-Z0-9_.-])"
+    rf"(?!\\*[\"'*`]*\s*[:=]+\s*{_FOLDER})))[A-Z0-9_.-]++"
+)
+# A model writes the name in bold or as code ("**Password:** …", "`token`: …"): the marks around it
+# belong to the name, or they would be hidden in place of the value behind them.
+_SECRET_ASSIGNMENT_PATTERN = re.compile(
+    rf"(?i)(?<![A-Z0-9_.-])({_SECRET_NAME}"
+    r"[*`]{0,3}\s*(?:=>|={1,3}|:=?)(?:[*_`]{1,3}[^\S\n]+|\s*))"
+    r"((?:\"[^\"\n]*\"|'[^'\n]*')[^\s,;&]*|[^\s,;&]+)"
+)
+# Where a type stands between the name and the text: 'password: str = "…"', 'let key: &str = "…"'.
+_TYPED_ASSIGNMENT_PATTERN = re.compile(
+    rf"(?i)(?<![A-Z0-9_.-])({_SECRET_NAME}"
+    r"\s*:[^\S\n]*[^\s=,;|]++(?:[^\S\n]*\|[^\S\n]*[^\s=,;|]++)*[^\S\n]+=[^\S\n]*)"
+    r"([A-Z]{0,2}(?:\"[^\"\n]*\"|'[^'\n]*'|`[^`\n]*`))"
+)
+# As settings files have it: '{"password": "…"}', also as a text inside another one, where each
+# quote has a backslash. The quotes stay, or the file could no longer be read as one.
+# Between quotes the name can be in any script.
+_QUOTED_SECRET_NAME = _SECRET_NAME.replace("[A-Z0-9_.-]", r"[^\s\"'\\:,;{}()?!]")
+_QUOTED_NAME_PATTERN = re.compile(
+    rf"(?i)((?<!\\)(?P<mark>\\*+[\"']){_QUOTED_SECRET_NAME}(?P=mark)\s*(?:=>|={{1,3}}|:=?)\s*)"
+    r"(?:(?P<open>\\*+[\"'])(?P<text>(?:\\{3}[\"']|(?!(?P=open))(?:\\.|[^\n]))++)"
+    r"|(?P<bare>[^\s,;&}\[{\"'\\][^\s,;&}]*))"
+)
+# What is taken where the first value is missing: 'password = env.DB_PASSWORD || "…"'.
+_FALLBACK_PATTERN = re.compile(
+    rf"(?i)((?<![A-Z0-9_.-]){_SECRET_NAME}(?:[^\S\n]{{0,8}}:[^\n=;]{{0,80}})?"
+    r"[^\S\n]{0,8}:?=(?![=>])[^\n;]{0,200}?"
+    r"(?:[^\S\n](?:or|else|:)[^\S\n]{1,8}|(?:\|\||\?\?)[^\S\n]{0,8}))"
+    r"(?P<open>[\"'`])[^\"'`\n]+(?P=open)"
+)
+# 'password = os.getenv("DB_PASSWORD", "…")', once the call is hidden up to its comma.
+_CALL_DEFAULT_PATTERN = re.compile(
+    rf"({re.escape(REDACTED_VALUE)},[^\S\n]{{0,8}})(?P<open>[\"'`])[^\"'`\n]+(?P=open)(?=\s{{0,8}}\))"
+)
+# Program code says where a secret comes from, not what it is: "token = self.read_token()",
+# "password = os.environ["DB_PASSWORD"]", "token: str", "max_tokens = 4096". Only what can't be a
+# secret itself counts. A text or a long number inside a call still hides the whole value.
+_CODE_NAME = r"[^\W\d]\w*(?:\.[^\W\d]\w*)*+"
+_SETTING_NAME = r"[A-Z]+(?:_[A-Z]+)+"
+_CODE_ARGUMENTS = (
+    rf"(?:[^\W\d]\w*|(?<!\w)\d{{1,3}}(?!\w)|\"{_SETTING_NAME}\"|'{_SETTING_NAME}'|[ \t.,=])*+"
+)
+# Whatever is glued behind it, also behind a closing sign, makes it a text of its own: "None)x7".
+_CODE_END = r"(?=(?:[:)\]}`]++[.!?]?)?(?:[\s,;]|\Z))"
+_CODE_CALL = rf"{_CODE_NAME}(?:\({_CODE_ARGUMENTS}\)|\[{_CODE_ARGUMENTS}\])"
+_DOTTED_CALL_PATTERN = re.compile(rf"(?=\w+\.){_CODE_CALL}{_CODE_END}")
+_CODE_WORD_PATTERN = re.compile(
+    rf"(?:\$\{{\w+\}}|\${_SETTING_NAME}|\"\"|''"
+    rf"|None|null|nil|undefined|true|false|True|False|str|string|bytes|bool|boolean){_CODE_END}"
+)
+# "password: Winter(Berlin)" could be somebody's password, " = " with spaces is an assignment.
+_ASSIGNED_CALL_PATTERN = re.compile(rf"{_CODE_CALL}{_CODE_END}")
+_COMPARED_NAME_PATTERN = re.compile(rf"[^\W\d]+(?:\.[^\W\d]+)*+{_CODE_END}")
+_COMPARED_NUMBER_PATTERN = re.compile(rf"\d+(?:\.\d+)+{_CODE_END}")
+# Machines make tokens, people choose passwords, and those can look like code: "my.Password(1)".
+# Behind such a name a call counts only with spaces around the sign and nothing in its brackets
+# but the name of a setting.
+_CHOSEN_NAME_PATTERN = re.compile(r"(?i)pass(?:word|wd|phrase|code)|pwd|credential|secret")
+_PLAIN_CALL_PATTERN = re.compile(
+    rf"{_CODE_NAME}(?:\((?:\"{_SETTING_NAME}\"|'{_SETTING_NAME}')?\)"
+    rf"|\[(?:\"{_SETTING_NAME}\"|'{_SETTING_NAME}')\]){_CODE_END}"
+)
+# "20.12.1984" and "20.12.84" are days, and people take those as passwords.
+_VERSION_PATTERN = re.compile(
+    rf"(?!\d\d?\.\d\d?\.\d\d{_CODE_END})\d{{1,3}}(?:\.\d{{1,3}}){{2,}}{_CODE_END}"
+)
+_TOKEN_COUNT_PATTERN = re.compile(rf"\d{{1,7}}{_CODE_END}")
 _AUTHORIZATION_VALUE_PATTERN = re.compile(
     r"(?i)(authorization\s*[:=]\s*)(?:bearer\s+)?[A-Za-z0-9._~+/=-]{8,}"
 )
 _BEARER_TOKEN_PATTERN = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}")
-_URL_USERINFO_PATTERN = re.compile(
-    r"(?i)\b((?:git\+)?https?://)([^/@\s]+)@([A-Za-z0-9.-]+(?::\d+)?)"
+# Whatever stands before the host of a web address, and for any other scheme (a database's, say) a
+# name with a password: the plain name in ssh://git@host is no secret. No scheme is that long.
+URL_USERINFO_PATTERN = re.compile(
+    r"(?i)\b((?:git\+)?https?://|[a-z][a-z0-9+.-]{0,30}://(?=[^/@\s:]*:))"
+    r"([^/@\s]+)@([A-Za-z0-9.-]+(?::\d+)?)"
 )
 _HIDDEN_URL_USERINFO_PATTERN = re.compile(
-    _URL_USERINFO_PATTERN.pattern.replace("([^/@", "((?!<redacted>)[^/@")
+    URL_USERINFO_PATTERN.pattern.replace("([^/@", "((?!<redacted>)[^/@")
 )
 _PRIVATE_KEY_BLOCK_PATTERNS = (
     re.compile(
@@ -68,7 +153,7 @@ _PRIVATE_KEY_BLOCK_PATTERNS = (
 # Only where a value begins is asked of this one: read to its end, a long command with many names
 # of secrets in one word would be read once for each of them.
 _ASSIGNMENT_START_PATTERN = re.compile(
-    _SECRET_ASSIGNMENT_PATTERN.pattern.replace("([^\\s,;&]+)", "([^\\s,;&])")
+    SECRET_ASSIGNMENT_PATTERN.pattern.replace("([^\\s,;&]+)", "([^\\s,;&])")
 )
 _COMMAND_PATTERNS = (
     SecretPattern(
@@ -81,7 +166,7 @@ _COMMAND_PATTERNS = (
     ),
     SecretPattern(re.compile(r"(?i)\bbearer\s+([A-Za-z0-9._~+/=-]{8,})"), 1),
     SecretPattern(_ASSIGNMENT_START_PATTERN, 2, open=True),
-    SecretPattern(_URL_USERINFO_PATTERN, 2, address=True),
+    SecretPattern(URL_USERINFO_PATTERN, 2, address=True),
     *(SecretPattern(pattern) for pattern in _GENERIC_SECRET_PATTERNS),
 )
 
@@ -112,8 +197,48 @@ def _env_secret_values() -> tuple[str, ...]:
     return tuple(dict.fromkeys(values))
 
 
-REDACTED_VALUE = "<redacted>"
-REDACTED_PRIVATE_KEY = "<redacted-private-key>"
+def _hide_assigned_secret(match: re.Match[str]) -> str:
+    if match[2].startswith(REDACTED_VALUE):
+        # Hidden before. What stands behind it is no part of the value.
+        return match[0]
+    name_and_sign = match[1].rstrip()
+    spaced = match[1].endswith("= ") and match[1][:-1].rstrip("=:").endswith(" ")
+    shown = [_CODE_WORD_PATTERN]
+    if _CHOSEN_NAME_PATTERN.search(name_and_sign):
+        if name_and_sign.endswith("=="):
+            shown.append(_VERSION_PATTERN)
+        if spaced:
+            shown.append(_PLAIN_CALL_PATTERN)
+            if name_and_sign.endswith("=="):
+                shown.append(_COMPARED_NAME_PATTERN)
+    else:
+        shown.append(_DOTTED_CALL_PATTERN)
+        if name_and_sign.endswith(("==", "=>")):
+            shown += (_COMPARED_NAME_PATTERN, _COMPARED_NUMBER_PATTERN)
+        if spaced:
+            shown.append(_ASSIGNED_CALL_PATTERN)
+    if name_and_sign.rstrip(":= \t*`").lower().endswith("tokens"):
+        shown.append(_TOKEN_COUNT_PATTERN)
+    if any(pattern.match(match.string, match.start(2)) for pattern in shown):
+        return match[0]
+    return f"{match[1]}{REDACTED_VALUE}"
+
+
+def _hide_quoted_secret(match: re.Match[str]) -> str:
+    if match["open"]:
+        return f"{match[1]}{match['open']}{REDACTED_VALUE}"
+    # Without quotes of its own the value is a number, a word like null, or code.
+    shown = [
+        _CODE_WORD_PATTERN,
+        _COMPARED_NAME_PATTERN,
+        _DOTTED_CALL_PATTERN,
+        _ASSIGNED_CALL_PATTERN,
+    ]
+    if match[1].rstrip("=:> \t\r\n\"'\\").lower().endswith("tokens"):
+        shown.append(_TOKEN_COUNT_PATTERN)
+    if any(pattern.match(match.string, match.start("bare")) for pattern in shown):
+        return match[0]
+    return f"{match[1]}{match['mark']}{REDACTED_VALUE}{match['mark']}"
 
 
 def redact_private_keys(text: str) -> str:
@@ -133,13 +258,14 @@ def secret_text_redactor(*, extra_secrets: tuple[str, ...] = ()) -> Callable[[st
             redacted = redacted.replace(secret, REDACTED_VALUE)
         redacted = _AUTHORIZATION_VALUE_PATTERN.sub(rf"\1{REDACTED_VALUE}", redacted)
         redacted = _BEARER_TOKEN_PATTERN.sub(f"Bearer {REDACTED_VALUE}", redacted)
-        again = REDACTED_VALUE in text
-        redacted = (_HIDDEN_ASSIGNMENT_PATTERN if again else _SECRET_ASSIGNMENT_PATTERN).sub(
-            rf"\1{REDACTED_VALUE}", redacted
-        )
-        redacted = (_HIDDEN_URL_USERINFO_PATTERN if again else _URL_USERINFO_PATTERN).sub(
-            rf"\1{REDACTED_VALUE}@\3", redacted
-        )
+        redacted = _SECRET_ASSIGNMENT_PATTERN.sub(_hide_assigned_secret, redacted)
+        redacted = _TYPED_ASSIGNMENT_PATTERN.sub(_hide_assigned_secret, redacted)
+        redacted = _QUOTED_NAME_PATTERN.sub(_hide_quoted_secret, redacted)
+        for pattern in (_FALLBACK_PATTERN, _CALL_DEFAULT_PATTERN):
+            redacted = pattern.sub(rf"\1\g<open>{REDACTED_VALUE}\g<open>", redacted)
+        redacted = (
+            _HIDDEN_URL_USERINFO_PATTERN if REDACTED_VALUE in text else URL_USERINFO_PATTERN
+        ).sub(rf"\1{REDACTED_VALUE}@\3", redacted)
         redacted = redact_private_keys(redacted)
         for pattern in _GENERIC_SECRET_PATTERNS:
             redacted = pattern.sub(REDACTED_VALUE, redacted)
@@ -281,6 +407,27 @@ def response_message(request_id: RequestId, result: dict[str, Any]) -> dict[str,
         "ok": True,
         "result": redact_secrets(result),
     }
+
+
+def disk_problem(error: BaseException) -> tuple[str, str] | None:
+    """The code and message when a disk that is full or takes no writes is behind an error.
+
+    The person can do something about it, so it is said whichever layer noticed it. The words are
+    the system's own: they name no file, and the app knows them.
+    """
+    if is_disk_full(error):
+        return "disk_full", "No space left on device."
+    if is_disk_read_only(error):
+        return "disk_read_only", "Read-only file system."
+    return None
+
+
+def unexpected_error(error: BaseException) -> tuple[str, str]:
+    """The code and message for an error nobody expected, which must never carry its own text."""
+    return disk_problem(error) or (
+        "internal_error",
+        "The IDE bridge encountered an unexpected internal error.",
+    )
 
 
 def error_message(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from collections.abc import Collection, Iterable
 from pathlib import Path
 
@@ -124,6 +125,8 @@ def discover_skills(
             )
             continue
         for bundle_path in bundle_paths:
+            if _holds_no_skill(bundle_path, source_kind=source_kind):
+                continue
             skill, issue = load_skill_bundle(
                 bundle_path=bundle_path,
                 source_scope="project",
@@ -164,6 +167,8 @@ def discover_skills(
             )
             continue
         for bundle_path in bundle_paths:
+            if _holds_no_skill(bundle_path, source_kind=source_kind):
+                continue
             skill, issue = load_skill_bundle(
                 bundle_path=bundle_path,
                 source_scope="user",
@@ -279,6 +284,21 @@ def _first_skill_answering(skills: Iterable[SkillBundle], lookup_key: str) -> Sk
         if not skill.from_workspace:
             return skill
     return answering[0] if answering else None
+
+
+def _holds_no_skill(bundle_path: Path, *, source_kind: str) -> bool:
+    """Whether a folder in a skill root is something else, not a skill that is broken.
+
+    Other tools keep more than skills in their skill folders, such as groups of downloaded
+    skills, and version control adds hidden folders anywhere. In Alysis's own folders a visible
+    folder without a SKILL.md is reported, because it was most likely meant to be a skill.
+    """
+    if source_kind == "native" and not bundle_path.name.startswith("."):
+        return False
+    try:
+        return all(name.casefold() != "skill.md" for name in os.listdir(bundle_path))
+    except OSError:
+        return False
 
 
 def _project_search_ancestors(

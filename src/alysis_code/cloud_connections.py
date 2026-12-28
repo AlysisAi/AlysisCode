@@ -172,15 +172,6 @@ class ConnectionStore:
                 (identity, subject, int(decision.enabled), revision + 1),
             )
 
-    def set_enabled(self, owner: str, identity: str, enabled: bool, expected_revision: int):
-        with self.connect() as db:
-            changed = db.execute(
-                "UPDATE connections SET enabled=?,revision=revision+1 WHERE id=? AND owner=? AND revision=?",
-                (int(enabled), identity, owner, expected_revision),
-            ).rowcount
-            if not changed:
-                raise ConnectionUnavailable("Connection changed or is unavailable.")
-
     def set_plugin_enabled(self, owner: str, plugin_id: str, enabled: bool):
         with self.connect() as db:
             if not db.execute(

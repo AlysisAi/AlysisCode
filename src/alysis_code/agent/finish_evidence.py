@@ -12,7 +12,7 @@ from typing import Any
 from ..artifact_checks import SUPPORTED_FORMATS, matches_current_bytes
 from ..logging_redaction import redact_log_text
 from ..verification_command_analysis import verification_commands_apply_to_paths
-from .finish_facts import _parse_problem
+from .finish_facts import _parse_problem, missing_written_paths
 from .turn.snapshot import _snapshot_workspace_for_command_mutation_detection
 
 _LOG = logging.getLogger(__name__)
@@ -320,7 +320,7 @@ class FinishEvidence:
         missing = (
             None
             if self.named is None
-            else _names(p for p in self.named if self._file_fact(p, lambda path: not path.exists()))
+            else _names(missing_written_paths(self.root, self.named, observed_paths | created))
         )
         complete = (
             self.entry is not None

@@ -36,6 +36,15 @@ def root_for(session):
     return Path("/tmp") / ("alysis-cloud-" + session)
 
 
+def new_export(root):
+    """The path of a new file for the host to download. The host reads each one before it asks for
+    another, so an earlier one is done with: a computer that is kept for weeks never fills its
+    disk with old copies."""
+    for earlier in root.glob("export-*"):
+        earlier.unlink(missing_ok=True)
+    return root / ("export-" + uuid4().hex)
+
+
 class PipeClosed(DesktopError):
     """The other end of the computer's pipe went away before a whole message arrived."""
 
@@ -130,7 +139,7 @@ class Transfers:
         name = FileInput(name=args["name"], content="").name
         directory = os.open(self.workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         fd = None
-        target = self.root / ("export-" + uuid4().hex)
+        target = new_export(self.root)
         try:
             fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
             before = os.fstat(fd)
@@ -169,6 +178,7 @@ def browser_error_reply(error, *, fatal: bool) -> dict:
     from ..ide.cdp_websocket_transport import CdpCommandError
     from ..ide.managed_browser import (
         BrowserDialogOpenError,
+        BrowserFieldValueError,
         BrowserLaunchError,
         BrowserPageUnreachableError,
     )
@@ -185,6 +195,8 @@ def browser_error_reply(error, *, fatal: bool) -> dict:
         reply["input_sent"] = True
     if isinstance(error, BrowserLaunchError | CdpCommandError | BrowserPageUnreachableError):
         reply["error_detail"] = str(error)[:200]
+    if isinstance(error, BrowserFieldValueError) and error.field_type:
+        reply["field_type"] = error.field_type
     if isinstance(error, BrowserDialogOpenError):
         reply["dialog"] = {
             "type": error.dialog_type,
@@ -278,6 +290,8 @@ def serve(session, *, memory_sleep=False, language=None):
     browser = None
     active_surface = None
     browser_restore = None
+    # Every request's id for as long as this computer lives: a replayed one ends it. A computer
+    # that sleeps with its memory is kept for months, so there is no last request it may answer.
     seen = set()
     screen = ScreenServer(session)
     private_input = PrivateInput(session)
@@ -313,11 +327,7 @@ def serve(session, *, memory_sleep=False, language=None):
                         request.get("session") != session
                         or not isinstance(identity, str)
                         or UUID(identity).hex != identity
-                        or (
-                            not is_input
-                            and not memory_read
-                            and (identity in seen or len(seen) >= 4096)
-                        )
+                        or (not is_input and not memory_read and identity in seen)
                     ):
                         raise ValueError("Invalid or replayed RPC.")
                     if not is_input and not memory_read:
@@ -446,7 +456,7 @@ def serve(session, *, memory_sleep=False, language=None):
                             finally:
                                 archive.unlink(missing_ok=True)
                         elif operation in {"workspace_snapshot", "workspace_checkpoint"}:
-                            from .workspace_archive import pack_workspace
+                            from .workspace_archive import save_workspace
 
                             # A human handback saves stable files without destroying
                             # the applications whose current state the Owl must inspect.
@@ -456,8 +466,8 @@ def serve(session, *, memory_sleep=False, language=None):
                                     browser.close()
                                 if desktop is not None:
                                     desktop.close()
-                            target = root / ("export-" + uuid4().hex)
-                            result = {**pack_workspace(workspace, target), "path": str(target)}
+                            target = new_export(root)
+                            result = {**save_workspace(workspace, target), "path": str(target)}
                         else:
                             ensure_desktop()
                             screen.bind(desktop.capture)

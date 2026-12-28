@@ -22,7 +22,6 @@ from alysis_code.agent.plan_tool import (
     PLAN_TOOL_RESULT_MAX_CHARS,
     PlanStore,
     plan_tool_def,
-    plan_tool_defs,
     plan_tool_enabled,
     plan_tool_offered,
 )
@@ -71,7 +70,6 @@ def test_the_setting_is_off_by_default_and_then_no_tool_is_offered(tmp_path):
     enabled = plan_tool_enabled(AppConfig(), environ={})
 
     assert enabled is False
-    assert plan_tool_defs(enabled=enabled, store=PlanStore(record=_Log())) == []
 
     surface = TuiSurface(TuiTranscript())
     tools = build_tools(

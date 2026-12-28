@@ -7,6 +7,7 @@ it, and the lines of a script that is being written to a file would count as com
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from itertools import product
 from math import prod
 
@@ -17,6 +18,8 @@ from .windows_command_policy import command_name
 OPEN, CLOSE = "\ue000", "\ue001"
 _NEXT = "\ue002"  # the comma between two items of ``{a,b}``, unlike one in quotes
 _NAMED = re.compile(r"\$\{\w+\}")
+# ``${name}`` that means the same as ``$name``; PowerShell also has ``${env:name}``.
+_NAMED_PLAINLY = re.compile(r"\$\{((?:env:)?\w+)\}(?![\w:.\[])", re.IGNORECASE)
 _HERE = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\?([^\s;&|<>()'\"]+))")
 _SHELLS = {"sh", "bash", "dash", "zsh"}
 _WRITERS = {"cat", "tee"}
@@ -47,6 +50,15 @@ _ONLY_LOOK = {
     "touch",
     "wc",
 }
+#: Programs that delete, copy or show a file they are given, beside those above.
+_ONLY_HANDLE = {
+    *("chmod", "chown", "copy", "copy-item", "cpi", "del", "erase", "gc", "get-content", "ln"),
+    *("mi", "mkdir", "move", "move-item", "rd", "remove-item", "ren", "rename", "rename-item"),
+    *("ri", "rm", "rmdir", "rni", "shred", "trash", "trash-put", "type", "unlink"),
+    # PowerShell and cmd: list, look up or search files.
+    *("dir", "findstr", "gci", "get-childitem", "get-filehash", "get-item", "gi"),
+    *("measure-object", "select-object", "select-string", "sls", "test-path"),
+}
 #: ``git`` steps that run no hook.
 _GIT_ONLY_LOOKS = {"add", "blame", "diff", "grep", "log", "ls-files", "show", "status"}
 #: Programs that run a file they find on their own, without being given its name.
@@ -59,6 +71,14 @@ _HERE_STRING = re.compile(r"@(['\"])[ \t]*\r?\n")
 # ``"$(pwd)/a"`` and the like stay one word.
 _PLAIN_INSIDE = re.compile(r"\$\(([\w\s./~$:-]*)\)")
 _MARKED = re.compile(f"{OPEN}([^{OPEN}{CLOSE}]*){CLOSE}")
+
+# How a command writes the home folder and the folder it is in.
+HOME_SPELLINGS = re.compile(
+    r"^(?:~|\$home|\$\{home\}|\$env:userprofile|%userprofile%|\$env:homedrive\$env:homepath"
+    r"|%homedrive%%homepath%)(?=$|[\\/])",
+    re.IGNORECASE,
+)
+CWD_SPELLINGS = re.compile(r"^(?:\$pwd|\$\{pwd\}|%cd%|\$\(pwd\)|`pwd`)(?=$|[\\/])", re.IGNORECASE)
 
 
 def commands_only(text: str, dialect: ShellDialect) -> tuple[str, str]:
@@ -261,6 +281,10 @@ def _posix(text: str) -> tuple[str, str]:
             waiting.append((name, bool(here.group(1)), filled_in, "".join(out[step:])))
             at = here.end()
             continue
+        elif plain := _NAMED_PLAINLY.match(text, at):
+            out.append(f"${plain.group(1)}")
+            at = plain.end()
+            continue
         elif named := _NAMED.match(text, at):
             out.append(named.group().replace("{", OPEN).replace("}", CLOSE))
             at = named.end()
@@ -315,6 +339,20 @@ def _steps(text: str) -> list[list[str]]:
         if words:
             steps.append(words)
     return steps
+
+
+def only_handles_files(words: Sequence[str]) -> bool:
+    """Whether a command just reads, copies, deletes or records the files it names.
+
+    Comparing one with another is a check and doesn't count, and ``git bisect`` runs a program."""
+
+    words = [word for word in words if not re.match(r"^[A-Za-z_]\w*=", word)]
+    if not words:
+        return False
+    program = command_name(words[0])
+    if program == "git":
+        return "bisect" not in words
+    return program in (_ONLY_LOOK | _ONLY_HANDLE) - {"cmp", "diff"}
 
 
 def _may_run(words: list[str], names: set[str], hook: bool) -> bool:
@@ -402,6 +440,10 @@ def _powershell(text: str) -> tuple[str, str]:
             out.append(char if following in {"'", '"', "#"} else char + following)
             at += 2
             continue
+        elif plain := _NAMED_PLAINLY.match(text, at):
+            out.append(f"${plain.group(1)}")
+            at = plain.end()
+            continue
         elif here := _HERE_STRING.match(text, at):
             mark = here.group(1)
             end = text.find(f"\n{mark}@", here.end() - 1)
@@ -448,3 +490,7 @@ def _powershell(text: str) -> tuple[str, str]:
     if rest := quotes.unread():
         return "".join(out[: rest[1]]), unread + "\n" + text[rest[0] :]
     return "".join(out), unread
+
+
+def is_cmd_switch(argument: str) -> bool:
+    return len(argument) >= 2 and argument[0] == "/" and argument[1] not in "\\/"

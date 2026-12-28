@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,7 @@ from alysis_code.config import AppConfig
 from alysis_code.llm.openai_compat import LLMResponse, ToolCall
 from alysis_code.session_store import read_session_events
 from alysis_code.surface import StandingApproval
+from alysis_code.task_scope import committed_to_a_local_branch_since
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="requires git")
 
@@ -156,6 +158,40 @@ def test_work_committed_where_there_was_no_commit_ends_the_turn(tmp_path, real_s
     assert _git(root, "log", "--format=%s").stdout.split() == ["first"]
     assert _git(root, "status", "--porcelain").stdout == ""
     assert not _blocked(events)
+
+
+@pytest.mark.parametrize("branch", ["rabatt", "έκπτωση"])
+def test_work_committed_on_another_branch_ends_the_turn(tmp_path, real_shell, branch):
+    root = _repository(tmp_path / "work")
+    script = [
+        _call("shell_run", cmd=f"git switch -q -c {branch}"),
+        _call("fs_write", path="shop.py", content="RATE = 10\n"),
+        _call("shell_run", cmd="git add -A && git commit -q -m rate && git switch -q main"),
+        _say("Done, and main is back."),
+        _say("Asked again."),
+    ]
+    events = _turns(tmp_path, root, [script])
+    assert _git(root, "log", "--format=%s", branch).stdout.split() == ["rate", "first"]
+    assert not (root / "shop.py").exists()
+    assert not _blocked(events)
+
+
+def test_only_a_new_commit_on_a_branch_is_this_turns_work(tmp_path):
+    root = _repository(tmp_path / "work")
+    base = _git(root, "rev-parse", "HEAD").stdout.strip()
+    now = time.time()
+
+    def committed(when: float = now, base_ref: str | None = base) -> bool:
+        return committed_to_a_local_branch_since(root, when, base_ref=base_ref)
+
+    assert not committed()  # the turn began at this commit
+    _git(root, "switch", "-q", "-c", "other")
+    _git(root, "commit", "-q", "--allow-empty", "-m", "work")
+    _git(root, "switch", "-q", "main")
+    assert committed()
+    assert not committed(when=now + 3600)  # made before the turn
+    assert not committed(base_ref=None)
+    assert not committed_to_a_local_branch_since(tmp_path, now, base_ref=base)
 
 
 def test_removing_files_git_does_not_track_ends_the_turn(tmp_path, real_shell):

@@ -31,6 +31,11 @@ value a host may otherwise set at launch as `ALYSIS_DESKTOP_TASK_OUTPUT_DIRECTOR
 value wins). Given per session, one engine started ahead of time can serve any chat. It is checked
 against the task when used, exactly as the environment value is; a location, never a grant.
 
+`session.create` also takes `product` (`"work"` or `"code"`) when the engine advertises the
+`session_product` feature: the product the host opened the session in, which the session names as
+itself ("You are Alysis Work" / "You are Alysis Code"). Without it the session is Alysis Code, as
+in the CLI. Any other value is `invalid_params`.
+
 `provider.auth.selectModel` (`provider_id`, `model`, optional `reasoning_effort`) and
 `provider.auth.reasoning` (`model`, `profile`) are `auth select-model` and `auth reasoning` without
 a new process, one shared implementation each. The first is a Workspace Trust write: it asks the
@@ -213,6 +218,8 @@ Supported event types are the existing surface event types, including `message_d
 `tool_call_started` names a tool by its public operation; a tool from an MCP server is
 `external_tool`, and its payload also carries the tool's full name in `mcp_tool`
 (`mcp__<server>__<tool>`). Other tools' payloads have no `mcp_tool`.
+`arguments_preview` is cut at 500 characters. A cut one comes with `arguments_kept`, an object with
+the arguments that still fit, the shortest first, each of them whole.
 
 A reply whose result is open ends with one English line that says why, such as "Not verified:
 required or observed checks failed." A host that says this itself names the notes it can show in
@@ -220,6 +227,12 @@ required or observed checks failed." A host that says this itself names the note
 note of a reply, the reply comes without the line, and the `assistant_message` and `final` records of
 the session log carry `outcome_notes`: a list of `{note, count?, items?}`. `items` are the words of the request that `not_shown` quotes, up to
 10 of at most 80 characters. Otherwise the line stays.
+
+After a change to code, the reply also says what the tests around it showed (`nearby_tests_…`,
+`tests_…`, `own_tests_failing`). Each of these notes stands on its own: a host gets the ones it names as
+data and the reply keeps the others. Their `items` are names of tests, up to 10 of at most 160
+characters, and `count` says how many there are in all. `no_files_changed` is one of them too: the turn
+tried to change files and all of them are as they were. Its `count` is 0.
 
 Hosts can opt in to `session.create.stream_reset` if `features.run_chat_options.stream_reset` is true.
 When a provider restarts an unfinished streamed response, a `message_delta` with
@@ -390,8 +403,13 @@ validated IDE context (selection, visible/open files, diagnostics, terminal sele
 symbols, or references); context is treated as untrusted data and workspace paths remain subject to
 containment, ignore, and sensitive-file policy. `host_context` takes text the host added to the
 person's message (the time, recalled passages, notes): a list of strings, up to 32 parts and 512 KB
-in all. It reaches the model as context for that turn under a line saying the app added it, never
+in all, where `features.host_context` lists it. It reaches the model as context for that turn under a line saying the app added it, never
 as the request; the turn's requirement checks and the approval reviewer read only `message`.
+`kept_host_context` takes parts that stay in the conversation where they were sent, so that the next
+request begins like the last one. They count towards the 32 parts. A part that is sent again
+unchanged isn't repeated, and as soon as an earlier one is missing from a message, all of them go
+and the message brings what holds now. `kept_host_moments` stay the same way but are about their own
+message only, such as its time. `host_context_after: true` puts `host_context` after the conversation.
 `unattended: true` says nobody is at the screen for this turn, so its approvals expire after
 `features.approvals.timeout_seconds_unattended` instead of waiting.
 
@@ -478,10 +496,16 @@ Successful real-session turns capture a bounded change checkpoint in Alysis-owne
 storage; the workspace's own Git repository and refs are never modified. Sensitive files and files
 outside the configured size limits are excluded. `checkpoint.list` returns checkpoint metadata and
 changed paths, while `checkpoint.diff` returns a bounded patch for one checkpoint.
+With `review: true` it also says, about the newest checkpoint: `during_commands`, files that changed
+while a command ran and that no other step named, with `maybe_others` when the command took a while
+or others worked on the file during the same turn; `edited_since`, files that are no longer as the checkpoint holds
+them; and `left_out` (changed outside this chat too), `too_large` (`limit_mb`) and `repositories` (inside
+the project), what an undo leaves as it is.
 
 `checkpoint.revert` and `checkpoint.redo` are explicit workspace mutations. They require a trusted
 workspace, confirmation, an idle session, and an unchanged workspace snapshot; stale content fails
-with `stale_workspace` instead of overwriting newer edits. Revert/redo are LIFO-safe and perform
+with `stale_workspace` instead of overwriting newer edits. `files` limits either to some of the
+changed paths. Revert/redo are LIFO-safe and perform
 atomic restoration. `checkpoint.branch` records an externally stored branch ref for the selected
 checkpoint without touching project Git.
 
@@ -745,6 +769,11 @@ Lists existing background terminals owned by the active agent session when a ter
 present. If no manager exists, the method returns `supported: false`, `available: false`, and a
 clear reason. It never starts a shell.
 
+Each terminal has an `address`: the first `http` address of this computer that the program printed
+and that accepts connections now, or `null`. `previews` lists the workspace previews this session
+started and nobody stopped, with `process_id`, `cwd`, `status`, `exit_code`, `started_at` and
+`address`. A preview whose server ended by itself stays in the list as `exited`.
+
 ```json
 {"protocol_version":"1","id":"terms-list-1","method":"session.terminals.list","params":{"session_id":"20260519T100000Z_abcd1234"}}
 ```
@@ -765,7 +794,8 @@ Shows bounded, backend-redacted output for an existing managed background termin
 
 Kills an existing managed background terminal through the active session terminal manager. It
 requires `workspace_trusted: true` and explicit `confirm: true` or `yes: true`. It does not accept a
-command string and cannot start arbitrary processes.
+command string and cannot start arbitrary processes. The `process_id` of a preview stops that
+preview.
 
 ```json
 {"protocol_version":"1","id":"terms-kill-1","method":"session.terminals.kill","params":{"session_id":"20260519T100000Z_abcd1234","process_id":"proc-1","workspace_trusted":true,"confirm":true}}

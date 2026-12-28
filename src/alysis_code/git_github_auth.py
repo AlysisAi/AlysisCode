@@ -70,6 +70,13 @@ class GithubCredential:
         return value
 
 
+# Being asked to sign in again would send a signed-in person after the wrong problem.
+CREDENTIAL_TOO_SLOW = (
+    "The saved GitHub CLI login could not be read in time, which happens on a busy computer. "
+    "This does not mean that you are signed out. Retry this operation."
+)
+
+
 def load_credential() -> GithubCredential:
     from .windows_sandbox import _local_path
     from .windows_toolchain import known_folder, program_files
@@ -114,7 +121,9 @@ def load_credential() -> GithubCredential:
             timeout=15,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        raise ConfigError(CREDENTIAL_TOO_SLOW) from None
+    except OSError:
         raise ConfigError(
             "Could not read the existing GitHub CLI login. Run gh auth login outside the sandbox, then retry this operation."
         ) from None

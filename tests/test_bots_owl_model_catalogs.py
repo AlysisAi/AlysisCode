@@ -530,7 +530,9 @@ def test_the_account_catalog_is_the_plans_models_open_where_the_gateway_serves_t
     status = TrialStatus(None, None, None, None, None, None, billing={"paid": paid})
     served = [OWN]
     keys = []
-    monkeypatch.setattr(account_login, "gateway_models", lambda key: keys.append(key) or served)
+    monkeypatch.setattr(
+        account_login, "gateway_models", lambda key, **_: keys.append(key) or served
+    )
     monkeypatch.setattr(
         account_login, "fetch_trial_status", lambda _cfg, key: keys.append(key) or status
     )

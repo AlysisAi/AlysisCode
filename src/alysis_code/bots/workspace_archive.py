@@ -73,11 +73,15 @@ def _name(value):
     return value
 
 
-def _walk(directory, prefix=""):
-    """Descriptors stay open until the consumer finishes each entry."""
+def _walk(directory, prefix="", kept=None):
+    """Descriptors stay open until the consumer finishes each entry. ``kept``: the only paths to
+    visit; any other entry is passed over unread, whatever it is, and a file with several names is
+    taken under each of them."""
     before = os.fstat(directory)
     with os.scandir(directory) as entries:
         for entry in entries:
+            if kept is not None and prefix + entry.name not in kept:
+                continue
             name = _name(prefix + entry.name)
             observed = os.stat(entry.name, dir_fd=directory, follow_symlinks=False)
             if not (stat.S_ISDIR(observed.st_mode) or stat.S_ISREG(observed.st_mode)):
@@ -90,11 +94,11 @@ def _walk(directory, prefix=""):
                 info = os.fstat(fd)
                 if _stamp(info) != _stamp(observed):
                     raise WorkspaceArchiveError("Workspace changed while opening an entry.")
-                if stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
+                if stat.S_ISREG(info.st_mode) and info.st_nlink != 1 and kept is None:
                     raise WorkspaceArchiveError("Workspace hard links are not supported.")
                 yield name, fd, info
                 if stat.S_ISDIR(info.st_mode):
-                    yield from _walk(fd, name + "/")
+                    yield from _walk(fd, name + "/", kept)
                 if _stamp(os.fstat(fd)) != _stamp(info) or _stamp(
                     os.stat(entry.name, dir_fd=directory, follow_symlinks=False)
                 ) != _stamp(info):
@@ -131,8 +135,83 @@ class _DigestReader:
         return data
 
 
-def pack_workspace(workspace: Path, target: Path) -> dict:
-    """Return archive bytes, SHA-256 and regular-file count; never overwrite."""
+def _tar_bytes(name: str, size: int) -> int:
+    """At most what one entry takes in the archive: its header, a longer header for a name that
+    does not fit the plain one, and its content in whole blocks."""
+    encoded = len(name.encode("utf-8"))
+    extended = 0 if encoded < 100 and name.isascii() else 1024 + (encoded + 1535) // 512 * 512
+    return 512 + extended + (size + 511) // 512 * 512
+
+
+def _savable(workspace: Path) -> tuple[frozenset[str], list[str]]:
+    """The entries of a workspace an archive can hold, and those it can't: what is no plain file or
+    directory (a link, a pipe), a name no archive path can have, and what is over the archive's
+    size or count. Files nearest the top come first, and small ones before large: a person's
+    documents are kept before the deep folders of an installed package."""
+    kept, left, files = {}, [], []
+    folders = [("", Path(workspace))]
+    while folders:
+        prefix, folder = folders.pop()
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                name = prefix + entry.name
+                info = entry.stat(follow_symlinks=False)
+                plain = stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)
+                try:
+                    _name(name)
+                except (WorkspaceArchiveError, UnicodeEncodeError):
+                    plain = False
+                if not plain:
+                    left.append(name)
+                    continue
+                files.append((name.count("/"), info.st_size, name, stat.S_ISDIR(info.st_mode)))
+                if stat.S_ISDIR(info.st_mode):
+                    folders.append((name + "/", Path(folder, entry.name)))
+    # A closing record, and tar's rounding of the whole to its own block size.
+    room = MAX_ARCHIVE_BYTES - 2 * tarfile.RECORDSIZE
+    for _depth, size, name, is_folder in sorted(files, key=lambda f: (f[0], not f[3], f[1], f[2])):
+        needed = _tar_bytes(name, 0 if is_folder else size)
+        parent = name.rpartition("/")[0]
+        if (parent and parent not in kept) or len(kept) >= MAX_ENTRIES or needed > room:
+            if not parent or parent in kept:
+                left.append(name)  # what is inside a folder left out goes with it
+            continue
+        kept[name] = True
+        room -= needed
+    return frozenset(kept), sorted(left)
+
+
+# How many of the entries left out a save names; it counts them all.
+LEFT_OUT_NAMED = 5
+
+
+def save_workspace(workspace: Path, target: Path) -> dict:
+    """``pack_workspace`` for the workspace an owl's work is kept from: one link, one installed
+    package or one large file in it must not cost the owl every other file. What an archive can't
+    hold is left out and said in the receipt (``left_out``)."""
+    try:
+        with _directory(workspace):
+            pass  # the workspace itself is a real directory, reached through no link
+        kept, left = _savable(workspace)
+    except OSError:
+        raise WorkspaceArchiveError(
+            "Workspace snapshot failed; no new archive was published."
+        ) from None
+    receipt = pack_workspace(workspace, target, kept=kept)
+    if left:
+        names = [_shown(name) for name in left[:LEFT_OUT_NAMED]]
+        receipt["left_out"] = {"count": len(left), "names": names}
+    return receipt
+
+
+def _shown(name: str) -> str:
+    text = name.encode("utf-8", "replace").decode("utf-8")
+    return "".join(ch if ch.isprintable() else "?" for ch in text)[:200]
+
+
+def pack_workspace(workspace: Path, target: Path, *, kept: frozenset[str] | None = None) -> dict:
+    """Return archive bytes, SHA-256 and regular-file count; never overwrite. ``kept``: the only
+    entries to take (``save_workspace``); without it, an entry no archive can hold refuses all."""
     target = Path(target).absolute()
     stage = ".alysis-snapshot-" + uuid4().hex
     try:
@@ -154,7 +233,7 @@ def pack_workspace(workspace: Path, target: Path) -> dict:
                 with os.fdopen(fd, "w+b") as output:
                     manifest, payload_digests = {}, {}
                     with (
-                        closing(_walk(root)) as entries,
+                        closing(_walk(root, kept=kept)) as entries,
                         tarfile.open(
                             fileobj=_BoundedWriter(output), mode="w", format=tarfile.PAX_FORMAT
                         ) as tar,
@@ -181,7 +260,7 @@ def pack_workspace(workspace: Path, target: Path) -> dict:
                                     tar.addfile(member, reader)
                                     payload_digests[name] = reader.digest.digest()
                     observed = {}
-                    with closing(_walk(root)) as entries:
+                    with closing(_walk(root, kept=kept)) as entries:
                         for name, entry_fd, info in entries:
                             if name not in manifest or _stamp(info) != manifest[name]:
                                 raise WorkspaceArchiveError(

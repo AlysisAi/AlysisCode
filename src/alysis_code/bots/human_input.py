@@ -20,6 +20,9 @@ import threading
 import time
 from pathlib import Path
 
+# Key presses in one "presses" event: fast typing, or a text sent as keys, that waited.
+MAX_PRESSES = 32
+
 
 def integer(value, lower, upper):
     if type(value) is not int or not lower <= value <= upper:
@@ -39,8 +42,11 @@ def validate(event):
         "scroll": {"kind", "x", "y", "ticks"},
         "text": {"kind", "text"},
         "key": {"kind", "keys"},
+        "presses": {"kind", "presses"},
     }
-    if kind not in fields or set(event) != fields[kind]:
+    # Keys the person holds while they press a button or scroll (Ctrl, Shift).
+    held = {"keys"} if kind in {"pointer", "scroll"} else set()
+    if kind not in fields or set(event) - held != fields[kind]:
         raise ValueError("Invalid human input shape.")
     for key in ("x", "y", "to_x", "to_y"):
         if key in event:
@@ -55,20 +61,23 @@ def validate(event):
         value = event["text"]
         if not isinstance(value, str) or not 1 <= len(value) <= 8000 or "\0" in value:
             raise ValueError("Invalid input text.")
-    if kind == "key":
-        keys = event["keys"]
-        if not isinstance(keys, list) or not 1 <= len(keys) <= 4:
-            raise ValueError("Invalid key combination.")
+    presses = [event["keys"]] if "keys" in event else event.get("presses", [])
+    if not isinstance(presses, list) or len(presses) > MAX_PRESSES:
+        raise ValueError("Invalid key presses.")
+    if presses:
         xlib = ctypes.CDLL("libX11.so.6")
         xlib.XStringToKeysym.argtypes = [ctypes.c_char_p]
         xlib.XStringToKeysym.restype = ctypes.c_ulong
-        for key in keys:
-            if (
-                not isinstance(key, str)
-                or not re.fullmatch(r"[A-Za-z0-9_]{1,40}", key)
-                or not xlib.XStringToKeysym(key.encode())
-            ):
-                raise ValueError("Invalid X11 key name.")
+        for keys in presses:
+            if not isinstance(keys, list) or not 1 <= len(keys) <= 4:
+                raise ValueError("Invalid key combination.")
+            for key in keys:
+                if (
+                    not isinstance(key, str)
+                    or not re.fullmatch(r"[A-Za-z0-9_]{1,40}", key)
+                    or not xlib.XStringToKeysym(key.encode())
+                ):
+                    raise ValueError("Invalid X11 key name.")
 
 
 def release(display_name):
@@ -122,8 +131,136 @@ def release(display_name):
         x11.XCloseDisplay(display)
 
 
+# Vendor keys that act on a page or its text (home, search, back, forward, stop, refresh,
+# favorites, open an address, close, copy, cut, paste, reload). An application may know them by
+# their keycode alone, so their keycodes never become letters.
+PAGE_KEYS = frozenset(
+    0x1008FF00 | low
+    for low in (0x18, 0x1B, 0x26, 0x27, 0x28, 0x29, 0x30, 0x38, 0x56, 0x57, 0x58, 0x6D, 0x73)
+)
+# The characters given a key of their own on this display, as keycodes, the oldest first: kept on
+# the display itself, since the helper that adds them ends with each handoff.
+TYPED_KEYS = b"_ALYSIS_TYPED_KEYS"
+
+
+def bind_keys(display_name, keys):
+    """Give each key the display's keyboard lacks (letters of another script or language, an
+    accented letter, a symbol) a keycode of its own, with its capital, and leave it there.
+
+    xdotool lends such a key a keycode for one press and takes it back at once. An application
+    that reads the press a moment later no longer finds what it meant, and the character is
+    lost; a capital sent without Shift came out small. When no keycode is free, the one given
+    longest ago is used again."""
+    x11 = ctypes.CDLL("libX11.so.6")
+    ptr, ulong = ctypes.c_void_p, ctypes.c_ulong
+    x11.XOpenDisplay.argtypes, x11.XOpenDisplay.restype = [ctypes.c_char_p], ptr
+    x11.XDefaultRootWindow.argtypes, x11.XDefaultRootWindow.restype = [ptr], ulong
+    x11.XStringToKeysym.argtypes, x11.XStringToKeysym.restype = [ctypes.c_char_p], ulong
+    x11.XDisplayKeycodes.argtypes = [ptr, ptr, ptr]
+    x11.XGetKeyboardMapping.argtypes = [ptr, ctypes.c_ubyte, ctypes.c_int, ptr]
+    x11.XGetKeyboardMapping.restype = ctypes.POINTER(ulong)
+    x11.XChangeKeyboardMapping.argtypes = [ptr, ctypes.c_int, ctypes.c_int, ptr, ctypes.c_int]
+    x11.XConvertCase.argtypes = [ulong, ptr, ptr]
+    x11.XInternAtom.argtypes, x11.XInternAtom.restype = [ptr, ctypes.c_char_p, ctypes.c_int], ulong
+    x11.XGetWindowProperty.argtypes = [
+        ptr,
+        ulong,
+        ulong,
+        ctypes.c_long,
+        ctypes.c_long,
+        ctypes.c_int,
+        ulong,
+    ] + [ptr] * 5
+    x11.XChangeProperty.argtypes = [
+        ptr,
+        ulong,
+        ulong,
+        ulong,
+        ctypes.c_int,
+        ctypes.c_int,
+        ptr,
+        ctypes.c_int,
+    ]
+    x11.XFree.argtypes = [ptr]
+    x11.XSync.argtypes, x11.XCloseDisplay.argtypes = [ptr, ctypes.c_int], [ptr]
+    display = x11.XOpenDisplay(display_name.encode())
+    if not display:
+        raise ValueError("Private display unavailable.")
+    try:
+        lowest, highest, width = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+        x11.XDisplayKeycodes(display, ctypes.byref(lowest), ctypes.byref(highest))
+        count = highest.value - lowest.value + 1
+        table = x11.XGetKeyboardMapping(display, lowest.value, count, ctypes.byref(width))
+        if not table:
+            raise ValueError("Keyboard mapping unavailable.")
+        held = {
+            lowest.value + row: table[row * width.value : (row + 1) * width.value]
+            for row in range(count)
+        }
+        x11.XFree(table)
+        wanted = [x11.XStringToKeysym(key.encode()) for key in keys]
+        known = {symbol for symbols in held.values() for symbol in symbols}
+        missing = [symbol for symbol in dict.fromkeys(wanted) if symbol not in known]
+        if not missing:
+            return
+        root, name = x11.XDefaultRootWindow(display), x11.XInternAtom(display, TYPED_KEYS, 0)
+        kind, form, size, more, data = ulong(), ctypes.c_int(), ulong(), ulong(), ptr()
+        x11.XGetWindowProperty(
+            display,
+            root,
+            name,
+            0,
+            256,
+            0,
+            6,  # XA_CARDINAL
+            ctypes.byref(kind),
+            ctypes.byref(form),
+            ctypes.byref(size),
+            ctypes.byref(more),
+            ctypes.byref(data),
+        )
+        given = []
+        if data.value:
+            if form.value == 32:
+                given = list(ctypes.cast(data, ctypes.POINTER(ulong))[: size.value])
+            x11.XFree(data)
+        # Keycodes without a symbol, then the ones a computer without such keys never sends (volume,
+        # brightness, launch keys).
+        free = [code for code, symbols in held.items() if not any(symbols) and code not in given]
+        free += [
+            code
+            for code, symbols in held.items()
+            if any(symbols)
+            and code not in given
+            and all(
+                not symbol or (symbol >> 16 == 0x1008 and symbol not in PAGE_KEYS)
+                for symbol in symbols
+            )
+        ]
+        pressing = {code for code, symbols in held.items() if set(symbols) & set(wanted)}
+        for symbol in missing:
+            code = next(iter(free), None)
+            if code is not None:
+                free.remove(code)
+            else:
+                code = next((code for code in given if code not in pressing), None)
+                if code is None:
+                    break  # This keyboard has no room of its own: xdotool lends one as before.
+                given.remove(code)
+            small, capital = ulong(), ulong()
+            x11.XConvertCase(symbol, ctypes.byref(small), ctypes.byref(capital))
+            x11.XChangeKeyboardMapping(display, code, 2, (ulong * 2)(small.value, capital.value), 1)
+            given.append(code)
+            pressing.add(code)
+        x11.XChangeProperty(display, root, name, 6, 32, 0, (ulong * len(given))(*given), len(given))
+        x11.XSync(display, 0)
+    finally:
+        x11.XCloseDisplay(display)
+
+
 def pointer(display_name, event):
-    """Continuous pointer state, released by lease expiry/disconnect or failure."""
+    """Continuous pointer state, released by lease expiry/disconnect or failure. Keys held with a
+    press go down before the button and come up once no button is held."""
     x11, xtst = ctypes.CDLL("libX11.so.6"), ctypes.CDLL("libXtst.so.6")
     ptr, ulong = ctypes.c_void_p, ctypes.c_ulong
     x11.XOpenDisplay.argtypes, x11.XOpenDisplay.restype = [ctypes.c_char_p], ptr
@@ -132,9 +269,24 @@ def pointer(display_name, event):
     x11.XSync.argtypes, x11.XCloseDisplay.argtypes = [ptr, ctypes.c_int], [ptr]
     xtst.XTestFakeMotionEvent.argtypes = [ptr, ctypes.c_int, ctypes.c_int, ctypes.c_int, ulong]
     xtst.XTestFakeButtonEvent.argtypes = [ptr, ctypes.c_uint, ctypes.c_int, ulong]
+    xtst.XTestFakeKeyEvent.argtypes = [ptr, ctypes.c_uint, ctypes.c_int, ulong]
+    x11.XQueryKeymap.argtypes = [ptr, ptr]
+    x11.XStringToKeysym.argtypes, x11.XStringToKeysym.restype = [ctypes.c_char_p], ulong
+    x11.XKeysymToKeycode.argtypes, x11.XKeysymToKeycode.restype = [ptr, ulong], ctypes.c_ubyte
     display = x11.XOpenDisplay(display_name.encode())
     if not display:
         raise ValueError("Private display unavailable.")
+
+    def hold(codes):
+        """Exactly these keys down (nothing else presses keys while the person has the hands)."""
+        keys = (ctypes.c_ubyte * 32)()
+        x11.XQueryKeymap(display, keys)
+        for code in range(8, 256):
+            down = bool(keys[code // 8] & (1 << (code % 8)))
+            if down != (code in codes):
+                if not xtst.XTestFakeKeyEvent(display, code, int(not down), 0):
+                    raise ValueError("Held keys unconfirmed.")
+
     try:
         root, child, mask = ulong(), ulong(), ctypes.c_uint()
         x, y, wx, wy = (ctypes.c_int() for _ in range(4))
@@ -152,12 +304,17 @@ def pointer(display_name, event):
             raise ValueError("Pointer state unavailable.")
         if not xtst.XTestFakeMotionEvent(display, -1, event["x"], event["y"], 0):
             raise ValueError("Pointer move unconfirmed.")
+        if event["buttons"]:
+            symbols = [x11.XStringToKeysym(key.encode()) for key in event.get("keys", ())]
+            hold({x11.XKeysymToKeycode(display, symbol) for symbol in symbols} - {0})
         # DOM buttons: left=1, right=2, middle=4. X11 core buttons: 1, 3, 2.
         for button, bit in ((1, 1), (2, 4), (3, 2)):
             down = bool(event["buttons"] & bit)
             if down != bool(mask.value & (1 << (7 + button))):
                 if not xtst.XTestFakeButtonEvent(display, button, int(down), 0):
                     raise ValueError("Pointer state unconfirmed.")
+        if not event["buttons"]:
+            hold(set())
         x11.XSync(display, 0)
     except BaseException:
         release(display_name)
@@ -379,16 +536,23 @@ def dispatch(display, event, *, persistent=False):
             xdo("mousemove", str(event["to_x"]), str(event["to_y"]), "getmouselocation", "--shell")
             xdo("mouseup", str(event["button"]))
         elif kind == "scroll" and event["ticks"]:
+            held = event.get("keys", [])
             xdo(
+                *(word for key in held for word in ("keydown", key)),
                 "click",
                 "--repeat",
                 str(abs(event["ticks"])),
                 "--delay",
                 "20",
                 "5" if event["ticks"] > 0 else "4",
+                *(word for key in held for word in ("keyup", key)),
             )
         elif kind == "key":
+            bind_keys(display, event["keys"])
             xdo("key", "--clearmodifiers", "+".join(event["keys"]))
+        elif kind == "presses" and event["presses"]:
+            bind_keys(display, [key for keys in event["presses"] for key in keys])
+            xdo("key", "--clearmodifiers", *("+".join(keys) for keys in event["presses"]))
         elif kind == "text":
             paste(display, event["text"], env, xdo, persistent=persistent)
     finally:

@@ -3,7 +3,12 @@
 import base64
 import io
 import json
+import shutil
+import subprocess
+import sys
+import tarfile
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs
 from uuid import uuid4
@@ -11,7 +16,8 @@ from uuid import uuid4
 import httpx
 import pytest
 
-from alysis_code.bots.cloud_desktop import BROWSER_FEATURES
+from alysis_code.bots.cloud_desktop import BROWSER_FEATURES, GUEST_PROBE, RESCUE_WORKSPACE
+from alysis_code.bots.cloud_desktop_worker import root_for
 from alysis_code.bots.compute import (
     CommandReceipt,
     ComputeCreationRefused,
@@ -28,6 +34,7 @@ from alysis_code.owl_computer.service import read_bootstrap, serve
 from alysis_code.owl_computer.work import DesktopWork
 from tests._owl_computer_fakes import Guest
 
+SOURCE = Path(__file__).resolve().parents[1] / "src"
 TOKEN = "server-token-" + "a" * 32
 
 
@@ -414,6 +421,97 @@ def test_an_owl_whose_sleeping_computer_is_lost_starts_again_from_its_last_copy(
     guest.allocations.clear()
     assert run(computers, "cat kept.txt")["stdout"] == "Ναι"
     assert guest.created == ["owl", "owl"]
+    computers.close()
+
+
+class Forgetful(Sleeper):
+    """Its dispatcher, and with it everything open on it, can end while the machine lives on."""
+
+    def __init__(self):
+        super().__init__()
+        self.dead = set()
+        self.unreadable = False
+        self.probe = {}
+
+    def run(self, ref, argv, *, timeout):
+        if ref.resource_id not in self.dead:
+            return super().run(ref, argv, timeout=timeout)
+        assert self.status(ref).state == "running"
+        if argv[3] == GUEST_PROBE:
+            return CommandReceipt(0, json.dumps({"bridges": 0, **self.probe}), "")
+        if argv[3] == RESCUE_WORKSPACE and not self.unreadable:
+            files = {k: v.decode() for k, v in sorted(self.workspaces[ref.resource_id].items())}
+            staged = self._stage(ref, json.dumps(files).encode(), "export")
+            return CommandReceipt(0, json.dumps(staged), "")
+        return CommandReceipt(1, json.dumps({"error": "Computer bridge unavailable."}), "")
+
+
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_an_owl_whose_computer_lost_its_memory_goes_on_from_its_files(tmp_path, unreadable):
+    guest = Forgetful()
+    computers = open_host(guest, tmp_path / "host")
+    run(computers, "write kept.txt Ναι")
+    computers.stop("owl")
+    run(computers, "write newer.txt 新しい")
+    guest.dead.update(guest.allocations)
+    guest.unreadable = unreadable
+    with pytest.raises(DesktopError):
+        run(computers, "echo a step on the computer that just lost everything open on it")
+    assert run(computers, "cat kept.txt")["stdout"] == "Ναι"
+    # Its newest files too, unless the old computer can't give them any more.
+    assert run(computers, "cat newer.txt")["stdout"] == ("" if unreadable else "新しい")
+    assert guest.states() == ["missing", "running"]
+    assert guest.created == ["owl", "owl"]
+    computers.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="runs on the owl's Linux computer")
+@pytest.mark.parametrize("older_image", [False, True])
+def test_a_link_never_keeps_the_newest_files_on_a_computer_that_is_deleted(older_image):
+    """The script itself, as the computer runs it: what an archive can't hold is left out."""
+    session = uuid4().hex
+    root = root_for(session)
+    (root / "workspace" / "site").mkdir(parents=True)
+    try:
+        (root / "workspace" / "αναφορά.txt").write_text("新しい", encoding="utf-8")
+        if not older_image:
+            (root / "workspace" / "site" / "current").symlink_to("elsewhere")
+        prelude = (
+            f"import os, sys\nsys.path.insert(0, {str(SOURCE)!r})\nos.geteuid = lambda: 1000\n"
+            "from alysis_code.bots import workspace_archive as archive\n"
+            + ("del archive.save_workspace\n" if older_image else "")
+        )
+        done = subprocess.run(
+            [sys.executable, "-I", "-c", prelude + RESCUE_WORKSPACE, session],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert done.returncode == 0, done.stderr
+        receipt = json.loads(done.stdout)
+        with tarfile.open(receipt["path"]) as saved:
+            assert "αναφορά.txt" in {name.rpartition("/")[2] for name in saved.getnames()}
+        assert receipt.get("left_out", {}).get("names") == (
+            None if older_image else ["site/current"]
+        )
+    finally:
+        shutil.rmtree(root)
+
+
+def test_a_computer_whose_dispatcher_still_runs_is_never_replaced(tmp_path):
+    """It only failed to answer this time: what is open on it is still there."""
+    guest = Forgetful()
+    computers = open_host(guest, tmp_path / "host")
+    run(computers, "write kept.txt yes")
+    computers.stop("owl")
+    guest.dead.update(guest.allocations)
+    guest.probe = {"bridges": 1}
+    with pytest.raises(DesktopError):
+        run(computers, "cat kept.txt")
+    assert guest.states() == ["stopped"]
+    guest.dead.clear()
+    assert run(computers, "cat kept.txt")["stdout"] == "yes"
+    assert guest.created == ["owl"]
     computers.close()
 
 

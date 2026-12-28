@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import locale
+import re
 from pathlib import Path
 
 import pytest
@@ -293,3 +295,61 @@ def test_text_in_an_unknown_encoding_is_disclosed(tmp_path: Path, options: dict)
     assert "encoding" not in fs_read(root=tmp_path, path="plain.csv", **options)
     # A byte ceiling inside a character is not an encoding problem.
     assert "encoding" not in fs_read(root=tmp_path, path="plain.csv", max_bytes=3)
+
+
+_SAVED_ELSEWHERE = (
+    ("cp1253", "Όνομα;Ποσό\r\nΠαπαδοπούλου;65,50\r\n"),
+    ("cp1252", "Prénom;Montant\r\nZoë;12,00 €\r\n"),
+    ("shift_jis", "名前,金額\r\n田中,100\r\n"),
+)
+
+
+@pytest.mark.parametrize(("encoding", "text"), _SAVED_ELSEWHERE)
+@pytest.mark.parametrize("options", [{}, {"max_lines": 2, "include_line_numbers": False}])
+def test_a_file_is_read_in_the_encoding_it_was_saved_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, encoding: str, text: str, options: dict
+) -> None:
+    monkeypatch.setattr(locale, "getencoding", lambda: "utf-8")  # Windows has its own
+    (tmp_path / "export.csv").write_bytes(text.encode(encoding))
+    refused = fs_read(root=tmp_path, path="export.csv", **options)
+    assert refused["encoding"] == "unknown"
+    assert repr(re.split("[;,]", text)[0]) in refused["encoding_note"]
+    result = fs_read(root=tmp_path, path="export.csv", encoding=encoding, **options)
+    assert result["content"].splitlines() == text.splitlines()
+    assert result["encoding"] == encoding
+
+
+@pytest.mark.parametrize("name", ["", "klingon", "rot13", "unicode_escape", "base64", "a\0b"])
+def test_a_name_that_is_no_text_encoding_is_refused(tmp_path: Path, name: str) -> None:
+    (tmp_path / "a.txt").write_text("a", encoding="utf-8")
+    with pytest.raises(FsError, match="Unknown text encoding"):
+        fs_read(root=tmp_path, path="a.txt", encoding=name)
+
+
+def test_a_read_in_another_encoding_is_not_answered_from_earlier_reads(tmp_path: Path) -> None:
+    text = "Όνομα;Ποσό\nΆννα;5\n"
+    (tmp_path / "export.csv").write_bytes(text.encode("cp1253"))
+    store = SessionStore(
+        enabled=False,
+        sessions_dir=tmp_path / "sessions",
+        session_id="encodings",
+        cwd=str(tmp_path),
+        repo_root=str(tmp_path),
+    )
+    tools = build_tools(
+        root=tmp_path,
+        console=None,
+        store=store,
+        mode="readonly",
+        yes=True,
+        cfg=AppConfig(model="offline"),
+    )
+    read = tools["fs_read"].run
+    window = {"path": "export.csv", "max_lines": 5, "include_line_numbers": False}
+    assert read(window)["encoding"] == "unknown"
+    assert read({**window, "encoding": "cp1251"})["content"] != text
+    assert read({**window, "encoding": "cp1253"})["content"].splitlines() == text.splitlines()
+
+    cache = _SameBatchReadReuseCache()
+    _remember(cache, tmp_path, window, result=read(window))
+    assert _reuse(cache, tmp_path, {**window, "encoding": "cp1253"}) is None

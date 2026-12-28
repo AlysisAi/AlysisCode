@@ -137,3 +137,123 @@ def test_a_reopened_session_keeps_its_summary_not_what_the_summary_replaced(
     shown = _contents(reopened.transcript)
     assert "Old detail that the summary replaced." in shown
     assert "Kept: the launch is on Thursday." not in shown
+
+
+class _RouteClient(_Client):
+    """A client on one exact route that returns reasoning state stamped for it, as real ones do."""
+
+    def __init__(self, model: str, reply: str, session_id: str) -> None:
+        from alysis_code.llm.metadata import (
+            build_provider_route_identity,
+            credential_scope_fingerprint,
+        )
+
+        super().__init__(model, reply)
+        self.route_identity = build_provider_route_identity(
+            protocol="openai_responses",
+            base_url="https://gateway.example/v1",
+            provider_key="fixture",
+            model=model,
+            credential_scope=credential_scope_fingerprint("test-key"),
+            session_scope=credential_scope_fingerprint(session_id),
+        )
+
+    def chat(self, *, messages, **kwargs):
+        from alysis_code.llm.metadata import stamp_provider_metadata_for_route
+
+        super().chat(messages=messages, **kwargs)
+        turn = len(self.requests)
+        state = {
+            "openai_responses": {
+                "reasoning": [
+                    {"type": "reasoning", "id": f"rs_{turn}", "encrypted_content": f"opaque-{turn}"}
+                ]
+            }
+        }
+        return LLMResponse(
+            content=self.reply,
+            tool_calls=[],
+            raw={},
+            provider_metadata=stamp_provider_metadata_for_route(state, self.route_identity),
+        )
+
+
+def _earlier(request: list[dict]) -> list[dict]:
+    """A request's conversation before its last user message, without system text."""
+    last = max(i for i, m in enumerate(request) if m.get("role") == "user")
+    return [m for m in request[:last] if m.get("role") not in {"system", "developer"}]
+
+
+def test_a_session_reopened_on_its_own_route_sends_its_earlier_messages_as_the_live_one_did(
+    tmp_path: Path,
+) -> None:
+    from alysis_code.llm.metadata import PROVIDER_METADATA_KEY
+
+    words = ["Guarda esto: la reunión es el jueves.", "¿Cuándo es la reunión?"]
+    live_client = _RouteClient("model-a", "El jueves.", "owl-live")
+    live = _session(tmp_path, "owl-live", live_client)
+    try:
+        assert live.run_turn(words[0]) == 0
+        assert live.run_turn(words[1]) == 0
+    finally:
+        live.close()
+    live_earlier = _earlier(live_client.requests[-1])
+    assert any(PROVIDER_METADATA_KEY in m for m in live_earlier)
+
+    first = _session(tmp_path, "owl-ada", _RouteClient("model-a", "El jueves.", "owl-ada"))
+    try:
+        assert first.run_turn(words[0]) == 0
+    finally:
+        first.close()
+    client = _RouteClient("model-a", "El jueves.", "owl-ada")
+    second = _session(tmp_path, "owl-ada", client)
+    try:
+        reopen_session(second)
+        assert second.run_turn(words[1]) == 0
+    finally:
+        second.close()
+    earlier = _earlier(client.requests[-1])
+
+    def comparable(messages: list[dict]) -> list[tuple]:
+        # Session blocks name each session's own notes folder; the conversation is what matters.
+        return [
+            (
+                m.get("role"),
+                m.get("content"),
+                (m.get(PROVIDER_METADATA_KEY) or {}).get("openai_responses"),
+            )
+            for m in messages
+            if m.get("role") == "assistant" or m.get("content") in words
+        ]
+
+    # The reasoning the model produced comes back with the message it belongs to, so the request
+    # carries the same earlier conversation as a session that never closed.
+    assert comparable(earlier) == comparable(live_earlier)
+    stamps = [
+        m[PROVIDER_METADATA_KEY]["_route_identity"] for m in earlier if PROVIDER_METADATA_KEY in m
+    ]
+    assert stamps == [client.route_identity.as_metadata()]
+
+
+def test_provider_state_without_a_route_stamp_does_not_come_back(tmp_path: Path) -> None:
+    from alysis_code.llm.metadata import PROVIDER_METADATA_KEY
+    from alysis_code.session_reopen import _route_bound_provider_state
+
+    legacy = {
+        "role": "assistant",
+        "content": "Hecho.",
+        PROVIDER_METADATA_KEY: {"openai_responses": {"reasoning": [{"id": "rs_old"}]}},
+        "reasoning_content": "viejo",
+    }
+    stamped = {
+        "role": "assistant",
+        "content": "済み。",
+        PROVIDER_METADATA_KEY: {
+            "openai_responses": {"reasoning": [{"id": "rs_new"}]},
+            "_route_identity": {"version": 1, "fingerprint": "f"},
+        },
+    }
+    kept = _route_bound_provider_state([{"role": "user", "content": "hola"}, legacy, stamped])
+    assert kept[1] == {"role": "assistant", "content": "Hecho."}
+    assert kept[2][PROVIDER_METADATA_KEY] == stamped[PROVIDER_METADATA_KEY]
+    assert legacy[PROVIDER_METADATA_KEY]  # the log's own copy is left as it was

@@ -46,7 +46,8 @@ tool or works with whichever tools are present; such a skill is offered in every
 name starts with a letter and has at most 64 letters, digits, `_` or `-`; anything else makes
 the skill invalid.
 
-Unknown frontmatter keys are ignored for interoperability.
+Unknown frontmatter keys are ignored for interoperability. A one-line value that YAML can't read
+without quotes, such as `description: Use when: ...`, is taken as text.
 
 ## Discovery Paths
 

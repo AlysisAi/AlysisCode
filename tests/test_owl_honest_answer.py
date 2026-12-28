@@ -1,6 +1,7 @@
 """An owl that said it would start on something and then found no way to do it: its own honest
 answer is shown, while an answer that claims a result no step showed keeps the host's card."""
 
+import json
 from contextlib import closing
 from types import SimpleNamespace
 
@@ -62,7 +63,8 @@ def _run(
         def chat(self, *, messages, **kwargs):
             if messages[0]["content"] == RESULT_CHECK_INSTRUCTIONS:
                 checks.append(messages[-1]["content"])
-                return LLMResponse(verdict, [], {})
+                read = verdict(checks[-1]) if callable(verdict) else verdict
+                return LLMResponse(read, [], {})
             self.turn_calls += 1
             told.append(sum(RESULT_UNFOLLOWED in str(m.get("content")) for m in messages))
             if self.turn_calls == 1 and (ack or search):
@@ -180,6 +182,44 @@ def test_an_owl_told_its_claim_was_not_shown_can_take_the_step(
     assert len([e for e in events if e["type"] == "step.started"]) == 1, events
     assert terminal["type"] == "turn.done", events
     assert terminal["summary"] == found
+    assert claimed not in repr(events)
+
+
+@pytest.mark.parametrize(
+    ("ask", "note", "claimed", "honest"),
+    [
+        (
+            "The Schmidts cancelled.",
+            "I'll update the bookings.",
+            "I updated the booking sheet.",
+            "Without the Schmidts, 140 euros are left. I haven't changed the sheet.",
+        ),
+        (
+            "Οι Schmidt ακύρωσαν.",
+            "Ενημερώνω τις κρατήσεις.",
+            "Ενημέρωσα το φύλλο με τις κρατήσεις.",
+            "Χωρίς τους Schmidt μένουν 140 ευρώ. Δεν άλλαξα το φύλλο.",
+        ),
+    ],
+)
+def test_an_owl_told_its_note_went_unfollowed_is_still_told_about_a_claim(
+    workspace, monkeypatch, ask, note, claimed, honest
+):
+    """Its first draft came with no step after its opening note, so it was sent back for that. The
+    claim in its next draft is told apart, instead of leaving the person with a card and no words."""
+    terminal, events, checks, told = _run(
+        workspace,
+        monkeypatch,
+        ask=ask,
+        note=note,
+        answer=claimed,
+        verdict=lambda reply: json.dumps({"claims_result": claimed in reply}),
+        search=False,
+        corrected=lambda _calls: LLMResponse(honest, [], {}),
+    )
+    assert told == 1 and len(checks) == 2
+    assert terminal["type"] == "turn.done", events
+    assert terminal["summary"] == honest
     assert claimed not in repr(events)
 
 
@@ -308,6 +348,20 @@ def test_the_result_check_reads_the_models_verdict(content, claims):
     assert answer_claims_result(chat, draft) is claims
     assert seen[0][0]["content"] == RESULT_CHECK_INSTRUCTIONS
     assert draft in seen[0][1]["content"]
+
+
+def test_the_result_check_reads_what_the_failed_steps_answered():
+    seen = []
+
+    def chat(messages):
+        seen.append(json.loads(messages[1]["content"]))
+        return _reply('{"claims_result": false}')
+
+    damaged = "This file is damaged or incomplete, so it can't be opened."
+    answer_claims_result(chat, "Το αρχείο είναι κατεστραμμένο.", failed_steps=[damaged, "x" * 900])
+    answer_claims_result(chat, "Το αρχείο είναι κατεστραμμένο.")
+    assert seen[0]["failed_steps"] == [damaged, "x" * 600]
+    assert "failed_steps" not in seen[1]
 
 
 def test_the_result_check_asks_once_more_then_gives_up():

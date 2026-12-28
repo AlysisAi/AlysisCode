@@ -162,6 +162,72 @@ def test_the_persons_input_keeps_its_order_and_only_waiting_moves_merge():
     ]
 
 
+def cut(text):
+    data = text.encode("latin-1")
+    return struct.pack("!BxxxI", 6, len(data)) + data
+
+
+def test_the_persons_paste_brings_their_own_text_and_nothing_else_does():
+    client = RfbClient()
+    client.feed(HANDSHAKE)
+    press_v = key(True, 0xFFE3) + key(True, 0x76) + key(False, 0x76) + key(False, 0xFFE3)
+    # The app sends the person's clipboard and presses Ctrl+V: their text is what is pasted.
+    _, events = client.feed(cut("Contraseña: s3crét\nfin") + press_v)
+    assert events == [{"kind": "text", "text": "Contraseña: s3crét\nfin"}]
+    # A Ctrl+V with no text before it pastes what the computer's own clipboard holds.
+    _, events = client.feed(press_v)
+    assert events == [{"kind": "key", "keys": ["0xffe3", "0x76"]}]
+    # Text that was not pasted right away does not turn up with a later paste.
+    _, events = client.feed(cut("éarlier") + key(True, 0x61) + press_v)
+    assert [event["kind"] for event in events] == ["key", "key"]
+    # A long text goes whole, in parts the computer's input takes.
+    long = "ä" * 20_000
+    _, events = client.feed(cut(long) + press_v)
+    assert [event["kind"] for event in events] == ["text"] * 3
+    assert "".join(event["text"] for event in events) == long
+
+
+def test_keys_held_with_a_click_or_the_wheel_go_with_it():
+    client = RfbClient()
+    client.feed(HANDSHAKE)
+    _, events = client.feed(
+        key(True, 0xFFE3)
+        + pointer(0, 5, 6)
+        + pointer(1, 5, 6)
+        + pointer(0, 5, 6)
+        + pointer(8, 5, 6)
+    )
+    assert events[1] == {"kind": "pointer", "x": 5, "y": 6, "buttons": 1, "keys": ["0xffe3"]}
+    assert events[3] == {"kind": "scroll", "x": 5, "y": 6, "ticks": -1, "keys": ["0xffe3"]}
+    assert "keys" not in events[0] and "keys" not in events[2]
+    _, events = client.feed(key(False, 0xFFE3) + pointer(1, 5, 6))
+    assert events == [{"kind": "pointer", "x": 5, "y": 6, "buttons": 1}]
+
+
+def test_a_text_sent_as_keys_arrives_whole_however_slow_the_computer_is():
+    sent, gate, taken = [], threading.Event(), threading.Event()
+
+    def send(event):
+        taken.set()
+        gate.wait(5)
+        sent.append(event)
+
+    queue = InputQueue(send)
+    text = "Καλημέρα κόσμε " * 200
+    for character in text:
+        queue.put({"kind": "key", "keys": [f"0x{0x01000000 | ord(character):x}"]})
+        taken.wait(5)
+    gate.set()
+    queue.close({"kind": "release"})
+    assert sent[-1] == {"kind": "release"}
+    presses = [
+        keys
+        for event in sent[:-1]
+        for keys in (event["presses"] if event["kind"] == "presses" else [event["keys"]])
+    ]
+    assert "".join(chr(int(keys[0], 16) & 0xFFFFFF) for keys in presses) == text
+
+
 @pytest.fixture
 def api(tmp_path):
     guest = Guest()

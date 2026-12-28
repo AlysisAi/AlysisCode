@@ -6,6 +6,7 @@ import base64
 import contextvars
 import hashlib
 import json
+import re
 import shlex
 import shutil
 import subprocess
@@ -13,12 +14,14 @@ import sys
 import threading
 from collections.abc import Callable
 from dataclasses import asdict, replace
+from itertools import takewhile
 from pathlib import Path
 from typing import Any
 
 from . import committed_edits
 from .config import ConfigError
 from .diff_paths import iter_patch_paths
+from .engine_program import engine_program
 from .host_read_worker import (
     FILESYSTEM_ONLY_TOOLS,
     MAX_REQUEST_BYTES,
@@ -37,16 +40,20 @@ from .interrupted_writes import (
     outcome,
     touched_files,
 )
+from .linux_containment import held_by_running_commands
 from .macos_access import FileIdentity
 from .patient_wait import FILE_WORK, patiently
 from .process_reaping import CommandCancelledError, CommandCleanupError
 from .project_folders import allowed_roots
+from .sandbox_bookkeeping import kept_from_a_running_command
 from .sandbox_runner import (
     bubblewrap_is_refused,
     build_shell_runner_from_settings,
+    host_name,
     select_shell_sandbox_backend,
 )
 from .sandbox_settings import ShellSandboxSettings, host_sandbox_holds_engine
+from .skills.conventions import is_instruction_file
 from .unfinished_changes import ChangeNote, has_notes, left_by_ended_engines, note_change
 
 
@@ -79,6 +86,11 @@ def _said_of(left: dict[str, list[str]]) -> str:
             f"content from before is in {', '.join(left['waiting'])}; Alysis tries again when "
             "it is next started in this folder."
         )
+    if left["altered"]:
+        said += (
+            f" {', '.join(left['altered'])} no longer holds what was there before this step: "
+            "another program changed it. So it was not put back. Look at it before using it."
+        )
     return said
 
 
@@ -93,28 +105,8 @@ def _why_stopped(failure: BaseException) -> str:
     return "its program ended without an answer"
 
 
-# The worker loads this package from its own folder instead of letting Python search
-# sys.path for it. In an editable install that search lists the checkout around the
-# package, which the sandbox does not grant: only the package and the interpreter's
-# installations are readable there. The folder travels as hex so that no quote or
-# other character in it can change how a shell or launcher splits the command.
-_WORKER_BOOTSTRAP = (
-    "import importlib.util, os, runpy, sys; "
-    "package = bytes.fromhex({package_hex!r}).decode('utf-8'); "
-    "spec = importlib.util.spec_from_file_location("
-    "'alysis_code', os.path.join(package, '__init__.py'), submodule_search_locations=[package]); "
-    "module = importlib.util.module_from_spec(spec); "
-    "sys.modules['alysis_code'] = module; "
-    "spec.loader.exec_module(module); "
-    "runpy.run_module('alysis_code.host_read_worker', run_name='__main__', alter_sys=True)"
-)
-
-
 def _worker_argv() -> list[str]:
-    if getattr(sys, "frozen", False):
-        return [sys.executable, "--alysis-internal-file-worker"]
-    package = str(Path(__file__).resolve().parent).encode("utf-8").hex()
-    return [sys.executable, "-I", "-B", "-c", _WORKER_BOOTSTRAP.format(package_hex=package)]
+    return engine_program("alysis_code.host_read_worker", "--alysis-internal-file-worker")
 
 
 def _launch_failure(completed: Any) -> str:
@@ -123,6 +115,13 @@ def _launch_failure(completed: Any) -> str:
     lines = [line.strip() for line in str(completed.stderr or "").splitlines()]
     reason = next((line for line in lines if line.startswith("bwrap: ")), "")
     return f" ({reason[:200]})" if reason else ""
+
+
+def _patch_takes_files_away(arguments: dict[str, Any]) -> bool:
+    patch = str(arguments.get("patch") or "")
+    return (
+        re.search(r"^(\+\+\+ /dev/null|deleted file mode|rename from) ?", patch, re.M) is not None
+    )
 
 
 def _changed_paths(name: str, arguments: dict[str, Any]) -> tuple[str, ...]:
@@ -257,9 +256,19 @@ class ContainedReadTools:
     def _settle_files(
         self, operation: str, tool: str, files: list[TouchedFile]
     ) -> dict[str, list[str]]:
+        folders = allowed_roots(self.root)
         return self.run_write(
             SETTLE_TOOL,
-            {"operation": operation, "tool": tool, "files": [asdict(file) for file in files]},
+            {
+                "operation": operation,
+                "tool": tool,
+                "files": [asdict(file) for file in files],
+                "instructions": [
+                    file.path
+                    for file in files
+                    if is_instruction_file(folders[0] / file.path, folders=folders)
+                ],
+            },
         )
 
     def run(
@@ -302,7 +311,8 @@ class ContainedReadTools:
         if name != SETTLE_TOOL:
             self.finish_earlier_changes(again=True)
         expected = committed_edits.expected_worker_edit(self.root, name, arguments)
-        raw = self._request(name, arguments)
+        in_place = self._keeps_the_file_of_a_running_command(name, arguments)
+        raw = self._request(name, {**arguments, "in_place": True} if in_place else arguments)
         files = [] if name == SETTLE_TOOL else touched_files(name, arguments)
         note = None
         try:
@@ -345,6 +355,30 @@ class ContainedReadTools:
             raise failure
         raise ConfigError(f"{name} did not finish: {_why_stopped(failure)}. {state}") from failure
 
+    def _keeps_the_file_of_a_running_command(self, name: str, arguments: dict[str, Any]) -> bool:
+        """Whether this change must go into the same file, for a command not to get it.
+
+        A running command is kept from AGENTS.md and the like by a hold on the file that was
+        there. A new text can be written into it; any other change would end the hold.
+        """
+        if not sys.platform.startswith("linux") or name in {"fs_mkdir", SETTLE_TOOL}:
+            return False
+        if select_shell_sandbox_backend(self.settings).backend != "bwrap":
+            return False
+        changed = {(self.root / path).resolve(): path for path in _changed_paths(name, arguments)}
+        if name == "git_apply_patch" and _patch_takes_files_away(arguments):
+            # Git also removes the folders this leaves empty, up to the project itself.
+            roots = allowed_roots(self.root)
+            for path in list(changed):
+                below = takewhile(lambda folder: folder not in roots, path.parents)
+                changed.update((folder, str(folder)) for folder in below)
+        held = held_by_running_commands(changed)
+        if not held:
+            return False
+        if name in {"fs_write_prepared", "fs_edit_prepared"} and all(map(Path.is_file, held)):
+            return True
+        raise ConfigError(kept_from_a_running_command(sorted(changed[path] for path in held)))
+
     def _close_note(self, note: ChangeNote) -> None:
         try:
             if left_behind(self.root, note.operation, note.files):
@@ -376,7 +410,7 @@ class ContainedReadTools:
             return "The folder is there." if made else "The folder was not made; try again."
         if not files:
             return "Look at the folder before going on."
-        left: dict[str, list[str]] = {"kept": [], "waiting": []}
+        left: dict[str, list[str]] = {"kept": [], "waiting": [], "altered": []}
         if operation is not None and left_behind(self.root, operation, files):
             # The person's file may be waiting under another name. This runs to its
             # end also when the change itself was stopped by the person.
@@ -431,6 +465,7 @@ class ContainedReadTools:
         # A caller that allows less time than a quiet step may take keeps its limit.
         patience = FILE_WORK if budget > FILE_WORK.quiet_s else None
         cancel_check = cancel_check or (lambda: False)
+        renamed = False
         if choice.backend == "windows-mxc":
             run_worker = getattr(runner, "run_file_worker", None)
             if run_worker is None:
@@ -440,6 +475,7 @@ class ContainedReadTools:
                     root=self.root,
                     arguments=arguments,
                     tool=tool,
+                    changes=changes,
                     timeout_s=budget,
                     cancel_check=cancel_check,
                 )
@@ -463,6 +499,7 @@ class ContainedReadTools:
                 )
         else:
             argv = [*_worker_argv(), *arguments]
+            renamed = choice.backend == "bwrap"
             if choice.backend == "windows-native":
                 from .windows_sandbox import powershell_literal
 
@@ -478,8 +515,11 @@ class ContainedReadTools:
                     timeout_s=budget,
                     cancel_check=cancel_check,
                     **(
-                        {"system_path_only": True}
-                        if choice.backend == "bwrap" and tool in FILESYSTEM_ONLY_TOOLS
+                        {
+                            "system_path_only": tool in FILESYSTEM_ONLY_TOOLS,
+                            "file_tool": write,
+                        }
+                        if choice.backend == "bwrap"
                         else {}
                     ),
                 )
@@ -495,11 +535,9 @@ class ContainedReadTools:
             or envelope.get("ok") is not True
             or not isinstance(envelope.get("result"), dict)
         ):
-            detail = (
-                envelope.get("error", "invalid response")
-                if isinstance(envelope, dict)
-                else "invalid response"
-            )
+            # The tool's own answer, such as a file that isn't there: no refusal of the sandbox.
+            detail = envelope.get("error") if isinstance(envelope, dict) else None
+            detail = detail or "The sandbox gave no valid answer to this file step."
             if isinstance(envelope, dict) and isinstance(envelope.get("stale_path"), str):
                 from .tools.fs import StaleFileError
 
@@ -514,7 +552,11 @@ class ContainedReadTools:
                 and envelope.get("error_code") == "git_directory_access_denied"
             ):
                 raise ContainedGitDirectoryError(str(detail)[:2000])
-            raise ConfigError(f"Contained read refused: {str(detail)[:2000]}")
+            raise ConfigError(str(detail)[:2000])
         if expected_edit is not None:
             committed_edits.relay_worker(self.root, expected_edit, envelope.get("committed_edit"))
-        return envelope["result"]
+        result = envelope["result"]
+        if renamed and isinstance(listed := result.get("root"), str):
+            # The project has another name in there, which opens nothing for the person.
+            result["root"] = str(host_name(listed, self.root))
+        return result
