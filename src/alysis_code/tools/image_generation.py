@@ -44,6 +44,9 @@ _SOURCE_FORMATS = {
 }
 # A phone writes MPO: a JPEG with a second picture (its light or depth) behind the first.
 _READABLE_SOURCE_FORMATS = (*_SOURCE_FORMATS, "MPO", "GIF")
+# The longest side of a picture to change that an image service reads; none draws larger. Sent
+# larger, a photo only takes longer to send, and a 4K one ran the account's service out of memory.
+_SOURCE_LONGEST_SIDE = 2048
 _EXIF_ORIENTATION = 0x0112
 _PROVIDER_CODE_CHARACTERS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_.-")
 
@@ -351,6 +354,20 @@ def generate_images(
         "output_paths": [item["path"] for item in images],
         "size": normalized_size,
         "quality": normalized_quality,
+        **(
+            {
+                "quality_note": (
+                    f"Made at {normalized_quality}, the person's picture quality setting, not at "
+                    f"{asked}: no picture goes past the setting. If the person asked for a higher "
+                    "quality, tell them in one sentence that they can raise it in Settings; "
+                    "otherwise don't mention it."
+                )
+            }
+            if (asked := str(quality or "").strip().casefold())
+            and asked != normalized_quality
+            and _above_setting(settings, asked)
+            else {}
+        ),
         "background": normalized_background,
         "prompt_sha256": hashlib.sha256(clean_prompt.encode("utf-8")).hexdigest(),
         "revised_prompts": revised_prompts,
@@ -367,17 +384,31 @@ def resolve_quality(settings: ImageGenerationConfig, requested: str | None) -> s
     A quality the request names must be one the connection accepts; the error lists those, so
     the model can ask again or tell the person. Without one, the person's setting is used; when
     the connection does not accept that setting, the provider chooses ("auto"), as it does when
-    the connection declares nothing else.
+    the connection declares nothing else. A request for "auto" names no preference, so the
+    setting applies: the provider's own choice could go past it.
     """
     accepted = settings.qualities or IMAGE_QUALITIES
     named = str(requested or "").strip().casefold()
+    if named == "auto":
+        named = ""
     if named:
         if named not in accepted:
             raise ImageGenerationError("quality must be one of: " + ", ".join(accepted))
-        return named
+        return named if _above_setting(settings, named) is None else settings.quality
     if settings.quality in accepted:
         return settings.quality
     return "auto"
+
+
+def _above_setting(settings: ImageGenerationConfig, named: str) -> str | None:
+    """The person's setting when ``named`` is a higher quality than it. The setting is what each
+    picture may take of their usage: asked unprompted, models chose a higher one."""
+    ordered = [quality for quality in IMAGE_QUALITIES if quality != "auto"]
+    accepted = settings.qualities or IMAGE_QUALITIES
+    setting = settings.quality
+    if setting not in accepted or setting not in ordered or named not in ordered:
+        return None
+    return setting if ordered.index(named) > ordered.index(setting) else None
 
 
 def _resolve_runtime(
@@ -494,6 +525,7 @@ def _source_image(data: bytes, *, max_bytes: int, max_pixels: int) -> tuple[str,
             if (
                 image_format not in _SOURCE_FORMATS
                 or width * height > max_pixels
+                or max(width, height) > _SOURCE_LONGEST_SIDE
                 or getattr(opened, "is_animated", False)
                 or _turn_upright(opened) is not None
             ):
@@ -541,14 +573,24 @@ def _redrawn_source(opened: Any, *, max_bytes: int, max_pixels: int) -> tuple[st
         colours = None  # It stays as large however small the picture gets.
     width, height = opened.size
     # Before anything copies it: a JPEG is even read at the smaller size.
-    scale = min(1.0, math.sqrt(max_pixels / (width * height)))
+    scale = min(
+        1.0, math.sqrt(max_pixels / (width * height)), _SOURCE_LONGEST_SIDE / max(width, height)
+    )
     if not photo:
         opened.load()
+        if opened.mode.startswith("I"):
+            # 16-bit grey (scans, X-rays) as 8-bit grey: turned into colour as it is, every
+            # value above 255 is cut to white.
+            opened = opened.convert("I").point(lambda value: value / 257).convert("L")
         mode = "RGBA" if opened.has_transparency_data else "RGB"
         if opened.mode != mode:
             opened = opened.convert(mode)
     if scale < 1:
-        opened.thumbnail((max(1, int(width * scale)), max(1, int(height * scale))))
+        # The box a pixel wider than the scaled side, so the side meant to be the longest comes
+        # out exactly that long, never a pixel short.
+        longest = max(1, int(max(width, height) * scale + 1e-6))
+        box = (longest, longest + 1) if width >= height else (longest + 1, longest)
+        opened.thumbnail(box)
     # Not ImageOps.exif_transpose: it writes the other notes again, which a damaged one ends.
     turn = _turn_upright(opened)
     picture = opened if turn is None else opened.transpose(turn)

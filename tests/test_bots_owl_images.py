@@ -563,8 +563,8 @@ def test_what_the_library_would_refuse_is_refused_before_a_charged_request(tmp_p
 
 def test_owls_use_the_persons_quality_unless_asked_and_the_declared_edit_model(tmp_path, provider):
     """The account's image service declares its own endpoint, models and qualities; the owl's
-    requests carry the connection's own key there, the person's quality unless the person
-    asked for another, and changes go to the edit model."""
+    requests carry the connection's own key there, the person's quality, never a higher one,
+    and changes go to the edit model."""
     images = "https://images.example.invalid/v1"
     declared = {
         "enabled": True,
@@ -586,7 +586,9 @@ def test_owls_use_the_persons_quality_unless_asked_and_the_declared_edit_model(t
     store, bot, task = owl(tmp_path)
     runtime = runtime_for(store, [ModelConnection("default", "default", connection, default=True)])
     made = call(runtime, task, "create_image", {"prompt": GREEK, "name": "κουκουβάγια.png"})
-    call(runtime, task, "create_image", {"prompt": CHINESE, "name": "猫头鹰.png", "quality": "max"})
+    held = call(
+        runtime, task, "create_image", {"prompt": CHINESE, "name": "猫头鹰.png", "quality": "max"}
+    )
     call(
         runtime,
         task,
@@ -603,7 +605,14 @@ def test_owls_use_the_persons_quality_unless_asked_and_the_declared_edit_model(t
         "Bearer connection-key"
     }
     assert (sent_json(first)["model"], sent_json(first)["quality"]) == ("maker-model", "low")
-    assert sent_json(second)["quality"] == "max"
+    # The person's setting is the highest a picture is made at, and the owl is told so: told
+    # only that it was saved, an owl said it was made at the quality asked for.
+    assert sent_json(second)["quality"] == "low"
+    assert held["quality_note"].startswith(
+        "Made at low, the person's picture quality setting, not at max"
+    )
+    assert "Settings" in held["quality_note"]
+    assert "quality_note" not in made
     fields, _picture = sent_form(edit)
     assert (fields["model"], fields["quality"]) == ("editor-model", "low")
     # A quality the service does not accept is refused plainly, before any request.

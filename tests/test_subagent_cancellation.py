@@ -834,6 +834,8 @@ def test_invalid_foreground_result_gets_one_durable_terminal_event(
         result = tool.run({"task": "Missing the required role name."})
 
         assert result["error"] == "Missing required argument: name"
+        # It names the helpers there are, so the next call can give one.
+        assert "explorer" in result["available_subagents"]
         assert result["run_id"] in coordinator._children
         terminal_payloads = [
             event["payload"] for event in store.events_snapshot() if event["type"] == "subagent_end"

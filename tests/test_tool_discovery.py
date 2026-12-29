@@ -331,11 +331,13 @@ def test_large_ide_catalog_discovers_optional_tools_through_normal_dispatch(tmp_
     replacement_model = "other-work-model"
     monkeypatch.setattr(session_module, "_make_session_llm_client", lambda **_kwargs: client)
     config = AppConfig(model=client.model, routing_mode="code_only", skills_enabled=False)
+    # Windows small enough that the catalog is large for them: on a quarter of a large window
+    # the built-ins all go with every request.
     config.extra_fields = {
         "model_metadata_overrides": {
             "models": {
                 model: {
-                    "context_window_tokens": 128_000,
+                    "context_window_tokens": 32_000,
                     "max_output_tokens": 4096,
                 }
                 for model in (client.model, replacement_model)

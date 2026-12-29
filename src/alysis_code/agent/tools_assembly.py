@@ -751,7 +751,7 @@ _BUILTIN_MODEL_DESCRIPTIONS: dict[str, str] = {
     ),
     "web_fetch": "Fetch a supplied/search URL.",
     "asset_view": "View a local image, crop, PDF page, or timestamped video frame.",
-    "artifact_check": "Check a finished document and render its pages for review.",
+    "artifact_check": "Render and check Word, Excel, PowerPoint or PDF files.",
     "document_operation": "Read or search any local document, email or archive, or a whole folder in one call; create, inspect, edit and recalculate Office files and PDFs without shell_run. Before creating, describe; before editing Office files, inspect; give the last change check true.",
     "capability_status": "Inspect web/visual readiness and available local PDF/Office creation, editing and review routes.",
     "web_search": (
@@ -4898,6 +4898,13 @@ def build_tools(
             except (ImageGenerationError, DeadlineExhausted) as exc:
                 raise AgentRuntimeError(f"Image generation failed: {exc}") from exc
             store.append("image_generated", dict(result))
+            # Told only that it succeeded, a model sometimes made the same picture again, in
+            # other words, right after the first: the person got two and paid for both. The rest
+            # of a task (a document the picture goes in, an answer) still follows.
+            result["next"] = (
+                "The picture is made. Go on with the task; don't make it again unless the person "
+                "asked for a change or more pictures."
+            )
             return result
 
         picture_parameters = copied_tool_parameters("image_generate")

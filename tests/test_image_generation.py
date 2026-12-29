@@ -353,14 +353,44 @@ def _written(picture: Image.Image, kind: str, **options) -> bytes:
     return out.getvalue()
 
 
-def test_a_phones_photo_in_full_resolution_is_sent_smaller(tmp_path: Path) -> None:
-    # 24 megapixels, what phones write unless told otherwise.
-    sent, kind = _sent_to_change(tmp_path, _written(_photo((5712, 4284)), "JPEG"))
+@pytest.mark.parametrize(
+    "size",
+    [(5712, 4284), (3840, 2160), (2160, 3840), (2600, 2600)],
+    ids=["a phone's 24 megapixels", "a 4K screen", "4K upright", "square"],
+)
+def test_a_photo_larger_than_the_service_reads_is_sent_smaller(tmp_path: Path, size) -> None:
+    # Sent as it was, a 4K photo ran the account's picture service out of memory, and nothing
+    # was changed. No service draws a picture larger than it reads, at most 2048 on a side.
+    sent, kind = _sent_to_change(tmp_path, _written(_photo(size), "JPEG"))
     with Image.open(io.BytesIO(sent)) as picture:
         width, height = picture.size
     assert kind == "image/jpeg"
-    assert 16_000_000 < width * height <= 16_777_216
-    assert width / height == pytest.approx(5712 / 4284, abs=0.001)
+    assert max(width, height) == 2048
+    assert width / height == pytest.approx(size[0] / size[1], abs=0.002)
+
+
+def test_a_16_bit_grey_scan_is_sent_smaller_with_its_greys(tmp_path: Path) -> None:
+    # Scans and X-rays are often 16-bit grey. Drawn smaller, one came out plain white: turned
+    # into colour, every value above 255 was cut to white, and the change of it was charged.
+    scan = Image.new("I", (2600, 2000), 0)
+    scan.paste(65535 // 2, (0, 0, 1300, 2000))
+    scan.paste(65535 // 4, (1300, 0, 2600, 2000))
+    source = _written(scan.convert("I;16"), "PNG")
+    with Image.open(io.BytesIO(source)) as written:
+        assert written.mode == "I;16" and written.convert("RGB").getpixel((100, 100)) == (255,) * 3
+    sent, kind = _sent_to_change(tmp_path, source)
+    with Image.open(io.BytesIO(sent)) as picture:
+        assert (kind, max(picture.size)) == ("image/png", 2048)
+        left, right = (
+            picture.convert("L").getpixel((100, 100)),
+            picture.convert("L").getpixel((1900, 100)),
+        )
+    assert abs(left - 127) <= 2 and abs(right - 63) <= 2
+
+
+def test_a_photo_the_service_reads_whole_is_sent_as_it_is(tmp_path: Path) -> None:
+    source = _written(_photo((2048, 1536)), "JPEG")
+    assert _sent_to_change(tmp_path, source) == (source, "image/jpeg")
 
 
 def test_a_phones_photo_with_a_second_picture_inside_is_sent_as_a_photo(tmp_path: Path) -> None:
@@ -413,7 +443,7 @@ def test_a_photo_whose_notes_are_damaged_can_still_be_changed(tmp_path: Path) ->
     (tmp_path / "μπλε.png").unlink()
     sent, _ = _sent_to_change(tmp_path, _written(_photo((5712, 4284)), "JPEG", **damaged))
     with Image.open(io.BytesIO(sent)) as picture:
-        assert 16_000_000 < picture.width * picture.height <= 16_777_216
+        assert picture.size == (2048, 1536)
 
 
 @pytest.mark.parametrize("kind", ["JPEG", "PNG", "WEBP"])
@@ -607,9 +637,16 @@ def _sent(request: httpx.Request) -> dict[str, str]:
     [
         ("medium", None, "medium"),  # the person's setting when the request names none
         ("low", None, "low"),
-        ("medium", "max", "max"),  # a quality the person asked for in the chat
-        ("high", "xhigh", "xhigh"),
-        ("medium", "auto", None),  # auto lets the provider choose: nothing is sent
+        ("high", "low", "low"),  # a lower quality the person asked for in the chat
+        ("medium", "medium", "medium"),
+        # The setting is the highest: asked unprompted, models chose a higher one, and each
+        # picture took more of the person's usage than they had set.
+        ("medium", "max", "medium"),
+        ("low", "high", "low"),
+        ("auto", "high", "high"),  # no setting to hold to: the provider's own choice
+        # Asked for, auto is no preference: the provider's own choice could go past the setting.
+        ("medium", "auto", "medium"),
+        ("auto", "auto", None),  # the person left it to the provider: nothing is sent
     ],
 )
 def test_the_request_goes_out_with_the_named_quality_or_the_persons_setting(
@@ -627,6 +664,9 @@ def test_the_request_goes_out_with_the_named_quality_or_the_persons_setting(
     )
     assert _sent(seen[0]).get("quality") == sent
     assert result["quality"] == (sent or "auto")
+    # Held to the setting, the model knows why, so it can tell a person who asked for more.
+    held = named not in (None, "auto") and sent != named
+    assert ("Settings" in result.get("quality_note", "")) == held
 
 
 def test_a_quality_the_connection_does_not_accept_is_refused_before_any_request(tmp_path) -> None:
@@ -642,6 +682,23 @@ def test_a_quality_the_connection_does_not_accept_is_refused_before_any_request(
             transport=_answering(seen, _png_bytes()),
         )
     assert seen == []
+
+
+@pytest.mark.parametrize("named", ["auto", " AUTO ", ""])
+def test_auto_where_the_connection_takes_no_auto_is_the_persons_setting(tmp_path, named) -> None:
+    # The tool offers auto, the provider's own choice. A connection that declares qualities
+    # without it (the account's service) refused the picture; no preference is the setting.
+    seen: list[httpx.Request] = []
+    result = generate_images(
+        root=tmp_path,
+        cfg=_enabled_config(quality="low", qualities=["low", "medium", "high", "xhigh", "max"]),
+        fallback_api_key="test-key",
+        prompt="Ένα ήσυχο λιμάνι την αυγή",
+        output_path="harbour.png",
+        quality=named,
+        transport=_answering(seen, _png_bytes()),
+    )
+    assert _sent(seen[0])["quality"] == "low" and result["quality"] == "low"
 
 
 def test_a_setting_the_connection_does_not_accept_leaves_the_choice_to_the_provider(

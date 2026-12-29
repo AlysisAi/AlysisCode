@@ -684,7 +684,8 @@ def test_posix_image_publication_sends_only_bytes_and_relative_target(protected,
     result = build(cfg=cfg)["image_generate"].run(
         {"prompt": "synthetic", "output_path": "project/image.png"}
     )
-    assert result == {"created": True}
+    # The service's result, and what the model does next.
+    assert result.pop("next") and result == {"created": True}
     assert calls == [
         # The output folder is reached through the same writer before the picture is paid for.
         ("fs_mkdir", {"path": "project", "parents": True, "exist_ok": True}),

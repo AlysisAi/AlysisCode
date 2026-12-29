@@ -215,10 +215,13 @@ def test_owl_offers_public_web_on_first_request_under_tool_pressure(
     model = PrefersDiscovery()
     first = _Engine(workspace, monkeypatch, model)
     try:
-        # Discovery behavior is unchanged for the default (managed browser) host.
+        # The default (managed browser) host keeps its other built-ins behind search too, but
+        # not the web: a model that doesn't search would never use it.
         default = first.call("session/new", first.setup("Default host."))["sessionId"]
         first.ask(default, "Say hello.")
-        assert {"web_search", "web_fetch"}.isdisjoint(model.tools.pop())
+        offered = set(model.tools.pop())
+        assert {"web_search", "web_fetch", "tool_search"} <= offered
+        assert "repo_map" not in offered
 
         params = first.setup("Owl host.")
         params["mcpServers"] = servers

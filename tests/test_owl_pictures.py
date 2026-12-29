@@ -210,8 +210,10 @@ def test_the_person_sees_a_picture_as_soon_as_the_owl_made_it(workspace, monkeyp
     assert [asked["prompt"] for asked in service.asked] == ["μια κουκουβάγια"]
     assert "summary" not in service.asked[0]
     assert (workspace / "λογότυπο.png").is_file()
-    # The owl knows that its person has it.
+    # The owl knows that its person has it, and not to make it again: told only that it
+    # succeeded, an owl made the same picture again in other words, and its person paid twice.
     assert '"shown_in_chat":["λογότυπο.png"]' in owl.read[-1]
+    assert "The picture is made. Go on with the task; don't make it again" in owl.read[-1]
     assert owl.checked == []
     # The picture, then the answer: the picture is the turn's result, so no reminder that
     # nothing changed sends the owl looking for one.
