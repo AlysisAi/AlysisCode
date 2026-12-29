@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "servers": {
+    "specstream": {
+      "transport": "http",
+      "url": "https://api.specstream.ai/mcp?tools=search",
+      "headers": {
+        "Authorization": "Bearer ${SPECSTREAM_API_KEY}"
+      },
+      "trust": "explicit",
+      "enabled_in": ["interactive_chat", "one_shot"],
+      "allowed_tools": ["search_web", "read_pages"]
+    }
+  }
+}
