@@ -308,6 +308,8 @@ class OwlImages(OwlDocuments):
             "format": image["format"],
             "bytes": saved["size_bytes"],
             "sha256": saved["sha256"],
+            # Held to the person's quality setting: the owl can tell a person who asked for more.
+            **({"quality_note": result["quality_note"]} if result.get("quality_note") else {}),
         }
         if not image_input:
             return {**receipt, "next": SAVED.format(what=what) + NOT_VISIBLE}

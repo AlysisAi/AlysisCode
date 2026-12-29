@@ -229,7 +229,10 @@ class ArtifactChecks:
             )
         format_name = office_format(source) or source.suffix.lower().removeprefix(".")
         if format_name not in SUPPORTED_FORMATS:
-            raise ValueError("Artifact checks support DOCX, XLSX, PPTX and PDF files.")
+            raise ValueError(
+                "Artifact checks support DOCX, XLSX, PPTX and PDF files. A picture needs none: "
+                "asset_view shows it."
+            )
         report = {
             "path": _shown_path(self.root, source),
             "documentSha256": sha,

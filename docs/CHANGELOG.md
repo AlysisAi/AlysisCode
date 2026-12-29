@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.18.16 - 2026-12-29
+
+### Work and Code
+
+- Every chat model is offered its tools up front: making pictures, web search, the browser and the other built-in tools. Once the built-in tools passed a fixed size, most of them waited behind the tool search (on Windows and macOS already before 0.18.15), so some models drew a picture with code instead of using your account's image models, or didn't search the web. The room for tools now grows with the model's window. Where tools still wait behind the search, pictures, web search, the browser and the file viewer stay up front.
+- After making a picture, the model goes on with the task instead of making the same picture again.
+- Work no longer runs the document check on a picture it made, which failed under every picture.
+- A helper started without a name is told which helpers there are, so the model picks one instead of giving up.
+
+### Pictures
+
+- A large photo you ask to change is changed instead of failing: it is sent at most 2048 pixels on its longest side. A 16-bit grey scan keeps its greys instead of turning white.
+- Pictures are made at most at the quality you set, and lower when you ask for a lower one. A model no longer picks a higher one by itself, and "auto" means your setting.
+
+### Owls
+
+- An owl no longer makes the same picture twice for one request.
+
 ## 0.18.15 - 2026-12-28
 
 ### Owls

@@ -2450,8 +2450,8 @@ _BUILTIN_TOOL_METADATA: tuple[BuiltinToolMetadata, ...] = (
                     "type": "string",
                     "enum": list(IMAGE_QUALITIES),
                     "description": (
-                        "Leave out to use the person's picture quality setting. Set it only "
-                        "when the person asks for a quality."
+                        "Leave out to use the person's picture quality setting, the highest "
+                        "used. Set one only when the person asks."
                     ),
                 },
                 "background": {

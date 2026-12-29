@@ -32,16 +32,15 @@ from tests.test_acp_session_load import workspace as workspace  # noqa: F401 (fi
 from tests.test_ide_stdio_bridge import _wait_for_job_workers
 
 # Characters of compact JSON (messages + tools); tokens are roughly a quarter.
-# Measured on Linux on 2026-12-25: 58,226 (folder), 58,227 (repository),
-# 45,448 (owl) and 46,350 (main owl), each limit about 2% above. With the 0.18.14
-# fixes joined (2026-12-26) the owl requests measure 47,899 (owl) and 48,801 (main owl).
-_DESKTOP_FOLDER_LIMIT = 59_400
-_DESKTOP_REPOSITORY_LIMIT = 59_400
-# How many tools go with a request depends on the token count, which is exact where the
-# vocabulary is on the computer and a high estimate where it isn't. The limits above are for
-# the estimate, which puts most tools behind tool_search. With the exact count all of them fit
-# the tool budget: 72,571 (folder) and 73,112 (repository) on Linux on 2026-12-27.
-_ALL_TOOLS_EXTRA = 15_100
+# Measured on Linux on 2026-12-25: 45,448 (owl) and 46,350 (main owl), each limit about 2%
+# above. With the 0.18.14 fixes joined (2026-12-26) the owl requests measure 47,899 (owl) and
+# 48,801 (main owl).
+# A desktop chat sends every tool of its own, whether the token count is exact (the vocabulary
+# is on the computer) or the high estimate made where it isn't: 72,588 (folder) and 73,129
+# (repository) on Linux on 2026-12-29. Before, the estimate put most of them behind tool_search,
+# pictures, web search and the browser among them.
+_DESKTOP_FOLDER_LIMIT = 74_500
+_DESKTOP_REPOSITORY_LIMIT = 74_500
 _OWL_LIMIT = 48_900
 _MAIN_OWL_LIMIT = 49_800
 # macOS and Windows describe their own shell, sandbox and Git rules.
@@ -110,7 +109,7 @@ def test_first_request_in_an_ordinary_folder_stays_bounded(
     (root / "notes.txt").write_text("Meeting moved to Friday.\n", encoding="utf-8")
     size = _chars(_first_desktop_request(root, monkeypatch))
     record_property("first_request_chars", size)
-    limit = _DESKTOP_FOLDER_LIMIT + (_ALL_TOOLS_EXTRA if exact_count else 0)
+    limit = _DESKTOP_FOLDER_LIMIT
     assert size <= limit + _PLATFORM_ALLOWANCE.get(sys.platform, 0)
 
 
@@ -123,7 +122,7 @@ def test_first_request_in_a_repository_stays_bounded(
     subprocess.run(["git", "init", "-q"], cwd=root, check=True)
     size = _chars(_first_desktop_request(root, monkeypatch))
     record_property("first_request_chars", size)
-    limit = _DESKTOP_REPOSITORY_LIMIT + (_ALL_TOOLS_EXTRA if exact_count else 0)
+    limit = _DESKTOP_REPOSITORY_LIMIT
     assert size <= limit + _PLATFORM_ALLOWANCE.get(sys.platform, 0)
 
 

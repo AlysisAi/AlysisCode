@@ -1376,7 +1376,15 @@ class SubagentLauncher:
         raw_name = str(args.get("name", "")).strip()
         task = str(args.get("task", "")).strip()
         if not raw_name:
-            return None, {"error": "Missing required argument: name"}
+            # With the names there are, a model gives one on its next call instead of giving up.
+            return None, {
+                "error": "Missing required argument: name",
+                "available_subagents": available_subagent_names(
+                    registry=self.subagent_registry,
+                    cfg=cfg,
+                    available_tool_names={tool.name for tool in self.tools},
+                ),
+            }
         if not task:
             return None, {"error": "Missing required argument: task"}
 
@@ -2012,7 +2020,17 @@ class SubagentLauncher:
         raw_name = str(args.get("name", "")).strip()
         task = str(args.get("task", "")).strip()
         if not raw_name:
-            return {"error": "Missing required argument: name"}
+            # With the names there are, a model gives one on its next call instead of giving up.
+            return {
+                "error": "Missing required argument: name",
+                "available_subagents": list(self.helper_allowed_names)
+                if self.helper_only
+                else available_subagent_names(
+                    registry=subagent_registry,
+                    cfg=cfg,
+                    available_tool_names={tool.name for tool in tools},
+                ),
+            }
         if not task:
             return {"error": "Missing required argument: task"}
 

@@ -12,7 +12,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from ..context.tool_schema_budgeter import tool_schema_token_total
-from .owl_pictures import fit_owl_pictures
+from .owl_pictures import PICTURE_TOOL, fit_owl_pictures
 
 _EAGER_BUILTIN_TOOLS = frozenset(
     {
@@ -298,6 +298,11 @@ _OWL_AGENT_PRIORITY = (
 )
 # The most tools one tool_search result loads.
 SEARCH_RESULT_MAX_TOOLS = 20
+# The session's own tool schemas may take this share of its model's window with every request
+# before its optional built-ins wait behind search; a smaller budget the session sets is raised to
+# it. A quarter of a 128,000-token window is 32,000: the desktop's own tools fit it on every
+# platform, also counted by the high estimate made where the token vocabulary isn't downloaded.
+TOOL_SCHEMAS_WINDOW_SHARE = 4
 # What the tools of earlier searches may take of every request, beside a new result's own, when the
 # session sets no budget for its schemas.
 LOADED_SCHEMA_TOKENS = 2_000
@@ -400,6 +405,43 @@ def _fit_up_front(
     return report
 
 
+# What people ask a chat for by name: the web, a picture, a website in the browser, a look at a
+# file. Behind search nothing says these can be done, and a model that doesn't search draws with
+# code or says it can't, so they go with every request also where the rest wait behind search.
+# The browser is both the one beside the chat, where the desktop has it (no approval, the one its
+# tools ask to be preferred), and the session's own.
+_MAIN_ABILITY_TOOLS = frozenset(
+    {
+        PICTURE_TOOL,
+        "web_search",
+        "web_fetch",
+        "asset_view",
+        "embedded_browser_open",
+        "embedded_browser_read",
+        "embedded_browser_snapshot",
+        "embedded_browser_click",
+        "embedded_browser_type",
+        "browser_start",
+        "browser_navigate",
+        "browser_snapshot",
+        "browser_screenshot",
+        "browser_click",
+        "browser_type",
+        "browser_close",
+    }
+)
+
+
+def _main_abilities(tools: dict[str, Any]) -> set[str]:
+    """The main abilities this session has as its own tools (a host's tool of the same name is not
+    one: an owl's pictures follow fit_owl_pictures)."""
+    return {
+        name
+        for name in _MAIN_ABILITY_TOOLS
+        if name in tools and (tools[name].metadata or {}).get("tool_type") == "builtin"
+    }
+
+
 def _deferred_note(up_front: list[dict[str, Any]]) -> str:
     held = [entry for entry in up_front if entry["up_front"] < entry["tools"]]
     if not held:
@@ -459,16 +501,25 @@ def install_session_tool_discovery(
     from ..llm.output_limit import declared_model_limit
 
     declared = None
+    window = None
     model = str(getattr(cfg, "model", "") or "")
     if model_registry is not None and model:
-        declared = declared_model_limit(
-            model_registry.get(model, include_provider_auth=False), "max_tool_count"
-        )
+        meta = model_registry.get(model, include_provider_auth=False)
+        declared = declared_model_limit(meta, "max_tool_count")
+        window = getattr(meta, "context_window_tokens", None)
+    budget = eager_schema_budget_tokens
+    if budget is not None and isinstance(window, int) and not isinstance(window, bool):
+        # The budget grows with the model's window: a fixed one hid every optional built-in,
+        # pictures, web search and the browser among them, from every model as soon as their
+        # schemas grew a little past it, and a model that doesn't search never used them.
+        budget = max(budget, window // TOOL_SCHEMAS_WINDOW_SHARE)
     return install_tool_discovery(
         tools,
         defer_builtin_schemas=getattr(client, "prefers_deferred_tool_schemas", False) is True,
         declared_tool_limit=declared,
-        eager_schema_budget_tokens=eager_schema_budget_tokens,
+        eager_schema_budget_tokens=budget,
+        # Found tools keep the session's own budget: the window's share is for its own tools.
+        loaded_schema_budget_tokens=eager_schema_budget_tokens,
         eager_builtin_tool_names=eager_builtin_tool_names,
         compact_owl_catalog=compact_owl_catalog,
         scope=scope,
@@ -502,6 +553,7 @@ def install_tool_discovery(
     declared_tool_limit: int | None = None,
     up_front_schema_chars: int = FALLBACK_UP_FRONT_SCHEMA_CHARS,
     eager_schema_budget_tokens: int | None = None,
+    loaded_schema_budget_tokens: int | None = None,
     eager_builtin_tool_names: frozenset[str] = frozenset(),
     compact_owl_catalog: bool = False,
     scope: tuple[str, str, bool] | None = None,
@@ -518,7 +570,7 @@ def install_tool_discovery(
             "session_artifact_read",
             *fit_owl_pictures(tools),
         }
-    if eager_schema_budget_tokens is not None and not defer_builtin_schemas:
+    elif eager_schema_budget_tokens is not None and not defer_builtin_schemas:
         eager_schemas = [
             tool.as_openai_tool()
             for tool in tools.values()
@@ -529,6 +581,8 @@ def install_tool_discovery(
             )
         ]
         defer_builtin_schemas = tool_schema_token_total(eager_schemas) > eager_schema_budget_tokens
+    if defer_builtin_schemas and not compact_owl_catalog:
+        eager_builtin_tool_names |= _main_abilities(tools)
     # Host priorities apply only to already registered built-ins. Count them before fitting
     # connected tools so adding a priority cannot spend another slot in the provider's limit.
     eager_builtins = _EAGER_BUILTIN_TOOLS | eager_builtin_tool_names
@@ -750,6 +804,10 @@ def install_tool_discovery(
         if eager_schema_budget_tokens is None
         else eager_schema_budget_tokens - _schema_tokens(tools, always)
     )
+    if loaded_schema_budget_tokens is not None:
+        # Tools found by search never take more than the budget set for them, however much room
+        # a large window leaves beside the session's own.
+        loaded_room = min(loaded_room, loaded_schema_budget_tokens)
     # A reopened chat's tools have to fit the same room; None is no limit.
     state["room"] = loaded_room if page_schemas else None
     return up_front

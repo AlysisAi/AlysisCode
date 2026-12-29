@@ -257,3 +257,14 @@ def test_a_document_longer_than_the_preview_is_not_reported_as_broken(tmp_path, 
     assert "first 2 of 3 pages" in render["detail"]
     assert result["preview"]["pageCount"] == 3
     assert [page["page"] for page in result["preview"]["pages"]] == [1, 2]
+
+
+@pytest.mark.parametrize("name", ["φάρος.png", "logo.webp", "photo.jpg"])
+def test_a_picture_is_refused_with_the_tool_that_shows_it(tmp_path, name):
+    # Asked to check its finished work, a model called this on every picture it made, failed,
+    # and the person saw a failed step under each picture.
+    from PIL import Image
+
+    Image.new("RGB", (8, 8), (200, 40, 40)).save(tmp_path / name)
+    with pytest.raises(ValueError, match="asset_view shows it"):
+        ArtifactChecks(tmp_path).check(name)

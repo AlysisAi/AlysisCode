@@ -434,3 +434,46 @@ def test_a_terminal_chat_still_draws_after_its_settings_were_saved(chat, service
         assert session.run_turn("Ζωγράφισε μια κουκουβάγια") == 0
     assert (root / "κουκουβάγια.png").is_file()
     assert [asked["prompt"] for asked in service.asked] == ["μια κουκουβάγια"]
+
+
+# What the account's picture service answers when it makes nothing (in its own words): the model
+# reads them and tells the person why.
+_SERVICE_REFUSALS = {
+    "signed out": (401, "invalid_api_key", "Invalid or revoked Alysis key. Sign in again."),
+    "limit reached": (
+        429,
+        "rate_limit_exceeded",
+        "Weekly usage limit reached. Try again when your week resets.",
+    ),
+    "busy": (
+        429,
+        "hosted_capacity_exceeded",
+        "The picture service is busy. Try again in 20 seconds. Nothing was charged.",
+    ),
+    "refused": (
+        400,
+        "moderation_blocked",
+        "The picture service refused the request: Your request was rejected by the safety system.",
+    ),
+    "down": (503, "server_error", "Pictures are temporarily unavailable. Nothing was charged."),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_SERVICE_REFUSALS))
+def test_a_picture_the_service_refuses_tells_the_model_why_in_the_services_words(
+    chat, service, case
+):
+    root, start = chat
+    status, code, message = _SERVICE_REFUSALS[case]
+    service.refusal = (status, {"error": {"message": message, "type": "error", "code": code}})
+    model = _Model(lambda _: {"prompt": "ένα κόκκινο μήλο", "output_path": "μήλο.png"})
+    with start(model) as session:
+        session.run_turn("Ζωγράφισέ μου ένα κόκκινο μήλο")
+    assert not (root / "μήλο.png").exists()
+    # The request after the refused step carries the reason, for the answer to give it.
+    told = json.dumps(model.requests[-1], ensure_ascii=False)
+    assert "Image generation failed" in told and message in told
+    assert "slk_" not in told
+    # One refused request is not asked again: a retry costs the person a wait, and a refusal
+    # for content or a limit stays one.
+    assert len(service.asked) == 1
