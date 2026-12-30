@@ -10,9 +10,11 @@ So these rules parse instead of matching text:
 
 1. Split the command line into simple commands at unquoted ``&&``, ``||``, ``&``, ``|``, ``;``
    and line breaks.
-2. Unwrap ``cmd /c``/``/k``, ``powershell``/``pwsh -Command``/``-c`` and ``-EncodedCommand``
+2. Do the same with what stands in ``(…)``, ``$(…)``, ``@(…)`` and ``{…}``, which the shell runs
+   as commands of their own.
+3. Unwrap ``cmd /c``/``/k``, ``powershell``/``pwsh -Command``/``-c`` and ``-EncodedCommand``
    (decoded from Base64 UTF-16LE), and check what they run.
-3. Name each simple command the way the shell resolves it: case-insensitively, without a
+4. Name each simple command the way the shell resolves it: case-insensitively, without a
    directory or an ``.exe`` suffix, with PowerShell aliases (``ri``, ``rm``, ``rd``, ``del``,
    ``iwr``, ``iex`` …) and abbreviated parameters (``-r``, ``-rec``, ``-fo``) resolved.
 
@@ -33,7 +35,7 @@ from __future__ import annotations
 import base64
 import binascii
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 Severity = Literal["catastrophic", "dangerous", "confirm"]
@@ -89,9 +91,14 @@ def _split_simple_commands(command: str) -> list[str]:
     parts: list[str] = []
     current: list[str] = []
     quote = ""
+    comment = False
     i = 0
     while i < len(command):
         ch = command[i]
+        if ch in "\r\n":
+            comment = False
+        elif not quote and ch == "#" and (i == 0 or _starts_comment(command[i - 1])):
+            comment = True
         if quote:
             current.append(ch)
             if ch == quote:
@@ -99,8 +106,9 @@ def _split_simple_commands(command: str) -> list[str]:
             i += 1
             continue
         if ch in "\"'":
-            quote = ch
-            current.append(ch)
+            # An apostrophe in a comment (# it's) opens no quote.
+            quote = "" if comment else ch
+            current.append(" " if comment else ch)
             i += 1
             continue
         separator = next((s for s in _SEPARATORS if command.startswith(s, i)), None)
@@ -114,6 +122,119 @@ def _split_simple_commands(command: str) -> list[str]:
         i += 1
     parts.append("".join(current))
     return parts
+
+
+def _readings(command: str) -> list[str]:
+    """``command`` as it stands, and with ``<# … #>`` as commands of its own without quotes.
+
+    An apostrophe in such a comment opens no quote. The comment is still judged like commands,
+    because the same signs are none in cmd.exe or inside a word, and what stands there runs.
+    """
+    parts: list[str] = []
+    behind = 0
+    start = command.find("<#")
+    while start != -1 and (end := command.find("#>", start + 2)) != -1:
+        parts += [command[behind:start], re.sub("[\"']", " ", command[start + 2 : end])]
+        behind = end + 2
+        start = command.find("<#", end + 2)
+    return [command, ";".join([*parts, command[behind:]])] if parts else [command]
+
+
+def _starts_comment(previous: str) -> bool:
+    return previous.isspace() or previous in "(){};|&"
+
+
+@dataclass
+class _Group:
+    closing: str = ""
+    outer_quote: str = ""
+    #: Whether the text is run. The words of a method call or a variable's name are not.
+    runs: bool = True
+    #: In ``@{ name = value }`` only the value is, and there and in ``@( … )`` no text in quotes.
+    names_values: bool = False
+    lists_values: bool = False
+    text: list[str] = field(default_factory=list)
+
+
+def _command_groups(command: str) -> list[str]:
+    """What every bracket group in ``command`` runs, and the line around them.
+
+    A group inside another one leaves there only the names that a rule about the outer command
+    needs, so each character is read once however deep the groups are.
+    """
+    groups: list[str] = []
+    frames = [_Group()]
+    quote = ""
+    comment = False
+    word = ""  # what stands directly before the current character
+    previous = " "
+    i = 0
+    while i < len(command):
+        ch = command[i]
+        frame = frames[-1]
+        i += 1
+        if comment:
+            comment = ch not in "\r\n"
+            frame.text.append(" " if comment else ch)
+            previous, word = ch, ""
+            continue
+        if ch == "`" and quote != "'" and i < len(command):
+            # PowerShell's escape: what follows is a character like any other.
+            frame.text.append(command[i])
+            previous, word = "`", word + "`"
+            i += 1
+            continue
+        if not quote and ch == "#" and _starts_comment(previous):
+            comment = True
+            continue
+        opens = ch in "({" if not quote else ch == "(" and quote == '"' and previous == "$"
+        if opens:
+            glued = bool(re.search(r"[\w\]]$", word))
+            if glued:
+                frame.text.append(" ")
+            frames.append(
+                _Group(
+                    closing=")" if ch == "(" else "}",
+                    outer_quote=quote,
+                    runs=not (
+                        word.startswith("$") if ch == "{" else glued and re.search(r"\.|::", word)
+                    ),
+                    names_values=ch == "{" and previous == "@",
+                    lists_values=previous == "@",
+                )
+            )
+            quote = ""
+            previous, word = ch, ""
+            continue
+        if not quote and frame.closing and ch == frame.closing:
+            frames.pop()
+            inner = "".join(frame.text)
+            if frame.names_values:
+                inner = _HASH_NAME.sub(r"\1", inner)
+            if frame.lists_values:
+                inner = _TEXT_IN_QUOTES.sub(r"\1 ,", inner)
+            if frame.runs:
+                groups.append(inner)
+            quote = frame.outer_quote
+            words = re.split(r"[^\w-]+", inner.lower())
+            known = [item for item in words if item in _DOWNLOADERS or item == "downloadstring"]
+            frames[-1].text.append("(" + " ".join(known[:1]) + ")")
+            previous, word = ch, ""
+            continue
+        if quote:
+            quote = "" if ch == quote else quote
+        elif ch in "\"'":
+            quote = ch
+        frame.text.append(ch)
+        previous = ch
+        word = "" if ch.isspace() or ch in ";|&=,!" else word + ch
+    # A group that nothing ends is read as far as it goes.
+    return [*groups, *("".join(frame.text) for frame in frames if frame.runs)]
+
+
+# The name in front of a value in ``@{ name = value; name = value }``.
+_HASH_NAME = re.compile(r"""(^|[;\r\n])[^\S\r\n]*(?:[\w-]+|"[^"\r\n]*"|'[^'\r\n]*')\s*=""")
+_TEXT_IN_QUOTES = re.compile(r"""(^|[;\r\n])[^\S\r\n]*(?:"[^"\r\n]*"|'[^'\r\n]*')""")
 
 
 def _tokens(simple_command: str) -> list[str]:
@@ -253,8 +374,15 @@ def _non_switch_arguments(arguments: list[str], switch_prefix: str) -> list[str]
     return [a for a in arguments if not a.startswith(switch_prefix) or _DRIVE_ROOT.match(a.lower())]
 
 
+_ASSIGNMENT = re.compile(r"\s*(?:\[[\w.]+\]\s*)?\$[\w:]+\s*\+?=")
+
+
 def _simple_command_findings(simple_command: str, depth: int) -> list[WindowsCommandFinding]:
-    words = _tokens(simple_command)
+    # What `$result = command` runs is the command. PowerShell runs no text in quotes there.
+    assigned = _ASSIGNMENT.match(simple_command)
+    if assigned and simple_command[assigned.end() :].lstrip()[:1] in {"'", '"'}:
+        return []
+    words = _tokens(simple_command[assigned.end() :] if assigned else simple_command)
     while words and words[0].lower() in {"call", "start", "."}:
         words = [w for w in words[1:] if not (w.startswith("/") and len(w) > 1)]
     if not words:
@@ -330,6 +458,14 @@ def _simple_command_findings(simple_command: str, depth: int) -> list[WindowsCom
 def _findings(command: str, depth: int) -> list[WindowsCommandFinding]:
     if depth > _MAX_UNWRAP_DEPTH:
         return [WindowsCommandFinding("dangerous", "Command nested too deeply to check")]
+    findings: list[WindowsCommandFinding] = []
+    for reading in _readings(command):
+        for text in (reading, *_command_groups(reading)):
+            findings += _findings_in_line(text, depth)
+    return findings
+
+
+def _findings_in_line(command: str, depth: int) -> list[WindowsCommandFinding]:
     parts = _split_simple_commands(command)
     findings: list[WindowsCommandFinding] = []
     previous_name = ""
@@ -337,7 +473,8 @@ def _findings(command: str, depth: int) -> list[WindowsCommandFinding]:
         simple = parts[index]
         findings += _simple_command_findings(simple, depth)
         words = _tokens(simple)
-        name = command_name(words[0]) if words else ""
+        # (iwr …).Content | iex runs what it fetched as well.
+        name = command_name(words[0].strip("(){}$@&")) if words else ""
         separator = parts[index - 1] if index > 0 else ""
         if separator == "|" and previous_name in _DOWNLOADERS and name in _EXPRESSION_RUNNERS:
             findings.append(WindowsCommandFinding("catastrophic", "Download and run (iwr … | iex)"))

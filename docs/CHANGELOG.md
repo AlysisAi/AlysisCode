@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.18.17 - 2026-12-30
+
+### Work and Code
+
+- Safety checks for commands on Windows are more thorough.
+- Previews, links opened from the terminal and the jobs of `alysis server start` start in a safer way.
+
+### PDFs
+
+- Blacking out a place in a PDF is more thorough: in scans, in letters drawn by a font, in drawings that are moved or resized, and in notes, links, buttons and form answers. The page's small preview goes with it, and Alysis reads the new file again before it saves it.
+
 ## 0.18.16 - 2026-12-29
 
 ### Work and Code

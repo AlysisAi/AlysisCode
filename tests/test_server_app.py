@@ -129,7 +129,8 @@ def test_append_common_agent_args_skips_optional_when_missing() -> None:
 
 
 def test_agent_entrypoint_prefix_runs_this_interpreter() -> None:
-    assert _agent_entrypoint_prefix() == [sys.executable, "-m", "alysis_code"]
+    # -P: the job runs in its own project's folder, and Python must load nothing from there.
+    assert _agent_entrypoint_prefix() == [sys.executable, "-P", "-m", "alysis_code"]
 
 
 def test_build_run_job_command_inserts_end_of_options_sentinel() -> None:
