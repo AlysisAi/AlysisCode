@@ -44,6 +44,7 @@ def open_url(url: str, *, quiet: bool = False) -> bool:
             if getattr(sys, "frozen", False)
             else [
                 sys.executable,
+                "-P",  # Nothing is imported from the current folder, which can be any project.
                 "-c",
                 "import sys, webbrowser; sys.exit(0 if webbrowser.open(sys.argv[1], new=2) else 1)",
                 target,

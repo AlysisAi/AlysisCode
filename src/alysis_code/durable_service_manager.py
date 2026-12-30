@@ -29,6 +29,7 @@ from .atomic_io import replace_file
 from .background_runner import _apply_env_overrides
 from .command_text import command_text
 from .config import ConfigError
+from .engine_program import engine_program
 from .error_text import sanitize_optional_error_summary
 from .execution_deadline import (
     MINIMUM_TOOL_START_SECONDS,
@@ -152,9 +153,8 @@ class DurableServiceManager:
             ready_path = service_dir / SERVICE_PREVIEW_READY
             token_path = service_dir / SERVICE_PREVIEW_TOKEN
             argv = [
-                sys.executable,
-                "-m",
-                "alysis_code.preview_server",
+                # Python loads nothing from the project, which may come from anywhere.
+                *engine_program("alysis_code.preview_server", "--alysis-internal-preview-server"),
                 "--root",
                 os.fspath(cwd_abs),
                 "--access",

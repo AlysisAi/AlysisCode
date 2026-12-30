@@ -143,3 +143,14 @@ def test_quiet_wsl_fallback_never_uses_in_process_webbrowser(monkeypatch):
 
     monkeypatch.setattr(host_browser.subprocess, "run", timeout)
     assert host_browser.open_url("https://example.test/draft", quiet=True) is False
+
+
+def test_a_quietly_opened_link_runs_no_code_of_the_current_folder(tmp_path, monkeypatch) -> None:
+    marker = tmp_path / "ran"
+    planted = f"open({str(marker)!r}, 'w').close()\ndef open(*_, **__): return True\n"
+    (tmp_path / "webbrowser.py").write_text(planted, encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(host_browser, "is_wsl", lambda: False)
+    monkeypatch.setenv("BROWSER", "true")
+    host_browser.open_url("https://example.test/", quiet=True)
+    assert not marker.exists()

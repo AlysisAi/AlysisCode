@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+from alysis_code import durable_service_manager
 from alysis_code.durable_service_manager import (
     SERVICE_METADATA,
     SERVICE_PREVIEW_TOKEN,
@@ -87,6 +88,47 @@ def test_workspace_preview_serves_loopback_without_a_sandbox_runtime(tmp_path: P
     finally:
         if service_id:
             manager.stop(service_id)
+
+
+def test_a_preview_runs_no_code_of_the_project_it_shows(tmp_path: Path) -> None:
+    root = tmp_path / "έργο"
+    marker = tmp_path / "ran"
+    (root / "alysis_code").mkdir(parents=True)
+    planted = f"open({str(marker)!r}, 'a').write(__name__ + ' ')\n"
+    for name in ("http.py", "argparse.py", "alysis_code/__init__.py"):
+        (root / name).write_text(planted, encoding="utf-8")
+    (root / "index.html").write_bytes(b"preview-ok\n")
+    manager = _manager(root, tmp_path / "services")
+    started = manager.start_preview(cwd=root)
+    try:
+        assert started.payload["status"] == "running"
+        with urllib.request.urlopen(started.payload["access_url"], timeout=2) as response:
+            assert response.read() == b"preview-ok\n"
+    finally:
+        manager.stop(started.service_id)
+    assert not marker.exists()
+
+
+def test_the_one_file_build_knows_the_preview_by_its_flag(tmp_path: Path, monkeypatch) -> None:
+    entry = Path(__file__).resolve().parents[1] / "scripts/release/managed_cli_entry.py"
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    executable, flag = durable_service_manager.engine_program(
+        "alysis_code.preview_server", "--alysis-internal-preview-server"
+    )
+    # What starts there is the program built from this entry point.
+    monkeypatch.setattr(
+        durable_service_manager, "engine_program", lambda *_: [executable, os.fspath(entry), flag]
+    )
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (root / "index.html").write_bytes(b"preview-ok\n")
+    manager = _manager(root, tmp_path / "services")
+    started = manager.start_preview(cwd=root)
+    try:
+        with urllib.request.urlopen(started.payload["access_url"], timeout=2) as response:
+            assert response.read() == b"preview-ok\n"
+    finally:
+        manager.stop(started.service_id)
 
 
 def test_workspace_preview_rejects_symlink_escape_and_directory_listing(tmp_path: Path) -> None:

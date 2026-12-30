@@ -120,8 +120,9 @@ def _append_common_agent_args(
 
 def _agent_entrypoint_prefix() -> list[str]:
     # Jobs run inside bubblewrap on the server's own filesystem, so the worker is
-    # this same interpreter.
-    return [sys.executable, "-m", "alysis_code"]
+    # this same interpreter. They run in the project's folder, and with -P Python loads
+    # no module from there.
+    return [sys.executable, "-P", "-m", "alysis_code"]
 
 
 def _build_run_job_command(

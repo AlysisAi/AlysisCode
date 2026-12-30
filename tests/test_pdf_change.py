@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import random
 import subprocess
 import sys
 import time
@@ -23,6 +24,7 @@ from pypdf.generic import (
     ByteStringObject,
     DecodedStreamObject,
     DictionaryObject,
+    FloatObject,
     NameObject,
     NumberObject,
     TextStringObject,
@@ -663,3 +665,621 @@ def test_the_last_check_reads_what_stands_beside_the_letters(tmp_path, monkeypat
     monkeypatch.setattr(BlackOut, "_marks", lambda _self: None)
     with pytest.raises(ValueError, match="could not be taken out of page 1"):
         BlackOut(PdfWriter(clone_from=tmp_path / "a.pdf"), ["Anna Berg"], [], None).run()
+
+
+def _contents(path: Path) -> list[bytes]:
+    """Every stream of the file as it is packed, and the images written into a page's content."""
+    with pdfium.PdfDocument(path) as pdf:
+        placed = [bytes(thing.get_data()) for page in pdf for thing in page.get_objects((pdfium.raw.FPDF_PAGEOBJ_IMAGE,))]  # fmt: skip
+    return placed + [s._data for s in PdfWriter(clone_from=path)._objects if hasattr(s, "_data")]
+
+
+def _dark(path: Path, place, page: int = 0) -> bool:
+    picture = seen(path, page, 2)
+    width, height = picture.size
+    left, top, right, bottom = place
+    inner = (left * width + 4, top * height + 4, right * width - 4, bottom * height - 4)
+    return max(max(pixel) for pixel in picture.crop(inner).get_flattened_data()) < 60
+
+
+def _line_of_text() -> Image.Image:
+    """A scan with one small line on a white page: more than 97 % of any place is paper."""
+    image = Image.new("L", (800, 1000), 255)
+    pen = ImageDraw.Draw(image)
+    pen.text((120, 185), "Patient: Anna Berg", fill=0, font_size=18)
+    pen.text((120, 700), "Another line stays", fill=0, font_size=18)
+    return image
+
+
+@pytest.mark.parametrize("turned", [0, 90, 180, 270])
+@pytest.mark.parametrize("edges", [None, (50, 30, 350, 470)], ids=["whole", "cut page"])
+@pytest.mark.parametrize("inline", [True, False], ids=["inline", "image"])
+def test_a_scan_with_little_on_it_is_really_gone_under_the_box(tmp_path, inline, edges, turned):
+    from reportlab.lib.utils import ImageReader
+
+    canvas = Canvas(str(tmp_path / "a.pdf"), pagesize=(400, 500))
+    canvas.translate(-20, 700)
+    place = (0, 0, 400, 500)
+    if inline:
+        canvas.drawInlineImage(_line_of_text(), *place)
+    else:
+        canvas.drawImage(ImageReader(_line_of_text()), *place)
+    canvas.save()
+    writer = PdfWriter(clone_from=tmp_path / "a.pdf")
+    page = writer.pages[0]
+    for key in ("/MediaBox", "/CropBox"):
+        page[NameObject(key)] = ArrayObject(map(NumberObject, (-20, 700, 380, 1200)))
+    if edges:
+        x0, y0, x1, y1 = edges
+        page[NameObject("/CropBox")] = ArrayObject(map(NumberObject, (x0 - 20, y0 + 700, x1 - 20, y1 + 700)))  # fmt: skip
+    page[NameObject("/Rotate")] = NumberObject(turned)
+    writer.write(tmp_path / "a.pdf")
+    before = _contents(tmp_path / "a.pdf")
+    # The name as it is seen, wherever the page is cut and turned.
+    picture = seen(tmp_path / "a.pdf", scale=2).convert("L").point(lambda shade: 255 * (shade < 128))  # fmt: skip
+    width, height = picture.size
+    x0, y0, x1, y1 = edges or (0, 0, 400, 500)
+    wide, high = x1 - x0, y1 - y0
+    left, top, right, bottom = 55 - x0, 75 - (500 - y1), 345 - x0, 135 - (500 - y1)
+    left, top, right, bottom = {
+        0: (left / wide, top / high, right / wide, bottom / high),
+        90: (1 - bottom / high, left / wide, 1 - top / high, right / wide),
+        180: (1 - right / wide, 1 - bottom / high, 1 - left / wide, 1 - top / high),
+        270: (top / high, 1 - right / wide, bottom / high, 1 - left / wide),
+    }[turned]
+    place = [left, top, right, bottom]
+    crop = (left * width, top * height, right * width, bottom * height)
+    assert picture.crop(tuple(map(round, crop))).getbbox(), "the name stands there"
+    report = edit(tmp_path, "a.pdf", {"black_out_area": place, "page": 1})
+    assert "now a picture" in " ".join(report["notes"])
+    assert not {data for data in before if len(data) > 1000} & set(_contents(tmp_path / "new.pdf"))
+    assert _dark(tmp_path / "new.pdf", place)
+    after = seen(tmp_path / "new.pdf", scale=2).convert("L")
+    assert after.size == picture.size and min(after.get_flattened_data()) == 0
+    # Outside the box there is only the other line, where it was.
+    ImageDraw.Draw(after).rectangle(tuple(map(round, (crop[0] - 4, crop[1] - 4, crop[2] + 4, crop[3] + 4))), fill=255)  # fmt: skip
+    ImageDraw.Draw(picture).rectangle(tuple(map(round, crop)), fill=0)
+    old, new = picture.getbbox(), after.point(lambda shade: 255 * (shade < 128)).getbbox()
+    assert all(abs(a - b) <= 4 for a, b in zip(old, new, strict=True))
+
+
+#: Letters drawn as areas, as programs write text without its letters.
+OUTLINES = "{x} 300 m {y} 312 l {z} 300 l f"
+DRAWN = {
+    "letters": " ".join(OUTLINES.format(x=x, y=x + 4, z=x + 8) for x in (101, 111, 121)),
+    "curves": "101 300 m 101 312 109 312 109 300 c f",
+    "rows of lines": " ".join(f"{101 + n % 3} {300 + n} 9 .3 re f" for n in range(12)),
+    "bars": " ".join(f"{101 + 3 * n} 298 {1 + n % 2} 14 re f" for n in range(12)),
+    "bars that lie": " ".join(f"101 {290 + 3 * n} 60 {0.6 + n % 2} re f" for n in range(9)),
+    "dashes of a thick line": "[1 2 3 1] 0 d 14 w 101 305 m 160 305 l S",
+    "dots": "1 J 2 w 101 300 m 101 300 l S 105 303 m 105 303 l S",
+    "cut out": "101 300 m 105 312 l 109 300 l W n 0 0 400 500 re f",
+    "a pattern": "/Pattern cs /P1 scn 0 0 400 500 re f",
+    "a mask": "/G1 gs 0 0 400 500 re f",
+    "a shading": "q 101 300 60 12 re W n /S1 sh Q",
+}
+
+
+@pytest.mark.parametrize("height", [20, 300], ids=["small box", "big box"])
+@pytest.mark.parametrize("drawn", DRAWN)
+def test_letters_drawn_as_shapes_are_gone_under_the_box(tmp_path, drawn, height):
+    canvas = Canvas(str(tmp_path / "a.pdf"), pagesize=(400, 500))
+    canvas.drawString(40, 40, "The rest is seen.")
+    canvas._code.append(f"q {DRAWN[drawn]} Q")
+    canvas.save()
+    writer = PdfWriter(clone_from=tmp_path / "a.pdf")
+    stream = DecodedStreamObject()
+    stream.set_data(b"0 0 0 rg 101 300 m 105 312 l 109 300 l f")
+    frame = ArrayObject(map(NumberObject, (0, 0, 400, 500)))
+    numbers = {"/PatternType": 1, "/PaintType": 1, "/TilingType": 1, "/XStep": 400, "/YStep": 500}
+    stream.update({NameObject(key): NumberObject(value) for key, value in numbers.items()})
+    stream.update({NameObject("/BBox"): frame, NameObject("/Resources"): DictionaryObject()})
+    mask = DecodedStreamObject()
+    mask.set_data(stream.get_data())
+    group = DictionaryObject({NameObject("/S"): NameObject("/Transparency"), NameObject("/CS"): NameObject("/DeviceRGB")})  # fmt: skip
+    mask.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Form"), NameObject("/BBox"): frame, NameObject("/Group"): group})  # fmt: skip
+    soft = DictionaryObject({NameObject("/S"): NameObject("/Alpha"), NameObject("/G"): writer._add_object(mask)})  # fmt: skip
+    shade = DictionaryObject(
+        {
+            NameObject("/ShadingType"): NumberObject(2),
+            NameObject("/ColorSpace"): NameObject("/DeviceGray"),
+            NameObject("/Coords"): ArrayObject(map(NumberObject, (101, 0, 161, 0))),
+            NameObject("/Function"): DictionaryObject(
+                {
+                    NameObject("/FunctionType"): NumberObject(2),
+                    NameObject("/Domain"): ArrayObject(map(NumberObject, (0, 1))),
+                    NameObject("/N"): NumberObject(1),
+                }
+            ),
+        }
+    )
+    named = {
+        "/Pattern": ("/P1", writer._add_object(stream)),
+        "/ExtGState": ("/G1", DictionaryObject({NameObject("/SMask"): soft})),
+        "/Shading": ("/S1", shade),
+    }
+    for kind, (name, value) in named.items():
+        writer.pages[0]["/Resources"][NameObject(kind)] = DictionaryObject({NameObject(name): value})  # fmt: skip
+    writer.write(tmp_path / "a.pdf")
+    place = [0.2, 1 - (302 + height * 0.6) / 500, 0.6, 1 - (302 - height * 0.4) / 500]
+    report = edit(tmp_path, "a.pdf", {"black_out_area": place, "page": 1})
+    assert "now a picture" in " ".join(report["notes"])
+    assert "101 300" not in everything(tmp_path / "new.pdf")
+    assert _dark(tmp_path / "new.pdf", place)
+
+
+@pytest.mark.parametrize("by", ["word", "area"])
+def test_a_page_with_a_plain_ground_and_rules_keeps_its_text(tmp_path, by):
+    canvas = Canvas(str(tmp_path / "a.pdf"), pagesize=(400, 500))
+    canvas._code += [
+        "q 1 g 0 0 400 500 re f Q",  # The paper, as many programs draw it.
+        "q 0 0 400 500 re W n 0.5 0 0 0.5 0 0 cm 0.9 g 60 500 m 60 700 l 700 700 l 700 500 l h f Q",
+        "q .8 g 34 300 m 34 292 40 290 44 290 c 340 290 l 346 290 350 294 350 300 c 350 330 l 34 330 l h f Q",
+        "q 0.5 w 30 297 m 350 297 l S 60 280 m 60 340 l S Q",
+        "q 40 298.6 28 .6 re 68 298.6 27 .6 re f Q",  # The line under the name, in two parts.
+    ]
+    canvas.setFont("Helvetica", 12)
+    canvas.drawString(40, 300, "Anna Berg signs. The rest stays.")
+    canvas.save()
+    place = [39 / 400, 188.5 / 500, 96 / 400, 204 / 500]
+    wanted = {"black_out": ["Anna Berg"]} if by == "word" else {"black_out_area": place, "page": 1}
+    report = edit(tmp_path, "a.pdf", wanted)
+    assert "now a picture" not in " ".join(report.get("notes", ()))
+    (text,) = texts(tmp_path / "new.pdf")
+    assert "signs. The rest stays." in text and "Anna" not in everything(tmp_path / "new.pdf")
+    assert _dark(tmp_path / "new.pdf", place)
+
+
+@pytest.mark.parametrize("kind", ["image", "drawing"])
+def test_what_all_pages_could_show_is_gone_with_the_only_page_that_did(tmp_path, kind):
+    """Some programs give every page one list of all that is drawn anywhere in the document."""
+    from reportlab.lib.utils import ImageReader
+
+    canvas = Canvas(str(tmp_path / "a.pdf"), pagesize=(400, 500), pageCompression=0)
+    canvas.beginForm("name")
+    canvas.drawString(60, 400, "Patient Anna Berg")
+    canvas.endForm()
+    canvas.beginForm("head")
+    canvas.drawString(60, 450, "Clinic")
+    canvas.endForm()
+    for number in (1, 2):
+        canvas.doForm("head")
+        if number == 1 and kind == "drawing":
+            canvas.doForm("name")
+        elif number == 1:
+            canvas.drawImage(ImageReader(_line_of_text()), 0, 0, 400, 500)
+        canvas.drawString(60, 40, f"Page {number}")
+        canvas.showPage()
+    canvas.save()
+    writer = PdfWriter(clone_from=tmp_path / "a.pdf")
+    shared = writer._add_object(writer.pages[0]["/Resources"])
+    for page in writer.pages:
+        page[NameObject("/Resources")] = shared
+    writer.write(tmp_path / "a.pdf")
+    before = {data for data in _contents(tmp_path / "a.pdf") if len(data) > 1000}
+    place = [0.1, 0.17, 0.5, 0.22]
+    edit(tmp_path, "a.pdf", {"black_out_area": place, "page": 1})
+    new = tmp_path / "new.pdf"
+    assert "Anna" not in everything(new) and not before & set(_contents(new))
+    assert "Clinic" in texts(new)[1] and "Page 2" in texts(new)[1]
+    assert _dark(new, place)
+    if kind == "drawing":
+        assert "Clinic" in texts(new)[0] and "Page 1" in texts(new)[0]
+
+
+def _drawing(writer: PdfWriter, content: bytes, matrix, **objects):
+    stream = DecodedStreamObject()
+    stream.set_data(content)
+    named = DictionaryObject({NameObject(f"/{name}"): thing for name, thing in objects.items()})
+    entries = {
+        "/Type": NameObject("/XObject"),
+        "/Subtype": NameObject("/Form"),
+        "/BBox": ArrayObject(map(NumberObject, (0, 0, 2000, 2000))),
+        "/Matrix": ArrayObject(map(FloatObject, matrix)),
+        "/Resources": DictionaryObject({NameObject("/XObject"): named}),
+    }
+    stream.update({NameObject(key): value for key, value in entries.items()})
+    return writer._add_object(stream)
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["in a drawing", "in two drawings"])
+@pytest.mark.parametrize("on_it", [True, False], ids=["on the image", "beside it"])
+def test_an_image_in_a_moved_and_scaled_drawing_is_found_where_it_is_seen(tmp_path, nested, on_it):
+    from reportlab.lib.utils import ImageReader
+
+    canvas = Canvas(str(tmp_path / "a.pdf"), pagesize=(400, 500))
+    canvas.drawImage(ImageReader(_line_of_text()), 0, 0, 80, 100)
+    canvas.save()
+    writer = PdfWriter(clone_from=tmp_path / "a.pdf")
+    page = writer.pages[0]
+    ((name, image),) = page["/Resources"]["/XObject"].items()
+    # In its own places the image stands at the page's foot on the left, seen it is at 200, 300.
+    if nested:
+        inner = _drawing(writer, f"q 40 0 0 50 0 0 cm {name} Do Q".encode(), (2, 0, 0, 2, 0, 0), **{name[1:]: image.indirect_reference})  # fmt: skip
+        held = _drawing(writer, b"q 1 0 0 1 100 100 cm /In Do Q", (2, 0, 0, 2, 0, 200), In=inner)
+    else:
+        held = _drawing(writer, f"q 40 0 0 50 0 0 cm {name} Do Q".encode(), (4, 0, 0, 4, 200, 400), **{name[1:]: image.indirect_reference})  # fmt: skip
+    page["/Resources"][NameObject("/XObject")] = DictionaryObject({NameObject("/Out"): held})
+    content = DecodedStreamObject()
+    content.set_data(
+        b"q 0.5 0 0 0.5 100 100 cm /Out Do Q BT /F1 12 Tf 20 20 Td (The rest stays.) Tj ET"
+    )
+    page[NameObject("/Contents")] = writer._add_object(content)
+    writer.write(tmp_path / "a.pdf")
+    before = {data for data in _contents(tmp_path / "a.pdf") if len(data) > 1000}
+    place = [0.51, 0.21, 0.69, 0.26] if on_it else [0.02, 0.8, 0.2, 0.9]
+    report = edit(tmp_path, "a.pdf", {"black_out_area": place, "page": 1})
+    pictured = "now a picture" in " ".join(report.get("notes", ()))
+    left = before & set(_contents(tmp_path / "new.pdf"))
+    assert (pictured, bool(left)) == ((True, False) if on_it else (False, True))
+    assert _dark(tmp_path / "new.pdf", place)
+
+
+def _with_drawn_letters(path: Path, drawings: dict[str, bytes], content: bytes, **objects) -> None:
+    """A page whose font /T draws each letter by a small program of its own, 100 units high."""
+    writer = PdfWriter()
+    page = writer.add_blank_page(400, 500)
+    programs = DictionaryObject()
+    changes = ArrayObject()
+    for letter, drawing in drawings.items():
+        stream = DecodedStreamObject()
+        stream.set_data(drawing)
+        programs[NameObject(f"/{letter}")] = writer._add_object(stream)
+        changes += [NumberObject(ord(letter)), NameObject(f"/{letter}")]
+    pictures = DictionaryObject(
+        {NameObject(f"/{name}"): writer._add_object(thing) for name, thing in objects.items()}
+    )
+    font = {
+        "/Type": NameObject("/Font"),
+        "/Subtype": NameObject("/Type3"),
+        "/FontBBox": ArrayObject(map(NumberObject, (0, 0, 0, 0))),
+        "/FontMatrix": ArrayObject(map(FloatObject, (0.01, 0, 0, 0.01, 0, 0))),
+        "/CharProcs": programs,
+        "/Encoding": DictionaryObject({NameObject("/Differences"): changes}),
+        "/FirstChar": NumberObject(97),
+        "/LastChar": NumberObject(122),
+        "/Widths": ArrayObject([NumberObject(60)] * 26),
+        "/Resources": DictionaryObject({NameObject("/XObject"): pictures}),
+    }
+    held = writer._add_object(DictionaryObject({NameObject(k): v for k, v in font.items()}))
+    page[NameObject("/Resources")] = DictionaryObject(
+        {NameObject("/Font"): DictionaryObject({NameObject("/T"): held})}
+    )
+    stream = DecodedStreamObject()
+    stream.set_data(content)
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    writer.write(path)
+
+
+def _gray_picture(data: bytes, width: int) -> DecodedStreamObject:
+    image = DecodedStreamObject()
+    image.set_data(data)
+    entries = {
+        "/Type": NameObject("/XObject"),
+        "/Subtype": NameObject("/Image"),
+        "/Width": NumberObject(width),
+        "/Height": NumberObject(len(data) // width),
+        "/BitsPerComponent": NumberObject(8),
+        "/ColorSpace": NameObject("/DeviceGray"),
+    }
+    image.update({NameObject(key): value for key, value in entries.items()})
+    return image
+
+
+@pytest.mark.parametrize("where", ["on the drawing", "around it", "beside it"])
+@pytest.mark.parametrize("kind", ["image", "inline image", "shapes"])
+def test_a_scan_that_is_a_letter_of_a_font_is_gone_under_the_box(tmp_path, kind, where):
+    data = bytes(random.Random(5).randrange(256) for _ in range(1600))
+    # The letter covers 300 by 200 points from 50, 200 on, though it says that it's narrow.
+    drawing = {
+        "image": b"60 0 d0 q 300 0 0 200 0 0 cm /Scan Do Q",
+        "inline image": b"60 0 d0 q 300 0 0 200 0 0 cm BI /W 40 /H 40 /BPC 8 /CS /G ID "
+        + data.replace(b"EI", b"xx")
+        + b" EI Q",
+        "shapes": b"60 0 d0 20.123 60 m 40 90 l 60 60 l f 250.5 180 m 290 190 l 270 150 l f",
+    }[kind]
+    secret = b"20.123" if kind == "shapes" else data[:40]
+    pictures = {"Scan": _gray_picture(data, 40)} if kind == "image" else {}
+    _with_drawn_letters(
+        tmp_path / "a.pdf", {"a": drawing}, b"BT /T 100 Tf 50 200 Td (a) Tj ET", **pictures
+    )
+    assert any(secret in part for part in _contents(tmp_path / "a.pdf"))
+    place = {
+        "on the drawing": [0.15, 0.4, 0.3, 0.52],
+        "around it": [0.1, 0.15, 0.95, 0.65],
+        "beside it": [0.3, 0.7, 0.5, 0.8],
+    }[where]
+    on_it = where != "beside it"
+    report = edit(tmp_path, "a.pdf", {"black_out_area": place, "page": 1})
+    pictured = "now a picture" in " ".join(report.get("notes", ()))
+    left = any(secret in part for part in _contents(tmp_path / "new.pdf"))
+    assert (pictured, left) == ((True, False) if on_it else (False, True))
+    assert _dark(tmp_path / "new.pdf", place)
+
+
+def test_ordinary_drawn_letters_beside_the_box_stay_letters(tmp_path):
+    letters = {letter: b"60 0 0 0 55 70 d1 5 0 45 70 re f" for letter in "abcdefgh"}
+    _with_drawn_letters(
+        tmp_path / "a.pdf",
+        letters,
+        b"BT /T 20 Tf 14 TL 40 400 Td (abcdefgh) Tj T* (hgfedcba) Tj ET",
+    )
+    # From the third to the fifth letter of the first line.
+    place = [64 / 400, (500 - 414) / 500, 100 / 400, (500 - 400) / 500]
+    report = edit(tmp_path, "a.pdf", {"black_out_area": place, "page": 1})
+    assert "now a picture" not in " ".join(report.get("notes", ()))
+    (shown,) = texts(tmp_path / "new.pdf")
+    assert "".join(shown.split()) == "abfghhgfedcba"
+
+
+def _with_second_page(path: Path, content: bytes, form: bytes = b"") -> None:
+    """One more page with everything the first one can show, and a drawing /X on it."""
+    writer = PdfWriter(clone_from=path)
+    page = writer.add_blank_page(400, 500)
+    resources = DictionaryObject(writer.pages[0]["/Resources"])
+    drawing = DecodedStreamObject()
+    drawing.set_data(form)
+    drawing[NameObject("/Type")] = NameObject("/XObject")
+    drawing[NameObject("/Subtype")] = NameObject("/Form")
+    drawing[NameObject("/BBox")] = ArrayObject(map(NumberObject, (0, 0, 400, 500)))
+    held = {NameObject("/X"): writer._add_object(drawing)}
+    resources[NameObject("/XObject")] = DictionaryObject(held)
+    page[NameObject("/Resources")] = resources
+    stream = DecodedStreamObject()
+    stream.set_data(content)
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    writer.write(path)
+
+
+def test_drawn_letters_nobody_sees_any_more_leave_the_file(tmp_path):
+    # Each letter has a width of its own, so that its drawing can be told from the others.
+    letters = {
+        letter: b"60 0 0 0 55 70 d1 5 0 %d.25 70 re f" % (20 + number)
+        for number, letter in enumerate("abcdefgh")
+    }
+    _with_drawn_letters(tmp_path / "a.pdf", letters, b"BT /T 20 Tf 40 400 Td (abcdefgh) Tj ET")
+    # The second page shows "c" in the font that its drawing takes over, "d" after a change back.
+    _with_second_page(
+        tmp_path / "a.pdf",
+        b"BT /T 20 Tf 40 400 Td (a) Tj ET q /X Do Q q /None 9 Tf Q BT 80 300 Td (d) Tj ET",
+        b"BT 40 200 Td (c) Tj ET",
+    )
+    place = [64 / 400, (500 - 414) / 500, 112 / 400, (500 - 400) / 500]  # From "c" to "f".
+    report = edit(tmp_path, "a.pdf", {"black_out_area": place, "page": 1})
+    assert "picture" not in " ".join(report.get("notes", ()))
+    parts = _contents(tmp_path / "new.pdf")
+    left = {letter for letter, drawn in letters.items() if any(drawn in part for part in parts)}
+    assert left == set("abcdgh")
+    before, after = seen(tmp_path / "a.pdf", page=1), seen(tmp_path / "new.pdf", page=1)
+    assert before.tobytes() == after.tobytes()
+
+
+def test_a_covered_scan_in_a_font_is_named_where_another_page_shows_it(tmp_path):
+    data = bytes(random.Random(6).randrange(256) for _ in range(1600))
+    _with_drawn_letters(
+        tmp_path / "a.pdf",
+        {"a": b"60 0 d0 q 300 0 0 200 0 0 cm /Scan Do Q"},
+        b"BT /T 100 Tf 50 200 Td (a) Tj ET",
+        Scan=_gray_picture(data, 40),
+    )
+    _with_second_page(tmp_path / "a.pdf", b"BT /T 50 Tf 50 200 Td (a) Tj ET")
+    report = edit(tmp_path, "a.pdf", {"black_out_area": [0.1, 0.15, 0.95, 0.65], "page": 1})
+    assert "also shown on page 2" in " ".join(report["notes"])
+
+
+def test_a_covered_button_and_list_say_nothing_any_more(tmp_path):
+    writer = PdfWriter()
+    page = writer.add_blank_page(400, 500)
+    picture = writer._add_object(_gray_picture(bytes(range(256)) * 8, 64))
+
+    def field(kind: str, bottom: int, **entries) -> DictionaryObject:
+        rect = ArrayObject(map(NumberObject, (100, bottom, 200, bottom + 40)))
+        entries |= {"Type": NameObject("/Annot"), "Subtype": NameObject("/Widget"), "Rect": rect}
+        entries |= {"FT": NameObject(kind), "T": TextStringObject(f"f{bottom}")}
+        return DictionaryObject({NameObject(f"/{key}"): value for key, value in entries.items()})
+
+    def look() -> DictionaryObject:
+        said = {"/CA": TextStringObject("Σοφία Berg"), "/I": picture}
+        said["/BG"] = ArrayObject([FloatObject(0.9)])
+        return DictionaryObject({NameObject(key): value for key, value in said.items()})
+
+    chosen = ArrayObject([NumberObject(1)])
+    options = ArrayObject([TextStringObject("ja"), TextStringObject("nein")])
+    button = {"Ff": NumberObject(65536)}
+    fields = [
+        field("/Btn", 300, MK=look(), **button),
+        field("/Ch", 240, I=chosen, Opt=options),
+        field("/Btn", 100, MK=look(), **button),
+    ]
+    page[NameObject("/Annots")] = ArrayObject(writer._add_object(one) for one in fields)
+    writer.root_object[NameObject("/AcroForm")] = DictionaryObject(
+        {NameObject("/Fields"): ArrayObject(page["/Annots"])}
+    )
+    writer.write(tmp_path / "a.pdf")
+
+    edit(tmp_path, "a.pdf", {"black_out_area": [0.2, 0.3, 0.6, 0.55], "page": 1})
+
+    covered, chosen, other = (
+        note.get_object() for note in PdfReader(tmp_path / "new.pdf").pages[0]["/Annots"]
+    )
+    assert set(covered["/MK"]) == {"/BG"} and "/I" not in chosen
+    assert other["/MK"]["/CA"] == "Σοφία Berg" and "/I" in other["/MK"]
+
+
+def test_an_area_on_one_page_and_words_on_another_leave_nothing_under_the_area(tmp_path):
+    canvas = Canvas(str(tmp_path / "a.pdf"), pagesize=(400, 500))
+    for number in (1, 2, 3):
+        canvas.drawString(40, 450, f"Page {number} by Anna Berg")
+        canvas.acroForm.textfield(name=f"f{number}", value=f"value{number}", x=100, y=300, width=200, height=18)  # fmt: skip
+        canvas.showPage()
+    canvas.save()
+    writer = PdfWriter(clone_from=tmp_path / "a.pdf")
+    for number in range(3):
+        note = writer.add_annotation(number, Text(rect=(150, 330, 170, 350), text=f"secret{number + 1}"))  # fmt: skip
+        popup = DictionaryObject(
+            {
+                NameObject("/Type"): NameObject("/Annot"),
+                NameObject("/Subtype"): NameObject("/Popup"),
+                NameObject("/Rect"): ArrayObject(map(NumberObject, (300, 10, 390, 60))),
+                NameObject("/Parent"): note.indirect_reference,
+            }
+        )
+        writer.pages[number]["/Annots"].append(writer._add_object(popup))
+        writer.add_annotation(number, Text(rect=(10, 10, 30, 30), text=f"Anna Berg asks {number + 1}"))  # fmt: skip
+    writer.write(tmp_path / "a.pdf")
+    edit(
+        tmp_path,
+        "a.pdf",
+        {"black_out": ["Anna Berg"], "pages": "1"},
+        {"black_out_area": [0.2, 0.28, 0.8, 0.42], "page": 2},
+    )
+    found = everything(tmp_path / "new.pdf")
+    assert "secret2" not in found and "value2" not in found
+    # What was not asked for stays: the words on page 2, and all of page 3.
+    for kept in ("secret1", "value1", "Anna Berg asks 2", "secret3", "value3", "Anna Berg asks 3"):
+        assert kept in found
+    assert "Anna Berg asks 1" not in found
+    first, second, third = texts(tmp_path / "new.pdf")
+    assert "Anna" not in first and "Anna" in second and "Anna" in third
+    kinds = [[a.get_object()["/Subtype"] for a in page["/Annots"]] for page in PdfReader(tmp_path / "new.pdf").pages]  # fmt: skip
+    assert kinds[1] == ["/Widget", "/Text"] and "/Popup" in kinds[0]
+
+
+@pytest.fixture
+def described(tmp_path):
+    """Two tagged pages whose structure says every line once more, with small pictures of them."""
+    canvas = Canvas(str(tmp_path / "a.pdf"), pagesize=(400, 500), pageCompression=0)
+    canvas.setTitle("Report on Anna Berg")
+    canvas.bookmarkPage("one")
+    canvas.addOutlineEntry("Findings", "one")
+    for number in (1, 2):
+        for mark, y in ((0, 400), (1, 300)):
+            canvas._code.append(f"/P <</MCID {mark}>> BDC")
+            canvas.drawString(40, y, f"Line {mark} of page {number}")
+            canvas._code.append("EMC")
+        canvas._code.append(f"/P <</MCID 2>> BDC /Span <</ActualText (around {number})>> BDC")
+        canvas.beginForm(f"form{number}")
+        canvas._code.append("/P <</MCID 0>> BDC")
+        canvas.drawString(40, 200, f"Form of page {number}")
+        canvas._code.append("EMC")
+        canvas.endForm()
+        canvas.doForm(f"form{number}")
+        canvas._code.append("EMC EMC")
+        canvas.showPage()
+    canvas.save()
+    writer = PdfWriter(clone_from=tmp_path / "a.pdf")
+
+    def element(kids, **entries):
+        item = DictionaryObject({NameObject("/S"): NameObject("/P"), NameObject("/K"): ArrayObject(kids)})  # fmt: skip
+        item.update({NameObject(f"/{key}"): value for key, value in entries.items()})
+        return writer._add_object(item)
+
+    sections = []
+    for number, page in enumerate(writer.pages, 1):
+        thumb = DecodedStreamObject()
+        thumb.set_data(b"small picture %d" % number)
+        page[NameObject("/Thumb")] = writer._add_object(thumb)
+        ((_, form),) = page["/Resources"]["/XObject"].items()
+        inside = DictionaryObject({NameObject("/Type"): NameObject("/MCR"), NameObject("/MCID"): NumberObject(0), NameObject("/Stm"): form.indirect_reference})  # fmt: skip
+        summary = DictionaryObject({NameObject("/O"): NameObject("/Table"), NameObject("/Summary"): TextStringObject(f"summary {number}")})  # fmt: skip
+        parts = [
+            element([NumberObject(0)], ActualText=TextStringObject(f"said zero {number}")),
+            element([NumberObject(1)], Alt=TextStringObject(f"said one {number}"), A=summary),
+            element([inside], E=TextStringObject(f"said form {number}")),
+        ]
+        sections.append(element(parts, Pg=page.indirect_reference, Alt=TextStringObject(f"section {number}"), Lang=TextStringObject("en")))  # fmt: skip
+        for part in parts:
+            part.get_object()[NameObject("/Pg")] = page.indirect_reference
+    root = DictionaryObject({NameObject("/Type"): NameObject("/StructTreeRoot"), NameObject("/K"): ArrayObject(sections)})  # fmt: skip
+    writer.root_object[NameObject("/StructTreeRoot")] = writer._add_object(root)
+    writer.write(tmp_path / "a.pdf")
+    return tmp_path
+
+
+@pytest.mark.parametrize(
+    ("place", "gone", "kept"),
+    [
+        ([0.05, 0.37, 0.6, 0.42], ["Line 1 of page 1", "said one 1", "summary 1"], ["said zero 1", "said form 1", "around 1", "Line 0 of page 1"]),
+        ([0.05, 0.57, 0.6, 0.62], ["Form of page 1", "said form 1", "around 1"], ["said zero 1", "said one 1", "summary 1", "Line 1 of page 1"]),
+    ],
+    ids=["a line", "a line in a drawing"],
+)  # fmt: skip
+def test_what_is_said_in_place_of_a_blacked_out_line_is_gone_with_it(described, place, gone, kept):
+    before = everything(described / "a.pdf")
+    assert all(text in before for text in (*gone, *kept, "section 1", "small picture 1"))
+    report = edit(described, "a.pdf", {"black_out_area": place, "page": 1})
+    found = everything(described / "new.pdf")
+    assert not [text for text in (*gone, "section 1", "small picture 1") if text in found]
+    for text in (
+        *kept,
+        "said one 2",
+        "summary 2",
+        "said form 2",
+        "section 2",
+        "small picture 2",
+        "around 2",
+    ):
+        assert text in found
+    # The title and the bookmarks belong to no place on a page, so they are only named.
+    (note,) = [note for note in report["notes"] if "title" in note]
+    assert "bookmarks" in note and "attached" not in note
+
+
+def test_nothing_is_said_any_more_in_place_of_a_page_that_became_a_picture(described):
+    writer = PdfWriter(clone_from=described / "a.pdf")
+    page = writer.pages[0]
+    page[NameObject("/Contents")] = writer._add_object(DecodedStreamObject())
+    page["/Contents"].set_data(PdfReader(described / "a.pdf").pages[0].get_contents().get_data() + b"\n0 0 m 400 500 l S")  # fmt: skip
+    writer.write(described / "a.pdf")
+    edit(described, "a.pdf", {"black_out_area": [0.05, 0.37, 0.7, 0.6], "page": 1})
+    found = everything(described / "new.pdf")
+    assert not [text for text in ("said zero 1", "said one 1", "said form 1", "section 1") if text in found]  # fmt: skip
+    assert "said zero 2" in found and "section 2" in found
+
+
+def _twice(tmp_path) -> Path:
+    from reportlab.lib.utils import ImageReader
+
+    canvas = Canvas(str(tmp_path / "a.pdf"), pagesize=(400, 500))
+    image = ImageReader(_line_of_text())
+    for _ in range(2):
+        canvas.drawImage(image, 0, 0, 400, 500)
+        canvas.showPage()
+    canvas.save()
+    return tmp_path / "a.pdf"
+
+
+def test_an_image_that_another_page_shows_too_is_named(tmp_path):
+    before = {data for data in _contents(_twice(tmp_path)) if len(data) > 1000}
+    area = {"black_out_area": [0.1, 0.15, 0.8, 0.27]}
+    report = edit(tmp_path, "a.pdf", {**area, "page": 1})
+    assert any("also shown on page 2" in note for note in report["notes"])
+    assert before & set(_contents(tmp_path / "new.pdf"))
+    report = edit(tmp_path, "a.pdf", {**area, "page": 1}, {**area, "page": 2}, output="b.pdf")
+    assert not any("also shown" in note for note in report["notes"])
+    assert not before & set(_contents(tmp_path / "b.pdf"))
+
+
+@pytest.mark.parametrize("missed", ["_as_pictures", "_first_versions", "_compare"])
+def test_the_last_check_finds_an_image_that_met_a_box(tmp_path, monkeypatch, missed):
+    from alysis_code.documents.pdf_change.black_out import BlackOut
+
+    writer = PdfWriter(clone_from=_twice(tmp_path))
+    shared = writer._add_object(writer.pages[0]["/Resources"])
+    for page in writer.pages:
+        page[NameObject("/Resources")] = shared
+    writer.pages[1][NameObject("/Contents")] = writer._add_object(DecodedStreamObject())
+    writer.write(tmp_path / "a.pdf")
+
+    def broken(work, *given):
+        if missed == "_compare":  # The image is seen, but the page is not made a picture.
+            whole(work, *given)
+            work.pictures.clear()
+            work._draw_boxes(1, work.places[1])
+
+    whole = getattr(BlackOut, missed)
+    areas = [(1, [0.1, 0.15, 0.8, 0.27])]
+    BlackOut(PdfWriter(clone_from=tmp_path / "a.pdf"), [], areas, None).run()
+    monkeypatch.setattr(BlackOut, missed, broken)
+    with pytest.raises(ValueError, match="could not be taken out of"):
+        BlackOut(PdfWriter(clone_from=tmp_path / "a.pdf"), [], areas, None).run()

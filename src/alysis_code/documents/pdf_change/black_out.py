@@ -1,24 +1,25 @@
 """Black words or places out of a PDF so that they are gone from the file, not only covered.
 
 The letters are taken out of the page's content and a black box stands in their place. Where that
-can't be done for certain (a name in a scan, an unusual font), the page becomes a picture of itself
-with the box in it. The same words also go from links, notes, form fields, bookmarks, the file's
-properties and attached text. In the end the finished file is read again; if a word is still there,
-there is no file.
+can't be done for certain (a name in a scan or drawn as shapes, an unusual font), the page becomes
+a picture of itself with the box in it. The same words also go from links, notes, form fields,
+bookmarks, the file's properties and attached text. In the end the finished file is read again; if
+a word or an image that a box lies on is still there, there is no file.
 """
 
 from __future__ import annotations
 
+import hashlib
 import io
 import re
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import closing
 from urllib.parse import unquote
 
 import pypdfium2 as pdfium
 import pypdfium2.raw as raw
-from pypdf import PdfReader, PdfWriter
+from pypdf import PageObject, PdfReader, PdfWriter
 from pypdf.generic import (
     ArrayObject,
     ByteStringObject,
@@ -26,13 +27,15 @@ from pypdf.generic import (
     DecodedStreamObject,
     DictionaryObject,
     NameObject,
+    NumberObject,
     StreamObject,
     TextStringObject,
 )
 
 from .edges import cuts_through_words
-from .glyphs import Cutter, _get, packed, refill
+from .glyphs import Cutter, Unsure, _get, drawings_of, packed, refill
 from .pages import Box, changed_pages, looks_different, saved
+from .shapes import Places
 from .text import page_characters
 from .words import JOINTS, Words, folded
 
@@ -42,6 +45,8 @@ _MAX_NAMED = 25
 _MOST_PARENTS = 32
 #: What is removed or emptied when it holds a word; elsewhere only the word goes.
 _GONE_WHOLE = ("notes", "links", "form fields", "attached files")
+#: The captions of a button. Beside them stand its pictures, its colors and how it is turned.
+_BUTTON_SAYS = ("/CA", "/RC", "/AC")
 _LEFT_IN = "The words could not be taken out of {} for certain, so nothing was written."
 #: Marks beside the letters that say more than which part of the document they belong to.
 _TELLING_MARK = re.compile(rb"<<(?!\s*/MCID\s+\d+\s*>>)")
@@ -110,6 +115,11 @@ class BlackOut:
         self.around: dict[int, tuple[int, int]] = {}
         self.elsewhere: dict[str, int] = {}
         self.unread_attachments: list[str] = []
+        self.marks: dict[int, set[tuple[int | None, int]]] = {}
+        self.gone_notes: set[int] = set()
+        # The images that a box lies on, as in the first file, and the letters that are like them.
+        self.covered: set[bytes] = set()
+        self.shown_on: set[int] = set()  # Other pages that still show one of them.
         self.cut_words: set[int] = set()  # Pages where a given place ends inside a word.
 
     def _touches(self, number: int) -> bool:
@@ -130,6 +140,8 @@ class BlackOut:
                     "asset_view and give the place as black_out_area."
                 )
             raise ValueError(message)
+        on = [self.writer.pages[number - 1] for number, boxes in self.places.items() if boxes]
+        first = {_print(thing) for thing in _drawn_on(on, self.writer)}
         for number, boxes in self.places.items():
             if boxes:
                 try:
@@ -138,6 +150,8 @@ class BlackOut:
                     self.pictures.add(number)
         self._compare(data)
         self._as_pictures(data)
+        self._said_instead()
+        self._first_versions(first)
         if self.only is None and self.words:
             before = saved(self.writer)
             self._unused_drawings()
@@ -180,16 +194,25 @@ class BlackOut:
     def _annotations(self) -> None:
         """Links, notes and form fields that hold a word or lie under a box."""
         for number, page in enumerate(self.writer.pages, 1):
-            if not self._touches(number) or "/Annots" not in page:
+            if not (self._touches(number) or self.places[number]) or "/Annots" not in page:
                 continue
-            kept = ArrayObject()
+            kept, gone = [], []
             for reference in _get(page["/Annots"]):
                 annotation = _get(reference)
-                if not isinstance(annotation, DictionaryObject):
-                    continue
-                if self._annotation_stays(number, annotation):
-                    kept.append(reference)
-            page[NameObject("/Annots")] = kept
+                if isinstance(annotation, DictionaryObject):
+                    stays = self._annotation_stays(number, annotation)
+                    (kept if stays else gone).append((reference, annotation))
+            page[NameObject("/Annots")] = ArrayObject(
+                reference
+                for reference, annotation in kept
+                if annotation.get("/Subtype") != "/Popup"
+                or not any(_get(annotation.get("/Parent")) is note for _, note in gone)
+            )
+            self.gone_notes |= {id(annotation) for _, annotation in gone}
+            for _, annotation in gone:
+                # A window beside it, an answer or the document's structure can still lead to it.
+                for key in set(annotation) - {"/Type", "/Subtype", "/Rect"}:
+                    del annotation[key]
 
     def _annotation_stays(self, number: int, annotation: DictionaryObject) -> bool:
         kind = annotation.get("/Subtype")
@@ -200,25 +223,34 @@ class BlackOut:
             place = Box(min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
         areas = self.places[number] if self.areas else []
         covered = place is not None and any(place.meets(box) for box in areas)
+        # Words are only looked for on the pages they were given for.
+        holds = self._holds if self._touches(number) else lambda _text: False
         if kind == "/Widget":
             field = _field_of(annotation)
             texts = [_text(field.get(key)) for key in ("/V", "/DV", "/RV")]
             texts += [self._drawn_text(annotation)]
-            if covered or any(self._holds(text) for text in texts):
-                for key in ("/V", "/DV", "/RV"):
+            button = _get(annotation.get("/MK")) or {}
+            texts += [_text(button.get(key)) for key in _BUTTON_SAYS]
+            if covered or any(holds(text) for text in texts):
+                for key in ("/V", "/DV", "/RV", "/I"):
                     field.pop(key, None)
+                for key in set(button) - {"/BC", "/BG", "/R"}:
+                    del button[key]
                 annotation.pop("/AP", None)
                 annotation.pop("/AS", None)
+                form = _get(self.writer.root_object.get("/AcroForm")) or {}
+                if covered and "/XFA" in form:
+                    del form["/XFA"]  # A second copy of the form with all its answers.
                 if place:
                     self.places[number].append(place)
                 self._count("form fields")
             return True
-        held = any(self._holds(text) for text in _strings(annotation))
+        held = any(holds(text) for text in _strings(annotation))
         if kind == "/Link":
             if held or covered:
                 self._count("links")
             return not (held or covered)
-        if held or covered or self._holds(self._drawn_text(annotation)):
+        if held or covered or holds(self._drawn_text(annotation)):
             if kind not in ("/Text", "/Popup") and place:
                 self.places[number].append(place)
             if kind != "/Popup":
@@ -363,24 +395,21 @@ class BlackOut:
         return self._holds(stream.get_data().decode("utf-8", "replace"))
 
     def _compare(self, data: bytes) -> None:
-        """Find pages where a letter too many or too few is gone, something can still be seen in
-        the boxes, or the rest of the page looks different."""
-        kinds = (raw.FPDF_PAGEOBJ_IMAGE, raw.FPDF_PAGEOBJ_PATH, raw.FPDF_PAGEOBJ_SHADING)
+        """Find pages where a letter too many or too few is gone, an image reaches into a box, or
+        the rest of the page looks different."""
         drawn = [n for n, boxes in self.places.items() if boxes and n not in self.pictures]
         before, after = pdfium.PdfDocument(data), pdfium.PdfDocument(saved(self.writer))
         with closing(before), closing(after):
+            for number, boxes in self.places.items():
+                for thing, at in _images(before[number - 1]) if boxes else ():
+                    if thing.type == raw.FPDF_PAGEOBJ_IMAGE and any(at.meets(b) for b in boxes):
+                        self.covered.add(_image_print(thing))
             for number in drawn:
                 boxes, page = self.places[number], after[number - 1]
-                things = [(thing, Box(*thing.get_bounds())) for thing in page.get_objects(kinds)]
                 if (
                     _letters(*page_characters(page), []) != self.others[number]
-                    or any(
-                        self._is_drawn(page, box)
-                        for box in boxes
-                        if any(
-                            box.meets(at) and not self._is_line(thing, box) for thing, at in things
-                        )
-                    )
+                    or _letters_in(page, boxes)
+                    or any(box.meets(at) for _, at in _images(page) for box in boxes)
                     or looks_different(before[number - 1], page, boxes)
                 ):
                     self.pictures.add(number)
@@ -388,36 +417,16 @@ class BlackOut:
             if number not in self.pictures:
                 self._draw_boxes(number, self.places[number])
 
-    @staticmethod
-    def _is_line(thing, box: Box) -> bool:
-        """An underline or a rule of a table, which says nothing about the letters."""
-        _, bottom, _, top = thing.get_bounds()
-        return thing.type == raw.FPDF_PAGEOBJ_PATH and top - bottom < 0.12 * (box.top - box.bottom)
-
-    @staticmethod
-    def _is_drawn(page, box: Box) -> bool:
-        """Whether the place looks like more than one plain color."""
-        left, bottom, right, top = page.get_bbox()
-        inset = min(1.0, (box.top - box.bottom) / 6)
-        crop = (
-            max(0.0, box.left + inset - left),
-            max(0.0, box.bottom + inset - bottom),
-            max(0.0, right - box.right + inset),
-            max(0.0, top - box.top + inset),
-        )
-        page.set_rotation(0)
-        try:
-            image = page.render(scale=2, crop=crop, draw_annots=False).to_pil().convert("L")
-        except (ValueError, pdfium.PdfiumError):
-            return True
-        shades = image.histogram()
-        plain = max(sum(shades[max(0, n - 12) : n + 13]) for n in range(256))
-        return plain < 0.97 * image.width * image.height
-
     def _cut(self, number: int, boxes: list[Box]) -> None:
-        cutter = Cutter(self.writer, lambda x, y: any(box.holds(x, y) for box in boxes))
+        shapes = Places(boxes)
+        cutter = Cutter(self.writer, lambda x, y: any(box.holds(x, y) for box in boxes), shapes)
         cutter.page(self.writer.pages[number - 1])
         self.around[number] = (cutter.restored_early, cutter.saved_open)
+        self.marks[number] = cutter.marks
+        if shapes.telling:
+            self.pictures.add(number)
+        drawn = [(letter, _get(font.get("/Resources")), None) for letter, font in cutter.covered]
+        self.covered |= {_print(thing) for thing in _drawn_in(drawn, self.writer)}
 
     def _draw_boxes(self, number: int, boxes: list[Box]) -> None:
         page = self.writer.pages[number - 1]
@@ -432,6 +441,70 @@ class BlackOut:
         changed = b"q\n" * (early + 1) + before + b"\nn\n" + b"Q\n" * (late + 1)
         changed += b"q 0 g\n" + drawing.encode() + b"f Q\n"
         page[NameObject("/Contents")] = self.writer._add_object(packed(changed))
+
+    def _said_instead(self) -> None:
+        """What a changed page says once more out of sight: small pictures of it, and the words of
+        the document's structure in place of the letters and pictures that are gone."""
+        numbers = {}
+        for number, page in enumerate(self.writer.pages, 1):
+            numbers[page.indirect_reference.idnum] = number
+            if self.places[number]:
+                for key in ("/Thumb", "/PieceInfo", "/Metadata"):
+                    page.pop(key, None)
+        if self.only is None and not self.areas:
+            return  # The words were looked for in every text of the file.
+        silent: set[int] = set()
+        seen: set[int] = set()
+        # Each part of the structure with its page and the parts it belongs to, from the inside.
+        todo: list = [(_get(self.writer.root_object.get("/StructTreeRoot")), None, None)]
+        while todo:
+            part, number, above = todo.pop()
+            if isinstance(part, ArrayObject):
+                todo += [(_get(kid), number, above) for kid in part]
+                continue
+            if isinstance(part, DictionaryObject):
+                if "/Pg" in part:
+                    number = numbers.get(getattr(part.raw_get("/Pg"), "idnum", None), number)
+                if part.get("/Type") not in ("/MCR", "/OBJR"):
+                    if id(part) not in seen:
+                        seen.add(id(part))
+                        todo.append((_get(part.get("/K")), number, (part, above)))
+                    continue
+            if self._is_gone(part, number):
+                while above and id(above[0]) not in silent:
+                    silent.add(id(above[0]))
+                    if _silenced(above[0]):
+                        self._count("other texts")
+                    above = above[1]
+
+    def _is_gone(self, content, number: int | None) -> bool:
+        """Whether something was taken out of a piece of a page that the structure names."""
+        holder = None
+        if isinstance(content, DictionaryObject):
+            if content.get("/Type") == "/OBJR" and id(_get(content.get("/Obj"))) in self.gone_notes:
+                return True
+            holder = id(_get(content["/Stm"])) if "/Stm" in content else None
+            content = _get(content.get("/MCID"))
+        return number in self.pictures or (holder, content) in self.marks.get(number, ())
+
+    def _first_versions(self, first: set[bytes]) -> None:
+        """Images and drawings of the changed pages that no page shows any more. Something else can
+        still lead to them, such as a list of what is drawn that all pages share."""
+        self.writer = PdfWriter(clone_from=PdfReader(io.BytesIO(saved(self.writer))))
+        left = [
+            thing
+            for thing in self.writer._objects
+            if isinstance(thing, StreamObject) and _print(thing) in first
+        ]
+        if not left:
+            return
+        unseen = {id(thing): thing for thing in left}
+        for thing in _drawn_on(self.writer.pages, self.writer):
+            unseen.pop(id(thing), None)
+            if not unseen:
+                break  # As a logo that the next page shows again.
+        for thing in unseen.values():
+            _emptied(thing)
 
     def _unused_drawings(self) -> None:
         """Drawings that still hold a word although no page shows it: earlier versions of what was
@@ -476,8 +549,6 @@ class BlackOut:
         image.save(packed, format="JPEG", quality=85)
         picture = StreamObject()
         picture._data = packed.getvalue()
-        from pypdf.generic import NumberObject
-
         for key, value in {
             "/Type": NameObject("/XObject"),
             "/Subtype": NameObject("/Image"),
@@ -504,6 +575,7 @@ class BlackOut:
 
     def _check(self, data: bytes) -> dict[str, list]:
         """Read the finished file again. Returns other forms of the words that are still in it."""
+        self._check_places(data)
         similar: dict[str, list] = {}
         if self.words is None:
             return similar
@@ -557,6 +629,32 @@ class BlackOut:
                 look(unquote(text), "the file's other data")
         return similar
 
+    def _check_places(self, data: bytes) -> None:
+        """No letter or image reaches into a box, and no image that did is left in the file, apart
+        from one that another page shows as well."""
+        with closing(pdfium.PdfDocument(data)) as pdf:
+            for number, boxes in self.places.items():
+                if not boxes:
+                    continue
+                page = pdf[number - 1]
+                things = list(_images(page))
+                if number in self.pictures:
+                    left = [_image_print(thing) in self.covered for thing, _ in things] != [False]
+                else:
+                    left = any(box.meets(at) for _, at in things for box in boxes)
+                if left or _letters_in(page, boxes):
+                    raise ValueError(_LEFT_IN.format(f"page {number}"))
+        reader = PdfReader(io.BytesIO(data))
+        left = {
+            _print(thing) for _, thing in _objects(reader) if isinstance(thing, StreamObject)
+        } & self.covered
+        for number, page in enumerate(reader.pages, 1) if left else ():
+            if shown := left & {_print(thing) for thing in _drawn_on([page], reader)}:
+                self.shown_on.add(number)
+                self.covered -= shown
+        if left & self.covered:
+            raise ValueError(_LEFT_IN.format("a picture"))
+
     def _report(self, without_text: list[int], similar: dict[str, list]) -> dict:
         report: dict = {}
         if self.words:
@@ -591,6 +689,11 @@ class BlackOut:
                 f"Page {_pages(self.pictures)} is now a picture, because the words could not be "
                 "taken out of it alone: its text can't be selected or searched any more."
             )
+        if self.shown_on:
+            notes.append(
+                f"A picture under a box is also shown on page {_pages(self.shown_on)}, where it "
+                "was not covered: look at it there."
+            )
         if similar:
             named = sorted(similar.items())[:_MAX_NAMED]
             report["still_in_the_file"] = {
@@ -613,9 +716,26 @@ class BlackOut:
                 "Only the named pages were changed: bookmarks, properties and other pages may "
                 "still hold the words."
             )
+        if self.areas and (left := self._not_searched()):
+            notes.append(
+                f"What stood in the given places may also be in the file's {', '.join(left)}, "
+                "which were not changed for it. If so, black out those words too."
+            )
         if notes:
             report["notes"] = notes
         return report
+
+    def _not_searched(self) -> list[str]:
+        """What else can hold the words of a place, which nobody told."""
+        info = self.writer._info or {}
+        root = self.writer.root_object
+        there = {
+            "title and properties": "/Metadata" in root
+            or any(_text(info.get(key)) for key in ("/Title", "/Subject", "/Keywords", "/Author")),
+            "bookmarks": any(True for _ in _bookmarks(self.writer)),
+            "attached files": bool(_attachments(self.writer)),
+        }
+        return [name for name, is_there in there.items() if is_there]
 
 
 def _pages(numbers) -> str:
@@ -633,6 +753,21 @@ def _field_of(annotation: DictionaryObject) -> DictionaryObject:
     return field
 
 
+def _silenced(part: DictionaryObject) -> bool:
+    """Take away every text a part of the structure says itself or in its attributes."""
+    found = False
+    attributes = _get(part.get("/A"))
+    for owner in [part, *(attributes if isinstance(attributes, ArrayObject) else [attributes])]:
+        owner = _get(owner)
+        if not isinstance(owner, DictionaryObject):
+            continue
+        for key in set(owner) - {"/ID", "/Lang"}:
+            if key == "/AF" or isinstance(_get(owner[key]), (TextStringObject, ByteStringObject)):
+                del owner[key]
+                found = True
+    return found
+
+
 def _letters(chars: list[str], box, cut: list[Box]) -> Counter:
     """How often each letter is on a page, leaving out those with their middle in a place."""
     return Counter(
@@ -645,6 +780,11 @@ def _letters(chars: list[str], box, cut: list[Box]) -> Counter:
             place.holds((at.left + at.right) / 2, (at.bottom + at.top) / 2) for place in cut
         )
     )
+
+
+def _letters_in(page, boxes: list[Box]) -> bool:
+    chars, box = page_characters(page)
+    return _letters(chars, box, boxes) != _letters(chars, box, [])
 
 
 def _any(box: Box, others: list[Box]) -> bool:
@@ -721,14 +861,147 @@ def _page_contents(pages) -> set[int]:
     return found
 
 
-def _drawings_on(page, done: set[int], properties: Callable[[DictionaryObject], object]):
-    """The drawings a page shows, also inside each other and in its notes and fields, each once.
-    ``properties`` gets the ones that marks in the content only name."""
-    todo = [page]
+def _images(page):
+    """The images and shadings of a page, also in its drawings, and where they stand on it."""
+    for thing in page.get_objects((raw.FPDF_PAGEOBJ_IMAGE, raw.FPDF_PAGEOBJ_SHADING)):
+        left, bottom, right, top = thing.get_bounds()
+        corners = [(left, bottom), (right, bottom), (right, top), (left, top)]
+        # PDFium gives the place in the drawing that holds it, which may stand in another one.
+        holder = thing.container
+        while holder is not None:
+            matrix = holder.get_matrix()
+            corners = [matrix.on_point(*corner) for corner in corners]
+            holder = holder.container
+        xs, ys = zip(*corners, strict=True)
+        yield thing, Box(min(xs), min(ys), max(xs), max(ys))
+
+
+def _print(stream: StreamObject) -> bytes:
+    """What tells a stream from others, also in a copy of the file."""
+    return hashlib.sha256(stream._data).digest()
+
+
+def _image_print(thing) -> bytes:
+    """The same of an image as PDFium gives it, also one that stands in a page's content."""
+    return hashlib.sha256(bytes(thing.get_data())).digest()
+
+
+def _emptied(stream: StreamObject) -> None:
+    """What leads to the stream finds a drawing of nothing."""
+    stream.clear()
+    stream[NameObject("/Type")] = NameObject("/XObject")
+    stream[NameObject("/Subtype")] = NameObject("/Form")
+    stream[NameObject("/BBox")] = ArrayObject([NumberObject(0)] * 4)
+    refill(stream, b"")
+
+
+#: What in a content shows something named in its resources.
+_DRAWS = {b"Do": "/XObject", b"scn": "/Pattern", b"SCN": "/Pattern", b"gs": "/ExtGState"}
+
+
+def _drawn_on(pages, pdf) -> Iterator[StreamObject]:
+    """The images, drawings, patterns and drawn letters that the pages really show. What they only
+    could show, by their resources, is often the same list for the whole document."""
+    pages = list(pages)
+    todo = [(look, None, None) for page in pages for look in _looks(page)]
+    return _drawn_in(todo + [(page, None, None) for page in pages], pdf)
+
+
+def _drawn_in(todo: list[tuple], pdf) -> Iterator[StreamObject]:
+    """The same from anything drawn on, each with the resources and the font around it."""
+    done: set[tuple[int, ...]] = set()
+    while todo:
+        thing, resources, font = todo.pop()
+        if isinstance(thing, StreamObject):
+            yield thing
+        if not isinstance(thing, (StreamObject, PageObject)) or thing.get("/Subtype") == "/Image":
+            continue
+        resources = _get(thing.get("/Resources")) or resources or {}
+        if (around := (id(thing), id(resources), id(font))) in done:
+            continue
+        done.add(around)
+        try:
+            page = isinstance(thing, PageObject)
+            content = thing.get_contents() if page else ContentStream(thing, pdf)
+            todo += _shown(content.operations if content is not None else (), resources, font)
+        except Exception:  # noqa: BLE001 - what can't be followed may show all that it could
+            for kind in ("/XObject", "/Pattern", "/ExtGState"):
+                for named in (_get(resources.get(kind)) or {}).values():
+                    todo += _behind(kind, _get(named), resources, font)
+            fonts = map(_get, (_get(resources.get("/Font")) or {}).values())
+            for one in [font, *fonts]:
+                todo += _letters_of(one, None, resources)
+
+
+def _shown(operations, resources, font) -> list[tuple]:
+    """What a content shows, with the resources and the font it is shown with."""
+    found: dict[tuple, list[tuple]] = {}
+    codes: dict[int, tuple[DictionaryObject, set[int]]] = {}
+    saved = []
+    for operands, operator in operations:
+        if operator == b"q":
+            saved.append(font)
+        elif operator == b"Q" and saved:
+            font = saved.pop()
+        elif operator == b"Tf":
+            font = _get((_get(resources.get("/Font")) or {}).get(operands[0]))
+        elif operator in (b"Tj", b"TJ", b"'", b'"') and _is_drawn(font):
+            pieces = operands[0] if operator == b"TJ" else [operands[-1]]
+            for piece in map(_get, pieces):
+                if isinstance(piece, (TextStringObject, bytes)):
+                    text = getattr(piece, "original_bytes", piece)
+                    codes.setdefault(id(font), (font, set()))[1].update(text)
+        elif operator in _DRAWS and operands:
+            kind, name = _DRAWS[operator], operands[-1]
+            if not isinstance(name, NameObject):
+                continue
+            named = _get((_get(resources.get(kind)) or {}).get(name))
+            if (key := (kind, name, id(font))) not in found:
+                found[key] = _behind(kind, named, resources, font)
+            if kind == "/ExtGState" and isinstance(named, DictionaryObject) and "/Font" in named:
+                font = _get(_get(named["/Font"])[0])
+    letters = [one for used, text in codes.values() for one in _letters_of(used, text, resources)]
+    return [one for some in found.values() for one in some] + letters
+
+
+def _behind(kind: str, named, resources, font) -> list[tuple]:
+    if kind == "/ExtGState":
+        mask = _get(named.get("/SMask")) if isinstance(named, DictionaryObject) else None
+        named = _get(mask.get("/G")) if isinstance(mask, DictionaryObject) else None
+    return [(named, resources, font)]
+
+
+def _is_drawn(font) -> bool:
+    return isinstance(font, DictionaryObject) and font.get("/Subtype") == "/Type3"
+
+
+def _letters_of(font, codes: set[int] | None, resources) -> list[tuple]:
+    """The drawings of a font's letters with these codes; without codes, or where it isn't certain
+    which they are, of all its letters."""
+    if not _is_drawn(font):
+        return []
+    drawings = map(_get, (_get(font.get("/CharProcs")) or {}).values())
+    if codes is not None:
+        try:
+            drawings = drawings_of(font, bytes(codes))
+        except (Unsure, TypeError, ValueError):
+            pass
+    own = _get(font.get("/Resources")) or resources
+    return [(drawing, own, None) for drawing in drawings]
+
+
+def _looks(page):
+    """How the page's notes and fields are drawn."""
     for note in _get(page.get("/Annots")) or []:
         looks = _get((_get((_get(note) or {}).get("/AP"))) or {})
         for look in map(_get, looks.values()):
-            todo += [look] if isinstance(look, StreamObject) else map(_get, (look or {}).values())
+            yield from [look] if isinstance(look, StreamObject) else map(_get, (look or {}).values())  # fmt: skip
+
+
+def _drawings_on(page, done: set[int], properties: Callable[[DictionaryObject], object]):
+    """The drawings a page shows, also inside each other and in its notes and fields, each once.
+    ``properties`` gets the ones that marks in the content only name."""
+    todo = [page, *_looks(page)]
     while todo:
         thing = todo.pop()
         if not isinstance(thing, DictionaryObject) or id(thing) in done:
@@ -802,13 +1075,19 @@ def _drawings(writer: PdfWriter) -> list[tuple[StreamObject, str]]:
 def _every_text(reader: PdfReader):
     """Every text and every readable stream of the finished file."""
     content = _page_contents(reader.pages)
+    for number, thing in _objects(reader):
+        if number not in content:
+            yield from _texts_in(thing, 0)
+
+
+def _objects(reader: PdfReader):
+    """Everything that stands in the finished file, with its number."""
     for number in range(1, len(reader.xref_objStm) + sum(map(len, reader.xref.values())) + 2):
         try:
             thing = reader.get_object(number)
         except Exception:  # A free number; nothing in the file leads to it.
             continue
-        if number not in content:
-            yield from _texts_in(thing, 0)
+        yield number, thing
 
 
 def _texts_in(thing, depth: int):
