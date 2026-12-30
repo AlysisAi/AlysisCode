@@ -100,11 +100,12 @@ class _Font:
     """How a font's text splits into letters, and how far each moves the pen (1 = font size)."""
 
     def __init__(self, font: DictionaryObject) -> None:
-        self.kind = font.get("/Subtype")
+        self.kind = _get(font.get("/Subtype"))
         self.unit = 0.001
         self.bytes_per_code = 1
         # Of a font whose letters are drawings: how far each reaches, in the text's own places.
-        self.drawn: dict[bytes, Box | None] = {}
+        # One without resources of its own draws with those around it.
+        self.drawn: dict[tuple[bytes, int], Extent] = {}
         self.source = font
         if self.kind == "/Type0":
             if font.get("/Encoding") != "/Identity-H":
@@ -199,7 +200,13 @@ def drawings_of(font: DictionaryObject, codes: bytes) -> list[StreamObject | Non
             at = int(change)
     if "/BaseEncoding" in encoding and not set(codes) <= set(names):
         raise Unsure("a font of drawings with names from elsewhere")
-    drawings = _get(font.get("/CharProcs")) or {}
+    drawings = _get(font.get("/CharProcs"))
+    if not isinstance(drawings, DictionaryObject):
+        return [None for _ in codes]
+    for code in set(codes) - set(names):
+        # It has its usual name then, which one of the drawings can have.
+        if f"/{chr(code)}" in drawings or set(drawings) - set(names.values()):
+            raise Unsure("a font of drawings with a letter that isn't listed")
     return [_get(drawings.get(names.get(code))) for code in codes]
 
 
@@ -243,8 +250,9 @@ class Cutter:
         self.fonts: dict[int, _Font] = {}
         # The marks a letter was taken out of: the drawing they stand in, or None, and their number.
         self.marks: set[tuple[int | None, int]] = set()
-        # Drawings under a box that are letters of a font but too large for one, and their font.
-        self.covered: list[tuple[StreamObject, DictionaryObject]] = []
+        # Drawings under a box that are letters of a font but too large for one, the resources they
+        # draw with, and whether they are no more than letters of a heading.
+        self.covered: list[tuple[StreamObject, DictionaryObject, bool]] = []
         # What the page's content leaves open: states it saved, and restored without saving.
         self.saved_open = self.restored_early = 0
 
@@ -296,7 +304,7 @@ class Cutter:
 
         def show(pieces) -> ArrayObject | None:
             nonlocal matrix
-            shown, cut = self._show(pieces, state, matrix)
+            shown, cut = self._show(pieces, state, matrix, resources)
             matrix = shown
             if cut is not None:
                 undescribe()
@@ -400,7 +408,7 @@ class Cutter:
                 raise Unsure("a letter that is a shading")
             elif operator == b"Do":
                 named = _get((_get(resources.get("/XObject")) or {}).get(operands[0])) or {}
-                if named.get("/Subtype") == "/Image":
+                if _get(named.get("/Subtype")) == "/Image":
                     self.places.picture(_corners((0, 0, 1, 1), state.ctm))
                 if (
                     name := self._form(resources, operands[0], state, depth, own_forms)
@@ -439,20 +447,19 @@ class Cutter:
                 **rest,
             )
 
-    def _drawn(self, font: _Font, code: bytes) -> Box | None:
+    def _drawn(self, font: _Font, code: bytes, resources) -> Extent:
         """How far the drawing of a letter reaches (1 = font size)."""
-        if code not in font.drawn:
+        if (key := (code, id(resources))) not in font.drawn:
             extent = Extent()
             drawing = font.drawing(code)
             if isinstance(drawing, StreamObject):
                 below = Cutter(self.writer, lambda _x, _y: False, extent)
                 state = _State()
                 state.ctm = font.matrix
-                resources = _get(font.source.get("/Resources")) or DictionaryObject()
                 below._content(drawing, resources, state, 1)
                 self.operations += below.operations
-            font.drawn[code] = extent.box
-        return font.drawn[code]
+            font.drawn[key] = extent
+        return font.drawn[key]
 
     def _font(self, resources, name) -> _Font:
         fonts = _get(resources.get("/Font")) or {}
@@ -483,7 +490,7 @@ class Cutter:
     def _form(self, resources, name, state: _State, depth: int, own_forms) -> NameObject | None:
         """The name of a changed copy of a form that shows wanted letters in this place."""
         form = _get((_get(resources.get("/XObject")) or {}).get(name))
-        if not isinstance(form, StreamObject) or form.get("/Subtype") != "/Form":
+        if not isinstance(form, StreamObject) or _get(form.get("/Subtype")) != "/Form":
             return None
         inside = state.copy()
         matrix = _numbers(_get(form["/Matrix"]), 6) if "/Matrix" in form else IDENTITY
@@ -511,7 +518,7 @@ class Cutter:
         own_forms[NameObject(new)] = self.writer._add_object(changed)
         return NameObject(new)
 
-    def _show(self, pieces, state: _State, matrix: Matrix):
+    def _show(self, pieces, state: _State, matrix: Matrix, resources):
         """Where the pen is afterwards, and the pieces without the wanted letters, if any were."""
         font, size = state.font, state.size
         if font is None:
@@ -525,6 +532,8 @@ class Cutter:
         across = 0.0
         place = multiply(matrix, state.ctm)
         middle = state.rise + 0.25 * size
+        if font.kind == "/Type3":
+            resources = _get(font.source.get("/Resources")) or resources
 
         def close_text() -> None:
             nonlocal gap
@@ -547,7 +556,8 @@ class Cutter:
             if raw is None:
                 raise Unsure("text that can't be read")
             for code, width, space in font.letters(raw):
-                drawn = self._drawn(font, code) if font.kind == "/Type3" else None
+                extent = self._drawn(font, code, resources) if font.kind == "/Type3" else None
+                drawn = extent.box if extent else None
                 high = state.rise + size * (drawn.bottom + drawn.top) / 2 if drawn else middle
                 extra = state.spacing + (state.word if space else 0.0)
                 x = across + width * size * state.stretch / 2
@@ -558,8 +568,11 @@ class Cutter:
                 if drawn:
                     # Wherever its middle lies, the drawing may reach far.
                     scale = (size * state.stretch, 0, 0, size, across, state.rise)
-                    if self.places.letter(_corners(drawn, multiply(scale, place)), gone=gone):
-                        self.covered.append((font.drawing(code), font.source))
+                    corners = _corners(drawn, multiply(scale, place))
+                    picture = extent.holds_picture
+                    large, plain = self.places.letter(corners, gone=gone, picture=picture)
+                    if large:
+                        self.covered.append((font.drawing(code), resources, plain))
                 if gone:
                     if not size:
                         raise Unsure("text without a size")
