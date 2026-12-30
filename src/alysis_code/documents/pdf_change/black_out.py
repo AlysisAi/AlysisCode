@@ -47,6 +47,11 @@ _MOST_PARENTS = 32
 _GONE_WHOLE = ("notes", "links", "form fields", "attached files")
 #: The captions of a button. Beside them stand its pictures, its colors and how it is turned.
 _BUTTON_SAYS = ("/CA", "/RC", "/AC")
+_BUTTON_KEEPS = ("/BC", "/BG", "/R")
+#: The kind of button that has captions. A checkbox has the code of its symbol there: "4" is a tick.
+_PUSHED = 1 << 16
+#: What a covered field still leads to or says: an address, a script, a note, a tooltip.
+_LEADS_TO = ("/A", "/AA", "/Contents", "/RC", "/TU")
 _LEFT_IN = "The words could not be taken out of {} for certain, so nothing was written."
 #: Marks beside the letters that say more than which part of the document they belong to.
 _TELLING_MARK = re.compile(rb"<<(?!\s*/MCID\s+\d+\s*>>)")
@@ -119,6 +124,7 @@ class BlackOut:
         self.gone_notes: set[int] = set()
         # The images that a box lies on, as in the first file, and the letters that are like them.
         self.covered: set[bytes] = set()
+        self.letters: set[bytes] = set()  # Those of them that are only letters of a heading.
         self.shown_on: set[int] = set()  # Other pages that still show one of them.
         self.cut_words: set[int] = set()  # Pages where a given place ends inside a word.
 
@@ -230,12 +236,20 @@ class BlackOut:
             texts = [_text(field.get(key)) for key in ("/V", "/DV", "/RV")]
             texts += [self._drawn_text(annotation)]
             button = _get(annotation.get("/MK")) or {}
-            texts += [_text(button.get(key)) for key in _BUTTON_SAYS]
+            if _flags(annotation) & _PUSHED:
+                texts += [_text(button.get(key)) for key in _BUTTON_SAYS]
             if covered or any(holds(text) for text in texts):
                 for key in ("/V", "/DV", "/RV", "/I"):
                     field.pop(key, None)
-                for key in set(button) - {"/BC", "/BG", "/R"}:
-                    del button[key]
+                if button:  # Another button can have the same one.
+                    annotation[NameObject("/MK")] = DictionaryObject(
+                        {NameObject(key): button[key] for key in _BUTTON_KEEPS if key in button}
+                    )
+                alone = len(_get(field.get("/Kids")) or ()) < 2
+                for key in _LEADS_TO if covered else ():
+                    annotation.pop(key, None)
+                    if alone:  # Other places on the pages can belong to the same field.
+                        field.pop(key, None)
                 annotation.pop("/AP", None)
                 annotation.pop("/AS", None)
                 form = _get(self.writer.root_object.get("/AcroForm")) or {}
@@ -420,13 +434,21 @@ class BlackOut:
     def _cut(self, number: int, boxes: list[Box]) -> None:
         shapes = Places(boxes)
         cutter = Cutter(self.writer, lambda x, y: any(box.holds(x, y) for box in boxes), shapes)
-        cutter.page(self.writer.pages[number - 1])
+        try:
+            cutter.page(self.writer.pages[number - 1])
+        finally:  # What it found up to something odd is under a box all the same.
+            for letter, resources, plain in cutter.covered:
+                around = [(letter, resources, None)]
+                prints = {_print(thing) for thing in _drawn_in(around, self.writer)}
+                if plain:
+                    self.letters |= prints - self.covered
+                else:
+                    self.letters -= prints
+                self.covered |= prints
         self.around[number] = (cutter.restored_early, cutter.saved_open)
         self.marks[number] = cutter.marks
         if shapes.telling:
             self.pictures.add(number)
-        drawn = [(letter, _get(font.get("/Resources")), None) for letter, font in cutter.covered]
-        self.covered |= {_print(thing) for thing in _drawn_in(drawn, self.writer)}
 
     def _draw_boxes(self, number: int, boxes: list[Box]) -> None:
         page = self.writer.pages[number - 1]
@@ -650,7 +672,8 @@ class BlackOut:
         } & self.covered
         for number, page in enumerate(reader.pages, 1) if left else ():
             if shown := left & {_print(thing) for thing in _drawn_on([page], reader)}:
-                self.shown_on.add(number)
+                if shown - self.letters:
+                    self.shown_on.add(number)
                 self.covered -= shown
         if left & self.covered:
             raise ValueError(_LEFT_IN.format("a picture"))
@@ -751,6 +774,18 @@ def _field_of(annotation: DictionaryObject) -> DictionaryObject:
             break
         field = above
     return field
+
+
+def _flags(annotation: DictionaryObject) -> int:
+    """What kind of field it is; a field further up says it for all below."""
+    field = annotation
+    for _ in range(_MOST_PARENTS):
+        if "/Ff" in field:
+            return int(_get(field["/Ff"]))
+        field = _get(field.get("/Parent"))
+        if not isinstance(field, DictionaryObject):
+            break
+    return 0
 
 
 def _silenced(part: DictionaryObject) -> bool:
@@ -972,7 +1007,7 @@ def _behind(kind: str, named, resources, font) -> list[tuple]:
 
 
 def _is_drawn(font) -> bool:
-    return isinstance(font, DictionaryObject) and font.get("/Subtype") == "/Type3"
+    return isinstance(font, DictionaryObject) and _get(font.get("/Subtype")) == "/Type3"
 
 
 def _letters_of(font, codes: set[int] | None, resources) -> list[tuple]:
@@ -980,7 +1015,10 @@ def _letters_of(font, codes: set[int] | None, resources) -> list[tuple]:
     which they are, of all its letters."""
     if not _is_drawn(font):
         return []
-    drawings = map(_get, (_get(font.get("/CharProcs")) or {}).values())
+    drawings = _get(font.get("/CharProcs"))
+    if not isinstance(drawings, DictionaryObject):
+        return []
+    drawings = [_get(drawing) for drawing in drawings.values()]
     if codes is not None:
         try:
             drawings = drawings_of(font, bytes(codes))

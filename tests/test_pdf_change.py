@@ -989,12 +989,66 @@ def test_a_scan_that_is_a_letter_of_a_font_is_gone_under_the_box(tmp_path, kind,
         "around it": [0.1, 0.15, 0.95, 0.65],
         "beside it": [0.3, 0.7, 0.5, 0.8],
     }[where]
-    on_it = where != "beside it"
     report = edit(tmp_path, "a.pdf", {"black_out_area": place, "page": 1})
     pictured = "now a picture" in " ".join(report.get("notes", ()))
     left = any(secret in part for part in _contents(tmp_path / "new.pdf"))
-    assert (pictured, left) == ((True, False) if on_it else (False, True))
+    # One that lies in the box as a whole is taken out alone: nothing around it was part of it.
+    assert (pictured, left) == (where == "on the drawing", where == "beside it")
     assert _dark(tmp_path / "new.pdf", place)
+
+
+@pytest.mark.parametrize("before", [True, False])
+def test_a_drawing_in_a_font_that_another_page_shows_too_is_named(tmp_path, before):
+    drawing = b"60 0 d0 20 60 m 40 90 l 60 60 l f 250 180 m 290 190 l 270 150 l f"
+    large = b"BT /T 100 Tf 50 200 Td (a) Tj ET"
+    # A smaller one lies in its box as a whole, as a letter of a heading would.
+    small = b"BT /T 40 Tf 20 30 Td (a) Tj ET"
+    both = [small, large] if before else [large, small]
+    _with_drawn_letters(tmp_path / "a.pdf", {"a": drawing}, b" ".join(both))
+    _with_second_page(tmp_path / "a.pdf", large)
+    part = {"black_out_area": [0.15, 0.4, 0.3, 0.52], "page": 1}
+    whole = {"black_out_area": [0.02, 0.76, 0.4, 0.96], "page": 1}
+    report = edit(tmp_path, "a.pdf", part, whole)
+    assert "also shown on page 2" in " ".join(report["notes"])
+
+
+@pytest.mark.parametrize("odd", ["resources of the page", "letter not listed", "kind elsewhere"])
+def test_a_scan_in_an_odd_font_is_gone_under_a_small_box_too(tmp_path, odd):
+    data = bytes(random.Random(7).randrange(256) for _ in range(1600))
+    _with_drawn_letters(
+        tmp_path / "a.pdf",
+        {"a": b"60 0 d0 q 300 0 0 200 0 0 cm /Scan Do Q"},
+        b"BT /T 100 Tf 50 200 Td (a) Tj ET",
+        Scan=_gray_picture(data, 40),
+    )
+    writer = PdfWriter(clone_from=tmp_path / "a.pdf")
+    resources = writer.pages[0]["/Resources"]
+    font = resources["/Font"]["/T"]
+    if odd == "resources of the page":
+        resources[NameObject("/XObject")] = font.pop("/Resources")["/XObject"]
+    elif odd == "letter not listed":
+        listed = ArrayObject([NumberObject(98), NameObject("/b")])
+        font["/Encoding"][NameObject("/Differences")] = listed
+    else:
+        font[NameObject("/Subtype")] = writer._add_object(NameObject("/Type3"))
+    writer.write(tmp_path / "a.pdf")
+    assert (
+        min(seen(tmp_path / "a.pdf").convert("L").tobytes()) < 200
+    )  # The scan is seen however odd its font is.
+    # On the scan, and neither where its letter would stand nor in its middle.
+    place = [60 / 400, (500 - 320) / 500, 90 / 400, (500 - 280) / 500]
+    edit(tmp_path, "a.pdf", {"black_out_area": place, "page": 1})
+    assert not any(data[:40] in part for part in _contents(tmp_path / "new.pdf"))
+
+
+def test_a_font_without_its_drawings_stops_nothing(tmp_path):
+    _with_drawn_letters(tmp_path / "a.pdf", {"a": b"60 0 d0"}, b"BT /T 20 Tf 40 400 Td (a) Tj ET")
+    writer = PdfWriter(clone_from=tmp_path / "a.pdf")
+    font = writer.pages[0]["/Resources"]["/Font"]["/T"]
+    font[NameObject("/CharProcs")] = ArrayObject([NumberObject(1)])
+    writer.write(tmp_path / "a.pdf")
+    edit(tmp_path, "a.pdf", {"black_out_area": [0.1, 0.1, 0.3, 0.3], "page": 1})
+    assert _dark(tmp_path / "new.pdf", [0.1, 0.1, 0.3, 0.3])
 
 
 def test_ordinary_drawn_letters_beside_the_box_stay_letters(tmp_path):
@@ -1010,6 +1064,34 @@ def test_ordinary_drawn_letters_beside_the_box_stay_letters(tmp_path):
     assert "now a picture" not in " ".join(report.get("notes", ()))
     (shown,) = texts(tmp_path / "new.pdf")
     assert "".join(shown.split()) == "abfghhgfedcba"
+
+
+@pytest.mark.parametrize("size", [28, 60])
+@pytest.mark.parametrize("by", ["words", "area"])
+def test_a_heading_of_drawn_letters_is_blacked_out_like_any_other(tmp_path, by, size):
+    # Browsers and programs for charts write many fonts so: each letter is a small drawing.
+    letters = {
+        letter: b"60 0 0 0 55 70 d1 5 0 %d 70 re f" % (30 + number)
+        for number, letter in enumerate("abcdefgh")
+    }
+    # The heading "ab cd", then a line of ordinary letters, "ab cd ef".
+    gap = 1.8 * size
+    content = b"BT /T %d Tf 20 400 Td (ab) Tj %d 0 Td (cd) Tj ET " % (size, gap)
+    content += b"BT /T 12 Tf 20 340 Td (ab) Tj 22 0 Td (cd) Tj 22 0 Td (ef) Tj ET"
+    _with_drawn_letters(tmp_path / "a.pdf", letters, content)
+    _with_second_page(tmp_path / "a.pdf", b"BT /T 40 Tf 20 200 Td (dcba) Tj ET")
+    if by == "words":
+        change = {"black_out": ["cd"], "pages": "1"}
+    else:  # The box ends a little below the top of the letters.
+        left, right, top = 20 + gap, 20 + gap + 1.2 * size, 400 + 0.7 * size
+        place = [left / 400, (500 - top + 4) / 500, right / 400, (500 - 402) / 500]
+        change = {"black_out_area": place, "page": 1}
+    report = edit(tmp_path, "a.pdf", change)
+    said = " ".join(report.get("notes", ()))
+    assert "now a picture" not in said and "also shown on page" not in said
+    first, second = texts(tmp_path / "new.pdf")
+    kept = "ababef" if by == "words" else "ababcdef"
+    assert "".join(first.split()) == kept and "".join(second.split()) == "dcba"
 
 
 def _with_second_page(path: Path, content: bytes, form: bytes = b"") -> None:
@@ -1104,6 +1186,69 @@ def test_a_covered_button_and_list_say_nothing_any_more(tmp_path):
     )
     assert set(covered["/MK"]) == {"/BG"} and "/I" not in chosen
     assert other["/MK"]["/CA"] == "Σοφία Berg" and "/I" in other["/MK"]
+
+
+def _with_fields(path: Path, *fields: dict) -> None:
+    """A page that says "Flat 4" and has these form fields."""
+    canvas = Canvas(str(path), pagesize=(400, 500))
+    canvas.drawString(50, 450, "Flat 4")
+    canvas.save()
+    writer = PdfWriter(clone_from=path)
+    notes = ArrayObject()
+    for number, entries in enumerate(fields):
+        bottom = 300 - 200 * number
+        rect = ArrayObject(map(NumberObject, (100, bottom, 200, bottom + 40)))
+        entries |= {"/Type": NameObject("/Annot"), "/Subtype": NameObject("/Widget")}
+        entries |= {"/Rect": rect, "/T": TextStringObject(f"f{number}")}
+        notes.append(
+            writer._add_object(DictionaryObject({NameObject(k): v for k, v in entries.items()}))
+        )
+    writer.pages[0][NameObject("/Annots")] = notes
+    writer.root_object[NameObject("/AcroForm")] = DictionaryObject({NameObject("/Fields"): notes})
+    writer.write(path)
+
+
+def _fields(path: Path) -> list[DictionaryObject]:
+    return [note.get_object() for note in PdfReader(path).pages[0]["/Annots"]]
+
+
+def test_the_symbol_of_a_checkbox_is_no_word(tmp_path):
+    # A tick is the letter "4" of the font of symbols.
+    symbol = DictionaryObject({NameObject("/CA"): TextStringObject("4")})
+    box = {"/FT": NameObject("/Btn"), "/V": NameObject("/Yes"), "/AS": NameObject("/Yes")}
+    _with_fields(tmp_path / "a.pdf", box | {"/MK": symbol})
+    report = edit(tmp_path, "a.pdf", {"black_out": ["4"], "pages": "1"})
+    assert "also_removed_from" not in report
+    (kept,) = _fields(tmp_path / "new.pdf")
+    assert kept["/V"] == kept["/AS"] == "/Yes" and kept["/MK"]["/CA"] == "4"
+
+
+def test_a_covered_button_leads_nowhere_and_leaves_the_other_one_its_caption(tmp_path):
+    def said(text: str) -> TextStringObject:
+        return TextStringObject(text)
+
+    def button() -> dict:
+        address = DictionaryObject(
+            {
+                NameObject("/S"): NameObject("/URI"),
+                NameObject("/URI"): said("mailto:sofia@berg.example"),
+            }
+        )
+        entries = {"/FT": NameObject("/Btn"), "/Ff": NumberObject(65536), "/MK": look}
+        return entries | {"/A": address, "/TU": said("Σοφία Berg"), "/Contents": said("Σοφία")}
+
+    look = DictionaryObject({NameObject("/CA"): said("Γράψε μου")})
+    _with_fields(tmp_path / "a.pdf", button(), button())
+    writer = PdfWriter(clone_from=tmp_path / "a.pdf")
+    first, second = (note.get_object() for note in writer.pages[0]["/Annots"])
+    first[NameObject("/MK")] = second[NameObject("/MK")] = writer._add_object(look)
+    writer.write(tmp_path / "a.pdf")
+
+    edit(tmp_path, "a.pdf", {"black_out_area": [0.2, 0.3, 0.6, 0.45], "page": 1})
+
+    covered, other = _fields(tmp_path / "new.pdf")
+    assert not {"/A", "/TU", "/Contents"} & set(covered) and not covered["/MK"]
+    assert other["/MK"]["/CA"] == "Γράψε μου" and "/A" in other and "/TU" in other
 
 
 def test_an_area_on_one_page_and_words_on_another_leave_nothing_under_the_area(tmp_path):

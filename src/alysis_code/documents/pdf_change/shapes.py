@@ -21,6 +21,8 @@ _LETTERS = 20.0
 _THIN = 0.12
 # Two lines may stand close together under a word; more of them could draw letters or bars.
 _CLOSE = 10.0
+# How far a letter that is a drawing may stand out of the box it is gone from, as letters do.
+_STANDS_OUT = 10.0
 # Numbers this close mean the same place; an area without any height is still drawn.
 _SAME = 0.02
 
@@ -101,15 +103,21 @@ class Places:
     def picture(self, corners: list[Point]) -> None:
         """A picture on the page itself. Those are found where the page is read as a whole."""
 
-    def letter(self, corners: list[Point], *, gone: bool) -> bool:
+    def letter(self, corners: list[Point], *, gone: bool, picture: bool) -> tuple[bool, bool]:
         """A letter that is a drawing of its own and stays, or stood in a box and is gone. Returns
-        whether it is too large for a letter: then it may hold a whole scan, as a picture does."""
+        whether it is too large for a letter: then it may hold a whole scan, as a picture does.
+        Also returns whether it is no more than a letter of a heading, by all that can be told.
+
+        The letters of a heading are as large. One that is gone and lay in its box took nothing
+        else of the page with it, so the page can stay as it is."""
         around = _around([tuple(corners)], 0.0)
         large = max(around.right - around.left, around.top - around.bottom) > _LETTERS
         covered = gone or any(around.meets(inner) for _, inner, _ in self._places)
-        if covered and (large or not gone):
+        by = _SAME if picture else _STANDS_OUT
+        inside = gone and any(_within(around, _grown(box, by)) for box, _, _ in self._places)
+        if covered and not inside and (large or not gone):
             self.telling = True
-        return covered and large
+        return covered and large, inside and not picture
 
     @staticmethod
     def _is_rule(bar: Box, box: Box, lines: set[float], *, dashed: bool, clips) -> bool:
@@ -140,6 +148,7 @@ class Extent(Places):
     def __init__(self) -> None:
         super().__init__(())
         self.box: Box | None = None
+        self.holds_picture = False
 
     def paint(self, parts: list[list[Piece]], *, width: float | None, **_: object) -> None:
         reach = max((width or 0.0) / 2, _SAME / 2)
@@ -147,6 +156,7 @@ class Extent(Places):
             self.add(_around(part, reach))
 
     def picture(self, corners: list[Point]) -> None:
+        self.holds_picture = True
         self.add(_around([tuple(corners)], 0.0))
 
     def add(self, box: Box) -> None:
@@ -157,6 +167,15 @@ class Extent(Places):
             max(old.right, box.right),
             max(old.top, box.top),
         )
+
+
+def _within(inner: Box, outer: Box) -> bool:
+    return (
+        outer.left <= inner.left
+        and inner.right <= outer.right
+        and outer.bottom <= inner.bottom
+        and inner.top <= outer.top
+    )
 
 
 def _grown(box: Box, by: float) -> Box:
